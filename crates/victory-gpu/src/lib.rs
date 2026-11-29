@@ -1,17 +1,18 @@
-//! D3D12.X on host D3D12 — the Windows backend, and only that.
+//! The console's D3D12.X command streams and GPU memory, recorded onto Vulkan.
 //!
-//! The crate has no crate-wide `cfg(windows)` any more. It had one, and it did
-//! its job: the workspace built on Linux without a target-gated member list
-//! (Cargo has none) and without the 90 errors a half-ported D3D12 layer
-//! produces. But it also meant the whole crate compiled to *nothing* off
-//! Windows — including the parts with no host API in them, and including their
-//! tests, which then never ran anywhere. So the gate moved down to the modules
-//! that actually call D3D12, and `primitive` and `mesh_rest` stay outside it.
+//! There is one host graphics target — Vulkan, with SPIR-V shaders — on every
+//! host (decision 0004). This crate is the half that faces the *title*: it
+//! implements the D3D12.X objects and methods a console title calls, and what
+//! it does with them is record Vulkan. The D3D12 names here are the title's
+//! API, not a host backend, which is why most of this crate is portable and
+//! why none of it should end up calling into host D3D12.
 //!
-//! What is *not* portable is everything that names `ID3D12Device`,
-//! `ID3D12GraphicsCommandList` or `windows_sys`: those modules keep
-//! `#[cfg(windows)]` until `victory-vulkan` has a one-to-one target for each
-//! call, and they are the work of the port.
+//! That is what the `#[cfg(windows)]` still marks, and it is a statement about
+//! the *port's progress*, not about Windows: those modules call the host
+//! D3D12 that `victory-vulkan` has not replaced yet. They are Windows-gated
+//! only because a D3D12 call cannot be linked anywhere else — the target is for
+//! them to be deleted, not ported to Windows. A module that grows a
+//! `victory_vulkan` call in place of its `ID3D12*` one leaves the gate.
 //!
 //! **Vulkan is first.** The D3D12.X command stream itself (`descriptor`,
 //! `device`, `list`, `queue`, `resource`, `root`, `signature`, `pipeline`) is
