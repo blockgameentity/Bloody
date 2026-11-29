@@ -103,6 +103,134 @@ impl Layout {
     }
 }
 
+/// The descriptor sets a pipeline binds, and the pool they come from.
+///
+/// [`Layout`] says what a set looks like; this is a set that exists. One
+/// pool per `Sets`, sized for exactly the sets it hands out: a console's
+/// parameter block is one storage buffer, so a title's frame allocates one
+/// set per in-flight frame and nothing else.
+///
+/// Updating a set is how a drawing caller hands the shader the console
+/// memory it reads: the parameter block is a `VkBuffer` whose device address
+/// `descriptor::Buffer` already writes, so pointing the set at it is the
+/// whole of "bind the root parameters".
+pub struct Sets {
+    device: ash::Device,
+    pool: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+}
+
+impl Sets {
+    /// `count` sets of `layout`, from a pool made for them.
+    ///
+    /// The pool takes `layout`'s bindings as its limits, so asking for a set
+    /// the pool cannot give fails here rather than at the first bind.
+    pub fn new(device: &Device, layout: &Layout, count: u32) -> Result<Sets, String> {
+        if count == 0 {
+            return Err("a descriptor pool needs at least one set".to_owned());
+        }
+        let wanted = bindings();
+        let sizes: Vec<vk::DescriptorPoolSize> = wanted
+            .iter()
+            .map(|b| {
+                vk::DescriptorPoolSize::default()
+                    .ty(b.descriptor_type)
+                    .descriptor_count(b.descriptor_count * count)
+            })
+            .collect();
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(count)
+            .pool_sizes(&sizes);
+        // SAFETY: no set is allocated outside this pool, and the create info
+        // borrows `sizes`, a local that outlives the call.
+        let pool = unsafe { device.device().create_descriptor_pool(&info, None) }
+            .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
+        // A freeable pool, so the sets are reusable: the frames of a run
+        // reuse them rather than growing a pool per frame.
+        // The *set* layouts, once per set: `Layout::handle` is the pipeline
+        // layout, which is not what `vkAllocateDescriptorSets` takes.
+        let layouts: Vec<vk::DescriptorSetLayout> = (0..count)
+            .flat_map(|_| layout.sets().iter().copied())
+            .collect();
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: every layout in `layouts` was created from this device and
+        // the pool has room for `count` sets of it.
+        let sets = match unsafe { device.device().allocate_descriptor_sets(&allocate) } {
+            Ok(sets) => sets,
+            Err(e) => {
+                // SAFETY: the pool was created just above and owns nothing
+                // else.
+                unsafe { device.device().destroy_descriptor_pool(pool, None) };
+                return Err(format!("vkAllocateDescriptorSets: {e}"));
+            }
+        };
+        Ok(Sets {
+            device: device.device().clone(),
+            pool,
+            sets,
+        })
+    }
+
+    /// The sets, in the order they were allocated.
+    pub fn all(&self) -> &[vk::DescriptorSet] {
+        &self.sets
+    }
+
+    /// The set at `index`, for a frame that takes its own from a ring.
+    pub fn get(&self, index: usize) -> Option<vk::DescriptorSet> {
+        self.sets.get(index).copied()
+    }
+
+    /// How many sets the pool handed out.
+    pub fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    /// Whether there are no sets, which `new` never makes.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+
+    /// Points `index`'s parameter block at `buffer`, whole.
+    ///
+    /// This is the one update the layout has a binding for, so it is named
+    /// after the root parameters it carries rather than taking a generic
+    /// `WriteDescriptorSet`: a caller cannot pass the wrong binding, and the
+    /// range is the buffer's own.
+    pub fn set_parameters(&self, index: usize, buffer: vk::Buffer, size: vk::DeviceSize) -> Result<(), String> {
+        let Some(set) = self.get(index) else {
+            return Err(format!(
+                "no descriptor set at {index}: the pool holds {}",
+                self.sets.len()
+            ));
+        };
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(size)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(PARAMETERS_BINDING)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info)];
+        // SAFETY: the write names a set this pool owns, a binding the layout
+        // declares, and a buffer-info array that outlives the call.
+        unsafe { self.device.update_descriptor_sets(&write, &[]) };
+        Ok(())
+    }
+}
+
+impl Drop for Sets {
+    fn drop(&mut self) {
+        // SAFETY: this object created the pool and holds the device clone
+        // that keeps it valid; destroying a pool frees every set from it, so
+        // the sets are not freed separately.
+        unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
 impl Drop for Layout {
     fn drop(&mut self) {
         // SAFETY: this object created both, in this order, and holds the
@@ -178,6 +306,13 @@ impl Graphics {
 pub struct Pipeline {
     device: ash::Device,
     pipeline: vk::Pipeline,
+    /// The layout the pipeline was made against: binding a pipeline without
+    /// its set is never what a caller means, so `bind` does both.
+    layout: vk::PipelineLayout,
+    /// Which set index the bind starts at: the parameter block is set 0.
+    first_set: u32,
+    /// Graphics or compute, decided once at creation.
+    point: vk::PipelineBindPoint,
 }
 
 impl Pipeline {
@@ -259,6 +394,9 @@ impl Pipeline {
                 Some(pipeline) => Ok(Pipeline {
                     device: device.device().clone(),
                     pipeline: *pipeline,
+                    layout: layout.handle(),
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    first_set: PARAMETERS_SET,
                 }),
                 None => Err("vkCreateGraphicsPipelines made nothing".to_owned()),
             },
@@ -291,6 +429,9 @@ impl Pipeline {
                 Some(pipeline) => Ok(Pipeline {
                     device: device.device().clone(),
                     pipeline: *pipeline,
+                    layout: layout.handle(),
+                    point: vk::PipelineBindPoint::COMPUTE,
+                    first_set: PARAMETERS_SET,
                 }),
                 None => Err("vkCreateComputePipelines made nothing".to_owned()),
             },
@@ -301,6 +442,28 @@ impl Pipeline {
     /// The handle a bind call takes.
     pub fn handle(&self) -> vk::Pipeline {
         self.pipeline
+    }
+
+    /// Records a `vkCmdBindPipeline` plus the one descriptor set the layout
+    /// has, so a caller cannot bind a pipeline without the parameters its
+    /// shaders read.
+    ///
+    /// The bind point follows from the stages the pipeline was made for; a
+    /// pipeline remembers which, so this needs no flag from the caller.
+    pub fn bind(&self, buffer: vk::CommandBuffer, set: vk::DescriptorSet) {
+        // SAFETY: `buffer` is recording (the caller records between begin and
+        // end) and both handles were created on this pipeline's device.
+        unsafe {
+            self.device.cmd_bind_pipeline(buffer, self.point, self.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                buffer,
+                self.point,
+                self.layout,
+                self.first_set,
+                &[set],
+                &[],
+            );
+        }
     }
 }
 
