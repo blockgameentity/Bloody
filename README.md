@@ -7,6 +7,9 @@ Fork of VIctory-NVIDIA. Here is a short list of what I've done:
 - keyboard remapper that swaps controller textures out with keyboard textures (yet to have tested)
 - and much much more to come! such as you know... making this readme more beautiful and not just me writing notes :P
 
+planned features:
+- inject code into the game, so we can have a real-looking video settings menu, making the recomp feel more like a pc port :D
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
