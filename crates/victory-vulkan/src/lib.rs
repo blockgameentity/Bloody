@@ -28,6 +28,7 @@ pub mod presenter;
 pub mod query;
 pub mod resource;
 pub mod surface;
+pub mod sync;
 pub mod swapchain;
 
 #[cfg(test)]

@@ -80,4 +80,47 @@ impl Device {
         unsafe { self.device().queue_submit(self.queue(), &[submit], fence) }
             .map_err(|e| format!("vkQueueSubmit: {e}"))
     }
+
+    /// Submits one buffer, waiting on and signalling timeline values.
+    ///
+    /// The shape a console's queue submit has: "do not start until counter
+    /// `wait_value`, and move the counter to `signal_value` when done". A
+    /// title's `ID3D12CommandQueue::ExecuteCommandLists` followed by
+    /// `Signal` is exactly this one call, which is why it exists rather than
+    /// being two.
+    pub fn submit_timeline(
+        &self,
+        buffer: &CommandBuffer<'_>,
+        timeline: &crate::sync::Timeline,
+        wait_value: Option<u64>,
+        signal_value: u64,
+    ) -> Result<(), String> {
+        let buffers = [buffer.raw()];
+        let semaphores = [timeline.handle()];
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let mut wait_semaphores: &[vk::Semaphore] = &[];
+        let mut wait_stages: &[vk::PipelineStageFlags] = &[];
+        if wait_value.is_some() {
+            wait_semaphores = &semaphores;
+            wait_stages = &stages;
+        }
+        let values: Vec<u64> = match wait_value {
+            Some(wait) => vec![wait, signal_value],
+            None => vec![signal_value],
+        };
+        let timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&values[..values.len() - 1])
+            .signal_semaphore_values(&values[values.len() - 1..]);
+        let mut submit = vk::SubmitInfo::default()
+            .wait_semaphores(wait_semaphores)
+            .wait_dst_stage_mask(wait_stages)
+            .command_buffers(&buffers)
+            .signal_semaphores(&semaphores);
+        submit.p_next = std::ptr::from_ref(&timeline_info).cast::<std::ffi::c_void>();
+        // SAFETY: the buffer was recorded before it got here, every value in
+        // `values` is a local that outlives the call, and the queue is this
+        // device's.
+        unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
+            .map_err(|e| format!("vkQueueSubmit (timeline): {e}"))
+    }
 }

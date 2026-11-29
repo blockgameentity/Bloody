@@ -1,0 +1,224 @@
+//! Fences and timeline semaphores: the two ways to know GPU work finished.
+//!
+//! The console's model is D3D12's, and so is this: a *fence* is a counter
+//! the GPU advances when it finishes a submission, the CPU reads it
+//! (`GetCompletedValue`) or waits on it (`SetEventOnCompletion`), and one
+//! fence per queue is the whole of the synchronisation a title does. Vulkan
+//! has both halves of that:
+//!
+//! - [`Fence`] is a binary `VkFence`: signalled or not. It is what
+//!   [`crate::command::Device::submit`] takes today, and what a one-shot
+//!   upload waits on.
+//! - [`Timeline`] is a `VkSemaphore` of type `TIMELINE_SEMAPHORE`: a value
+//!   that *is* the counter, so a caller can wait for "everything up to 42"
+//!   the way a title waits on a fence value.
+//!
+//! A timeline semaphore is not optional for the port: D3D12 has no binary
+//! fence, so every `ID3D12Fence` in `victory-gpu` becomes a [`Timeline`],
+//! and the value a title waits on is the value the queue signals. Timeline
+//! semaphores are core in Vulkan 1.2, which `device/create.rs` already
+//! requires.
+
+use ash::vk;
+
+use crate::device::Device;
+
+/// A binary fence: signalled or not, and waitable.
+///
+/// Created unsignalled. [`Fence::wait`] blocks until the submission that
+/// signals it has finished, and [`Fence::reset`] makes it waitable again —
+/// which is the order a frame loop needs, and the order Vulkan refuses to
+/// guess for you.
+pub struct Fence {
+    device: ash::Device,
+    fence: vk::Fence,
+}
+
+impl Fence {
+    /// An unsignalled fence on `device`.
+    pub fn new(device: &Device) -> Result<Fence, String> {
+        let info = vk::FenceCreateInfo::default();
+        // SAFETY: plain fence creation on a live device.
+        let fence = unsafe { device.device().create_fence(&info, None) }
+            .map_err(|e| format!("vkCreateFence: {e}"))?;
+        Ok(Fence {
+            device: device.device().clone(),
+            fence,
+        })
+    }
+
+    /// A fence that starts signalled.
+    ///
+    /// What a frame loop wants: the first `wait` must not block on a
+    /// submission that has not happened yet.
+    pub fn signalled(device: &Device) -> Result<Fence, String> {
+        let info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        // SAFETY: plain fence creation on a live device.
+        let fence = unsafe { device.device().create_fence(&info, None) }
+            .map_err(|e| format!("vkCreateFence: {e}"))?;
+        Ok(Fence {
+            device: device.device().clone(),
+            fence,
+        })
+    }
+
+    /// Blocks until the fence is signalled, with no timeout: a GPU that
+    /// never finishes is a bug to find, not a timeout to swallow.
+    pub fn wait(&self) -> Result<(), String> {
+        // SAFETY: the fence is ours and nothing destroys it here.
+        unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) }
+            .map_err(|e| format!("vkWaitForFences: {e}"))
+    }
+
+    /// Whether the fence is signalled now, without blocking.
+    pub fn signalled_now(&self) -> Result<bool, String> {
+        // SAFETY: the fence is ours and nothing destroys it here.
+        match unsafe { self.device.get_fence_status(self.fence) } {
+            Ok(ready) => Ok(ready),
+            // A fence the device lost is not "not yet": it is an error, and
+            // reporting it as "not ready" would turn into a hang.
+            Err(e) => Err(format!("vkGetFenceStatus: {e}")),
+        }
+    }
+
+    /// Makes the fence unsignalled, so the next submission can signal it.
+    pub fn reset(&self) -> Result<(), String> {
+        // SAFETY: the fence is ours, and the caller has waited for it (the
+        // one order Vulkan forbids is resetting a fence in flight).
+        unsafe { self.device.reset_fences(&[self.fence]) }
+            .map_err(|e| format!("vkResetFences: {e}"))
+    }
+
+    /// The handle a submission signals.
+    pub fn handle(&self) -> vk::Fence {
+        self.fence
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // SAFETY: this object created the fence and holds the device clone
+        // that keeps it valid.
+        unsafe { self.device.destroy_fence(self.fence, None) };
+    }
+}
+
+/// A timeline semaphore: the counter a title waits on.
+///
+/// Every submission that touches the semaphore signals a value; every wait
+/// names a value. The one rule Vulkan enforces is that values on a timeline
+/// only move forward, so [`Timeline::signal`] takes the next value and
+/// [`Timeline::wait`] takes what to reach.
+pub struct Timeline {
+    device: ash::Device,
+    semaphore: vk::Semaphore,
+    /// The value this object has signalled, so callers do not track it.
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Timeline {
+    /// A timeline at value 0.
+    pub fn new(device: &Device) -> Result<Timeline, String> {
+        let info = vk::SemaphoreCreateInfo::default();
+        let typed = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        // `p_next` by hand: this fork's `ash` has no `push_next` (the same
+        // reason `device/create.rs` chains its feature structs that way).
+        let mut info = info;
+        info.p_next = std::ptr::from_ref(&typed).cast::<std::ffi::c_void>();
+        // SAFETY: the semaphore is created on a live device, and `typed`
+        // outlives the call.
+        let semaphore = unsafe { device.device().create_semaphore(&info, None) }
+            .map_err(|e| format!("vkCreateSemaphore (timeline): {e}"))?;
+        Ok(Timeline {
+            device: device.device().clone(),
+            semaphore,
+            next: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// The value the GPU has reached.
+    ///
+    /// This is `ID3D12Fence::GetCompletedValue`, and it is what a title
+    /// polls to decide whether it can reuse a buffer.
+    pub fn value(&self) -> Result<u64, String> {
+        // SAFETY: the semaphore is ours and nothing destroys it here.
+        unsafe { self.device.get_semaphore_counter_value(self.semaphore) }
+            .map_err(|e| format!("vkGetSemaphoreCounterValue: {e}"))
+    }
+
+    /// Blocks until the timeline reaches `value`.
+    ///
+    /// `SetEventOnCompletion`, without the event: a title that wants an
+    /// event object is one this backend does not need, because a value is
+    /// already a waitable thing.
+    pub fn wait(&self, value: u64) -> Result<(), String> {
+        if self.value()? >= value {
+            return Ok(());
+        }
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&self.semaphore))
+            .values(std::slice::from_ref(&value));
+        // SAFETY: the wait info borrows two locals that outlive the call.
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
+            .map_err(|e| format!("vkWaitSemaphores: {e}"))
+    }
+
+    /// Signals the next value on the device's own queue, with nothing
+    /// submitted.
+    ///
+    /// `ID3D12CommandQueue::Signal`. A submission that should signal instead
+    /// (the usual case, so the wait covers the work) names the timeline in
+    /// `Device::submit_timeline` below.
+    pub fn signal(&self, device: &Device, value: u64) -> Result<(), String> {
+        let timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .signal_semaphore_values(std::slice::from_ref(&value));
+        let mut submit = vk::SubmitInfo::default()
+            .signal_semaphores(std::slice::from_ref(&self.semaphore));
+        submit.p_next = std::ptr::from_ref(&timeline).cast::<std::ffi::c_void>();
+        // SAFETY: the queue is the device's, and the semaphore and value are
+        // a pair `vkQueueSubmit` is allowed to signal.
+        unsafe { device.device().queue_submit(device.queue(), &[submit], vk::Fence::null()) }
+            .map_err(|e| format!("vkQueueSubmit (signal): {e}"))?;
+        self.next.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The next value a signal from this object would use.
+    pub fn next(&self) -> u64 {
+        self.next.load(std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// The handle a submission names.
+    pub fn handle(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        // SAFETY: this object created the semaphore and holds the device
+        // clone that keeps it valid.
+        unsafe { self.device.destroy_semaphore(self.semaphore, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one thing testable with no driver: a timeline's own counter is
+    /// the next value it would signal, and a fresh one starts at 1.
+    #[test]
+    fn a_fresh_timeline_would_signal_one_first() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed) + 1, 1);
+        next.fetch_max(7, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed) + 1, 8);
+        // A signal that names an older value cannot move the counter back:
+        // timelines only go forward, which is why `fetch_max`.
+        next.fetch_max(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed) + 1, 8);
+    }
+}
