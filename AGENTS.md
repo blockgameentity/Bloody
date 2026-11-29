@@ -2,6 +2,9 @@
 
 Notes for anyone — human or agent — working in this repository.
 
+## Max 500-600 line cap, prefer 400.
+Depends on complexity but split up every .rs file if they are above a line cap. Use scripts/gate.sh for checking line cap and cargo check as the final gate, do not use it excessively.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system
