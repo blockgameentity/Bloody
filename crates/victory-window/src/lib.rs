@@ -1,5 +1,8 @@
 //! The window, and nothing else.
 //!
+//! [`progress`] is the one thing built on it: a small window whose title says
+//! what a long first-boot task is doing, for a desktop with no terminal.
+//!
 //! Decision 0006: the host window is `winit`'s, and `winit` is not allowed
 //! to have an opinion about graphics. Nothing here mentions Vulkan. A
 //! window's job is to exist, report its size and its close button, and hand
@@ -60,6 +63,8 @@ impl Handles {
         })
     }
 }
+
+pub mod progress;
 
 /// The event loop, with nothing of ours on top of it.
 pub use winit::event_loop::EventLoop;
