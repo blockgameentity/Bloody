@@ -1,0 +1,406 @@
+//! Pools, buffers and the recording lifecycle: allocate, begin, record,
+//! end, submit.
+//!
+//! A [`Pool`] borrows its device and a [`CommandBuffer`] borrows its pool,
+//! which is the whole safety story of allocation: Vulkan requires a pool to
+//! outlive the buffers allocated from it and a device to outlive both, and
+//! the borrow checker enforces that same three-level order here.
+//!
+//! Buffers are `PRIMARY` and `ONE_TIME_SUBMIT`: the backend records one
+//! buffer per frame and resubmits nothing, which is the shape the presenter
+//! already uses.
+
+use ash::vk;
+
+use crate::device::Device;
+
+/// One transition or one memory dependency, as a caller states it.
+///
+/// This is `vk::DependencyInfo` saying what moved: an image crossing from
+/// one layout to another, or a memory dependency with no image behind it.
+#[derive(Clone, Copy, Debug)]
+pub enum Barrier {
+    /// An image changing layout, with the stages and accesses on each side.
+    Image {
+        /// The image being transitioned.
+        image: vk::Image,
+        /// The layout it is in now (`UNDEFINED` means "contents may be
+        /// discarded", which is what a first use of a fresh image says).
+        from: vk::ImageLayout,
+        /// The layout it must be in before the following commands run.
+        to: vk::ImageLayout,
+        /// The stage that produced the work being waited for.
+        src: vk::PipelineStageFlags2,
+        /// The stage that must not start until the transition is visible.
+        dst: vk::PipelineStageFlags2,
+        /// What the source stage wrote.
+        src_access: vk::AccessFlags2,
+        /// What the destination stage is about to read or write.
+        dst_access: vk::AccessFlags2,
+    },
+    /// A memory dependency naming no image: `ALL_COMMANDS` on both sides,
+    /// the conservative reading of "these writes must be visible to those
+    /// reads".
+    Memory {
+        /// What the writes being made visible were.
+        src_access: vk::AccessFlags2,
+        /// What the reads or writes that must observe them are.
+        dst_access: vk::AccessFlags2,
+    },
+}
+
+impl Barrier {
+    /// The memory barrier this states, for the plain case.
+    fn memory(self) -> Option<vk::MemoryBarrier2<'static>> {
+        match self {
+            Barrier::Memory {
+                src_access,
+                dst_access,
+            } => Some(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access),
+            ),
+            Barrier::Image { .. } => None,
+        }
+    }
+
+    /// The image barrier this states, for the image case.
+    fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
+        match self {
+            Barrier::Image {
+                image,
+                from,
+                to,
+                src,
+                dst,
+                src_access,
+                dst_access,
+            } => Some(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src)
+                    .dst_stage_mask(dst)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(from)
+                    .new_layout(to)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(whole()),
+            ),
+            Barrier::Memory { .. } => None,
+        }
+    }
+
+    /// The image this barrier names, if it names one.
+    pub fn image(&self) -> Option<vk::Image> {
+        match self {
+            Barrier::Image { image, .. } => Some(*image),
+            Barrier::Memory { .. } => None,
+        }
+    }
+
+    /// The layouts this image crosses, if this is an image barrier.
+    pub fn layouts(&self) -> Option<(vk::ImageLayout, vk::ImageLayout)> {
+        match self {
+            Barrier::Image { from, to, .. } => Some((*from, *to)),
+            Barrier::Memory { .. } => None,
+        }
+    }
+
+    /// The two access masks, whichever kind of barrier this is.
+    pub fn access(&self) -> (vk::AccessFlags2, vk::AccessFlags2) {
+        match self {
+            Barrier::Image {
+                src_access,
+                dst_access,
+                ..
+            }
+            | Barrier::Memory {
+                src_access,
+                dst_access,
+            } => (*src_access, *dst_access),
+        }
+    }
+}
+
+/// The whole of a colour image: one layer, one level, colour aspect.
+///
+/// Colour is what these image barriers cover: the images they name are the
+/// render targets a frame writes.
+pub fn whole() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+
+/// A command pool on a device's one queue family.
+pub struct Pool<'a> {
+    device: &'a Device,
+    pool: vk::CommandPool,
+}
+
+impl<'a> Pool<'a> {
+    /// A pool on `device`'s one queue family, whose buffers can be reset.
+    pub fn new(device: &'a Device) -> Result<Pool<'a>, String> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(device.queue_family());
+        // SAFETY: the family index came from this device's adapter, and the
+        // pool is created before anything can allocate from it.
+        let pool = unsafe { device.device().create_command_pool(&info, None) }
+            .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
+        Ok(Pool { device, pool })
+    }
+
+    /// The raw handle, for a caller that must hand one to another layer.
+    pub fn raw(&self) -> vk::CommandPool {
+        self.pool
+    }
+
+    /// The device the pool belongs to.
+    pub fn device(&self) -> &'a Device {
+        self.device
+    }
+
+    /// One primary buffer, ready to be recorded.
+    pub fn buffer(&self) -> Result<CommandBuffer<'a>, String> {
+        // `buffers(1)` allocates exactly one or fails; the first is the one.
+        self.buffers(1)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "vkAllocateCommandBuffers returned nothing".to_owned())
+    }
+
+    /// `count` primary buffers, in the order Vulkan allocated them.
+    ///
+    /// A count of zero asks for nothing and answers an empty list, so a
+    /// swapchain with no images is not a failure at this level.
+    pub fn buffers(&self, count: u32) -> Result<Vec<CommandBuffer<'a>>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(count);
+        // SAFETY: the pool is alive, ours, and this thread is the only one
+        // allocating from it.
+        let buffers = unsafe { self.device.device().allocate_command_buffers(&info) }
+            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
+        Ok(buffers
+            .into_iter()
+            .map(|buffer| CommandBuffer {
+                device: self.device,
+                buffer,
+                recording: false,
+            })
+            .collect())
+    }
+}
+
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        // SAFETY: no buffer from this pool can outlive it — every
+        // `CommandBuffer` borrows it through `'a` — so nothing is pending.
+        unsafe { self.device.device().destroy_command_pool(self.pool, None) };
+    }
+}
+
+/// A command buffer, with every operation safe to call.
+///
+/// The handle is private: a caller reaching a bare `vk::CommandBuffer` could
+/// record into it behind this type's back.
+pub struct CommandBuffer<'a> {
+    /// The backend's device, not the raw one: `barrier` has to know whether
+    /// `synchronization2` was enabled, and that flag lives here.
+    device: &'a Device,
+    buffer: vk::CommandBuffer,
+    /// Whether `begin` has run and `end` has not: the only state Vulkan
+    /// accepts a recording command in.
+    recording: bool,
+}
+
+impl<'a> CommandBuffer<'a> {
+    /// The raw handle, for submission and for a layer that must hold one.
+    pub fn raw(&self) -> vk::CommandBuffer {
+        self.buffer
+    }
+
+    /// The device the buffer was allocated on.
+    pub fn device(&self) -> &'a ash::Device {
+        self.device.device()
+    }
+
+    /// Whether a recording is open right now.
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    /// Starts recording as a buffer submitted once and then dropped —
+    /// `ONE_TIME_SUBMIT`, which lets a driver move the contents into the
+    /// submission.
+    pub fn begin(&mut self) -> Result<(), String> {
+        let flags = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
+        let info = vk::CommandBufferBeginInfo::default().flags(flags);
+        // SAFETY: the buffer came from a live pool, was not recording (a
+        // second begin would be a lost `end`), and nothing else records
+        // into it.
+        unsafe { self.device.device().begin_command_buffer(self.buffer, &info) }
+            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
+        self.recording = true;
+        Ok(())
+    }
+
+    /// Finishes recording, making the buffer submittable.
+    pub fn end(&mut self) -> Result<(), String> {
+        // SAFETY: recording is open, so the buffer is in the state
+        // `vkEndCommandBuffer` requires.
+        unsafe { self.device.device().end_command_buffer(self.buffer) }
+            .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
+        self.recording = false;
+        Ok(())
+    }
+
+    /// Resets the buffer to its initial state, ready for `begin` again.
+    ///
+    /// The pool's `RESET_COMMAND_BUFFER` flag makes this legal. Resetting a
+    /// buffer the device may still be executing is the caller's mistake to
+    /// avoid: the fence it waits on is what proves it finished.
+    pub fn reset(&mut self) -> Result<(), String> {
+        // SAFETY: the pool allows individual resets, and the caller holds
+        // the only reference to this buffer.
+        unsafe {
+            self.device.device()
+            .reset_command_buffer(self.buffer, vk::CommandBufferResetFlags::empty())
+        }
+        .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
+        self.recording = false;
+        Ok(())
+    }
+}
+
+impl CommandBuffer<'_> {
+    /// Makes `barriers` take effect before the following commands run.
+    ///
+    /// All of them are one `vkCmdPipelineBarrier2`, in the order given, so a
+    /// caller can state a read-after-write and its reverse in one call.
+    pub fn barrier(&self, barriers: &[Barrier]) {
+        if barriers.is_empty() {
+            return;
+        }
+        // `vkCmdPipelineBarrier2` needs `synchronization2` enabled on the
+        // device. Calling it anyway is a null dispatch — a SIGSEGV — so this
+        // is a refusal with a reason rather than a crash.
+        if !self.device.extensions.synchronization2 {
+            tracing::warn!("a barrier was skipped: the device has no synchronization2");
+            return;
+        }
+        let memory: Vec<vk::MemoryBarrier2<'_>> =
+            barriers.iter().filter_map(|b| b.memory()).collect();
+        let images: Vec<vk::ImageMemoryBarrier2<'_>> =
+            barriers.iter().filter_map(|b| b.image_barrier()).collect();
+        let dependency = vk::DependencyInfo::default()
+            .memory_barriers(&memory)
+            .image_memory_barriers(&images);
+        // SAFETY: recording is open (every recording command of this type is
+        // reached between `begin` and `end`), and the slices outlive it.
+        unsafe {
+            self.device.device().cmd_pipeline_barrier2(self.buffer, &dependency);
+        }
+    }
+
+    /// Binds a pipeline for a bind point, with the layout its commands need.
+    ///
+    /// The two are taken together because every later `push_constants` and
+    /// `bind_descriptor_sets` needs the same layout, and a caller that kept
+    /// them separately paired would eventually pair the wrong ones.
+    ///
+    /// These are raw handles rather than a typed pipeline because this crate
+    /// has no pipeline module yet; when one lands this takes that type and
+    /// nothing else changes.
+    pub fn bind_pipeline(
+        &self,
+        bind_point: vk::PipelineBindPoint,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+    ) {
+        // `vkCmdBindPipeline` does not take the layout, but every later
+        // push constant and descriptor bind does; a null one here is a
+        // caller about to record a draw that names no constants.
+        if layout == vk::PipelineLayout::null() {
+            tracing::warn!(?bind_point, "pipeline bound without its layout");
+        }
+        // SAFETY: recording is open, and the pipeline was created on this
+        // device from a layout compatible with `layout`.
+        unsafe {
+            self.device.device()
+                .cmd_bind_pipeline(self.buffer, bind_point, pipeline)
+        };
+    }
+
+    /// Binds a graphics pipeline: `bind_pipeline` with the point fixed.
+    pub fn bind_graphics_pipeline(&self, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
+        self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline, layout);
+    }
+
+    /// Binds a compute pipeline: `bind_pipeline` with the point fixed.
+    pub fn bind_compute_pipeline(&self, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
+        self.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline, layout);
+    }
+
+    /// Writes `constants` into the layout's push constant range, as the
+    /// bytes Vulkan takes: the `u32`s a shader declares, not a packed buffer.
+    pub fn push_constants(
+        &self,
+        layout: vk::PipelineLayout,
+        stages: vk::ShaderStageFlags,
+        offset: u32,
+        constants: &[u32],
+    ) {
+        if constants.is_empty() {
+            return;
+        }
+        // SAFETY: recording is open; `cast_slice` only reinterprets the
+        // `u32`s as bytes, which are the same bytes in the same order.
+        unsafe {
+            self.device.device().cmd_push_constants(
+                self.buffer,
+                layout,
+                stages,
+                offset,
+                bytemuck::cast_slice(constants),
+            );
+        }
+    }
+
+    /// Binds descriptor sets starting at `first_set`.
+    pub fn bind_descriptor_sets(
+        &self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        first_set: u32,
+        sets: &[vk::DescriptorSet],
+    ) {
+        if sets.is_empty() {
+            return;
+        }
+        // SAFETY: recording is open; the sets came from a layout compatible
+        // with `layout`, which pairing them at bind time makes the caller's
+        // one obligation.
+        unsafe {
+            self.device.device().cmd_bind_descriptor_sets(
+                self.buffer,
+                bind_point,
+                layout,
+                first_set,
+                sets,
+                &[],
+            );
+        }
+    }
+}
