@@ -191,8 +191,6 @@ fn a_pool_allocates_buffers_or_skips_cleanly() {
     // itself, with no device call at all — so this test records only the memory
     // barrier, which names no handle.
     buffer.barrier(&[Barrier::Memory {
-        src: vk::PipelineStageFlags2::TOP_OF_PIPE,
-        dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         src_access: vk::AccessFlags2::empty(),
         dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
     }]);
