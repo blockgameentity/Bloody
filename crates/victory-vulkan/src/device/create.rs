@@ -215,11 +215,10 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         .application_version(1)
         .engine_name(c"victory")
         .engine_version(1)
-        // The pinned `ash` is generated from Vulkan 1.4.352 headers and the
-        // shell's loader is 1.4, so 1.4 is what the instance asks for. A
-        // device that offers less still works: the backend enables the
-        // features it finds and refuses only what it cannot do without.
-        .api_version(vk::make_api_version(0, 1, 4, 0));
+        // `min(loader, ash's headers)`, negotiated in one place: 1.4 on a
+        // machine whose loader has it, never more than the pinned `ash`
+        // (master, generated from the 1.4.352 headers) can name.
+        .api_version(crate::instance::requested_version());
     // Vulkan wants the extension names as a slice of raw pointers.
     let extensions: Vec<*const std::os::raw::c_char> =
         required.iter().map(|name| name.as_ptr()).collect();

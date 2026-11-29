@@ -29,6 +29,36 @@ pub fn available() -> bool {
     entry().is_ok()
 }
 
+/// The Vulkan version the instance asks for: what the loader offers, capped
+/// at what the pinned `ash` was generated from.
+///
+/// Vulkan defines "supported" as `min(loader, driver)`, and `ash` decides
+/// which core tables it resolves from the number an instance requested. A
+/// hardcoded floor therefore silently caps what we can reach — asking for
+/// 1.1 while enabling a `KHR` alias of a later-core entry point loads no
+/// pointer at all, which was a real crash — while a hardcoded ceiling fails
+/// `vkCreateInstance` outright on a machine whose loader is older
+/// (`VK_ERROR_INCOMPATIBLE_DRIVER`). So: negotiate, once, here.
+///
+/// The ceiling is `ash`'s own: this crate's `ash` is pinned to a master
+/// revision generated from the 1.4.352 headers, so 1.4 is the highest
+/// `vk::API_VERSION_*` it can name and the highest that means anything.
+/// A device older than 1.4 still runs: the features the backend needs are
+/// queried individually (`device/create.rs`), so what is *used* is gated by
+/// what the adapter reports, not by this number.
+pub fn requested_version() -> u32 {
+    let ceiling = vk::API_VERSION_1_4;
+    let Ok(entry) = entry() else {
+        return vk::API_VERSION_1_0;
+    };
+    // SAFETY: the loader is open, and `vkEnumerateInstanceVersion` allocates
+    // nothing and has no other precondition.
+    unsafe { entry.try_enumerate_instance_version() }
+        .ok()
+        .flatten()
+        .map_or(ceiling, |offered| offered.min(ceiling))
+}
+
 /// The adapters this machine has, or why the query failed. No device is
 /// created and nothing is allocated: an instance is made, the physical
 /// devices read, and the instance destroyed.
@@ -46,11 +76,7 @@ pub fn probe() -> Result<Vec<Info>, String> {
     // driver-side check below is what actually gates use.
     // SAFETY: the loader is open, and `vkEnumerateInstanceVersion` is a query
     // that allocates nothing and has no other precondition.
-    let offered = unsafe { entry.try_enumerate_instance_version() }
-        .ok()
-        .flatten()
-        .filter(|v| *v > vk::API_VERSION_1_1)
-        .unwrap_or(vk::API_VERSION_1_1);
+    let offered = requested_version();
     let app = vk::ApplicationInfo::default()
         .application_name(c"victory")
         .application_version(1)
