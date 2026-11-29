@@ -62,13 +62,20 @@ impl Tree {
     }
 
     fn run(&self) -> Precompile {
+        self.run_with(0)
+    }
+
+    /// `jobs` 0 means one per logical CPU, which is what the CLI does.
+    fn run_with(&self, jobs: usize) -> Precompile {
         let cache = Cache::open(self.dir.path().join("cache")).expect("a cache");
-        Precompile::new(
+        let mut run = Precompile::new(
             vec![self.dir.path().join("title")],
             cache,
             self.dir.path().join("cache/shaders/manifest"),
             Arc::new(Pass),
-        )
+        );
+        run.jobs = jobs;
+        run
     }
 
     /// Drops the manifest, which is what makes the next run a cold one.
@@ -122,6 +129,16 @@ fn warm_repeat(files: usize) {
     assert_eq!(stats.read_bytes, 0, "a repeat run opens no file");
     assert_eq!(stats.translated, 0, "a repeat run translates nothing");
     divan::black_box(stats);
+}
+
+/// The cold run on one thread, for the scaling claim: `cold` should be
+/// `jobs`-times faster than this on the translate half, and not faster than
+/// that on the walk, which is already parallel before it starts.
+#[divan::bench(args = [100, 1000])]
+fn cold_single_thread(files: usize) {
+    let tree = shared(files);
+    tree.forget();
+    divan::black_box(tree.run_with(1).run().expect("a serial cold run"));
 }
 
 /// One file touched out of a thousand: the incremental case a title update

@@ -84,7 +84,17 @@ pub struct Precompile {
     pub cache: Cache,
     pub manifest: PathBuf,
     pub translator: Arc<dyn Translator>,
-    /// Jobs. Zero means one per core.
+    /// Translation jobs. Zero means one per logical CPU.
+    ///
+    /// A first pre-compile is one independent translation per file, so this
+    /// is close to linear until the disk stops keeping up. Zero is the right
+    /// default; `--jobs N` is for a machine you are also using, and `1` is
+    /// what makes a run reproducible under a profiler.
+    ///
+    /// On a hybrid CPU `available_parallelism` counts the E-cores as threads
+    /// too, so the default there is every logical CPU — the workers claim
+    /// work from one counter, so an E-core finishing early simply takes the
+    /// next index and no scheduling is needed to keep them busy.
     pub jobs: usize,
     /// Whether a refusal stops the walk.
     pub fail_fast: bool,
@@ -149,7 +159,6 @@ impl Precompile {
             translated: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             read_bytes: AtomicU64::new(0),
-            records: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
             fail_fast: self.fail_fast,
         });
@@ -174,48 +183,72 @@ impl Precompile {
         // What the walk has decided, as it decides it: `done` is every file
         // whose answer is in, so the bar only ever moves forward.
         let done = AtomicUsize::new(0);
-        let mut last = std::time::Instant::now();
-        let mut report = |done: usize, force: bool| {
-            let Some(report) = self.report.as_ref() else {
-                return;
-            };
-            if !force && last.elapsed() < REPORT_EVERY {
-                return;
-            }
-            last = std::time::Instant::now();
-            report(Progress {
-                considered,
-                done,
-                cached: state.cached.load(Ordering::Relaxed),
-                translated: state.translated.load(Ordering::Relaxed),
-                refused: state.refused.load(Ordering::Relaxed),
-            });
+        let reporter = Reporter {
+            sink: self.report.as_deref(),
+            last: Mutex::new(std::time::Instant::now()),
         };
         // The bar exists before the first file opens: "0 of 412,880" is
         // already the answer to "is it doing anything".
-        report(0, true);
-        for (path, identity) in files {
-            if state.fail_fast && !state.failures.lock().is_empty() {
-                break;
-            }
-            state.one(&path, identity);
-            let so_far = done.fetch_add(1, Ordering::Relaxed) + 1;
-            report(so_far, false);
-        }
+        reporter.now(&state, considered, 0, true);
+        // Translation runs on `worker_count` threads over the file list. This
+        // is the half of a first pre-compile a pool helps most: one
+        // independent translation per file, and the process has the machine
+        // to itself while it runs. The walk that produced `files` is already
+        // parallel (`dua_core::walk_roots`); this is the other half.
+        // One pool per run, sized by `jobs`: a shared global pool would make
+        // `--jobs 1` impossible and would let two runs in one process fight.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count)
+            .thread_name(|i| format!("victory-translate-{i}"))
+            .build()
+            .map_err(|e| anyhow::anyhow!("could not start {worker_count} threads: {e}"))?;
+        // `rayon` rather than a hand-rolled pool: its work-stealing scheduler
+        // is what keeps a hybrid CPU busy, because a thread that runs out of
+        // work steals a chunk instead of idling — on a P/E machine the fast
+        // cores simply take more of the list, and nothing here has to know
+        // which core is which.
+        let index_of: Vec<usize> = (0..files.len()).collect();
+        let collected: Vec<(usize, Option<Entry>)> = pool.install(|| {
+            use rayon::prelude::*;
+            index_of
+                .par_iter()
+                .map(|&index| {
+                    // `fail_fast` means "hand out no more work": a file
+                    // already being translated is finished, because
+                    // abandoning it would leave a half-written record.
+                    if state.fail_fast && state.refused.load(Ordering::Relaxed) > 0 {
+                        return (index, None);
+                    }
+                    let (path, identity) = &files[index];
+                    let record = state.one(path, *identity);
+                    let decided = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    reporter.now(&state, considered, decided, false);
+                    (index, record)
+                })
+                .collect()
+        });
         // A last one, so a finished run always shows its final number.
-        report(done.load(Ordering::Relaxed), true);
-        // The walk above is `dua-core`'s; it is started here so the identity
-        // each directory read produced is what decides whether a file is opened.
-        let _ = worker_count;
+        reporter.now(&state, considered, done.load(Ordering::Relaxed), true);
+        // Back into file order. A parallel `collect` into a `Vec` preserves
+        // order already, but the sort stays so that it is a property of this
+        // code rather than of `rayon`'s collector.
+        let mut collected = collected;
+        collected.sort_by_key(|(index, _)| *index);
+        let mut records: Vec<(PathBuf, Entry)> = Vec::with_capacity(collected.len());
+        for (index, record) in collected {
+            let Some(entry) = record else {
+                continue;
+            };
+            // The index is the file's place in the list the walk produced, so
+            // a record can never be attributed to the wrong path.
+            if let Some((path, _)) = files.get(index) {
+                records.push((path.clone(), entry));
+            }
+        }
 
         let manifest = Manifest {
             key: Some(key),
-            files: state
-                .records
-                .lock()
-                .iter()
-                .cloned()
-                .collect(),
+            files: records.into_iter().collect(),
         };
         manifest.write(&self.manifest).context("writing the manifest")?;
 
@@ -299,20 +332,65 @@ struct State {
     translated: AtomicUsize,
     refused: AtomicUsize,
     read_bytes: AtomicU64,
-    records: Mutex<Vec<(PathBuf, Entry)>>,
     failures: Mutex<Vec<(PathBuf, String)>>,
     fail_fast: bool,
+}
+
+/// The rate limit on [`Progress`], shared by every worker.
+///
+/// One `Instant` behind a `Mutex` rather than an atomic: a report is at most
+/// once a second, so the lock is never contended, and "the last one was at"
+/// is a value, not a flag.
+struct Reporter<'r> {
+    sink: Option<&'r (dyn Fn(Progress) + Send + Sync)>,
+    last: Mutex<std::time::Instant>,
+}
+
+impl Reporter<'_> {
+    /// Reports the counters now, unless it did so less than [`REPORT_EVERY`]
+    /// ago and `force` is false.
+    ///
+    /// Called from every worker, so it locks to decide and unlocks before
+    /// calling out: the sink is the terminal bar (or the window's title) and
+    /// a worker must not hold a lock across it.
+    fn now(&self, state: &State, considered: usize, done: usize, force: bool) {
+        let Some(sink) = self.sink else {
+            return;
+        };
+        if !force {
+            // `parking_lot`: no poisoning to unwrap, which matters because a
+            // worker that panics mid-translation must not take the other
+            // workers' reporting down with it.
+            let mut last = self.last.lock();
+            if last.elapsed() < REPORT_EVERY {
+                return;
+            }
+            *last = std::time::Instant::now();
+        }
+        sink(Progress {
+            considered,
+            done,
+            cached: state.cached.load(Ordering::Relaxed),
+            translated: state.translated.load(Ordering::Relaxed),
+            refused: state.refused.load(Ordering::Relaxed),
+        });
+    }
 }
 
 impl State {
     /// One file: a `stat` when its record is current, a mapping and a
     /// translation when it is not.
-    fn one(&self, path: &Path, walked: Option<Identity>) {
+    /// Returns the record instead of storing it: this runs on every worker at
+    /// once, so the counters are atomic and the record list is built by the
+    /// caller in file order afterwards. `None` means the file produced no
+    /// record at all (it vanished, or could not be mapped), which is not a
+    /// refusal and is not length of work done.
+    fn one(&self, path: &Path, walked: Option<Identity>) -> Option<Entry> {
         // The traversal's own metadata when it has it, a `stat` when it does
         // not: a symlink is an entry without one on some platforms.
         let Some(identity) = walked.or_else(|| Identity::of(path)) else {
             tracing::debug!(path = %path.display(), "precompiler: a file vanished before it could be read");
-            return;
+            return None;
         };
         if self.resumed
             && let Some(entry) = self.previous.current(path, identity, self.key)
@@ -321,16 +399,13 @@ impl State {
             // Current, and the cache it names is still on disk: nothing is
             // opened and nothing is translated.
             self.cached.fetch_add(1, Ordering::Relaxed);
-            self.records
-                .lock()
-                .push((path.to_path_buf(), entry.clone()));
-            return;
+            return Some(entry.clone());
         }
         let bytes = match Mapped::open(path) {
             Ok(mapped) => mapped,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "precompiler: a file could not be mapped");
-                return;
+                return None;
             }
         };
         self.read_bytes
@@ -339,6 +414,8 @@ impl State {
         if entry.outcome.is_refused() {
             self.refused.fetch_add(1, Ordering::Relaxed);
             if let Outcome::Refused { reason } = &entry.outcome {
+                // A `Mutex` is the right tool here: refusals are rare and
+                // the list is read once, after the walk.
                 self.failures
                     .lock()
                     .push((path.to_path_buf(), reason.clone()));
@@ -346,7 +423,7 @@ impl State {
         } else {
             self.translated.fetch_add(1, Ordering::Relaxed);
         }
-        self.records.lock().push((path.to_path_buf(), entry));
+        Some(entry)
     }
 
     /// Splits one mapped file into containers, translates each, and stores
@@ -647,6 +724,50 @@ mod tests {
             "the translator is not asked again"
         );
         assert!((second.hit_rate() - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// The manifest must not depend on how many workers ran or in what order
+    /// they finished: a parallel run and a serial one have to produce the
+    /// same bytes, or a cache built on one machine misses on another and the
+    /// "second run does no work" rule silently breaks.
+    #[test]
+    fn a_parallel_run_writes_the_same_manifest_as_a_serial_one() {
+        let fixture = Fixture::new();
+        // The same cache directory for both runs, because the manifest records
+        // where each translation went: two different caches would differ for
+        // a reason that has nothing to do with worker order.
+        //
+        // The *whole* cache is removed between them, not just the manifest.
+        // Deleting only the manifest leaves the translations in the store, so
+        // the second run is a store hit with no entry path and its manifest
+        // differs from the first — which is a real difference, just not the
+        // one this test is about.
+        let cache_dir = fixture.dir.path().join("cache");
+        let manifest = cache_dir.join("shaders/manifest");
+        let run_with = |jobs: usize| {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            let cache = Cache::open(&cache_dir).expect("a cache");
+            let mut run = Precompile::new(
+                vec![fixture.dir.path().join("title")],
+                cache,
+                manifest.clone(),
+                Upper::new(1, b"v1"),
+            );
+            run.jobs = jobs;
+            let stats = run.run().expect("a run");
+            (stats, std::fs::read(&manifest).expect("the manifest"))
+        };
+
+        let (serial, serial_bytes) = run_with(1);
+        // Eight workers over four files: the pool is oversubscribed, so the
+        // records are finished out of order by design.
+        let (parallel, parallel_bytes) = run_with(8);
+        assert_eq!(parallel.considered, serial.considered);
+        assert_eq!(parallel.refused, serial.refused);
+        assert_eq!(
+            parallel_bytes, serial_bytes,
+            "records go into a sorted map, so the bytes do not depend on which worker finished first"
+        );
     }
 
     #[test]
