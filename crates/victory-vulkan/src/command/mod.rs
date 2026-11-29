@@ -11,9 +11,10 @@
 //! rather than recording ones:
 //!
 //! - [`CommandBuffer::begin_rendering`] is raw dynamic rendering
-//!   (`vkCmdBeginRendering`), so the device must have been created with
-//!   `VK_KHR_dynamic_rendering` (core in 1.3) enabled. The check belongs in
-//!   `device/create.rs`, next to the extension list it already records.
+//!   (`vkCmdBeginRendering`), so the device must have been created with the
+//!   feature enabled. `device/create.rs` queries it and refuses a device
+//!   without it (`Extensions::dynamic_rendering`), so reaching a recorder
+//!   means the call is defined.
 //! - [`CommandBuffer::barrier`] is `vkCmdPipelineBarrier2`, so the device
 //!   must have `VK_KHR_synchronization2` (core in 1.3). Synchronization 2 is
 //!   not a preference: the 64-bit stage and access masks are what let a

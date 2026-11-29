@@ -22,6 +22,7 @@ pub mod device;
 pub mod heap;
 pub mod instance;
 pub mod loader;
+pub mod pipeline;
 pub mod present;
 pub mod presenter;
 pub mod query;

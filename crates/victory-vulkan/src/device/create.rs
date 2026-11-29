@@ -32,6 +32,14 @@ pub struct Extensions {
     /// calling it without the feature enabled is undefined behaviour the
     /// driver turns into a SIGSEGV. This is the flag that says it is safe.
     pub synchronization2: bool,
+    /// `VkPhysicalDeviceVulkan12Features::dynamicRendering`.
+    ///
+    /// `vkCmdBeginRendering` is a 1.3 entry point: it resolves on every
+    /// device, and calling it without the feature enabled is undefined
+    /// behaviour rather than an error. [`crate::command`] and
+    /// [`crate::pipeline`] both create or record on that promise, so a
+    /// device without it is refused at creation.
+    pub dynamic_rendering: bool,
 }
 
 /// The features this adapter offers, queried once.
@@ -40,20 +48,28 @@ pub struct Extensions {
 /// resolved for it unusable; asking here is what keeps the backend from calling
 /// `vkCmdPipelineBarrier2` on a device that never enabled `synchronization2` —
 /// which is a SIGSEGV, not an error.
-fn available_features(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-) -> vk::PhysicalDeviceVulkan13Features<'_> {
-    let mut offered = vk::PhysicalDeviceVulkan13Features::default();
+/// The core features the backend cannot work without, which live in
+/// different feature structs: dynamic rendering is Vulkan 1.2's and
+/// synchronization 2 is 1.3's.
+struct Offered {
+    dynamic_rendering: bool,
+    synchronization2: bool,
+}
+
+fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
+    let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     // `ash` master has no `push_next`: the chain is a raw `p_next`.
-    query.p_next = std::ptr::from_mut(&mut offered).cast::<std::ffi::c_void>();
+    query.p_next = std::ptr::from_mut(&mut thirteen).cast::<std::ffi::c_void>();
     // SAFETY: a physical device the caller's instance listed, and the query
     // structs are locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
-    let mut out = vk::PhysicalDeviceVulkan13Features::default();
-    out.synchronization2 = offered.synchronization2;
-    out
+    Offered {
+        // Dynamic rendering was promoted in 1.3, so the 1.3 struct carries
+        // it; a 1.2 adapter reports the same bit through the KHR struct.
+        dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
+        synchronization2: thirteen.synchronization2 == vk::TRUE,
+    }
 }
 
 fn available_extensions(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Vec<String> {
@@ -199,7 +215,11 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         .application_version(1)
         .engine_name(c"victory")
         .engine_version(1)
-        .api_version(vk::make_api_version(0, 1, 2, 0));
+        // The pinned `ash` is generated from Vulkan 1.4.352 headers and the
+        // shell's loader is 1.4, so 1.4 is what the instance asks for. A
+        // device that offers less still works: the backend enables the
+        // features it finds and refuses only what it cannot do without.
+        .api_version(vk::make_api_version(0, 1, 4, 0));
     // Vulkan wants the extension names as a slice of raw pointers.
     let extensions: Vec<*const std::os::raw::c_char> =
         required.iter().map(|name| name.as_ptr()).collect();
@@ -369,6 +389,7 @@ fn open(
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
 
+    let offered = available_features(instance, chosen.physical);
     let mut features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
     if enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME) {
         features = features.buffer_device_address(true);
@@ -378,28 +399,38 @@ fn open(
     // validation message. The recording layer uses it (`CommandBuffer::barrier`),
     // so the feature has to be on whenever the adapter offers it; without it the
     // backend has to know, and `Extensions::synchronization2` is how it does.
+    let has_sync2 = offered.synchronization2;
     let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default();
-    let has_sync2 = available_features(instance, chosen.physical).synchronization2 == vk::TRUE;
     if has_sync2 {
         sync2 = sync2.synchronization2(true);
+    }
+    // Dynamic rendering is not optional: `vkCmdBeginRendering` is what the
+    // recording layer calls and what `crate::pipeline` creates against.
+    // Asking for the feature here is what makes those calls defined.
+    let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default();
+    if offered.dynamic_rendering {
+        dynamic = dynamic.dynamic_rendering(true);
     }
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs);
-    if features.buffer_device_address == vk::TRUE && has_sync2 {
-        // A p_next chain: the two feature structs live as locals, each one's
-        // `p_next` points at the next, and the head goes on the create info.
-        // Order does not matter to Vulkan; the chain has to be acyclic, which
-        // it is because each `p_next` is written once.
-        // `from_mut` where the field is written through, `from_ref` where it
-        // is only read: `p_next` on each struct is the mutable half.
-        sync2.p_next = std::ptr::from_mut(&mut features).cast::<std::ffi::c_void>();
-        create_info.p_next = std::ptr::from_mut(&mut sync2).cast::<std::ffi::c_void>();
-    } else if features.buffer_device_address == vk::TRUE {
-        create_info.p_next = std::ptr::from_ref(&features).cast::<std::ffi::c_void>();
-    } else if has_sync2 {
-        create_info.p_next = std::ptr::from_ref(&sync2).cast::<std::ffi::c_void>();
+    // The `p_next` chain, built from the tail forward: each node's `p_next`
+    // is written once, so it is acyclic, and every struct is a local of this
+    // function that outlives the `vkCreateDevice` call below.
+    let mut chain: *mut std::ffi::c_void = std::ptr::null_mut();
+    if offered.dynamic_rendering {
+        dynamic.p_next = chain;
+        chain = std::ptr::from_mut(&mut dynamic).cast::<std::ffi::c_void>();
     }
+    if has_sync2 {
+        sync2.p_next = chain;
+        chain = std::ptr::from_mut(&mut sync2).cast::<std::ffi::c_void>();
+    }
+    if features.buffer_device_address == vk::TRUE {
+        features.p_next = chain;
+        chain = std::ptr::from_mut(&mut features).cast::<std::ffi::c_void>();
+    }
+    create_info.p_next = chain;
 
     // SAFETY: `create_info` names one family that exists on this adapter, a
     // priority list and an extension-name list that outlive the call, and a
@@ -412,6 +443,7 @@ fn open(
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
+        dynamic_rendering: offered.dynamic_rendering,
     };
     if !extensions.swapchain {
         // A device that cannot present is not one this backend can use; say
@@ -419,6 +451,13 @@ fn open(
         // SAFETY: the device was created above and nothing else holds it.
         unsafe { device.destroy_device(None) };
         return Err("the adapter does not offer VK_KHR_swapchain".to_owned());
+    }
+    if !extensions.dynamic_rendering {
+        // `vkCmdBeginRendering` with the feature off is undefined behaviour
+        // rather than an error, so such a device cannot be handed on.
+        // SAFETY: the device was created above and nothing else holds it.
+        unsafe { device.destroy_device(None) };
+        return Err("the adapter does not offer dynamic rendering (Vulkan 1.3)".to_owned());
     }
     // The two extension bits decide whether a heap can carry an address and
     // whether a descriptor heap can live in a buffer, so which way they went

@@ -7,11 +7,10 @@
 //! titles want: their targets change per pass and a compatibility-correct
 //! `VkRenderPass` per permutation is API bookkeeping with no upside.
 //!
-//! Dynamic rendering is the caller's contract at device creation:
-//! `VK_KHR_dynamic_rendering` (core in 1.3) must have been enabled when the
-//! device was made, and that check lives in `device/create.rs` beside the
-//! other extensions. Recording it here without the extension is undefined
-//! behaviour on the driver, not an error this layer can catch.
+//! Dynamic rendering is a device-creation contract: the feature must have
+//! been enabled when the device was made. `device/create.rs` asks for it and
+//! refuses a device that lacks it (`Extensions::dynamic_rendering`), so this
+//! layer never records an undefined call.
 
 use ash::vk;
 
