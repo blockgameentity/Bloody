@@ -19,6 +19,7 @@
 pub mod command;
 pub mod descriptor;
 pub mod device;
+pub mod footprint;
 pub mod heap;
 pub mod image;
 pub mod instance;

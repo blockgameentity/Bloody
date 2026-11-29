@@ -36,49 +36,12 @@ use crate::resource::Class;
 /// 8 bytes for 4x4 texels, and an image whose dimensions are not a multiple
 /// of four still needs a whole block on each edge.
 pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
-    let (block_x, block_y, bytes_per_block) = match format {
-        vk::Format::BC1_RGBA_UNORM_BLOCK
-        | vk::Format::BC1_RGBA_SRGB_BLOCK
-        | vk::Format::BC4_UNORM_BLOCK
-        | vk::Format::BC4_SNORM_BLOCK => (4, 4, 8),
-        vk::Format::BC2_UNORM_BLOCK
-        | vk::Format::BC2_SRGB_BLOCK
-        | vk::Format::BC3_UNORM_BLOCK
-        | vk::Format::BC3_SRGB_BLOCK
-        | vk::Format::BC5_UNORM_BLOCK
-        | vk::Format::BC5_SNORM_BLOCK
-        | vk::Format::BC6H_UFLOAT_BLOCK
-        | vk::Format::BC6H_SFLOAT_BLOCK
-        | vk::Format::BC7_UNORM_BLOCK
-        | vk::Format::BC7_SRGB_BLOCK => (4, 4, 16),
-        vk::Format::R8G8B8A8_UNORM
-        | vk::Format::R8G8B8A8_SRGB
-        | vk::Format::B8G8R8A8_UNORM
-        | vk::Format::B8G8R8A8_SRGB
-        | vk::Format::R32_SFLOAT
-        | vk::Format::R16G16B16A16_SFLOAT
-        | vk::Format::R32G32B32A32_SFLOAT => single_texel(format),
-        _ => return None,
-    };
+    // One table, in [`crate::footprint`]: a second copy of the block
+    // geometry is a second place to be wrong about a compressed format.
+    let (block_x, block_y, bytes_per_block) = crate::footprint::block_size(format)?;
     let blocks_x = width.div_ceil(block_x) as u64;
     let blocks_y = height.div_ceil(block_y) as u64;
     Some(blocks_x * blocks_y * bytes_per_block)
-}
-
-/// The single-texel formats: one block is one texel.
-fn single_texel(format: vk::Format) -> (u32, u32, u64) {
-    let bytes = match format {
-        vk::Format::R8G8B8A8_UNORM
-        | vk::Format::R8G8B8A8_SRGB
-        | vk::Format::B8G8R8A8_UNORM
-        | vk::Format::B8G8R8A8_SRGB
-        | vk::Format::R32_SFLOAT => 4,
-        vk::Format::R16G16B16A16_SFLOAT => 8,
-        vk::Format::R32G32B32A32_SFLOAT => 16,
-        // Unreachable: the caller only names formats from the match above.
-        _ => 4,
-    };
-    (1, 1, bytes)
 }
 
 /// The `VkBufferImageCopy` for a tightly packed image of `format`.
