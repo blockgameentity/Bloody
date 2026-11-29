@@ -15,14 +15,16 @@
                                          victory-hle ── host Windows (shared APIs)
                                             │ D3D12.X
                                             ▼
-                                         victory-gpu ─► host D3D12
+                                         victory-gpu ─► victory-vulkan
                                             │ shaders at pipeline creation
                                             ▼
-                                         victory-shader ◄─► cache_dir
+                                         victory-shader ─► victory-spirv-emit
 ```
 
 Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
+passes, wherever it loaded them from (executable, archive, memory). The one
+host binary a shader becomes is SPIR-V: there is no DXIL emitter and no host
+D3D12 anywhere in the pipeline.
 Converting them ahead of time from files is only a warm-up.
 
 ## Crates
@@ -33,8 +35,12 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
+| `victory-gpu` | D3D12.X objects, command lists and GPU memory → Vulkan |
+| `victory-vulkan` | the host graphics API: instance, device, heaps, recording, swapchain |
+| `victory-shader` | Xbox shader containers → GFX10, IR and structure (no host binary) |
+| `victory-spirv` | a SPIR-V module builder and parser |
+| `victory-spirv-emit` | that IR → SPIR-V, the only host binary there is |
+| `victory-shaders` | the pre-compiler: translate ahead of time, cache the modules |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |

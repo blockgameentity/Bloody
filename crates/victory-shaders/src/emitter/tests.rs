@@ -61,9 +61,9 @@ fn every_keyed_switch_is_named_once() {
 #[test]
 fn the_cache_id_is_the_one_the_runtime_uses() {
     let emitter = Emitter::new();
-    // The runtime's shader cache names its converter `shader.dxil`; a different
-    // id here would write entries nothing ever reads.
-    assert_eq!(emitter.id(), "shader.dxil");
+    // The runtime's shader cache names its converter `shader.spirv`; a
+    // different id here would write entries nothing ever reads.
+    assert_eq!(emitter.id(), "shader.spirv");
     assert!(emitter.version() >= 1);
     assert_eq!(emitter.key(), Emitter::new().key(), "stable within a process");
 }

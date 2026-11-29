@@ -211,10 +211,10 @@ pub fn split(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
 
 impl Translator for Emitter {
     fn id(&self) -> &'static str {
-        // The same id the runtime's own cache uses for the DXIL translator, and
-        // deliberately so: one store, one name for "a console shader translated
-        // for this host".
-        "shader.dxil"
+        // The same id the runtime's own cache uses, and deliberately so: one
+        // store, one name for "a console shader translated for this host". The
+        // module is SPIR-V, and the name says which binary it holds.
+        "shader.spirv"
     }
 
     fn version(&self) -> u32 {

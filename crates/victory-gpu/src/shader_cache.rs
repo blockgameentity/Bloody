@@ -245,7 +245,7 @@ struct Translate<F> {
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        "shader.spirv"
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
