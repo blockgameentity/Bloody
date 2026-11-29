@@ -35,7 +35,7 @@ pub enum Status {
 /// `vkCreateSwapchainKHR` wants is the machine's, and is discovered here.
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
-    /// The `VkSurfaceKHR` SDL or the window layer created.
+    /// The `VkSurfaceKHR` created from the window's handles.
     pub handle: vk::SurfaceKHR,
     /// The window's client area, which the surface may outlive.
     pub width: u32,

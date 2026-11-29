@@ -122,8 +122,8 @@ impl Device {
         &self.instance
     }
 
-    /// The instance as a raw `VkInstance`, for a window layer that only
-    /// knows C handles (SDL makes the surface, and takes the number).
+    /// The instance as a raw `VkInstance`, for a caller that only knows C
+    /// handles and takes the number.
     pub fn instance_handle(&self) -> u64 {
         use ash::vk::Handle;
         self.instance.handle().as_raw()

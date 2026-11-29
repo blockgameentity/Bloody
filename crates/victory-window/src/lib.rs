@@ -1,0 +1,104 @@
+//! The window, and nothing else.
+//!
+//! Decision 0006: the host window is `winit`'s, and `winit` is not allowed
+//! to have an opinion about graphics. Nothing here mentions Vulkan. A
+//! window's job is to exist, report its size and its close button, and hand
+//! back the platform handles (`wl_display`/`wl_surface`, `xcb_connection`/
+//! `xcb_window`, `HWND`/`HINSTANCE`) as typed `raw-window-handle` values.
+//!
+//! Turning those into a `VkSurfaceKHR` is `victory-vulkan`'s
+//! [`victory_vulkan::surface`] — one call per platform, on the handles this
+//! crate produces — so the two halves can be built and tested apart: this
+//! crate's tests need no driver, and the driver's need no window.
+//!
+//! `winit` is built with `wayland-dlopen` and `x11-dlopen` (decision 0006),
+//! so a machine with neither library's development files still builds and
+//! tests this crate; opening a window there is what needs the library.
+//!
+//! The shape is `winit`'s own, deliberately unabstracted: an
+//! [`ApplicationHandler`] and a [`winit::event_loop::EventLoop`], because
+//! wrapping an event loop in our own traits buys nothing a caller cannot get
+//! by matching on `WindowEvent`. [`Window::open`] is the convenience for a
+//! caller that wants a window and has no events of its own to handle.
+
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+/// The handles a `VkSurfaceKHR` is created from, and the size it starts at.
+///
+/// Everything a host needs to make a surface is here, in a shape that does
+/// not name a graphics API.
+#[derive(Clone, Copy, Debug)]
+pub struct Handles {
+    /// The platform display: `wl_display`, `xcb_connection_t` or `HWND`.
+    pub display: RawDisplayHandle,
+    /// The platform window: `wl_surface`, `xcb_window_t` or `HWND`.
+    pub window: RawWindowHandle,
+    /// The size the surface should start at.
+    pub size: (u32, u32),
+}
+
+impl Handles {
+    /// The handles and size of `window`.
+    ///
+    /// A window winit has not mapped yet has no surface: it answers `Err`
+    /// rather than a null handle, so a caller can wait for the first
+    /// `Resized` event instead of creating a surface that dies.
+    pub fn of(window: &winit::window::Window) -> Result<Handles, String> {
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| format!("this window has no platform handle: {e}"))?
+            .as_raw();
+        let display_handle = window
+            .display_handle()
+            .map_err(|e| format!("this display has no platform handle: {e}"))?
+            .as_raw();
+        let size = window.inner_size();
+        Ok(Handles {
+            display: display_handle,
+            window: window_handle,
+            size: (size.width, size.height),
+        })
+    }
+}
+
+/// The event loop, with nothing of ours on top of it.
+pub use winit::event_loop::EventLoop;
+
+/// The traits an [`ApplicationHandler`](winit::application::ApplicationHandler)
+/// implementation needs, re-exported so a caller does not depend on `winit`.
+pub use winit::application::ApplicationHandler;
+
+/// The event loop's entry point: runs `handler` until the loop exits.
+pub fn run<H>(event_loop: EventLoop<()>, mut handler: H) -> Result<(), winit::error::EventLoopError>
+where
+    H: ApplicationHandler,
+{
+    event_loop.run_app(&mut handler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The re-exports are the point of the module: if they moved, a caller
+    /// that names only this crate stops building.
+    #[test]
+    fn the_loop_types_are_the_ones_a_caller_uses() {
+        fn takes_handler<T: ApplicationHandler>() {}
+        takes_handler::<Idle>();
+        let _ = EventLoop::<()>::with_user_event;
+    }
+
+    struct Idle;
+
+    impl ApplicationHandler for Idle {
+        fn resumed(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {}
+        fn window_event(
+            &mut self,
+            _event_loop: &winit::event_loop::ActiveEventLoop,
+            _id: winit::window::WindowId,
+            _event: winit::event::WindowEvent,
+        ) {
+        }
+    }
+}

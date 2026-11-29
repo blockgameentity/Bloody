@@ -38,7 +38,7 @@ feature or extension it relies on. "Planned module" is where the code goes.
 
 | D3D12.X | Vulkan | Note | Planned module |
 |---------|--------|------|----------------|
-| adapter, device (`device.rs`, `dxgi.rs`) | `VkInstance`, `VkPhysicalDevice`, `VkDevice` | instance extensions `VK_KHR_surface`, `VK_KHR_wayland_surface`/`_xlib_surface`/`_xcb_surface` (SDL3 already provides the surface, `linux.rs`); device features queried per adapter, not assumed | `vulkan/instance.rs`, `vulkan/device.rs` |
+| adapter, device (`device.rs`, `dxgi.rs`) | `VkInstance`, `VkPhysicalDevice`, `VkDevice` | instance extensions `VK_KHR_surface`, `VK_KHR_wayland_surface`/`_xlib_surface`/`_xcb_surface` (a `raw-window-handle` pair from `surface.rs`); device features queried per adapter, not assumed | `vulkan/instance.rs`, `vulkan/device.rs` |
 | command queue (`queue.rs`) | `VkQueue` + one `VkSemaphore` | timeline semaphore (`VK_KHR_timeline_semaphore`, core 1.2); the fence values the title submits and waits on are the semaphore's counter, so no per-submission event | `vulkan/queue.rs` |
 | command allocator, command list (`list.rs`) | `VkCommandPool`, `VkCommandBuffer` | the console list is a recording target, not a pipeline of its own: each reset of the allocator resets deallocated buffers; recording is immediate, as the title's writes arrive as calls (our lists keep their limits at zero, `lib.rs`) | `vulkan/list.rs` |
 | descriptor heap (`descriptor.rs`) | `VkDescriptorSet` or a descriptor buffer | `VK_EXT_descriptor_buffer`: the console heap is plain memory whose handles are addresses, and a descriptor buffer is exactly that addressable layout. Without it, a `VkDescriptorSet` per heap with `VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND` | `vulkan/descriptor.rs` |
@@ -141,7 +141,8 @@ order is the order in which a wrong assumption is cheapest to find.
    Exit: a probe run lists the host's adapters with feature support, and a
    test with no GPU skips cleanly.
 2. **Swapchain, present a cleared screen.** Files: `vulkan/{swapchain,present}.rs`,
-   `linux.rs` (SDL3 surface). Present a clear through a real swapchain and a
+   `surface.rs` (a `winit` window's handles). Present a clear through a real
+   swapchain and a
    timeline semaphore, no title involved. *(Done: `presenter.rs`, with binary
    semaphores and one fence; `backend::present_boot_frame` proves it at
    boot.)*

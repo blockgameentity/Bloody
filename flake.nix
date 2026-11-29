@@ -38,9 +38,6 @@
 
       has = pkgs: name: builtins.hasAttr name pkgs;
 
-      # SDL3 lives in exactly one of these two attribute names depending on nixpkgs.
-      sdl3 = pkgs: if has pkgs "SDL3" then pkgs.SDL3 else pkgs.sdl3;
-
       # Libraries the runtime opens at run time (dlopen or the loader's search path).
       runtimeLibs =
         pkgs:
@@ -59,9 +56,7 @@
           pkgs.wayland
           pkgs.libGL
           pkgs.libxcb
-        ]
-        ++ lib.optional (has pkgs "SDL3" || has pkgs "sdl3") (sdl3 pkgs);
-
+        ];
       # Shader and D3D-on-Vulkan tooling: `spirv-val`/`spirv-dis`/`spirv-as`
       # (victory-shader's emitted modules), `glslang`/`shaderc`, `vulkaninfo`
       # and the D3D12 translation libraries. Each name is checked first: not
@@ -209,11 +204,6 @@
 
       shellHookFor = pkgs: ''
         export LD_LIBRARY_PATH="${lib.makeLibraryPath (runtimeLibs pkgs)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        ${lib.optionalString (has pkgs "SDL3" || has pkgs "sdl3") ''
-          export SDL3="${sdl3 pkgs}/lib"
-          export VICTORY_SDL3="${sdl3 pkgs}/lib/libSDL3.so.0"
-        ''}
-
         # sccache cannot write into a store path, so its cache lives in the
         # user cache directory; mold is the linker every cargo invocation in
         # this shell uses. Neither reaches the sandboxed derivations.
@@ -223,7 +213,7 @@
         export RUSTFLAGS="-C link-arg=-fuse-ld=mold''${RUSTFLAGS:+ $RUSTFLAGS}"
 
         echo "VIctory dev shell - Rust $(rustc --version 2>/dev/null | cut -d' ' -f2), Linux runtime deps in LD_LIBRARY_PATH"
-        echo "  SDL3:            $SDL3 (also VICTORY_SDL3)"
+        echo "  window:          winit (dlopened: Wayland, X11)"
         echo "  VK_ICD_FILENAMES / VK_LAYER_PATH: left for you to set"
         echo "  (${nixpkgsHint pkgs})"
         echo "  build:           sccache (RUSTC_WRAPPER, cache in $SCCACHE_DIR), mold (-fuse-ld=mold)"

@@ -1,6 +1,6 @@
 # 0006 — `winit` for the window, not SDL3
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-29
 - Relates to: decision 0005 (`ash` over vulkano), `docs/vulkan-backend.md`.
 
@@ -40,10 +40,11 @@ which Vulkan revision or which surface extension is used.
 Use **`winit` 0.30** for the window and event loop, and **`ash-window`** for
 turning its `raw-window-handle` handles into a `VkSurfaceKHR`.
 
-- `winit` features: `wayland`, `x11`, `wayland-dlopen`, `x11-dlopen`. The
-  `-dlopen` pair is deliberate and matches `docs/linux.md`'s rule that host
-  libraries are opened at run time: the crate builds and its tests run on a
-  machine with no X11 or Wayland development files.
+- `winit` features: `wayland`, `x11`, `wayland-dlopen`, `x11-dl` — `dlopen`
+  is spelled `x11-dl` in winit's own manifest, not `x11-dlopen`. The pair is
+  deliberate and matches `docs/linux.md`'s rule that host libraries are
+  opened at run time: the crate builds and its tests run on a machine with
+  no X11 or Wayland development files.
 - `ash-window` 0.13, because it is maintained by the same project as `ash`
   and creates the four surfaces (`wayland`, `xlib`, `xcb`, `win32`) that
   hand-writing four `vkCreate*Surface*` calls would otherwise duplicate. It

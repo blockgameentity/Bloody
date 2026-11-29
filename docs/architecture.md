@@ -36,7 +36,8 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
 | `victory-gpu` | D3D12.X objects, command lists and GPU memory → Vulkan |
-| `victory-vulkan` | the host graphics API: instance, device, heaps, recording, swapchain |
+| `victory-vulkan` | the host graphics API: instance, device, heaps, pipelines, recording, swapchain, surfaces |
+| `victory-window` | the window and its event loop (`winit`), handed out as `raw-window-handle` values |
 | `victory-shader` | Xbox shader containers → GFX10, IR and structure (no host binary) |
 | `victory-spirv` | a SPIR-V module builder and parser |
 | `victory-spirv-emit` | that IR → SPIR-V, the only host binary there is |

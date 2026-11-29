@@ -84,10 +84,14 @@ title and the driver.
 - **Presentation.** A native Wayland toplevel's `wl_display`/`wl_surface`
   become the `VkSurfaceKHR`; `victory_vulkan::Presenter` owns the swapchain
   and rebuilds it when the window changes size.
-- **Window and input: SDL3** (`libSDL3.so.0`, run time, `VICTORY_SDL3`):
-  keyboard and gamepads with rumble, from one library already on most
-  desktops. One thread owns SDL; `victory_gpu::linux::{pad, keys, rumble}`
-  feed `gameinput`.
+- **Window: `winit`** (decision 0006). A Wayland toplevel where there is a
+  compositor and an X11 window where there is not, both with the library
+  `dlopen`ed, and `HWND` on Windows from the same code. `victory-window`
+  hands out `raw-window-handle` values; `victory_vulkan::surface` is the only
+  place a `vkCreate*SurfaceKHR` is called, one per platform.
+- **Input: `gilrs` and `device_query`** — gamepads with rumble, and a
+  keyboard and mouse that need no focused window, which is what an HLE needs
+  rather than a toolkit's event queue.
 - **Validation.** `VICTORY_SPIRV_VAL` names `spirv-val` (SPIRV-Tools) for
   `victory translate --validate`; on `PATH` it is found without a variable,
   and a machine without it validates nothing rather than failing.
@@ -133,7 +137,7 @@ Vulkan at all skips the device tests instead of failing them.
 | kernel32: handles, waits, sync objects and locks, threads, TLS/FLS, thread pool, time, system, process | done (`victory-hle/src/linux/handles.rs`, `kernel32_*.rs`; SuspendThread uses `SIGRTMIN+6`) |
 | Region table (`vm.rs`), kernel32 memory, heap, files at host level, text, locale | done: `kernel32_{memory,heap,file,io,path,text,locale}.rs`; overlapped I/O completes inside the call |
 | UCRT | every import the title and its DLLs take (`ucrt_*.rs`); C locale only |
-| GPU, window, input | device, command buffers, pipelines, window, pads and keyboard on Vulkan and SDL3; every vertex, pixel and mesh program of the title makes a pipeline; write watching |
+| GPU, window, input | device, command buffers, pipelines and the window on Vulkan and `winit`; pads and keyboard from `gilrs`/`device_query`; every vertex, pixel and mesh program of the title makes a pipeline; write watching |
 | Audio, network (offline), crypto, COM and the other host DLLs | done: every import of these DLLs resolves. Sound through PulseAudio/PipeWire (`libpulse-simple`, loaded at run time): the game's Spatial Audio stream (`mmdevapi.rs`) and Bink's XAudio2 (`xaudio2.rs`); loopback-only Winsock, WinHTTP that cannot connect, Media Foundation without sources, an empty registry |
 | xmem, virtual drives (`files`), persistent local storage | done: xmem on the region table (reservations inside the console's address limits, the physical pool, `alias` for the GPU's page mappings, `MEM_DECOMMIT` to unmap; no placeholders of ours, while the title's own take pages); `G:`/`T:`/storage drives rewritten to Linux folders, names found whatever their case; the title's own `msvcp140` reaches them through its imports |
 | `victory-hle` modules lifecycle, xsystem, apu, dstorage | done: suspend on SIGINT/SIGTERM/SIGHUP (the window's owner raises SIGTERM when the user closes it), relaunch waits on a pidfd, the device type over the empty registry; dstorage reads through the Linux file layer and writes into physical pages |
@@ -143,8 +147,8 @@ Vulkan at all skips the device tests instead of failing them.
 
 `flake.nix` provides the toolchain pinned in `rust-toolchain.toml` (1.98.1,
 `rustfmt` + `clippy`) through `rust-overlay`, the run-time libraries above on
-`LD_LIBRARY_PATH` (`SDL3`, `vulkan-loader`, `libxkbcommon`, ALSA, PulseAudio,
-OpenSSL, zlib, fontconfig/freetype, Wayland, X11/XCB, OpenGL), the shader and
+`LD_LIBRARY_PATH` (`vulkan-loader`, `libxkbcommon`, Wayland, X11/XCB, ALSA,
+PulseAudio, OpenSSL, zlib, fontconfig/freetype, OpenGL), the shader and
 D3D-on-Vulkan tools (`spirv-val`/`spirv-dis`/`spirv-as`, `glslang`,
 `shaderc`, `vulkaninfo`) and clang/lld for the fixtures. Every optional
 The shell is the build environment; the flake builds the binary with it:
@@ -172,8 +176,10 @@ skipped there (it shells out to `git ls-files`, and a store path has no
 repository); CI runs it on a checkout. Nothing in the check needs a GPU: the
 device tests skip on a machine with no Vulkan at all.
 
-The default shell sets `SDL3` and `VICTORY_SDL3` (the `libSDL3.so.0` path)
-and `LD_LIBRARY_PATH` (the libraries above). `VK_ICD_FILENAMES` and
+The default shell sets `LD_LIBRARY_PATH` (the libraries above). Nothing sets
+a window-library variable any more: `winit` is built with `wayland-dlopen`
+and `x11-dl`, so it opens whichever client library the session has.
+`VK_ICD_FILENAMES` and
 `VK_LAYER_PATH` are left to you; the shell only prints them. `cargo-xwin` is
 packaged in this nixpkgs and sits in the `windows-cross` shell; where it is
 not, that shell prints `cargo install cargo-xwin`.
