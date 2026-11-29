@@ -27,7 +27,10 @@ pub mod report;
 pub mod symbol;
 pub mod validate;
 
+pub mod shader;
+
 pub use driver::{Translation, translate};
+pub use shader::HostShader;
 pub use module::Module;
 pub use report::Report;
 

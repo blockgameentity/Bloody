@@ -136,7 +136,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
-    pub(crate) host: victory_shader::emit::HostShader,
+    pub(crate) host: victory_spirv_emit::HostShader,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.

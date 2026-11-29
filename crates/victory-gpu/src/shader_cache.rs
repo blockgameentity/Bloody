@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::binding::{StaticSampler, UserData};
+use victory_spirv_emit::HostShader;
 use victory_shader::binding::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -196,7 +197,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {
-            None => emit::translate(c),
+            None => victory_spirv_emit::translate(c).map(HostShader::from).map_err(|e| e.to_string()),
             Some(MeshLink::Pixel) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
@@ -332,8 +333,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
+    word(&mut out, s.spirv.len() as u32);
+    out.extend(&s.spirv);
     word(&mut out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
@@ -469,7 +470,7 @@ mod tests {
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
-            dxil: b"DXBC and the rest".to_vec(),
+            spirv: 0x0723_0203u32.to_le_bytes().to_vec(),
             user_data: vec![UserData {
                 index: 8,
                 slot: 1,
