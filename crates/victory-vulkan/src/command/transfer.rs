@@ -109,6 +109,77 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// Copies `from` into `to`, whole on both sides: `CopyTextureRegion`.
+    ///
+    /// The same box and the same subresource, with no scaling. Both images
+    /// must already be in `TRANSFER_SRC_OPTIMAL` and `TRANSFER_DST_OPTIMAL`:
+    /// the transitions are barriers the caller states, because only the
+    /// caller knows what the contents were.
+    pub fn copy_image(&self, from: vk::Image, to: vk::Image, extent: vk::Extent2D) {
+        self.copy_image_layers(from, to, extent, 0, 0);
+    }
+
+    /// Copies one layer, from `from_layer` of `from` to `to_layer` of `to`.
+    ///
+    /// A cubemap face or one slice of an array texture: what a console's
+    /// array copy with a layer index means. A mip level is the same call
+    /// with a different `mip_level`, stated as `copy_image_mip`.
+    pub fn copy_image_layers(
+        &self,
+        from: vk::Image,
+        to: vk::Image,
+        extent: vk::Extent2D,
+        from_layer: u32,
+        to_layer: u32,
+    ) {
+        self.copy_image_mip(from, to, extent, 0, from_layer, 0, to_layer);
+    }
+
+    /// Copies one mip and one layer, which is the whole of a `CopyTextureRegion`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_image_mip(
+        &self,
+        from: vk::Image,
+        to: vk::Image,
+        extent: vk::Extent2D,
+        from_mip: u32,
+        from_layer: u32,
+        to_mip: u32,
+        to_layer: u32,
+    ) {
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(from_mip)
+            .base_array_layer(from_layer)
+            .layer_count(1);
+        let target = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(to_mip)
+            .base_array_layer(to_layer)
+            .layer_count(1);
+        let copy = [vk::ImageCopy::default()
+            .src_subresource(layers)
+            .dst_subresource(target)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })];
+        // SAFETY: recording is open, both images were created by this device
+        // and are in their transfer layouts (the caller's obligation, stated
+        // above), and `copy` is a local that outlives the call.
+        unsafe {
+            self.device().cmd_copy_image(
+                self.raw(),
+                from,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                to,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            )
+        };
+    }
+
     /// Clears `image` to one colour, over its whole single-mip level.
     ///
     /// `layout` must be `TRANSFER_DST_OPTIMAL` or `GENERAL`; a clear is a
