@@ -14,6 +14,50 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// How far a run has got, reported as it goes.
+///
+/// [`Stats`] is what a finished run answers; this is the same counters
+/// while it runs, which is what a first boot has to show: a title's first
+/// pre-compile is minutes long, and a silent window for minutes reads as a
+/// hang. `done` counts files whose answer is already decided — translated,
+/// served from the manifest, or refused — so `done / considered` is real
+/// progress and never goes backwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Files the walk found, known before the first one is opened.
+    pub considered: usize,
+    /// Files whose answer is decided.
+    pub done: usize,
+    /// Files served from the manifest.
+    pub cached: usize,
+    /// Files translated this run.
+    pub translated: usize,
+    /// Files with at least one refusal.
+    pub refused: usize,
+}
+
+impl Progress {
+    /// The share of the walk that is decided, in `0.0..=1.0`.
+    ///
+    /// A walk that found nothing is finished, not stuck at zero.
+    pub fn fraction(&self) -> f64 {
+        if self.considered == 0 {
+            return 1.0;
+        }
+        (self.done as f64 / self.considered as f64).clamp(0.0, 1.0)
+    }
+
+    /// The bar a terminal shows: `width` cells, `#` for what is decided.
+    pub fn bar(&self, width: usize) -> String {
+        let filled = (self.fraction() * width as f64).round() as usize;
+        let filled = filled.min(width);
+        let mut bar = String::with_capacity(width);
+        bar.extend(std::iter::repeat_n('#', filled));
+        bar.extend(std::iter::repeat_n('.', width - filled));
+        bar
+    }
+}
+
 /// What a run did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {

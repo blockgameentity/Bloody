@@ -29,7 +29,13 @@ use parking_lot::Mutex;
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 
-use crate::manifest::{Entry, Identity, Key, Manifest, Outcome, Stats};
+use crate::manifest::{Entry, Identity, Key, Manifest, Outcome, Progress, Stats};
+
+/// How often a running walk reports [`Progress`]: often enough that a bar
+/// moves, rarely enough that the reporting costs nothing. A title's first
+/// pre-compile is minutes long; a bar that updates once a second is what
+/// tells a person it is working.
+pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What one file's contents become.
 ///
@@ -82,6 +88,13 @@ pub struct Precompile {
     pub jobs: usize,
     /// Whether a refusal stops the walk.
     pub fail_fast: bool,
+    /// Told how far the run has got, at most once per [`REPORT_EVERY`].
+    ///
+    /// `None` for a run nobody is waiting on (a test, a scripted batch);
+    /// a first boot sets it to a callback that draws a bar, or paints a
+    /// window. It is called from the walk's own thread, so it must be cheap
+    /// and must not block: the point is to prove the run is alive.
+    pub report: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 }
 
 impl Precompile {
@@ -100,6 +113,7 @@ impl Precompile {
             translator,
             jobs: 0,
             fail_fast: false,
+            report: None,
         }
     }
 
@@ -157,12 +171,39 @@ impl Precompile {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
             n => n.max(1),
         };
+        // What the walk has decided, as it decides it: `done` is every file
+        // whose answer is in, so the bar only ever moves forward.
+        let done = AtomicUsize::new(0);
+        let mut last = std::time::Instant::now();
+        let mut report = |done: usize, force: bool| {
+            let Some(report) = self.report.as_ref() else {
+                return;
+            };
+            if !force && last.elapsed() < REPORT_EVERY {
+                return;
+            }
+            last = std::time::Instant::now();
+            report(Progress {
+                considered,
+                done,
+                cached: state.cached.load(Ordering::Relaxed),
+                translated: state.translated.load(Ordering::Relaxed),
+                refused: state.refused.load(Ordering::Relaxed),
+            });
+        };
+        // The bar exists before the first file opens: "0 of 412,880" is
+        // already the answer to "is it doing anything".
+        report(0, true);
         for (path, identity) in files {
             if state.fail_fast && !state.failures.lock().is_empty() {
                 break;
             }
             state.one(&path, identity);
+            let so_far = done.fetch_add(1, Ordering::Relaxed) + 1;
+            report(so_far, false);
         }
+        // A last one, so a finished run always shows its final number.
+        report(done.load(Ordering::Relaxed), true);
         // The walk above is `dua-core`'s; it is started here so the identity
         // each directory read produced is what decides whether a file is opened.
         let _ = worker_count;
