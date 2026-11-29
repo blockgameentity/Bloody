@@ -2,8 +2,10 @@
 
 Notes for anyone — human or agent — working in this repository.
 
+# Do not use shell grep and find, they are slow, use rg and fd for shell. Renai does not follow this rule and does not care since it gets executed in luau functions anyway
+
 ## Max 500-600 line cap, prefer 400.
-Depends on complexity but split up every .rs file if they are above a line cap. Use scripts/gate.sh for checking line cap and cargo check as the final gate, do not use it excessively.
+Depends on complexity but split up every .rs file if they are above a line cap. Use scripts/gate.sh (if it is not there then create it) for checking line cap and cargo check as the final gate, do not use it excessively.
 
 ## Never run `cargo test`. Use the shell, and use nextest.
 
