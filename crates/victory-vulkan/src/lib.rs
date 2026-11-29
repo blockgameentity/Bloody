@@ -20,6 +20,7 @@ pub mod command;
 pub mod descriptor;
 pub mod device;
 pub mod heap;
+pub mod image;
 pub mod instance;
 pub mod loader;
 pub mod pipeline;
