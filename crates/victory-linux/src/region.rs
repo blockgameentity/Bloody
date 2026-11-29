@@ -1,0 +1,453 @@
+//! Windows virtual-memory semantics as pure bookkeeping: the table behind
+//! `VirtualAlloc`, `VirtualFree`, `VirtualProtect` and `VirtualQuery`.
+//!
+//! The syscalls belong to [`crate::sys`]; what is decided here is the part a
+//! title can observe — where a reservation may start, which pages are
+//! committed, what protection each one has, and how far a run of like pages
+//! extends — so it is testable on any host, `cfg`-free.
+//!
+//! * A reservation's base is a multiple of [`GRANULARITY`]; sizes and
+//!   sub-ranges are whole [`PAGE`]s.
+//! * `MEM_RESERVE` alone is address space only. A committed page reads zero.
+//! * `MEM_DECOMMIT` drops pages at once, and a later commit reads zero again.
+//! * `MEM_TOP_DOWN` places the new reservation as high as it fits.
+
+use bitvec::prelude::*;
+use parking_lot::RwLock;
+use slotmap::{SlotMap, new_key_type};
+
+/// `SYSTEM_INFO.dwPageSize`.
+pub const PAGE: u64 = 0x1000;
+/// `SYSTEM_INFO.dwAllocationGranularity`.
+pub const GRANULARITY: u64 = 0x1_0000;
+/// `GetLargePageMinimum`.
+pub const LARGE_PAGE: u64 = 0x20_0000;
+/// `lpMinimumApplicationAddress`.
+pub const LOWEST: u64 = 0x1_0000;
+/// `lpMaximumApplicationAddress`.
+pub const HIGHEST: u64 = 0x7FFF_FFFE_FFFF;
+
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_WRITECOPY: u32 = 0x08;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
+pub const PAGE_NOCACHE: u32 = 0x200;
+pub const PAGE_WRITECOMBINE: u32 = 0x400;
+
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_DECOMMIT: u32 = 0x4000;
+pub const MEM_RELEASE: u32 = 0x8000;
+pub const MEM_FREE: u32 = 0x1_0000;
+pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
+
+/// Why a call was refused. The names are the Windows errors it answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RegionError {
+    /// `ERROR_INVALID_PARAMETER`.
+    #[error("invalid parameter")]
+    InvalidParameter,
+    /// `ERROR_INVALID_ADDRESS`.
+    #[error("invalid address")]
+    InvalidAddress,
+    /// `ERROR_NOT_ENOUGH_MEMORY`.
+    #[error("not enough memory")]
+    NotEnoughMemory,
+}
+
+/// `MEMORY_BASIC_INFORMATION`, as title code reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BasicInformation {
+    pub base_address: u64,
+    pub allocation_base: u64,
+    pub allocation_protect: u32,
+    pub partition_id: u16,
+    pub region_size: u64,
+    /// `MEM_COMMIT`, `MEM_RESERVE` or `MEM_FREE`.
+    pub state: u32,
+    /// `PAGE_*`; [`PAGE_NOACCESS`] while reserved.
+    pub protect: u32,
+    /// `MEM_PRIVATE`, `MEM_MAPPED` or `MEM_IMAGE`; 0 when free.
+    pub kind: u32,
+}
+
+new_key_type! {
+    /// A reservation's handle, stable across the removals of its neighbours.
+    pub struct Region;
+}
+
+/// One reservation and the per-page state inside it.
+///
+/// The committed flags are a bitmap because a title reserves hundreds of
+/// megabytes at a time and only ever asks about a page: one bit per 4 KiB is
+/// 32 KiB per 128 MiB, against a byte per page.
+struct Reservation {
+    base: u64,
+    size: u64,
+    allocation_protect: u32,
+    kind: u32,
+    /// One bit per page: committed, or not.
+    committed: BitVec,
+    /// The protection of each page; meaningful only where `committed`.
+    protect: Vec<u32>,
+}
+
+impl Reservation {
+    fn contains(&self, address: u64) -> bool {
+        address >= self.base && address < self.base + self.size
+    }
+
+    fn end(&self) -> u64 {
+        self.base + self.size
+    }
+}
+
+/// Rounds `value` up to `to`; `None` on overflow.
+fn round_up(value: u64, to: u64) -> Option<u64> {
+    value.checked_add(to - 1).map(|v| v / to * to)
+}
+
+/// The reservations of one process, and the search for a free range.
+///
+/// `RwLock` from `parking_lot`, not `std`: this lock is taken on every
+/// `VirtualQuery`, and the console's titles query in tight loops.
+pub struct Table {
+    inner: RwLock<Inner>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Table {
+    /// The one table a process has, which is the model Windows itself uses.
+    ///
+    /// A title's `VirtualAlloc` and its `VirtualQuery` must agree about the
+    /// address space, so there is exactly one of these per process and the
+    /// syscall layer takes it rather than making its own.
+    pub fn process() -> &'static Table {
+        static PROCESS: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+        PROCESS.get_or_init(Table::new)
+    }
+}
+
+struct Inner {
+    reservations: SlotMap<Region, Reservation>,
+    /// The lowest address a new bottom-up reservation is tried at.
+    cursor: u64,
+}
+
+impl Table {
+    pub fn new() -> Table {
+        Table {
+            inner: RwLock::new(Inner {
+                reservations: SlotMap::with_key(),
+                cursor: LOWEST,
+            }),
+        }
+    }
+
+    /// Reserves `size` bytes of address space and answers its base.
+    ///
+    /// `size` is rounded up to [`GRANULARITY`]. With `top_down` the range is
+    /// placed as high as it fits, which is what `MEM_TOP_DOWN` asks for.
+    pub fn reserve(&self, size: u64, top_down: bool) -> Result<u64, RegionError> {
+        let size = round_up(size.max(PAGE), GRANULARITY).ok_or(RegionError::NotEnoughMemory)?;
+        let mut inner = self.inner.write();
+        let base = inner.place(size, top_down)?;
+        let pages = (size / PAGE) as usize;
+        inner.reservations.insert(Reservation {
+            base,
+            size,
+            allocation_protect: PAGE_NOACCESS,
+            kind: MEM_PRIVATE,
+            committed: bitvec![0; pages],
+            protect: vec![0; pages],
+        });
+        tracing::debug!(base, size, top_down, "reserved");
+        Ok(base)
+    }
+
+    /// Commits `size` bytes at `base` with `protect` (`VirtualAlloc`'s
+    /// `MEM_COMMIT`). Committing a page twice just changes its protection, as
+    /// on Windows.
+    pub fn commit(&self, base: u64, size: u64, protect: u32) -> Result<(), RegionError> {
+        self.for_pages(base, size, |reservation, first, last| {
+            for page in first..last {
+                reservation.committed.set(page, true);
+                reservation.protect[page] = protect;
+            }
+            Ok(())
+        })
+    }
+
+    /// Drops committed pages at once (`MEM_DECOMMIT`); a later commit reads
+    /// zero.
+    pub fn decommit(&self, base: u64, size: u64) -> Result<(), RegionError> {
+        self.for_pages(base, size, |reservation, first, last| {
+            for page in first..last {
+                reservation.committed.set(page, false);
+                reservation.protect[page] = 0;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets the protection of a committed range (`VirtualProtect`).
+    pub fn protect(&self, base: u64, size: u64, protect: u32) -> Result<(), RegionError> {
+        self.for_pages(base, size, |reservation, first, last| {
+            for page in first..last {
+                if !reservation.committed[page] {
+                    return Err(RegionError::InvalidAddress);
+                }
+                reservation.protect[page] = protect;
+            }
+            Ok(())
+        })
+    }
+
+    /// Releases a whole reservation (`MEM_RELEASE`), answering its size.
+    pub fn release(&self, base: u64) -> Result<u64, RegionError> {
+        let mut inner = self.inner.write();
+        let key = inner
+            .reservations
+            .iter()
+            .find(|(_, r)| r.base == base)
+            .map(|(key, _)| key)
+            .ok_or(RegionError::InvalidAddress)?;
+        let size = inner.reservations.remove(key).map_or(0, |r| r.size);
+        inner.cursor = inner.cursor.min(base);
+        tracing::debug!(base, size, "released");
+        Ok(size)
+    }
+
+    /// The run of like pages containing `address` (`VirtualQuery`), or `None`
+    /// when the table never handed that address out.
+    pub fn query(&self, address: u64) -> Option<BasicInformation> {
+        let inner = self.inner.read();
+        let (_, reservation) = inner.reservations.iter().find(|(_, r)| r.contains(address))?;
+        let page = ((address - reservation.base) / PAGE) as usize;
+        let state = if reservation.committed[page] {
+            MEM_COMMIT
+        } else {
+            MEM_RESERVE
+        };
+        let protect = reservation.protect[page];
+        let mut end = page + 1;
+        while end < reservation.protect.len()
+            && reservation.committed[end] == reservation.committed[page]
+            && reservation.protect[end] == protect
+        {
+            end += 1;
+        }
+        Some(BasicInformation {
+            base_address: reservation.base + page as u64 * PAGE,
+            allocation_base: reservation.base,
+            allocation_protect: reservation.allocation_protect,
+            partition_id: 0,
+            region_size: (end - page) as u64 * PAGE,
+            state,
+            protect: if state == MEM_COMMIT {
+                protect
+            } else {
+                PAGE_NOACCESS
+            },
+            kind: reservation.kind,
+        })
+    }
+
+    /// How many reservations stand, for a leak check at exit.
+    pub fn reservations(&self) -> usize {
+        self.inner.read().reservations.len()
+    }
+
+    /// Runs `f` over the pages of `base..base + size`, which must lie inside
+    /// one reservation and start at a page boundary.
+    fn for_pages(
+        &self,
+        base: u64,
+        size: u64,
+        f: impl FnOnce(&mut Reservation, usize, usize) -> Result<(), RegionError>,
+    ) -> Result<(), RegionError> {
+        if base % PAGE != 0 || size == 0 || size % PAGE != 0 {
+            return Err(RegionError::InvalidParameter);
+        }
+        let mut inner = self.inner.write();
+        let reservation = inner
+            .reservations
+            .values_mut()
+            .find(|r| r.contains(base))
+            .ok_or(RegionError::InvalidAddress)?;
+        let last_address = base.checked_add(size).ok_or(RegionError::InvalidParameter)?;
+        if last_address > reservation.end() {
+            return Err(RegionError::InvalidAddress);
+        }
+        let first = ((base - reservation.base) / PAGE) as usize;
+        let last = first + (size / PAGE) as usize;
+        f(reservation, first, last)
+    }
+}
+
+impl Inner {
+    /// The lowest (or highest) free, aligned range of `size` bytes.
+    fn place(&mut self, size: u64, top_down: bool) -> Result<u64, RegionError> {
+        let mut taken: Vec<(u64, u64)> = self
+            .reservations
+            .values()
+            .map(|r| (r.base, r.size))
+            .collect();
+        taken.sort_unstable();
+        let candidate = if top_down {
+            let mut end = HIGHEST / GRANULARITY * GRANULARITY;
+            let mut found = None;
+            for &(base, len) in taken.iter().rev() {
+                if let Some(start) = end.checked_sub(size)
+                    && start >= base + len
+                {
+                    found = Some(start);
+                    break;
+                }
+                end = base.min(end);
+            }
+            found.or_else(|| end.checked_sub(size).filter(|&start| start >= LOWEST))
+        } else {
+            let mut start = self.cursor.max(LOWEST);
+            let mut found = None;
+            for &(base, len) in taken.iter() {
+                if start.saturating_add(size) <= base {
+                    found = Some(start);
+                    break;
+                }
+                if base + len > start {
+                    start = round_up(base + len, GRANULARITY).ok_or(RegionError::NotEnoughMemory)?;
+                }
+            }
+            match found {
+                Some(start) => Some(start),
+                None => start.checked_add(size).filter(|&e| e <= HIGHEST).map(|_| start),
+            }
+        };
+        let base = candidate.ok_or(RegionError::NotEnoughMemory)?;
+        if !top_down {
+            self.cursor = base + size;
+        }
+        Ok(base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_is_granular_and_queryable() {
+        let table = Table::new();
+        let base = table.reserve(PAGE, false).expect("a page of address space");
+        assert_eq!(base % GRANULARITY, 0, "the base is granular");
+        let info = table.query(base).expect("the reservation it just made");
+        assert_eq!(info.state, MEM_RESERVE);
+        assert_eq!(info.protect, PAGE_NOACCESS);
+        assert_eq!(info.region_size, GRANULARITY, "rounded up to the granularity");
+        assert_eq!(info.allocation_base, base);
+        assert_eq!(info.kind, MEM_PRIVATE);
+    }
+
+    #[test]
+    fn commit_protects_and_decommit_reports_no_access_again() {
+        let table = Table::new();
+        let base = table.reserve(LARGE_PAGE, false).expect("2 MiB");
+        table.commit(base, 2 * PAGE, PAGE_READWRITE).expect("commit");
+        let info = table.query(base).expect("committed");
+        assert_eq!(info.state, MEM_COMMIT);
+        assert_eq!(info.protect, PAGE_READWRITE);
+        assert_eq!(info.region_size, 2 * PAGE, "the run stops at the uncommitted page");
+
+        table.protect(base, PAGE, PAGE_EXECUTE_READ).expect("protect");
+        assert_eq!(table.query(base).unwrap().protect, PAGE_EXECUTE_READ);
+        assert_eq!(table.query(base + PAGE).unwrap().protect, PAGE_READWRITE);
+
+        table.decommit(base, 2 * PAGE).expect("decommit");
+        assert_eq!(table.query(base + PAGE).unwrap().state, MEM_RESERVE);
+    }
+
+    #[test]
+    fn protecting_an_uncommitted_page_is_refused() {
+        let table = Table::new();
+        let base = table.reserve(GRANULARITY, false).expect("one page");
+        assert_eq!(
+            table.protect(base, PAGE, PAGE_READONLY),
+            Err(RegionError::InvalidAddress)
+        );
+        table.commit(base, GRANULARITY, PAGE_READWRITE).expect("all of it");
+        assert_eq!(
+            table.commit(base, GRANULARITY + PAGE, PAGE_READWRITE),
+            Err(RegionError::InvalidAddress)
+        );
+    }
+
+    #[test]
+    fn reservations_do_not_overlap_and_release_frees_the_range() {
+        let table = Table::new();
+        let a = table.reserve(2 * GRANULARITY, false).expect("two pages");
+        let b = table.reserve(GRANULARITY, false).expect("one page");
+        assert!(b >= a + 2 * GRANULARITY, "the second does not overlap the first");
+        assert_eq!(table.release(a).expect("released"), 2 * GRANULARITY);
+        assert_eq!(table.reservations(), 1);
+        let c = table.reserve(GRANULARITY, false).expect("the freed range is reused");
+        assert_eq!(c, a, "the lowest free range is taken again");
+    }
+
+    #[test]
+    fn top_down_lands_high_and_still_does_not_overlap() {
+        let table = Table::new();
+        let high = table.reserve(GRANULARITY, true).expect("from the top");
+        assert!(high > HIGHEST / 2, "a top-down reservation is high");
+        let next = table.reserve(GRANULARITY, true).expect("the next one down");
+        assert!(next < high, "the second lands below the first");
+        assert_eq!(high - next, GRANULARITY, "with nothing wasted between them");
+    }
+
+    #[test]
+    fn an_address_the_table_never_handed_out_is_unknown() {
+        let table = Table::new();
+        assert!(table.query(HIGHEST - PAGE).is_none());
+        let base = table.reserve(GRANULARITY, false).expect("one page");
+        assert!(table.query(base + GRANULARITY).is_none(), "past the end");
+    }
+
+    #[test]
+    fn a_guard_bit_is_kept_apart_from_the_access_bits() {
+        let table = Table::new();
+        let base = table.reserve(GRANULARITY, false).expect("one page");
+        table.commit(base, GRANULARITY, PAGE_READWRITE).expect("commit");
+        table
+            .protect(base, GRANULARITY, PAGE_READWRITE | PAGE_GUARD)
+            .expect("guard it");
+        let info = table.query(base).unwrap();
+        assert_eq!(info.protect & PAGE_GUARD, PAGE_GUARD);
+        assert_eq!(info.protect & !PAGE_GUARD, PAGE_READWRITE);
+    }
+
+    #[test]
+    fn a_bad_range_is_a_parameter_error() {
+        let table = Table::new();
+        let base = table.reserve(GRANULARITY, false).expect("one page");
+        assert_eq!(
+            table.commit(base + 1, PAGE, PAGE_READWRITE),
+            Err(RegionError::InvalidParameter),
+        );
+        assert_eq!(
+            table.commit(base, 0, PAGE_READWRITE),
+            Err(RegionError::InvalidParameter),
+        );
+    }
+}
