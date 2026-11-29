@@ -1,0 +1,280 @@
+//! The real translator: a console shader container to SPIR-V modules.
+//!
+//! This is the one place the pre-compiler meets the emitter. Everything the
+//! emitter's output depends on goes into [`Emitter::key`]:
+//!
+//! * the emitter crate's own version, so a build of it invalidates the cache;
+//! * every `VICTORY_*` switch the translator reads, by name and value, because
+//!   a run with `VICTORY_WAVE_WIDE=0` must not be served the translations an
+//!   earlier run cached with the switch unset;
+//! * whether this machine's adapter can do what some programs need, since that
+//!   decides the form of a program.
+//!
+//! # Correctness: an empty answer is never a failure
+//!
+//! Three things can happen to a container, and they are kept apart on purpose:
+//!
+//! | what it is | answer | recorded as |
+//! |---|---|---|
+//! | a shader that translates | the modules | `Translated` |
+//! | not a shader container at all | no modules | `Empty` |
+//! | a shader that does not translate | `Err` | `Refused` |
+//!
+//! Only the first two may answer `Ok(empty)`, and both are facts about the
+//! bytes rather than about us. Everything that is *our* failure — a malformed
+//! DXBC container, a missing `DXIL` part, an unreadable `XBCH` stream, an
+//! instruction with no SPIR-V form, a module `spirv-val` refuses — has to come
+//! back as `Err`, or "0 refusals" would be a number that measures nothing.
+//!
+//! The one deliberate exception is a file that is not a container: a title's
+//! data files pass through the same walk, and calling every one of them a
+//! refusal would drown the ones that matter.
+
+use std::path::Path;
+
+use victory_shader::dxbc::Container;
+use victory_shader::{FourCC, native_programs};
+use victory_spirv_emit::{Error, driver};
+
+use crate::walk::Translator;
+
+/// Every switch the translator reads, in the order it is hashed.
+///
+/// The list is deliberately explicit: a switch added to the emitter without
+/// being added here would serve stale translations, so the tests check that the
+/// list has no duplicates and that a value changes the key.
+const KEYED: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_LDS_LAST_RESORT",
+    "VICTORY_WAVE_WIDE_FALLBACK",
+    "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_MISS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_MESH_LINK",
+    "VICTORY_QUAD_DIVERGENT",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_DEFRAG",
+    "VICTORY_EARLY_DEPTH",
+];
+
+/// The console's shaders, translated to SPIR-V.
+pub struct Emitter {
+    /// The `VICTORY_*` values as this process sees them, hashed into the key.
+    key: [u8; 32],
+    /// Whether the adapter's capabilities were folded into the key.
+    adapter: Option<String>,
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Emitter {
+    /// An emitter whose key is the one this process's settings produce.
+    pub fn new() -> Emitter {
+        let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+        Emitter {
+            key: key_of(&vars, None),
+            adapter: None,
+        }
+    }
+
+    /// An emitter whose key also names the adapter it is translating for.
+    ///
+    /// Some programs take a different form depending on what the card can do,
+    /// so a cache built against one adapter must not be served to another.
+    pub fn for_adapter(adapter: &str) -> Emitter {
+        let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+        Emitter {
+            key: key_of(&vars, Some(adapter)),
+            adapter: Some(adapter.to_owned()),
+        }
+    }
+
+    /// The adapter this emitter was built for, if any.
+    pub fn adapter(&self) -> Option<&str> {
+        self.adapter.as_deref()
+    }
+}
+
+/// The key for a set of environment variables and an optional adapter.
+///
+/// Split out so a test can prove that a switch's value changes it without
+/// mutating the process's environment.
+pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<&str>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"victory-shaders emitter");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(&[0]);
+    for name in KEYED {
+        // Name and value both: an unset switch and a switch set to 0 are
+        // different translations, and only naming one of them loses that.
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        match vars.get(*name) {
+            Some(value) => hasher.update(value.as_bytes()),
+            None => hasher.update(b"-"),
+        };
+        hasher.update(&[0]);
+    }
+    hasher.update(adapter.unwrap_or("-").as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// The emitter's reason for a program it could not translate, in words a reader
+/// can act on: the instruction and its offset, or the validator's finding.
+fn reason(error: Error) -> String {
+    match error {
+        Error::Unsupported { offset, what } => format!("{what} at {offset:#x} has no SPIR-V form"),
+        Error::Invalid(why) => format!("spirv-val: {why}"),
+        Error::Shader(e) => e.to_string(),
+    }
+}
+
+/// Answers whether a DXBC header's total size is usable.
+fn total_size(header: &[u8]) -> Option<usize> {
+    let size = u32::from_le_bytes([header[0x18], header[0x19], header[0x1A], header[0x1B]]) as usize;
+    (size >= 0x20).then_some(size)
+}
+
+/// Every DXBC container in `bytes`, in order.
+///
+/// A container is `DXBC`, a header, and a part table, and the total size in the
+/// header says where the next one may start. A title's package files concatenate
+/// them, so this walks the concatenation rather than guessing at an index.
+///
+/// A file that does not start with `DXBC` holds no container: `Ok(empty)`.
+/// A file that **does** start with `DXBC` and then has a header we cannot
+/// follow is `Err` — that is a shader we failed to read, and calling it "no
+/// shader here" is exactly the silent failure this pre-compiler exists to
+/// prevent. The same goes for trailing bytes that claim a container and do not
+/// hold one.
+pub fn split(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if !bytes.starts_with(b"DXBC") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        if !rest.starts_with(b"DXBC") {
+            // Trailing bytes that are not a container: a package file may hold
+            // an index after its shaders, so this is not an error, but it ends
+            // the walk.
+            break;
+        }
+        if rest.len() < 0x20 {
+            // It said `DXBC` and then stopped: a header we cannot read.
+            return Err(format!(
+                "a DXBC container at {at:#x} is cut off after {} byte(s)",
+                rest.len()
+            ));
+        }
+        let size = total_size(rest)
+            .ok_or_else(|| format!("a DXBC container at {at:#x} states an impossible total size"))?;
+        if size > rest.len() {
+            return Err(format!(
+                "a DXBC container at {at:#x} states {size} bytes but only {} remain",
+                rest.len()
+            ));
+        }
+        out.push(&rest[..size]);
+        at += size;
+    }
+    Ok(out)
+}
+
+impl Translator for Emitter {
+    fn id(&self) -> &'static str {
+        // The same id the runtime's own cache uses for the DXIL translator, and
+        // deliberately so: one store, one name for "a console shader translated
+        // for this host".
+        "shader.dxil"
+    }
+
+    fn version(&self) -> u32 {
+        // The encoding version: bumped when the stored shape changes. The
+        // translator's own identity is in the key, not here.
+        3
+    }
+
+    fn key(&self) -> [u8; 32] {
+        self.key
+    }
+
+    fn split<'a>(&self, bytes: &'a [u8]) -> Result<Vec<&'a [u8]>, String> {
+        split(bytes)
+    }
+
+    fn translate(&self, path: &Path, container: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        // Not a container is the one `Ok(empty)`: a title's data files pass
+        // through this walk, and "no shader in this file" is a fact about the
+        // file. Everything below this line is a container, and everything that
+        // goes wrong with one is this translator's failure.
+        if !container.starts_with(b"DXBC") {
+            return Ok(Vec::new());
+        }
+        let parsed =
+            Container::parse(container).map_err(|e| format!("malformed container: {e}"))?;
+        let part = parsed
+            .parts
+            .iter()
+            .find(|part| part.fourcc == FourCC::DXIL)
+            .ok_or_else(|| "a container with no DXIL part".to_owned())?;
+        let programs = native_programs(part.data).map_err(|e| format!("native programs: {e}"))?;
+        if programs.is_empty() {
+            // A DXIL part with no XDAT: the PC layout, which holds no console
+            // program. Not a failure, and not a shader this translator can be
+            // asked for.
+            return Ok(Vec::new());
+        }
+        let total = programs.len();
+        let mut modules = Vec::with_capacity(total);
+        for (index, program) in programs.iter().enumerate() {
+            let translated = driver::translate_program(program).map_err(|e| {
+                format!(
+                    "program {}/{total} ({:?}): {}",
+                    index + 1,
+                    program.stage,
+                    reason(e)
+                )
+            })?;
+            modules.push(translated.spirv);
+        }
+        tracing::debug!(
+            path = %path.display(),
+            programs = modules.len(),
+            "shader container translated"
+        );
+        Ok(modules)
+    }
+}
+
+#[cfg(test)]
+#[path = "emitter/tests.rs"]
+mod tests;
