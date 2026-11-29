@@ -122,6 +122,22 @@ impl Drop for Surface {
     }
 }
 
+/// The instance extension a surface on this display needs.
+///
+/// A caller creating its instance has to name this extension in
+/// `vkCreateInstance`, or [`Surface::new`] cannot load the platform's
+/// `vkCreate*SurfaceKHR` at all. `None` for a platform this backend has no
+/// surface call for.
+pub fn extension_for(display: RawDisplayHandle) -> Option<&'static std::ffi::CStr> {
+    Some(match display {
+        RawDisplayHandle::Wayland(_) => vk::KHR_WAYLAND_SURFACE_NAME,
+        RawDisplayHandle::Xlib(_) => vk::KHR_XLIB_SURFACE_NAME,
+        RawDisplayHandle::Xcb(_) => vk::KHR_XCB_SURFACE_NAME,
+        RawDisplayHandle::Windows(_) => vk::KHR_WIN32_SURFACE_NAME,
+        _ => return None,
+    })
+}
+
 /// The name of the window system a display handle belongs to.
 fn platform_of_display(display: RawDisplayHandle) -> &'static str {
     match display {
