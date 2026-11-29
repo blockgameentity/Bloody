@@ -13,10 +13,19 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::keyed(converter.id(), converter.version(), input)
+    }
+
+    /// The key for a converter named by its id and version.
+    ///
+    /// Split out so a **reader** that has no converter in hand — the runtime
+    /// asking whether a translation is already stored — computes the same key
+    /// the writer did, from the same three things and nothing else.
+    pub fn keyed(id: &str, version: u32, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -44,6 +53,24 @@ impl Cache {
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// The entry for `key`, if it is there.
+    ///
+    /// This is the runtime's side of the store: the pre-compiler writes an
+    /// entry, a run asks for it by the same key, and a hit costs one read.
+    pub fn read(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        std::fs::read(self.path_for(key)).ok()
+    }
+
+    /// Whether an entry for `key` has been published.
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        self.path_for(key).is_file()
+    }
+
+    /// The cache's root, for a report.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -275,6 +302,26 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_reader_without_the_converter_finds_the_writer_s_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let written = cache.get_or_convert(&conv, b"abc").unwrap();
+        // The runtime's side: id, version and input, no converter object.
+        let key = CacheKey::keyed("test.upper", 1, b"abc");
+        assert_eq!(cache.path_for(&key), written, "the same entry");
+        assert_eq!(cache.read(&key).unwrap(), b"ABC");
+        assert!(cache.contains(&key));
+        // A different version is a different entry, which is what makes a
+        // changed converter miss rather than read a stale translation.
+        assert!(!cache.contains(&CacheKey::keyed("test.upper", 2, b"abc")));
+        assert!(cache.read(&CacheKey::keyed("test.upper", 1, b"abd")).is_none());
     }
 
     #[test]

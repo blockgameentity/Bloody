@@ -4,10 +4,16 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`tune`]: hardware detection and the gate that keeps a tune on the
+//!   hardware it was measured for.
+//! * [`publish`]: writing a derived file into a shared cache without two
+//!   copies of the runner truncating each other.
 
 pub mod config;
 pub mod logging;
 pub mod policy;
+pub mod publish;
+pub mod tune;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

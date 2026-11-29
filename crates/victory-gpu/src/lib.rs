@@ -1,3 +1,20 @@
+#![cfg(windows)]
+//! D3D12.X on host D3D12 — the Windows backend, and only that.
+//!
+//! The whole crate is `cfg(windows)`: it is the layer that records a title's
+//! D3D12.X command stream onto host D3D12, and there is no host D3D12 off
+//! Windows. On any other target this crate compiles to nothing, which is what
+//! lets the workspace build on Linux without a target-gated member list (Cargo
+//! has none) and without the 90 errors a half-ported D3D12 layer produces.
+//!
+//! **Vulkan is first.** The D3D12.X command stream itself (`descriptor`,
+//! `device`, `list`, `queue`, `resource`, `root`, `signature`, `pipeline`) is
+//! the console's model and stays; what goes away is *host D3D12* underneath it.
+//! The replacement is `victory-vulkan`, which takes the same stream and records
+//! it as Vulkan commands. So this crate is a reference for that port and the
+//! thing a Windows run uses meanwhile — not a second backend anyone has to
+//! maintain forever.
+//!
 //! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes

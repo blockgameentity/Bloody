@@ -1,3 +1,4 @@
+#![cfg(windows)]
 //! What command lists cost in the PC's memory: N allocators with a direct list
 //! each are made, then each records C small copies and runs, then each is reset,
 //! then all go. After each step: the process's private bytes and its
