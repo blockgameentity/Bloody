@@ -9,11 +9,13 @@
 pub mod binding;
 pub mod dxbc;
 pub mod dxil;
+pub mod emit;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod spill;
 pub use victory_spirv as spirv;
 pub mod structure;
 

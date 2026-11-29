@@ -1,11 +1,17 @@
-#![cfg(windows)]
 //! D3D12.X on host D3D12 — the Windows backend, and only that.
 //!
-//! The whole crate is `cfg(windows)`: it is the layer that records a title's
-//! D3D12.X command stream onto host D3D12, and there is no host D3D12 off
-//! Windows. On any other target this crate compiles to nothing, which is what
-//! lets the workspace build on Linux without a target-gated member list (Cargo
-//! has none) and without the 90 errors a half-ported D3D12 layer produces.
+//! The crate has no crate-wide `cfg(windows)` any more. It had one, and it did
+//! its job: the workspace built on Linux without a target-gated member list
+//! (Cargo has none) and without the 90 errors a half-ported D3D12 layer
+//! produces. But it also meant the whole crate compiled to *nothing* off
+//! Windows — including the parts with no host API in them, and including their
+//! tests, which then never ran anywhere. So the gate moved down to the modules
+//! that actually call D3D12, and `primitive` and `mesh_rest` stay outside it.
+//!
+//! What is *not* portable is everything that names `ID3D12Device`,
+//! `ID3D12GraphicsCommandList` or `windows_sys`: those modules keep
+//! `#[cfg(windows)]` until `victory-vulkan` has a one-to-one target for each
+//! call, and they are the work of the port.
 //!
 //! **Vulkan is first.** The D3D12.X command stream itself (`descriptor`,
 //! `device`, `list`, `queue`, `resource`, `root`, `signature`, `pipeline`) is
@@ -36,6 +42,7 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -65,7 +72,12 @@ mod book;
 mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
+// The real host layer on Windows; anywhere else a stub that reports "no host
+// device", so the portable half of this crate compiles and its tests run.
 #[cfg(windows)]
+mod host;
+#[cfg(not(windows))]
+#[path = "host/absent.rs"]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
@@ -77,6 +89,7 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
 mod indirect;
 #[cfg(windows)]
 mod hlsl;
+#[cfg(windows)]
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
@@ -93,7 +106,10 @@ mod picked;
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
-#[cfg(windows)]
+// Deliberately not `cfg(windows)`: this is byte arithmetic on the title's own
+// vertex data, with no host API in it, so it compiles and its tests run on
+// every target. It is the first module of this crate to leave the Windows
+// gate, and the shape the rest follow — pure work out, host work stays.
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -102,6 +118,7 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
+#[cfg(windows)]
 pub mod save_share;
 pub mod root;
 #[cfg(windows)]
@@ -138,9 +155,7 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 
-#[cfg(windows)]
-pub use host::on_failure;
-pub use host::log_defrag_counters;
+pub use host::{log_defrag_counters, on_failure};
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

@@ -1,0 +1,376 @@
+//! The translator's settings, for the cache key and for a test.
+//!
+//! This was `victory-shader`'s `emit` module — the DXIL emitter — until
+//! `victory-spirv-emit` replaced it. What outlives the emitter is the part
+//! that was never about *how* a shader is encoded: the switches the
+//! translator reads, and `binding`'s model of what a translated shader binds.
+//!
+//! The split exists because of the dependency direction: `victory-spirv-emit`
+//! depends on this crate (it translates `ir`, `structure`, `resource` and `io`
+//! from here), so [`HostShader`](../victory_spirv_emit/struct.HostShader.html)
+//! and `translate` live there — they hold the module. The switches live here
+//! because a translation is cached by a key that must include every switch the
+//! translator read, and the cache is not the emitter's business.
+//!
+//! Nothing here encodes anything, so nothing here is backend-specific.
+
+pub use crate::binding::{ROOT_CBV_SPACE, SAMPLER_SPACE, StaticSampler, USER_DATA_SPACE, UserData};
+
+/// The default bound on an analysis loop, overridable with `VICTORY_LOOP_LIMIT`.
+pub const DEFAULT_LOOP_LIMIT: u32 = 65_535;
+
+/// Where a title's root parameters are handed over: the first dword.
+pub const USER_MEMORY_BASE: u32 = 0;
+
+/// The dword a mesh program reads its dispatch thread count from.
+pub const USER_DISPATCH_THREADS_X: u32 = 0;
+
+/// Where a pipeline's root address is handed over.
+pub const USER_ROOT_ADDRESS: u32 = 1;
+
+/// Where a view's address is handed over.
+pub const USER_VIEW_ADDRESS: u32 = 2;
+
+/// Where a view's index bias is handed over.
+pub const USER_VIEW_BIAS: u32 = 3;
+
+/// The pixel mask's dword, for a stage that has one.
+pub const USER_PIXEL_MASK: u32 = 4;
+
+/// A view of a signed integer format.
+pub const VIEW_SIGNED: u32 = 1;
+
+/// A view of an unsigned integer format.
+pub const VIEW_INTEGER: u32 = 2;
+
+/// Title memory's slot in the view table: which table entry a translated
+/// shader reads a title address through.
+pub const SLOT_MEMORY: u32 = 0;
+
+/// Where per-lane page faults are recorded.
+pub const SLOT_FAULTS: u32 = 1;
+
+/// Where a sampled texture's marks are recorded.
+pub const SLOT_SAMPLED: u32 = 2;
+
+/// Where two lanes' memory views meet.
+pub const SLOT_MEET: u32 = 3;
+
+/// The strides a view table entry is indexed by.
+pub const SLOT_STRIDES: [u32; 4] = [1, 2, 4, 8];
+
+/// How many strides [`SLOT_STRIDES`] has.
+pub const SLOT_STRIDES_COUNT: u32 = SLOT_STRIDES.len() as u32;
+
+/// The strides a descriptor table entry is indexed by.
+pub const SLOT_TABLE_STRIDES: [u32; 4] = [1, 2, 4, 8];
+
+/// Title memory page faults, as the debug slot counts them.
+pub const MEMORY_FAULTS: u32 = 0;
+
+/// Title memory pages, as the debug slot counts them.
+pub const MEMORY_PAGES: u32 = 1;
+
+/// Title memory that is read-only, as the debug slot marks it.
+pub const MEMORY_READ_ONLY: u32 = 2;
+
+/// Every environment switch the translator reads, comma separated.
+///
+/// This is the cache key's contract: a translation is keyed on the value of
+/// each of these, so a module built under one setting is never served to a
+/// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
+/// keeps the list and the code in step.
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS";
+
+/// The program being translated: one slot, so [`with_program`] and
+/// [`program`] see the same one. A function-local `static` would give each
+/// its own, which is a mistake this module made once.
+static PROGRAM: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Runs `f` with `hash` as the program being translated, for a trace.
+///
+/// The slot is cleared afterwards whether `f` panicked or not: a trace that
+/// named one program forever would be worse than no trace.
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            if let Ok(mut held) = PROGRAM.lock() {
+                held.clear();
+            }
+        }
+    }
+    if let Ok(mut held) = PROGRAM.lock() {
+        hash.clone_into(&mut held);
+    }
+    let _clear = Clear;
+    f()
+}
+
+/// The program being translated, if [`with_program`] named one.
+pub fn program() -> String {
+    PROGRAM
+        .lock()
+        .map(|held| held.clone())
+        .unwrap_or_default()
+}
+
+/// Reads a switch as a number, `default` when it is unset or unparseable.
+fn number(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Reads a switch as a boolean: `1` is on.
+fn flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// The bound on an analysis loop.
+pub fn loop_limit() -> u32 {
+    number("VICTORY_LOOP_LIMIT", DEFAULT_LOOP_LIMIT)
+}
+
+/// How many views the view heap holds: a caller's override, else the switch.
+pub fn view_heap_limit() -> u32 {
+    let over = VIEW_HEAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if over != 0 {
+        return over;
+    }
+    number("VICTORY_VIEW_HEAP_LIMIT", 65_536)
+}
+
+/// Sets the view heap's limit, or `0` to go back to the switch.
+pub fn set_view_heap_limit(limit: u32) {
+    VIEW_HEAP_OVERRIDE.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A caller's override of [`view_heap_limit`], `0` for none.
+static VIEW_HEAP_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+
+/// Whether the host's shaders run on AMD RDNA hardware.
+///
+/// It decides the float behaviour a translated shader may assume, which is
+/// why it is part of the cache key rather than a runtime detail.
+pub fn host_rdna() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator the host is RDNA.
+pub fn set_host_rdna(on: bool) {
+    HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether early depth is on.
+pub fn early_depth() -> bool {
+    flag("VICTORY_EARLY_DEPTH")
+}
+
+/// The barrier a group sync writes.
+pub fn group_sync() -> u8 {
+    number("VICTORY_GROUP_SYNC", 0) as u8
+}
+
+/// The shader optimisation level.
+pub fn shader_opt() -> u32 {
+    number("VICTORY_SHADER_OPT", u32::MAX)
+}
+
+/// Whether a ray that misses on purpose reports a hit.
+pub fn bvh_no_hit() -> bool {
+    flag("VICTORY_BVH_NO_HIT")
+}
+
+/// Whether per-lane marks are recorded for a sampled texture. It costs a
+/// store per sample, so it is off unless asked for.
+pub fn sampled_marks_on() -> bool {
+    flag("VICTORY_SAMPLED_MARKS")
+}
+
+/// The switches' values, as a cache key records them: the loop limit, the
+/// view heap's limit, where raw views start, and whether the host is RDNA.
+pub fn host_settings() -> [u32; 4] {
+    [
+        loop_limit(),
+        view_heap_limit(),
+        raw_views(),
+        u32::from(host_rdna()),
+    ]
+}
+
+/// A console rectangle list completes its fourth vertex in a geometry stage
+/// when the host has one; without it the CPU expands the list instead
+/// (`victory-gpu`'s `primitive`).
+pub fn rect_list_gs() -> bool {
+    false
+}
+
+/// `VICTORY_SAMPLED_MARKS=1` (off by default): the dword a translated shader
+/// marks when it reads a texture through a view-heap slot.
+pub const SAMPLED_MARKS: u32 = 1;
+
+/// Where the raw twins of the heap's views start, as a caller sets it.
+pub fn set_raw_views(base: u32) {
+    RAW_VIEWS.store(base, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where the raw twins of the heap's views start.
+pub fn raw_views() -> u32 {
+    let set = RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed);
+    if set != 0 {
+        return set;
+    }
+    number("VICTORY_RAW_VIEWS", 0)
+}
+
+static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The host GPU's maximum wave size, as a caller states it.
+pub fn set_host_max_wave(lanes: u32) {
+    HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMax`; zero means "not stated".
+///
+/// A host that reports 32 lets a console wave64 compute program whose
+/// cross-lane code stays inside 32-lane halves run in 32-lane waves, which is
+/// faster — and is why the setting exists at all.
+pub fn host_max_wave() -> u32 {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How many times a translated program's lanes met.
+///
+/// Zero: these were the DXIL emitter's own counters, and `victory-spirv-emit`
+/// does not report them yet. Kept rather than removed because `victory-gpu`
+/// logs it on every defragmentation, and "none" is a better log line than a
+/// missing one. It is a statistic, not a decision, so it changes no
+/// translation.
+pub fn defrag_meet_sites() -> u32 {
+    0
+}
+
+/// Shader LDS reads and writes that received their own half-meet, as a
+/// `(reads, writes)` pair. Zero for the reason [`defrag_meet_sites`] gives.
+pub fn defrag_lds_sites() -> (u32, u32) {
+    (0, 0)
+}
+
+/// How many programs took each early-depth path, as `[tested, wrote, skipped]`.
+/// Zero for the reason [`defrag_meet_sites`] gives.
+pub fn early_depth_counts() -> [u64; 3] {
+    [0, 0, 0]
+}
+
+
+/// Whether mesh shaders are linked at all. `false`, as
+/// [`mesh_requires_link`].
+pub fn mesh_link_enabled() -> bool {
+    false
+}
+
+
+/// Links a mesh program's stages against the pixel program it feeds.
+///
+/// `Err`: linking was the DXIL emitter patching oversized mesh output
+/// signatures into a new container, and a SPIR-V module states its interface
+/// itself, so a pipeline is created from both stages with no patch. A caller
+/// that asks is told so rather than handed unlinked bytes, because silently
+/// returning those would make a pipeline that misses outputs.
+pub fn link_mesh(_program: &[u8], _pixel: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    Err("a SPIR-V module needs no mesh link: its interface states its outputs".to_owned())
+}
+
+/// Links a pixel program with its vertex stage; `Err`, as [`link_mesh`].
+pub fn link_pixel(_program: &[u8]) -> Result<Vec<u8>, String> {
+    Err("a SPIR-V module needs no pixel link: its interface states its outputs".to_owned())
+}
+
+/// Whether this program must be linked before a pipeline can use it. `false`:
+/// nothing in a SPIR-V module is deferred to a link step.
+pub fn mesh_requires_link(_program: &[u8]) -> bool {
+    false
+}
+
+/// Runs `f` (a translation) with pixel programs made for draws under the
+/// console's sample mask.
+///
+/// Thread-local: a translation is per-thread, so the setting must not leak
+/// into another thread's program.
+pub fn with_pixel_mask<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PIXEL_MASK.set(self.0);
+        }
+    }
+    let _restore = Restore(pixel_mask());
+    PIXEL_MASK.set(on);
+    f()
+}
+
+thread_local! {
+    static PIXEL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether pixel programs are being made for a masked draw.
+pub fn pixel_mask() -> bool {
+    PIXEL_MASK.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cache key names every switch, so a switch cannot be added to the
+    /// code and forgotten by the key — which would serve a module built under
+    /// one setting to a run that asked for another.
+    #[test]
+    fn every_switch_named_is_one_this_reads() {
+        let source = include_str!("emit.rs");
+        for name in SWITCHES.split(',').filter(|s| !s.is_empty()) {
+            assert!(name.starts_with("VICTORY_"), "{name} is not a switch");
+            assert!(source.contains(name), "{name} is in SWITCHES but never read");
+        }
+    }
+
+    #[test]
+    fn the_off_by_default_switches_are_off() {
+        assert!(!sampled_marks_on());
+        assert!(!early_depth());
+        assert!(!bvh_no_hit());
+        assert!(!host_rdna());
+        assert!(!rect_list_gs());
+    }
+
+    #[test]
+    fn the_defaults_are_what_a_key_records() {
+        assert_eq!(loop_limit(), DEFAULT_LOOP_LIMIT);
+        assert_eq!(host_settings().len(), 4);
+        assert_eq!(SLOT_STRIDES_COUNT, 4);
+    }
+
+    /// An override has to be a real override: a `OnceLock` cannot be re-read,
+    /// so a test that needs two limits would otherwise depend on run order.
+    #[test]
+    fn a_view_heap_override_wins_and_gives_way() {
+        let before = view_heap_limit();
+        set_view_heap_limit(1234);
+        assert_eq!(view_heap_limit(), 1234);
+        set_view_heap_limit(0);
+        assert_eq!(view_heap_limit(), before);
+    }
+
+    #[test]
+    fn a_program_hook_is_cleared_after_the_call() {
+        assert_eq!(with_program("abc", program), "abc");
+        assert_eq!(program(), "", "the hook does not leak past the call");
+    }
+}

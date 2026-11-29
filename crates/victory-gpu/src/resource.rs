@@ -760,12 +760,26 @@ pub(crate) fn casting_support() -> (bool, bool) {
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    // A stand-in target is typed.
-    (format != own && format != target_format(own)).then_some(own)
+    //
+    // On a target with no host copy there is no typeless resource to name a
+    // format for, so there is nothing to return: the caller asks for a typed
+    // view, which is what a Vulkan image is anyway.
+    // On a target with no host copy there is no typeless resource whose
+    // format would need naming, and every image is typed: `None`.
+    #[cfg(not(windows))]
+    {
+        let _ = this;
+        None
+    }
+    #[cfg(windows)]
+    {
+        let host = host_resource(this)?;
+        let own = pc_format(resource(this).desc.format);
+        // SAFETY: a live resource.
+        let format = unsafe { host.GetDesc() }.Format.0 as u32;
+        // A stand-in target is typed.
+        (format != own && format != target_format(own)).then_some(own)
+    }
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -2407,7 +2421,6 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 ///
 /// Unless that switch is set the line is [`line_for`] the budget instead.
-#[cfg(windows)]
 pub(crate) fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
@@ -2439,7 +2452,9 @@ fn face_headroom_bytes() -> u64 {
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it.
-#[cfg(windows)]
+// Not `cfg(windows)`: this is arithmetic on a budget, with no host API in it.
+// It was gated only because its neighbours were, and the budget it computes
+// decides how much texture a run may hold on any backend.
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
@@ -2456,7 +2471,6 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 /// while new textures waited (2026-11-26 16:52 run: "no room" at 9,526 to
 /// 9,881 MB weighed against 9,519 to 9,583); this gives about 290 MB of it
 /// to textures there, and keeps 90 % on cards of 7.5 GB or less.
-#[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
@@ -4543,7 +4557,11 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
-#[cfg(test)]
+// These exercise the *host* copy of a resource — `made_with_view`, the
+// `TARGET_TEXTURES` the host book keeps, `room_line`'s accounting — so they
+// are Windows tests. The portable half's tests are the ones in `primitive`,
+// `signature` and the rest, which run everywhere.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::object::slot;

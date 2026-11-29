@@ -59,6 +59,28 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// A view-heap descriptor whose byte address can be evaluated when the draw
+/// is bound, from a table base and a root constant.
+///
+/// The console lets a title index a descriptor table by a constant that is
+/// only known at draw time, so the address cannot be resolved when the shader
+/// is translated. A draw carries these and `victory-gpu` evaluates them per
+/// bind; the SPIR-V side receives the resolved address in the parameter block
+/// like any other root descriptor pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootIndexedView {
+    /// Which root table parameter the base comes from.
+    pub table_slot: u8,
+    /// Which root constant holds the index.
+    pub constant_slot: u8,
+    /// Which dword of that constant.
+    pub constant_dword: u32,
+    /// Added to the evaluated address before the shift.
+    pub byte_offset: u32,
+    /// The entry's stride, as a log2: the table is indexed in powers of two.
+    pub shift: u8,
+}
+
 /// A static sampler in D3D12 terms; the integers are the `D3D12_FILTER`,
 /// `D3D12_TEXTURE_ADDRESS_MODE`, `D3D12_COMPARISON_FUNC` and
 /// `D3D12_STATIC_BORDER_COLOR` values.
@@ -79,6 +101,21 @@ pub struct StaticSampler {
 impl Eq for StaticSampler {}
 
 impl StaticSampler {
+    /// The filter the host device supports.
+    ///
+    /// Anisotropic *point*-mip filtering is optional on a D3D12 device
+    /// (`D3D12_OPTIONS19`); a device without it keeps the linear-mip
+    /// approximation, which is the previous behaviour rather than a failure.
+    /// The comparison, min/max reduction bits and the LOD bounds are
+    /// unchanged — only the two anisotropic-point bits are swapped.
+    pub fn filter_for_host(&self, aniso_point_mip_supported: bool) -> u32 {
+        if !aniso_point_mip_supported && self.filter & !0x180 == 0x54 {
+            self.filter | 1
+        } else {
+            self.filter
+        }
+    }
+
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -92,7 +129,10 @@ impl StaticSampler {
             _ => 0,
         };
         let filter = if mag >= 2 || min >= 2 {
-            0x55 | reduction << 7
+            // `0x54` is anisotropic point filtering (the anisotropic bit,
+            // `0x40`, plus point mip); `filter_for_host` is what a device
+            // without `D3D12_OPTIONS19` turns into linear-mip.
+            0x54 | u32::from(mip == 2) | reduction << 7
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };

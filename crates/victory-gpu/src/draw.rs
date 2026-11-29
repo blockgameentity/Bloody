@@ -42,7 +42,7 @@ fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
     }
 }
 
-use victory_shader::resource::RootIndexedView;
+use victory_shader::binding::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
