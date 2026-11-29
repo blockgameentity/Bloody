@@ -16,7 +16,7 @@
 //! would otherwise keep to its 30 with a limiter of its own.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -63,8 +63,8 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+fn clock() -> parking_lot::MutexGuard<'static, Option<Clock>> {
+    CLOCK.lock()
 }
 
 /// `VICTORY_FRAME_INTERVAL_US=<n>`: frames begin every `n` microseconds
@@ -249,7 +249,7 @@ pub(crate) extern "system" fn wait(
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
 /// next to a long one (a 16/33 alternation shows as many of them).
 mod pace {
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use std::time::{Duration, Instant};
 
     /// Upper edges of the bands, in milliseconds (the last band is open).
@@ -278,7 +278,7 @@ mod pace {
             return;
         }
         let now = Instant::now();
-        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = STATS.lock();
         let s = stats.get_or_insert_with(|| Stats {
             since: now,
             last: None,

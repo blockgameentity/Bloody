@@ -142,8 +142,66 @@ impl Table {
 
 struct Inner {
     reservations: SlotMap<Region, Reservation>,
+    /// The reservations by base, ascending: the search structure for
+    /// `VirtualQuery`.
+    ///
+    /// Without it every query is a linear scan of the slot map, and a title
+    /// that stands up hundreds of reservations queries in a loop — the scan is
+    /// the whole cost of a `VirtualQuery`, and it grows with the title's own
+    /// allocations. Ordered by base it is a binary search, so the cost of a
+    /// query stops depending on how much the title has reserved.
+    by_base: Vec<(u64, Region)>,
     /// The lowest address a new bottom-up reservation is tried at.
     cursor: u64,
+}
+
+impl Inner {
+    /// The reservation containing `address`.
+    ///
+    /// Reservations never overlap, so their bases are a total order: the one
+    /// candidate is the last base that is `<= address`, and the answer is
+    /// that reservation or nothing at all.
+    fn find(&self, address: u64) -> Option<&Reservation> {
+        let key = self.find_key(address)?;
+        self.reservations.get(key)
+    }
+
+    /// The key of the reservation containing `address`, for the callers that
+    /// need it mutable.
+    fn find_key(&self, address: u64) -> Option<Region> {
+        let at = self
+            .by_base
+            .partition_point(|(base, _)| *base <= address)
+            .checked_sub(1)?;
+        let (_, key) = self.by_base[at];
+        self.reservations
+            .get(key)
+            .filter(|r| r.contains(address))
+            .map(|_| key)
+    }
+
+    /// Puts a new reservation in both the map and the index.
+    fn insert_reservation(&mut self, reservation: Reservation) -> u64 {
+        let base = reservation.base;
+        let key = self.reservations.insert(reservation);
+        let at = self
+            .by_base
+            .partition_point(|(other, _)| *other < base);
+        self.by_base.insert(at, (base, key));
+        base
+    }
+
+    /// Takes a reservation out of both.
+    fn remove_reservation(&mut self, key: Region) -> Option<Reservation> {
+        let removed = self.reservations.remove(key)?;
+        let at = self
+            .by_base
+            .partition_point(|(base, _)| *base < removed.base);
+        if self.by_base.get(at).is_some_and(|(_, k)| *k == key) {
+            self.by_base.remove(at);
+        }
+        Some(removed)
+    }
 }
 
 impl Table {
@@ -151,6 +209,7 @@ impl Table {
         Table {
             inner: RwLock::new(Inner {
                 reservations: SlotMap::with_key(),
+                by_base: Vec::new(),
                 cursor: LOWEST,
             }),
         }
@@ -165,7 +224,7 @@ impl Table {
         let mut inner = self.inner.write();
         let base = inner.place(size, top_down)?;
         let pages = (size / PAGE) as usize;
-        inner.reservations.insert(Reservation {
+        inner.insert_reservation(Reservation {
             base,
             size,
             allocation_protect: PAGE_NOACCESS,
@@ -218,13 +277,14 @@ impl Table {
     /// Releases a whole reservation (`MEM_RELEASE`), answering its size.
     pub fn release(&self, base: u64) -> Result<u64, RegionError> {
         let mut inner = self.inner.write();
+        // `release` names a reservation's own base, so the index finds it
+        // directly; a scan here would make every release cost the title's
+        // whole address space.
         let key = inner
-            .reservations
-            .iter()
-            .find(|(_, r)| r.base == base)
-            .map(|(key, _)| key)
+            .find_key(base)
+            .filter(|key| inner.reservations[*key].base == base)
             .ok_or(RegionError::InvalidAddress)?;
-        let size = inner.reservations.remove(key).map_or(0, |r| r.size);
+        let size = inner.remove_reservation(key).map_or(0, |r| r.size);
         inner.cursor = inner.cursor.min(base);
         tracing::debug!(base, size, "released");
         Ok(size)
@@ -234,7 +294,7 @@ impl Table {
     /// when the table never handed that address out.
     pub fn query(&self, address: u64) -> Option<BasicInformation> {
         let inner = self.inner.read();
-        let (_, reservation) = inner.reservations.iter().find(|(_, r)| r.contains(address))?;
+        let reservation = inner.find(address)?;
         let page = ((address - reservation.base) / PAGE) as usize;
         let state = if reservation.committed[page] {
             MEM_COMMIT
@@ -282,10 +342,14 @@ impl Table {
             return Err(RegionError::InvalidParameter);
         }
         let mut inner = self.inner.write();
+        // The index, not a scan of every reservation: the same reason as
+        // `query`, and this is on the commit path.
+        let key = inner
+            .find_key(base)
+            .ok_or(RegionError::InvalidAddress)?;
         let reservation = inner
             .reservations
-            .values_mut()
-            .find(|r| r.contains(base))
+            .get_mut(key)
             .ok_or(RegionError::InvalidAddress)?;
         let last_address = base.checked_add(size).ok_or(RegionError::InvalidParameter)?;
         if last_address > reservation.end() {
@@ -300,16 +364,16 @@ impl Table {
 impl Inner {
     /// The lowest (or highest) free, aligned range of `size` bytes.
     fn place(&mut self, size: u64, top_down: bool) -> Result<u64, RegionError> {
-        let mut taken: Vec<(u64, u64)> = self
-            .reservations
-            .values()
-            .map(|r| (r.base, r.size))
-            .collect();
-        taken.sort_unstable();
+        // The index is already ordered by base, so the walk reads it directly
+        // and copies nothing: the gap search below is a pass over it, and the
+        // Vec-and-sort this used to build on every placement was the whole
+        // cost of a reservation.
+        let taken: &[(u64, Region)] = &self.by_base;
         let candidate = if top_down {
             let mut end = HIGHEST / GRANULARITY * GRANULARITY;
             let mut found = None;
-            for &(base, len) in taken.iter().rev() {
+            for &(base, key) in taken.iter().rev() {
+                let len = self.reservations[key].size;
                 if let Some(start) = end.checked_sub(size)
                     && start >= base + len
                 {
@@ -322,7 +386,8 @@ impl Inner {
         } else {
             let mut start = self.cursor.max(LOWEST);
             let mut found = None;
-            for &(base, len) in taken.iter() {
+            for &(base, key) in taken.iter() {
+                let len = self.reservations[key].size;
                 if start.saturating_add(size) <= base {
                     found = Some(start);
                     break;

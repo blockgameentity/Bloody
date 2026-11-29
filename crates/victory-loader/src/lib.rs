@@ -19,11 +19,29 @@
 //! Neither is a dependency of this crate, so this compiles and tests on any
 //! host.
 
+pub mod crash_log;
 pub mod frame_rate;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod prepare;
 pub mod resolve;
+pub mod symbol;
+pub mod thunks;
 
+pub use crash_log::{log_crash, log_crashes_to, note_title_output};
+/// The Linux platform half's surface, at the same names the Windows half
+/// exports, so a caller above this crate is the same on both: `load_file`,
+/// `load_title_dlls`, `WithTitleDlls` and the rest are what the Linux code
+/// already had, and what `apps/victory` asks for by one name on either host.
+#[cfg(target_os = "linux")]
+pub use linux::image::{
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_file, load_title_dll,
+    load_title_dlls,
+};
+#[cfg(target_os = "linux")]
+pub use linux::thread::disable_thread_calls;
 pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use thunks::{ImportSite, ThunkBlock, UnimplementedPolicy, unimplemented_call_count};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

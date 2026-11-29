@@ -13,7 +13,7 @@ use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
 /// title images and our console modules are found by name.
-pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
+pub extern "win64" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
@@ -21,7 +21,7 @@ pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
 }
 
 /// See [`GetModuleHandleW`].
-pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
+pub extern "win64" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
@@ -38,16 +38,28 @@ fn narrow(text: *const u8) -> String {
 
 /// See [`narrow`].
 fn wide(text: *const u16) -> String {
+    // Byte-wise, not `*text.add(i)`: the title's list is not aligned for us
+    // (`0x145f41190` is an odd address), and a `u16` read of it is a misaligned
+    // dereference — a Rust panic, where the Windows loader would just read it.
     // SAFETY: the title passes a NUL-terminated string.
     unsafe {
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+        let mut len = 0;
+        while *text.cast::<u8>().add(len * 2) != 0 || *text.cast::<u8>().add(len * 2 + 1) != 0 {
+            len += 1;
+        }
+        let units: Vec<u16> = (0..len)
+            .map(|i| {
+                let at = text.cast::<u8>().add(i * 2);
+                u16::from_le_bytes([*at, *at.add(1)])
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
     }
 }
 
 /// A title image's path is its original file, not our cache copy;
 /// `NULL` means the title's exe.
-pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+pub extern "win64" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_w(module, out, size);
     };
@@ -56,7 +68,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
 }
 
 /// See [`GetModuleFileNameW`].
-pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+pub extern "win64" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
@@ -110,7 +122,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// Console-only DLLs we implement load as a pseudo handle (titles load
 /// `xgameruntime.dll` this way), the title's DLLs as the images we map
 /// (on first use if nothing imports them); anything else loads on the host.
-pub extern "system" fn LoadLibraryExA(
+pub extern "win64" fn LoadLibraryExA(
     name: *const u8,
     file: *mut c_void,
     flags: u32,
@@ -124,7 +136,7 @@ pub extern "system" fn LoadLibraryExA(
 }
 
 /// See [`LoadLibraryExA`].
-pub extern "system" fn LoadLibraryExW(
+pub extern "win64" fn LoadLibraryExW(
     name: *const u16,
     file: *mut c_void,
     flags: u32,
@@ -144,17 +156,17 @@ fn runs_code(flags: u32) -> bool {
     flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
 }
 
-pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
+pub extern "win64" fn LoadLibraryA(name: *const u8) -> *mut c_void {
     LoadLibraryExA(name, std::ptr::null_mut(), 0)
 }
 
-pub extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
+pub extern "win64" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     LoadLibraryExW(name, std::ptr::null_mut(), 0)
 }
 
 /// Looks up our implementations behind a pseudo handle; real modules go to
 /// the host.
-pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
+pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // `NULL` is the process's exe, which for the title is its own image.
     let module = if module.is_null() {
         runtime::main_image().unwrap_or(0) as *mut c_void
@@ -175,13 +187,27 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
-    match m.exports.iter().find(|e| e.name == name) {
-        Some(e) => e.address as *mut c_void,
-        None => {
-            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
-            std::ptr::null_mut()
+    // Every module that answers for the same DLL, not just the one whose
+    // handle it was: `kernel32.dll` is served by this module *and* by the
+    // host's base set (`kernel` and `w32-base`), and the handle names
+    // whichever came first. Searching only that one would make
+    // `GetProcAddress(kernel32, "SleepConditionVariableCS")` answer NULL for a
+    // function we do implement — which is how a C++ runtime's start-up turns
+    // into "Exception reached api boundry" and an `int3`.
+    let providers = registry().iter().filter(|other| {
+        std::ptr::eq(*other, m) || other.dlls.iter().any(|served| m.serves(served))
+    });
+    for provider in providers {
+        if let Some(e) = provider.exports.iter().find(|e| e.name == name) {
+            return e.address as *mut c_void;
         }
     }
+    tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        let asked = registry().iter().map(|m| m.name).collect::<Vec<_>>();
+        tracing::warn!(module = m.name, %name, ?asked, "TRACE miss");
+    }
+    std::ptr::null_mut()
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding
@@ -205,7 +231,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
-pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
+pub extern "win64" fn FreeLibrary(module: *mut c_void) -> i32 {
     if registry().iter().any(|m| handle(m) == module)
         || runtime::image_path(module as usize).is_some()
     {
@@ -216,25 +242,35 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
 
 /// Title images hear of thread starts and ends from us, not from the
 /// Windows loader (`victory_loader::disable_thread_calls`).
-pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
+pub extern "win64" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
-pub extern "system" fn OutputDebugStringA(text: *const u8) {
+pub extern "win64" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
         let text = narrow(text);
         host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        // `stdout`, not `tracing`: this is called from a DLL's `DllMain`, on a
+        // thread whose guest state is the title's, and a formatting subscriber
+        // there is one more thing between the title's first line and the
+        // report. A line of plain text is what a bring-up reads anyway.
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "title          {}", text.trim_end());
+        let _ = out.flush();
     }
 }
 
 /// See [`OutputDebugStringA`].
-pub extern "system" fn OutputDebugStringW(text: *const u16) {
+pub extern "win64" fn OutputDebugStringW(text: *const u16) {
     if !text.is_null() {
         let text = wide(text);
         host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "title          {}", text.trim_end());
+        let _ = out.flush();
     }
 }
 
@@ -268,17 +304,17 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 /// reports the crash first; the title still gets its own back.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
+pub extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     host::set_unhandled_exception_filter(report_unhandled);
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
-extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+extern "win64" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
+            type Filter = extern "win64" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
@@ -287,7 +323,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 }
 
 /// See [`exit`]; only the current process is logged.
-pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+pub extern "win64" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
     }
@@ -329,7 +365,12 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
+    // Only where there *is* a host to pass through to: `run` binds with
+    // `HostPolicy::none()` off Windows, so a name ours serves must be ours —
+    // otherwise `GetModuleHandleW("kernel32.dll")` answers NULL and the C++
+    // runtime's `std::condition_variable` start-up aborts ("Exception reached
+    // api boundry") before the title's first output.
+    let host_dll = cfg!(windows) && HostPolicy::default().allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -340,17 +381,50 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return None;
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
-    // the console does not have it.
-    refuse(&file);
+    // the console does not have it. A name with nothing before `.dll` is not a
+    // name at all: the title asked with an empty (or unreadable) string, and
+    // logging it as a refused DLL says something untrue about the policy.
+    if !file.eq_ignore_ascii_case(".dll") {
+        // The policy is not the reason when the host simply has no DLL to
+        // pass through to: `HostPolicy::default()` allows `dbghelp.dll`, and
+        // off Windows it is refused anyway. Reporting that as "outside the
+        // host policy" sent a reader looking for a rule that would have
+        // allowed it.
+        if !cfg!(windows) && HostPolicy::default().allows(&file) {
+            refuse_unavailable(&file);
+        } else {
+            refuse(&file);
+        }
+    }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }
 
+/// Logs a DLL the policy would pass through but this host cannot supply, once.
+///
+/// This is the honest version of the refusal: on Linux there is no
+/// `System32`, so every name in the allow list that is not also implemented
+/// here answers `ERROR_MOD_NOT_FOUND`. A title that asks for `dbghelp.dll`
+/// gets what it would get on a PC with the file missing, and the log says so
+/// instead of blaming a policy that permits it.
+fn refuse_unavailable(file: &str) {
+    static UNAVAILABLE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+    let file = file.to_ascii_lowercase();
+    let mut seen = UNAVAILABLE.lock();
+    if !seen.contains(&file) {
+        tracing::warn!(
+            dll = file,
+            "a host DLL this host cannot supply: the policy allows it, there is no file here"
+        );
+        seen.push(file);
+    }
+}
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static REFUSED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut refused = REFUSED.lock();
     if !refused.contains(&file) {
         tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
         refused.push(file);
@@ -372,6 +446,20 @@ struct TitleArgv {
 unsafe impl Send for TitleArgv {}
 // SAFETY: as above.
 unsafe impl Sync for TitleArgv {}
+
+/// The title's arguments as text: the program, then what was given after
+/// `--`. This is what `GetCommandLineW` and `CommandLineToArgvW` report, so it
+/// has to be the same list `__p___argv` hands out.
+pub(crate) fn title_argv_strings() -> Vec<String> {
+    let program = std::env::args_os()
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut list = vec![program];
+    list.extend(runtime::title_args().iter().cloned());
+    list
+}
 
 /// Kept for the whole run: the title holds on to the pointers.
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
@@ -401,13 +489,27 @@ fn argv() -> &'static TitleArgv {
 }
 
 /// See [`TitleArgv`].
-pub extern "C" fn __p___argc() -> *mut i32 {
-    argv().count.get()
+pub extern "win64" fn __p___argc() -> *mut i32 {
+    let at = argv().count.get();
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        tracing::warn!(ptr = %format!("{at:p}"), value = format_args!("{:#x}", at as usize), "TRACE __p___argc");
+    }
+    at
 }
 
 /// See [`TitleArgv`].
-pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
-    argv().list.get()
+pub extern "win64" fn __p___argv() -> *mut *mut *mut c_char {
+    let at = argv().list.get();
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        // SAFETY: the list is a non-empty array of pointers this process owns.
+        let first = unsafe { *(at as *const usize) };
+        tracing::warn!(
+            ptr = %format!("{at:p}"),
+            first = %format!("{first:#x}"),
+            "TRACE __p___argv"
+        );
+    }
+    at
 }
 
 /// The title's thread priorities, but for the lowest two, which become
@@ -430,12 +532,22 @@ fn title_priority(asked: i32) -> i32 {
 }
 
 /// [`title_priority`].
-pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+pub extern "win64" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority)
+    }
+    // A host with no Win32 has no thread priorities to set: the request is
+    // accepted and has nothing to apply it to.
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, priority);
+        1
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -577,12 +689,12 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
-    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
+    pub(super) fn set_unhandled_exception_filter(filter: extern "win64" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
                 std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
+                    extern "win64" fn(*const c_void) -> i32,
                     windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
                 >(filter),
             )
@@ -672,7 +784,7 @@ mod host {
         std::process::exit(code as i32)
     }
 
-    pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
+    pub(super) fn set_unhandled_exception_filter(_: extern "win64" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
 
@@ -693,18 +805,22 @@ mod tests {
     fn no_title_thread_waits_for_idle_processors() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
-        std::thread::spawn(|| {
-            // SAFETY: plain calls on this thread.
-            let thread = unsafe { GetCurrentThread() };
-            assert_eq!(SetThreadPriority(thread, -15), 1);
-            // SAFETY: as above.
-            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
-        })
-        .join()
-        .unwrap();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            std::thread::spawn(|| {
+                // SAFETY: plain calls on this thread.
+                let thread = unsafe { GetCurrentThread() };
+                assert_eq!(SetThreadPriority(thread, -15), 1);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            })
+            .join()
+            .unwrap();
+        }
     }
 
+    #[cfg(windows)]
     #[test]
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
@@ -814,6 +930,10 @@ mod tests {
         );
     }
 
+    /// The path comparisons below are the host's (`std::path` on Windows,
+    /// where a title's backslashes and case folding are the platform's own);
+    /// a POSIX host compares them differently and would fail on spelling.
+    #[cfg(windows)]
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
         let base = 0x7100_0000_0000usize;

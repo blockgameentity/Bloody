@@ -415,7 +415,7 @@ impl Drop for Ref {
     }
 }
 
-type DeviceCallback = extern "system" fn(u64, *mut c_void, *const Device, u64, u32, u32);
+type DeviceCallback = extern "win64" fn(u64, *mut c_void, *const Device, u64, u32, u32);
 
 #[derive(Clone, Copy)]
 struct Registration {
@@ -664,8 +664,146 @@ impl State {
     }
 }
 
+/// The inputs a `VICTORY_SCENARIO` asks for: a recorded session, replayed by
+/// frame instead of read from the host.
+///
+/// This is what makes the soak harness able to reach a place the developer
+/// cannot walk to: the title's input is the file's, so a mutated session is a
+/// different street, and the same session is the same street on any machine.
+///
+/// The reading is the title's own mapping: a pad button's number is the
+/// GameInput bit ([`PadState::buttons`]), not a console button, so a scenario
+/// recorded from this layer replays exactly. The frame moves on
+/// [`Recorded::advance`], once per poll; a frame nobody recorded an event for
+/// changes nothing, so a scenario only has to name the frames it acts on.
+struct Recorded {
+    session: victory_core::scenario::Scenario,
+    /// The frame being read.
+    frame: u64,
+    /// The axes and triggers as they stand, which only an event changes.
+    pad: PadState,
+    /// The keys held now.
+    keys: Vec<KeyState>,
+    /// Whether the current frame's events have been applied: the poll loop
+    /// reads `pad` then `keys`, so a frame is applied on the first `pad` read
+    /// and advanced by `keys`.
+    pending: bool,
+}
+
+impl Recorded {
+    /// The session in `VICTORY_SCENARIO`, or `None` when it is not set.
+    fn from_environment() -> Option<Recorded> {
+        let path = std::env::var_os("VICTORY_SCENARIO")?;
+        match victory_core::scenario::Scenario::load(std::path::Path::new(&path)) {
+            Ok(session) => {
+                tracing::info!(
+                    path = %path.to_string_lossy(),
+                    events = session.events.len(),
+                    frames = session.frames(),
+                    "replaying a recorded scenario"
+                );
+                Some(Recorded {
+                    session,
+                    frame: 0,
+                    pad: PadState::default(),
+                    keys: Vec::new(),
+                    pending: true,
+                })
+            }
+            Err(why) => {
+                // A scenario that will not read is a run that would silently
+                // test nothing, so it is an error and not a warning.
+                panic!("VICTORY_SCENARIO is not a scenario: {why}");
+            }
+        }
+    }
+
+    /// Applies this frame's events and moves to the next.
+    fn advance(&mut self) {
+        use victory_core::scenario::Event;
+        let frame = self.frame;
+        for event in self.session.at(frame) {
+            match event {
+                Event::Pad(bit, down) => {
+                    // The bit is the GameInput button bit, which is what a
+                    // recording of this layer writes.
+                    let bit = u32::from(bit);
+                    if down {
+                        self.pad.buttons |= bit;
+                    } else {
+                        self.pad.buttons &= !bit;
+                    }
+                }
+                Event::Axis(axis, value) => {
+                    let unit = f32::from(value) / f32::from(i16::MAX);
+                    match axis {
+                        0 => self.pad.left_x = unit,
+                        1 => self.pad.left_y = unit,
+                        2 => self.pad.right_x = unit,
+                        3 => self.pad.right_y = unit,
+                        4 => self.pad.left_trigger = unit.max(0.0),
+                        5 => self.pad.right_trigger = unit.max(0.0),
+                        _ => {}
+                    }
+                }
+                Event::Key(key, down) => {
+                    let held = KeyState {
+                        virtual_key: key as u8,
+                        ..KeyState::default()
+                    };
+                    self.keys.retain(|k| k.virtual_key != held.virtual_key);
+                    if down {
+                        self.keys.push(held);
+                    }
+                }
+                // A pad's cursor is not this layer's: the title reads the
+                // mouse as a device of its own, which a scenario does not
+                // drive yet.
+                Event::Cursor(..) => {}
+            }
+        }
+        // The frame does not move here: `keys` moves it, once the pass has
+        // read both the pad and the keys.
+        self.pending = false;
+    }
+}
+
+impl Source for Recorded {
+    /// The poll loop reads the pad first in a pass, so the frame's events are
+    /// applied here: a frame nobody recorded changes nothing, and a scenario
+    /// only has to name the frames it acts on.
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        // One recorded pad, in slot 0: the scenario is a player, not four.
+        if slot == 0 && self.pending {
+            self.advance();
+        }
+        (slot == 0).then_some(self.pad)
+    }
+
+    /// The keys, then the next frame: the poll loop reads the keys last in a
+    /// pass, so this is where a frame ends. A `Source` has no per-frame hook
+    /// of its own, and a frame that never moved would replay the first frame
+    /// forever.
+    fn keys(&mut self) -> Vec<KeyState> {
+        if self.pending {
+            self.advance();
+        }
+        let held = self.keys.clone();
+        self.frame += 1;
+        self.pending = true;
+        held
+    }
+
+    fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+}
+
+/// The source a run's input comes from: the recorded scenario when one was
+/// named, the host otherwise.
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
+    if let Some(recorded) = Recorded::from_environment() {
+        return Box::new(recorded);
+    }
     Box::new(host::Host::default())
 }
 
@@ -690,7 +828,7 @@ type This = *const Object;
 type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
-pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
+pub extern "win64" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::info!("GameInputCreate");
     if out.is_null() {
         return E_INVALIDARG;
@@ -727,20 +865,20 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
     }
 }
 
-extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
+extern "win64" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
     tracing::warn!("input QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
-extern "system" fn add_ref(_: *const c_void) -> u32 {
+extern "win64" fn add_ref(_: *const c_void) -> u32 {
     1
 }
 
-extern "system" fn timestamp(_: This) -> u64 {
+extern "win64" fn timestamp(_: This) -> u64 {
     now()
 }
 
-extern "system" fn current_reading(
+extern "win64" fn current_reading(
     this: This,
     kind: u32,
     device: *const Device,
@@ -822,7 +960,7 @@ fn relative(
     };
     hand(out, found)
 }
-extern "system" fn next_reading(
+extern "win64" fn next_reading(
     this: This,
     reference: *const Reading,
     kind: u32,
@@ -831,7 +969,7 @@ extern "system" fn next_reading(
 ) -> HRESULT {
     relative(this, reference, kind, device, out, true)
 }
-extern "system" fn previous_reading(
+extern "win64" fn previous_reading(
     this: This,
     reference: *const Reading,
     kind: u32,
@@ -841,7 +979,7 @@ extern "system" fn previous_reading(
     relative(this, reference, kind, device, out, false)
 }
 /// The device's reading at `time`, among those still kept.
-extern "system" fn temporal_reading(
+extern "win64" fn temporal_reading(
     this: This,
     time: u64,
     device: *const Device,
@@ -868,7 +1006,7 @@ fn token(out: *mut u64) -> HRESULT {
 
 // shortcut: reading callbacks never run; the title registers none
 // (it polls).
-extern "system" fn register_reading(
+extern "win64" fn register_reading(
     _: This,
     _device: *const c_void,
     _kind: u32,
@@ -885,7 +1023,7 @@ extern "system" fn register_reading(
 /// Enumeration reports the devices already there: blocking on the caller's
 /// thread before we return (the title registers holding a lock its callback
 /// takes again), asynchronous on the next poll.
-extern "system" fn register_device(
+extern "win64" fn register_device(
     this: This,
     device: *const Device,
     kind: u32,
@@ -936,7 +1074,7 @@ extern "system" fn register_device(
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
-extern "system" fn register_other(
+extern "win64" fn register_other(
     _: This,
     _device: *const c_void,
     _context: *mut c_void,
@@ -951,13 +1089,13 @@ fn forget(this: This, token: u64) {
     state.callbacks.retain(|r| r.token != token);
     state.pending.retain(|e| e.registration.token != token);
 }
-extern "system" fn stop_callback(this: This, token: u64) {
+extern "win64" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
 /// Stops the callback, then waits up to `timeout` µs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
-extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
+extern "win64" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
     forget(this, token);
     let hub = hub(this);
     let me = std::thread::current().id();
@@ -985,15 +1123,15 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 }
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
-extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
+extern "win64" fn create_dispatcher(_: This, out: Out) -> HRESULT {
     tracing::warn!("input dispatcher not implemented");
     fail(out, E_NOTIMPL)
 }
-extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
+extern "win64" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
     tracing::warn!("aggregate input device not implemented");
     fail(out, E_NOTIMPL)
 }
-extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
+extern "win64" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
     if id.is_null() || out.is_null() {
         return fail(out, E_INVALIDARG);
     }
@@ -1011,10 +1149,10 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
 }
 /// Lookup by object, platform handle or platform string: our devices have
 /// none of these.
-extern "system" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
+extern "win64" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
     fail(out, DEVICE_NOT_FOUND)
 }
-extern "system" fn enable_oem_device(
+extern "win64" fn enable_oem_device(
     _: This,
     _vendor: u16,
     _product: u16,
@@ -1023,7 +1161,7 @@ extern "system" fn enable_oem_device(
 ) -> HRESULT {
     S_OK
 }
-extern "system" fn set_focus_policy(_: This, _policy: u32) {}
+extern "win64" fn set_focus_policy(_: This, _policy: u32) {}
 
 static INPUT: Table<22> = Table([
     no_interface as *const (),        // 0x00
@@ -1050,11 +1188,11 @@ static INPUT: Table<22> = Table([
     set_focus_policy as *const (),    // 0xa8
 ]);
 
-extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
+extern "win64" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
     unsafe { &(*this).info }
 }
-extern "system" fn device_status(this: *const Device) -> u32 {
+extern "win64" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.hub().state().slots[device.index].connected {
@@ -1067,7 +1205,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
 // diagnostics builds; the title sends trigger levels in slot 0x50.
-extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     let one_pad = device.hub().one_pad;
@@ -1093,7 +1231,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         source.rumble(device.index, speed(low), speed(high));
     }
 }
-extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
+extern "win64" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
         "input device method not implemented"
@@ -1129,10 +1267,10 @@ fn reading<'a>(this: *const Reading) -> &'a Reading {
     // SAFETY: a reading we handed out and the title still holds.
     unsafe { &*this }
 }
-extern "system" fn reading_add_ref(this: *const Reading) -> u32 {
+extern "win64" fn reading_add_ref(this: *const Reading) -> u32 {
     reading(this).refs.fetch_add(1, Ordering::Relaxed) + 1
 }
-extern "system" fn reading_release(this: *const Reading) -> u32 {
+extern "win64" fn reading_release(this: *const Reading) -> u32 {
     let left = reading(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: the last reference is gone; `Ref::new` boxed it.
@@ -1140,10 +1278,10 @@ extern "system" fn reading_release(this: *const Reading) -> u32 {
     }
     left
 }
-extern "system" fn input_kind(this: *const Reading) -> u32 {
+extern "win64" fn input_kind(this: *const Reading) -> u32 {
     reading(this).kind()
 }
-extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
+extern "win64" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
     let reading = reading(this);
     if reading.kind() & kind != 0 {
         reading.sequence
@@ -1151,22 +1289,22 @@ extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
         0
     }
 }
-extern "system" fn reading_timestamp(this: *const Reading) -> u64 {
+extern "win64" fn reading_timestamp(this: *const Reading) -> u64 {
     reading(this).timestamp
 }
-extern "system" fn reading_device(this: *const Reading, out: *mut *const Device) {
+extern "win64" fn reading_device(this: *const Reading, out: *mut *const Device) {
     if !out.is_null() {
         // SAFETY: checked non-null; devices need no reference.
         unsafe { out.write(reading(this).device) };
     }
 }
-extern "system" fn key_count(this: *const Reading) -> u32 {
+extern "win64" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         _ => 0,
     }
 }
-extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1178,7 +1316,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out, n) };
     n as u32
 }
-extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
@@ -1188,7 +1326,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         _ => false,
     }
 }
-extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+extern "win64" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
     if let Value::Mouse(state) = &reading(this).value && !out.is_null() {
         // SAFETY: the caller supplies room for one v0 mouse state.
         unsafe { out.write(*state) };
@@ -1197,7 +1335,7 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
     false
 }
 /// Kinds our devices do not have: no count, no state.
-extern "system" fn nothing(_: *const c_void) -> usize {
+extern "win64" fn nothing(_: *const c_void) -> usize {
     0
 }
 
@@ -1267,8 +1405,8 @@ mod host {
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
-    type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
-    type SetState = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
+    type GetState = unsafe extern "win64" fn(u32, *mut XINPUT_STATE) -> u32;
+    type SetState = unsafe extern "win64" fn(u32, *const XINPUT_VIBRATION) -> u32;
 
     fn gameinput_shim() -> Option<(GetState, SetState)> {
         use windows_sys::Win32::Foundation::FreeLibrary;
@@ -1288,8 +1426,8 @@ mod host {
                 match (GetProcAddress(module, c"XInputGetState".as_ptr().cast()),
                        GetProcAddress(module, c"XInputSetState".as_ptr().cast())) {
                     (Some(get), Some(set)) => Some((
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
+                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, GetState>(get),
+                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, SetState>(set),
                     )),
                     _ => {
                         FreeLibrary(module);
@@ -1727,7 +1865,7 @@ mod tests {
     /// Device callbacks seen: device index, current and previous status.
     type Log = Mutex<Vec<(usize, u32, u32)>>;
 
-    extern "system" fn record(
+    extern "win64" fn record(
         _token: u64,
         context: *mut c_void,
         device: *const Device,
@@ -1741,7 +1879,7 @@ mod tests {
     }
 
     fn register(hub: &Hub, kind: u32, enumeration: u32, log: &Log) -> u64 {
-        type Register = extern "system" fn(
+        type Register = extern "win64" fn(
             This,
             *const Device,
             u32,
@@ -1779,7 +1917,7 @@ mod tests {
     }
 
     fn current(hub: &Hub, kind: u32, device: usize) -> Result<*const Reading, HRESULT> {
-        type Current = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        type Current = extern "win64" fn(This, u32, *const Device, Out) -> HRESULT;
         let mut out = std::ptr::null();
         let hr = slot::<Current, _>(&hub.object, 0x20)(
             &hub.object,
@@ -1791,7 +1929,7 @@ mod tests {
     }
 
     fn walk(hub: &Hub, offset: usize, from: *const Reading) -> Result<*const Reading, HRESULT> {
-        type Walk = extern "system" fn(This, *const Reading, u32, *const Device, Out) -> HRESULT;
+        type Walk = extern "win64" fn(This, *const Reading, u32, *const Device, Out) -> HRESULT;
         let mut out = std::ptr::null();
         let device = reading(from).device;
         let hr =
@@ -1802,19 +1940,19 @@ mod tests {
     fn pad(reading: *const Reading) -> PadState {
         let mut state = PadState::default();
         let get =
-            slot::<extern "system" fn(*const Reading, *mut PadState) -> bool, _>(reading, 0xb0);
+            slot::<extern "win64" fn(*const Reading, *mut PadState) -> bool, _>(reading, 0xb0);
         assert!(get(reading, &mut state));
         state
     }
 
     fn stamp(reading: *const Reading) -> (u64, u64) {
-        let time = slot::<extern "system" fn(*const Reading) -> u64, _>(reading, 0x28);
-        let sequence = slot::<extern "system" fn(*const Reading, u32) -> u64, _>(reading, 0x20);
+        let time = slot::<extern "win64" fn(*const Reading) -> u64, _>(reading, 0x28);
+        let sequence = slot::<extern "win64" fn(*const Reading, u32) -> u64, _>(reading, 0x20);
         (time(reading), sequence(reading, GAMEPAD_KIND))
     }
 
     fn release(reading: *const Reading) {
-        slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+        slot::<extern "win64" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
     }
 
     #[test]
@@ -1839,7 +1977,7 @@ mod tests {
             hub.poll();
             let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
             let mut got = MouseState::default();
-            let get = slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
+            let get = slot::<extern "win64" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
             assert!(get(r, &mut got));
             assert_eq!(got, sample);
             assert!(!get(r, std::ptr::null_mut()));
@@ -1938,9 +2076,9 @@ mod tests {
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
-        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+        let count = slot::<extern "win64" fn(*const Reading) -> u32, _>(r, 0x70);
         let state =
-            slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+            slot::<extern "win64" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
         assert_eq!(count(r), 4);
         let mut got = [KeyState::default(); 8];
         assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
@@ -2020,7 +2158,7 @@ mod tests {
         hub.poll();
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
+        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
         assert!(unregister(&hub.object, token, 5000));
         host.lock().unwrap().pads[0] = Some(PadState::default());
         hub.poll();
@@ -2033,7 +2171,7 @@ mod tests {
         static INSIDE: AtomicBool = AtomicBool::new(false);
         static LEAVE: AtomicBool = AtomicBool::new(false);
         static FROM_INSIDE: AtomicU32 = AtomicU32::new(0);
-        extern "system" fn slow(
+        extern "win64" fn slow(
             token: u64,
             context: *mut c_void,
             _: *const Device,
@@ -2042,7 +2180,7 @@ mod tests {
             _: u32,
         ) {
             // From inside its own callback, unregistering fails at once.
-            let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(context, 0x68);
+            let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(context, 0x68);
             if !unregister(context.cast(), token, 0) {
                 FROM_INSIDE.fetch_add(1, Ordering::SeqCst);
             }
@@ -2052,7 +2190,7 @@ mod tests {
             }
         }
         let (hub, host) = fake();
-        type Register = extern "system" fn(
+        type Register = extern "win64" fn(
             This,
             *const Device,
             u32,
@@ -2074,7 +2212,7 @@ mod tests {
         while !INSIDE.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
+        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
         assert!(!unregister(&hub.object, token, 5000), "times out while it runs");
         let leave = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
@@ -2094,12 +2232,12 @@ mod tests {
         host.lock().unwrap().pads[2] = Some(PadState::default());
         hub.poll();
         let device = &hub.devices[2] as *const Device;
-        let info = slot::<extern "system" fn(*const Device) -> *const u8, _>(device, 0x18);
+        let info = slot::<extern "win64" fn(*const Device) -> *const u8, _>(device, 0x18);
         // SAFETY: the info has the id at +0x20.
         let id = unsafe { *(info(device).add(0x20) as *const [u8; 32]) };
         assert_ne!(id, [0; 32]);
 
-        type Find = extern "system" fn(This, *const [u8; 32], Out) -> HRESULT;
+        type Find = extern "win64" fn(This, *const [u8; 32], Out) -> HRESULT;
         let find = slot::<Find, _>(&hub.object, 0x80);
         let mut out = std::ptr::null();
         assert_eq!(find(&hub.object, &id, &mut out), S_OK);
@@ -2107,11 +2245,48 @@ mod tests {
         assert_eq!(find(&hub.object, &[1; 32], &mut out), DEVICE_NOT_FOUND);
         assert!(out.is_null());
 
-        type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
+        type Rumble = extern "win64" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
         rumble(device, &[0.5, 1.0, 1.0, 1.0]);
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+    /// A recorded session is replayed frame by frame through the source the
+    /// hub polls: the button a scenario presses is down for the frames it
+    /// says, the axis moves, and the frame advances on `keys`.
+    #[test]
+    fn a_recorded_scenario_replays_through_the_source() {
+        use victory_core::scenario::{Event, Scenario};
+        let mut session = Scenario::new("test", 1);
+        session.record(0, Event::Pad(A as u16, true));
+        session.record(1, Event::Axis(0, i16::MAX));
+        session.record(3, Event::Pad(A as u16, false));
+        let mut recorded = Recorded {
+            session,
+            frame: 0,
+            pad: PadState::default(),
+            keys: Vec::new(),
+            pending: true,
+        };
+        // One pass is `pad` then `keys`, which is the order the poll loop
+        // reads them in; frame N's events land on pass N.
+        let mut pass = |recorded: &mut Recorded| {
+            let pad = recorded.pad(0).expect("the recorded pad");
+            recorded.keys();
+            pad
+        };
+        let first = pass(&mut recorded);
+        assert_eq!(first.buttons & A, A, "frame 0 presses A");
+        assert!(recorded.pad(1).is_none(), "a scenario is one player");
+        let second = pass(&mut recorded);
+        assert_eq!(second.buttons & A, A, "A stays held");
+        assert_eq!(second.left_x, 1.0, "frame 1 puts the stick over");
+        let third = pass(&mut recorded);
+        assert_eq!(third.buttons & A, A, "frame 2 records nothing");
+        assert_eq!(third.left_x, 1.0, "so nothing changes");
+        let fourth = pass(&mut recorded);
+        assert_eq!(fourth.buttons & A, 0, "frame 3 releases A");
+        assert_eq!(fourth.left_x, 1.0, "and the axis stays where it was put");
     }
 }

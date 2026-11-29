@@ -906,7 +906,7 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        POOL.lock().push(self.own);
     }
 }
 
@@ -1139,7 +1139,7 @@ impl Host {
 
     /// A list of ours open for recording, and its buffer.
     fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let pooled = POOL.lock().pop();
         if let Some(own) = pooled {
             own.list.reset();
             return Some(own);
@@ -1161,7 +1161,7 @@ static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 #[cfg(feature = "diagnostics")]
 fn noted(ops: &[Op]) {
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = NOTED.lock();
     let noted = noted.get_or_insert_with(Default::default);
     for op in ops {
         let (to, dst) = match &op.to {
@@ -1174,10 +1174,10 @@ fn noted(ops: &[Op]) {
 }
 
 /// Why submissions were refused since the last line, and how often (few a frame: a list is enough).
-static REFUSALS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+static REFUSALS: parking_lot::Mutex<Vec<(&'static str, u32)>> = parking_lot::Mutex::new(Vec::new());
 
 fn count_refusal(why: &'static str) {
-    let mut all = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = REFUSALS.lock();
     match all.iter_mut().find(|(w, _)| std::ptr::eq(*w, why)) {
         Some((_, n)) => *n += 1,
         None => all.push((why, 1)),
@@ -1189,7 +1189,7 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
-    let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
+    let refusals = std::mem::take(&mut *REFUSALS.lock());
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
@@ -1213,7 +1213,7 @@ pub(super) fn log(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let noted = NOTED.lock().take().unwrap_or_default();
         let mut noted: Vec<_> = noted.into_iter().collect();
         noted.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.0));
         for ((len, from, to), (n, src, dst)) in noted.into_iter().take(5) {
@@ -1584,7 +1584,7 @@ mod tests {
         a_bytes[33..133].copy_from_slice(&was[33..133]);
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
-        POOL.lock().unwrap().push(own);
+        POOL.lock().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
     }

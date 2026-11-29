@@ -67,6 +67,46 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
     Some(format)
 }
 
+/// How many bytes the texels of a `width` x `height` image in `format`
+/// occupy, or `None` for a format whose size this backend does not state.
+///
+/// `None` rather than an estimate on purpose: a wrong number here is an
+/// upload that copies the wrong bytes, and a block-compressed format's size is
+/// a property of its blocks rather than of its texels.
+pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
+    use vk::Format as F;
+    let per_texel: u64 = match format {
+        // Four bytes a texel: four channels of one byte, two of two, one of
+        // four, or the packed ten-bit layout, whose texel is one 32-bit word.
+        F::R32G32B32A32_SFLOAT
+        | F::R32_UINT
+        | F::R32G32_SFLOAT
+        | F::R32_SFLOAT
+        | F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_SFLOAT
+        | F::R16G16_SFLOAT
+        | F::R16G16_UNORM
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SRGB
+        | F::B8G8R8A8_UNORM
+        | F::B8G8R8A8_SRGB
+        | F::D32_SFLOAT
+        | F::D24_UNORM_S8_UINT => 4,
+        // Two bytes a texel.
+        F::R8G8_UNORM | F::R16_UNORM | F::R16_SFLOAT | F::D16_UNORM => 2,
+        // One byte a texel.
+        F::R8_UNORM => 1,
+        // A block-compressed layout's size is a property of its blocks, and
+        // a guess here is an upload of the wrong bytes.
+        _ => return None,
+    };
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(per_texel)
+}
+
 /// Which aspect of an image in `format` a view and a copy address.
 ///
 /// A combined depth-stencil format is one `VkImage` with two aspects, and

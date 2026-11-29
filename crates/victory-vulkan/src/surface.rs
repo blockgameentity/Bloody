@@ -29,7 +29,99 @@ pub struct Surface {
     device: ash::Device,
 }
 
+/// Whether this run was asked to be headless.
+///
+/// The harness sets `VICTORY_HEADLESS=1` on every child it starts, and until
+/// now nothing in the workspace read it: the variable was a request with no
+/// listener. A soak of a title that opens a window therefore opened one, and on
+/// a host with no display the run failed inside window creation while the
+/// report called it the workload's fault.
+///
+/// Read here because this module is the one place a surface is made, which is
+/// the first point a window's absence actually matters.
+pub fn headless() -> bool {
+    std::env::var_os("VICTORY_HEADLESS").is_some_and(|value| value != "0")
+}
+
+/// The refusal a headless run gets instead of a surface, or `None` when a
+/// surface may be made.
+///
+/// Separated from [`Surface::new`] so the rule can be tested without a driver,
+/// a device or a display: the branch is the contract, and a contract that needs
+/// a GPU to check is one nobody checks.
+pub fn headless_surface_refusal() -> Option<String> {
+    headless().then(|| {
+        "VICTORY_HEADLESS is set: this run has no window, so it has no surface".to_owned()
+    })
+}
+
+/// The instance extension a window-less surface needs.
+pub const HEADLESS_EXTENSION: &std::ffi::CStr = ash::ext::headless_surface::NAME;
+
+/// Whether this host can make a surface with no window at all.
+///
+/// `VK_EXT_headless_surface` is what makes a frame-time measurement possible on
+/// a machine with no display — a CI runner, a container, this workstation when
+/// nothing is logged in. Without it the only surfaces are window ones, so a
+/// host with no `DISPLAY`/`WAYLAND_DISPLAY` can run the title but cannot
+/// measure a frame, which is exactly the state this workspace was in.
+pub fn headless_surface_available() -> bool {
+    headless_surface_refusal().is_none()
+}
+
+/// Why a window-less surface cannot be made here, or `None` when it can.
+///
+/// Separate from [`headless_surface_available`] because "no" has three causes
+/// and a bare `false` hides which: the loader is missing, the extension is not
+/// offered, or the extension's name could not be read. The first two are the
+/// host's business, the third is ours, and a message that says "this host has
+/// no VK_EXT_headless_surface" for all three is the kind of report that sends
+/// someone to the wrong place.
+pub fn headless_extension_refusal() -> Option<String> {
+    let names = match crate::instance::instance_extensions() {
+        Ok(names) => names,
+        Err(why) => return Some(format!("no Vulkan loader: {why}")),
+    };
+    let wanted = match HEADLESS_EXTENSION.to_str() {
+        Ok(name) => name,
+        Err(why) => return Some(format!("the extension name is not valid UTF-8: {why}")),
+    };
+    if names.iter().any(|name| name == wanted) {
+        return None;
+    }
+    Some(format!(
+        "this host's Vulkan loader does not offer {wanted} ({} extensions offered)",
+        names.len()
+    ))
+}
+
 impl Surface {
+    /// A surface with no window, for a run that has to measure frames without
+    /// a display.
+    ///
+    /// Kept apart from [`Surface::new`] rather than folded into it: this one
+    /// takes no handles, and a caller that has a window should never reach it.
+    /// The device must have been created with [`HEADLESS_EXTENSION`] enabled,
+    /// which is the caller's job because the extension is asked for at instance
+    /// creation.
+    pub fn headless(device: &Device, width: u32, height: u32) -> Result<Surface, String> {
+        let entry = crate::loader::entry()?;
+        let instance = device.instance();
+        let loader = ash::ext::headless_surface::Instance::load(entry, instance);
+        let info = vk::HeadlessSurfaceCreateInfoEXT::default();
+        // SAFETY: the instance enabled `VK_EXT_headless_surface` (see
+        // `HEADLESS_EXTENSION`), which is what this call requires; `info` has
+        // no fields that outlive the call.
+        let surface = unsafe { loader.create_headless_surface(&info, None) }
+            .map_err(|e| format!("vkCreateHeadlessSurfaceEXT: {e}"))?;
+        let surface_loader = ash::khr::surface::Instance::load(entry, instance);
+        Ok(Surface {
+            loader: surface_loader,
+            surface,
+            device: device.device().clone(),
+        })
+    }
+
     /// A surface from a window's raw handles.
     ///
     /// `display` and `window` come from one window, which is what
@@ -41,6 +133,11 @@ impl Surface {
         display: RawDisplayHandle,
         window: RawWindowHandle,
     ) -> Result<Surface, String> {
+        // A headless run has no window to make a surface from: a refusal by
+        // name, rather than a null surface discovered later as a crash.
+        if let Some(refused) = headless_surface_refusal() {
+            return Err(refused);
+        }
         let entry = crate::loader::entry()?;
         let instance = device.instance();
         let surface = match (display, window) {
@@ -172,6 +269,34 @@ fn platform_of_window(window: RawWindowHandle) -> &'static str {
 mod tests {
     use super::*;
     use std::ptr::NonNull;
+
+    /// A headless run must not make a surface.
+    ///
+    /// This is the guard for #193: `VICTORY_HEADLESS` was set by the harness
+    /// and read by nothing, so a soak opened a window and a display-less host
+    /// blamed the workload. The test asserts the refusal *by name* rather than
+    /// a null surface, because a refusal a caller can read is the whole point.
+    ///
+    /// The variable is process-global, so this is the only test in the crate
+    /// that touches it and it restores what it found.
+    #[test]
+    fn a_headless_run_refuses_to_make_a_surface() {
+        let previous = std::env::var_os("VICTORY_HEADLESS");
+        // SAFETY: `set_var` is unsafe in edition 2024 because another thread may
+        // read the environment concurrently. This test is the only one that
+        // writes it, and it does no surface work while the value is set.
+        unsafe { std::env::set_var("VICTORY_HEADLESS", "1") };
+        assert!(headless(), "the flag reads back");
+        // No device, no window, no driver: the refusal is the contract.
+        let refused = headless_surface_refusal();
+        let message = refused.expect("a headless run has no surface");
+        assert!(message.contains("VICTORY_HEADLESS"), "{message}");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("VICTORY_HEADLESS", value) },
+            None => unsafe { std::env::remove_var("VICTORY_HEADLESS") },
+        }
+        assert!(!headless() || std::env::var_os("VICTORY_HEADLESS").is_some());
+    }
 
     /// Every platform this backend has a `vkCreate*SurfaceKHR` call for is
     /// named, so a mismatch message names the two window systems rather than

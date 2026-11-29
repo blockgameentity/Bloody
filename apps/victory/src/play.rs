@@ -162,51 +162,10 @@ const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performanc
 const S_SIZES: [(&str, &str); 5] =
     [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
-#[derive(clap::Args, Clone, Debug)]
-pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
-    /// this program, else in the current folder.
-    exe: Option<PathBuf>,
-    /// The Series S profile (1280x720 inside: faster, softer).
-    #[arg(long)]
-    series_s: bool,
-    /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
-    res: String,
-    /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
-    dlss: String,
-    /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
-    framegen: Option<u32>,
-    /// Frame generation made ready but off at the start, so that the F1 menu
-    /// switches it while playing. Not by default: ready but off, frames go
-    /// through Streamline's swap chain, which held an RTX 5070 Ti's first
-    /// playable part at 14 a second (20 without).
-    #[arg(long)]
-    framegen_ready: bool,
-    /// (The default now; still taken.)
-    #[arg(long)]
-    no_framegen_ready: bool,
-    /// Which frame generation: auto (DLSS frame generation where the card has
-    /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
-    /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
-    /// `fidelityfx` folder beside this program) and, on Series X, DLSS.
-    #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
-    fg_type: String,
-    /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
-    fps: u32,
-    /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
-    #[arg(long = "set", value_name = "NAME=VALUE")]
-    more: Vec<String>,
-    /// Make every shader before the title starts (`victory preload`, as the
-    /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
-    #[arg(long)]
-    pub(crate) preload: bool,
-}
+/// The command's arguments live in [`crate::args`], which is compiled on
+/// every host: what is Windows-only is what `play` *does*, not what it takes.
+pub(crate) use crate::args::Play;
+
 
 /// What a preload is, said before it begins.
 pub(crate) fn explain_preload() {

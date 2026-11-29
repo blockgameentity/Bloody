@@ -1,0 +1,210 @@
+//! Warms the *Vulkan* pipeline cache: the backend this fork is for, on every
+//! host.
+//!
+//! The recording is [`victory_gpu::pipeline::record`]'s — the same two files a
+//! Windows run writes — and what it becomes here is a `VkPipeline` against the
+//! run's pipeline cache, which persists the driver's compiled code across
+//! runs. A translation that fails is named and skipped, so one shader the
+//! emitter cannot handle costs one pipeline rather than the whole warm.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use victory_gpu::pipeline::record::{Book, Recording};
+
+/// The folder the recording is in: the cache folder's `pipelines` neighbour,
+/// which is where `VICTORY_PIPELINE_BOOK=1` writes `known-shaders.bin` and
+/// `known-pipelines.bin`.
+pub fn recording_folder() -> Result<PathBuf> {
+    let cfg = victory_core::Config::load()?;
+    let shaders = cfg.cache_subdir("shaders").map_err(anyhow::Error::msg)?;
+    Ok(shaders.with_file_name("pipelines"))
+}
+
+/// Makes the recorded pipelines against a Vulkan device, and writes the
+/// driver's cache out.
+///
+/// `which` limits the work to those pipelines by their number in the book;
+/// `limit` caps how many are attempted at all.
+pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
+    let folder = recording_folder()?;
+    let mut book = Book::open(&folder);
+    let recorded = book.pipelines();
+    if recorded == 0 {
+        anyhow::bail!(
+            "nothing recorded in {}: a run with VICTORY_PIPELINE_BOOK=1 writes the title's \
+             pipelines there",
+            folder.display()
+        );
+    }
+    let cfg = victory_core::Config::load()?;
+    // A shader is translated once and kept: the emitter's cache is what makes
+    // a second warm cheap, and it is the same folder a run uses.
+    let shaders = cfg.cache_subdir("shaders").map_err(anyhow::Error::msg)?;
+    victory_gpu::pipeline::record::use_translations(shaders);
+    let cache_dir = cfg
+        .cache_subdir("pipelines/vulkan")
+        .map_err(anyhow::Error::msg)?;
+    let Some(device) =
+        victory_vulkan::device::create(c"victory warm", &[]).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
+    };
+    let cache = victory_vulkan::warm::open_cache(&device, &cache_dir)
+        .map_err(anyhow::Error::msg)?;
+    println!("recorded       {recorded} pipelines in {}", folder.display());
+    let mut jobs = Vec::new();
+    let mut skipped = Vec::new();
+    let cap = limit.unwrap_or(usize::MAX);
+    // The recordings first, then their containers: `for_each` borrows the
+    // book, and `job_of` needs it to read the shader bytes.
+    let mut wanted: Vec<(usize, Recording)> = Vec::new();
+    book.for_each(|number, recording| {
+        if which.is_some_and(|which| !which.contains(&number)) {
+            return true;
+        }
+        if wanted.len() >= cap {
+            return false;
+        }
+        wanted.push((number, recording.clone()));
+        wanted.len() < cap
+    });
+    // One thread per core, because this half is the emitter — pure CPU, one
+    // container at a time, no shared state. The containers are pre-read so
+    // the parallel half touches no file handle.
+    let containers: Vec<Result<Vec<(u8, Vec<u8>)>>> = wanted
+        .iter()
+        .map(|(_, recording)| {
+            recording
+                .shaders
+                .iter()
+                .map(|(stage, hash)| {
+                    book.container(hash)
+                        .map(|bytes| (*stage, bytes))
+                        .with_context(|| format!("shader {hash:02x?} is not in the book"))
+                })
+                .collect()
+        })
+        .collect();
+    let outcomes: Vec<Result<victory_vulkan::warm::Job>> = containers
+        .into_par_iter()
+        .zip(wanted.par_iter())
+        .map(|(shaders, (_, recording))| job_of(shaders?, recording))
+        .collect();
+    for (outcome, (_, recording)) in outcomes.into_iter().zip(&wanted) {
+        match outcome {
+            Ok(job) => jobs.push(job),
+            // A pipeline whose stages the emitter refuses is named and
+            // skipped: a title's book holds ones this backend cannot express
+            // yet, and stopping at the first is a warm that makes nothing.
+            Err(why) => skipped.push(format!("{}: {why}", recording.key)),
+        }
+    }
+    let report = victory_vulkan::warm::warm(&device, cache.handle(), &jobs, |_, _| {});
+    let asked = report.asked;
+    for line in report.lines() {
+        println!("{line}");
+    }
+    for line in &skipped {
+        println!("  skipped      {line}");
+    }
+    // The driver's cache, written out: the whole point of the exercise.
+    let written = cache.save().map_err(anyhow::Error::msg)?;
+    let bytes = cache.data().map_err(anyhow::Error::msg)?.len();
+    println!(
+        "cache          {} ({bytes} bytes{})",
+        cache_dir.display(),
+        if written { ", written" } else { ", nothing to write" }
+    );
+    // `warm-bad.txt` is what a second warm (and a bug report) reads, so it
+    // holds both what the driver refused and what the emitter could not
+    // translate at all.
+    let mut all = report.failed;
+    all.extend(
+        skipped
+            .iter()
+            .filter_map(|line| line.split_once(": "))
+            .map(|(key, why)| (key.to_owned(), why.to_owned())),
+    );
+    all.sort();
+    let file = victory_vulkan::warm::Report {
+        asked: asked + skipped.len(),
+        made: report.made,
+        failed: all,
+        seconds: report.seconds,
+    };
+    victory_vulkan::warm::write_failures(&folder.join("warm-bad.txt"), &file)?;
+    Ok(())
+}
+
+/// One recording as a job, or why not. The containers are already read, so
+/// this is pure CPU and can run on any thread.
+fn job_of(
+    shaders: Vec<(u8, Vec<u8>)>,
+    recording: &Recording,
+) -> Result<victory_vulkan::warm::Job> {
+    let mut modules = Vec::with_capacity(shaders.len());
+    for (stage, container) in &shaders {
+        let translated = victory_spirv_emit::driver::translate(container).map_err(|e| {
+            anyhow::anyhow!(
+                "{}: {e}",
+                victory_gpu::pipeline::record::STAGES
+                    .get(usize::from(*stage))
+                    .unwrap_or(&"?")
+            )
+        })?;
+        let words: Vec<u32> = translated
+            .spirv
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        modules.push((
+            victory_vulkan::warm::stage_of(*stage).map_err(anyhow::Error::msg)?,
+            words,
+        ));
+    }
+    Ok(victory_vulkan::warm::Job {
+        color: vec![victory_vulkan::warm::window_format()],
+        // A recording does not carry the pass's formats (they are the render
+        // target's), so the depth target is the one thing a warm cannot know:
+        // a pipeline with one is warmed again by the run that first uses it.
+        depth: None,
+        modules,
+        state: recording.state.map_or_else(
+            victory_vulkan::pipeline::Graphics::default,
+            state_of,
+        ),
+        name: recording.key.clone(),
+    })
+}
+
+/// A recorded state as the Vulkan one, through the same translation a draw
+/// uses.
+fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipeline::Graphics {
+    use victory_vulkan::translate;
+    let (enable, src, dst, op) = state.blend;
+    let blend = if enable && translate::blends(src, dst) {
+        match (
+            translate::blend_factor(src),
+            translate::blend_factor(dst),
+            translate::blend_op(op),
+        ) {
+            (Ok(src), Ok(dst), Ok(op)) => Some(victory_vulkan::pipeline::Blend { src, dst, op }),
+            // A factor this backend cannot express is no blend rather than the
+            // wrong one: the run will make the pipeline itself if it needs it.
+            _ => None,
+        }
+    } else {
+        None
+    };
+    victory_vulkan::pipeline::Graphics {
+        topology: translate::topology(state.topology).ok(),
+        cull: translate::cull(state.cull).unwrap_or_default(),
+        depth: state
+            .depth_enable
+            .then(|| translate::compare(state.depth_func).ok())
+            .flatten(),
+        blend,
+    }
+}

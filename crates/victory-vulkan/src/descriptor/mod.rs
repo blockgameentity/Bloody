@@ -8,5 +8,5 @@
 pub mod buffer;
 mod table;
 
-pub use buffer::Buffer;
+pub use buffer::{Buffer, GpuHeap, Sizes, Target, descriptor_type, loader, sizes, supported};
 pub use table::{Entry, Heap, Kind, STRIDE, address_of, binding, format_word, index_of};

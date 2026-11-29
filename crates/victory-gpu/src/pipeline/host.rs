@@ -432,8 +432,8 @@ pub(crate) struct HostPipeline {
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
-    static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    static SEEN: parking_lot::Mutex<Vec<&str>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
     if !seen.contains(&reason) {
         seen.push(reason);
         tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");

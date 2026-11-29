@@ -6,7 +6,7 @@
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
 //! around each submission.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -103,7 +103,7 @@ impl Host {
         if !on() {
             return None;
         }
-        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = SPANS_MADE.lock();
         let spans = made
             .get_or_insert_with(|| {
                 self.make_spans()
@@ -188,7 +188,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
     if !on() {
         return;
     }
-    let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = STAMPED.lock();
     s.0 += 1;
     s.1 += u64::from(now.saturating_sub(s.2) > 100_000);
     s.2 = now;
@@ -205,7 +205,7 @@ pub(crate) fn viewport(width: u32, height: u32) {
         return;
     }
     static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock();
     if seen.len() < 200 && !seen.contains(&(width, height)) {
         seen.push((width, height));
         tracing::info!(width, height, "a viewport of the title");
@@ -220,7 +220,7 @@ pub(crate) fn viewport(width: u32, height: u32) {
 /// brackets can run between samples, so that interval is not all GPU idle time.
 pub(super) fn line(frames: f64) {
     {
-        let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = STAMPED.lock();
         if s.0 > 0 {
             tracing::info!(
                 "GPU timestamps the title asked for per frame: {:.1}, in {:.1} groups written at one time",
@@ -230,7 +230,7 @@ pub(super) fn line(frames: f64) {
         }
         (s.0, s.1) = (0, 0);
     }
-    let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = SPANS_MADE.lock();
     let Some(Some(spans)) = made.as_mut() else {
         return;
     };

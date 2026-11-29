@@ -125,20 +125,20 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let mut owned = OWNED.write();
     owned.push((start / PAGE, (start + len) / PAGE));
     true
 }
 
 /// [`own`] undone: the memory is given back.
 pub(crate) fn disown(start: usize) {
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let mut owned = OWNED.write();
     owned.retain(|r| r.0 != start / PAGE);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
-    let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+    let owned = OWNED.read();
     owned.iter().any(|&(a, b)| a <= first && last <= b)
 }
 
@@ -224,18 +224,18 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     kept: false,
 });
 
-fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
+fn journal() -> parking_lot::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
     }
-    waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
+    waited(1, || JOURNAL.read())
 }
 
-fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
+fn journal_mut() -> parking_lot::RwLockWriteGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_write() {
         return j;
     }
-    waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    waited(2, || JOURNAL.write())
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -293,7 +293,7 @@ struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = ASKING.0.lock();
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
                 let mut held = held;
@@ -315,7 +315,7 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = ASKING.0.lock();
         if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
             held.swap_remove(i);
         }
@@ -348,7 +348,7 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = ASKING.0.lock();
         if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
             held = waited(0, || {
                 let mut held = held;
@@ -371,7 +371,7 @@ impl Askings {
 
 impl Drop for Askings {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = ASKING.0.lock();
         for range in &self.0 {
             if let Some(i) = held.iter().position(|r| r == range) {
                 held.swap_remove(i);
@@ -609,7 +609,7 @@ fn note_hot(written: &[(usize, u16)]) {
     let Some(every) = early() else {
         return;
     };
-    let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hot = HOT.lock();
     for (page, _) in written {
         let n = hot.entry(page / EARLY_PIECE).or_default();
         *n = (*n + 1).min(1 << 10);
@@ -632,7 +632,7 @@ fn ask_early(every: std::time::Duration) {
     loop {
         std::thread::sleep(every);
         let pieces: Vec<usize> = {
-            let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hot = HOT.lock();
             let now = ASKED.load(Relaxed);
             idle = if now == last { idle + 1 } else { 0 };
             while idle > IDLE {
@@ -745,7 +745,7 @@ impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
         let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = done.0.lock();
         while !*made {
             made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
@@ -763,7 +763,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *told.0.lock() = true;
         told.1.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
@@ -784,7 +784,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     });
     match thread {
         Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            if let Err(job) = send.lock().send(job) {
                 (job.0)();
             }
         }
@@ -1073,7 +1073,7 @@ impl Tracked {
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.seen.lock();
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
             let last = seen.get(&page).copied();
@@ -1448,7 +1448,7 @@ fn open_unlocked(block: usize) -> bool {
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
     {
-        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut opened = OPENED.lock();
         opened.push(Opened { block, at, others, hot: hot(), took });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
@@ -1475,7 +1475,7 @@ fn settle(g: &mut Guards) {
         return;
     }
     let opened = {
-        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut opened = OPENED.lock();
         TO_SETTLE.store(0, SeqCst);
         std::mem::take(&mut *opened)
     };
@@ -1770,7 +1770,7 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+fn guards_timed() -> parking_lot::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2058,12 +2058,12 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
+fn guards() -> parking_lot::MutexGuard<'static, Guards> {
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock()),
     };
     settle(&mut g);
     g
@@ -2925,11 +2925,11 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static MAPPING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] parking_lot::RwLockWriteGuard<'static, ()>);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -3086,21 +3086,21 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let changing = MAPPING.write();
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] parking_lot::RwLockReadGuard<'static, ()>);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    Reading(MAPPING.read())
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -3212,7 +3212,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+fn title_memory_changed(at: usize, len: usize) -> parking_lot::MutexGuard<'static, Guards> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -3510,7 +3510,7 @@ fn writable(at: usize) -> bool {
 pub(crate) mod test_books {
     /// What that runtime keeps in its books alone: address, bytes, and
     /// where their pages are (0: nowhere, never read); apart from each other.
-    pub(crate) static IN_BOOKS: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    pub(crate) static IN_BOOKS: parking_lot::Mutex<Vec<(usize, usize, usize)>> = parking_lot::Mutex::new(Vec::new());
 
     /// Its hooks: the views are [`IN_BOOKS`], read from their pages; it
     /// makes none real itself.
@@ -3519,7 +3519,7 @@ pub(crate) mod test_books {
             materialize: |_, _| false,
             fault: |_, _| false,
             read: |at, to, len| {
-                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                let views = IN_BOOKS.lock();
                 let readable = |view: &&(usize, usize, usize)| view.2 != 0 && (view.0..view.0 + view.1).contains(&at);
                 if let Some(&(base, bytes, pages)) = views.iter().find(readable) {
                     let n = (base + bytes - at).min(len);
@@ -3532,7 +3532,7 @@ pub(crate) mod test_books {
                 (false, next.map_or(len, |next| (next - at).min(len)))
             },
             runs: |at, len| {
-                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                let views = IN_BOOKS.lock();
                 let mut runs: Vec<(usize, usize)> = views
                     .iter()
                     .map(|&(base, bytes, _)| (base.max(at), (base + bytes).min(at + len)))
@@ -4411,7 +4411,7 @@ mod tests {
         };
         // As the runtime tells of them: the one in the books first known as
         // such, then told of as mapped.
-        IN_BOOKS.lock().unwrap().push((soft, SIZE, 0));
+        IN_BOOKS.lock().push((soft, SIZE, 0));
         title_memory_remapped(soft, SIZE);
         crate::inplace::title_memory_view(soft, SIZE, section as usize, 0);
         title_memory_remapped(real, SIZE);
@@ -4450,7 +4450,7 @@ mod tests {
             MapViewOfFile3(section, GetCurrentProcess(), soft as *const _, 0, SIZE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0)
         };
         assert_eq!(view.Value as usize, soft);
-        IN_BOOKS.lock().unwrap().retain(|view| view.0 != soft);
+        IN_BOOKS.lock().retain(|view| view.0 != soft);
         title_memory_made_real(soft, SIZE);
         assert!(writable(soft));
         assert_eq!(guard(real, real + SIZE), Some(blocks(real)));
@@ -5057,7 +5057,7 @@ mod tests {
         PUBLISHED.clear(block(one));
         PUBLISHED.clear(block(two));
         {
-            let mut opened = OPENED.lock().unwrap();
+            let mut opened = OPENED.lock();
             opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
             TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
         }
@@ -5125,7 +5125,7 @@ mod tests {
         // SAFETY: a block we made read-only.
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         {
-            let mut opened = OPENED.lock().unwrap();
+            let mut opened = OPENED.lock();
             opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: true });
             TO_SETTLE.store(opened.len(), SeqCst);
         }

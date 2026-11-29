@@ -98,6 +98,35 @@ pub(crate) struct ResourceDesc {
     flags: u32,
 }
 
+impl ResourceDesc {
+    /// This description as the backend's translation sees it.
+    ///
+    /// The console's fields are plain numbers in the console's numbering, and
+    /// `victory_vulkan::translate` is the one place they become Vulkan's. Not
+    /// gated: a description can be translated on a machine with no GPU at
+    /// all, which is what makes the table testable here.
+    pub(crate) fn content(&self) -> victory_vulkan::translate::Content {
+        victory_vulkan::translate::Content {
+            dimension: self.dimension,
+            width: self.width,
+            height: self.height,
+            // The console's field is an array size for a texture and a mip
+            // count of one for everything else; a zero is the "unset" a
+            // stream may carry, and the translation reads it as one.
+            depth_or_array_size: self.depth_or_array_size,
+            mips: self.mip_levels,
+            format: self.format,
+            samples: self.sample_count,
+            layout: self.layout,
+        }
+    }
+
+    /// The Vulkan texture this describes, or why there is none.
+    pub(crate) fn vulkan_image(&self) -> Result<victory_vulkan::image::Description, String> {
+        self.content().image()
+    }
+}
+
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
@@ -117,6 +146,57 @@ impl ResourceDesc {
 pub(crate) struct AllocationInfo {
     size: u64,
     alignment: u64,
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    /// The console's texture description becomes a Vulkan one through the
+    /// backend's table, with no device involved.
+    #[test]
+    fn a_texture_description_translates() {
+        let description = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 61,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 4,
+        };
+        let image = description.vulkan_image().expect("rgba8 256x256");
+        assert_eq!(image.width, 256);
+        assert_eq!(
+            image.format,
+            victory_vulkan::format::from_console(61).expect("the table has rgba8")
+        );
+    }
+
+    /// A buffer is not a texture, and the refusal names the size rather than
+    /// creating an image of the buffer's byte count.
+    #[test]
+    fn a_buffer_description_is_not_an_image() {
+        let description = ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: 65536,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let error = description.vulkan_image().expect_err("a buffer");
+        assert!(error.contains("65536"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -383,7 +463,7 @@ pub(crate) struct Twin {
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
     /// Immutable SRVs of the depth-plane twin, created on its first draw.
-    pub(crate) plane_views: std::sync::Mutex<Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>>,
+    pub(crate) plane_views: parking_lot::Mutex<Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>>,
 }
 
 #[cfg(windows)]
@@ -416,7 +496,7 @@ pub(crate) fn has_twin(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.host.made.lock();
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
 }
 
@@ -430,7 +510,7 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     // Ensure the primary host texture exists first.
     let _ = hosted(this, true)?;
     let r = resource(this);
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = r.host.made.lock();
     let (host, twin) = made.as_mut()?;
     if let Some(existing) = twin.as_ref() {
         return Some(existing.clone());
@@ -700,9 +780,9 @@ pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
         return;
     }
     CAST_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(&'static str, u32, u32)>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    static SEEN: parking_lot::Mutex<std::collections::BTreeSet<(&'static str, u32, u32)>> =
+        parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    let mut seen = SEEN.lock();
     if seen.len() < 128 && seen.insert((kind, own, view)) {
         let (fully_typed, relaxed) = casting_support();
         tracing::info!(
@@ -1332,7 +1412,7 @@ pub(crate) struct HostTexture {
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = parking_lot::Mutex<Option<(u32, crate::texture::Digest)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1353,7 +1433,7 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    made: parking_lot::Mutex<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1478,7 +1558,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 /// that asked for one may still be about to record its use
 /// ([`host_resource`]): when, and the copy.
 #[cfg(windows)]
-static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
+static REPLACED: parking_lot::Mutex<Vec<(u64, Made)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Since the start: host copies made with a first level other than the
 /// title's, and their bytes; host copies replaced by one with more levels;
@@ -1500,7 +1580,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = r.host.made.lock();
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -1514,7 +1594,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
-        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        REPLACED.lock().push((crate::host::moment(), old));
     }
 }
 
@@ -1537,12 +1617,12 @@ pub(crate) static TARGET_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
 #[cfg(windows)]
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static TEXTURES: parking_lot::Mutex<std::collections::BTreeSet<usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(windows)]
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+fn textures() -> parking_lot::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    TEXTURES.lock()
 }
 
 /// A title texture held alive by an owned reference ([`alias_of`]); the
@@ -1571,8 +1651,8 @@ impl Drop for Held {
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: parking_lot::Mutex<std::collections::BTreeMap<u64, usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1640,7 +1720,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.lock();
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -1657,8 +1737,8 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
         // kind of pair is said once.
-        static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        static SAID: parking_lot::Mutex<std::collections::BTreeSet<[u32; 6]>> =
+            parking_lot::Mutex::new(std::collections::BTreeSet::new());
         let pair = [
             r.desc.width as u32,
             r.desc.height,
@@ -1667,7 +1747,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
             o.desc.height,
             o.desc.format,
         ];
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = SAID.lock();
         if said.len() < 64 && said.insert(pair) {
             tracing::warn!(
                 view = ?this,
@@ -1692,7 +1772,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.lock();
         targets.range(..address).next_back().map(|(&start, &other)| (start, other))
     };
     let Some((start, other)) = hit else {
@@ -1705,8 +1785,8 @@ fn placed_inside_target(address: u64, this: This) {
     if address >= start.saturating_add(size) {
         return;
     }
-    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    static SAID: parking_lot::Mutex<std::collections::BTreeSet<[u32; 8]>> =
+        parking_lot::Mutex::new(std::collections::BTreeSet::new());
     let pair = [
         r.desc.width as u32,
         r.desc.height,
@@ -1717,7 +1797,7 @@ fn placed_inside_target(address: u64, this: This) {
         o.desc.format,
         u32::from(o.desc.mip_levels),
     ];
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock();
     if said.len() < 64 && said.insert(pair) {
         tracing::warn!(
             view = ?this,
@@ -1833,7 +1913,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && r.host.made.lock().is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1845,7 +1925,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = r.host.made.lock();
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -2500,7 +2580,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.lock();
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
@@ -2520,7 +2600,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
         return None;
     }
     let memory = r.data() as u64;
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.host.made.lock();
     Some(match made.as_ref() {
         Some((host, _)) => (2, host.bytes, memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
@@ -2575,7 +2655,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             if !fills(&r.desc) {
                 continue;
             }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.made.lock();
             match made.as_ref() {
                 Some((host, _)) => copies.push(match &host.tiled {
                     Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
@@ -2785,7 +2865,7 @@ pub(crate) fn let_go_idle() {
     }
     // Copies replaced by ones with more levels, as any let go.
     {
-        let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut replaced = REPLACED.lock();
         let (gone, keep): (Vec<_>, Vec<_>) =
             replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
         *replaced = keep;
@@ -2884,7 +2964,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = r.host.made.lock();
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2945,7 +3025,7 @@ pub(crate) fn let_go_idle() {
                 continue;
             }
             let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let mut made = r.host.made.lock();
                 let idle = made.as_ref().is_some_and(|(host, _)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
                         && std::sync::Arc::strong_count(host) == 1
@@ -3145,12 +3225,12 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
-    static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
-        std::sync::Mutex::new(std::collections::VecDeque::new());
+    static RING: parking_lot::Mutex<std::collections::VecDeque<(u64, u64)>> =
+        parking_lot::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let cutoff = {
-        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = RING.lock();
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
             ring.push_back((frame, now_ms));
@@ -3207,7 +3287,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) {
             continue;
         }
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.lock();
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
@@ -3237,7 +3317,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = r.host.made.lock();
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
             });
@@ -3316,12 +3396,12 @@ pub(crate) fn targets_census() -> [u64; 16] {
     let mut c = [0u64; 16];
     // The newest target at each address, copied before the textures' lock is
     // taken, so that the two are never held together.
-    let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let newest = TARGETS_AT.lock().clone();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.lock();
         let Some((host, twin)) = made.as_ref() else {
             continue;
         };
@@ -3398,7 +3478,7 @@ pub(crate) fn census() -> [u64; 10] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.lock();
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
@@ -3548,7 +3628,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.lock().len() as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -3863,6 +3943,17 @@ pub(crate) fn at_title_address(this: This) -> bool {
     !this.is_null() && matches!(resource(this).backing, Backing::Address(_))
 }
 
+/// The address a buffer's bytes live at, which is what the Vulkan stream
+/// names it by (`victory_vulkan::stream::handles::buffer`).
+///
+/// The console's model is that this address *is* the buffer's device address:
+/// a title's pointer arithmetic and a shader's agree byte for byte, which is
+/// what the backend's heaps are built on. `None` for a texture, which has no
+/// address to name.
+pub(crate) fn buffer_address(this: This) -> Option<u64> {
+    buffer_bytes(this).map(|(data, _)| data as u64)
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -3916,7 +4007,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: parking_lot::Mutex::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3968,7 +4059,7 @@ impl Drop for Resource {
             textures().remove(&address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.lock();
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -4084,10 +4175,10 @@ pub(crate) extern "system" fn create_committed3(
 /// Registered page pools (64 KiB pages the title maps into tiled
 /// resources by page index): first address and page count; a handle is an
 /// index plus one, a removed pool leaves `None`.
-static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex::new(Vec::new());
+static PAGE_POOLS: parking_lot::Mutex<Vec<Option<(u64, u32)>>> = parking_lot::Mutex::new(Vec::new());
 
-fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
-    PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn page_pools() -> parking_lot::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+    PAGE_POOLS.lock()
 }
 
 /// Device method 0x250: `(address, page count, handle out)`.
@@ -4177,8 +4268,8 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: parking_lot::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -4188,8 +4279,8 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 /// [`texture_at`] that would otherwise take it on every placed-texture
 /// lookup, hit or not.
 #[cfg(all(windows, feature = "diagnostics"))]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PLACED_RAW: parking_lot::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
@@ -4263,7 +4354,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.lock();
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
     Some(*found as This)
 }
@@ -4272,7 +4363,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    *made_copy(resource)?.holds.lock()
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -4296,7 +4387,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = PLACED_TEXTURES.lock();
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -4304,7 +4395,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
     if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = PLACED_RAW.lock();
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
                 let mut blank = *r;
@@ -6392,7 +6483,7 @@ float4 lit() : SV_Target { return 1.0; }
             create_at_address(null, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut newer),
             S_OK
         );
-        let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let newest = TARGETS_AT.lock().clone();
         assert!(superseded(&newest, older as usize, at), "the older one");
         assert!(!superseded(&newest, newer as usize, at), "the newest one");
         assert!(!superseded(&newest, older as usize, at + 4096), "no target there");

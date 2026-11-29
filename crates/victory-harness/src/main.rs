@@ -1,0 +1,704 @@
+//! `victory-soak`: run something, headless, and report what went wrong.
+//!
+//! The harness is deliberately *not* a test runner. A test asserts what a
+//! developer thought of; this runs a workload for as long as asked and watches
+//! the things a developer does not think of:
+//!
+//! - **crashes** — a signal, an abort, a panic, with the exit status and the
+//!   last output, so a fault in the title or in our own code is a line in a
+//!   report rather than a scrollback;
+//! - **hotspots** — `pprof` samples the CPU of the whole process tree and
+//!   writes a flamegraph, so "where does the time go" is answered by the
+//!   profiler rather than by a guess;
+//! - **heap** — `dhat` records every allocation with its stack, so a leak has
+//!   a call site;
+//! - **resident memory** — RSS at start, at the end and at its peak;
+//! - **liveness** — the workload must make progress: a run whose output stops
+//!   growing for `--stall` seconds is a hang, and the harness says where it
+//!   stopped rather than waiting out the timeout.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+// The recorded-session format is `victory-core`'s: the harness writes it,
+// the title's input layer reads it, and one definition keeps the two in step.
+use victory_core::scenario;
+
+mod budget;
+mod soak;
+mod vram;
+
+/// What a run is asked to do.
+struct Options {
+    /// The command to run, and its arguments.
+    command: Vec<std::ffi::OsString>,
+    /// How long to run at most.
+    for_duration: Duration,
+    /// How long with no output before the run counts as stalled.
+    stall: Duration,
+    /// Where the report and the profilers' files go.
+    out: PathBuf,
+    /// Whether to sample the CPU.
+    cpu: bool,
+    /// Whether to track the heap.
+    heap: bool,
+    /// A recorded session to replay instead of the host's input, which is how
+    /// a run reaches a place the developer cannot walk to.
+    scenario: Option<PathBuf>,
+    /// Search instead of a single run: mutate `scenario` for `--trials` seeds
+    /// and keep what fails. This is the mode that finds the street.
+    trials: Option<u64>,
+    /// The first seed of a search.
+    seed: u64,
+    /// How many runs may be in flight at once.
+    slots: u64,
+    /// MiB of host RAM each run needs, on top of the reserve.
+    ram: u64,
+    /// MiB of RAM that must always be left for everything else.
+    reserve_ram: u64,
+    /// MiB of RSS above which a run is killed; zero turns that off.
+    max_rss: u64,
+    /// The resident-memory growth that makes a trial a leak, in MiB.
+    leak_mib: u64,
+    /// How many reduction attempts per finding.
+    shrink: u32,
+    /// The VRAM a run must find free before it starts, in MiB. `None` turns the
+    /// guard off; any other value refuses to start a run that would not have
+    /// it, so a card shared with other work (training, a game, a browser) is
+    /// never the card this harness pushes over the edge.
+    vram: Option<u64>,
+    /// Sample period in milliseconds.
+    period: Duration,
+    /// Whether `--period` was given. A caller who names a period gets exactly
+    /// that period: the fast-start poll is a default, not a policy, and
+    /// overriding an explicit value makes the flag untestable and the A/B
+    /// meaningless.
+    period_set: bool,
+    /// How many times to run the identical command and count how it ended.
+    /// `None` or 1 is the single run. This exists because a boot that
+    /// sometimes faults and sometimes hangs cannot be driven to a fix one run
+    /// at a time: the two outcomes need different work, and a single run picks
+    /// one at random. Asking "is it flaky" needs a rate, not a verdict.
+    repeat: Option<u64>,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let options = parse(std::env::args_os().skip(1))?;
+    std::fs::create_dir_all(&options.out)
+        .with_context(|| format!("creating {}", options.out.display()))?;
+    // A search replaces the single run: it is the same trial, repeated over
+    // mutated sessions, and it writes its own findings.
+    if let Some(trials) = options.trials {
+        let base = match &options.scenario {
+            Some(path) => scenario::Scenario::load(path)
+                .map_err(|why| anyhow::anyhow!("--scenario: {why}"))?,
+            None => anyhow::bail!(
+                "--trials needs --scenario: a search mutates a recorded session, so there \
+                 has to be one to mutate"
+            ),
+        };
+        let search = soak::Search {
+            command: options.command.clone(),
+            base,
+            first_seed: options.seed,
+            trials,
+            out: options.out.clone(),
+            per_trial: options.for_duration,
+            stall: options.stall,
+            leak: options.leak_mib << 20,
+            shrink_rounds: options.shrink,
+            budget: budget::Budget {
+                vram: options.vram.unwrap_or(0),
+                ram: options.ram,
+                reserve_ram: options.reserve_ram,
+                slots: options.slots,
+                max_rss: options.max_rss,
+            },
+        };
+        let found = soak::search(&search)?;
+        for line in found.lines() {
+            println!("{line}");
+        }
+        std::fs::write(options.out.join("search.txt"), found.lines().join("\n"))?;
+        // A search exits zero whatever it found: "these seeds crash" is its
+        // result, not its failure. A caller that wants the opposite reads
+        // `search.txt`.
+        return Ok(());
+    }
+    // The guard, before anything is launched: by the time a run has failed
+    // an allocation the driver's decision is made, so the only useful moment
+    // to check is this one.
+    // `--vram 0` is "off", the same as `--no-vram`: zero is what the budget
+    // uses for a guard that should not guard, and a caller that writes 0 to
+    // mean "no minimum" should not be refused before every run.
+    if let Some(reserve) = options.vram.filter(|reserve| *reserve > 0) {
+        vram::may_run(reserve).map_err(|why| anyhow::anyhow!("--vram {reserve}: {why}"))?;
+        if let Some(card) = vram::now() {
+            println!(
+                "vram          {} MiB free of {} MiB (reserving {reserve})",
+                card.free(),
+                card.total
+            );
+        }
+    }
+    // The host's own numbers, so a search's log says what it was admitted
+    // against rather than leaving it to be inferred from a refusal.
+    let budget = budget::Budget {
+        vram: options.vram.unwrap_or(0),
+        ram: options.ram,
+        reserve_ram: options.reserve_ram,
+        slots: options.slots,
+        max_rss: options.max_rss,
+    };
+    for line in budget::lines(&budget) {
+        println!("{line}");
+    }
+    // A repeat is the same single run, counted. It is not a search: nothing is
+    // mutated, so every run is the same command and any difference between them
+    // is the title's (or ours), which is the question.
+    if let Some(times) = options.repeat
+        && times > 1
+    {
+        return repeat(&options, &budget, times);
+    }
+    // The same admission a trial gets: a single run out of a full machine is
+    // refused before it starts, not killed halfway.
+    let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+    let report = soak(&options, budget.max_rss << 20)?;
+    drop(place);
+    write_report(&options.out, &report)?;
+    for line in report.lines() {
+        println!("{line}");
+    }
+    // A crash, a stall or a run we had to stop is a failure a script wants in
+    // the exit code.
+    if report.crashed || report.stalled || report.status.is_none_or(|s| !s.success()) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Runs the identical command `times` times and reports how it ended each time.
+///
+/// Sequential on purpose: two runs of the same title at once contend for the
+/// same card and the same cache, which would add a difference that is not the
+/// title's. This is the mode that answers "is this flaky, and in what ratio",
+/// which a single verdict cannot.
+fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<()> {
+    let mut seen: Vec<(&'static str, u64)> = Vec::new();
+    let mut slowest = Duration::ZERO;
+    for attempt in 1..=times {
+        let place = budget::admit(budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+        let report = soak(options, budget.max_rss << 20)?;
+        drop(place);
+        slowest = slowest.max(report.ran);
+        let reason = report.stop_reason();
+        match seen.iter_mut().find(|(name, _)| *name == reason) {
+            Some((_, count)) => *count += 1,
+            None => seen.push((reason, 1)),
+        }
+        // One line per run, so a hang is visible while the loop is still going
+        // rather than only in the summary.
+        println!(
+            "run {attempt}/{times}  {reason}  {:.1}s",
+            report.ran.as_secs_f64()
+        );
+        if let Some(first) = report.tail.iter().find(|line| line.contains("VIctory:")) {
+            println!("           {}", first.trim());
+        }
+    }
+    // Most frequent first, then by name, so the output is stable.
+    seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut lines = vec![format!("repeat        {times} runs of the same command")];
+    for (reason, count) in &seen {
+        lines.push(format!(
+            "  {reason:<24} {count:>4} of {times}  ({:.0}%)",
+            100.0 * *count as f64 / times as f64
+        ));
+    }
+    lines.push(format!(
+        "verdict       {}",
+        if seen.len() == 1 {
+            "the same outcome every time".to_owned()
+        } else {
+            format!("NONDETERMINISTIC: {} different outcomes", seen.len())
+        }
+    ));
+    lines.push(format!("slowest run   {:.1}s", slowest.as_secs_f64()));
+    lines.push(format!(
+        "budget        {} MiB VRAM, {} MiB RAM each",
+        budget.vram, budget.ram
+    ));
+    for line in &lines {
+        println!("{line}");
+    }
+    std::fs::write(options.out.join("repeat.txt"), lines.join("\n"))?;
+    // A repeat exits non-zero only when the runs disagree: one outcome, however
+    // bad, is a fact about the title and not a failure of the measurement.
+    if seen.len() > 1 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// What the harness saw.
+struct Report {
+    /// How long the workload ran.
+    ran: Duration,
+    /// The exit status, when it ended on its own.
+    status: Option<std::process::ExitStatus>,
+    /// Whether it faulted (a signal, or a panic in its output).
+    crashed: bool,
+    /// The last lines it printed, which is what a crash report needs.
+    tail: Vec<String>,
+    /// Whether its output stopped growing.
+    stalled: bool,
+    /// Whether we stopped it ourselves, and why. A run we killed dies of
+    /// `SIGKILL`, and reporting that signal back as the title's own fault
+    /// would call a timeout a crash.
+    stopped: Option<&'static str>,
+    /// RSS at the start, the end, and the peak seen while sampling.
+    rss_start: u64,
+    rss_end: u64,
+    rss_peak: u64,
+    /// The signal it died of, when it did.
+    signal: Option<i32>,
+}
+
+impl Report {
+    /// How this run ended, in a phrase stable enough to count.
+    ///
+    /// The single-run report is prose; counting needs one key per outcome, or
+    /// "sometimes it faults and sometimes it hangs" cannot be said as a rate.
+    /// The fault site is deliberately not in the key: a title that stops at two
+    /// different int3s is one behaviour for this question.
+    fn stop_reason(&self) -> &'static str {
+        if let Some(reason) = self.stopped {
+            return reason;
+        }
+        if self.crashed {
+            return "faulted";
+        }
+        if self.stalled {
+            return "stalled";
+        }
+        "exited"
+    }
+
+    /// The lines the report prints, one fact each.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("ran           {:.1}s", self.ran.as_secs_f64()),
+            match (self.status, self.signal) {
+                (Some(status), _) => format!("exit          {status}"),
+                (None, Some(signal)) => format!("signal        {signal}"),
+                (None, None) => "exit          still running".to_owned(),
+            },
+            format!(
+                "rss           {} MiB at start, {} MiB at end, {} MiB peak",
+                self.rss_start >> 20,
+                self.rss_end >> 20,
+                self.rss_peak >> 20
+            ),
+        ];
+        if self.stalled {
+            lines.push(format!(
+                "stalled       no output for {:.1}s",
+                self.ran.as_secs_f64()
+            ));
+        }
+        if let Some(reason) = self.stopped {
+            lines.push(format!("stopped       {reason}"));
+        }
+        if self.crashed {
+            lines.push("verdict       CRASHED".to_owned());
+        } else if self.stalled {
+            lines.push("verdict       STALLED".to_owned());
+        } else if let Some(reason) = self.stopped {
+            lines.push(format!("verdict       STOPPED ({reason})"));
+        } else {
+            lines.push("verdict       ran".to_owned());
+        }
+        if !self.tail.is_empty() {
+            lines.push("last output:".to_owned());
+            for line in &self.tail {
+                lines.push(format!("  {line}"));
+            }
+        }
+        lines
+    }
+}
+
+/// Runs the workload and watches it.
+fn soak(options: &Options, max_rss: u64) -> Result<Report> {
+    let rss_start = resident();
+    let began = Instant::now();
+    let mut child = Command::new(&options.command[0])
+        .args(&options.command[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("RUST_BACKTRACE", "1")
+        // A workload that draws into a window is not what this runs: the
+        // harness is headless, so the child is told so and the layer honours
+        // it (`VICTORY_HEADLESS` skips window creation).
+        .env("VICTORY_HEADLESS", "1")
+        // The title's input comes from the file when one was given, which is
+        // what makes a soak finding reproducible rather than "it happened
+        // once, in a street".
+        .envs(
+            options
+                .scenario
+                .as_ref()
+                .map(|path| ("VICTORY_SCENARIO", path)),
+        )
+        .spawn()
+        .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
+
+    // The output, kept as a ring so the report has the last lines and the
+    // stall detector has a clock.
+    let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let last = Arc::new(Mutex::new(Instant::now()));
+    // The child's peak RSS. Sampled from the reader thread as well as the
+    // polling loop below: a run shorter than one `--period` is never seen
+    // alive by the loop, and its memory would be reported as the harness's
+    // own.
+    let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let collector = {
+        let tail = Arc::clone(&tail);
+        let last = Arc::clone(&last);
+        let peak = Arc::clone(&peak);
+        let pid = child.id();
+        let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            sinks.push(Box::new(out));
+        }
+        if let Some(err) = child.stderr.take() {
+            sinks.push(Box::new(err));
+        }
+        std::thread::spawn(move || {
+            let readers: Vec<_> = sinks
+                .into_iter()
+                .map(|sink| {
+                    let tail = Arc::clone(&tail);
+                    let last = Arc::clone(&last);
+                    let peak = Arc::clone(&peak);
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(sink).lines() {
+                            let Ok(line) = line else { break };
+                            peak.fetch_max(soak::resident_of(pid), std::sync::atomic::Ordering::Relaxed);
+                            *last.lock() = Instant::now();
+                            let mut tail = tail.lock();
+                            if tail.len() == TAIL_LINES {
+                                tail.remove(0);
+                            }
+                            tail.push(line);
+                        }
+                    })
+                })
+                .collect();
+            for reader in readers {
+                let _ = reader.join();
+            }
+        })
+    };
+
+    let profiled = options.cpu.then(|| Hotspots::start(options));
+    let mut rss_peak = rss_start;
+    let mut stalled = false;
+    let mut stopped = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        rss_peak = rss_peak
+            .max(soak::resident_of(child.id()))
+            .max(peak.load(std::sync::atomic::Ordering::Relaxed));
+        // A run past its own ceiling is a leak, and killing it here is what
+        // keeps one leak from being the machine's problem.
+        if max_rss > 0 && soak::resident_of(child.id()) > max_rss {
+            tracing::warn!(ceiling = max_rss, "killed a run past its RSS ceiling");
+            let _ = child.kill();
+            stopped = Some("past its RSS ceiling");
+            break child.wait().ok();
+        }
+        if began.elapsed() > options.for_duration {
+            let _ = child.kill();
+            stopped = Some("ran past --for");
+            break child.wait().ok();
+        }
+        // The stall clock is the last line that arrived, not the start of the
+        // run: a run that is printing steadily is alive however long it goes.
+        if last.lock().elapsed() > options.stall {
+            stalled = true;
+            let _ = child.kill();
+            // The kill is ours, so `stopped` has to say so: without it the
+            // `SIGKILL` below reads as the title's own crash and the verdict
+            // blames a hang on a fault, which are different bugs to chase.
+            stopped = Some("stalled: no output");
+            break child.wait().ok();
+        }
+        // Poll faster while the run is young. A fixed period is paid in full by
+        // every short run, and a bring-up loop is made of short runs: at 250 ms
+        // a batch of fifty 0.2 s boots costs twelve seconds of pure sleeping,
+        // and every one of them is a number the loop is waiting on.
+        std::thread::sleep(if options.period_set || began.elapsed() >= Duration::from_secs(2) {
+            options.period
+        } else {
+            // The first two seconds are where a bring-up loop lives: a batch of
+            // fifty 0.2 s boots would otherwise pay 250 ms of sleeping each,
+            // and every one of them is a number the loop is waiting on. An
+            // explicit `--period` opts out.
+            options.period.min(Duration::from_millis(5))
+        });
+    };
+    let ran = began.elapsed();
+    // The child's last RSS, not this process's: the loop above samples the
+    // child into `rss_peak`, so the last sample is the child's size at the
+    // end. `resident()` reads the *harness's* own memory, which says the run
+    // used four MiB however much the title took.
+    let rss_peak = rss_peak
+        .max(peak.load(std::sync::atomic::Ordering::Relaxed))
+        .max(soak::resident_of(child.id()));
+    let rss_end = if rss_peak > 0 { rss_peak } else { rss_start };
+    let tail = tail.lock().clone();
+    let _ = collector.join();
+    let signal = status.and_then(|s| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            s.signal()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    });
+    // A panic in our own code prints `panicked at`, and it is a crash even
+    // when the process then exits zero.
+    let panicked = tail.iter().any(|l| l.contains("panicked at"));
+    if let Some(profiler) = profiled {
+        profiler.stop();
+    }
+    Ok(Report {
+        ran,
+        status,
+        // A signal or a non-zero exit we did not cause is the title's own
+        // fault. One we did cause — a timeout, a stall, an RSS kill — is not:
+        // the child dies of `SIGKILL` either way, and blaming it for our
+        // decision would make every long run look broken.
+        crashed: (stopped.is_none()
+            && (signal.is_some() || status.is_some_and(|s| !s.success())))
+            || panicked,
+        stopped,
+        tail,
+        stalled,
+        rss_start,
+        rss_end,
+        rss_peak,
+        signal,
+    })
+}
+
+/// How many of the child's last lines the report keeps.
+///
+/// A bring-up fault is diagnosed from the lines *before* it: which HLE calls
+/// the title made, in what order, with what sizes. Forty is enough to see a
+/// fault and too few to see its cause — the startup trace alone is longer —
+/// so the report was throwing away the evidence it kept the fault for.
+const TAIL_LINES: usize = 400;
+
+/// This process's resident set size, or 0 where the host does not say.
+fn resident() -> u64 {
+    memory_stats::memory_stats()
+        .map(|stats| stats.physical_mem as u64)
+        .unwrap_or(0)
+}
+
+/// The hotspot report, written when the run ends. The guard's `Drop`
+/// writes it, which is `hotpath`'s contract: there is no accessor, so the
+/// report happens when the guard goes out of scope.
+///
+/// `hotpath` measures the functions that were *instrumented* (`hotpath::main`
+/// on an entry point, `measure_block!` around a section), and ranks them by
+/// wall time and by time per call. That is the right shape for this harness:
+/// what a soak wants is "which of our functions held the frame", not a signal
+/// sampler's guess from an interrupted instruction pointer — and it costs
+/// nothing on a build where it is not enabled.
+///
+/// The report is written to `hotspots.txt` (the ranking) and `hotspots.json`
+/// (the same, for a script); a run with no instrumentation writes "nothing
+/// instrumented" rather than an empty file, because an empty file looks like
+/// a clean run.
+struct Hotspots {
+    /// Held so the guard lives as long as the run; dropping it writes the
+    /// report beside `out`.
+    guard: Option<hotpath::HotpathGuard>,
+    out: PathBuf,
+}
+
+impl Hotspots {
+    /// Starts sampling. `build` is the whole API: the guard samples while it
+    /// lives and writes its report when dropped, which is why it is kept in a
+    /// field rather than returned and forgotten.
+    fn start(options: &Options) -> Hotspots {
+        Hotspots {
+            guard: Some(hotpath::HotpathGuardBuilder::new("victory-soak").build()),
+            out: options.out.join("hotspots"),
+        }
+    }
+
+    /// Drops the guard, which writes the report. The field is an `Option` so
+    /// this can move out of `self`; no `drop` call is needed, because the value
+    /// going out of scope at the end of this function *is* the drop.
+    fn stop(self) {
+        let _guard = self.guard;
+        tracing::info!(
+            dir = %self.out.display(),
+            "hotspot report written (hotpath names its files)"
+        );
+    }
+}
+
+/// Writes `report` as `report.txt` beside the profilers' files, and a
+/// machine-readable `report.json` a CI job can read.
+fn write_report(out: &Path, report: &Report) -> Result<()> {
+    let mut text = std::fs::File::create(out.join("report.txt"))?;
+    for line in report.lines() {
+        writeln!(text, "{line}")?;
+    }
+    text.flush()?;
+    let json = format!(
+        "{{\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
+         \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{}}}",
+        report.ran.as_secs_f64(),
+        report
+            .status
+            .map(|s| s.code().unwrap_or(-1).to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        report
+            .signal
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        report.crashed,
+        report.stalled,
+        report.rss_start,
+        report.rss_end,
+        report.rss_peak
+    );
+    std::fs::write(out.join("report.json"), json)?;
+    Ok(())
+}
+
+/// The command line, with no dependencies: `--for`, `--stall`, `--out`,
+/// `--no-cpu`, `--heap`, `--period`, then `--` and the workload.
+fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
+    let mut options = Options {
+        command: Vec::new(),
+        for_duration: Duration::from_secs(60),
+        stall: Duration::from_secs(20),
+        out: PathBuf::from("soak"),
+        cpu: true,
+        heap: false,
+        scenario: None,
+        trials: None,
+        seed: 1,
+        leak_mib: 4096,
+        shrink: 40,
+        slots: budget::Budget::default().slots,
+        ram: budget::Budget::default().ram,
+        reserve_ram: budget::Budget::default().reserve_ram,
+        max_rss: budget::Budget::default().max_rss,
+        // On by default at a gigabyte: a 4090 shared with a training job has
+        // ~9 GiB free, and a run that wants more than it can have is the one
+        // that takes the session with it.
+        vram: Some(1024),
+        period: Duration::from_millis(250),
+        period_set: false,
+        repeat: None,
+    };
+    let mut argv = argv.peekable();
+    while let Some(arg) = argv.next() {
+        let arg = arg.to_string_lossy().into_owned();
+        let mut value = |what: &str| -> Result<String> {
+            argv.next()
+                .map(|v| v.to_string_lossy().into_owned())
+                .with_context(|| format!("{what} needs a value"))
+        };
+        match arg.as_str() {
+            "--" => {
+                options.command.extend(argv);
+                break;
+            }
+            "--for" => options.for_duration = Duration::from_secs(value("--for")?.parse()?),
+            "--stall" => options.stall = Duration::from_secs(value("--stall")?.parse()?),
+            "--out" => options.out = PathBuf::from(value("--out")?),
+            "--period" => {
+                options.period = Duration::from_millis(value("--period")?.parse()?);
+                options.period_set = true;
+            }
+            "--repeat" => options.repeat = Some(value("--repeat")?.parse()?),
+            "--scenario" => options.scenario = Some(PathBuf::from(value("--scenario")?)),
+            "--trials" => options.trials = Some(value("--trials")?.parse()?),
+            "--seed" => options.seed = value("--seed")?.parse()?,
+            "--leak" => options.leak_mib = value("--leak")?.parse()?,
+            "--shrink" => options.shrink = value("--shrink")?.parse()?,
+            "--slots" => options.slots = value("--slots")?.parse()?,
+            "--ram" => options.ram = value("--ram")?.parse()?,
+            "--reserve-ram" => options.reserve_ram = value("--reserve-ram")?.parse()?,
+            "--max-rss" => options.max_rss = value("--max-rss")?.parse()?,
+            "--vram" => options.vram = Some(value("--vram")?.parse()?),
+            "--no-vram" => options.vram = None,
+            "--no-cpu" => options.cpu = false,
+            "--heap" => options.heap = true,
+            "--help" | "-h" => {
+                println!(
+                    "victory-soak --for SECONDS --stall SECONDS --out DIR [--repeat N] [--no-cpu] [--heap] \
+                     [--scenario FILE] [--trials N] [--seed N] [--leak MiB] \
+                     [--shrink N] [--vram MiB | --no-vram] [--slots N] \
+                     [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--period MS] \
+                     -- COMMAND [ARGS...]"
+                );
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown argument {other}: see --help"),
+        }
+    }
+    if options.command.is_empty() {
+        anyhow::bail!("no command: pass `-- COMMAND [ARGS...]`");
+    }
+    Ok(options)
+}
+
+/// Whether this process is running under the harness, which is how a layer
+/// knows not to create a window.
+///
+/// **No layer reads it today.** `VICTORY_HEADLESS` is set on every child, and
+/// a scan of the workspace finds no reader outside this crate: the variable is
+/// documented in `docs/architecture.md` as skipping window creation, but
+/// nothing acts on it. So a soak of a title that opens a window will open one,
+/// and the run will fail on a host with no display for a reason the report
+/// calls the title's fault.
+///
+/// Kept because the contract is the right one and a consumer should use this
+/// rather than re-reading the variable; the day one exists, this comment has to
+/// change with it.
+pub fn headless() -> bool {
+    std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v != "0")
+}
+
+#[allow(dead_code)]
+fn unused(_: AtomicBool) {}

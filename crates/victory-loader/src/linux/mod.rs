@@ -22,6 +22,8 @@ pub mod stacks;
 pub mod teb;
 pub mod thread;
 pub mod tls;
-mod unwind;
+/// The x64 unwinder: the function-table registry and `RtlVirtualUnwind`,
+/// which is what a title's own stack walk and its `throw` both use.
+pub mod unwind;
 pub mod vm;
 pub mod watch;

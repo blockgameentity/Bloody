@@ -49,7 +49,7 @@
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -155,7 +155,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     if count == 0 || count > HEAP_TILES {
         return None;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = POOL.lock();
     let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
     let index = match found {
         Some(index) => index,
@@ -215,7 +215,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
 /// the tiles is dropped: nothing on the card reads through its mappings
 /// any more, as for any host texture that is dropped.)
 fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = POOL.lock();
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
     };
@@ -372,7 +372,7 @@ impl Tiled {
         room: bool,
     ) -> (bool, bool) {
         let held = held & self.every_level();
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.given.lock();
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -406,7 +406,7 @@ impl Tiled {
         levels: u32,
     ) -> bool {
         let levels = levels & self.every_level();
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.given.lock();
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -466,7 +466,7 @@ impl Tiled {
 
     /// Of `levels` (a bit a level), the ones that have no tiles now.
     pub(crate) fn without(&self, levels: u32) -> u32 {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.given.lock();
         self.without_locked(&given, levels)
     }
 
@@ -503,7 +503,7 @@ impl Tiled {
         named: u32,
         may: u32,
     ) -> bool {
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.given.lock();
         self.give_locked(&mut given, queue, device, texture, named, may)
     }
 
@@ -602,7 +602,7 @@ impl Tiled {
     /// Whether level `level` has tiles.
     #[cfg(test)]
     fn has_tiles(&self, level: u32) -> bool {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.given.lock();
         match given.levels.get(level as usize) {
             Some(&has) => has,
             None => level < self.levels && given.packed,
@@ -612,7 +612,7 @@ impl Tiled {
     /// Whether every level has tiles.
     #[cfg(test)]
     fn whole(&self) -> bool {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.given.lock();
         given.levels.iter().all(|&has| has) && (self.packed == 0 || given.packed)
     }
 
@@ -623,7 +623,7 @@ impl Tiled {
 
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.given.lock();
         given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
     }
 }
@@ -1221,12 +1221,12 @@ void look() {
         let upload = rig.filled(&layout, |_| 0xa5);
         let read = rig.round_trip(&first, &layout, Some(&upload));
         assert!(all(&read[level as usize], 0xa5));
-        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let runs = first_tiles.given.lock().runs.clone();
         drop(first_tiles);
         drop(first);
         let (second, second_tiles) = rig.reserved(&desc);
         rig.give(&second_tiles, &second, 1 << level);
-        let reused = second_tiles.given.lock().unwrap().runs == runs;
+        let reused = second_tiles.given.lock().runs == runs;
         let unwritten = rig.round_trip(&second, &layout, None);
         eprintln!(
             "a level given tiles and not written reads {:?} (its tiles are the first texture's: {reused})",
@@ -1253,7 +1253,7 @@ void look() {
         // Level 1 of a 1024 texture: four tiles.
         assert!(tiled.standard.len() > 1 && tiled.standard[1] >= 2);
         rig.give(&tiled, &texture, 1 << 1);
-        let runs = tiled.given.lock().unwrap().runs.len();
+        let runs = tiled.given.lock().runs.len();
         eprintln!("level 1 ({} tiles) was mapped on {runs} ranges", tiled.standard[1]);
         assert!(runs >= 2, "the single free tiles were not used first");
         let upload = rig.filled(&layout, |_| 0x77);

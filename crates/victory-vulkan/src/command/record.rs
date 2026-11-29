@@ -226,6 +226,17 @@ pub struct CommandBuffer<'a> {
 }
 
 impl<'a> CommandBuffer<'a> {
+    /// A view of a buffer this crate already allocated, for
+    /// [`Ring`](super::Ring), which owns the pool and must still hand out a
+    /// borrow that ends with the call.
+    pub(crate) fn adopt(device: &'a Device, buffer: vk::CommandBuffer) -> CommandBuffer<'a> {
+        CommandBuffer {
+            device,
+            buffer,
+            recording: false,
+        }
+    }
+
     /// The raw handle, for submission and for a layer that must hold one.
     pub fn raw(&self) -> vk::CommandBuffer {
         self.buffer
@@ -234,6 +245,12 @@ impl<'a> CommandBuffer<'a> {
     /// The device the buffer was allocated on.
     pub fn device(&self) -> &'a ash::Device {
         self.device.device()
+    }
+
+    /// The backend's device, which is what a caller that has to ask *which
+    /// extensions and features* the device got needs.
+    pub fn backend_device(&self) -> &'a Device {
+        self.device
     }
 
     /// Whether a recording is open right now.

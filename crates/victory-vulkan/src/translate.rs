@@ -1,0 +1,465 @@
+//! The console's resource *content*, in Vulkan's terms.
+//!
+//! This is the last piece of the port: not how a command is recorded
+//! ([`crate::stream`]) and not where its handles come from
+//! ([`crate::command`]), but what a title's descriptors *mean*. A title
+//! describes a texture with one `ResourceDesc` of plain integers — dimension,
+//! format number, mip count, sample count — and a pipeline state with more of
+//! the same. Every one of those numbers is in the console's own numbering, and
+//! the translation to Vulkan is this module.
+//!
+//! Three rules hold throughout, and they are why this is a module rather than
+//! a `match` at each call site:
+//!
+//! - **A number that has no Vulkan form is refused, with the number.** The
+//!   console's XR-bias layout, a format Vulkan does not have, a sample count
+//!   Vulkan does not offer: a silently wrong guess is a texture that samples
+//!   as garbage, and a bug report that says "format 24" is actionable.
+//! - **Nothing here needs a driver.** Every function is a pure mapping from
+//!   integers to descriptions, so the whole table is testable on a machine
+//!   with no Vulkan at all — which is what makes it possible to check the
+//!   translation against the console's own table instead of against a frame.
+//! - **The shapes are the backend's own.** A texture becomes
+//!   [`image::Description`], a buffer becomes [`buffer::Usage`]; nothing about
+//!   the console leaks into what `vkCreateImage` is called with.
+
+use ash::vk;
+
+use crate::buffer::Usage;
+use crate::format;
+use crate::image::Description;
+
+/// The console's resource dimension numbers: one-dimensional, two, three,
+/// buffer, and the two tile-shaped ones.
+pub const DIMENSION_BUFFER: u32 = 1;
+
+/// The console's `ResourceDesc`, as the fields the translation needs.
+///
+/// Not the whole 64-byte structure: what a title puts in its padding is not
+/// this module's business, and a caller that has the structure only has to
+/// copy the fields it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Content {
+    /// `D3D12_RESOURCE_DIMENSION`: 1 buffer, 2 texture 1D, 3 texture 2D,
+    /// 4 texture 3D.
+    pub dimension: u32,
+    /// Width in texels, or in bytes for a buffer.
+    pub width: u64,
+    /// Height in texels: 1 for a buffer or a 1D texture.
+    pub height: u32,
+    /// Depth or array size: 1 for a plain texture.
+    pub depth_or_array_size: u16,
+    /// Mip levels, 1 for an unmipped texture.
+    pub mips: u16,
+    /// The format number, in the console's (DXGI's) numbering.
+    pub format: u32,
+    /// Samples per pixel; 1 for a non-multisampled texture.
+    pub samples: u32,
+    /// The layout number: 0 is "unknown", which is what a plain texture
+    /// says, and 1 is the row-major (linear) layout a console buffer holds.
+    pub layout: u32,
+}
+
+impl Content {
+    /// A plain committed texture, which is most of what a title makes.
+    pub fn texture(format: u32, width: u64, height: u32) -> Content {
+        Content {
+            dimension: 3,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            layout: 0,
+        }
+    }
+
+    /// A buffer of `bytes` bytes.
+    pub fn buffer(bytes: u64) -> Content {
+        Content {
+            dimension: DIMENSION_BUFFER,
+            width: bytes,
+            height: 1,
+            depth_or_array_size: 1,
+            mips: 1,
+            format: 0,
+            samples: 1,
+            layout: 1,
+        }
+    }
+
+    /// Whether this is a buffer, which is the one dimension whose translation
+    /// is a usage set rather than a texture description.
+    pub fn is_buffer(&self) -> bool {
+        self.dimension == DIMENSION_BUFFER
+    }
+
+    /// What a shader may do with this buffer, in Vulkan's terms.
+    ///
+    /// The console's `flags` field says which of the eight uses a title
+    /// declared; without it, this is the conservative set every console
+    /// buffer in this backend's recordings needs: storage, transfer and
+    /// indirect. A caller that knows better narrows it.
+    pub fn buffer_usage(&self) -> Usage {
+        Usage {
+            storage: true,
+            transfer: true,
+            indirect: true,
+            ..Usage::default()
+        }
+    }
+
+    /// The texture this describes, or why Vulkan cannot have it.
+    pub fn image(&self) -> Result<Description, String> {
+        if self.is_buffer() {
+            return Err(format!(
+                "a buffer of {} bytes is not an image",
+                self.width
+            ));
+        }
+        // Only a 2D texture is expressible here: a 1D or 3D texture is a
+        // shape `image::Description` does not carry yet, and guessing 2D for
+        // a 3D texture samples the wrong slices.
+        if self.dimension != 3 {
+            return Err(format!(
+                "resource dimension {} has no image description here: only 2D textures do \
+                 (three-dimensional and one-dimensional textures are not translated yet)",
+                self.dimension
+            ));
+        }
+        if self.samples > 1 {
+            return Err(format!(
+                "{} samples per pixel: this backend's images are single-sampled \
+                 (a multisampled target resolves through its own pass)",
+                self.samples
+            ));
+        }
+        let Some(format) = format::from_console(self.format) else {
+            return Err(format!(
+                "console format {} has no Vulkan format (see `format::from_console` for the \
+                 set this backend knows)",
+                self.format
+            ));
+        };
+        let width = u32::try_from(self.width).map_err(|_| {
+            format!(
+                "a {} texel wide texture is wider than Vulkan's limit of {}",
+                self.width,
+                u32::MAX
+            )
+        })?;
+        let description = Description {
+            format,
+            width,
+            height: self.height,
+            mips: u32::from(self.mips),
+            layers: u32::from(self.depth_or_array_size),
+            usage: image_usage(format),
+        };
+        // A zero-sized or undefined-format texture is refused here, by the
+        // same check `vkCreateImage` would make, so the error names the
+        // texture rather than the driver call.
+        description.validate()?;
+        let mut description = description;
+        description.mips = description.mip_levels();
+        description.layers = description.array_layers();
+        Ok(description)
+    }
+
+    /// How many bytes the texture's texels occupy, when that is computable.
+    ///
+    /// Only the uncompressed formats [`format::byte_size`] knows: a
+    /// block-compressed texture's size is a property of the blocks, and a
+    /// wrong number here is an upload that copies the wrong bytes, so it is
+    /// `None` rather than an estimate.
+    pub fn image_bytes(&self) -> Option<u64> {
+        let description = self.image().ok()?;
+        let mut total = 0u64;
+        for level in 0..description.mips {
+            let width = (description.width >> level).max(1);
+            let height = (description.height >> level).max(1);
+            total = total.checked_add(format::byte_size(
+                description.format,
+                width,
+                height,
+            )?)?;
+        }
+        total.checked_mul(u64::from(description.layers))
+    }
+}
+
+/// What an image in `format` is used for: sampled, copied into, and a
+/// transfer source. A depth format is also a depth attachment, because a
+/// title's depth target is the same object a shader reads.
+fn image_usage(format: vk::Format) -> vk::ImageUsageFlags {
+    let mut usage = crate::image::default_usage();
+    if crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
+        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    } else {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    usage | vk::ImageUsageFlags::STORAGE
+}
+
+/// A console primitive topology, as Vulkan's.
+///
+/// The console's numbering is D3D12's: 1 point list, 2 line list, 3 line
+/// strip, 4 triangle list, 5 triangle strip. Patch lists and the adjacency
+/// forms are refused by name rather than defaulted to a triangle list, which
+/// would draw the wrong geometry instead of failing.
+pub fn topology(console: u32) -> Result<vk::PrimitiveTopology, String> {
+    Ok(match console {
+        1 => vk::PrimitiveTopology::POINT_LIST,
+        2 => vk::PrimitiveTopology::LINE_LIST,
+        3 => vk::PrimitiveTopology::LINE_STRIP,
+        4 => vk::PrimitiveTopology::TRIANGLE_LIST,
+        5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        other => {
+            return Err(format!(
+                "console primitive topology {other} has no plain Vulkan form \
+                 (1-5 are point, line, line strip, triangle and triangle strip; \
+                 adjacency and patch lists need a tessellation pipeline)"
+            ));
+        }
+    })
+}
+
+/// A console comparison function, as Vulkan's.
+///
+/// D3D12's numbering: 1 never, 2 less, 3 equal, 4 less or equal, 5 greater,
+/// 6 not equal, 7 greater or equal, 8 always. Zero is "use the default",
+/// which for a depth test is less-or-equal — the console's own default — and
+/// is spelled out here so a state block that leaves it zero reads correctly.
+pub fn compare(console: u32) -> Result<vk::CompareOp, String> {
+    Ok(match console {
+        0 => vk::CompareOp::LESS_OR_EQUAL,
+        1 => vk::CompareOp::NEVER,
+        2 => vk::CompareOp::LESS,
+        3 => vk::CompareOp::EQUAL,
+        4 => vk::CompareOp::LESS_OR_EQUAL,
+        5 => vk::CompareOp::GREATER,
+        6 => vk::CompareOp::NOT_EQUAL,
+        7 => vk::CompareOp::GREATER_OR_EQUAL,
+        8 => vk::CompareOp::ALWAYS,
+        other => return Err(format!("comparison function {other} is not one of 0-8")),
+    })
+}
+
+/// A console blend factor, as Vulkan's.
+///
+/// D3D12's numbering: 1 zero, 2 one, 3 source colour, 4 one-minus-source
+/// colour, 5 source alpha, 6 one-minus-source alpha, 7 destination alpha,
+/// 8 one-minus-destination alpha, 9 destination colour, 10 one-minus-
+/// destination colour, 11 source alpha saturated, 12/13 blend factor,
+/// 14/15 source colour 1. `SAMPLE_ALPHA_TO_COVERAGE` is not a blend factor
+/// and is refused.
+pub fn blend_factor(console: u32) -> Result<vk::BlendFactor, String> {
+    Ok(match console {
+        1 => vk::BlendFactor::ZERO,
+        2 => vk::BlendFactor::ONE,
+        3 => vk::BlendFactor::SRC_COLOR,
+        4 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        5 => vk::BlendFactor::SRC_ALPHA,
+        6 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        7 => vk::BlendFactor::DST_ALPHA,
+        8 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        9 => vk::BlendFactor::DST_COLOR,
+        10 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        11 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        14 => vk::BlendFactor::SRC1_COLOR,
+        15 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        other => {
+            return Err(format!(
+                "blend factor {other} is not translatable here \
+                 (12 and 13 are the blend-constant factors, which need the pass's own constant)"
+            ));
+        }
+    })
+}
+
+/// A console blend operation, as Vulkan's: 1 add, 2 subtract, 3
+/// reverse-subtract, 4 minimum, 5 maximum.
+pub fn blend_op(console: u32) -> Result<vk::BlendOp, String> {
+    Ok(match console {
+        1 => vk::BlendOp::ADD,
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        other => return Err(format!("blend operation {other} is not one of 1-5")),
+    })
+}
+
+/// A console cull mode, as [`crate::pipeline::Cull`]: 1 none, 2 front, 3 back.
+pub fn cull(console: u32) -> Result<crate::pipeline::Cull, String> {
+    use crate::pipeline::Cull;
+    Ok(match console {
+        1 => Cull::None,
+        2 => Cull::Front,
+        3 => Cull::Back,
+        other => return Err(format!("cull mode {other} is not one of 1-3")),
+    })
+}
+
+/// Whether a console blend description blends at all.
+///
+/// D3D12's `RenderTargetBlendDesc` has no "enabled" bit: a target is opaque
+/// when its source factor is one and its destination factor is zero, which is
+/// what this says. A translation that keyed on a bit that does not exist
+/// would blend every target.
+pub fn blends(src: u32, dst: u32) -> bool {
+    !(src == 2 && dst == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The console's most common texture translates exactly, and its usage
+    /// includes the transfer destination an upload needs.
+    #[test]
+    fn a_plain_texture_translates() {
+        let image = Content::texture(61, 256, 128).image().expect("rgba8 256x128");
+        assert_eq!(image.format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!((image.width, image.height), (256, 128));
+        assert_eq!((image.mips, image.layers), (1, 1));
+        assert!(image.usage.contains(vk::ImageUsageFlags::SAMPLED));
+        assert!(image.usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+        assert!(image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+    }
+
+    /// A depth texture is a depth attachment and not a colour one, which is
+    /// the difference that makes a depth pass legal.
+    #[test]
+    fn a_depth_texture_is_a_depth_attachment() {
+        let image = Content::texture(40, 64, 64).image().expect("d32");
+        assert_eq!(image.format, vk::Format::D32_SFLOAT);
+        assert!(image.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(!image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+    }
+
+    /// Mipmapped and arrayed textures keep both counts, and a zero in either
+    /// field means one rather than zero.
+    #[test]
+    fn mips_and_layers_are_kept_and_zero_means_one() {
+        let mut content = Content::texture(61, 512, 512);
+        content.mips = 10;
+        content.depth_or_array_size = 6;
+        let image = content.image().expect("a cubemap");
+        assert_eq!(image.mips, 10);
+        assert_eq!(image.layers, 6);
+
+        content.mips = 0;
+        content.depth_or_array_size = 0;
+        let image = content.image().expect("a plain texture");
+        assert_eq!(image.mips, 1);
+        assert_eq!(image.layers, 1);
+    }
+
+    /// A buffer is not an image, and a buffer's usage is the indirect set.
+    #[test]
+    fn a_buffer_is_not_an_image_and_carries_the_indirect_usage() {
+        let content = Content::buffer(4096);
+        assert!(content.is_buffer());
+        assert!(content.image().is_err());
+        let usage = content.buffer_usage();
+        assert!(usage.storage && usage.transfer && usage.indirect);
+        assert!(!usage.vertex && !usage.index);
+        assert_eq!(usage.flags() & vk::BufferUsageFlags::VERTEX_BUFFER, vk::BufferUsageFlags::empty());
+    }
+
+    /// Every refusal names the number it refused, because a bug report that
+    /// says "format 24" is the whole point.
+    #[test]
+    fn an_untranslatable_resource_names_its_number() {
+        let unknown_format = Content::texture(24, 64, 64).image().expect_err("XR bias");
+        assert!(unknown_format.contains("24"), "{unknown_format}");
+
+        let mut sampled = Content::texture(61, 64, 64);
+        sampled.samples = 4;
+        let multisampled = sampled.image().expect_err("4 samples");
+        assert!(multisampled.contains('4'), "{multisampled}");
+
+        let mut three = Content::texture(61, 64, 64);
+        three.dimension = 4;
+        assert!(three.image().is_err(), "a 3D texture is not a 2D one");
+
+        let empty = Content::texture(61, 0, 64).image().expect_err("no texels");
+        assert!(empty.contains('0'), "{empty}");
+    }
+
+    /// The texel count is the sum over the mips of one layer, times the
+    /// layers, and a block-compressed format has no computable size.
+    #[test]
+    fn the_texel_bytes_follow_the_mips_and_layers() {
+        // RGBA8 is four bytes a texel, so 4x4 is 64 bytes, 2x2 is 16 and 1x1
+        // is 4: three levels are 84 bytes a layer, and two layers 168.
+        let mut content = Content::texture(61, 4, 4);
+        content.mips = 3;
+        content.depth_or_array_size = 2;
+        assert_eq!(content.image_bytes(), Some((64 + 16 + 4) * 2));
+
+        // One level of two layers is just the texels twice.
+        let mut flat = Content::texture(61, 4, 4);
+        flat.depth_or_array_size = 2;
+        assert_eq!(flat.image_bytes(), Some(64 * 2));
+
+        // A BC1 texture's size depends on its blocks, and this backend says
+        // so rather than estimating.
+        assert_eq!(Content::texture(71, 4, 4).image_bytes(), None);
+    }
+
+    /// The topology table is the console's five and nothing else.
+    #[test]
+    fn the_topologies_translate_or_are_refused() {
+        assert_eq!(topology(4).unwrap(), vk::PrimitiveTopology::TRIANGLE_LIST);
+        assert_eq!(topology(5).unwrap(), vk::PrimitiveTopology::TRIANGLE_STRIP);
+        assert_eq!(topology(1).unwrap(), vk::PrimitiveTopology::POINT_LIST);
+        assert_eq!(topology(2).unwrap(), vk::PrimitiveTopology::LINE_LIST);
+        assert_eq!(topology(3).unwrap(), vk::PrimitiveTopology::LINE_STRIP);
+        for refused in [0, 6, 7, 8, 9, 10, 0xff] {
+            let error = topology(refused).expect_err("not a plain topology");
+            assert!(error.contains(&refused.to_string()), "{error}");
+        }
+    }
+
+    /// The comparison table covers 0-8, and zero is the depth default rather
+    /// than "no comparison".
+    #[test]
+    fn the_comparisons_translate_with_a_real_default() {
+        assert_eq!(compare(0).unwrap(), vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(compare(2).unwrap(), vk::CompareOp::LESS);
+        assert_eq!(compare(8).unwrap(), vk::CompareOp::ALWAYS);
+        assert_eq!(compare(1).unwrap(), vk::CompareOp::NEVER);
+        assert!(compare(9).is_err());
+    }
+
+    /// A target is opaque exactly when it does not blend, which is the
+    /// console's own encoding of "blend disabled".
+    #[test]
+    fn a_target_is_opaque_when_it_does_not_blend() {
+        assert!(!blends(2, 1), "one and zero is opaque");
+        assert!(blends(5, 6), "source alpha over one-minus is blending");
+        assert!(blends(1, 2), "zero to one is blending, oddly but legally");
+        assert_eq!(blend_factor(3).unwrap(), vk::BlendFactor::SRC_COLOR);
+        assert_eq!(blend_op(2).unwrap(), vk::BlendOp::SUBTRACT);
+        assert!(blend_factor(12).is_err(), "the blend constant needs the pass");
+        assert!(blend_op(6).is_err());
+    }
+
+    /// The cull modes map one for one, and the default draws both faces.
+    #[test]
+    fn the_cull_modes_translate() {
+        assert_eq!(cull(1).unwrap(), crate::pipeline::Cull::None);
+        assert_eq!(cull(2).unwrap(), crate::pipeline::Cull::Front);
+        assert_eq!(cull(3).unwrap(), crate::pipeline::Cull::Back);
+        assert_eq!(
+            crate::pipeline::Cull::default(),
+            crate::pipeline::Cull::None,
+            "a pipeline with no cull state draws both faces"
+        );
+        assert!(cull(0).is_err());
+        assert!(cull(4).is_err());
+    }
+}

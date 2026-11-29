@@ -49,6 +49,11 @@ pub struct Swapchain {
     loader: ash::khr::swapchain::Device,
     handle: vk::SwapchainKHR,
     images: Vec<vk::Image>,
+    /// One view per image, over its whole colour aspect: what a dynamic
+    /// rendering pass names. Created with the swapchain because a frame
+    /// cannot be recorded without one, and destroyed with it because a view
+    /// outliving its image is a dangling handle.
+    views: Vec<vk::ImageView>,
     format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
 }
@@ -123,11 +128,21 @@ impl Swapchain {
         let images = unsafe { loader.get_swapchain_images(handle) }
             .map_err(|e| format!("vkGetSwapchainImagesKHR: {e}"))?;
 
+        let views = match make_views(device, &images, format.format) {
+            Ok(views) => views,
+            Err(e) => {
+                // SAFETY: the swapchain was created above and owns the
+                // images; nothing has a view of them yet.
+                unsafe { loader.destroy_swapchain(handle, None) };
+                return Err(e);
+            }
+        };
         Ok(Swapchain {
             device: device.clone(),
             loader,
             handle,
             images,
+            views,
             format,
             extent,
         })
@@ -151,6 +166,14 @@ impl Swapchain {
     /// The images, in the order Vulkan indexes them.
     pub fn images(&self) -> &[vk::Image] {
         &self.images
+    }
+
+    /// One view per image, over the colour aspect of the whole image.
+    ///
+    /// In the order [`images`](Self::images) is, so the index an acquire
+    /// returns indexes both.
+    pub fn views(&self) -> &[vk::ImageView] {
+        &self.views
     }
 
     /// Acquires the next image, classifying the results that are not
@@ -200,11 +223,52 @@ impl Swapchain {
     }
 }
 
+/// A view of every image in `images`, or the first failure.
+fn make_views(
+    device: &ash::Device,
+    images: &[vk::Image],
+    format: vk::Format,
+) -> Result<Vec<vk::ImageView>, String> {
+    let mut views = Vec::with_capacity(images.len());
+    for image in images {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(*image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        // SAFETY: `image` belongs to the swapchain the caller owns, and the
+        // create info borrows nothing.
+        match unsafe { device.create_image_view(&info, None) } {
+            Ok(view) => views.push(view),
+            Err(e) => {
+                for view in views {
+                    // SAFETY: created above and owned by this call until now.
+                    unsafe { device.destroy_image_view(view, None) };
+                }
+                return Err(format!("vkCreateImageView(swapchain): {e}"));
+            }
+        }
+    }
+    Ok(views)
+}
+
 impl Drop for Swapchain {
     fn drop(&mut self) {
+        // The views first: a view of an image that no longer exists is a
+        // dangling handle, and `vkDestroySwapchainKHR` frees the images.
+        for view in self.views.drain(..) {
+            // SAFETY: created by this object for this swapchain's images.
+            unsafe { self.device.destroy_image_view(view, None) };
+        }
         // SAFETY: the swapchain was created by this object and the device
         // outlives it (we hold a clone, so it cannot have been dropped).
         unsafe { self.loader.destroy_swapchain(self.handle, None) };
-        let _ = &self.device;
     }
 }

@@ -126,8 +126,8 @@ pub(crate) fn evict_on() -> bool {
 
 /// Slots picked by index that slot eviction put back to null, by index,
 /// with the heaps (addresses) they are of.
-static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static EVICTED: parking_lot::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// Slots of [`EVICTED`] noted, and queued again when a shader read them.
 pub(crate) static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -135,7 +135,7 @@ pub(crate) static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Slot `index` of heap `heap`, picked by index, was put back to null by
 /// slot eviction: the next mark of it queues it again.
 pub(crate) fn evicted(heap: usize, index: u32) {
-    let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = EVICTED.lock();
     let heaps = e.entry(index).or_default();
     if !heaps.contains(&heap) {
         heaps.push(heap);
@@ -152,7 +152,7 @@ fn take(m: &Marks, frame: u64) {
     let mut chunk = [0u32; 4];
     let part = used_words() / PARTS;
     let from = (COUNTS[0].load(Relaxed) as usize % PARTS) * part;
-    let watched = !EVICTED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let watched = !EVICTED.lock().is_empty();
     let mut again = Vec::new();
     for w in (from..from + part).step_by(4) {
         // SAFETY: inside the mapping (above), 16-byte aligned (a buffer
@@ -180,7 +180,7 @@ fn take(m: &Marks, frame: u64) {
     }
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
-            let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut e = EVICTED.lock();
             again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect()
         };
         for (index, heaps) in back {
@@ -202,7 +202,7 @@ fn take(m: &Marks, frame: u64) {
         COUNTS[2].store(now, Relaxed);
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
-        let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = EVICTED.lock().len();
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1): {sweep} marked over the last {PARTS} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \

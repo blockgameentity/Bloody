@@ -989,7 +989,7 @@ impl Player {
         let device: ID3D12Device2 = self.device.cast()?;
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
-        let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
+        let made: parking_lot::Mutex<Vec<(u32, Made)>> = parking_lot::Mutex::default();
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get() / 2)
             .max(1);
@@ -1465,7 +1465,7 @@ impl Player {
                 .with_context(|| format!("waiting to reuse staging for upload batch {n}"))?;
             let map = stagings[k].1;
             let next = AtomicUsize::new(0);
-            let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+            let failed: parking_lot::Mutex<Option<std::io::Error>> = parking_lot::Mutex::default();
             std::thread::scope(|scope| {
                 for _ in 0..8.min(batch.len()) {
                     scope.spawn(|| {

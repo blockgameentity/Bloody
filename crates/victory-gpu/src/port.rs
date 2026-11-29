@@ -50,7 +50,7 @@
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -146,7 +146,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut regions = REGIONS.lock();
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
@@ -254,7 +254,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
         return;
     }
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut regions = REGIONS.lock();
     let before = regions.len();
     regions.retain(|r| r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
@@ -382,9 +382,9 @@ mod tests {
             rig.store(&placed.buffer, placed.bias + 3 * K as u64, &[0x5a; 256]).unwrap();
             assert!(std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
             // Another buffer in the same stretch: the same region.
-            let regions = REGIONS.lock().unwrap().len();
+            let regions = REGIONS.lock().len();
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
+            assert_eq!(REGIONS.lock().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
             // The title's views may change under the heap.
             drop((placed, second));

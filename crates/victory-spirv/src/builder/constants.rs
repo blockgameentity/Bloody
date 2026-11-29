@@ -3,7 +3,7 @@
 use crate::module::Id;
 use crate::ops::Op;
 
-use super::Builder;
+use super::{Builder, ConstantKey};
 
 impl Builder {
     /// The unsigned 32-bit constant `value`.
@@ -89,8 +89,7 @@ impl Builder {
     /// An `OpConstant` of `ty` whose literal words are `words`. Cached by
     /// `(type, words)`, so asking twice emits one constant.
     fn constant_typed(&mut self, ty: Id, words: &[u32]) -> Id {
-        let mut key = vec![ty.0];
-        key.extend_from_slice(words);
+        let key = ConstantKey::new(ty, words);
         if let Some(existing) = self.constant_cache.get(&key) {
             return *existing;
         }

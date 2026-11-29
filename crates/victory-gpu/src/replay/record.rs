@@ -86,15 +86,15 @@ fn parse_at(text: &str) -> At {
 }
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock()
 }
 
-pub(super) fn read<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(|e| e.into_inner())
+pub(super) fn read<T>(m: &RwLock<T>) -> parking_lot::RwLockReadGuard<'_, T> {
+    m.read()
 }
 
-fn write<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(|e| e.into_inner())
+fn write<T>(m: &RwLock<T>) -> parking_lot::RwLockWriteGuard<'_, T> {
+    m.write()
 }
 
 /// A resource that lives.

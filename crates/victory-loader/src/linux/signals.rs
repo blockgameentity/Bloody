@@ -317,6 +317,28 @@ impl std::fmt::Write for Line {
     }
 }
 
+/// Where `rip` is in this binary as a file offset, or `None` if it is not in
+/// it (a fault in a library, in a title image, or in a JIT's memory).
+///
+/// The mapping's own offset is used, not a base: the load address and the file
+/// offset differ by the ELF header, and only `/proc/self/maps` knows both.
+fn own_code_offset(rip: u64) -> Option<u64> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let line = maps.lines().find(|line| {
+        line.contains(" r-xp ")
+            && line
+                .rsplit(' ')
+                .next()
+                .is_some_and(|path| path.ends_with(env!("CARGO_PKG_NAME")) || path.contains("victory"))
+    })?;
+    let mut parts = line.split_whitespace();
+    let range = parts.next()?;
+    let _perms = parts.next()?;
+    let offset = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let start = u64::from_str_radix(range.split('-').next()?, 16).ok()?;
+    Some(offset.wrapping_add(rip.checked_sub(start)?))
+}
+
 /// A fault that is not a title exception: say so, then pass it to the
 /// handler before ours, or the default action.
 ///
@@ -340,6 +362,17 @@ unsafe fn host_fault(
     );
     // SAFETY: write(2) of our buffer.
     unsafe { libc::write(2, line.bytes.as_ptr().cast(), line.len) };
+    // Where in *our* binary the fault was, in the same units a symbol file
+    // uses: a `signal 11` with no frame is a report nobody can act on.
+    let mut where_at = Line {
+        bytes: [0; 256],
+        len: 0,
+    };
+    if let Some(offset) = own_code_offset(rip) {
+        let _ = writeln!(where_at, "VIctory: in our own code at +{offset:#x}\n");
+        // SAFETY: write(2) of our buffer.
+        unsafe { libc::write(2, where_at.bytes.as_ptr().cast(), where_at.len) };
+    }
     let index = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
     // SAFETY: PREVIOUS was written before our handler was installed.
     let previous = unsafe { PREVIOUS[index].assume_init() };

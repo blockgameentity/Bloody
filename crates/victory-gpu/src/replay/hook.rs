@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Methods in a copied table: more than any D3D12 interface has (an
@@ -101,7 +101,7 @@ pub(super) unsafe fn install(
     state: *const c_void,
     patch: impl FnOnce(&mut [usize; SLOTS]),
 ) -> bool {
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = MADE.lock();
     // SAFETY: a live COM object starts with its table's address.
     let at = unsafe { *this.cast::<usize>() };
     if made.contains(&at) {
@@ -147,7 +147,7 @@ pub(super) unsafe fn table(this: *mut c_void) -> usize {
 pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     // SAFETY: the caller's.
     let at = unsafe { table(this) };
-    MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+    MADE.lock().contains(&at)
 }
 
 /// After a method that may have set the object's table pointer anew: it
@@ -184,7 +184,7 @@ pub(super) unsafe fn again(
 /// # Safety
 /// `this` is a live object, used by no other thread now.
 pub(super) unsafe fn remove(this: *mut c_void) {
-    let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let made = MADE.lock();
     // SAFETY: as in `install`.
     unsafe {
         let at = *this.cast::<usize>();

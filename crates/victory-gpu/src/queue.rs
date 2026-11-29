@@ -40,7 +40,7 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
-    held: std::sync::Mutex<Vec<Held>>,
+    held: parking_lot::Mutex<Vec<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -60,11 +60,11 @@ enum Held {
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static WAITING: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
 
 #[cfg(windows)]
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
@@ -322,7 +322,7 @@ pub(crate) fn release_held(all: bool) {
         return;
     }
     // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RELEASING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -544,7 +544,7 @@ pub(crate) extern "system" fn create(
 /// done with a queue's submission later, on another thread, when the
 /// queue may have been let go ([`kind_of`]).
 #[cfg(windows)]
-static KINDS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+static KINDS: parking_lot::Mutex<Vec<(usize, u32)>> = parking_lot::Mutex::new(Vec::new());
 
 /// The list type of the title's queue at `queue`, if it is one.
 #[cfg(windows)]
@@ -672,16 +672,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
+        // The same frame, on Vulkan: what the title recorded as a stream.
+        submit_to_vulkan(count, lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
         return;
     }
     let _ = this;
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "command lists submitted; no host GPU runs them");
-    }
+    // No host D3D12 on this target: the Vulkan recording of the lists *is*
+    // the submission. The records were made as the title called (see
+    // `crate::list::record`), so a run here plays the frame that the title
+    // recorded.
+    submit_to_vulkan(count, lists);
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -727,6 +730,44 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
 }
+/// Submits `count` title lists to Vulkan: the frame, on the backend the port
+/// is for.
+///
+/// Every list's recorded stream is copied out (a title keeps recording into
+/// its list), then handed to the process's queue in order. A failure is
+/// logged rather than propagated: a submission is not a call the title can
+/// answer a failure to, and a missing Vulkan is already a clean skip.
+fn submit_to_vulkan(count: u32, lists: *const This) {
+    if lists.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: the title passes `count` lists.
+    let title = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    let Some(streams) = crate::list::vulkan_streams(title) else {
+        return;
+    };
+    let Some(queue) = crate::record::shared() else {
+        return;
+    };
+    let mut queue = queue.lock();
+    match queue.execute_streams(&streams) {
+        Ok(value) => {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_multiple_of(4096) {
+                let commands: usize = streams.iter().map(|s| s.len()).sum();
+                tracing::info!(lists = count, commands, value, "frame submitted on Vulkan");
+            }
+        }
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(%e, "the frame's Vulkan submission failed");
+            }
+        }
+    }
+}
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1174,8 +1215,8 @@ fn show_planes(
 /// not, with what was presented and how many draws ran since.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    static LAST: parking_lot::Mutex<(bool, u64, u64)> = parking_lot::Mutex::new((false, 0, 0));
+    let mut last = LAST.lock();
     let drawn = crate::draw::drawn();
     let black = shown.unwrap_or(false);
     let draws = crate::draw::take_frame();

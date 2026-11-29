@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
-use crate::resource::{Class, HEAP_ALIGNMENT, align, place, reservation_size};
+use crate::resource::{Class, HEAP_ALIGNMENT, claim, reservation_size};
 
 /// A heap of device memory and the CPU pointer that stands for it.
 pub struct Heap {
@@ -167,17 +167,36 @@ impl Heap {
         // The cursor is bumped with `fetch_add` and then trimmed back when
         // the placement did not fit, so two threads cannot hand out the same
         // range and a full heap is a `None` rather than a wrapped offset.
+        //
+        // The advance is the *aligned* span, not the size asked for. Aligning
+        // can move the start forward by up to `alignment - 1` bytes, and if
+        // the cursor only moved by `size` the next request would begin inside
+        // the range just handed out — two views over the same bytes, which is
+        // the aliasing the whole suballocator exists to prevent. With an
+        // alignment larger than the size that is most requests, so the old
+        // form overlapped almost always rather than rarely.
         let size = bytes.max(1);
-        let start = self.cursor.fetch_add(size, Ordering::Relaxed);
-        let aligned = align(start, alignment.max(1))?;
-        match place(aligned, self.size, size, alignment) {
-            Some(offset) => Some(offset),
-            None => {
-                // Put the cursor back: nothing was handed out.
-                self.cursor.fetch_sub(size, Ordering::Relaxed);
-                None
-            }
+        let start = self.cursor.load(Ordering::Relaxed);
+        // `claim` is the one place that decides both where the range starts
+        // and how far the cursor moves, so the rule is tested without a
+        // device (see `heap_tests`).
+        let (aligned, span) = claim(start, self.size, size, alignment)?;
+        // Claim the span atomically: a thread that loses the race sees the
+        // newer cursor and tries again from there rather than reusing the
+        // range the winner just took.
+        if self
+            .cursor
+            .compare_exchange(
+                start,
+                start + span,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return self.reserve(bytes, alignment);
         }
+        Some(aligned)
     }
 
     /// The offset the next suballocation will be tried at, for a size report.

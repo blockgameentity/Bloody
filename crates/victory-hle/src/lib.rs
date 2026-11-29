@@ -1,4 +1,3 @@
-#![cfg(windows)]
 //! Our implementation of the Xbox system API surface.
 //!
 //! A title imports from three kinds of DLLs, and each gets its own policy:
@@ -29,28 +28,47 @@
 //! graphics stack is never behind this gate.
 
 mod host;
+#[cfg(windows)]
 mod image_watch;
 #[cfg(feature = "diagnostics")]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+/// The host's own implementations of the Windows and C-runtime surface a
+/// title imports, for a host that is not Windows: `ucrtbase`'s strings, time
+/// and utility, `user32`'s window and message queue, Winsock over Linux
+/// sockets, XAudio2, WinHTTP. Registered exactly like `modules`, and only
+/// compiled where it applies.
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod registry;
 pub mod runtime;
+/// The console's path model: virtual drives over host folders. Portable, so
+/// a `files` layer of either host rewrites title paths the same way, and
+/// testable with no host file API at all.
+pub mod volumes;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 /// The title's acceleration-structure builder, watched for sizes answered at
 /// its call (`VICTORY_BVH_SIZE_ANSWER`).
+#[cfg(windows)]
 pub use victory_gpu::dxr;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
+///
+/// Loaded only on Windows, but *named* everywhere: the app's 1440p patch
+/// writes a title's renderer from the mode table, which needs no library.
 pub use victory_gpu::streamline;
+#[cfg(windows)]
 pub use victory_gpu::save_share;
+#[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(feature = "diagnostics")]
 pub use victory_gpu::replay;
 
+#[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -117,13 +135,39 @@ mod tests {
         );
     }
 
+    /// A function nobody implements is reported missing, which is what
+    /// `--strict` counts. (`Sleep` is implemented on Linux by
+    /// `linux::w32_base` and `WaitForSingleObject` by `linux::w32_synch`, so
+    /// the name has to be one no module serves.)
     #[test]
     fn strict_policy_reports_missing() {
         let r = HleResolver::new(HostPolicy::none());
         assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
+            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("NoSuchFunctionW")),
             None
         );
+    }
+
+    /// On a host with no `System32`, the base API sets are *ours*: `Sleep`,
+    /// the clock and a critical section are the Linux layer's, not a
+    /// pass-through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_base_api_sets_are_ours_on_linux() {
+        let r = HleResolver::new(HostPolicy::none());
+        for (dll, symbol) in [
+            ("api-ms-win-core-synch-l1-1-0.dll", "Sleep"),
+            ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime"),
+            ("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter"),
+            ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThreadId"),
+            ("KERNEL32.dll", "InitializeCriticalSectionEx"),
+        ] {
+            assert_eq!(
+                r.classify(dll, &name(symbol)),
+                Some(Provenance::Hle),
+                "{dll}!{symbol}"
+            );
+        }
     }
 
     #[cfg(windows)]

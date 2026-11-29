@@ -1,5 +1,10 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
+//!
+//! This half is the *D3D12* one, and is Windows only because the host device it
+//! makes them on is. `crate::warm_vulkan` is the same warm for the backend this
+//! fork is actually for, and it runs on every host: the recording is shared,
+//! and only who compiles it differs.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};

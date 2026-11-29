@@ -850,6 +850,10 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
+/// The recorded pipelines as files, with no host API in them: what a run
+/// with `VICTORY_PIPELINE_BOOK=1` wrote, readable on every host, for
+/// whichever compiler is going to make them.
+pub mod record;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

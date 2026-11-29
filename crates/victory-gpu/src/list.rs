@@ -117,11 +117,20 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Upload>>,
+    uploads: parking_lot::Mutex<Vec<Upload>>,
+    /// The Vulkan recording of the same calls ([`crate::record`]).
+    ///
+    /// Not gated, and not a fallback: a `/` list records its draw and
+    /// dispatch calls here on every target, so the console's command stream
+    /// exists as a value whether or not the host D3D12 path is compiled in.
+    /// That is the port's direction of travel — the host half is what is
+    /// being deleted — and it is what makes the recording testable and
+    /// countable with no GPU at all.
+    vulkan: parking_lot::Mutex<crate::record::List>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: parking_lot::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -188,7 +197,7 @@ fn with_state_on(
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, &mut state.lock());
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -241,7 +250,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -311,7 +320,7 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: parking_lot::Mutex<(Vec<Idle>, u64)> = parking_lot::Mutex::new((Vec::new(), 0));
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -366,7 +375,7 @@ fn pools() -> bool {
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE.lock();
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
@@ -395,7 +404,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().0.len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -404,7 +413,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE.lock();
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
@@ -550,8 +559,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut *list.uploads.lock());
+        let state = std::mem::take(&mut *list.state.lock());
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -624,9 +633,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             // (Submitted again without a reset: it runs closed, empty.)
             host.close_if_left_open();
             let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *(*list).uploads.lock());
             let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *(*list).state.lock());
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -740,6 +749,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        vulkan: parking_lot::Mutex::new(crate::record::List::new()),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -752,7 +762,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            parking_lot::Mutex::new(state)
         },
         #[cfg(windows)]
         earlier: Vec::new(),
@@ -804,12 +814,17 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    uploads.lock().clear();
+    // The Vulkan recording of the calls so far goes with the reset, which is
+    // what a console allocator's reuse means: the same list, a fresh
+    // recording.
+    // SAFETY: as above; the title neither records into the list nor submits
+    // it during its reset.
+    unsafe { (*this.cast::<List>()).vulkan.lock().reset() };
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -912,6 +927,11 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    if count > 0 && !barriers.is_null() {
+        // SAFETY: the title passes `count` barriers.
+        let title = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        record_barriers(this, title);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1009,6 +1029,14 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    // Recorded on every target: the two host addresses are the buffers the
+    // stream names, which is the console's own model.
+    if let (Some(to), Some(from)) = (
+        crate::resource::buffer_address(dst),
+        crate::resource::buffer_address(src),
+    ) {
+        record_call::copy_buffer(this, to, dst_offset, from, src_offset, len);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1018,6 +1046,55 @@ extern "system" fn copy_buffer_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
+}
+
+/// Records a title's resource barriers into the list's Vulkan stream.
+///
+/// The console's barrier is a pair of states on a resource; the stream wants
+/// a stage and an access mask on each side. Every state a title names is
+/// mapped to the conservative pair `ALL_COMMANDS` — what the host's own
+/// fallback records as `UAV_BARRIER` — because the states are per-resource
+/// and the stream's are per-memory-dependency: a barrier here means "these
+/// writes are visible to those reads", which is exactly a full memory
+/// barrier and never less than the title asked for.
+///
+/// A barrier on a *buffer* keeps the console's stronger reading: buffers have
+/// no host resource to name, so a barrier on one waits for every shader write
+/// before it, and the recorded access masks say so.
+fn record_barriers(this: This, barriers: &[Barrier]) {
+    use victory_vulkan::stream::Command;
+    // A copy, an unordered access, or a render target write: any of them can
+    // have written what follows, so the source side is `SHADER_WRITE`.
+    let mut named = false;
+    for b in barriers {
+        if b.first.is_null() {
+            continue;
+        }
+        if crate::resource::buffer_address(b.first).is_some() {
+            // A buffer: every shader write before this must be visible.
+            record(
+                this,
+                Command::Barrier(vec![victory_vulkan::command::Barrier::Memory {
+                    src_access: victory_vulkan::command::ALL_WRITES,
+                    dst_access: victory_vulkan::command::ALL_READS,
+                }]),
+            );
+            named = true;
+            break;
+        }
+    }
+    if !named {
+        // Resources the stream cannot name yet (their Vulkan images land with
+        // the resource translation): the dependency is still recorded, as the
+        // full memory barrier the host list uses for the same call.
+        record(
+            this,
+            Command::Barrier(vec![victory_vulkan::command::Barrier::Memory {
+                src_access: victory_vulkan::command::ALL_WRITES,
+                dst_access: victory_vulkan::command::ALL_READS,
+            }]),
+        );
+    }
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
@@ -1704,8 +1781,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                static SEEN: parking_lot::Mutex<Vec<(u32, u32, bool)>> = parking_lot::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock();
                 let shape = (flags, control, address == 0);
                 if seen.len() < 64 && !seen.contains(&shape) {
                     seen.push(shape);
@@ -1772,7 +1849,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads.lock().push(block);
     at
 }
 
@@ -1938,12 +2015,14 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::record_call::draw(this, vertices, instances, first, first_instance);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        super::record_call::dispatch(this, x, y, z);
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -1983,6 +2062,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::record_call::draw_indexed(this, indices, instances, first, base, first_instance);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -1992,11 +2072,39 @@ mod state {
 /// Without a host GPU every draw state call is ignored.
 #[cfg(not(windows))]
 mod state {
-    pub(super) use super::dispatch;
-    pub(super) use super::draw;
-    pub(super) use super::draw as draw_indexed;
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
+    use super::{This, record_call};
+
+    // `draw`, `draw_indexed` and `dispatch` are recorded with their own
+    // arguments rather than mapped onto one stub: the Vulkan stream
+    // ([`crate::record`]) is what a run on this target *has*, so the
+    // commands the console sends are the one thing that must not be lost.
+    pub(super) extern "system" fn draw(
+        this: This,
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    ) {
+        record_call::draw(this, vertices, instances, first, first_instance);
+    }
+    pub(super) extern "system" fn draw_indexed(
+        this: This,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
+        record_call::draw_indexed(this, indices, instances, first, base, first_instance);
+    }
+    pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        record_call::dispatch(this, x, y, z);
+    }
+    // A mesh dispatch is a draw as far as the host is concerned, and with no
+    // host there is nothing to run; the stream names it as a dispatch, which
+    // is what the console's single-pass form is.
+    pub(super) use super::draw_ignored as dispatch_mesh;
+    pub(super) use super::draw_ignored as dispatch_mesh_x;
     pub(super) use super::ignored_state as blend_factor;
     pub(super) use super::ignored_state as compute_constant;
     pub(super) use super::ignored_state as compute_constants;
@@ -2032,10 +2140,136 @@ pub(crate) fn draws_ever() -> u64 {
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
 /// dispatches, counted per frame for the log.
-/// shortcut: dropped until their shaders translate (decision 0007).
+/// shortcut: their *host* execution is dropped until their shaders
+/// translate (decision 0007). What the console asked for is still recorded
+/// into the Vulkan stream ([`record_call`]), which is what a run on this
+/// target reads.
 #[cfg(not(windows))]
-extern "system" fn draw(_: This) {
+extern "system" fn draw_ignored(_: This) {
     count_draw();
+}
+
+/// Records `command` into a title list's Vulkan recording, on every target.
+///
+/// This is where a console call becomes part of the command stream
+/// ([`crate::record`]) rather than a host call: what is recorded here is what
+/// the title asked for, argument for argument, so the stream says what the
+/// frame *is* even while the translation of resources, root signatures and
+/// pipelines is still landing. Called from both the host path and the
+/// no-host stubs, so a Windows run and a Linux run produce the same stream.
+fn record(this: This, command: victory_vulkan::stream::Command) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists, and it does not reset the
+    // list while recording into it.
+    unsafe { (*this.cast::<List>()).vulkan.lock().push(command) };
+}
+
+/// The draw state a submission needs, as the stream records it: the calls
+/// that are complete at the console's level and belong to the stream rather
+/// than to the host.
+mod record_call {
+    use super::{This, record};
+    use victory_vulkan::stream::Command;
+
+    /// `Draw(vertices, instances, first, first_instance)`.
+    pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        record(
+            this,
+            Command::Draw {
+                vertex_count: vertices,
+                instance_count: instances,
+                first_vertex: first,
+                first_instance,
+            },
+        );
+    }
+
+    /// `DrawIndexed(indices, instances, first, base, first_instance)`.
+    pub(super) fn draw_indexed(
+        this: This,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
+        record(
+            this,
+            Command::DrawIndexed {
+                index_count: indices,
+                instance_count: instances,
+                first_index: first,
+                vertex_offset: base,
+                first_instance,
+            },
+        );
+    }
+
+    /// `Dispatch(x, y, z)`.
+    pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        record(this, Command::Dispatch { x, y, z });
+    }
+
+    /// `CopyBufferRegion`: complete at the console's level once both sides
+    /// are host memory, which is exactly what the console's unified memory
+    /// makes them — so the stream names the two host addresses as the
+    /// buffers they are.
+    pub(super) fn copy_buffer(
+        this: This,
+        dst: u64,
+        dst_offset: u64,
+        src: u64,
+        src_offset: u64,
+        size: u64,
+    ) {
+        use victory_vulkan::stream::handles::buffer;
+        record(
+            this,
+            Command::CopyBuffer {
+                src: buffer(src),
+                src_offset,
+                dst: buffer(dst),
+                dst_offset,
+                size,
+            },
+        );
+    }
+}
+
+/// The Vulkan recording of a title list, for a queue that is about to run it
+/// ([`crate::record::Recorder`]) and for a diagnostics run that counts what a
+/// frame recorded.
+pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crate::record::List>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists, which outlives the guard's
+    // use of it (the caller holds the list while the queue runs it).
+    let list = unsafe { &*this.cast::<List>() };
+    Some(list.vulkan.lock())
+}
+
+/// A copy of a title list's recorded stream.
+///
+/// Copied rather than borrowed because `ExecuteCommandLists` does not consume
+/// a list: the title keeps recording into it, and a submission that took the
+/// recording away would leave the title's next frame with an empty list it
+/// never emptied. A stream is a `Vec` of small commands, so the copy is one
+/// allocation per list per frame.
+pub(crate) fn vulkan_stream(this: This) -> Option<victory_vulkan::stream::Stream> {
+    vulkan(this).map(|list| list.stream().clone())
+}
+
+/// The streams of `lists`, in the order the queue must run them, which is
+/// what [`crate::record::Recorder::execute_streams`] submits.
+pub(crate) fn vulkan_streams(lists: &[This]) -> Option<Vec<victory_vulkan::stream::Stream>> {
+    let mut streams = Vec::with_capacity(lists.len());
+    for &list in lists {
+        streams.push(vulkan_stream(list)?);
+    }
+    Some(streams)
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2085,8 +2319,8 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    static SEEN: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
     if !seen.contains(&(signature as usize)) {
         seen.push(signature as usize);
         tracing::info!(
@@ -2210,7 +2444,7 @@ impl ValueWait {
 }
 
 /// The waits lists recorded since their last reset, by list.
-static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+static VALUE_WAITS: parking_lot::Mutex<Vec<(usize, ValueWait)>> = parking_lot::Mutex::new(Vec::new());
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -2221,7 +2455,7 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waits = VALUE_WAITS.lock();
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
         if !lists.iter().any(|&l| l as usize == list) {
@@ -2239,7 +2473,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waits = VALUE_WAITS.lock();
     let mut by = vec![Vec::new(); lists.len()];
     waits.retain(|&(list, wait)| {
         match lists.iter().position(|&l| l as usize == list) {
@@ -2286,10 +2520,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         cut(this, wait);
         return;
     }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    VALUE_WAITS.lock().push((this as usize, wait));
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -2742,7 +2973,7 @@ mod tests {
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
-        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
+        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().is_empty());
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);

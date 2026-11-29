@@ -80,7 +80,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS";
 
 /// The program being translated: one slot, so [`with_program`] and
 /// [`program`] see the same one. A function-local `static` would give each
@@ -193,15 +193,61 @@ pub fn sampled_marks_on() -> bool {
 }
 
 /// The switches' values, as a cache key records them: the loop limit, the
-/// view heap's limit, where raw views start, and whether the host is RDNA.
-pub fn host_settings() -> [u32; 4] {
+/// view heap's limit, where raw views start, whether the host is RDNA, and
+/// which of the console's memory rules the *driver* carries.
+///
+/// The last two are here because they change the emitted code: a module that
+/// clamps its raw offsets is not the module a device with
+/// `robustBufferAccess2` wants, and serving one for the other is a shader
+/// that either faults or does needless work.
+pub fn host_settings() -> [u32; 6] {
     [
         loop_limit(),
         view_heap_limit(),
         raw_views(),
         u32::from(host_rdna()),
+        u32::from(robust_null_descriptor()),
+        u32::from(robust_buffer_access()),
     ]
 }
+
+/// Whether the *device* already answers zero for an unbound descriptor, so
+/// the emitter need not guard a fetch (`VK_EXT_robustness2`'s
+/// `nullDescriptor`).
+///
+/// Off unless a backend says otherwise: a translation that assumes a rule the
+/// device does not implement reads whatever the descriptor memory held.
+pub fn robust_null_descriptor() -> bool {
+    ROBUST_NULL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the *device* already clamps an access outside a buffer to zero, so
+/// the emitter need not clamp a raw offset (`robustBufferAccess2`).
+pub fn robust_buffer_access() -> bool {
+    ROBUST_ACCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator which of the console's memory rules the device
+/// carries ([`crate::emit::robust_null_descriptor`] and
+/// [`robust_buffer_access`]).
+///
+/// A backend calls this once, from what it negotiated at device creation
+/// (`victory_vulkan::robust::Clamps`). Both are off by default, which is the
+/// safe translation: the emitter's own clamps are what a device with no
+/// `VK_EXT_robustness2` needs.
+pub fn set_robustness(null_descriptor: bool, buffer_access: bool) {
+    ROBUST_NULL.store(null_descriptor, std::sync::atomic::Ordering::Relaxed);
+    ROBUST_ACCESS.store(buffer_access, std::sync::atomic::Ordering::Relaxed);
+}
+
+static ROBUST_NULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROBUST_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The largest byte offset a translated access may name when the emitter has
+/// to clamp it itself: a title's buffers are smaller than this on every
+/// machine this backend runs on, and a clamp the driver cannot elide is
+/// cheaper than a fault.
+pub const RAW_OFFSET_MAX: u32 = 0x7fff_ffff;
 
 /// A console rectangle list completes its fourth vertex in a geometry stage
 /// when the host has one; without it the CPU expands the list instead
@@ -353,7 +399,7 @@ mod tests {
     #[test]
     fn the_defaults_are_what_a_key_records() {
         assert_eq!(loop_limit(), DEFAULT_LOOP_LIMIT);
-        assert_eq!(host_settings().len(), 4);
+        assert_eq!(host_settings().len(), 6);
         assert_eq!(SLOT_STRIDES_COUNT, 4);
     }
 
@@ -366,6 +412,29 @@ mod tests {
         assert_eq!(view_heap_limit(), 1234);
         set_view_heap_limit(0);
         assert_eq!(view_heap_limit(), before);
+    }
+
+    /// Robustness is off unless a backend says otherwise, and saying so is
+    /// what the cache key records — a device that carries the rules must not
+    /// be served a module that clamps by hand.
+    #[test]
+    fn robustness_is_the_devices_answer_and_is_keyed() {
+        let before = host_settings();
+        assert!(!robust_null_descriptor());
+        assert!(!robust_buffer_access());
+        set_robustness(true, true);
+        assert!(robust_null_descriptor());
+        assert!(robust_buffer_access());
+        let robust = host_settings();
+        assert_ne!(&robust[4..], &before[4..], "the key follows the device");
+        set_robustness(false, false);
+        assert_eq!(host_settings(), before);
+        // One rule and not the other is a real state: a driver can offer
+        // `nullDescriptor` and no `robustBufferAccess2`.
+        set_robustness(true, false);
+        assert!(robust_null_descriptor());
+        assert!(!robust_buffer_access());
+        set_robustness(false, false);
     }
 
     #[test]

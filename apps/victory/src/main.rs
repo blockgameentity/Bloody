@@ -3,7 +3,9 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod args;
 mod census;
+mod frames;
 mod inspect;
 #[cfg(windows)]
 mod play;
@@ -12,6 +14,8 @@ mod replay;
 mod run;
 mod shader;
 mod translate;
+// The Vulkan half of the warm needs no Windows; only the D3D12 half does.
+mod warm_vulkan;
 #[cfg(windows)]
 mod warm;
 
@@ -292,72 +296,43 @@ enum Command {
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
-    #[cfg(windows)]
-    Warm {
-        /// Processes at once (default: two thirds of the logical cores).
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// At most this many pipelines.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Those made before too.
-        #[arg(long)]
-        again: bool,
-        /// Only the pipelines earlier runs drew with.
-        #[arg(long)]
-        used: bool,
-        /// (What the processes it starts are given.)
-        #[arg(long, hide = true)]
-        these: Option<String>,
-    },
+    ///
+    /// Parsed on every host; run only where the D3D12 host exists, so that
+    /// asking for it on another answers *why* rather than "no such command".
+    Warm(args::Warm),
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
     /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
     /// launcher do this before the title starts). A while, maybe long on
     /// slower hardware; an update of the translator or the driver needs it
     /// again. Stopped, it goes on where it was the next time.
-    #[cfg(windows)]
-    Preload {
-        /// The title's folder (default: the configured game folder).
-        paths: Vec<PathBuf>,
-        /// Threads and processes for each of its steps, to leave the rest of
-        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
-        /// own: every core to translate, two thirds of them to make).
-        #[arg(long)]
-        jobs: Option<usize>,
-    },
+    Preload(args::Preload),
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
     /// title's `game_scarlett_master.exe`). F1 in the game is the settings
     /// menu, F3 the stats panel.
-    #[cfg(windows)]
-    Play(play::Play),
+    Play(args::Play),
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) to where `play` looks for them.
-    #[cfg(windows)]
-    GetDlss,
+    GetDlss(HostOnlyArgs),
     /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
     /// 30 MB) to where `play` looks for them: frame generation on cards
     /// without DLSS frame generation.
-    #[cfg(windows)]
-    GetFsr,
+    GetFsr(HostOnlyArgs),
     /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about
     /// 22 MB from nuget.org) into `D3D12` beside this program: Windows 10,
     /// whose own Direct3D 12 does not run the translated shaders. `play`
     /// does it by itself where it is needed.
-    #[cfg(windows)]
-    GetD3d12,
+    GetD3d12(HostOnlyArgs),
     /// Fetch MFG Unlocker (someone else's mod, github.com/dashdogy/MFG-Unlocker,
     /// about 5 MB): DLSS frame generation on RTX 20 and 30 cards, which NVIDIA
     /// does not support. `play` loads it with F1's MFG UNLOCKER on, and fetches
     /// it by itself then.
-    #[cfg(windows)]
-    GetMfg,
+    GetMfg(HostOnlyArgs),
     /// Print the highest shader model the default GPU runs here (`play`
     /// asks it in a process of its own).
-    #[cfg(windows)]
     #[command(hide = true)]
-    ShaderModel,
+    ShaderModel(HostOnlyArgs),
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -380,29 +355,32 @@ enum Command {
     },
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
-    #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(HostOnlyArgs),
     /// Show the resolved configuration and check it.
     Config,
+    /// Open a window and present frames into it for a while: the smallest
+    /// path to a picture, and what a frame-time measurement needs. Refused
+    /// by name under `VICTORY_HEADLESS`, which is how a soak stays headless.
+    Frames {
+        /// Seconds to present for.
+        #[arg(long, default_value_t = 3.0)]
+        for_seconds: f64,
+        /// The colour to clear to, as `r,g,b,a` in 0..1.
+        #[arg(long, default_value = "0.1,0.2,0.3,1.0")]
+        clear: String,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
     /// --device, the host device handed over and DLSS run three times on
     /// stand-in textures; with --present too, three seconds of presents with
     /// frame generation in a window of ours.
-    #[cfg(windows)]
-    UpscalerCheck {
-        /// The output size, `<width>x<height>`.
-        #[arg(long, default_value = "2560x1440")]
-        output: String,
-        /// Make the host device and run DLSS on it.
-        #[arg(long)]
-        device: bool,
-        /// Present for three seconds with frame generation (with --device).
-        #[arg(long)]
-        present: bool,
-    },
+    UpscalerCheck(args::UpscalerCheck),
 }
+
+/// A command this host parses but cannot run: its real arguments are a
+/// Windows module's, so it takes whatever was typed and refuses afterwards.
+type HostOnlyArgs = args::HostOnly;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
@@ -416,7 +394,35 @@ enum Console {
     SeriesS,
 }
 
+/// Turns off address-space randomisation where this host allows it.
+///
+/// A console has one memory map, so a title that computes a size from an
+/// address — "give me the rest of the space from my scratch page" — computes
+/// the same size on every boot. On Linux the scratch page moves with ASLR, so
+/// that size changes per run, and a title that hashes it takes a different
+/// path each time: here, an `int3` in one run and a hang in the next from the
+/// identical command. `VICTORY_NO_ASLR=1` fixes the layout so a bring-up loop
+/// measures the title instead of the loader.
+///
+/// This is the process's own personality and needs no privilege; it only
+/// affects this run. Best-effort: where the host refuses, the run continues
+/// randomised and says so.
+#[cfg(target_os = "linux")]
+fn pin_layout() {
+    if std::env::var_os("VICTORY_NO_ASLR").is_none() {
+        return;
+    }
+    // SAFETY: `personality` takes an integer command and no pointers; 0x0040000
+    // is ADDR_NO_RANDOMIZE, and the second argument is ignored for it.
+    let previous = unsafe { libc::personality(0x004_0000) };
+    if previous == -1 {
+        eprintln!("VICTORY_NO_ASLR: this host refused it; the layout stays randomised");
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    pin_layout();
     #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.
@@ -498,9 +504,21 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
-        #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
+        Command::Warm(options) => warm::run(options.jobs, options.limit, options.again, options.used, options.these),
+        // Every other host warms the *Vulkan* cache: the recording is the
+        // same two files a Windows run writes, and the backend is the one
+        // this fork is for.
+        #[cfg(not(windows))]
+        Command::Warm(options) => {
+            // `--again` and `--used` are the D3D12 half's bookkeeping (it
+            // remembers what it made); the Vulkan cache is the driver's, so
+            // it decides what to skip.
+            let _ = (options.again, options.used, options.these);
+            warm_vulkan::run(None, options.limit)
+        }
+        // The two halves of a preload are portable: translating every shader
+        // needs no host GPU, and the pipeline warm that follows does.
+        Command::Preload(args::Preload { paths, jobs }) => {
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
@@ -508,23 +526,29 @@ fn main() -> Result<()> {
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
-            play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
-            warm::into_library(jobs)
+            #[cfg(windows)]
+            {
+                play::explain_preload();
+                warm::run(jobs, None, false, false, None)?;
+                warm::into_library(jobs)
+            }
+            #[cfg(not(windows))]
+            {
+                println!("Shaders translated. Making the host pipelines needs Windows.");
+                Ok(())
+            }
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
+        #[cfg(not(windows))]
+        Command::Play(_) => Err(args::host_only("play")),
+        Command::GetDlss(_) => Err(args::host_only("get-dlss")),
+        Command::GetFsr(_) => Err(args::host_only("get-fsr")),
+        Command::GetD3d12(_) => Err(args::host_only("get-d3d12")),
+        Command::GetMfg(_) => Err(args::host_only("get-mfg")),
         #[cfg(windows)]
-        Command::GetDlss => play::get_dlss(),
-        #[cfg(windows)]
-        Command::GetFsr => play::get_fsr(),
-        #[cfg(windows)]
-        Command::GetD3d12 => play::get_d3d12(),
-        #[cfg(windows)]
-        Command::GetMfg => play::get_mfg(),
-        #[cfg(windows)]
-        Command::ShaderModel => {
+        Command::ShaderModel(_) => {
             let model = victory_hle::streamline::highest_shader_model();
             if let Some(core) = victory_hle::streamline::d3d12_core_path() {
                 println!("runtime {}", core.display());
@@ -535,6 +559,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(not(windows))]
+        Command::ShaderModel(_) => Err(args::host_only("shader-model")),
         Command::Run {
             exe,
             unimplemented,
@@ -546,19 +572,75 @@ fn main() -> Result<()> {
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
-        Command::Config => show_config(),
         #[cfg(windows)]
-        Command::UpscalerCheck { output, device, present } => {
-            let size = output
-                .split_once(['x', 'X'])
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            for line in victory_hle::streamline::check(size, device || present, present) {
-                println!("{line}");
+        Command::Replay(_) => {
+            #[cfg(feature = "diagnostics")]
+            {
+                Command::replay()
             }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                Err(anyhow::anyhow!("`victory replay` needs a build with `--features diagnostics`"))
+            }
+        }
+        #[cfg(not(windows))]
+        Command::Replay(_) => Err(args::host_only("replay")),
+        Command::Config => show_config(),
+        Command::Frames {
+            for_seconds,
+            clear,
+        } => {
+            let parts: Vec<f32> = clear
+                .split(',')
+                .map(|part| part.trim().parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|why| anyhow::anyhow!("--clear {clear}: {why}"))?;
+            let colour: [f32; 4] = parts
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("--clear {clear}: needs four components, r,g,b,a"))?;
+            // A window when there is one to draw into, and a window-less
+            // surface otherwise: a host with no display can still measure the
+            // cost of a frame, and that is what `frame-time` names.
+            let frames = match frames::present_for(for_seconds, colour) {
+                Ok(frames) => frames,
+                Err(why) if std::env::var_os("VICTORY_HEADLESS").is_none() => {
+                    eprintln!("no window: {why}");
+                    eprintln!("falling back to a headless surface");
+                    frames::present_headless(for_seconds, colour, (1280, 720))
+                        .map_err(|why| anyhow::anyhow!("frames: {why}"))?
+                }
+                Err(why) => return Err(anyhow::anyhow!("frames: {why}")),
+            };
+            println!(
+                "presented     {} frames in {:.1}s ({:.1} fps) at {}x{}",
+                frames.presented,
+                frames.ran.as_secs_f64(),
+                frames.per_second(),
+                frames.size.0,
+                frames.size.1
+            );
             Ok(())
+        }
+        Command::UpscalerCheck(args::UpscalerCheck { output, device, present }) => {
+            // The size is parsed here, on every host: a typo is a usage
+            // error and should be the same message everywhere.
+            let size: Option<[u32; 2]> = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]));
+            let size = size
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            #[cfg(windows)]
+            {
+                for line in victory_hle::streamline::check(size, device || present, present) {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (size, device, present);
+                Err(args::host_only("upscaler-check"))
+            }
         }
     }
 }
@@ -612,6 +694,9 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    /// (A host that is not Windows has no `on_wine` to ask: the Direct3D 12
+    /// check is Windows-only, so neither is the question.)
+    #[cfg(windows)]
     #[test]
     fn windows_is_not_wine() {
         assert!(!super::on_wine());

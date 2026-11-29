@@ -50,7 +50,14 @@ pub fn image_base(address: usize) -> Option<usize> {
 }
 
 /// `module+rva` of a registered image, or the bare address.
+///
+/// An address inside the import stubs is named as such: a fault there is this
+/// layer's, not the title's, and the two are indistinguishable from a
+/// `module+rva` alone.
 pub fn locate(address: usize) -> String {
+    if crate::thunks::in_stubs(address) {
+        return format!("an import stub ({address:#x})");
+    }
     match unwind::image_of(address) {
         Some((base, name)) => format!("{name}+{:#x}", address - base),
         None => host_location(address).unwrap_or_else(|| format!("{address:#x}")),
@@ -75,7 +82,9 @@ fn host_location(address: usize) -> Option<String> {
     if !info.dli_sname.is_null() {
         // SAFETY: as above.
         let name = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy();
-        text += &format!(" ({name})");
+        // A symbol is a mangled name (`_RNv…`, `?f@…`): the report prints what
+        // a person reads, and falls back to the name when it is neither.
+        text += &format!(" ({})", crate::symbol::readable(&name));
     }
     Some(text)
 }
@@ -307,10 +316,79 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
 
 // ---- the dispatcher -------------------------------------------------------------------------
 
+/// The registers at fault, with what `rcx` points at.
+///
+/// **These are not the call's arguments.** By the time an exception is
+/// reported the registers hold whatever the faulting instruction left there,
+/// which is often a compared value, not a passed one: an `int3` reached from
+/// `cmp rax, rsi ; ja` shows the comparison's operands. So this is a register
+/// dump with the pointer words attached, and reading `rCX` as "arg0" is how a
+/// wrong diagnosis starts (it did here, once). What it is good for is the
+/// shape: whether the object pointer is plausible, and what the fields it
+/// points at contain.
+///
+/// The first four words at `rcx` are read as well, guarded: the pointer may be
+/// nonsense, and a reporter that faults while reporting loses the report.
+fn formats_arguments(context: &Context) -> String {
+    const RCX: usize = 1;
+    const RDX: usize = 2;
+    const R8: usize = 8;
+    const R9: usize = 9;
+    let gpr = &context.gpr;
+    let first = gpr[RCX];
+    let mut text = format!(
+        " regs@fault[rCX={first:#x} rDX={:#x} r8={:#x} r9={:#x}]",
+        gpr[RDX], gpr[R8], gpr[R9]
+    );
+    // SAFETY: reading the guest's own memory. Two reads, both bounded to four
+    // words: the object `rCX` points at (its first word is its vtable, which
+    // is what an interface thunk dereferences), and, through that vtable, the
+    // slot an `int3`-landing tail call came from. A fault here is caught by the
+    // same dispatcher that is already reporting.
+    if first != 0 {
+        let words = unsafe { std::slice::from_raw_parts(first as *const u64, 4) };
+        text.push_str(&format!(
+            " [at rCX]={:#x},{:#x},{:#x},{:#x}",
+            words[0], words[1], words[2], words[3]
+        ));
+        // A target inside the image, reported as `rip-relative`, is what says
+        // whether an `int3` was *executed* or *jumped to*: a vtable slot
+        // pointing into the padding after a thunk is a different bug from one
+        // pointing at a real function that then asserts.
+        let vtable = words[0];
+        if vtable != 0 {
+            let slot = unsafe { *((vtable + 0xe0) as *const u64) };
+            text.push_str(&format!(" [vtable+0xe0]={slot:#x}"));
+        }
+
+    }
+    text
+}
+
 /// First chance for (record, context): vectored handlers, frame handlers,
 /// then the top-level filter and the end of the process. Returns only by
 /// loading a context.
 pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> ! {
+    if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+        // Always on stderr, not through `tracing`: this runs on the faulting
+        // thread with a title context, and the report is the whole point.
+        let mut frames = [0u64; 16];
+        let n = unwind::walk(context, &mut frames);
+        let named: Vec<String> = frames[..n].iter().map(|&pc| locate(pc as usize)).collect();
+        // The arguments the faulting function was *given*, in the guest's own
+        // convention (rcx, rdx, r8, r9). A title's assert is usually "a field
+        // of my argument is wrong", and without these the report names the
+        // instruction and not the value: four words turn "it asserted" into
+        // "it asserted because this handle was 0".
+        let arguments = formats_arguments(context);
+        eprintln!(
+            "VIctory: first chance {:#x} at {} ({:x?}) frames {:?}{arguments}",
+            record.code,
+            locate(record.address),
+            record.parameters(),
+            named
+        );
+    }
     if tracing::enabled!(target: "victory_loader::seh", tracing::Level::DEBUG) {
         let mut frames = [0u64; 12];
         let n = unwind::walk(context, &mut frames);
@@ -334,6 +412,16 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
 /// Nobody took it: the top-level filter has the last word, then the crash
 /// report ends the process with the exception code.
 fn unhandled(record: &mut ExceptionRecord, context: &mut Context) -> ! {
+    if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+        // Nobody took it: the code and the faulting address are the report.
+        tracing::warn!(
+            code = format_args!("{:#x}", record.code),
+            fault = format_args!("{:#x}", record.address),
+            at = %locate(record.address),
+            context_rip = %locate(usize::try_from(context.rip).unwrap_or_default()),
+            "TRACE unhandled exception (filter next)"
+        );
+    }
     let mut info = ExceptionPointers { record, context };
     let filter = TOP_FILTER.load(Ordering::Acquire);
     let resume = *context;
@@ -740,6 +828,113 @@ macro_rules! capture_stub {
             pub fn $stub();
         }
     };
+}
+
+/// `RaiseException` for a guest call: build the record from the arguments
+/// and dispatch it.
+///
+/// This is what a C++ `throw`, a `__fastfail` and a Rust `panic!` all end in,
+/// and the dispatcher does the rest: the title's own `catch`/`__try` runs, and
+/// a throw nobody caught ends in a report naming the frame.
+///
+/// # Safety
+/// `parameters` is `count` words and this thread is running guest code; the
+/// caller must be a `capture_stub!` entry, so the record has a context to
+/// resume in.
+pub unsafe extern "win64" fn raise_exception(
+    code: u32,
+    flags: u32,
+    count: u32,
+    parameters: *const usize,
+    caller: *mut Context,
+) -> ! {
+    if caller.is_null() {
+        // SAFETY: nothing to resume in, so the process ends as it would for an
+        // unhandled exception; there is no context to report from.
+        unsafe { libc::_exit(3) };
+    }
+    // SAFETY: the stub passes a live context in the fifth argument.
+    let caller = unsafe { &mut *caller };
+    let mut record = ExceptionRecord::new(code, flags, caller.rip as usize);
+    let copy = (count as usize).min(crate::linux::context::EXCEPTION_MAXIMUM_PARAMETERS);
+    for index in 0..copy {
+        record.information[index] = if parameters.is_null() {
+            0
+        } else {
+            // SAFETY: the caller passes `count` parameters.
+            unsafe { parameters.add(index).read() }
+        };
+    }
+    record.number_parameters = copy as u32;
+    if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+        // Where the throw came from, and what it carried: the frame is the
+        // title's own, so its rva in the image names the throwing function.
+        // `locate` names the frame the way the crash report does: the
+        // throwing image and its rva, or our own stub when the throw came
+        // from this layer.
+        let image = locate(usize::try_from(caller.rip).unwrap_or_default());
+        tracing::warn!(
+            code = format_args!("{code:#x}"),
+            flags = format_args!("{flags:#x}"),
+            count,
+            parameters = ?&record.information[..copy],
+            thrower = %image,
+            "TRACE exception raised"
+        );
+    }
+    dispatch(&mut record, caller)
+}
+
+// The `RaiseException` entry the title imports: the stub captures this
+// thread's context and calls `raise_exception`, which dispatches the record.
+// It is emitted outside `mod tests`, so a normal build links it.
+crate::capture_stub!(raise_impl => raise_exception);
+
+// `RtlUnwindEx` and `RtlUnwind`: the same treatment, because an unwind must
+// also start from the *title's* frame. A Rust wrapper would add a prologue
+// between the guest's call and the walk, and the frames it must run the
+// unwind handlers of start above that prologue — the C++ runtime's `catch`
+// would then be one frame further away than it really is, which is exactly
+// the case `RtlUnwindEx` exists for.
+crate::capture_stub!(unwind_ex_impl => unwind_exception);
+crate::capture_stub!(unwind_impl => unwind_exception_bare);
+
+/// `RtlUnwindEx`'s work, from a capture stub: `(target_frame, target_ip,
+/// record, return_value)` in the guest's registers, the original context and
+/// the history in its stack arguments, and `caller` this thread's context.
+///
+/// # Safety
+/// Only a `capture_stub!` entry may call this, and the stack arguments are
+/// the title's own.
+pub unsafe extern "win64" fn unwind_exception(
+    target_frame: u64,
+    target_ip: u64,
+    record: *mut ExceptionRecord,
+    return_value: u64,
+    caller: *mut Context,
+) -> ! {
+    // SAFETY: the stub passes a live context.
+    let caller = unsafe { &*caller };
+    // SAFETY: the title's own record (or null) and stack arguments.
+    unsafe { unwind_ex(target_frame, target_ip, record, return_value, caller, true) }
+}
+
+/// `RtlUnwind`'s work: the three-argument form, with no original context and
+/// no history.
+///
+/// # Safety
+/// As [`unwind_exception`].
+pub unsafe extern "win64" fn unwind_exception_bare(
+    target_frame: u64,
+    target_ip: u64,
+    record: *mut ExceptionRecord,
+    _unused: u64,
+    caller: *mut Context,
+) -> ! {
+    // SAFETY: the stub passes a live context.
+    let caller = unsafe { &*caller };
+    // SAFETY: the title's own record (or null); no stack arguments follow.
+    unsafe { unwind_ex(target_frame, target_ip, record, 0, caller, false) }
 }
 
 /// `RaiseException`'s work, for a capture stub's target: dispatches

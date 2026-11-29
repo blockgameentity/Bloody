@@ -216,6 +216,85 @@ pub(crate) enum Entry {
     Leaf(usize),
 }
 
+/// `RtlPcToFileHeader`: the image `pc` is in, and its base through `base`.
+///
+/// # Safety
+/// `base` is null or room for one `u64`.
+pub unsafe fn pc_to_file_header(pc: u64, base: *mut u64) -> u64 {
+    match image_of(pc as usize) {
+        Some((image, _)) => {
+            if !base.is_null() {
+                // SAFETY: checked non-null.
+                unsafe { base.write(image as u64) };
+            }
+            image as u64
+        }
+        None => 0,
+    }
+}
+
+/// `RtlLookupFunctionEntry`, as a title sees it: the function's runtime
+/// entry and its image base, or null and the image base of a leaf.
+///
+/// This is the one shape a title's own stack walk needs, and it is here rather
+/// than in `victory-hle` because the unwinder's types are this crate's.
+///
+/// # Safety
+/// `base` is null or room for a `u64`.
+pub unsafe fn lookup_for_title(pc: u64, base: *mut u64) -> *const RuntimeFunction {
+    let entry = lookup(pc);
+    let (function, image) = match entry {
+        Entry::Function(function, image) => (function, image),
+        Entry::Boundary => (std::ptr::null_mut(), 0),
+        Entry::Leaf(image) => (std::ptr::null_mut(), image),
+    };
+    if !base.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { base.write(image as u64) };
+    }
+    function
+}
+
+/// `RtlVirtualUnwind`, as a title sees it: one frame, in place.
+///
+/// `handler_type` is `UNW_FLAG_*`; `function` is what
+/// [`lookup_for_title`] answered. The pointer-table and handler halves are
+/// the loader's own walk (`step`), so a title that calls this gets the same
+/// frames the crash report does.
+///
+/// # Safety
+/// `context` is a live `CONTEXT`, and `function` is a table entry of the image
+/// `base` names.
+pub unsafe fn virtual_unwind_for_title(
+    handler_type: u32,
+    base: u64,
+    pc: u64,
+    function: *const RuntimeFunction,
+    context: *mut Context,
+) -> *const std::ffi::c_void {
+    if context.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller promises a live context and a real table entry.
+    let result = unsafe {
+        virtual_unwind(
+            handler_type,
+            base as usize,
+            pc,
+            function,
+            &mut *context,
+            None,
+        )
+    };
+    match result {
+        Ok(unwound) => unwound.handler as *const std::ffi::c_void,
+        Err(bad) => {
+            tracing::debug!(?bad, "RtlVirtualUnwind was given a frame it cannot unwind");
+            std::ptr::null()
+        }
+    }
+}
+
 /// `RtlLookupFunctionEntry`.
 pub(crate) fn lookup(pc: u64) -> Entry {
     let pc = pc as usize;

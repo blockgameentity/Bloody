@@ -295,8 +295,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     simulating: None,
 });
 
-fn calls() -> std::sync::MutexGuard<'static, Calls> {
-    CALLS.lock().unwrap_or_else(|e| e.into_inner())
+fn calls() -> parking_lot::MutexGuard<'static, Calls> {
+    CALLS.lock()
 }
 
 // Counters since the last frame-rate line: upscalings done by DLSS, failed,
@@ -878,12 +878,12 @@ pub fn serving() -> bool {
 /// and Streamline loaded).
 /// The last frame DLSS upscaled: its mode, the scene's size, the output's,
 /// the preset and when (for the F3 panel).
-static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = std::sync::Mutex::new(None);
+static LAST_UPSCALE: parking_lot::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = parking_lot::Mutex::new(None);
 
 /// What DLSS upscaled in the last two seconds: the mode's name, the scene's
 /// size, the output's and the preset's letter (`None` for the default).
 pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Option<char>)> {
-    let last = *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    let last = *LAST_UPSCALE.lock();
     let (mode, render, output, preset, at) = last?;
     (at.elapsed() < std::time::Duration::from_secs(2)).then(|| {
         let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
@@ -1226,7 +1226,7 @@ impl Source {
 /// The latest upscaling submitted since the last present that took one, if
 /// any (and from now on the last taken).
 pub(crate) fn fresh_inputs() -> Option<Inputs> {
-    let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = SUBMITTED.lock();
     let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
     PRESENTED_ID.store(n.id, Relaxed);
     Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
@@ -1386,7 +1386,7 @@ fn scene_upscaled_lately() -> bool {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_GATE_SCENE").is_none_or(|v| v != "0")) {
         return false;
     }
-    let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
+    let last = LAST_UPSCALE.lock().map(|l| l.4);
     last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
 }
 
@@ -1420,8 +1420,8 @@ static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
 static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
 
-fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+fn pending() -> parking_lot::MutexGuard<'static, Vec<Noted>> {
+    PENDING.lock()
 }
 
 /// A host list that recorded upscaling `id` is submitted (in submission
@@ -1433,7 +1433,7 @@ pub(crate) fn submitted(id: u64) {
         at.map(|i| pending.swap_remove(i))
     };
     if let Some(noted) = noted {
-        let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = SUBMITTED.lock();
         if latest.as_ref().is_none_or(|l| l.id < noted.id) {
             *latest = Some(noted);
         }
@@ -1668,7 +1668,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    *LAST_UPSCALE.lock() = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -1794,8 +1794,8 @@ const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
@@ -2008,7 +2008,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
     let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = SUBMITTED.lock();
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
@@ -2527,7 +2527,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let tagged = HUD_COUNTS[HUD_TAGGED].load(Relaxed);
         for frame in 1..=180u64 {
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-            *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
+            *SUBMITTED.lock() = Some(Noted {
                 id,
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
@@ -2674,14 +2674,14 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     fn reset_gate() {
         MOVIE_PLANE_UNTIL_FRAME.store(0, Relaxed);
         BINK_IDLE_UNTIL_FRAME.store(0, Relaxed);
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
-        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_UPSCALE.lock() = None;
     }
 
     /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is
@@ -2689,23 +2689,23 @@ mod tests {
     /// movie), the gate holds it off again.
     #[test]
     fn an_upscaled_scene_keeps_frame_generation_on_through_in_world_bink() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         bink_movie_opened();
         note_bink_movie();
         let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
         let now = crate::host::now_ms();
-        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, [1280, 720], [2560, 1440], 0, std::time::Instant::now()));
+        *LAST_UPSCALE.lock() = Some((0, [1280, 720], [2560, 1440], 0, std::time::Instant::now()));
         assert!(!take_movie_plane_at(until - 1, now));
         let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(SCENE_UPSCALED_MS + 50));
-        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = long_ago.map(|at| (0, [1280, 720], [2560, 1440], 0, at));
+        *LAST_UPSCALE.lock() = long_ago.map(|at| (0, [1280, 720], [2560, 1440], 0, at));
         assert!(take_movie_plane_at(until - 1, now));
         reset_gate();
     }
 
     #[test]
     fn a_late_movie_note_does_not_shorten_an_earlier_lease() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_movie_plane_at(10);
         note_movie_plane_at(1);
@@ -2719,7 +2719,7 @@ mod tests {
     /// hold neither the short lease nor the long Bink-idle lease.
     #[test]
     fn an_alpha_plane_without_a_bink_movie_does_not_hold_the_gate() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_alpha_plane_at(10);
         assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 0);
@@ -2733,7 +2733,7 @@ mod tests {
     /// movie sign than the A8 near-match unless a Bink movie is open.
     #[test]
     fn a_plane_upload_without_a_bink_movie_does_not_hold_the_gate() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_plane_upload_at(10);
         assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 0);
@@ -2748,7 +2748,7 @@ mod tests {
     /// the whole run as UI textures refreshed.
     #[test]
     fn an_alpha_plane_of_an_open_bink_movie_extends_only_the_short_lease() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         BINK_MOVIES_OPEN.store(1, Relaxed);
         note_alpha_plane_at(10);
@@ -2764,7 +2764,7 @@ mod tests {
     /// open count is still kept for diagnostics; only the idle lease expires.
     #[test]
     fn an_idle_bink_handle_stops_holding_the_gate() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_bink_movie();
         BINK_MOVIES_OPEN.store(1, Relaxed);
@@ -2783,7 +2783,7 @@ mod tests {
     /// the last sign.
     #[test]
     fn an_idle_bink_lease_expires_by_clock_before_its_frame_count() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_bink_movie();
         let until_frame = BINK_IDLE_UNTIL_FRAME.load(Acquire);
@@ -2798,7 +2798,7 @@ mod tests {
     /// wrapper's normal sign; each wrapped call must keep renewing the lease.
     #[test]
     fn late_signs_extend_the_idle_lease_without_shortening_it() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_gate();
         note_movie_plane_at(10);
         note_movie_plane_at(10 + BINK_IDLE_HOLD_FRAMES - MOVIE_PLANE_HOLD_FRAMES);

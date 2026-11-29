@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -46,9 +46,7 @@ static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 impl Drop for Fence {
     fn drop(&mut self) {
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&((&raw const self.value) as usize));
+        LIVE.lock().remove(&((&raw const self.value) as usize));
     }
 }
 
@@ -72,7 +70,6 @@ pub(crate) extern "system" fn create(
         waiters: Mutex::new(Vec::new()),
     });
     LIVE.lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert((&raw const fence.value) as usize, &raw const *fence as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -110,7 +107,7 @@ extern "system" fn completed_called(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waiters = fence.waiters.lock();
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
@@ -186,7 +183,7 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waiters = fence.waiters.lock();
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -207,7 +204,7 @@ pub(crate) fn set(this: This, value: u64) {
 /// console hands out its address), the events waiting for what the fence
 /// holds now are set, as a signal sets them.
 pub(crate) fn written(at: usize, bytes: usize) {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = LIVE.lock();
     let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
         return;
     };
@@ -217,7 +214,7 @@ pub(crate) fn written(at: usize, bytes: usize) {
     // SAFETY: a live fence: one being dropped is taken off the list first,
     // under the lock held here.
     let fence = unsafe { &*(fence as *const Fence) };
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waiters = fence.waiters.lock();
     let value = fence.value.load(Ordering::Acquire);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

@@ -113,6 +113,24 @@ pub fn place(cursor: u64, capacity: u64, size: u64, alignment: u64) -> Option<u6
     (end <= capacity).then_some(start)
 }
 
+/// The next suballocation: where it starts and how far the cursor must move.
+///
+/// `place` decides *where* a range may start; this decides how much address
+/// space that costs. They are separate because the two are easy to confuse:
+/// the cursor must advance by the aligned span — the padding plus the size —
+/// and not by the size alone. Advancing by the size alone leaves the next
+/// request starting inside the range just handed out whenever the alignment
+/// is larger than the request, which is most small allocations, and two
+/// resources over the same bytes is silent corruption rather than a failure.
+pub fn claim(cursor: u64, capacity: u64, size: u64, alignment: u64) -> Option<(u64, u64)> {
+    let alignment = alignment.max(1);
+    let start = align(cursor, alignment)?;
+    let offset = place(start, capacity, size, alignment)?;
+    // The padding from the old cursor to the aligned start, then the size.
+    let span = start.checked_sub(cursor)?.checked_add(size)?;
+    Some((offset, span))
+}
+
 /// Whether `range` of `len` bytes lies inside a heap of `capacity`.
 pub fn inside(offset: u64, len: u64, capacity: u64) -> bool {
     match offset.checked_add(len) {

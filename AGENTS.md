@@ -33,6 +33,42 @@ reads the working tree rather than a Git revision.
 nix develop --impure --command cargo xtask shaders --strict
 ```
 
+## Use `parking_lot`, never `std::sync::Mutex`.
+
+A poisoned mutex is not a safety feature here, it is an outage. `std::sync::Mutex`
+marks itself poisoned when a thread panics while holding it, and from then on every
+`lock()` returns `Err`, so one panic in one worker silently disables that shared
+state for the rest of the process. In this project that state is a reporting
+channel: a panicking reader thread turned the harness's own output buffer and
+stall clock into permanently unavailable values, and the failure surfaced as "the
+run recorded nothing" instead of "a thread panicked". Chasing that costs more than
+the bug did.
+
+`parking_lot::Mutex` never poisons, its guards are smaller, and it is already a
+workspace dependency:
+
+```rust
+use parking_lot::{Mutex, RwLock};
+
+let tail = Arc::new(Mutex::new(Vec::new()));
+tail.lock().push(line);   // no unwrap, no into_inner, no poison dance
+```
+
+Not this:
+
+```rust
+use std::sync::Mutex;
+
+tail.lock().unwrap().push(line);                        // poisons everything after
+found.lock().unwrap_or_else(|e| e.into_inner());        // the workaround, not the fix
+```
+
+Reaching for `unwrap_or_else(|e| e.into_inner())` is the tell: that is the
+workaround for poisoning, and the correct answer is the other lock type. The one
+place `std::sync` still belongs is a condition variable, or an API (a trait bound,
+a third-party type) that requires `std::sync::Mutex` by name; say so in a comment
+when that happens.
+
 ## What those commands mean here
 
 - `cargo nextest run -p victory-vulkan` and `-p victory-gpu` need a Vulkan driver;

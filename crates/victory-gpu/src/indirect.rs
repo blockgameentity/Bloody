@@ -632,7 +632,7 @@ void main() {
         clamp: Clamp,
         worker: Clamp,
         /// Last, so given up last.
-        _turn: std::sync::MutexGuard<'static, ()>,
+        _turn: parking_lot::MutexGuard<'static, ()>,
     }
 
     /// The software adapter is one test's at a time. Two tests that compile
@@ -641,9 +641,9 @@ void main() {
     /// its own shader compiler, on its own worker threads, in 12% of runs of
     /// all tests and 3% of runs of these alone on two threads; none in 100
     /// runs one after the other.
-    pub(crate) fn warp_turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn warp_turn() -> parking_lot::MutexGuard<'static, ()> {
+        static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        TURN.lock()
     }
 
     impl WarpHarness {

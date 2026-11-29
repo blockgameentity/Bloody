@@ -16,7 +16,7 @@ use super::*;
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// What is being found, until it is.
-pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
+pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, parking_lot::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -26,7 +26,7 @@ impl Coming {
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
-        let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = self.0.lock();
         loop {
             if let Some(found) = found.take() {
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -37,7 +37,7 @@ impl Coming {
     }
 
     fn found(&self, what: Vec<Refresh>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+        *self.0.lock() = Some(what);
         self.1.notify_all();
     }
 }
@@ -53,7 +53,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// there is no such thread.
 pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
-    let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
+    let coming = std::sync::Arc::new(Coming(Mutex::new(None), parking_lot::Condvar::new()));
     let told = coming.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the list that waits goes on.)
@@ -79,7 +79,7 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
     });
     match thread {
         Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            if let Err(job) = send.lock().send(job) {
                 (job.0)();
             }
         }
@@ -99,7 +99,7 @@ mod tests {
             let _ = wait.recv();
             Vec::new()
         });
-        assert!(coming.0.lock().unwrap().is_none());
+        assert!(coming.0.lock().is_none());
         go.send(()).unwrap();
         assert!(coming.wait().is_empty());
         assert!(begin(|| panic!("a panic of the work")).wait().is_empty());

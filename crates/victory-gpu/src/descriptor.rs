@@ -113,7 +113,7 @@ pub(crate) struct Heap {
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: parking_lot::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -143,7 +143,7 @@ impl Heap {
         {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.lock();
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
         self.host
@@ -187,14 +187,14 @@ const SHADER_VISIBLE: u32 = 1;
 ///
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: parking_lot::RwLock<Vec<(u64, u64, usize)>> = parking_lot::RwLock::new(Vec::new());
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let Some(&(_, _, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))
@@ -213,7 +213,7 @@ fn mirror(handle: u64) {
         }
         return;
     }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = heap.pending.lock();
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
@@ -243,7 +243,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     let Some(range_end) = dst.checked_add(len) else {
         return;
     };
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
     let Some(&(start, end, at)) = overlaps.next() else {
         return;
@@ -283,7 +283,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         }
         return;
     }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = heap.pending.lock();
     match heap.host.get() {
         None => {
             let avail = heap.desc.count.saturating_sub(first).min(count);
@@ -347,8 +347,8 @@ fn sync_early() -> Option<std::time::Duration> {
 // Not gated: a counter pair and a condvar. It is what `heap_marks` reads to
 // decide which round a submission needs, and that bookkeeping is portable even
 // where the round itself does no work.
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+static SYNC_ROUNDS: (parking_lot::Mutex<(u64, u64)>, parking_lot::Condvar) =
+    (parking_lot::Mutex::new((0, 0)), parking_lot::Condvar::new());
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -368,12 +368,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
-            let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+            let rounds = || SYNC_ROUNDS.0.lock();
             /// A round is over, however it ends.
             struct Over;
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    SYNC_ROUNDS.0.lock().1 += 1;
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -412,7 +412,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         sync_heaps();
         return SyncedHeaps(None);
     }
-    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rounds = SYNC_ROUNDS.0.lock();
     rounds.0 += 1;
     let mine = rounds.0;
     drop(rounds);
@@ -430,7 +430,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
         return begin_sync_heaps();
     }
     // (The thread is started by the first `begin_sync_heaps`.)
-    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rounds = SYNC_ROUNDS.0.lock();
     if rounds.1 == 0 && rounds.0 == 0 {
         drop(rounds);
         return begin_sync_heaps();
@@ -457,7 +457,7 @@ pub(crate) fn round_after_now() -> u64 {
     if !sync_aside() {
         return 0;
     }
-    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rounds = SYNC_ROUNDS.0.lock();
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
     }
@@ -479,7 +479,7 @@ pub(crate) fn round_mark() -> u64 {
     if !sync_aside() {
         return 0;
     }
-    let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let rounds = SYNC_ROUNDS.0.lock();
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
     }
@@ -491,7 +491,7 @@ pub(crate) fn round_mark() -> u64 {
 #[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     let (from, to) = (at as u64, at as u64 + len as u64);
-    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
+    SHADER_HEAPS.read().iter().any(|&(start, end, _)| from < end && start < to)
 }
 
 #[cfg(windows)]
@@ -501,7 +501,7 @@ impl Drop for SyncedHeaps {
             return;
         };
         let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rounds = SYNC_ROUNDS.0.lock();
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
@@ -535,7 +535,7 @@ pub(crate) fn sync_heaps() {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -585,7 +585,7 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let found: Vec<parking_lot::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
@@ -683,7 +683,7 @@ pub(crate) fn sync_heaps() {
                     }] += 1;
                 }
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            *found[n].lock() = out;
         });
         drop(copied);
         for part in found {
@@ -922,7 +922,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
     }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
@@ -936,7 +936,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
 /// until `f` is done.
 #[cfg(windows)]
 pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     // SAFETY: registered heaps are live (removed when dropped).
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
@@ -945,7 +945,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -980,7 +980,7 @@ pub(crate) fn constant_slot(
     gpu: u64,
     size: u32,
 ) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -993,7 +993,7 @@ pub(crate) fn constant_slot(
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write();
         heaps.retain(|&(_, _, h)| h != at);
     }
 }
@@ -1192,7 +1192,7 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+static VIEWS: parking_lot::RwLock<Views> = parking_lot::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -1314,8 +1314,8 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 #[cfg(all(windows, feature = "diagnostics"))]
 fn shape_census(shape: &Shape, count: usize) {
     use std::collections::HashSet;
-    static SEEN: std::sync::Mutex<Vec<HashSet<u32>>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    static SEEN: parking_lot::Mutex<Vec<HashSet<u32>>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
     if seen.is_empty() {
         seen.resize_with(29, HashSet::new);
     }
@@ -1475,26 +1475,26 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+fn views_read() -> parking_lot::RwLockReadGuard<'static, Views> {
+    // `parking_lot` has no poisoning to recover from: `try_read` answers
+    // `None` when a writer holds it, and the blocking read below is the wait.
     match VIEWS.try_read() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
+        Some(views) => views,
+        None => {
             let started = std::time::Instant::now();
-            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read();
             waited(1, started);
             views
         }
     }
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+fn views_write() -> parking_lot::RwLockWriteGuard<'static, Views> {
     match VIEWS.try_write() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
+        Some(views) => views,
+        None => {
             let started = std::time::Instant::now();
-            let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.write();
             waited(1, started);
             views
         }
@@ -1572,12 +1572,12 @@ impl View {
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WAITING: parking_lot::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
 /// Lock-free mirror of `!MADE_LATE.is_empty()` so [`make_waiting`] skips
 /// locking on submissions with no newly-made textures.
 #[cfg(windows)]
@@ -1587,7 +1587,7 @@ static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = MADE_LATE.lock();
     made.push(resource);
     HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -1600,7 +1600,7 @@ fn wait_for(resource: usize, handle: u64) {
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
     let many = {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = WAITING.lock();
         let slots = waiting.entry(resource).or_default();
         if !slots.contains(&handle) {
             slots.push(handle);
@@ -1641,7 +1641,7 @@ pub(crate) fn make_waiting() {
         return;
     }
     let made = {
-        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = MADE_LATE.lock();
         HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *guard)
     };
@@ -1657,7 +1657,7 @@ pub(crate) fn make_waiting() {
             // (Looked up first: the handle is read only while its heap is
             // there.)
             // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let heaps = SHADER_HEAPS.read();
             let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
                 continue;
             };
@@ -1711,7 +1711,7 @@ pub(crate) fn evictable_slots(
     let mut sampled = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let heaps = SHADER_HEAPS.read();
         for &(_, _, at) in heaps.iter() {
             // SAFETY: a registered heap, live while the lock is held.
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
@@ -1763,7 +1763,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
     let mut n = 0;
     for &(at, index, indexed) in slots {
         // (The heap stays while the lock is held: `mirror`.)
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let heaps = SHADER_HEAPS.read();
         if !heaps.iter().any(|&(_, _, h)| h == at) {
             continue;
         }
@@ -1777,7 +1777,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
             if indexed {
                 crate::sampled::evicted(at, index);
             }
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting = WAITING.lock();
             let handles = waiting.entry(resource).or_default();
             if !handles.contains(&handle) {
                 handles.push(handle);
@@ -1794,7 +1794,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
 #[cfg(windows)]
 pub(crate) fn sampled_again(at: usize, index: u32) {
     // (The heap stays while the lock is held: `mirror`.)
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, h)| h == at) {
         return;
     }
@@ -2193,7 +2193,7 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write();
         heaps.push((start, start + size, at));
     }
     #[cfg(not(windows))]
@@ -2585,8 +2585,8 @@ mod tests {
             View::Placed(_, r, _) => *r == kept,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept).count();
+        let entries = || VIEWS.read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || VIEWS.read().shapes.iter().filter(|s| s.1 == kept).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2695,7 +2695,7 @@ mod audit_regressions {
                 pending: Default::default(),
                 written: None,
             });
-            SHADER_HEAPS.write().unwrap().push((
+            SHADER_HEAPS.write().push((
                 start,
                 start + u64::from(count) * 32,
                 &*h as *const Heap as usize,
@@ -2709,8 +2709,8 @@ mod audit_regressions {
         }
         let take = || {
             (
-                std::mem::take(&mut *earlier.pending.lock().unwrap()),
-                std::mem::take(&mut *later.pending.lock().unwrap()),
+                std::mem::take(&mut *earlier.pending.lock()),
+                std::mem::take(&mut *later.pending.lock()),
             )
         };
         let expected = take();

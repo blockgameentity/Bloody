@@ -7,15 +7,12 @@ use crate::{Console, Unimplemented};
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
-#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
-#[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-#[cfg(any(windows, test))]
 fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
     if has_avx2 || skip_cpu_check(skip_env) {
         return Ok(());
@@ -28,7 +25,6 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
-#[cfg(windows)]
 fn check_cpu_features() -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -541,7 +537,10 @@ fn poke(base: usize, size: usize) {
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
-#[cfg(windows)]
+///
+/// On a host with no `System32` to pass through to, [`HostPolicy`] allows
+/// nothing, so every DLL the runtime does not serve comes from the title's
+/// own folder — which is the right answer there and the same rule here.
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
 }
@@ -576,7 +575,6 @@ impl victory_loader::ImportResolver for BuilderWatch<'_> {
 /// The DLLs among `imported` (the main image's static imports) that must
 /// come from the title's folder (`wanted`) but were not mapped from it:
 /// none of their imports can be bound. Each named once, case ignored.
-#[cfg(any(windows, test))]
 fn absent_title_dlls(
     imported: &[&str],
     mapped: &[&str],
@@ -590,6 +588,88 @@ fn absent_title_dlls(
         }
     }
     absent
+}
+
+/// Whether `dll` is a name the *system* provides, which a title never ships.
+///
+/// The distinction is what makes the missing-DLL check useful: a title's own
+/// libraries sit beside its executable, and everything else — the API sets,
+/// `KERNEL32`, `ADVAPI32`, the UCRT, the console's runtime — is the platform's.
+/// A check that counted platform names as the title's would refuse every run
+/// whose platform surface is not complete yet, and say "the package is
+/// incomplete" about a package that is fine.
+fn system_dll(dll: &str) -> bool {
+    let name = dll.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "api-ms-win-",
+        "ext-ms-win-",
+        "kernel32",
+        "kernelbase",
+        "advapi32",
+        "bcrypt",
+        "crypt32",
+        "combase",
+        "comctl32",
+        "d3d",
+        "dxgi",
+        "dxcore",
+        "dwmapi",
+        "gdi32",
+        "iphlpapi",
+        "mf",
+        "msvcp",
+        "msvcrt",
+        "mscoree",
+        "ntdll",
+        "ole32",
+        "oleaut32",
+        "powrprof",
+        "propsys",
+        "rpcrt4",
+        "sechost",
+        "setupapi",
+        "shcore",
+        "shell32",
+        "shlwapi",
+        "ucrtbase",
+        "user32",
+        "userenv",
+        "uxtheme",
+        "vcruntime",
+        "version",
+        "winhttp",
+        "wininet",
+        "winmm",
+        "wintrust",
+        "ws2_32",
+        "wsock32",
+        "xaudio",
+        "xinput",
+        "xmllite",
+        "xapobase",
+        "xapitrailer",
+        "xapu",
+        "xcurl",
+        "xgameruntime",
+        "xmem",
+        "xaudio2",
+        "x3daudio",
+        "xbox",
+        "opengl32",
+        "dsound",
+        "dinput",
+        "hid",
+        "cfgmgr32",
+        "wldap32",
+        "dbghelp",
+        "psapi",
+        "ncrypt",
+        "dnsapi",
+        "wtsapi32",
+        "sensapi",
+        "xmllite",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
@@ -817,13 +897,168 @@ mod cpu_check_tests {
     }
 }
 
+/// Prepare, map and bind a title on a host that is not Windows.
+///
+/// The same steps as the Windows path, in the same order, with the pieces
+/// that are the *host's* left out and said so rather than faked: there is no
+/// `System32` to pass imports through to (so `HostPolicy::none()` and every
+/// DLL comes from the title's own folder), no `mount_at` for the console's
+/// fixed drives, no D3D12 shader cache to point at, and no Streamline or
+/// FidelityFX interposer. What is portable — the prepared image, the patches,
+/// the mapping, the import binding, the entry point on a guest thread — is
+/// all here, which is what makes a Linux bring-up possible at all.
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
-    anyhow::bail!("running titles requires Windows")
+pub fn run(
+    exe: &Path,
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Console,
+) -> Result<()> {
+    use std::sync::Arc;
+    use victory_hle::{HleResolver, HostPolicy};
+    use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    if execute {
+        check_cpu_features()?;
+    }
+    let cfg = victory_core::Config::load()?;
+    let found = title_executable(exe)?;
+    let exe = found.as_path();
+    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let mut prepared = victory_loader::prepare(&original)?;
+    let hash = prepared.original_hash.to_hex();
+    match victory_game::identify(&hash) {
+        Some(build) => println!("build          {} ({hash})", build.label),
+        None => println!("build          unknown ({hash})"),
+    }
+    // The known build's patches, and any `VICTORY_TITLE_PATCH` entries: the
+    // same code as on Windows, because it touches only the prepared bytes.
+    apply_title_patches(&mut prepared, victory_game::identify(&hash), true)?;
+    let images = cfg.cache_subdir("images")?;
+    // The patched bytes, with the *original's* info: `prepare` zeroes the
+    // entry point (that is what makes the copy a DLL Windows will map), so
+    // parsing the info from the patched bytes loses the entry point.
+    // The *title's* path names the image in a crash report; the cache
+    // directory is where the mapping lives, not what it is.
+    let image = victory_loader::linux::image::load_prepared(&prepared, exe)?;
+    let image_name = prepared.file_name();
+    drop(original);
+    victory_hle::runtime::set_main_image(image.base());
+    victory_hle::runtime::set_image_path(image.base(), exe);
+    println!(
+        "mapped at      {:#x} (preferred {:#x})",
+        image.base(),
+        image.info().image_base
+    );
+    // No host to pass through to: every DLL the runtime does not serve comes
+    // from the title's own folder. `--strict` asks for the same thing on
+    // Windows, so it costs nothing to honour here.
+    let resolver = HleResolver::new(HostPolicy::none());
+    let _ = strict;
+    let wanted = |dll: &str| title_dll(&resolver.host, dll);
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        title.id,
+        storage.display(),
+        title.storage_bytes >> 20
+    );
+    println!(
+        "console        {}",
+        match console {
+            Console::SeriesX => "series x",
+            Console::SeriesS => "series s",
+        }
+    );
+    victory_hle::console::set(match console {
+        Console::SeriesX => victory_hle::console::Console::SeriesX,
+        Console::SeriesS => victory_hle::console::Console::SeriesS,
+    });
+    victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    for (name, dll) in &dlls {
+        println!("title dll      {name} at {:#x}", dll.base());
+        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+    }
+    let imported: Vec<&str> = image.info().imports.iter().map(|m| m.dll.as_str()).collect();
+    let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
+    // A DLL is only *missing* when the title must ship it, it is not in the
+    // folder, and nothing serves its imports. Asking the host policy alone is
+    // wrong on a host with no `System32`: `HostPolicy::none()` allows no
+    // pass-through there, so every API set would read as the title's — even
+    // the ones `victory_hle` implements.
+    let served = |dll: &str| -> bool {
+        victory_hle::registry().iter().any(|m| m.serves(dll))
+    };
+    let absent: Vec<String> = absent_title_dlls(&imported, &mapped, &wanted)
+        .into_iter()
+        .filter(|dll| !served(dll) && !system_dll(dll))
+        .collect();
+    if !absent.is_empty() {
+        let message = format!(
+            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+             incomplete; copy every file of the package next to the executable",
+            absent.join(", "),
+            title_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" },
+        );
+        println!("missing dlls   {message}");
+        if execute && matches!(unimplemented, Unimplemented::Trap) {
+            anyhow::bail!(
+                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+            );
+        }
+    }
+    let policy = match unimplemented {
+        Unimplemented::Trap => UnimplementedPolicy::Trap,
+        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
+    };
+    let with_dlls = WithTitleDlls {
+        inner: &resolver,
+        dlls: &dlls,
+    };
+    let show = |name: &str, report: BindReport| {
+        println!(
+            "bound          {name}: {} hle, {} host, {} title, {} missing",
+            report.hle,
+            report.host,
+            report.title,
+            report.missing.len()
+        );
+        for m in &report.missing {
+            println!("  missing      {}!{}", m.dll, m.symbol);
+        }
+    };
+    for (name, dll) in &dlls {
+        show(name, dll.bind_imports(&with_dlls, policy)?);
+    }
+    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if !execute {
+        println!("not executing (pass --execute to start the title)");
+        return Ok(());
+    }
+    // The fault handler first: from here on the title's own code runs, and a
+    // fault in it has to become a report rather than a bare signal.
+    victory_loader::linux::seh::report_crashes();
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", 0))?;
+    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // SAFETY: every import is bound and the image stays mapped.
+    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    let code = main
+        .join()
+        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    println!("title exited with {code}");
+    let _ = image_name;
+    Ok(())
 }
 
 /// Bytes as lower-case hex.
-#[cfg(windows)]
 fn hex_str(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -835,7 +1070,6 @@ fn hex_str(bytes: &[u8]) -> String {
 /// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
 /// bytes must be there (another build of the title is refused), and the
 /// patched copy has a file name of its own.
-#[cfg(windows)]
 fn apply_title_patches(
     prepared: &mut victory_loader::PreparedImage,
     build: Option<&victory_game::KnownBuild>,
@@ -877,7 +1111,6 @@ fn apply_title_patches(
 }
 
 /// Bytes from hex digits.
-#[cfg(windows)]
 fn from_hex(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     anyhow::ensure!(s.len().is_multiple_of(2), "odd hex length: {s}");

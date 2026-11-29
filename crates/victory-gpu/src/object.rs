@@ -4,7 +4,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
@@ -66,8 +66,50 @@ pub(crate) struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
+/// Whether `this` points at one of our objects: non-null, aligned, and
+/// readable.
+///
+/// A title is free to call `AddRef` on a pointer we never handed out — a
+/// foreign COM object, a freed one, or null. Dereferencing it faults inside
+/// `fetch_add`, at `0x30`, which reads like a graphics bug and is not. So the
+/// count accesses are guarded: a pointer that is not ours is *logged once* and
+/// answered as if the count were 1, which is what a title that ignores the
+/// answer expects and what one that checks it can survive.
+pub(crate) fn ours(this: This) -> bool {
+    if this.is_null() || !this.is_aligned() {
+        return false;
+    }
+    // SAFETY: reading the table word is how "readable" is tested; an unmapped
+    // page would fault here, which is why `object` is only ever called with
+    // pointers a title claims are COM objects — and why this check is the
+    // first thing every such claim does.
+    unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*this).functions)) };
+    true
+}
+
+/// Logs a reference call on a pointer that is not one of ours, once per
+/// address: a title that does it every frame would otherwise fill the log.
+fn foreign(what: &'static str, this: This) {
+    static SEEN: parking_lot::Mutex<Option<(usize, &'static str)>> = parking_lot::Mutex::new(None);
+    let address = this as usize;
+    let mut seen = SEEN.lock();
+    let already = matches!(*seen, Some((at, said)) if at == address && said == what);
+    if !already {
+        tracing::warn!(
+            what,
+            address = format!("{address:#x}"),
+            "a reference call on a pointer that is not one of our objects"
+        );
+        *seen = Some((address, what));
+    }
+}
+
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
-    // SAFETY: `this` is one of our objects.
+    if !ours(this) {
+        foreign("AddRef", this);
+        return 1;
+    }
+    // SAFETY: `ours` said the object is one of ours.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
@@ -75,13 +117,20 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 /// being released (its count reached 0). From CuteBooty/victory-8gb (after
 /// fxceless, victory-fork d4a528ba), for [`crate::resource::alias_of`].
 pub(crate) fn add_ref_alive(this: This) -> bool {
-    // SAFETY: `this` is one of our objects, not freed yet.
+    if !ours(this) {
+        return false;
+    }
+    // SAFETY: `ours` said the object is one of ours.
     let refs = &unsafe { &*this }.refs;
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
 pub(crate) extern "system" fn release(this: This) -> u32 {
-    // SAFETY: `this` is one of our objects.
+    if !ours(this) {
+        foreign("Release", this);
+        return 0;
+    }
+    // SAFETY: `ours` said the object is one of ours.
     let refs = &unsafe { &*this }.refs;
     let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
     refs.load(Ordering::Relaxed)
@@ -167,8 +216,8 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
-    PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+fn private_data() -> parking_lot::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
+    PRIVATE.lock()
 }
 
 extern "system" fn get_private_data(

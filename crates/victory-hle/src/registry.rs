@@ -53,13 +53,39 @@ pub fn registry() -> &'static [HleModule] {
     &REGISTRY
 }
 
+/// The exports, indexed by name once per process.
+///
+/// [`lookup`] runs for every import the title binds — hundreds per DLL, tens of
+/// thousands in a run — and the linear scan it used to be was the difference
+/// between binding being instant and being a second of a bring-up. `ahash` is
+/// the right hash here: the keys are DLL and export names, which no attacker
+/// chooses, so SipHash's collision resistance buys nothing and costs time.
+static INDEX: LazyLock<ahash::AHashMap<&'static str, Vec<(&'static str, usize)>>> =
+    LazyLock::new(|| {
+        let mut index: ahash::AHashMap<&'static str, Vec<(&'static str, usize)>> =
+            ahash::AHashMap::new();
+        for module in registry().iter() {
+            index
+                .entry(module.name)
+                .or_default()
+                .extend(module.exports.iter().map(|e| (e.name, e.address)));
+        }
+        index
+    });
+
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
-        .iter()
-        .filter(|m| m.serves(dll))
-        .flat_map(|m| m.exports.iter())
-        .find(|e| e.name == name)
-        .map(|e| e.address)
+    // The modules that serve `dll` first, then the name in each: the DLL
+    // decides which module is asked, and only that module's exports are
+    // searched.
+    for module in registry().iter().filter(|m| m.serves(dll)) {
+        if let Some(found) = INDEX
+            .get(module.name)
+            .and_then(|exports| exports.iter().find(|(at, _)| *at == name))
+        {
+            return Some(found.1);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

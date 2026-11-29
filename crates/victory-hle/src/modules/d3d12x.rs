@@ -11,15 +11,21 @@ use crate::{HleExport, HleModule};
 
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
-extern "system" fn create_device(
+extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    // The title's own allocator, when the console's memory module is there:
+    // a host with no `xmem` (no Windows memory API behind it) leaves the
+    // device on its own allocator, which is what a Linux bring-up wants.
+    #[cfg(windows)]
+    {
+        victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+        victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+        victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    }
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)

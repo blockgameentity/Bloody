@@ -76,7 +76,39 @@ pub struct Builder {
     /// A map rather than a `Vec` scanned per constant: the cache is asked once
     /// per literal in a module, so a linear scan is quadratic in the number of
     /// constants. `FxHashMap` is the measured choice for integer keys.
-    pub(super) constant_cache: rustc_hash::FxHashMap<Vec<u32>, Id>,
+    pub(super) constant_cache: rustc_hash::FxHashMap<ConstantKey, Id>,
+}
+
+/// A constant's identity: its type and its literal words.
+///
+/// Inline, not a `Vec<u32>`: every scalar constant is one word after its type,
+/// and a `Vec` key makes each lookup allocate and each entry allocate again.
+/// A 64-bit literal needs two words, and forty-eight covers every shape an
+/// `OpConstant` has (`OpConstantComposite` is not cached). Anything longer
+/// than the inline words spills, so the key stays exact rather than truncated.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ConstantKey {
+    words: [u32; 3],
+    extra: Option<Box<[u32]>>,
+}
+
+impl ConstantKey {
+    /// The key of `ty` with the literal `words`.
+    pub(super) fn new(ty: Id, words: &[u32]) -> ConstantKey {
+        let mut key = ConstantKey {
+            words: [ty.0, 0, 0],
+            extra: None,
+        };
+        let inline = words.len().min(2);
+        key.words[1..1 + inline].copy_from_slice(&words[..inline]);
+        // The third word records how many literals there are, so a one-word
+        // key and a two-word key that share a prefix are not equal.
+        key.words[2] = inline as u32;
+        if words.len() > inline {
+            key.extra = Some(words[inline..].into());
+        }
+        key
+    }
 }
 
 impl Builder {

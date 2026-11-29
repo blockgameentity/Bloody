@@ -1413,7 +1413,7 @@ impl Mix {
             return None;
         };
         let speakers: Vec<(f32, f32)> = speaker_bits(mask, m.channels)
-            .map(audio_out::stereo_gains)
+            .map(|speaker| audio_out::stereo_gains(speaker, m.channels as u32))
             .collect();
         let mut stereo = vec![0.0f32; frames * 2];
         for (frame, target) in m

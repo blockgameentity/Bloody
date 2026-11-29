@@ -796,7 +796,8 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(text.starts_with(":Sun:Sunday:Mon:Monday") && text.ends_with(":Sat:Saturday"));
-        free(days.cast());
+        // SAFETY: this test's own allocation.
+        unsafe { free(days.cast()) };
         let data = _Gettnames();
         // SAFETY: a TimeData block of ours.
         unsafe {
@@ -806,6 +807,7 @@ mod tests {
             );
             assert_eq!(*(*data).wide[AM_PM + 1], u16::from(b'P'));
         }
-        free(data.cast());
+        // SAFETY: this test's own allocation.
+        unsafe { free(data.cast()) };
     }
 }

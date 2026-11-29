@@ -13,12 +13,24 @@ use super::queue;
 
 /// Which optional device extensions the backend got, so a caller can tell a
 /// fast path from the fallback rather than assuming.
+/// `VK_EXT_robustness2`'s name. A literal because this fork's `ash` has no
+/// constant for it: the extension's module is generated only when it is
+/// listed in the generator's table, and the older ones are not.
+const ROBUSTNESS_2_NAME: &std::ffi::CStr = c"VK_EXT_robustness2";
+
+/// Which optional device extensions the backend got.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extensions {
     /// `VK_KHR_buffer_device_address`: a heap can report a GPU address.
     pub buffer_device_address: bool,
     /// `VK_EXT_descriptor_buffer`: a descriptor heap can live in a buffer.
     pub descriptor_buffer: bool,
+    /// `VK_EXT_multi_draw`: several draws behind one call, which is what a
+    /// console command signature that concatenates draw arguments becomes.
+    pub multi_draw: bool,
+    /// `VK_EXT_conditional_rendering`: a draw or dispatch predicated on a
+    /// word in memory, which is a console signature's predication.
+    pub conditional_rendering: bool,
     /// `VK_KHR_swapchain`: a surface can be presented through the device.
     ///
     /// Without it `ash`'s swapchain functions are never loaded, and calling
@@ -32,6 +44,19 @@ pub struct Extensions {
     /// calling it without the feature enabled is undefined behaviour the
     /// driver turns into a SIGSEGV. This is the flag that says it is safe.
     pub synchronization2: bool,
+    /// `VK_EXT_robustness2`: a null descriptor reads zero and an
+    /// out-of-range buffer access is clamped, which is the console's own
+    /// rule and the reason the emitter need not spell it out.
+    pub robustness2: bool,
+    /// `VkPhysicalDeviceVulkan12Features::descriptorIndexing` and the four
+    /// rules the console's heaps need: a runtime-sized descriptor array,
+    /// non-uniform indexing into sampled image and sampler arrays, partially
+    /// bound sets, and variable descriptor counts.
+    pub descriptor_indexing: bool,
+    /// `VK_EXT_external_memory_dma_buf` with `VK_KHR_external_memory_fd`: a
+    /// heap can be exported to and imported from a DMA-BUF. Always false off
+    /// Linux, where there is no such fd.
+    pub dma_buf: bool,
     /// `VkPhysicalDeviceVulkan12Features::dynamicRendering`.
     ///
     /// `vkCmdBeginRendering` is a 1.3 entry point: it resolves on every
@@ -54,12 +79,26 @@ pub struct Extensions {
 struct Offered {
     dynamic_rendering: bool,
     synchronization2: bool,
+    /// `VK_EXT_robustness2` is available *and* offers `nullDescriptor` and
+    /// `robustBufferAccess2`. Both are needed: the first is the unbound
+    /// descriptor rule, the second the out-of-range rule, and a driver with
+    /// one and not the other cannot be treated as either.
+    robustness2: bool,
+    /// The four descriptor-indexing rules the console's heaps need, all
+    /// offered.
+    descriptor_indexing: bool,
 }
 
 fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
     let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
+    let mut twelve = vk::PhysicalDeviceVulkan12Features::default();
+    let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
-    // `ash` master has no `push_next`: the chain is a raw `p_next`.
+    // `ash` master has no `push_next`: the chain is a raw `p_next`, built
+    // from the tail forward so every node's link is written once.
+    robust.p_next = std::ptr::null_mut();
+    twelve.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
+    thirteen.p_next = std::ptr::from_mut(&mut twelve).cast::<std::ffi::c_void>();
     query.p_next = std::ptr::from_mut(&mut thirteen).cast::<std::ffi::c_void>();
     // SAFETY: a physical device the caller's instance listed, and the query
     // structs are locals that outlive the call.
@@ -69,6 +108,16 @@ fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) ->
         // it; a 1.2 adapter reports the same bit through the KHR struct.
         dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
         synchronization2: thirteen.synchronization2 == vk::TRUE,
+        // Both robustness rules, together: a driver with one and not the
+        // other cannot carry the console's either.
+        robustness2: robust.null_descriptor == vk::TRUE
+            && robust.robust_buffer_access2 == vk::TRUE,
+        // The indexing rules the console's heaps need, all of them.
+        descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
+            && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+            && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
+            && twelve.descriptor_binding_partially_bound == vk::TRUE
+            && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE,
     }
 }
 
@@ -378,6 +427,16 @@ fn open(
         vk::KHR_SWAPCHAIN_NAME,
         vk::KHR_BUFFER_DEVICE_ADDRESS_NAME,
         vk::EXT_DESCRIPTOR_BUFFER_NAME,
+        vk::EXT_MULTI_DRAW_NAME,
+        vk::EXT_CONDITIONAL_RENDERING_NAME,
+        ROBUSTNESS_2_NAME,
+        // The kernel's shared GPU memory: what a console heap becomes when
+        // the host's compositor, a decoder or another process wants it. On
+        // Linux only, because `VK_EXT_external_memory_dma_buf` is.
+        #[cfg(target_os = "linux")]
+        vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
+        #[cfg(target_os = "linux")]
+        vk::KHR_EXTERNAL_MEMORY_FD_NAME,
     ];
     // Kept as `&'static CStr` so the pointers below live as long as the
     // create info that borrows them.
@@ -410,6 +469,32 @@ fn open(
     if offered.dynamic_rendering {
         dynamic = dynamic.dynamic_rendering(true);
     }
+    // The console's robustness rules, from the driver rather than from the
+    // emitted shader: a null descriptor reads zero (`nullDescriptor`) and an
+    // out-of-range buffer access is clamped (`robustBufferAccess2`). Both
+    // are asked for together, because a device with one is not a device this
+    // backend may claim the console's rules on — `crate::robust` decides
+    // what the emitter keeps from what came back.
+    let want_robust = offered.robustness2 && enabled.contains(&ROBUSTNESS_2_NAME);
+    let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    if want_robust {
+        robust = robust
+            .null_descriptor(true)
+            .robust_buffer_access2(true);
+    }
+    // The console's descriptor heaps are indexed directly, so the rules that
+    // make a runtime-sized array of heap descriptors legal are required, not
+    // optional: a device without them cannot run the world and is refused
+    // below rather than degraded.
+    let mut indexing = vk::PhysicalDeviceVulkan12Features::default();
+    if offered.descriptor_indexing {
+        indexing = indexing
+            .runtime_descriptor_array(true)
+            .shader_sampled_image_array_non_uniform_indexing(true)
+            .shader_uniform_buffer_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_variable_descriptor_count(true);
+    }
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs);
@@ -417,6 +502,14 @@ fn open(
     // is written once, so it is acyclic, and every struct is a local of this
     // function that outlives the `vkCreateDevice` call below.
     let mut chain: *mut std::ffi::c_void = std::ptr::null_mut();
+    if offered.descriptor_indexing {
+        indexing.p_next = chain;
+        chain = std::ptr::from_mut(&mut indexing).cast::<std::ffi::c_void>();
+    }
+    if want_robust {
+        robust.p_next = chain;
+        chain = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
+    }
     if offered.dynamic_rendering {
         dynamic.p_next = chain;
         chain = std::ptr::from_mut(&mut dynamic).cast::<std::ffi::c_void>();
@@ -440,6 +533,21 @@ fn open(
     let extensions = Extensions {
         buffer_device_address: features.buffer_device_address == vk::TRUE,
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
+        multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
+        conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),
+        robustness2: want_robust,
+        descriptor_indexing: offered.descriptor_indexing,
+        dma_buf: {
+            #[cfg(target_os = "linux")]
+            {
+                enabled.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+                    && enabled.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        },
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
         dynamic_rendering: offered.dynamic_rendering,
@@ -464,6 +572,11 @@ fn open(
     tracing::info!(
         buffer_device_address = extensions.buffer_device_address,
         descriptor_buffer = extensions.descriptor_buffer,
+        multi_draw = extensions.multi_draw,
+        conditional_rendering = extensions.conditional_rendering,
+        robustness2 = extensions.robustness2,
+        descriptor_indexing = extensions.descriptor_indexing,
+        dma_buf = extensions.dma_buf,
         "device created"
     );
     // SAFETY: the queue belongs to a device this function just created, and

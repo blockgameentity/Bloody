@@ -1,0 +1,494 @@
+//! The console's command stream, recorded onto Vulkan.
+//!
+//! This is where the two halves of the port meet. A console title calls
+//! `ID3D12GraphicsCommandList` methods on its recording threads; each of them
+//! appends one [`Command`] to a [`List`], and at submission the recorded
+//! commands are replayed into a `victory_vulkan` command buffer and handed to
+//! the queue with a timeline value. Nothing here touches host D3D12: the
+//! whole module compiles on every target, and a machine with no driver gets
+//! `Ok(None)` from [`Recorder::open`] rather than a failure.
+//!
+//! The shape is the console's, not Vulkan's:
+//!
+//! - A **list** is a recording target, not a pipeline of its own. Recording
+//!   is immediate — the title's calls arrive as calls — and a list is
+//!   submitted by name, in order, possibly several at once.
+//! - A **queue** executes lists and moves a fence value forward. The value is
+//!   a timeline semaphore's counter, so `GetCompletedValue` is a read and
+//!   `SetEventOnCompletion` is a wait on that counter.
+//! - A **fence** is the counter's value, not a separate object.
+//!
+//! Recording is separate from executing on purpose: a list can be recorded,
+//! inspected ([`List::counts`]), and only then submitted — which is what
+//! makes a title's frame checkable with no GPU, and what lets a queue replay
+//! a list after a wait without the title recording it again.
+
+use std::ffi::CStr;
+
+use crossbeam_channel::{Receiver, Sender, TrySendError};
+
+use victory_vulkan::command::Ring;
+use victory_vulkan::device::{self, Device};
+use victory_vulkan::stream::{Command, Stream};
+use victory_vulkan::sync::Timeline;
+
+/// One command list: what a console title records into.
+///
+/// The commands are held as a [`Stream`], so a list is a value that can be
+/// recorded, inspected and replayed; the borrow of a live `VkCommandBuffer`
+/// exists only inside [`Recorder::execute`].
+#[derive(Default)]
+pub struct List {
+    stream: Stream,
+    /// How many times this list has been submitted, for a run's log: a list
+    /// reset and recorded again counts again, which is what a console
+    /// allocator's reuse looks like from the outside.
+    submitted: u64,
+}
+
+impl List {
+    /// An empty list.
+    pub fn new() -> List {
+        List::default()
+    }
+
+    /// The recorded commands.
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// The recorded commands, for a layer that appends while recording.
+    pub fn stream_mut(&mut self) -> &mut Stream {
+        &mut self.stream
+    }
+
+    /// How many commands the list holds.
+    pub fn len(&self) -> usize {
+        self.stream.len()
+    }
+
+    /// Whether the list has recorded nothing.
+    pub fn is_empty(&self) -> bool {
+        self.stream.is_empty()
+    }
+
+    /// How many commands of each kind the list holds: what a run reports.
+    pub fn counts(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        self.stream.counts()
+    }
+
+    /// How many times this list has been executed.
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+
+    /// Forgets every command, which is what `Reset` does to a console list.
+    ///
+    /// The list stays the same object — a title resets a list and records
+    /// into it again — so this clears the stream rather than replacing it.
+    pub fn reset(&mut self) {
+        self.stream.clear();
+    }
+
+    /// Appends one command.
+    pub fn push(&mut self, command: Command) {
+        self.stream.push(command);
+    }
+
+    /// Records a barrier set, dropping an empty one.
+    pub fn barrier(&mut self, barriers: Vec<victory_vulkan::command::Barrier>) {
+        self.stream.barrier(barriers);
+    }
+}
+
+/// A queue: the device, the buffers it records into, and the fence value it
+/// moves.
+///
+/// One of these is a console queue. It owns the device because the device is
+/// created at boot and lives as long as the queue does; the ring inside it
+/// holds the command buffers a frame's lists record into, and the timeline is
+/// the fence value.
+pub struct Recorder {
+    /// Declared before `ring` on purpose: fields drop in declaration order,
+    /// and the ring owns the `Device`. A timeline dropped after it would
+    /// destroy its semaphore on a dead device.
+    timeline: Timeline,
+    ring: Ring,
+    /// The value the queue will signal next, so a caller does not track it.
+    next: u64,
+    /// The most lists one submission may hold, which is the ring's size.
+    slots: usize,
+}
+
+impl Recorder {
+    /// Opens a Vulkan device and a queue on it, or `Ok(None)` when this
+    /// machine has no Vulkan.
+    ///
+    /// `request` names the application in the instance; `required` lists the
+    /// instance extensions the window layer needs. `slots` is how many lists
+    /// may be in flight at once — a frame's worth is the useful number, and
+    /// zero is refused because a queue with nowhere to record is not a queue.
+    pub fn open(request: &CStr, required: &[&CStr], slots: u32) -> Result<Option<Recorder>, String> {
+        let Some(device) = device::create(request, required)? else {
+            return Ok(None);
+        };
+        Ok(Some(Recorder::new(device, slots)?))
+    }
+
+    /// A queue over an existing device.
+    ///
+    /// Opening the queue is also where the *shader* path learns what the
+    /// device carries: [`victory_vulkan::robust::Clamps::of`] is the answer,
+    /// and telling the translator is what stops it emitting a clamp the
+    /// driver already does (or, the other way round, assuming a rule the
+    /// driver does not have). It is done here rather than at every
+    /// translation because a device is created once.
+    pub fn new(device: Device, slots: u32) -> Result<Recorder, String> {
+        let clamps = victory_vulkan::robust::Clamps::of(&device);
+        victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
+        if !clamps.complete() {
+            tracing::warn!(
+                kept = ?clamps.kept(),
+                "the device does not carry both console memory rules; the \
+                 translated shaders keep the clamps"
+            );
+        }
+        let ring = Ring::new(device, slots)?;
+        let timeline = Timeline::new(ring.device())?;
+        Ok(Recorder {
+            timeline,
+            ring,
+            next: 0,
+            slots: slots as usize,
+        })
+    }
+
+    /// The device the queue records on.
+    pub fn device(&self) -> &Device {
+        self.ring.device()
+    }
+
+    /// How many lists one submission may hold.
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// The fence value the GPU has reached: `GetCompletedValue`.
+    pub fn completed(&self) -> Result<u64, String> {
+        self.timeline.value()
+    }
+
+    /// Blocks until the GPU reaches `value`: `SetEventOnCompletion`'s wait.
+    pub fn wait(&self, value: u64) -> Result<(), String> {
+        self.timeline.wait(value)
+    }
+
+    /// Executes `lists` in the order given and answers the fence value the
+    /// submission signals.
+    ///
+    /// This is `ExecuteCommandLists` followed by `Signal` in one call, because
+    /// the value has to name the work: a value signalled before the lists run
+    /// would let a title overwrite what they read. An empty submission
+    /// answers the last value without touching the GPU, which is what a title
+    /// that signals with nothing to run expects.
+    pub fn execute(&mut self, lists: &mut [List]) -> Result<u64, String> {
+        // A submission the title made with no lists is a signal, not a
+        // failure: signal the next value on the queue and be done.
+        if lists.is_empty() {
+            let value = self.next + 1;
+            self.timeline.signal(self.ring.device(), value)?;
+            self.next = value;
+            return Ok(value);
+        }
+        if lists.len() > self.slots {
+            return Err(format!(
+                "{} lists in one submission, but the queue has {} slots",
+                lists.len(),
+                self.slots
+            ));
+        }
+        let value = self.next + 1;
+        // Record each list into its own slot first, so a recording error (an
+        // extension the device lacks) leaves the fence untouched rather than
+        // submitting half a frame.
+        for (slot, list) in lists.iter_mut().enumerate() {
+            let stream = std::mem::take(&mut list.stream);
+            let recorded = self
+                .ring
+                .record(slot, |commands| stream.record(commands));
+            // Put the commands back whether recording succeeded or not: a
+            // list that was submitted is reset by the title, and one that
+            // failed is a list whose contents a diagnostics run wants to see.
+            list.stream = stream;
+            recorded?;
+            list.submitted += 1;
+        }
+        let slots: Vec<usize> = (0..lists.len()).collect();
+        self.ring
+            .submit(&slots, &self.timeline, None, value)?;
+        self.next = value;
+        Ok(value)
+    }
+
+    /// Executes already-recorded streams: the same submission as
+    /// [`execute`](Self::execute), for a caller that keeps its recording
+    /// inside its own objects and can only lend it.
+    ///
+    /// This is the shape the console's queue needs. A title's list holds its
+    /// recording for as long as the title keeps it — `ExecuteCommandLists`
+    /// does not consume it — so the queue is handed a *copy* of each stream
+    /// and the ring records that. An empty slice is a signal with nothing to
+    /// run, exactly as in `execute`.
+    pub fn execute_streams(&mut self, streams: &[victory_vulkan::stream::Stream]) -> Result<u64, String> {
+        if streams.is_empty() {
+            let value = self.next + 1;
+            self.timeline.signal(self.ring.device(), value)?;
+            self.next = value;
+            return Ok(value);
+        }
+        if streams.len() > self.slots {
+            return Err(format!(
+                "{} lists in one submission, but the queue has {} slots",
+                streams.len(),
+                self.slots
+            ));
+        }
+        let value = self.next + 1;
+        for (slot, stream) in streams.iter().enumerate() {
+            self.ring.record(slot, |commands| stream.record(commands))?;
+        }
+        let slots: Vec<usize> = (0..streams.len()).collect();
+        self.ring.submit(&slots, &self.timeline, None, value)?;
+        self.next = value;
+        Ok(value)
+    }
+
+    /// Waits for `value` and then resets `lists`, which is what a title does
+    /// when a frame has finished with its allocator.
+    ///
+    /// Both halves are here because doing them apart is the classic console
+    /// bug: reset a list the GPU is still reading and the frame silently
+    /// records over work that had not run.
+    pub fn finish(&mut self, value: u64, lists: &mut [List]) -> Result<(), String> {
+        self.wait(value)?;
+        for list in lists {
+            list.reset();
+        }
+        Ok(())
+    }
+}
+
+/// A queue handed a recorded stream by another thread.
+///
+/// A title records lists on its own threads and submits from one; the
+/// recording side hands the finished stream over here rather than reaching
+/// into the queue, which is what keeps the submission's lock off the
+/// recording threads. `warm`-style reporting is the caller's: this only says
+/// whether the stream was queued.
+pub struct Handoff {
+    sender: Sender<(u64, victory_vulkan::stream::Stream)>,
+    receiver: Receiver<(u64, victory_vulkan::stream::Stream)>,
+    next: u64,
+}
+
+impl Handoff {
+    /// A handoff with room for `queued` streams: a frame or two, so a
+    /// recording thread never blocks on a full queue.
+    pub fn new(queued: usize) -> Handoff {
+        let (sender, receiver) = crossbeam_channel::bounded(queued.max(1));
+        Handoff {
+            sender,
+            receiver,
+            next: 0,
+        }
+    }
+
+    /// The number the next queued stream gets, which is what a caller waits
+    /// on: a fence value names the frame the stream belongs to.
+    pub fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Queues `stream` as number `number`.
+    ///
+    /// `Err` when the queue is full, which is a recording thread that has run
+    /// ahead of the submission: the caller retries rather than growing the
+    /// queue without bound, because a title's threads are its own and a
+    /// dropped frame's stream cannot be recorded again.
+    pub fn offer(
+        &self,
+        number: u64,
+        stream: victory_vulkan::stream::Stream,
+    ) -> Result<(), victory_vulkan::stream::Stream> {
+        match self.sender.try_send((number, stream)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full((_, stream))) | Err(TrySendError::Disconnected((_, stream))) => {
+                Err(stream)
+            }
+        }
+    }
+
+    /// Blocks for the next stream, or answers `None` once every sender is
+    /// gone.
+    pub fn next_stream(&self) -> Option<(u64, victory_vulkan::stream::Stream)> {
+        self.receiver.recv().ok()
+    }
+
+    /// Takes a stream without waiting, for a submission that is polling.
+    pub fn poll(&self) -> Option<(u64, victory_vulkan::stream::Stream)> {
+        self.receiver.try_recv().ok()
+    }
+
+    /// How many streams are waiting.
+    pub fn queued(&self) -> usize {
+        self.receiver.len()
+    }
+}
+
+/// The process's queue, opened on first submission.
+///
+/// One device, one queue, one recording of every frame: a process has one
+/// Vulkan device, so one `Recorder` is the honest amount of state. `None` is
+/// a machine with no Vulkan at all — a clean skip, logged once, which is
+/// what a title on such a machine gets instead of a queue.
+///
+/// The `Mutex` is not contention: the title submits from one thread at a
+/// time (its own), and the lock is what makes that a safe assumption rather
+/// than a hope.
+pub fn shared() -> Option<&'static parking_lot::Mutex<Recorder>> {
+    static QUEUE: std::sync::OnceLock<Option<parking_lot::Mutex<Recorder>>> =
+        std::sync::OnceLock::new();
+    QUEUE
+        .get_or_init(|| match Recorder::open(c"victory", &[], 16) {
+            Ok(Some(recorder)) => Some(parking_lot::Mutex::new(recorder)),
+            Ok(None) => {
+                tracing::warn!(
+                    "no Vulkan device on this machine: the console's command \
+                     stream is recorded and not submitted"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(%e, "the Vulkan queue could not be opened");
+                None
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_vulkan::command::MultiDraw;
+
+    /// A list records what the title recorded, in order, with no device.
+    #[test]
+    fn a_list_holds_its_commands_in_order() {
+        let mut list = List::new();
+        assert!(list.is_empty());
+        list.push(Command::Draw {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        });
+        list.push(Command::Dispatch {
+            x: 8,
+            y: 1,
+            z: 1,
+        });
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.counts().get("draw"), Some(&1));
+        assert_eq!(list.counts().get("dispatch"), Some(&1));
+        assert_eq!(list.submitted(), 0);
+    }
+
+    /// A reset list is the same list with nothing in it.
+    #[test]
+    fn reset_forgets_the_commands_and_keeps_the_list() {
+        let mut list = List::new();
+        list.push(Command::EndRendering);
+        list.reset();
+        assert!(list.is_empty());
+        assert!(list.counts().is_empty());
+        list.push(Command::EndRendering);
+        assert_eq!(list.len(), 1);
+    }
+
+    /// An empty barrier list is not a command, so a list that records none
+    /// stays empty. (What a *non*-empty barrier set encodes is tested where
+    /// the barrier is, in `victory-vulkan`; this crate has no `ash`.)
+    #[test]
+    fn an_empty_barrier_set_records_nothing() {
+        let mut list = List::new();
+        list.barrier(Vec::new());
+        assert!(list.is_empty());
+    }
+
+    /// A multi draw is one command holding every draw it was given, which is
+    /// what a console command signature's concatenated arguments become.
+    #[test]
+    fn a_multi_draw_keeps_every_draw() {
+        let mut list = List::new();
+        list.push(Command::MultiDraw {
+            draws: vec![
+                MultiDraw {
+                    first_vertex: 0,
+                    vertex_count: 3,
+                },
+                MultiDraw {
+                    first_vertex: 3,
+                    vertex_count: 6,
+                },
+            ],
+            instance_count: 1,
+            first_instance: 0,
+        });
+        assert_eq!(list.counts().get("multi_draw"), Some(&1));
+        assert_eq!(list.len(), 1);
+    }
+
+    /// A stream goes through the channel between the recording thread and
+    /// the submission, with its number, and comes out in order.
+    #[test]
+    fn a_handoff_queues_streams_in_order() {
+        let mut handoff = Handoff::new(2);
+        let first = handoff.number();
+        let second = handoff.number();
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(handoff.queued(), 0);
+        assert!(handoff
+            .offer(first, victory_vulkan::stream::Stream::new())
+            .is_ok());
+        assert!(handoff
+            .offer(second, victory_vulkan::stream::Stream::new())
+            .is_ok());
+        assert_eq!(handoff.queued(), 2);
+        // Full: the third is refused *with* the stream, so a caller can retry
+        // rather than losing a frame. (A stream is not `Debug`, so this is a
+        // match rather than an `expect_err`.)
+        match handoff.offer(3, victory_vulkan::stream::Stream::new()) {
+            Ok(()) => panic!("a full queue accepted a third stream"),
+            Err(refused) => assert!(refused.commands().is_empty()),
+        }
+        assert_eq!(handoff.poll().map(|(n, _)| n), Some(first));
+        assert_eq!(handoff.next_stream().map(|(n, _)| n), Some(second));
+        assert!(handoff.poll().is_none());
+    }
+
+    /// Opening a queue on a machine with no Vulkan is an answer, not a
+    /// failure, and a machine with one gets a queue whose fence starts at 0.
+    #[test]
+    fn a_queue_opens_or_skips_cleanly() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = match Recorder::open(c"victory record test", &[], 2) {
+            Ok(Some(recorder)) => recorder,
+            Ok(None) => return, // no loader or no adapter here
+            Err(e) => panic!("a machine that has Vulkan must give a queue: {e}"),
+        };
+        assert_eq!(recorder.slots(), 2);
+        assert_eq!(recorder.completed().unwrap(), 0, "a fresh fence is at 0");
+    }
+}

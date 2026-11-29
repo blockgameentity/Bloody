@@ -138,3 +138,57 @@ fn an_address_heap_reports_a_gpu_address() {
     // SAFETY: nothing uses the memory now, and it is freed once.
     unsafe { heap.destroy(device.device()) };
 }
+
+/// Two suballocations never share a byte, whatever alignment is asked for.
+///
+/// This is the property the whole memory layer rests on, and the one that is
+/// easy to get wrong: the cursor advances by the *size* asked for, while the
+/// range handed out starts at the *aligned* offset. When the alignment is
+/// larger than the size, the aligned start is past where the cursor was moved
+/// to, so the next request starts inside the previous range.
+#[test]
+fn differently_aligned_suballocations_do_not_alias() {
+    // The arithmetic `Heap::reserve` performs, with no device: a check that
+    // skipped on a machine without Vulkan would be no check at all, and this
+    // is the property that decides whether two resources share bytes.
+    let capacity: u64 = 1 << 30;
+    let (size, alignment) = (100u64, 4096u64);
+    let mut cursor: u64 = crate::resource::HEAP_ALIGNMENT;
+    let mut last_end: Option<u64> = None;
+    let mut overlaps = 0;
+    for _ in 0..128 {
+        match crate::resource::claim(cursor, capacity, size, alignment) {
+            Some((offset, span)) => {
+                assert_eq!(offset % alignment, 0, "the offset satisfies the alignment");
+                if let Some(end) = last_end
+                    && offset < end
+                {
+                    overlaps += 1;
+                }
+                last_end = Some(offset + size);
+                cursor += span;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(overlaps, 0, "successive suballocations must not share a byte");
+    // And the advance the old form used — the size alone — does alias, which
+    // is what makes this test a guard rather than a restatement.
+    let mut cursor: u64 = crate::resource::HEAP_ALIGNMENT;
+    let mut aliased = 0;
+    let mut last_end: Option<u64> = None;
+    for _ in 0..128 {
+        let start = cursor;
+        cursor += size;
+        let aligned = crate::resource::align(start, alignment).expect("aligned");
+        if let Some(offset) = crate::resource::place(aligned, capacity, size, alignment) {
+            if let Some(end) = last_end
+                && offset < end
+            {
+                aliased += 1;
+            }
+            last_end = Some(offset + size);
+        }
+    }
+    assert!(aliased > 0, "a size-only advance aliases, so the test is meaningful");
+}

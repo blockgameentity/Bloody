@@ -98,9 +98,9 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
             // At most 300 lines of a frame: the world's first frame alone
             // (thousands of operations, recorded before it is known to be
             // the world's) pushed everything before it out.
-            static IN_FRAME: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+            static IN_FRAME: parking_lot::Mutex<(u64, u32)> = parking_lot::Mutex::new((0, 0));
             {
-                let mut in_frame = IN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+                let mut in_frame = IN_FRAME.lock();
                 if in_frame.0 != frame {
                     *in_frame = (frame, 0);
                 }
@@ -110,7 +110,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
                 }
             }
             let what = what();
-            let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ring = RING.lock();
             if ring.len() >= RING_LINES {
                 ring.pop_front();
             }
@@ -121,9 +121,9 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let Some(folder) = folder() else {
         return;
     };
-    static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
+    static FILE: parking_lot::Mutex<Option<(u64, u64, std::fs::File)>> = parking_lot::Mutex::new(None);
     let what = what();
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = FILE.lock();
     if file.as_ref().is_none_or(|f| f.0 != frame) {
         let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
             return;
@@ -138,8 +138,8 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
 
 /// The last lines of [`op`] before the world.
 #[cfg(feature = "diagnostics")]
-static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static RING: parking_lot::Mutex<std::collections::VecDeque<String>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
@@ -165,7 +165,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         tracing::info!(frame, "the first frame of 500 draws or more: frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
-            let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
+            let lines: Vec<String> = std::mem::take(&mut *RING.lock()).into();
             let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("
 "));
         }
@@ -383,8 +383,8 @@ pub(crate) fn save_read_back(
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
-static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+static TARGETS: parking_lot::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -396,7 +396,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;
     }
-    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut targets = TARGETS.lock();
     if !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
     {
@@ -407,7 +407,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    let targets = std::mem::take(&mut *TARGETS.lock());
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -860,7 +860,7 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
             .max()
             .unwrap_or(0);
         buffer.Unmap(0, None);
-        let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut levels = LEVELS.lock();
         if levels.len() == 12 {
             levels.pop_front();
         }
@@ -871,11 +871,11 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
 
 /// The brightest probed channel of the last frames, oldest first: a fade
 /// darkens over several, a glitch drops at once.
-static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static LEVELS: parking_lot::Mutex<std::collections::VecDeque<u8>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
 
 pub(crate) fn recent_levels() -> Vec<u8> {
-    let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    let levels = LEVELS.lock();
     levels.iter().copied().collect()
 }
 

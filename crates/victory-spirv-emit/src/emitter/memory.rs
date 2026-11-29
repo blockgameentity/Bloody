@@ -207,10 +207,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// The byte offset of `address` within its parameter, as a `u32`.
+    ///
+    /// When the device does **not** carry `robustBufferAccess2`, the offset
+    /// is clamped to [`victory_shader::emit::RAW_OFFSET_MAX`] before it is
+    /// used. That is the console's own rule spelled out: an access past the
+    /// end of a buffer answers zero rather than faulting, and a pointer
+    /// built from an offset no buffer has is the fault. The clamp is two
+    /// instructions and the driver keeps them; a device that carries the
+    /// rule skips both, which is why the switch is part of the cache key and
+    /// not a runtime decision.
     fn byte_offset(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
         let base = b.constant_u32(address.offset);
-        match address.dynamic {
-            None => Ok(base),
+        let offset = match address.dynamic {
+            None => base,
             Some(d) => {
                 let Some(value) = self.load_i32(b, d) else {
                     return Err(Error::Unsupported {
@@ -219,9 +228,17 @@ impl<'a> Emitter<'a> {
                     });
                 };
                 let bits = b.bitcast(self.types.u32_, value);
-                Ok(b.iadd(self.types.u32_, base, bits))
+                b.iadd(self.types.u32_, base, bits)
             }
+        };
+        if victory_shader::emit::robust_buffer_access() {
+            return Ok(offset);
         }
+        let ceiling = b.constant_u32(victory_shader::emit::RAW_OFFSET_MAX);
+        // `offset > RAW_OFFSET_MAX ? RAW_OFFSET_MAX : offset`: `OpSelect`
+        // needs a scalar condition, which `UGreaterThan` is.
+        let over = b.ugt(self.types.bool_, offset, ceiling);
+        Ok(b.select(self.types.u32_, over, ceiling, offset))
     }
 
     /// The pointer to dword `k` of the buffer `base` at `offset`.

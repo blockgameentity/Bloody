@@ -1,15 +1,23 @@
 # The Vulkan backend
 
-Status: it is the only backend, and the draw path is landing on it.
-`victory-vulkan` has the loader, adapters, device, swapchain and a presenter
-that acquires, clears, submits and presents a real window, plus the
-primitives the console's command stream needs — `buffer`, `image`,
+Status: it is the only backend, and the console's command stream now
+records on it. `victory-vulkan` has the loader, adapters, device, swapchain
+and a presenter that acquires, clears, submits and presents a real window,
+plus the primitives the console's command stream needs — `buffer`, `image`,
 `format`, `command` (pools, command buffers, dynamic rendering, barriers,
-draws, copies), `descriptor` (layouts, pools, writes) and `pipeline`
-(graphics and compute, built from SPIR-V). The D3D12 host and the DXIL
-emitter this page used to call the working path are deleted, so
-`victory-gpu` records onto `victory-vulkan` and nothing else. What remains
-of milestones 4-7 is wiring each console object to those primitives.
+draws, copies, indirect draws and dispatches, counted indirect, multi-draw,
+conditional rendering), `descriptor` (layouts, pools, and heaps living in
+`VK_EXT_descriptor_buffer` memory) and `pipeline` (graphics and compute,
+built from SPIR-V). `stream` is the console list as a value: an ordered
+`Command` sequence that replays onto a command buffer, which is what
+`victory-gpu::record` drives — a `List` appends, a `Recorder` records into a
+ring of buffers and signals a timeline value.
+
+The D3D12 host and the DXIL emitter this page used to call the working path
+are deleted. What remains of milestones 4-7 is wiring the rest of each
+console object's *content* — heaps, textures, root signatures — to those
+primitives: the recording path and its synchronisation are there, the
+translation of what a title puts in them is what is left.
 
 ## Why
 
@@ -159,25 +167,67 @@ order is the order in which a wrong assumption is cheapest to find.
    `vulkan/{resource,texture}.rs`, `device.rs`. Buffer device address,
    `D3D12ConfigureVirtualMemoryX` answered from the Vulkan side, a heap whose
    descriptors are addresses.
+   *(Done on the Vulkan side: `heap.rs` is the mapped `VkDeviceMemory` with a
+   stable CPU pointer and a buffer device address, and `buffer.rs` is a
+   suballocation bound into it whose `address` is the address a shader reads.)*
    Exit: the title's copy paths run on Vulkan-allocated memory and a read back
    of a cleared target matches the D3D12 read back.
 5. **Command lists, submission and fences.** Files: `vulkan/{list,queue,fence}.rs`,
    `list.rs`, `queue.rs`, `fence.rs`. The title's lists record into Vulkan
    command buffers and its fence values are semaphore counters.
+   *(Done: `victory-vulkan/src/stream.rs` is the list as a value,
+   `command::Ring` records it into a ring of buffers, and
+   `submit_timeline_many` signals the timeline value in the same submission.
+   `victory-gpu/src/record.rs` is the console-facing half — `List` and
+   `Recorder` — and `victory-gpu/src/list.rs` records each title list's calls
+   into a `record::List` on every target, Windows included. A submission goes
+   the same way on both: `queue::execute` copies each list's stream out and
+   hands it to the process's one `Recorder`, on Windows after the host path
+   and on every other target as the only submission. The names the stream
+   carries are the backend's own, and the translation is complete enough to
+   build objects from: `translate.rs` is the console's numbering in Vulkan's
+   (a resource description becomes an `image::Description` or a
+   `buffer::Usage`; topology, comparison, cull mode, blend factor and blend
+   operation become Vulkan's); `signature.rs` lowers a root signature to a
+   pipeline layout and turns a title's four-number state block into the
+   `pipeline::State` a `Pipeline::graphics` call takes; `pipeline::Layout::from_signature`
+   makes the layout, with inline constants as the push-constant range;
+   `texture.rs` creates the image, the view and the heap entry for a title's
+   texture, writing the descriptor in place through `vkGetDescriptorEXT`
+   (`descriptor::buffer::write_descriptor`); and `victory-gpu/src/root.rs`
+   reads a title's serialized root signature into that `Signature`.
+   What is left is deletion, not translation: the D3D12 `host/` modules are
+   still compiled on Windows and still run there as a second submission.)*
    Exit: the menu frame sequence submits and completes with fences the title
    observes, ordinary and with intermediate waits.
 6. **Robustness and descriptor indexing.** Files: `vulkan/device.rs`,
    `victory-shader/src/spirv/`, `emit/lower.rs` (the `Robustness` switch).
+   *(The device half is done: `device/create.rs` asks for `VK_EXT_robustness2`'s
+   `nullDescriptor` and `robustBufferAccess2` and for the four
+   descriptor-indexing rules, and `robust.rs` reports which clamps the emitter
+   must keep — the loop limit and the indirect argument clamp always. The
+   emitter's own switch is not yet driven by it.)*
    Exit: the conformance cases for a null descriptor and an out-of-range read
    return 0 (not a fault, not garbage) on AMD and NVIDIA, and the shader path
    reports which clamps it kept.
 7. **Pipelines from streams, indirect and queries.** Files: `vulkan/{pipeline,signature,query}.rs`,
    `signature.rs`, `query.rs`, `indirect.rs`. Pipeline cache on disk, command
    signatures, indirect draws, occlusion queries.
+   *(Done: `command/indirect.rs` has counted indirect draws and dispatches,
+   `VK_EXT_multi_draw` for a signature that concatenates arguments, and
+   `VK_EXT_conditional_rendering` for predication; `query.rs` has a `Pool`
+   that records, copies and reads results in the console's 64-bit layout; and
+   `cache.rs` is the pipeline cache on disk, fingerprinted by adapter name and
+   format version and written atomically.)*
    Exit: the world's pipeline set is created and a pipeline cache entry is
    reused across runs.
 8. **Menus render.** Files: `linux.rs`, `apps/victory`, the diagnostics capture
    path (`capture.rs`).
+   *(The path is there: `presenter::Presenter::frame_stream` plays a recorded
+   `Stream` into a dynamic rendering pass over the acquired image, and
+   `frame::Window` is the seam that owns the presenter and the pipeline cache.
+   What is not there is the title's own content: the translation of heaps,
+   textures and root signatures into what those commands name.)*
    Exit: the menu screens render on Vulkan and the frame time is within the
    D3D12 backend's on the same machine, with the same screens present.
 

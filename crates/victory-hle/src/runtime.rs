@@ -10,6 +10,9 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    // The word watcher needs `ReadProcessMemory`, which is a Windows call; the
+    // base address it watches for is recorded either way.
+    #[cfg(windows)]
     crate::image_watch::start(base);
 }
 

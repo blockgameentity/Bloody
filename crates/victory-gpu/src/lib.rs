@@ -103,6 +103,10 @@ mod land;
 pub mod list;
 pub mod object;
 pub mod pipeline;
+// The console's command stream recorded onto Vulkan: a list is a stream of
+// commands, and a queue replays it into a `victory_vulkan` command buffer.
+// Not gated: nothing in it calls host D3D12, which is the point of it.
+pub mod record;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
@@ -140,6 +144,14 @@ mod shadow;
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
+pub mod streamline;
+
+/// The portable half of [`streamline`]: which DLSS mode a render and output
+/// size call for, and the FidelityFX mode of the same ratio. Nothing here
+/// calls NVIDIA's library, so it is what a host that will never load it can
+/// still name — the app's 1440p patch writes a title's renderer from it.
+#[cfg(not(windows))]
+#[path = "streamline/mod_portable.rs"]
 pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]

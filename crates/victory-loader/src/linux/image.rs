@@ -116,6 +116,25 @@ fn map(at: Option<usize>, size: usize) -> Option<usize> {
 /// table and the exception dispatcher. Runs no title code.
 pub fn load(original: &[u8], path: &Path) -> Result<LoadedImage> {
     let info = ImageInfo::parse(original)?;
+    load_with(original, info, path)
+}
+
+/// Maps a [`crate::PreparedImage`]: the *patched* bytes, with the info of the
+/// image they came from.
+///
+/// The two are not the same and both are needed. Prepared bytes carry the
+/// title patches and have their entry point zeroed — that is what makes the
+/// Windows loader treat the copy as a DLL it can map and call — so parsing the
+/// info from them loses the entry point, and a Linux run then has nothing to
+/// call. The original's info is the truth about the image; the patched bytes
+/// are what runs.
+pub fn load_prepared(prepared: &crate::PreparedImage, path: &Path) -> Result<LoadedImage> {
+    load_with(&prepared.bytes, prepared.info.clone(), path)
+}
+
+/// [`load`] with the info given rather than parsed, which is what
+/// [`load_prepared`] needs.
+pub fn load_with(original: &[u8], info: ImageInfo, path: &Path) -> Result<LoadedImage> {
     let size = (info.size_of_image as usize).next_multiple_of(page_size());
     let opt = layout::optional_header_offset(original).context("no optional header")?;
     let headers = layout::read_u32(original, opt + 60).context("no SizeOfHeaders")? as usize;

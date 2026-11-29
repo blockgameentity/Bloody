@@ -15,7 +15,7 @@
 //! D3D12 aliasing barriers on write transitions.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -108,7 +108,7 @@ static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Defau
 /// Releases all heap chunks backing `section` when the title frees it.
 pub(crate) fn section_gone(section: usize) {
     let removed = {
-        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = STATE.lock();
         st.sections.remove(&section)
     };
     if let Some(chunks) = removed {
@@ -155,7 +155,7 @@ fn ensure_chunks(
     let mut out = HashMap::with_capacity(needed.len());
     let mut missing = Vec::new();
     {
-        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = STATE.lock();
         if let Some(sec) = st.sections.get(&section) {
             for &c in &needed {
                 if let Some(chunk) = sec.get(&c) {
@@ -177,7 +177,7 @@ fn ensure_chunks(
         let heap = create_tier2_heap(device, CHUNK_BYTES)?;
         created.push((c, heap));
     }
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = STATE.lock();
     let sec = st.sections.entry(section).or_default();
     let mut added_bytes = 0u64;
     for (c, heap) in created {
@@ -202,7 +202,7 @@ fn take_overflow_tiles(device: &ID3D12Device, count: usize) -> Option<Vec<(usize
         return Some(Vec::new());
     }
     let mut out = Vec::with_capacity(count);
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = STATE.lock();
     let pool = st.overflow.get_or_insert_with(|| OverflowPool { heaps: Vec::new(), next_tile: OVERFLOW_CHUNK_TILES });
     for _ in 0..count {
         if pool.next_tile >= OVERFLOW_CHUNK_TILES {

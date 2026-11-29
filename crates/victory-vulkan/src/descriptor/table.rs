@@ -6,18 +6,16 @@
 //! and no object the driver tracks. That rules out modelling the heap as a
 //! `VkDescriptorSet`: engine code would have to go through Vulkan for what
 //! was a store instruction, and a written-to entry would be invisible to
-//! the driver's descriptor cache. So the authoritative copy here is a
-//! CPU-side `Vec<Entry>`, and a one-off dirty region is re-uploaded when it
-//! changes.
+//! the driver's descriptor cache.
 //!
-//! `VK_EXT_descriptor_buffer` is the eventual home for that GPU-side copy:
-//! it hands us a buffer of descriptors addressed by device address, which
-//! is the console's model almost verbatim, so `binding` below exists only
-//! to describe one entry's layout while the buffer path is built.
-//!
-//! // TODO: upload `Heap::entries` into a `VK_EXT_descriptor_buffer`
-//! buffer once the extension is negotiated, and derive handles from that
-//! buffer's device address instead of a fake `base`.
+//! So there are two heaps, and which one a run gets is the device's answer:
+//! this module's [`Heap`] is the *layout* — what an entry means, how wide it
+//! is, where it sits — as plain data, which is what makes it testable and
+//! what the CPU-side fallback needs; [`super::buffer::GpuHeap`] is the same
+//! heap living in a `VK_EXT_descriptor_buffer` allocation, whose entries are
+//! written straight into the bytes a shader reads and whose handles are that
+//! buffer's device address plus [`STRIDE`]. No upload step, no dirty list and
+//! no `vkUpdateDescriptorSets` is involved on that path.
 //!
 //! Nothing here touches a `VkInstance` or `VkDevice`, so the whole module
 //! builds and tests on a machine with no Vulkan driver.
@@ -121,11 +119,15 @@ pub fn binding(kind: Kind, binding: u32) -> Option<vk::DescriptorSetLayoutBindin
     })
 }
 
-/// A CPU-side descriptor heap: entries grow on demand up to `capacity`.
+/// A descriptor heap as layout alone: entries grow on demand up to
+/// `capacity`.
 ///
 /// This mirrors the console's heap, where a handle's index is its byte
 /// offset over [`STRIDE`]. Growth is lazy so a title that reserves a large
-/// heap but uses ten entries costs ten entries.
+/// heap but uses ten entries costs ten entries. It is what a run reads and
+/// writes when a descriptor heap is *not* backed by memory — the fallback a
+/// device without `VK_EXT_descriptor_buffer` needs — and what the GPU-side
+/// [`super::buffer::GpuHeap`] keeps as its bookkeeping copy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Heap {
     entries: Vec<Entry>,

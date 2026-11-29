@@ -543,10 +543,10 @@ impl Capture {
         }
         let file = File::create(r.folder.join("contents.bin"))?;
         let end = AtomicU64::new(0);
-        let contents: std::sync::Mutex<Vec<Content>> = std::sync::Mutex::default();
-        let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+        let contents: parking_lot::Mutex<Vec<Content>> = parking_lot::Mutex::default();
+        let failed: parking_lot::Mutex<Option<std::io::Error>> = parking_lot::Mutex::default();
         let (todo, work) = std::sync::mpsc::channel::<(usize, Vec<Piece>)>();
-        let work = std::sync::Mutex::new(work);
+        let work = parking_lot::Mutex::new(work);
         let (free, freed) = std::sync::mpsc::channel::<usize>();
         for i in 0..stagings.len() {
             free.send(i)?;
@@ -735,8 +735,8 @@ impl Capture {
             .map(|b| Kept(b.kept.as_mut_ptr()))
             .collect();
         let next = AtomicUsize::new(0);
-        let out: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::default();
-        let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+        let out: parking_lot::Mutex<Vec<Delta>> = parking_lot::Mutex::default();
+        let failed: parking_lot::Mutex<Option<std::io::Error>> = parking_lot::Mutex::default();
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get() / 2)
             .clamp(1, 16)

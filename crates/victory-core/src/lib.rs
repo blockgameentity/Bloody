@@ -11,6 +11,10 @@
 
 pub mod config;
 pub mod logging;
+/// A recorded session of inputs, and the mutations that reach a scenario
+/// nobody wrote: the format a soak harness records and a title's input layer
+/// replays.
+pub mod scenario;
 pub mod policy;
 pub mod publish;
 pub mod tune;

@@ -14,7 +14,7 @@
 //! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -84,7 +84,7 @@ pub(crate) fn shared() -> Option<(ID3D12Resource, *mut u8)> {
     if first() == 0 {
         return None;
     }
-    let made = SHARED.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    let made = SHARED.lock().pop()?;
     TAKEN[0].fetch_add(1, Ordering::Relaxed);
     Some((made.0, made.1 as *mut u8))
 }
@@ -96,7 +96,7 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
         return None;
     }
     CARD_WANTED.store(true, Ordering::Relaxed);
-    let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    let made = CARD.lock().pop()?;
     TAKEN[1].fetch_add(1, Ordering::Relaxed);
     Some(made.0)
 }
@@ -124,8 +124,8 @@ fn fill() {
     let mut want = first();
     let mut said = false;
     loop {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let shared = SHARED.lock().len();
+        let card = CARD.lock().len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
@@ -154,12 +154,12 @@ fn fill() {
         if more_shared
             && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
         {
-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+            SHARED.lock().push(Shared(buffer, data as usize));
         }
         if more_card
             && let Some(buffer) = host.uav_buffer(SIZE)
         {
-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+            CARD.lock().push(Card(buffer));
         }
     }
 }

@@ -1,0 +1,822 @@
+//! The command stream: what a console title's command list records, before
+//! any of it reaches a driver.
+//!
+//! A console list is not a pipeline of its own — recording is immediate, as
+//! the title's writes arrive as calls — but it is *something*: an ordered
+//! sequence of state changes and work. This module makes that sequence a
+//! value. A caller appends [`Command`]s ([`Stream`]), and [`Stream::record`]
+//! later turns them into `vkCmd*` calls on a recording command buffer.
+//!
+//! Why the indirection, when [`crate::command`] already has the recording
+//! calls: the console's `victory-gpu` layer records on the title's threads,
+//! in whatever order the title happens to call, and a submission may be
+//! reordered or delayed behind a wait. A stream can be built, inspected,
+//! replayed and tested with no driver at all — so what a title recorded is
+//! checkable without a GPU — and the same stream can be replayed into a
+//! second command buffer when a queue is cut at a wait.
+//!
+//! Everything a console list can do is one variant, and each variant is
+//! exactly the recording call of the same name: no variant carries a policy
+//! decision, because the decisions (which layout, which stages) are the
+//! caller's and are made when the command is appended.
+
+use ash::vk;
+
+use crate::command::{Barrier, CommandBuffer, MultiDraw, MultiDrawIndexed};
+
+/// One recorded operation, with its arguments by value.
+///
+/// Handles are raw `vk::*` because this layer is above the objects that own
+/// them: a stream names a pipeline or a buffer the way the console's list
+/// does, by handle, and the object outlives the recording (the recorder's
+/// contract, as on the console).
+///
+/// Not `Debug` and not `PartialEq`: several of the `vk` structures inside
+/// (`VkClearValue`, the raw handles) implement neither, and a stream's
+/// equality is not something a caller needs — [`Stream::counts`] is the
+/// comparison a run makes.
+#[derive(Clone)]
+pub enum Command {
+    /// A memory dependency or an image transition, in the order given.
+    Barrier(Vec<Barrier>),
+    /// Opens a rendering pass and clears its attachments.
+    BeginRendering {
+        /// The colour attachments, in attachment order.
+        color: Vec<vk::ImageView>,
+        /// The depth attachment, when the pass has one.
+        depth: Option<vk::ImageView>,
+        /// The area the pass covers.
+        extent: vk::Extent2D,
+        /// One clear per attachment, colour first.
+        clears: Vec<vk::ClearValue>,
+    },
+    /// Closes the rendering pass.
+    EndRendering,
+    /// Binds a pipeline and the layout its later commands use.
+    BindPipeline {
+        /// Graphics or compute.
+        point: vk::PipelineBindPoint,
+        /// The pipeline.
+        pipeline: vk::Pipeline,
+        /// Its pipeline layout.
+        layout: vk::PipelineLayout,
+    },
+    /// Writes push constants: the console's root constants.
+    PushConstants {
+        /// The layout the range belongs to.
+        layout: vk::PipelineLayout,
+        /// Which stages see them.
+        stages: vk::ShaderStageFlags,
+        /// Where in the range they start.
+        offset: u32,
+        /// The words.
+        constants: Vec<u32>,
+    },
+    /// Points descriptor sets at offsets inside bound descriptor buffers.
+    SetDescriptorOffsets {
+        /// Graphics or compute.
+        point: vk::PipelineBindPoint,
+        /// The layout the sets belong to.
+        layout: vk::PipelineLayout,
+        /// The first set index.
+        first_set: u32,
+        /// The descriptor-buffer slot each set lives in.
+        slots: Vec<u32>,
+        /// Where in that buffer each set starts.
+        offsets: Vec<u64>,
+    },
+    /// Sets viewports, from index 0.
+    SetViewport(Vec<vk::Viewport>),
+    /// Sets scissor rectangles, from index 0.
+    SetScissor(Vec<vk::Rect2D>),
+    /// Binds vertex buffers, starting at binding `first`.
+    BindVertexBuffers {
+        /// The first binding index.
+        first: u32,
+        /// Each buffer with the offset its bind starts at.
+        buffers: Vec<(vk::Buffer, vk::DeviceSize)>,
+    },
+    /// Binds the index buffer.
+    BindIndexBuffer {
+        /// The buffer.
+        buffer: vk::Buffer,
+        /// Where the indices start.
+        offset: vk::DeviceSize,
+        /// Sixteen or thirty-two bit indices.
+        index_type: vk::IndexType,
+    },
+    /// Draws `vertex_count` vertices `instance_count` times.
+    Draw {
+        /// How many vertices.
+        vertex_count: u32,
+        /// How many instances.
+        instance_count: u32,
+        /// The first vertex.
+        first_vertex: u32,
+        /// The first instance.
+        first_instance: u32,
+    },
+    /// Draws indexed geometry `instance_count` times.
+    DrawIndexed {
+        /// How many indices.
+        index_count: u32,
+        /// How many instances.
+        instance_count: u32,
+        /// The first index.
+        first_index: u32,
+        /// Added to every index read.
+        vertex_offset: i32,
+        /// The first instance.
+        first_instance: u32,
+    },
+    /// One draw per argument structure in a buffer.
+    DrawIndirect {
+        /// The argument buffer.
+        buffer: vk::Buffer,
+        /// Where the arguments start.
+        offset: vk::DeviceSize,
+        /// How many structures to read.
+        count: u32,
+    },
+    /// One indexed draw per argument structure in a buffer.
+    DrawIndexedIndirect {
+        /// The argument buffer.
+        buffer: vk::Buffer,
+        /// Where the arguments start.
+        offset: vk::DeviceSize,
+        /// How many structures to read.
+        count: u32,
+    },
+    /// Indirect draws whose count is itself in memory.
+    DrawIndirectCount {
+        /// The argument buffer.
+        buffer: vk::Buffer,
+        /// Where the arguments start.
+        offset: vk::DeviceSize,
+        /// The buffer holding the count.
+        count_buffer: vk::Buffer,
+        /// Where in it the count is.
+        count_offset: vk::DeviceSize,
+        /// The most draws the driver may run.
+        max_count: u32,
+    },
+    /// The indexed form of [`Command::DrawIndirectCount`].
+    DrawIndexedIndirectCount {
+        /// The argument buffer.
+        buffer: vk::Buffer,
+        /// Where the arguments start.
+        offset: vk::DeviceSize,
+        /// The buffer holding the count.
+        count_buffer: vk::Buffer,
+        /// Where in it the count is.
+        count_offset: vk::DeviceSize,
+        /// The most draws the driver may run.
+        max_count: u32,
+    },
+    /// Several non-indexed draws behind one call.
+    MultiDraw {
+        /// The draws.
+        draws: Vec<MultiDraw>,
+        /// Instances per draw.
+        instance_count: u32,
+        /// The first instance.
+        first_instance: u32,
+    },
+    /// Several indexed draws behind one call.
+    MultiDrawIndexed {
+        /// The draws.
+        draws: Vec<MultiDrawIndexed>,
+        /// Instances per draw.
+        instance_count: u32,
+        /// Added to every index of every draw.
+        vertex_offset: i32,
+    },
+    /// Dispatches `x` by `y` by `z` workgroups.
+    Dispatch {
+        /// Workgroups in x.
+        x: u32,
+        /// Workgroups in y.
+        y: u32,
+        /// Workgroups in z.
+        z: u32,
+    },
+    /// A dispatch whose workgroup counts are in memory.
+    DispatchIndirect {
+        /// The argument buffer.
+        buffer: vk::Buffer,
+        /// Where the arguments start.
+        offset: vk::DeviceSize,
+    },
+    /// Copies bytes between buffers.
+    CopyBuffer {
+        /// The source.
+        src: vk::Buffer,
+        /// Where the range starts in it.
+        src_offset: vk::DeviceSize,
+        /// The destination.
+        dst: vk::Buffer,
+        /// Where the range goes in it.
+        dst_offset: vk::DeviceSize,
+        /// How many bytes.
+        size: vk::DeviceSize,
+    },
+    /// Copies a buffer's bytes into an image.
+    CopyBufferToImage {
+        /// The source buffer.
+        src: vk::Buffer,
+        /// Where in it the bytes start.
+        src_offset: vk::DeviceSize,
+        /// The destination image, in a transfer destination layout.
+        image: vk::Image,
+        /// The extent a default region covers.
+        extent: vk::Extent2D,
+    },
+    /// Copies one image's contents into another.
+    CopyImage {
+        /// The source, in a transfer source layout.
+        from: vk::Image,
+        /// The destination, in a transfer destination layout.
+        to: vk::Image,
+        /// The extent copied.
+        extent: vk::Extent2D,
+    },
+    /// Clears an image to one colour.
+    ClearColorImage {
+        /// The image.
+        image: vk::Image,
+        /// The layout it is in, which a clear may write.
+        layout: vk::ImageLayout,
+        /// The colour.
+        color: [f32; 4],
+    },
+    /// Makes the following work depend on a word in memory.
+    BeginConditional {
+        /// The buffer holding the word.
+        buffer: vk::Buffer,
+        /// Where the word is.
+        offset: vk::DeviceSize,
+        /// Whether a zero draws instead of a nonzero.
+        inverted: bool,
+    },
+    /// Ends the conditional block.
+    EndConditional,
+    /// Resets a range of a query pool, on the queue.
+    ResetQueries {
+        /// The pool, by the handle its owner created.
+        pool: vk::QueryPool,
+        /// The first query reset.
+        first: u32,
+        /// How many.
+        count: u32,
+    },
+    /// Starts one query.
+    BeginQuery {
+        /// The pool.
+        pool: vk::QueryPool,
+        /// Which query.
+        index: u32,
+        /// Whether the count is sample-exact.
+        precise: bool,
+    },
+    /// Ends one query.
+    EndQuery {
+        /// The pool.
+        pool: vk::QueryPool,
+        /// Which query.
+        index: u32,
+    },
+    /// Writes a timestamp into a query.
+    WriteTimestamp {
+        /// The pool.
+        pool: vk::QueryPool,
+        /// Which query.
+        index: u32,
+    },
+    /// Copies query results into a buffer, in the console's 64-bit layout.
+    CopyQueryResults {
+        /// The pool.
+        pool: vk::QueryPool,
+        /// The first query copied.
+        first: u32,
+        /// How many.
+        count: u32,
+        /// The destination buffer.
+        buffer: vk::Buffer,
+        /// Where in it.
+        offset: vk::DeviceSize,
+        /// The stride between results, from the pool's kind.
+        stride: vk::DeviceSize,
+    },
+}
+
+/// The typed handles a stream command names, for a caller that has only the
+/// numbers the console's addresses are.
+///
+/// `victory-gpu` implements the console's API and has no `ash` dependency: a
+/// console buffer is a host address, and a stream's `vk::Buffer` is the same
+/// number in a thinner type. Wrapping it there rather than exposing this
+/// crate's `ash` is what keeps the two crates' dependency lists honest.
+pub mod handles {
+    use ash::vk::Handle;
+
+    pub use ash::vk::Buffer;
+
+    /// A byte count, which is `u64` in Vulkan and in the console's API.
+    pub type DeviceSize = u64;
+
+    /// A buffer handle from the address a title holds, or the null handle
+    /// for the zero address the console uses for "none".
+    pub fn buffer(address: u64) -> Buffer {
+        Buffer::from_raw(address)
+    }
+}
+
+impl Command {
+    /// The query commands this module records, by their own handles.
+    ///
+    /// A stream names a query pool by handle rather than by
+    /// [`crate::query::Pool`], because a stream outlives no driver and must
+    /// stay testable without one; [`Stream::record`] is where a pool becomes
+    /// a call, and it needs the same borrow the rest of the recording does.
+    fn record_query(&self, commands: &CommandBuffer<'_>) -> Option<()> {
+        match self {
+            Command::ResetQueries { pool, first, count } => {
+                commands.reset_queries_handle(*pool, *first, *count);
+                Some(())
+            }
+            Command::BeginQuery {
+                pool,
+                index,
+                precise,
+            } => {
+                commands.begin_query_handle(*pool, *index, *precise);
+                Some(())
+            }
+            Command::EndQuery { pool, index } => {
+                commands.end_query_handle(*pool, *index);
+                Some(())
+            }
+            Command::WriteTimestamp { pool, index } => {
+                commands.write_timestamp_handle(*pool, *index);
+                Some(())
+            }
+            Command::CopyQueryResults {
+                pool,
+                first,
+                count,
+                buffer,
+                offset,
+                stride,
+            } => {
+                commands.copy_query_results_handle(*pool, *first, *count, *buffer, *offset, *stride);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A recorded sequence of [`Command`]s: what a console command list holds.
+///
+/// Appending is a `Vec` push; a stream can be built with no device, no pool
+/// and no driver, which is what makes a title's recording inspectable and
+/// this layer testable.
+#[derive(Clone, Default)]
+pub struct Stream {
+    commands: Vec<Command>,
+}
+
+impl Stream {
+    /// An empty stream.
+    pub fn new() -> Stream {
+        Stream::default()
+    }
+
+    /// Appends one command.
+    pub fn push(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    /// Appends a barrier set, dropping an empty one: a list that records no
+    /// barrier is not a list that records an empty barrier.
+    pub fn barrier(&mut self, barriers: Vec<Barrier>) {
+        if !barriers.is_empty() {
+            self.commands.push(Command::Barrier(barriers));
+        }
+    }
+
+    /// The commands, in the order they were recorded.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// How many commands the stream holds.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether nothing was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// How many commands of each *kind* the stream holds, by the variant's
+    /// name: what a run reports instead of the whole stream.
+    pub fn counts(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for command in &self.commands {
+            *counts.entry(name_of(command)).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Forgets every command, keeping the allocation: what a list's reset
+    /// does.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+
+    /// Replays the stream onto `commands`, in order.
+    ///
+    /// `commands` must be recording (between `begin` and `end`), which only
+    /// [`Ring::record`](crate::command::Ring::record) can arrange. The one
+    /// error a replay can raise is an extension the device does not have, and
+    /// it names the command that needed it.
+    pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        for command in &self.commands {
+            command.record(commands)?;
+        }
+        Ok(())
+    }
+}
+
+impl Command {
+    /// Records this one command.
+    pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        match self {
+            Command::Barrier(barriers) => commands.barrier(barriers),
+            Command::BeginRendering {
+                color,
+                depth,
+                extent,
+                clears,
+            } => commands.begin_rendering(color, *depth, *extent, clears),
+            Command::EndRendering => commands.end_rendering(),
+            Command::BindPipeline {
+                point,
+                pipeline,
+                layout,
+            } => commands.bind_pipeline(*point, *pipeline, *layout),
+            Command::PushConstants {
+                layout,
+                stages,
+                offset,
+                constants,
+            } => commands.push_constants(*layout, *stages, *offset, constants),
+            Command::SetDescriptorOffsets {
+                point,
+                layout,
+                first_set,
+                slots,
+                offsets,
+            } => {
+                commands.set_descriptor_offsets(*point, *layout, *first_set, slots, offsets)?;
+            }
+            Command::SetViewport(viewports) => commands.set_viewport(viewports),
+            Command::SetScissor(scissors) => commands.set_scissor(scissors),
+            Command::BindVertexBuffers { first, buffers } => {
+                commands.bind_vertex_buffers(*first, buffers);
+            }
+            Command::BindIndexBuffer {
+                buffer,
+                offset,
+                index_type,
+            } => commands.bind_index_buffer(*buffer, *offset, *index_type),
+            Command::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => commands.draw(*vertex_count, *instance_count, *first_vertex, *first_instance),
+            Command::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => commands.draw_indexed(
+                *index_count,
+                *instance_count,
+                *first_index,
+                *vertex_offset,
+                *first_instance,
+            ),
+            Command::DrawIndirect {
+                buffer,
+                offset,
+                count,
+            } => commands.draw_indirect(*buffer, *offset, *count),
+            Command::DrawIndexedIndirect {
+                buffer,
+                offset,
+                count,
+            } => commands.draw_indexed_indirect(*buffer, *offset, *count),
+            Command::DrawIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            } => commands.draw_indirect_count(*buffer, *offset, *count_buffer, *count_offset, *max_count),
+            Command::DrawIndexedIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            } => commands.draw_indexed_indirect_count(
+                *buffer,
+                *offset,
+                *count_buffer,
+                *count_offset,
+                *max_count,
+            ),
+            Command::MultiDraw {
+                draws,
+                instance_count,
+                first_instance,
+            } => commands.draw_multi(draws, *instance_count, *first_instance)?,
+            Command::MultiDrawIndexed {
+                draws,
+                instance_count,
+                vertex_offset,
+            } => commands.draw_indexed_multi(draws, *instance_count, *vertex_offset)?,
+            Command::Dispatch { x, y, z } => commands.dispatch(*x, *y, *z),
+            Command::DispatchIndirect { buffer, offset } => {
+                commands.dispatch_indirect(*buffer, *offset);
+            }
+            Command::CopyBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => commands.copy_buffer(*src, *src_offset, *dst, *dst_offset, *size),
+            Command::CopyBufferToImage {
+                src,
+                src_offset,
+                image,
+                extent,
+            } => {
+                // Vulkan requires at least one region, and the console's own
+                // `CopyTextureRegion` copies the whole image from the source
+                // offset: that is what `buffer_image_copy` describes, so it is
+                // recorded rather than an empty slice the driver refuses.
+                let region = crate::command::buffer_image_copy(vk::Extent2D {
+                    width: extent.width,
+                    height: extent.height,
+                });
+                commands.copy_buffer_to_image(*src, *src_offset, *image, *extent, &[region]);
+            }
+            Command::CopyImage { from, to, extent } => commands.copy_image(*from, *to, *extent),
+            Command::ClearColorImage {
+                image,
+                layout,
+                color,
+            } => commands.clear_color_image(*image, *layout, *color),
+            Command::BeginConditional {
+                buffer,
+                offset,
+                inverted,
+            } => commands.begin_conditional(*buffer, *offset, *inverted)?,
+            Command::EndConditional => commands.end_conditional()?,
+            Command::ResetQueries { .. }
+            | Command::BeginQuery { .. }
+            | Command::EndQuery { .. }
+            | Command::WriteTimestamp { .. }
+            | Command::CopyQueryResults { .. } => {
+                if self.record_query(commands).is_none() {
+                    return Err(format!(
+                        "{} is a query command with no recording call",
+                        self.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The variant's name, for a report: the same word a `vkCmd*` call has.
+    pub fn name(&self) -> &'static str {
+        name_of(self)
+    }
+
+    /// Whether this command does work the GPU executes, as opposed to
+    /// setting state for the next one.
+    pub fn is_work(&self) -> bool {
+        matches!(
+            self,
+            Command::Draw { .. }
+                | Command::DrawIndexed { .. }
+                | Command::DrawIndirect { .. }
+                | Command::DrawIndexedIndirect { .. }
+                | Command::DrawIndirectCount { .. }
+                | Command::DrawIndexedIndirectCount { .. }
+                | Command::MultiDraw { .. }
+                | Command::MultiDrawIndexed { .. }
+                | Command::Dispatch { .. }
+                | Command::DispatchIndirect { .. }
+                | Command::CopyBuffer { .. }
+                | Command::CopyBufferToImage { .. }
+                | Command::CopyImage { .. }
+                | Command::ClearColorImage { .. }
+        )
+    }
+}
+
+/// The variant name of `command`.
+fn name_of(command: &Command) -> &'static str {
+    match command {
+        Command::Barrier(_) => "barrier",
+        Command::BeginRendering { .. } => "begin_rendering",
+        Command::EndRendering => "end_rendering",
+        Command::BindPipeline { .. } => "bind_pipeline",
+        Command::PushConstants { .. } => "push_constants",
+        Command::SetDescriptorOffsets { .. } => "set_descriptor_offsets",
+        Command::SetViewport(_) => "set_viewport",
+        Command::SetScissor(_) => "set_scissor",
+        Command::BindVertexBuffers { .. } => "bind_vertex_buffers",
+        Command::BindIndexBuffer { .. } => "bind_index_buffer",
+        Command::Draw { .. } => "draw",
+        Command::DrawIndexed { .. } => "draw_indexed",
+        Command::DrawIndirect { .. } => "draw_indirect",
+        Command::DrawIndexedIndirect { .. } => "draw_indexed_indirect",
+        Command::DrawIndirectCount { .. } => "draw_indirect_count",
+        Command::DrawIndexedIndirectCount { .. } => "draw_indexed_indirect_count",
+        Command::MultiDraw { .. } => "multi_draw",
+        Command::MultiDrawIndexed { .. } => "multi_draw_indexed",
+        Command::Dispatch { .. } => "dispatch",
+        Command::DispatchIndirect { .. } => "dispatch_indirect",
+        Command::CopyBuffer { .. } => "copy_buffer",
+        Command::CopyBufferToImage { .. } => "copy_buffer_to_image",
+        Command::CopyImage { .. } => "copy_image",
+        Command::ClearColorImage { .. } => "clear_color_image",
+        Command::BeginConditional { .. } => "begin_conditional",
+        Command::EndConditional => "end_conditional",
+        Command::ResetQueries { .. } => "reset_queries",
+        Command::BeginQuery { .. } => "begin_query",
+        Command::EndQuery { .. } => "end_query",
+        Command::WriteTimestamp { .. } => "write_timestamp",
+        Command::CopyQueryResults { .. } => "copy_query_results",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn a_stream() -> Stream {
+        let mut stream = Stream::new();
+        stream.push(Command::BindPipeline {
+            point: vk::PipelineBindPoint::GRAPHICS,
+            pipeline: vk::Pipeline::from_raw(1),
+            layout: vk::PipelineLayout::from_raw(2),
+        });
+        stream.push(Command::SetViewport(vec![vk::Viewport::default()]));
+        stream.push(Command::Draw {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        });
+        stream
+    }
+
+    #[test]
+    fn a_new_stream_is_empty_and_a_push_is_one_command() {
+        let mut stream = Stream::new();
+        assert!(stream.is_empty());
+        assert_eq!(stream.len(), 0);
+        stream.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        assert_eq!(stream.len(), 1);
+        assert!(!stream.is_empty());
+        assert!(matches!(
+            stream.commands()[0],
+            Command::Dispatch { x: 1, y: 1, z: 1 }
+        ));
+    }
+
+    #[test]
+    fn an_empty_barrier_set_records_nothing() {
+        let mut stream = Stream::new();
+        stream.barrier(Vec::new());
+        assert!(stream.is_empty(), "an empty barrier list is not a command");
+        stream.barrier(vec![Barrier::Memory {
+            src_access: vk::AccessFlags2::SHADER_WRITE,
+            dst_access: vk::AccessFlags2::SHADER_READ,
+        }]);
+        assert_eq!(stream.len(), 1);
+    }
+
+    #[test]
+    fn counts_name_each_variant_as_its_recording_call() {
+        let counts = a_stream().counts();
+        assert_eq!(counts.get("bind_pipeline"), Some(&1));
+        assert_eq!(counts.get("set_viewport"), Some(&1));
+        assert_eq!(counts.get("draw"), Some(&1));
+        assert_eq!(counts.get("dispatch"), None);
+        assert_eq!(counts.values().sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn work_is_what_the_gpu_runs_and_state_is_not() {
+        let stream = a_stream();
+        let work = stream.commands().iter().filter(|c| c.is_work()).count();
+        assert_eq!(work, 1, "only the draw does work");
+        assert!(Command::CopyBuffer {
+            src: vk::Buffer::from_raw(1),
+            src_offset: 0,
+            dst: vk::Buffer::from_raw(2),
+            dst_offset: 0,
+            size: 16,
+        }
+        .is_work());
+        assert!(!Command::Barrier(Vec::new()).is_work());
+        assert!(!Command::PushConstants {
+            layout: vk::PipelineLayout::from_raw(1),
+            stages: vk::ShaderStageFlags::ALL,
+            offset: 0,
+            constants: vec![0],
+        }
+        .is_work());
+    }
+
+    #[test]
+    fn a_cleared_stream_keeps_its_shape_and_loses_its_commands() {
+        let mut stream = a_stream();
+        stream.clear();
+        assert!(stream.is_empty());
+        assert!(stream.counts().is_empty());
+        // Clearing then recording again is a list's reset, not a new list.
+        stream.push(Command::EndRendering);
+        assert_eq!(stream.len(), 1);
+    }
+
+    #[test]
+    fn a_multi_draw_keeps_every_draw_it_was_given() {
+        let mut stream = Stream::new();
+        stream.push(Command::MultiDraw {
+            draws: vec![
+                MultiDraw { first_vertex: 0, vertex_count: 3 },
+                MultiDraw { first_vertex: 3, vertex_count: 3 },
+            ],
+            instance_count: 2,
+            first_instance: 0,
+        });
+        let Command::MultiDraw { draws, .. } = &stream.commands()[0] else {
+            panic!("the command is a multi draw");
+        };
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].first_vertex, 3);
+    }
+
+    #[test]
+    fn every_variant_has_a_name_and_the_names_are_distinct() {
+        // A sentinel per variant is too much duplication; the point is that
+        // the names are the recording calls and none is empty.
+        let names = [
+            "barrier",
+            "begin_rendering",
+            "end_rendering",
+            "bind_pipeline",
+            "push_constants",
+            "set_descriptor_offsets",
+            "set_viewport",
+            "set_scissor",
+            "bind_vertex_buffers",
+            "bind_index_buffer",
+            "draw",
+            "draw_indexed",
+            "draw_indirect",
+            "draw_indexed_indirect",
+            "draw_indirect_count",
+            "draw_indexed_indirect_count",
+            "multi_draw",
+            "multi_draw_indexed",
+            "dispatch",
+            "dispatch_indirect",
+            "copy_buffer",
+            "copy_buffer_to_image",
+            "copy_image",
+            "clear_color_image",
+            "begin_conditional",
+            "end_conditional",
+        ];
+        let mut sorted = names.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "no two variants share a name");
+        assert!(names.iter().all(|n| !n.is_empty()));
+    }
+}

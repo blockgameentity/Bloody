@@ -38,7 +38,7 @@ impl Unit for u16 {
 pub(crate) unsafe fn len<T: Unit>(s: *const T) -> usize {
     let mut n = 0;
     // SAFETY: NUL-terminated, per the caller.
-    while unsafe { *s.add(n) } != T::default() {
+    while unsafe { s.add(n).read_unaligned() } != T::default() {
         n += 1;
     }
     n
@@ -60,7 +60,7 @@ pub(crate) unsafe fn units<'a, T: Unit>(s: *const T) -> &'a [T] {
 pub(crate) unsafe fn units_max<'a, T: Unit>(s: *const T, max: usize) -> &'a [T] {
     let mut n = 0;
     // SAFETY: per the caller.
-    while n < max && unsafe { *s.add(n) } != T::default() {
+    while n < max && unsafe { s.add(n).read_unaligned() } != T::default() {
         n += 1;
     }
     // SAFETY: the n units just read.
@@ -86,7 +86,7 @@ fn sign(v: i64) -> i32 {
 unsafe fn compare<T: Unit>(a: *const T, b: *const T, count: usize, difference: bool) -> i32 {
     for i in 0..count {
         // SAFETY: both strings are readable up to their terminators.
-        let (x, y): (u32, u32) = unsafe { ((*a.add(i)).into(), (*b.add(i)).into()) };
+        let (x, y): (u32, u32) = unsafe { ((a.add(i).read_unaligned()).into(), (b.add(i).read_unaligned()).into()) };
         if x != y || x == 0 {
             let d = i64::from(x) - i64::from(y);
             return if difference { d as i32 } else { sign(d) };
@@ -99,7 +99,7 @@ unsafe fn compare<T: Unit>(a: *const T, b: *const T, count: usize, difference: b
 unsafe fn compare_folded<T: Unit>(a: *const T, b: *const T, count: usize) -> i32 {
     for i in 0..count {
         // SAFETY: both strings are readable up to their terminators.
-        let (x, y) = unsafe { (ascii_lower(*a.add(i)), ascii_lower(*b.add(i))) };
+        let (x, y) = unsafe { (ascii_lower(a.add(i).read_unaligned()), ascii_lower(b.add(i).read_unaligned())) };
         if x != y || x == 0 {
             return x as i32 - y as i32;
         }
@@ -120,8 +120,8 @@ unsafe fn copy_s<T: Unit>(dst: *mut T, size: usize, src: *const T) -> i32 {
     for i in 0..size {
         // SAFETY: i < size; src is NUL-terminated.
         unsafe {
-            let c = *src.add(i);
-            *dst.add(i) = c;
+            let c = src.add(i).read_unaligned();
+            dst.add(i).write_unaligned(c);
             if c == T::default() {
                 return 0;
             }
@@ -148,7 +148,7 @@ unsafe fn cat_s<T: Unit>(dst: *mut T, size: usize, src: *const T, count: Option<
     }
     let mut at = 0;
     // SAFETY: at < size.
-    while at < size && unsafe { *dst.add(at) } != T::default() {
+    while at < size && unsafe { dst.add(at).read_unaligned() } != T::default() {
         at += 1;
     }
     if at == size {
@@ -162,13 +162,13 @@ unsafe fn cat_s<T: Unit>(dst: *mut T, size: usize, src: *const T, count: Option<
     while at < size {
         if left == Some(0) {
             // SAFETY: at < size.
-            unsafe { *dst.add(at) = T::default() };
+            unsafe { dst.add(at).write_unaligned(T::default()) };
             return 0;
         }
         // SAFETY: at < size; src is readable up to its terminator or count.
-        let c = unsafe { *src.add(from) };
+        let c = unsafe { src.add(from).read_unaligned() };
         // SAFETY: at < size.
-        unsafe { *dst.add(at) = c };
+        unsafe { dst.add(at).write_unaligned(c) };
         if c == T::default() {
             return 0;
         }
@@ -178,7 +178,7 @@ unsafe fn cat_s<T: Unit>(dst: *mut T, size: usize, src: *const T, count: Option<
     }
     if truncate {
         // SAFETY: size > 0.
-        unsafe { *dst.add(size - 1) = T::default() };
+        unsafe { dst.add(size - 1).write_unaligned(T::default()) };
         return STRUNCATE;
     }
     // SAFETY: size > 0.
@@ -208,8 +208,8 @@ unsafe fn ncopy_s<T: Unit>(dst: *mut T, size: usize, src: *const T, count: usize
     while i < size && i < count {
         // SAFETY: i < size; src is readable up to its terminator or count.
         unsafe {
-            let c = *src.add(i);
-            *dst.add(i) = c;
+            let c = src.add(i).read_unaligned();
+            dst.add(i).write_unaligned(c);
             if c == T::default() {
                 return 0;
             }
@@ -218,12 +218,12 @@ unsafe fn ncopy_s<T: Unit>(dst: *mut T, size: usize, src: *const T, count: usize
     }
     if i < size {
         // SAFETY: i < size.
-        unsafe { *dst.add(i) = T::default() };
+        unsafe { dst.add(i).write_unaligned(T::default()) };
         return 0;
     }
     if count == usize::MAX {
         // SAFETY: size > 0.
-        unsafe { *dst.add(size - 1) = T::default() };
+        unsafe { dst.add(size - 1).write_unaligned(T::default()) };
         return STRUNCATE;
     }
     // SAFETY: size > 0.
@@ -343,7 +343,7 @@ pub extern "win64" fn strncat(dst: *mut c_char, src: *const c_char, count: usize
     unsafe {
         let end = dst.add(strlen(dst));
         std::ptr::copy(src, end, n);
-        *end.add(n) = 0;
+        end.add(n).write_unaligned(0);
     }
     dst
 }
@@ -398,7 +398,7 @@ pub extern "win64" fn strcspn(s: *const c_char, set: *const c_char) -> usize {
 pub extern "win64" fn strpbrk(s: *const c_char, set: *const c_char) -> *mut c_char {
     let n = strcspn(s, set);
     // SAFETY: n <= strlen(s).
-    if unsafe { *s.add(n) } == 0 {
+    if unsafe { s.add(n).read_unaligned() } == 0 {
         std::ptr::null_mut()
     } else {
         s.wrapping_add(n).cast_mut()
@@ -526,8 +526,13 @@ pub extern "win64" fn _wcsdup(s: *const u16) -> *mut u16 {
     let n = wcslen(s) + 1;
     let copy = super::ucrt_heap::malloc(n * 2).cast::<u16>();
     if !copy.is_null() {
-        // SAFETY: n units each.
-        unsafe { std::ptr::copy_nonoverlapping(s, copy, n) };
+        // Unit by unit: the title's string is a title address, and a `u16`
+        // copy would demand an alignment the guest never promises (a debug
+        // build turns that into a panic where Windows would have read it).
+        for i in 0..n {
+            // SAFETY: n units each.
+            unsafe { copy.add(i).write_unaligned(s.add(i).read_unaligned()) };
+        }
     }
     copy
 }
@@ -775,6 +780,7 @@ mod tests {
         let dup = _wcsdup(w("dup").as_ptr());
         // SAFETY: a NUL-terminated copy.
         assert_eq!(unsafe { units(dup) }, &w("dup")[..3]);
-        crate::linux::ucrt_heap::free(dup.cast());
+        // SAFETY: `dup` is this module's own allocation.
+    unsafe { crate::linux::ucrt_heap::free(dup.cast()) };
     }
 }

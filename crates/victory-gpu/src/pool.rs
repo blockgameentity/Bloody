@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -467,8 +467,8 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 
-fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(m: &'static Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
+    m.lock()
 }
 
 /// [`Pool::take_ripe`] of a pool behind a lock, with blocks made while the
@@ -739,12 +739,34 @@ unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *
     E_NOINTERFACE
 }
 
+/// Whether `this` is one of our `Reclaim`s: non-null, aligned, and its count
+/// plausible. The same guard as `book`'s, for the same reason: a title calls
+/// `AddRef` on pointers we never handed out, and `fetch_add` on one is a fault
+/// that looks like a graphics bug.
+unsafe fn ours(this: *mut c_void) -> bool {
+    let this = this.cast::<Reclaim>();
+    if this.is_null() || !this.is_aligned() {
+        return false;
+    }
+    // SAFETY: the caller says this is a COM object.
+    let count = unsafe { std::ptr::addr_of!((*this).references).read() };
+    count < (1 << 24)
+}
+
 unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: one of ours, alive while a reference to it is.
+    // SAFETY: the caller says this is one of ours; `ours` says whether it is.
+    if !unsafe { ours(this) } {
+        return 1;
+    }
+    // SAFETY: `ours` said so, and a reference is alive.
     unsafe { (*this.cast::<Reclaim>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
 unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    // SAFETY: the caller says this is one of ours; `ours` says whether it is.
+    if !unsafe { ours(this) } {
+        return 0;
+    }
     // SAFETY: as above; the last reference frees the box it was made as.
     unsafe {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
@@ -798,7 +820,7 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     let Some(seen) = base.checked_sub(piece.start) else { return };
     let raw = heap.as_raw() as usize;
     let block = {
-        let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blocks = BLOCKS.lock();
         match blocks.iter_mut().find(|b| b.0 == raw) {
             Some(b) => {
                 b.1 = b.1.min(seen);
@@ -864,14 +886,14 @@ static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
     let since = now().saturating_sub(1000);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+    RECENT.lock().iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
 fn made_now(texture: &ID3D12Resource) {
     let now = now();
     let raw = texture.as_raw() as usize;
     {
-        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recent = RECENT.lock();
         while recent.front().is_some_and(|r| r.1 + 1000 < now) {
             recent.pop_front();
         }
@@ -882,7 +904,7 @@ fn made_now(texture: &ID3D12Resource) {
     }
     let begun = crate::host::submissions().0;
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
-    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut unseen = UNSEEN.lock();
     let finished = crate::host::submissions().1;
     // Those every submission begun before them has left behind are no
     // one's concern any more (and a raw pointer may come again).
@@ -918,7 +940,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     }
     let finished = crate::host::submissions().1;
     let raw = texture.as_raw() as usize;
-    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let unseen = UNSEEN.lock();
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 

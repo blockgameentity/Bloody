@@ -4,7 +4,7 @@
 //! mapped-page guard, `none` skips the copies (both for timing only).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
@@ -200,7 +200,7 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
-    let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = WHOLE.lock();
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
     e.1 += us;
@@ -223,7 +223,7 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
-    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by = COMMANDS_BY_WORK.lock();
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
@@ -258,12 +258,12 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     // eight times.
     let text = what();
     {
-        let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by = WAITS_BY_WORK.lock();
         let e = by.get_or_insert_with(HashMap::new).entry(text.clone()).or_insert((0, 0));
         e.0 += 1;
         e.1 += us;
     }
-    let mut longest = LONGEST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut longest = LONGEST.lock();
     if us > longest.0 {
         *longest = (us, text);
     }
@@ -275,7 +275,7 @@ static GROUP_BARRIERS: Mutex<Option<HashMap<(u32, [u32; 4]), u64>>> = Mutex::new
 
 /// A barrier of one of the title's groups.
 pub(crate) fn group_barrier(kind: u32, values: [u32; 4]) {
-    let mut seen = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = GROUP_BARRIERS.lock();
     *seen.get_or_insert_with(HashMap::new).entry((kind, values)).or_default() += 1;
 }
 
@@ -302,7 +302,7 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
-    let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = COMPARED.lock();
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
     e.1 += written as u64;
@@ -310,7 +310,7 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = RANGES.lock();
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
@@ -1096,7 +1096,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
     }
     UNSENT.with(|u| u.set((0, 0)));
     let id = thread_id();
-    let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = RECORDERS.lock();
     match all.iter_mut().find(|r| r.0 == id) {
         Some(r) => (r.1, r.2) = (r.1 + unsent, r.2 + calls),
         None => all.push((id, unsent, calls)),
@@ -1115,7 +1115,7 @@ pub(crate) fn submission_begins() {
     ENTERED.with(|e| e.set((user, kernel)));
     let ours = OURS.with(|o| o.replace(0));
     if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
-        let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = SUBMITTERS.lock();
         let s = submitter(&mut all, thread_id());
         s.between += now.saturating_sub(left);
         s.between_user += user.saturating_sub(u);
@@ -1134,7 +1134,7 @@ pub(crate) fn submission_ends(lock: u64) {
     let (u, k) = ENTERED.with(|e| e.get());
     LEFT.with(|l| l.set(Some((now, user, kernel))));
     OURS.with(|o| o.set(0));
-    let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SUBMITTERS.lock();
     let s = submitter(&mut all, thread_id());
     s.submissions += 1;
     s.lock += lock;
@@ -1281,7 +1281,7 @@ pub(crate) fn log(frames: f64) {
     static CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let (user, kernel) = process_times();
     let (user, kernel) = {
-        let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = CPU.lock();
         let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));
         *last = (user, kernel);
         (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
@@ -1312,7 +1312,7 @@ pub(crate) fn log(frames: f64) {
         c[C::PartsTogether as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
-    let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let whole = WHOLE.lock().take();
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
     whole.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!(
@@ -1331,7 +1331,7 @@ pub(crate) fn log(frames: f64) {
     // The waiting for the card: many short waits or a few long ones, how
     // much of it is for submissions the title gets nothing back from, and
     // the longest one.
-    let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(|e| e.into_inner()));
+    let longest = std::mem::take(&mut *LONGEST.lock());
     tracing::info!(
         "  waiting for the card per frame: {:.1} submissions under 2 ms ({:.1} ms), {:.1} of 2-8 ms \
          ({:.1} ms), {:.1} of 8-32 ms ({:.1} ms), {:.1} longer ({:.1} ms); {:.1} submissions hand \
@@ -1350,7 +1350,7 @@ pub(crate) fn log(frames: f64) {
         longest.0 as f64 / 1e3,
         longest.1
     );
-    let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = WAITS_BY_WORK.lock().take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
     for (what, (n, us)) in by.into_iter().take(12) {
@@ -1361,7 +1361,7 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
-    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = COMMANDS_BY_WORK.lock().take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
     // All of them together, and by their first word: the forty lines below
@@ -1412,7 +1412,7 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
     );
-    let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let barriers = GROUP_BARRIERS.lock().take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
     barriers.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     for ((kind, [sync_before, sync_after, before, after]), n) in barriers.into_iter().take(24) {
@@ -1424,7 +1424,7 @@ pub(crate) fn log(frames: f64) {
     }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
-    let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let compared = COMPARED.lock().take();
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
@@ -1436,7 +1436,7 @@ pub(crate) fn log(frames: f64) {
             written as f64 / 1e6 / frames
         );
     }
-    let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut submitters = std::mem::take(&mut *SUBMITTERS.lock());
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
@@ -1454,7 +1454,7 @@ pub(crate) fn log(frames: f64) {
             per(s.lock),
         );
     }
-    let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut recorders = std::mem::take(&mut *RECORDERS.lock());
     recorders.sort_by_key(|r| std::cmp::Reverse(r.1));
     let busiest: Vec<String> = recorders
         .iter()
@@ -1463,7 +1463,7 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
     log_memory();
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let ranges = RANGES.lock().take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {

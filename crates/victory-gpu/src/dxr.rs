@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// `VICTORY_BVH_SIZE_ANSWER`'s meaning: on unless `0`.
@@ -293,7 +293,7 @@ extern "system" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *c
     let said = title_bytes(info as u64, 24).map(|b| [0, 8, 16].map(|at| qword(&b, at)));
     let key = read.as_ref().and_then(|i| Some(i.key(&geometries(i)?)));
     if let (Some(key), Some([size, ..])) = (key, said) {
-        TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).put(key, size);
+        TOLD_SIZES.lock().put(key, size);
     }
 }
 
@@ -334,7 +334,7 @@ static SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 const SLOTS_MOST: usize = 1 << 16;
 
 fn hold_slot(slot: u64) -> bool {
-    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slots = SLOTS.lock();
     if slots.len() >= SLOTS_MOST && !slots.contains(&slot) {
         return false;
     }
@@ -346,7 +346,7 @@ fn hold_slot(slot: u64) -> bool {
 
 fn free_slot(slot: u64) {
     if slot < SPAN[1].load(Ordering::Relaxed) {
-        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        SLOTS.lock().remove(&slot);
     }
 }
 
@@ -355,7 +355,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 fn reset_slots() {
-    SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SLOTS.lock().clear();
     SPAN[0].store(u64::MAX, Ordering::Relaxed);
     SPAN[1].store(0, Ordering::Relaxed);
 }
@@ -369,7 +369,7 @@ pub(crate) fn keep_answers(at: usize, title: &[u8], merged: &[u8]) -> Option<Vec
     if from >= SPAN[1].load(Ordering::Relaxed) || to <= SPAN[0].load(Ordering::Relaxed) {
         return None;
     }
-    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = SLOTS.lock();
     let mut kept: Option<Vec<u8>> = None;
     for &slot in slots.range(from.saturating_sub(7)..to) {
         let (a, b) = ((slot.max(from) - from) as usize, ((slot + 8).min(to) - from) as usize);
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_late_store_stays_off_an_answered_slot() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_slots();
         let title = Box::new([0x11u8; 32]);
         let at = title.as_ptr() as usize;
@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn a_compacted_size_is_answered_with_what_the_builder_said() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         reset_slots();
         let post = |slot: u64, kind: u32| {
             let mut b = slot.to_le_bytes().to_vec();

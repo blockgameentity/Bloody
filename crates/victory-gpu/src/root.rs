@@ -176,6 +176,185 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+/// The console's serialized root signature, read as far as a Vulkan pipeline
+/// layout needs it.
+///
+/// The blob's header is two dwords — a version and a parameter count — and
+/// each parameter is four dwords: a kind and three arguments the kind
+/// decides. That is the same layout D3D12's own
+/// `D3D12_ROOT_SIGNATURE_DESC` serializes to, and the console kept it, which
+/// is why a title's signature can be read here rather than asked for again.
+///
+/// What the arguments mean depends on the kind:
+///
+/// - **0, descriptor table.** The offset of the table in the signature's own
+///   table list. A table is several ranges, which this backend lowers to
+///   several bindings; the offset is what names them.
+/// - **1, 32-bit constants.** The count in dwords, and the shader register.
+/// - **2, 3, 4: CBV, SRV, UAV.** The shader register the view is bound to,
+///   and the register space.
+///
+/// A blob shorter than its header claims is refused by
+/// [`RootSignature::parameters`] rather than parsed past the end, because a
+/// truncated signature is a title whose own structure is wrong and the
+/// number is what names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterKind {
+    /// A descriptor table: ranges of views at an offset in the table list.
+    Table {
+        /// The offset the table's ranges start at.
+        offset: u32,
+    },
+    /// Inline 32-bit constants, which become a push-constant range.
+    Constants {
+        /// How many dwords, and the register they start at.
+        dwords: u32,
+        register: u32,
+    },
+    /// A constant buffer view, sampled view or unordered access view: one
+    /// descriptor, named by its shader register.
+    View {
+        /// The console's kind number: 2 constant buffer, 3 sampled, 4
+        /// unordered access.
+        kind: u32,
+        register: u32,
+        space: u32,
+    },
+}
+
+impl ParameterKind {
+    /// The parameter one four-dword entry describes.
+    ///
+    /// A kind number this backend does not know is `None` rather than an
+    /// error: a title may declare a parameter for a feature this backend
+    /// does not implement, and the caller that lowers the signature decides
+    /// whether that is fatal.
+    pub fn of(words: [u32; 4]) -> Option<ParameterKind> {
+        match words[0] {
+            0 => Some(ParameterKind::Table { offset: words[1] }),
+            1 => Some(ParameterKind::Constants {
+                dwords: words[1],
+                register: words[2],
+            }),
+            2..=4 => Some(ParameterKind::View {
+                kind: words[0],
+                register: words[1],
+                space: words[2],
+            }),
+            _ => None,
+        }
+    }
+
+    /// The descriptor kind this parameter becomes, as the backend's own.
+    pub fn descriptor(&self) -> Option<victory_vulkan::descriptor::Kind> {
+        use victory_vulkan::descriptor::Kind;
+        match self {
+            ParameterKind::Table { .. } => None,
+            ParameterKind::Constants { .. } => Some(Kind::InlineUniform),
+            ParameterKind::View { kind: 2, .. } => Some(Kind::UniformBuffer),
+            ParameterKind::View { kind: 3, .. } => Some(Kind::SampledImage),
+            ParameterKind::View { kind: 4, .. } => Some(Kind::StorageBuffer),
+            ParameterKind::View { .. } => None,
+        }
+    }
+}
+
+impl RootSignature {
+    /// The blob's version dword, or `None` for a blob too short to have one.
+    pub fn version(&self) -> Option<u32> {
+        self.blob
+            .get(..4)
+            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// The parameters, in the order the title declared them.
+    ///
+    /// `Err` names the byte the blob ran out at, which is the whole
+    /// diagnosis: a signature that claims six parameters and carries two is a
+    /// title bug, and the count is what says so.
+    pub fn parameters(&self) -> Result<Vec<ParameterKind>, String> {
+        let header = self.blob.get(..8).ok_or_else(|| {
+            format!(
+                "a root signature needs an 8-byte header, and this one is {} bytes",
+                self.blob.len()
+            )
+        })?;
+        let count = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
+        let mut parameters = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let start = 8 + index as usize * 16;
+            let Some(entry) = self.blob.get(start..start + 16) else {
+                return Err(format!(
+                    "parameter {index} starts at byte {start}, past the signature's {} bytes",
+                    self.blob.len()
+                ));
+            };
+            let mut words = [0u32; 4];
+            for (word, at) in words.iter_mut().zip(entry.chunks_exact(4)) {
+                *word = u32::from_ne_bytes([at[0], at[1], at[2], at[3]]);
+            }
+            // A kind this backend does not know is skipped, not refused: the
+            // signature is still readable and the caller that lowers it says
+            // what it could not express.
+            if let Some(kind) = ParameterKind::of(words) {
+                parameters.push(kind);
+            }
+        }
+        Ok(parameters)
+    }
+
+    /// The backend's signature for this one, ready to lower to a pipeline
+    /// layout ([`victory_vulkan::signature::Signature::lower`]).
+    ///
+    /// The parameter's *index* is the entry and the binding number, and its
+    /// shader register is not: a console shader reads a parameter by its
+    /// position, which is what makes the two agree without renumbering an
+    /// emitted module.
+    pub fn signature(&self) -> Result<victory_vulkan::signature::Signature, String> {
+        use victory_vulkan::signature::Parameter;
+        let parameters = self.parameters()?;
+        Ok(victory_vulkan::signature::Signature::new(
+            parameters
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| {
+                    let entry = index as u32;
+                    match *kind {
+                        ParameterKind::Constants { dwords, .. } => Parameter::Constants { dwords },
+                        ParameterKind::View { kind: 2, .. } => Parameter::Constant {
+                            entry,
+                            offset: 0,
+                            // A constant buffer's size is a bind-time fact on
+                            // the console, so the view is declared as the
+                            // whole entry and the offset narrows it.
+                            size: 0,
+                        },
+                        ParameterKind::View { kind: 3, .. } => Parameter::Sampled {
+                            entry,
+                            sampler: None,
+                        },
+                        ParameterKind::View { kind: 4, .. } => Parameter::Buffer {
+                            entry,
+                            offset: 0,
+                            size: 0,
+                        },
+                        // A table and an unknown view are the caller's to
+                        // express; a table of ranges is several bindings, and
+                        // this backend's `Signature` has one per parameter.
+                        ParameterKind::Table { .. } | ParameterKind::View { .. } => {
+                            Parameter::Buffer {
+                                entry,
+                                offset: 0,
+                                size: 0,
+                            }
+                        }
+                    }
+                })
+                .collect(),
+        ))
+    }
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,
@@ -226,6 +405,115 @@ mod tests {
     /// The shim hands the blob to the host unchanged; `create` keeps it, so
     /// any bytes serve.
     const BLOB: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+
+    /// A serialized signature: version, then `count`, then four dwords a
+    /// parameter.
+    fn blob(version: u32, parameters: &[[u32; 4]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&version.to_ne_bytes());
+        bytes.extend_from_slice(&(parameters.len() as u32).to_ne_bytes());
+        for parameter in parameters {
+            for word in parameter {
+                bytes.extend_from_slice(&word.to_ne_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn signature_from(blob: Vec<u8>) -> RootSignature {
+        RootSignature {
+            object: Object::new(&FUNCTIONS),
+            blob,
+        }
+    }
+
+    /// The parameters of a signature read as a title declared them, and the
+    /// inline constants come out as such rather than as a view.
+    #[test]
+    fn a_serialized_signature_is_read_parameter_by_parameter() {
+        use victory_vulkan::signature::Parameter;
+        let root = signature_from(blob(
+            2,
+            &[
+                // A constant buffer at register 0, space 0.
+                [2, 0, 0, 0],
+                // Four dwords of inline constants at register 0.
+                [1, 4, 0, 0],
+                // A sampled view at register 1.
+                [3, 1, 0, 0],
+            ],
+        ));
+        assert_eq!(root.version(), Some(2));
+        let parameters = root.parameters().expect("three parameters");
+        assert_eq!(
+            parameters,
+            vec![
+                ParameterKind::View {
+                    kind: 2,
+                    register: 0,
+                    space: 0
+                },
+                ParameterKind::Constants {
+                    dwords: 4,
+                    register: 0
+                },
+                ParameterKind::View {
+                    kind: 3,
+                    register: 1,
+                    space: 0
+                },
+            ]
+        );
+        let signature = root.signature().expect("lowerable");
+        assert_eq!(signature.len(), 3);
+        assert!(matches!(signature.parameters()[1], Parameter::Constants { dwords: 4 }));
+        // The binding number is the parameter's index, not its register: a
+        // console shader reads a parameter by position.
+        assert_eq!(signature.parameters()[2].entry(), Some(2));
+        let lowered = signature.lower(false).expect("a direct layout");
+        assert_eq!(lowered.push_constants, 16);
+        assert_eq!(lowered.bindings.len(), 2, "the constants are not a binding");
+    }
+
+    /// A blob that claims more parameters than it carries is refused, and
+    /// the message names the byte — a truncated signature is a title bug and
+    /// this is the only way to see which one.
+    #[test]
+    fn a_truncated_signature_names_the_byte_it_ran_out_at() {
+        let root = signature_from(blob(2, &[[2, 0, 0, 0]]));
+        assert_eq!(root.parameters().unwrap().len(), 1);
+
+        let mut truncated = blob(2, &[[2, 0, 0, 0], [3, 1, 0, 0]]);
+        truncated.truncate(8 + 16 + 8);
+        let error = signature_from(truncated)
+            .parameters()
+            .expect_err("the second parameter is half there");
+        assert!(error.contains("24"), "{error}");
+
+        let short = signature_from(vec![1, 0, 0]);
+        assert!(short.parameters().is_err(), "no header at all");
+        assert_eq!(short.version(), None);
+    }
+
+    /// A kind this backend does not know is skipped rather than refusing the
+    /// whole signature: a title may declare a parameter for a feature this
+    /// backend does not implement.
+    #[test]
+    fn an_unknown_parameter_kind_is_skipped() {
+        let root = signature_from(blob(2, &[[9, 0, 0, 0], [2, 0, 0, 0]]));
+        let parameters = root.parameters().expect("the known one is read");
+        assert_eq!(parameters.len(), 1);
+        assert!(matches!(
+            parameters[0],
+            ParameterKind::View { kind: 2, .. }
+        ));
+        assert_eq!(ParameterKind::of([9, 0, 0, 0]), None);
+        assert_eq!(
+            ParameterKind::View { kind: 2, register: 0, space: 0 }.descriptor(),
+            Some(victory_vulkan::descriptor::Kind::UniformBuffer)
+        );
+        assert_eq!(ParameterKind::Table { offset: 0 }.descriptor(), None);
+    }
 
     fn created(iid: &Iid) -> This {
         let mut out = std::ptr::null();

@@ -71,6 +71,18 @@ pub use winit::event_loop::EventLoop;
 
 /// The traits an [`ApplicationHandler`](winit::application::ApplicationHandler)
 /// implementation needs, re-exported so a caller does not depend on `winit`.
+///
+/// The event loop's own argument types are re-exported too, for the same
+/// reason: an `ApplicationHandler` implementation has to name
+/// `ActiveEventLoop`, `WindowId` and `WindowEvent` in its signatures, so a
+/// caller that had to depend on `winit` for three type names would defeat the
+/// point of this crate. `apps/victory` is the caller that made that concrete —
+/// adding `winit` to it would have leaked the windowing library into the
+/// command-line front end to write one file.
+pub use winit::event::{KeyEvent, WindowEvent};
+pub use winit::event_loop::ActiveEventLoop;
+pub use winit::dpi::LogicalSize;
+pub use winit::window::{Window, WindowId};
 pub use winit::application::ApplicationHandler;
 
 /// The event loop's entry point: runs `handler` until the loop exits.

@@ -292,7 +292,7 @@ struct Views {
 
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+static VIEWS: parking_lot::RwLock<Views> = parking_lot::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
@@ -300,12 +300,12 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
-fn views() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+fn views() -> parking_lot::RwLockReadGuard<'static, Views> {
+    VIEWS.read()
 }
 
-fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_mut() -> parking_lot::RwLockWriteGuard<'static, Views> {
+    VIEWS.write()
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`

@@ -187,12 +187,46 @@ unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *
     HRESULT(0x8000_4002_u32 as i32)
 }
 
+/// Whether `this` is one of our `Notice`s: non-null, aligned, and its
+/// reference count is a plausible number.
+///
+/// A title may call `AddRef` on a pointer we never handed out, and
+/// dereferencing it faults inside `fetch_add`, at the count's offset — which
+/// reads like a graphics bug and is not. The check is the count itself: ours
+/// are small, so a count above [`PLAUSIBLE`] is somebody else's memory.
+unsafe fn ours(this: *mut c_void) -> bool {
+    let this = this.cast::<Notice>();
+    if this.is_null() || !this.is_aligned() {
+        return false;
+    }
+    // SAFETY: the caller says this is a COM object; reading its count is how
+    // that claim is tested.
+    let count = unsafe { std::ptr::addr_of!((*this).references).read() };
+    count < PLAUSIBLE
+}
+
+/// A reference count above this is not one of ours: a title's own count never
+/// gets near it, and a foreign pointer's word is arbitrary.
+const PLAUSIBLE: u32 = 1 << 24;
+
 unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: one of ours, alive while a reference to it is.
+    // SAFETY: the caller says this is one of ours; `ours` says whether it is.
+    if !unsafe { ours(this) } {
+        tracing::debug!(
+            address = format!("{:p}", this),
+            "AddRef on a pointer that is not one of the book's notices"
+        );
+        return 1;
+    }
+    // SAFETY: `ours` said so, and a reference is alive.
     unsafe { (*this.cast::<Notice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
 unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    // SAFETY: the caller says this is one of ours; `ours` says whether it is.
+    if !unsafe { ours(this) } {
+        return 0;
+    }
     // SAFETY: as above; the last reference frees the box it was made as.
     unsafe {
         let left = (*this.cast::<Notice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;

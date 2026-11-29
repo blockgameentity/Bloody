@@ -9,17 +9,23 @@
 //! instance and its adapters ([`instance`]), the logical device and its one
 //! queue ([`device`]), memory and buffers ([`heap`], [`buffer`], [`image`],
 //! [`resource`]), recording ([`command`]), what a pipeline binds
-//! ([`descriptor`], [`pipeline`]), and the window's frames ([`swapchain`],
-//! [`presenter`]).
+//! ([`descriptor`], [`pipeline`]), the command stream a console list records
+//! ([`stream`]), and the window's frames ([`swapchain`], [`presenter`]).
 //!
 //! Nothing assumes a driver exists: every entry point answers `Ok(None)` or
 //! an error naming what is missing, so the tests skip cleanly on a machine
 //! with no Vulkan at all.
 
+pub mod buffer;
+pub mod cache;
 pub mod command;
 pub mod descriptor;
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod dmabuf;
 pub mod footprint;
+pub mod format;
+pub mod frame;
 pub mod heap;
 pub mod image;
 pub mod instance;
@@ -29,10 +35,17 @@ pub mod present;
 pub mod presenter;
 pub mod query;
 pub mod resource;
+pub mod robust;
+pub mod signature;
+pub mod stream;
 pub mod surface;
 pub mod upload;
 pub mod sync;
 pub mod swapchain;
+pub mod texture;
+/// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
+pub mod warm;
+pub mod translate;
 
 #[cfg(test)]
 mod command_tests;
@@ -54,4 +67,5 @@ mod swapchain_tests;
 pub use instance::{
     Info, SURFACE_EXTENSION, available, instance_extensions, loader_version, probe,
 };
+pub use device::{Device, create};
 pub use presenter::Presenter;

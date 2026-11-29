@@ -345,7 +345,7 @@ pub(crate) fn removal_note() -> String {
     let now = crate::host::now_us();
     let mut text = String::from("pipeline library: ");
     {
-        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = CALLS.lock();
         if calls.is_empty() {
             text.push_str("no call running");
         }
@@ -471,7 +471,7 @@ unsafe impl Sync for Library {}
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+    LOADING[at % LOADING.len()].lock()
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -479,7 +479,7 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
     ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+        .then(|| CALLING.lock())
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -633,10 +633,10 @@ pub(crate) fn pipeline(
         Ok(_stores) => store(library, &wide, &pso),
         // A save is writing the library out: stored after it ([`store_later`]).
         Err(std::sync::TryLockError::WouldBlock) if store_later() => {
-            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
+            LATER.lock().push((wide, Later(pso.clone())));
         }
         Err(_) => {
-            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+            let _stores = library.saving.read();
             store(library, &wide, &pso);
         }
     }
@@ -660,7 +660,7 @@ pub(crate) fn save_while_busy() {
         std::time::Duration::from_secs(secs)
     });
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock();
         match *last {
             // The first busy save of the run waits a full interval too.
             None => {
@@ -705,11 +705,11 @@ static LATER: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
 
 /// Stores the pipelines made during a save ([`LATER`]).
 fn store_waiting(library: &Library) {
-    let waiting = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    let waiting = std::mem::take(&mut *LATER.lock());
     if waiting.is_empty() {
         return;
     }
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    let _stores = library.saving.read();
     for (name, Later(pso)) in &waiting {
         store(library, name, pso);
     }
@@ -730,7 +730,7 @@ pub(crate) fn save(now: bool) {
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock();
         let every = if crate::residency::pressured() {
             SAVE_EVERY_PRESSURED
         } else {
@@ -755,7 +755,7 @@ pub(crate) fn save(now: bool) {
     let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        let _alone = library.saving.write();
         // (Once the library was rebuilt at the end of the run, what is
         // stored later is not written over it: [`compact`].)
         let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
@@ -822,7 +822,7 @@ static COMPACTED: AtomicBool = AtomicBool::new(false);
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
     if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+        LIVE.lock().push((name.clone(), Later(pso.clone())));
     }
 }
 
@@ -895,9 +895,9 @@ fn compact() {
         return;
     };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let live = std::mem::take(&mut *LIVE.lock());
     let _all = one_call();
-    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    let _alone = library.saving.write();
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
     if !compacts(before, live.len(), keep_bytes()) {
@@ -1005,7 +1005,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WRITING.lock();
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
@@ -1024,8 +1024,8 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
-    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+fn slow_ones() -> parking_lot::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    let mut slow = SLOW.lock();
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
         *slow = Some(
@@ -1063,8 +1063,8 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+fn used() -> parking_lot::MutexGuard<'static, Option<HashSet<String>>> {
+    let mut used = USED.lock();
     if used.is_none() {
         let listed = DIR
             .get()

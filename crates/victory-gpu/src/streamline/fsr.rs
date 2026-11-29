@@ -298,8 +298,8 @@ unsafe impl Send for Live {}
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
-fn live() -> std::sync::MutexGuard<'static, Option<Live>> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+fn live() -> parking_lot::MutexGuard<'static, Option<Live>> {
+    LIVE.lock()
 }
 
 /// `VICTORY_FSR_FRAMEGEN=1`.

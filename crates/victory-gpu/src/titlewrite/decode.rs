@@ -578,8 +578,8 @@ mod tests {
     fn against_the_processor(code: &[u8], seed: u64) {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         static PLACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _one = ONE.lock();
         // SAFETY: fresh memory for code.
         let place = *PLACE.get_or_init(|| unsafe {
             VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize

@@ -25,10 +25,42 @@
 //! refuses the one order Vulkan forbids: destroying a pool while a buffer
 //! allocated from it is still alive.
 
+/// Every write a shader or a copy can make: what a barrier's source side
+/// names when the producer is "whatever ran before".
+pub const ALL_WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_WRITE.as_raw()
+        | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+);
+
+/// Every read: what a barrier's destination side names when the consumer is
+/// "whatever comes next".
+pub const ALL_READS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_READ.as_raw()
+        | vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        | vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+        | vk::AccessFlags2::UNIFORM_READ.as_raw()
+        | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw()
+        | vk::AccessFlags2::TRANSFER_READ.as_raw()
+        | vk::AccessFlags2::MEMORY_READ.as_raw(),
+);
+
+/// How many bytes of push constants Vulkan guarantees, which is the ceiling
+/// a root signature's inline constants are checked against before a layout is
+/// made that the driver would reject.
+pub const PUSH_CONSTANT_BYTES: u32 = 128;
+
+mod indirect;
+mod owned;
 mod record;
 mod render;
 mod transfer;
 
+pub use indirect::{MultiDraw, MultiDrawIndexed};
+pub use owned::Ring;
 pub use record::{Barrier, CommandBuffer, Pool, whole};
 pub use render::{attachment, render_area};
 pub use transfer::{buffer_image_copy, whole_image};
@@ -79,6 +111,49 @@ impl Device {
         // during this call.
         unsafe { self.device().queue_submit(self.queue(), &[submit], fence) }
             .map_err(|e| format!("vkQueueSubmit: {e}"))
+    }
+
+    /// Submits `buffers` in order, waiting on and signalling timeline
+    /// values.
+    ///
+    /// This is `Ring::submit`'s work, and a console title's
+    /// `ExecuteCommandLists` with several lists: one submission, one
+    /// semaphore signal after all of them.
+    pub fn submit_timeline_many(
+        &self,
+        buffers: &[vk::CommandBuffer],
+        timeline: &crate::sync::Timeline,
+        wait_value: Option<u64>,
+        signal_value: u64,
+    ) -> Result<(), String> {
+        if buffers.is_empty() {
+            return Err("a submission needs at least one command buffer".to_owned());
+        }
+        let semaphores = [timeline.handle()];
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let mut wait_semaphores: &[vk::Semaphore] = &[];
+        let mut wait_stages: &[vk::PipelineStageFlags] = &[];
+        if wait_value.is_some() {
+            wait_semaphores = &semaphores;
+            wait_stages = &stages;
+        }
+        let values: Vec<u64> = match wait_value {
+            Some(wait) => vec![wait, signal_value],
+            None => vec![signal_value],
+        };
+        let timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&values[..values.len() - 1])
+            .signal_semaphore_values(&values[values.len() - 1..]);
+        let mut submit = vk::SubmitInfo::default()
+            .wait_semaphores(wait_semaphores)
+            .wait_dst_stage_mask(wait_stages)
+            .command_buffers(buffers)
+            .signal_semaphores(&semaphores);
+        submit.p_next = std::ptr::from_ref(&timeline_info).cast::<std::ffi::c_void>();
+        // SAFETY: every buffer was recorded before it got here, `values` is a
+        // local that outlives the call, and the queue is this device's.
+        unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
+            .map_err(|e| format!("vkQueueSubmit (timeline, {} buffers): {e}", buffers.len()))
     }
 
     /// Submits one buffer, waiting on and signalling timeline values.

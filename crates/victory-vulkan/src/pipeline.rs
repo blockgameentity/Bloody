@@ -92,6 +92,59 @@ impl Layout {
         })
     }
 
+    /// A layout from a translated root signature
+    /// ([`crate::signature::Signature::lower`]): the bindings a title's
+    /// parameters became, and the push-constant range its inline blocks
+    /// asked for.
+    ///
+    /// This is where the translation stops being a description and becomes
+    /// the object a pipeline is created against, which is the whole point of
+    /// lowering a signature at all: the numbers a title wrote end up in a
+    /// `VkDescriptorSetLayout`, with its inline constants as the push
+    /// constant range.
+    pub fn from_signature(device: &Device, lowered: &crate::signature::Lowered) -> Result<Layout, String> {
+        let mut set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&lowered.bindings);
+        // The heap form indexes a runtime-sized array, which is only legal
+        // with this flag; the direct form has no array and is unaffected.
+        if matches!(lowered.shape, crate::signature::Shape::Heap { .. }) {
+            set_info = set_info.flags(
+                vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+                    | vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
+            );
+        }
+        // SAFETY: the create info borrows `lowered.bindings`, which outlives
+        // the call, and the device is live.
+        let set = unsafe { device.device().create_descriptor_set_layout(&set_info, None) }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout (signature): {e}"))?;
+        let sets = vec![set];
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::ALL)
+            .offset(0)
+            .size(lowered.push_constants)];
+        let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
+        if lowered.push_constants > 0 {
+            // Vulkan refuses a `size` of zero, so an empty range is omitted
+            // rather than declared — which is also what a signature with no
+            // inline blocks means.
+            info = info.push_constant_ranges(&ranges);
+        }
+        // SAFETY: the set layout was created above and lives until this
+        // layout's `Drop`; `ranges` outlives the call.
+        let layout = match unsafe { device.device().create_pipeline_layout(&info, None) } {
+            Ok(layout) => layout,
+            Err(e) => {
+                // SAFETY: created above and owned here.
+                unsafe { device.device().destroy_descriptor_set_layout(set, None) };
+                return Err(format!("vkCreatePipelineLayout (signature): {e}"));
+            }
+        };
+        Ok(Layout {
+            device: device.device().clone(),
+            layout,
+            sets,
+        })
+    }
+
     /// The handle a pipeline is created against.
     pub fn handle(&self) -> vk::PipelineLayout {
         self.layout
@@ -272,6 +325,82 @@ pub struct Graphics {
     pub topology: Option<vk::PrimitiveTopology>,
     /// The depth comparison, `None` when the target has no depth attachment.
     pub depth: Option<vk::CompareOp>,
+    /// How the first colour target blends, already translated from the
+    /// console's numbering ([`crate::translate::blends`]). `None` writes the
+    /// target opaquely, which is what a title's default state block says.
+    pub blend: Option<Blend>,
+    /// Which faces the rasterizer drops, from the console's cull mode
+    /// ([`crate::translate::cull`]).
+    pub cull: Cull,
+}
+
+/// The console's cull mode, in Vulkan's terms.
+///
+/// D3D12's numbering: 1 none, 2 front, 3 back. The default here is "none",
+/// which draws both faces — a pipeline that culled faces the title wanted
+/// would lose geometry the title drew, which is the more visible failure of
+/// the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cull {
+    /// Both faces are drawn.
+    #[default]
+    None,
+    /// Front faces are dropped.
+    Front,
+    /// Back faces are dropped.
+    Back,
+}
+
+impl Cull {
+    /// The Vulkan flags.
+    ///
+    /// Vulkan culls the face named, so the console's `FRONT` culls Vulkan's
+    /// front and vice versa — the two enumerations name the same face, and
+    /// the flag means the same thing, which is why this is a straight
+    /// mapping and not a swap.
+    pub fn to_vulkan(self) -> vk::CullModeFlags {
+        match self {
+            Cull::None => vk::CullModeFlags::NONE,
+            Cull::Front => vk::CullModeFlags::FRONT,
+            Cull::Back => vk::CullModeFlags::BACK,
+        }
+    }
+}
+
+/// One colour target's blend, in Vulkan's terms.
+///
+/// The console's description is four numbers; this is what they mean, which
+/// is why it is built by [`crate::translate`] rather than here: a pipeline
+/// created from a title's state block should carry the translated state, not
+/// the numbers it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blend {
+    /// The source factor of the colour and the alpha channel.
+    pub src: vk::BlendFactor,
+    /// The destination factor of both.
+    pub dst: vk::BlendFactor,
+    /// How the two are combined.
+    pub op: vk::BlendOp,
+}
+
+impl Blend {
+    /// The attachment state this describes: colour and alpha the same, which
+    /// is what the console's own default does and what a title that does not
+    /// name separate alpha factors means.
+    pub fn attachment(&self) -> vk::PipelineColorBlendAttachmentState {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(self.src)
+            .dst_color_blend_factor(self.dst)
+            .color_blend_op(self.op)
+            .src_alpha_blend_factor(self.src)
+            .dst_alpha_blend_factor(self.dst)
+            .alpha_blend_op(self.op)
+            // Every channel is written: a title's mask is a separate field,
+            // and a pipeline that dropped channels would be a silently wrong
+            // image rather than a visible one.
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }
 }
 
 impl Graphics {
@@ -322,6 +451,9 @@ impl Pipeline {
     /// Created outside any render pass, so the formats are declared here and
     /// a mismatch with the attachments of a rendering pass is a validation
     /// error rather than a silently wrong frame.
+    ///
+    /// `cache` is the run's pipeline cache ([`crate::cache::Cache`]); pass
+    /// `vk::PipelineCache::null()` for a run that wants none.
     pub fn graphics(
         device: &Device,
         layout: &Layout,
@@ -329,6 +461,7 @@ impl Pipeline {
         color: &[vk::Format],
         depth: Option<vk::Format>,
         state: Graphics,
+        cache: vk::PipelineCache,
     ) -> Result<Pipeline, String> {
         if stages.is_empty() {
             return Err("a graphics pipeline needs a stage".to_owned());
@@ -345,19 +478,27 @@ impl Pipeline {
             .scissor_count(1);
         let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        // Culling is the console's: a title that culls back faces gets the
+        // same winding rule it was compiled for, and one that culls nothing
+        // (the default here) draws every triangle.
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
+            .cull_mode(state.cull.to_vulkan())
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth_stencil = state.depth_stencil();
+        // The first target carries the translated blend, and any further
+        // target writes opaquely: a console state block describes one blend,
+        // and inventing one for a second target would be a guess.
         let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
             .iter()
-            .map(|_| {
-                vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .enumerate()
+            .map(|(index, _)| match state.blend {
+                Some(blend) if index == 0 => blend.attachment(),
+                _ => vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
             })
             .collect();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
@@ -387,7 +528,7 @@ impl Pipeline {
         let created = unsafe {
             device
                 .device()
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(cache, &[info], None)
         };
         match created {
             Ok(pipelines) => match pipelines.first() {
@@ -405,10 +546,16 @@ impl Pipeline {
     }
 
     /// A compute pipeline from one module.
+    ///
+    /// `cache` is the run's pipeline cache ([`crate::cache::Cache`]): the
+    /// driver's compiled code outlives the process through it, so a title's
+    /// tens of thousands of pipelines cost their first run once. Pass
+    /// `vk::PipelineCache::null()` for a run that wants none.
     pub fn compute(
         device: &Device,
         layout: &Layout,
         module: &ShaderModule,
+        cache: vk::PipelineCache,
     ) -> Result<Pipeline, String> {
         let stage = Stage {
             stage: vk::ShaderStageFlags::COMPUTE,
@@ -422,7 +569,7 @@ impl Pipeline {
         let created = unsafe {
             device
                 .device()
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_compute_pipelines(cache, &[info], None)
         };
         match created {
             Ok(pipelines) => match pipelines.first() {
@@ -511,6 +658,7 @@ mod tests {
         let tested = Graphics {
             topology: Some(vk::PrimitiveTopology::TRIANGLE_STRIP),
             depth: Some(vk::CompareOp::GREATER_OR_EQUAL),
+            ..Graphics::default()
         };
         assert_eq!(tested.topology(), vk::PrimitiveTopology::TRIANGLE_STRIP);
         let depth = tested.depth_stencil();
@@ -519,6 +667,71 @@ mod tests {
         assert_eq!(depth.depth_compare_op, vk::CompareOp::GREATER_OR_EQUAL);
         assert_eq!(depth.min_depth_bounds, 0.0);
         assert_eq!(depth.max_depth_bounds, 1.0);
+    }
+
+    /// A translated signature becomes a set layout with the bindings its
+    /// parameters named, and its inline constants become the push-constant
+    /// range — checked here without a device, because the numbers are the
+    /// whole of what a caller can get wrong.
+    #[test]
+    fn a_signature_lowers_to_the_layout_a_pipeline_takes() {
+        use crate::signature::{Parameter, Shape, Signature};
+
+        let direct = Signature::new(vec![
+            Parameter::Constant {
+                entry: 0,
+                offset: 0,
+                size: 256,
+            },
+            Parameter::Buffer {
+                entry: 1,
+                offset: 0,
+                size: 4096,
+            },
+            Parameter::Constants { dwords: 4 },
+        ])
+        .lower(false)
+        .expect("a direct signature");
+        assert!(matches!(direct.shape, Shape::Direct { bindings: 2 }));
+        assert_eq!(direct.bindings.len(), 2);
+        assert_eq!(direct.push_constants, 16);
+
+        let heap = Signature::new(vec![
+            Parameter::Constant {
+                entry: 0,
+                offset: 0,
+                size: 256,
+            },
+            Parameter::Sampled {
+                entry: 2,
+                sampler: Some(3),
+            },
+        ])
+        .lower(true)
+        .expect("a heap signature");
+        assert!(matches!(heap.shape, Shape::Heap { parameters: 2 }));
+        assert_eq!(heap.bindings.len(), 1, "one array, not one binding per parameter");
+        assert_eq!(heap.push_constants, 0, "no inline block, so no range");
+    }
+
+    /// An opaque target is one with blending off, and a blending one carries
+    /// the factors and the operation the console's numbers translated to.
+    #[test]
+    fn a_targets_blend_is_the_translated_state() {
+        let blend = super::Blend {
+            src: super::super::translate::blend_factor(5).unwrap(),
+            dst: super::super::translate::blend_factor(6).unwrap(),
+            op: super::super::translate::blend_op(1).unwrap(),
+        };
+        let attachment = blend.attachment();
+        assert_eq!(attachment.blend_enable, vk::TRUE);
+        assert_eq!(attachment.src_color_blend_factor, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(
+            attachment.dst_color_blend_factor,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+        );
+        assert_eq!(attachment.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(attachment.color_write_mask, vk::ColorComponentFlags::RGBA);
     }
 
     /// The stage name is the one the emitter gives its entry point; a

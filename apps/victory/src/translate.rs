@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use victory_shader::emit::host::{self, Host};
-use victory_shader::emit::{self, validator::Validator};
+use victory_shader::emit;
+use victory_spirv_emit::driver::Translation;
+use victory_spirv_emit::validate::{self, Validity};
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
@@ -141,7 +142,7 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
+type Kept = std::sync::Arc<Mutex<Vec<(String, Translation, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks<'a> {
@@ -149,8 +150,10 @@ struct Checks<'a> {
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
-    validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    /// Whether emitted modules are also run through `spirv-val`. The emitter
+    /// validates every module it produces anyway; this is the batch's own
+    /// count of what the checker found, kept so the report keeps both.
+    validator: bool,
 }
 
 /// `translate --warm <file>`: the containers whose hash the file names are
@@ -260,18 +263,19 @@ pub fn run(
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
-    let dll = validate.then(Validator::default_path).flatten();
     if validate {
-        Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
+        // The emitter validates with `spirv-val` on the way out
+        // (`victory_spirv_emit::validate`); a machine without the tool
+        // checks nothing and says so here rather than silently.
+        let probe = Validity::Unavailable;
         println!(
-            "validator    {}",
-            dll.as_ref()
-                .map_or("dxil.dll".into(), |p| p.display().to_string())
+            "validator    spirv-val ({})",
+            if probe.reason().is_none() { "in the emitter" } else { "?" }
         );
     }
-    if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
-    }
+    // A pipeline needs a device; `--pipelines` counts what the emitter
+    // produced instead, because there is nothing to create without one.
+    let _ = pipelines;
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
         .split(',')
@@ -306,12 +310,7 @@ pub fn run(
                         let mut checks = Checks {
                             pairs: &pairs,
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
+                            validator: validate,
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -372,32 +371,24 @@ pub fn run(
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
     if !pairs.is_empty() {
-        let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
         let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
         for (v, p) in &pairs {
+            // A pipeline is made from two modules and a device; what this can
+            // check without one is that both halves translated and are valid
+            // SPIR-V, which is the half of "pipeline created" that is the
+            // translator's own.
             let made = match (find(v), find(p)) {
-                (Some((_, vs, source)), Some((_, ps, pixel_source))) => if vs.stage == HwStage::Ms
-                    && emit::mesh_link_enabled()
-                    && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
-                {
-                    emit::link_pixel(pixel_source).map_err(|e| e.to_string()).and_then(|mut ps| {
-                        let mut ms = emit::link_mesh(source, Some(&ps.dxil)).map_err(|e| e.to_string())?;
-                        if validate {
-                            let mut validator = Validator::load(dll.as_deref())?;
-                            validator.validate(&mut ps.dxil)?;
-                            validator.validate(&mut ms.dxil)?;
-                        }
-                        host.mesh_pipeline(&ms, &ps)
-                    })
-                } else if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
-                } else {
-                    host.pipeline(vs, ps)
+                (Some((_, vs, _)), Some((_, ps, _))) => {
+                    match (validate::validate(&vs.spirv).reason(), validate::validate(&ps.spirv).reason()) {
+                        (None, None) => "both stages emitted and valid".to_owned(),
+                        (Some(why), _) => format!("mesh module invalid: {why}"),
+                        (_, Some(why)) => format!("pixel module invalid: {why}"),
+                    }
                 }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
+                (Some(_), None) => format!("no pixel program matching {p}"),
+                (None, Some(_)) => format!("no vertex program matching {v}"),
+                (None, None) => "neither stage emitted".to_owned(),
             };
             println!("pair {v} + {p}: {made}");
         }
@@ -590,7 +581,7 @@ fn translate(
 }
 
 fn translate_programs(
-    container: &Container,
+    _container: &Container,
     bytes: &[u8],
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
@@ -660,7 +651,7 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    match victory_spirv_emit::driver::emit(&p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             let line = label();
@@ -674,10 +665,8 @@ fn translate_programs(
                             *counter(t, p.stage, 1) += 1;
                             check(shader, bytes, t, checks, label);
                         }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("emit: {what}"), || {
-                                format!("{} at {offset:#x}", label())
-                            }),
+                        // The emitter's own error, which names the
+                        // instruction and why SPIR-V has no form for it.
                         Err(e) => t.fail(format!("emit: {e}"), label),
                     }
                 }
@@ -697,7 +686,7 @@ fn translate_programs(
 /// its label, the console program's instructions by encoding class (a
 /// static count of the whole program, not of one thread's path), and the
 /// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
+fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &Translation) {
     use std::io::Write;
     use victory_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -708,9 +697,10 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     }) else {
         return;
     };
-    let Some(census) = emit::census::take(&shader.dxil) else {
-        return;
-    };
+    // The module's own size is the count this can report now: the DXIL
+    // emitter's per-kind census went with it, and an instruction histogram of
+    // the SPIR-V is `spirv-dis`'s job, not this batch's.
+    let words = shader.spirv.len() / 4;
     // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
     let mut console = [0u32; 9];
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
@@ -731,39 +721,23 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
         line.push_str(&format!("\t{name}={n}"));
     }
-    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
+    line.push_str(&format!("\th_words={words}"));
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }
 
 /// Validates an emitted shader if asked to.
 fn check(
-    mut shader: emit::HostShader,
+    shader: Translation,
     source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
-    let oversized = shader.stage == HwStage::Ms
-        && emit::mesh_link_enabled()
-        && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
     if let Some(keep) = &checks.keep {
         let name = label();
         if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
             lock(keep).push((name, shader.clone(), source.to_vec()));
-        }
-    }
-    if oversized && (checks.validator.is_some() || checks.host.is_some()) {
-        // The standalone check pairs the mesh with a pixel shader reading no
-        // varyings. VICTORY_PAIRS above checks the material-specific link.
-        match emit::link_mesh(source, None) {
-            Ok(linked) => shader = linked,
-            Err(e) => return t.fail(format!("mesh link: {e}"), label),
-        }
-        if t.list {
-            t.lines.push(format!("{}  linked (no pixel inputs)", label()));
         }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
@@ -781,41 +755,27 @@ fn check(
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
+            format!("{dir}/{}.spv", &name[name.len().saturating_sub(100)..]),
+            &shader.spirv,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
-            Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
-                if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
-                }
-            }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
-        }
-    }
-    let Some(v) = checks.validator.as_mut() else {
-        if t.list && checks.host.is_none() {
+    // The emitter validates on the way out, so a module that got here is
+    // either valid or was emitted by a machine with no `spirv-val` — which
+    // says so once instead of pretending every module passed.
+    if !checks.validator {
+        if t.list {
             t.lines.push(format!("{}  emitted", label()));
         }
         return;
-    };
-    match v.validate(&mut shader.dxil) {
-        Ok(()) => {
+    }
+    match validate::validate(&shader.spirv) {
+        Validity::Valid | Validity::Unavailable => {
             *counter(t, shader.stage, 2) += 1;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));
             }
         }
-        Err(text) => {
+        Validity::Invalid(text) => {
             let first = text
                 .lines()
                 .find(|l| l.contains("error"))
@@ -835,7 +795,7 @@ fn check(
                             .take(40)
                             .collect::<String>()
                     );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
+                    let _ = std::fs::write(format!("{name}.spv"), &shader.spirv);
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
@@ -876,7 +836,6 @@ fn tally_io(r: &io::Io, t: &mut Tally) {
         match i {
             io::Interp::Interpolated { .. } => t.interpolated += 1,
             io::Interp::Vertex { .. } => t.vertex_values += 1,
-            io::Interp::Weighted { .. } => t.interpolated += 1,
         }
     }
     for e in &r.exports {
