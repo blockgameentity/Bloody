@@ -243,11 +243,27 @@
           shellHook = shellHookFor pkgs;
         };
 
+      # What a Windows *check* needs beyond the Linux build tools: `llvm-lib`
+      # and `llvm-rc` from `lld`/`llvm`, which `cc-rs` looks for by name when
+      # a dependency has a C build script (blake3's does), and the MSVC
+      # headers and import libraries that `cargo-xwin` downloads and points
+      # `cc` at. Without `llvm-lib` the very first crate with a C build script
+      # fails, which is why this shell had never run.
       windowsCrossShellFor =
         pkgs:
         pkgs.mkShell {
-          packages = [ (toolchain pkgs) ] ++ buildTools pkgs ++ cargoXwin pkgs;
+          packages = [ (toolchain pkgs) ] ++ buildTools pkgs ++ cargoXwin pkgs
+            ++ [
+              pkgs.llvm
+              pkgs.lld
+              pkgs.clang
+            ];
           CARGO_BUILD_TARGET = "x86_64-pc-windows-msvc";
+          # `cargo-xwin` sets these itself when it runs the compiler; setting
+          # them here keeps `cargo check` (without the `xwin` subcommand)
+          # working too, which is what a test run under Wine would need.
+          CC_x86_64_pc_windows_msvc = "clang-cl";
+          AR_x86_64_pc_windows_msvc = "llvm-lib";
           shellHook = ''
             echo "VIctory Windows cross-check shell: target x86_64-pc-windows-msvc installed by rust-overlay"
             ${
