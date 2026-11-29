@@ -71,7 +71,9 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpudetile;
-#[cfg(windows)]
+// Not gated: this is bookkeeping about which round of the heaps' records a
+// submission needs — two atomics and a thread-local — and it does not call
+// the host at all. It was gated because its neighbours were.
 mod heap_marks;
 // The real host layer on Windows; anywhere else a stub that reports "no host
 // device", so the portable half of this crate compiles and its tests run.

@@ -305,7 +305,8 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
 }
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
-#[cfg(windows)]
+// Not gated: one environment variable. The heap sync itself is a host-D3D12
+// concern, but the *switch* is read from code that is portable.
 fn sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
@@ -320,7 +321,9 @@ fn sync_on() -> bool {
 /// are the host heap's descriptors, which the card reads: it has to be done
 /// before the lists go to the queue, and nothing of the preparing looks at
 /// them (what a draw reads through a table it made itself, when recorded).
-#[cfg(windows)]
+// Not gated: this reads two environment variables. It was gated with the rest
+// of the heap-sync machinery, and the switch it reads is meaningful on any
+// backend (a backend without host descriptor heaps simply never asks).
 fn sync_aside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
@@ -341,8 +344,11 @@ fn sync_early() -> Option<std::time::Duration> {
 }
 
 /// The thread's work: rounds asked for, rounds done.
-#[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+// Not gated: a counter pair and a condvar. It is what `heap_marks` reads to
+// decide which round a submission needs, and that bookkeeping is portable even
+// where the round itself does no work.
+static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -467,7 +473,8 @@ pub(crate) fn round_after_now() -> u64 {
 
 /// The number of the first round that begins after this call, not asked for
 /// ([`begin_sync_heaps_after`] asks for it if nobody did).
-#[cfg(windows)]
+// Not gated: a lock, two counters and an increment. Which round of the heap
+// sync a submission needs is bookkeeping about the title's own records.
 pub(crate) fn round_mark() -> u64 {
     if !sync_aside() {
         return 0;
