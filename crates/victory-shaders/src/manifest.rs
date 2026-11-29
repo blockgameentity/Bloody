@@ -56,6 +56,40 @@ impl Progress {
         bar.extend(std::iter::repeat_n('.', width - filled));
         bar
     }
+
+    /// The whole line a terminal draws, without a newline: a bar, the count
+    /// and the three outcomes a person waiting wants named.
+    ///
+    /// Done first because it is the number that moves; the outcomes are what
+    /// tells someone the run is *translating* rather than only walking.
+    pub fn line(&self) -> String {
+        format!(
+            "[{}] {:>8}/{:<8} translated {} cached {} refused {}",
+            self.bar(LINE_BAR_CELLS),
+            thousands(self.done),
+            thousands(self.considered),
+            thousands(self.translated),
+            thousands(self.cached),
+            thousands(self.refused),
+        )
+    }
+}
+
+/// How wide the bar in [`Progress::line`] is: it fits an 80-column terminal
+/// beside the counts.
+pub const LINE_BAR_CELLS: usize = 24;
+
+/// `n` with a comma between thousands, so a six-digit count is readable.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What a run did.
@@ -543,6 +577,66 @@ mod tests {
         let b = Identity::of(&path).expect("identity");
         assert_ne!(a, b);
         assert!(Identity::of(&dir.path().join("missing")).is_none());
+    }
+
+    /// A bar drawn from the counters must agree with the counters: a full run
+    /// is a full bar, a run that found nothing is finished rather than empty,
+    /// and a bar never claims more than it has.
+    #[test]
+    fn a_progress_bar_follows_the_counters_it_is_drawn_from() {
+        // Nothing found is nothing left to do, so the bar is full rather than
+        // empty: a first boot with no files shows "done", not a stuck start.
+        let empty = Progress::default();
+        assert_eq!(empty.fraction(), 1.0, "a walk that found nothing is done");
+        assert_eq!(empty.bar(4), "####");
+
+        let none = Progress {
+            considered: 10,
+            ..Progress::default()
+        };
+        assert_eq!(none.fraction(), 0.0);
+        assert_eq!(none.bar(4), "....");
+
+        let half = Progress {
+            considered: 10,
+            done: 5,
+            translated: 4,
+            refused: 1,
+            cached: 0,
+        };
+        assert_eq!(half.bar(4), "##..");
+        assert!(half.line().contains("5"), "the decided count is in the line");
+        assert!(half.line().contains("translated 4"));
+
+        let all = Progress {
+            considered: 10,
+            done: 10,
+            cached: 10,
+            ..Progress::default()
+        };
+        assert_eq!(all.fraction(), 1.0);
+        assert_eq!(all.bar(4), "####");
+
+        // A run cannot show more than it was asked to do, whatever the
+        // counters say: the clamp is what keeps a bar from overflowing.
+        let over = Progress {
+            considered: 2,
+            done: 9,
+            ..Progress::default()
+        };
+        assert_eq!(over.fraction(), 1.0);
+        assert_eq!(over.bar(4), "####");
+    }
+
+    /// A six-digit count is what a first boot actually shows, and `412880` is
+    /// not a number a person reads off a bar.
+    #[test]
+    fn thousands_are_separated_in_the_line() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(412_880), "412,880");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 
     #[test]

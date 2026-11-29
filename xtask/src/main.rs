@@ -103,8 +103,24 @@ fn main() -> Result<()> {
                 std::sync::Arc::new(victory_shaders::Emitter::new()),
             );
             run.jobs = jobs.unwrap_or(0);
+            // A first pre-compile of a title is minutes long, so when someone
+            // is watching a terminal it says where it is while it runs: one
+            // line, rewritten in place. Not a terminal (CI, a pipe, a caller
+            // reading the summary) gets no bar at all, so no log grows one.
+            let watching = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            if watching {
+                run.report = Some(Box::new(|progress| {
+                    eprint!("\r{}", progress.line());
+                }));
+            }
             let started = std::time::Instant::now();
-            let stats = run.run()?;
+            let stats = run.run();
+            if watching && stats.is_ok() {
+                // The bar is not a result: end it so the summary starts on a
+                // line of its own.
+                eprintln!();
+            }
+            let stats = stats?;
             println!(
                 "shaders: {} files, {} cached, {} translated, {} refused",
                 stats.considered, stats.cached, stats.translated, stats.refused

@@ -32,7 +32,7 @@ pub mod vulkan;
 mod walk;
 
 pub use emitter::Emitter;
-pub use manifest::{Entry, Identity, Key, Manifest, Outcome, Stats};
+pub use manifest::{Entry, Identity, Key, Manifest, Outcome, Progress, Stats};
 pub use store::Store;
 pub use vulkan::Shaders;
 pub use walk::{Precompile, Translator, modules, roots};
