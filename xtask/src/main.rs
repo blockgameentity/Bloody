@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod keys;
 mod policy;
 
 use std::path::{Path, PathBuf};
@@ -7,6 +8,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+
+
 
 #[derive(Parser)]
 #[command(name = "xtask")]
@@ -26,12 +29,157 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Pre-compile every shader under the given paths (or the configured
+    /// roots) into the shader cache, and report what it cost.
+    ///
+    /// The number to read is `cached` against `files`: a second run over an
+    /// unchanged title opens no file, which is the whole point of the
+    /// manifest. `--cold` throws the manifest away first, which is the only
+    /// way to force a full pass.
+    Shaders {
+        /// Paths to walk. Default: the configured game directory and test
+        /// titles.
+        paths: Vec<PathBuf>,
+        /// Forget the manifest first, so every file is read again.
+        #[arg(long)]
+        cold: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Exit non-zero if any container was refused. This is the CI shape:
+        /// "0 refusals" is enforced, not reported.
+        #[arg(long)]
+        strict: bool,
+        /// Write the run's report as JSON here.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// A controller game on a keyboard: the binding file, and the signatures a
+    /// patch needs.
+    Keys {
+        #[command(subcommand)]
+        action: keys::Action,
+    },
+    /// Print the tuning this machine is allowed to use, and the portable
+    /// answer for every other machine. Never edits anything: `RUSTFLAGS` for
+    /// `-C target-cpu` cannot be conditional in Cargo.toml, so the tuned build
+    /// is an explicit choice with the number that justifies it.
+    Tune,
 }
 
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Shaders {
+            paths,
+            cold,
+            jobs,
+            strict,
+            report,
+        } => {
+            let cfg = victory_core::Config::load()?;
+            let roots = if paths.is_empty() {
+                victory_shaders::roots(&cfg)
+            } else {
+                paths
+            };
+            anyhow::ensure!(
+                !roots.is_empty(),
+                "no paths to walk: pass some, or configure a game directory"
+            );
+            // One function decides the directory, so a run and a pre-compile
+            // cannot disagree about where the store is.
+            let cache_dir = victory_shaders::cache_dir(&cfg)?;
+            let manifest = victory_shaders::manifest_path(&cfg)?;
+            if cold {
+                let _ = std::fs::remove_file(&manifest);
+            }
+            let cache = victory_pipeline::Cache::open(&cache_dir)?;
+            let mut run = victory_shaders::Precompile::new(
+                roots.clone(),
+                cache,
+                manifest,
+                std::sync::Arc::new(victory_shaders::Emitter::new()),
+            );
+            run.jobs = jobs.unwrap_or(0);
+            let started = std::time::Instant::now();
+            let stats = run.run()?;
+            println!(
+                "shaders: {} files, {} cached, {} translated, {} refused",
+                stats.considered, stats.cached, stats.translated, stats.refused
+            );
+            println!(
+                "  {} cache entries, {} bytes read, {:.2}% of files needed no work, {:.2}s",
+                stats.entries,
+                stats.read_bytes,
+                stats.hit_rate(),
+                started.elapsed().as_secs_f64()
+            );
+            println!("  cache: {}", cache_dir.display());
+            if let Some(path) = report {
+                let manifest = victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
+                let refused: Vec<_> = manifest
+                    .files
+                    .iter()
+                    .filter_map(|(path, entry)| match &entry.outcome {
+                        victory_shaders::Outcome::Refused { reason } => Some(serde_json::json!({
+                            "path": path.display().to_string(),
+                            "reason": reason,
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                let out = serde_json::json!({
+                    "considered": stats.considered,
+                    "cached": stats.cached,
+                    "translated": stats.translated,
+                    "refused": stats.refused,
+                    "read_bytes": stats.read_bytes,
+                    "hit_rate": stats.hit_rate(),
+                    "refusals": refused,
+                });
+                std::fs::write(&path, serde_json::to_vec_pretty(&out)?)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                println!("  report: {}", path.display());
+            }
+            // The enforcement. A refusal is a shader this build cannot translate,
+            // which is a bug rather than a statistic, so `--strict` is what CI
+            // runs and a single refusal fails the job with its reason in the log.
+            anyhow::ensure!(
+                !strict || stats.refused == 0,
+                "{} shader container(s) refused; see the warnings above (or --report)",
+                stats.refused
+            );
+            Ok(())
+        }
+        Cmd::Keys { action } => keys::run(action),
+
+        Cmd::Tune => {
+            let known = victory_core::tune::cpu();
+            println!("cpu: {known}");
+            match victory_core::tune::rustflags() {
+                Some(flags) => {
+                    println!("tuned build: RUSTFLAGS=\"{flags}\"");
+                    println!("  a build made with it runs on this part only; never ship it");
+                }
+                None => {
+                    println!("tuned build: none (unrecognised CPU, so the portable build is the only one)");
+                }
+            }
+            match victory_core::tune::preferred_cpus() {
+                Some(cpus) => println!("p-core preference: {:?} (title threads only)", cpus),
+                None => println!("p-core preference: none (no hybrid split reported)"),
+            }
+            match victory_core::tune::cores() {
+                Some(cores) => {
+                    let p = cores.iter().filter(|c| format!("{:?}", c.kind) == "Performance").count();
+                    println!("cores: {} total, {} performance", cores.len(), p);
+                }
+                None => println!("cores: the host does not report a hybrid split"),
+            }
+            Ok(())
+        }
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
