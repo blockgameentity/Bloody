@@ -1,3 +1,4 @@
+#![cfg(windows)]
 //! Our implementation of the Xbox system API surface.
 //!
 //! A title imports from three kinds of DLLs, and each gets its own policy:
@@ -8,12 +9,28 @@
 //! | console-only system APIs | `xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll` | implemented here, in [`modules`] |
 //! | anything else | | an unimplemented-import stub from the loader |
 //!
-//! Resolution order for every import: an implementation in [`modules`],
-//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//! Resolution order for every import: an implementation in [`modules`], then
+//! the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//!
+//! # Why the whole crate is `cfg(windows)`
+//!
+//! An implementation of the *console's* API is not an implementation of the
+//! host's: every one of these modules ends in a `windows-sys` call, because the
+//! console's API is the Windows one with console behaviour where the two
+//! differ. On Linux the same surface is built from `victory-linux` — its
+//! region table, its fault dispatch, its mapping — and that crate is where a
+//! non-Windows host's platform lives.
+//!
+//! What is portable stays portable and does not depend on this crate: the
+//! shader path (`victory-shaders`, `victory-shader`, `victory-spirv`), the
+//! graphics API (`victory-vulkan`), the image (`victory-pe`), the containers
+//! (`victory-formats`), and the pre-compiler's CLI (`xtask`). A title's shaders
+//! are translated to SPIR-V and drawn through Vulkan on both hosts, so the
+//! graphics stack is never behind this gate.
 
 mod host;
 mod image_watch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
@@ -24,20 +41,16 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
-/// The title's acceleration-structure builder, watched for sizes answered
-/// at its call (`VICTORY_BVH_SIZE_ANSWER`).
-#[cfg(windows)]
+/// The title's acceleration-structure builder, watched for sizes answered at
+/// its call (`VICTORY_BVH_SIZE_ANSWER`).
 pub use victory_gpu::dxr;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
-#[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
-#[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 pub use victory_gpu::replay;
 
-#[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
