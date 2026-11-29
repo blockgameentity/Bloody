@@ -1,4 +1,11 @@
-# VIctory on NVIDIA
+# Bloody
+Fork of VIctory-NVIDIA. Here is a short list of what I've done:
+- test harness that tests many scenarios in parallel, and runs through a performance loop to fix and optimize. this is the main way I've gotten so far, i use my own harness for the perf loop plugin.
+- vulkan, cross-platform (gets tested on linux only atm)
+- switching deps out for fast cargo crates instead of handrolling FFI code and using slow crates.
+- shader pre-compiler optimizations
+- keyboard remapper that swaps controller textures out with keyboard textures (yet to have tested)
+- and much much more to come! such as you know... making this readme more beautiful and not just me writing notes :P
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
