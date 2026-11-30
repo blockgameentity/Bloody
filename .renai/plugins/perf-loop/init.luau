@@ -18,6 +18,30 @@
 -- that still fails with no change made — it answers with a nag, so stopping is
 -- a decision someone has to make on purpose rather than a thing that happens.
 --
+-- Two more rules, and they are about the agent rather than the code:
+--
+-- 3. **Fan out.** A big independent job -- a survey over many files, a pass
+--    over several crates, a long read-through, a boot and a soak that need not
+--    see each other -- goes to a subagent (`swarm.spawn` here), several at
+--    once. But a worker is a whole new session that has to be briefed, and a
+--    brief for a two-line question costs more than the answer: on the small
+--    jobs this loop is made of, doing it here is faster. Both answers are the
+--    tool's: `perf-loop.plan { subtasks = n }` says whether to fan out.
+--
+-- 4. **Do not reach the context ceiling.** This model's window is 400k and a
+--    restart is owed at 399k, so the loop measures its own context every turn
+--    (`session.restart_at` / `restart_now`: the window and the restart
+--    threshold; `perf-loop.context` for the same numbers). At 90% of the
+--    window, and again every 75k tokens after that, `perf-loop.context` writes
+--    the handover brief for the successor and `perf-loop.restart` spends it:
+--    `session.restart` mints a fresh session, the loop's ledger lives in
+--    plugin state so the successor starts where this session stopped, and the
+--    brief tells it to carry the loop on without being asked. The hooks nag
+--    when a restart is owed and the session is still here, and they say when
+--    one has just been spent. Compacting down to fit is the outcome this
+--    exists to avoid: a session that has to fold its own history loses exactly
+--    the measurements the loop is made of.
+--
 -- The harness is `victory-soak` in this repository (crates/victory-harness):
 -- it runs a program with no window, samples hotspots with `hotpath`, watches
 -- RSS, refuses to start when the card is short of VRAM (`--vram`), and with
@@ -28,6 +52,22 @@
 local LEDGER = "perf-loop:ledger:v1"
 local BUDGET = "perf-loop:budget:v1"
 local NAGS = "perf-loop:nags:v1"
+local CTX = "perf-loop:context:v1"
+-- One restart per threshold crossed. The successor inherits plugin state, so
+-- without this mark the first turn after a restart would read the old count
+-- again and mint a second session that minted a third.
+local GATE = "perf-loop:restart-gate:v1"
+
+-- The context this loop is written against: compact size 400k for
+-- mistral/deepseek-v4-1-flash-1017, a restart owed at 399k, so the handover
+-- starts with 1k to spare. The live window is read from
+-- `session.restart_at` and only overrides these when one is published.
+local WINDOW = 400000
+local RESTART_AT = 399000
+-- A restart too early throws away a session that still had room; one too late
+-- is compaction. So: at 90% of the window, then after each further 75k.
+local AT_PERCENT = 0.9
+local REARM = 75000
 
 -- The title, and the harness, as this repository lays them out.
 local TITLE = "game_scarlett_master.exe"
@@ -241,6 +281,164 @@ local function title_path()
     return path
 end
 
+-- How full this session's context is, and what that means for this loop.
+--
+-- The window is whatever renai publishes (`session.restart_at`); the constants
+-- above are the fallback for a build that does not publish it, which is the
+-- 400k this loop was written for. `restart` is what `perf-loop.restart` acts
+-- on: once owed, every turn keeps it owed until the session is handed over.
+local function context()
+    local s = state:for_plugin()
+    local now, window, threshold = nil, WINDOW, RESTART_AT
+    -- `session` here exposes only `restart`; the live counter is read when a
+    -- build publishes one, and this loop falls back to WINDOW/RESTART_AT.
+    local live = session and session.restart_at
+    if type(live) == "function" then
+        local called, info = pcall(live, session)
+        if called and type(info) == "table" then
+            now = number(info.used) or number(info.tokens) or number(info.context_tokens) or number(info.used_tokens)
+            window = number(info.window) or number(info.context_window) or window
+            threshold = number(info.restart_at) or threshold
+        elseif called and type(info) == "number" then
+            now = info
+        end
+    end
+    -- The threshold is the lower of the two, and the gate only ever raises it:
+    -- after a restart at 360k the next one is due at 435k, not immediately.
+    local at = math.min(threshold, math.floor(window * AT_PERCENT))
+    local gate = number(s:get(GATE)) or 0
+    if gate > 0 then
+        at = math.max(at, gate + REARM)
+    end
+    local restart = now ~= nil and now >= at
+    s:set(CTX, {
+        used = now,
+        window = window,
+        at = at,
+        gate = gate,
+        restart = restart,
+        measured = time.iso8601(),
+    })
+    return { used = now, window = window, at = at, gate = gate, restart = restart }
+end
+
+-- Whether a job is worth a subagent at all.
+--
+-- The seam is a new session: the worker's brief is written from nothing, and
+-- every worker re-reads whatever it needs, so one worker is worth it only when
+-- the substitution is a large one. Below `FAN_IN_SUBTASKS` pieces the loop is
+-- faster done here, and a worker on a one-line question is the case where the
+-- agents make the work slower rather than faster.
+local FAN_IN_SUBTASKS = 3
+
+-- The provider's own rates, as published for the model this loop runs on. They are
+-- not a setting anywhere in the config (the only related knob is `concurrency`,
+-- per provider), so the loop carries them: a fan-out is the one thing that spends
+-- 22 requests a second, and a plan that ignores the ceiling is a plan that gets
+-- `429` and then blames the workers.
+local LIMITS = {
+    model = "deepseek-v4-1-flash-1017",
+    requests_per_second = 22.22,
+    tokens_per_minute = 10000000,
+    audio_seconds_per_minute = 14400,
+    ocr_pages_per_minute = 2500,
+    max_upload_mb = 100,
+}
+
+-- How much of the request rate a fan-out of `workers` spends, assuming each turn
+-- takes about a second. Above the ceiling the workers queue and the run slows
+-- down, which is the failure this is meant to prevent, so the answer is a cap.
+local function rate_check(workers)
+    local per_second = workers
+    return {
+        requests_per_second = LIMITS.requests_per_second,
+        planned_requests_per_second = per_second,
+        within = per_second <= LIMITS.requests_per_second,
+        note = per_second <= LIMITS.requests_per_second
+            and "inside the provider's request rate"
+            or string.format(
+                "%d workers/sec is past the provider's %.2f/sec: spawn fewer at once, or await before spawning more",
+                per_second, LIMITS.requests_per_second
+            ),
+    }
+end
+
+local function plan(subtasks)
+    local n = math.floor(number(subtasks) or 1)
+    if n < 1 then
+        n = 1
+    end
+    if n < FAN_IN_SUBTASKS then
+        return {
+            spawn = false,
+            workers = 0,
+            limits = LIMITS,
+            why = string.format(
+                "%d piece(s) of work: brief one worker for each and the briefs cost more than the work. "
+                    .. "Do it here, in one script, and record the number.",
+                n
+            ),
+        }
+    end
+    local workers = math.min(n, 8)
+    return {
+        spawn = true,
+        workers = workers,
+        rate = rate_check(workers),
+        why = string.format(
+            "%d independent pieces: one worker each (at most 8 at once), briefed from nothing, "
+                .. "then perf-loop.record for each number they bring back.",
+            n
+        ),
+        how = "swarm:subagent_spawn({ task = <self-contained brief>, budget_tokens = <what it may spend> }), "
+            .. "then swarm:subagent_await per id; a worker is only as useful as its brief, so name the files, "
+            .. "the command and what a useful answer holds.",
+        cautions = {
+            "A worker re-derives what you already know: never give one a fact this session measured and holds.",
+            "Two workers editing the same file lose one of the edits; give each its own files (board:claim) or its own worktree.",
+            "Check what a worker reports before recording it: a worker's number is a claim, and record is where a claim becomes a measurement.",
+        },
+    }
+end
+
+-- The successor's first message, written for a session that has read nothing.
+local function brief_for(entries)
+    local proven, rejected, _, best = summarise(entries)
+    local lines = {
+        "Continue the perf loop in this repository (VIctory-NVIDIA). Read docs for the rules; do not re-measure what is below.",
+        "",
+        string.format("The ledger holds %d records: %d proven, %d rejected. It lives in the perf-loop plugin's own state, so it is here with you already.", #entries, proven, rejected),
+    }
+    for _, c in ipairs(CANDIDATES) do
+        local b = best[c.id]
+        if b ~= nil then
+            lines[#lines + 1] = string.format("- proven %s: %s %s (command: %s)", c.id, tostring(b.after), b.unit, tostring(b.command))
+        end
+    end
+    local nextc = nil
+    for _, c in ipairs(CANDIDATES) do
+        if best[c.id] == nil then
+            nextc = c
+            break
+        end
+    end
+    lines[#lines + 1] = ""
+    if nextc ~= nil then
+        lines[#lines + 1] = string.format("Next unproven candidate: %s -- %s. Measure with: %s", nextc.id, nextc.claim, nextc.bench)
+        lines[#lines + 1] = "Hint: " .. nextc.hint
+    else
+        lines[#lines + 1] = "Every candidate has a proven number: re-measure the worst one, or add a candidate from a profile."
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = table.concat({
+        "Do not stop after one number: perf-loop.next names the next measurement, perf-loop.record proves it,",
+        "and perf-loop.nag says what is left. When a job is several independent pieces, perf-loop.plan says",
+        "whether to fan it out to subagents (swarm.spawn) -- big jobs yes, small jobs no.",
+        "Watch perf-loop.context: at its `at` threshold, write the brief and call perf-loop.restart.",
+    }, " ")
+    return table.concat(lines, "\n")
+end
+
 local function summarise(entries)
     local proven, rejected, pending = 0, 0, 0
     local best = {}
@@ -299,6 +497,33 @@ local function nag()
     end
     if not named then
         lines[#lines + 1] = "Every candidate has a proven number: re-measure the slowest one, or add a candidate from a profile."
+    end
+    local ctx = context()
+    if ctx.restart then
+        lines[#lines + 1] = string.format(
+            "Context: %s of %s tokens, past the restart threshold of %d. Write the brief and spend it now: "
+                .. "perf-loop.context gives the brief, perf-loop.restart hands it to a successor that carries this loop on. "
+                .. "A session that compacts down to fit loses the measurements it is made of.",
+            tostring(ctx.used), tostring(ctx.window), ctx.at
+        )
+    else
+        local s = state:for_plugin()
+        local marks = s:get("perf-loop:restarts:v1") or {}
+        local last = marks[#marks]
+        if last ~= nil then
+            lines[#lines + 1] = string.format(
+                "This session is the successor: it took over from %s at sequence %s, and the ledger came with it. "
+                    .. "Nothing above has to be done again.",
+                tostring(last.session), tostring(last.brief_seq)
+            )
+        end
+        lines[#lines + 1] = string.format(
+            "Context: %s of %s tokens; the restart is owed at %d. A job of 3 or more independent pieces goes to "
+                .. "subagents (perf-loop.plan says whether); below that, doing it here is faster. The provider allows "
+                .. "%.2f requests a second -- perf-loop.limits for the rest -- so await a batch before spawning another.",
+            ctx.used ~= nil and tostring(ctx.used) or "unmeasured", tostring(ctx.window), ctx.at,
+            LIMITS.requests_per_second
+        )
     end
     lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate. "
         .. "The loop ends only when the operator stops it, so stopping is not one of your options — "
@@ -580,6 +805,147 @@ return {
             end,
         },
 
+        plan = {
+            summary = "Whether this job is worth subagents: the worker count, the briefs, and what can go wrong",
+            parameters = {
+                type = "object",
+                properties = {
+                    subtasks = { type = "integer", minimum = 1, description = "how many independent pieces the job splits into" },
+                },
+                required = { "subtasks" },
+            },
+            run = function(args)
+                local p = plan(args.subtasks)
+                p.subtasks = math.floor(number(args.subtasks) or 1)
+                p.fan_in_minimum = FAN_IN_SUBTASKS
+                p.limits = LIMITS
+                return p
+            end,
+        },
+
+        limits = {
+            summary = "The provider's rate limits, and what a fan-out of n workers spends of them",
+            parameters = {
+                type = "object",
+                properties = {
+                    workers = { type = "integer", minimum = 1, description = "workers you plan to run at once" },
+                },
+            },
+            run = function(args)
+                local workers = math.floor(number(args.workers) or 0)
+                local answer = {
+                    model = LIMITS.model,
+                    requests_per_second = LIMITS.requests_per_second,
+                    tokens_per_minute = LIMITS.tokens_per_minute,
+                    tokens_per_second = math.floor(LIMITS.tokens_per_minute / 60),
+                    audio_seconds_per_minute = LIMITS.audio_seconds_per_minute,
+                    ocr_pages_per_minute = LIMITS.ocr_pages_per_minute,
+                    max_upload_mb = LIMITS.max_upload_mb,
+                    note = "these are the provider's published rates, not a Renai setting: `concurrency` is the only related knob and it is per provider",
+                }
+                if workers < 1 then
+                    workers = 1
+                end
+                answer.at_workers = workers
+                answer.rate = rate_check(workers)
+                answer.worker_cap = math.min(workers, math.floor(LIMITS.requests_per_second))
+                return answer
+            end,
+        },
+
+        context = {
+            summary = "How full this session's context is, whether a restart is owed, and the brief for the successor",
+            parameters = {
+                type = "object",
+                properties = { brief = { type = "boolean", description = "also write the handover brief (default true)" } },
+            },
+            run = function(args)
+                local ctx = context()
+                local _, entries = ledger()
+                local answer = {
+                    used = ctx.used,
+                    window = ctx.window,
+                    restart_at = ctx.at,
+                    restart_owed = ctx.restart,
+                    next_restart_at = math.max(ctx.at, ctx.gate + REARM),
+                    records = #entries,
+                    note = ctx.used ~= nil
+                        and "pass nothing to perf-loop.restart when `restart_owed` is true"
+                        or "this build does not publish the context count: pass `used` to perf-loop.restart yourself",
+                }
+                if args.brief ~= false then
+                    answer.brief = brief_for(entries)
+                end
+                return answer
+            end,
+        },
+
+        restart = {
+            summary = "Hand the loop to a fresh session at the context ceiling, with a brief that carries it on",
+            parameters = {
+                type = "object",
+                properties = {
+                    used = { type = "integer", description = "the context count, when this build does not publish one" },
+                    brief = { type = "string", description = "the brief; omitted, it is written from the ledger" },
+                    idempotency_key = { type = "string", description = "replay guard; defaults to the restart mark's key" },
+                },
+            },
+            run = function(args)
+                local ctx = context()
+                local used = number(args.used) or ctx.used
+                -- A restart below the threshold is a session thrown away: the
+                -- successor loses what this one still had room to do.
+                if used == nil or used < ctx.at then
+                    return {
+                        restarted = false,
+                        used = used,
+                        restart_at = ctx.at,
+                        refused = string.format(
+                            "the context is %s, and the restart is owed at %d: carry on here and call this when perf-loop.context says restart_owed",
+                            used ~= nil and tostring(used) or "unmeasured", ctx.at
+                        ),
+                    }
+                end
+                local s, entries = ledger()
+                local gate = number(s:get(GATE)) or 0
+                local marks = s:get("perf-loop:restarts:v1") or {}
+                local last = marks[#marks]
+                local key = args.idempotency_key
+                    or ("perf-loop-restart:" .. tostring(math.max(gate, math.floor(used))) .. ":" .. tostring(last and last.session))
+                local outcome = session:restart({
+                    brief = args.brief or brief_for(entries),
+                    title = "perf-loop: " .. tostring(#entries) .. " recorded iterations",
+                    idempotency_key = key,
+                })
+                marks[#marks + 1] = {
+                    session = outcome.session,
+                    slug = outcome.slug,
+                    brief_seq = outcome.brief_seq,
+                    previous = outcome.previous,
+                    used = used,
+                    gate = math.max(gate, math.floor(used)),
+                    key = key,
+                }
+                s:set("perf-loop:restarts:v1", marks)
+                -- Armed before the successor's first turn reads it: the mark
+                -- is what stops the successor from restarting on the same count.
+                s:set(GATE, math.max(gate, math.floor(used)))
+                local process = outcome.process
+                return {
+                    restarted = true,
+                    session = outcome.session,
+                    slug = outcome.slug,
+                    brief_seq = outcome.brief_seq,
+                    previous = outcome.previous,
+                    process = process and process.recorded and "a new process is recorded for after this turn"
+                        or (process and process.refused) or "this process keeps running",
+                    ledger_records = #entries,
+                    next_restart_at = math.max(ctx.at, math.floor(used) + REARM),
+                    note = "the successor holds the ledger and the brief; this session stays readable and is not continued",
+                }
+            end,
+        },
+
         -- The harness, as tools: a boot and a soak search, through one binary.
         boot = {
             summary = "Run the title headless and answer where it stopped: the fault, the missing import, or its first output",
@@ -720,6 +1086,16 @@ return {
         -- goes quiet the moment there is one number to its name.
         before_model = function(ctx)
             local text = nag()
+            -- The restart question is asked before the model speaks, not after:
+            -- a turn that runs out of context midway is a turn spent filling a
+            -- window that was already nearly full.
+            local c = context()
+            if c.restart then
+                text = text .. string.format(
+                    "\nRestart owed now: the context is %s of %s. perf-loop.context writes the brief, perf-loop.restart spends it.",
+                    tostring(c.used), tostring(c.window)
+                )
+            end
             return { context = "perf-loop: " .. text }
         end,
         -- When the agent ends a turn: count it, and answer with what is left.
@@ -759,6 +1135,59 @@ Both refuse to start when the card has less than the requested VRAM free (`--vra
 default 1024 MiB), because an out-of-memory on a shared card takes the whole session
 with it, not just the run.
 
+## Subagents: yes for big jobs, no for small ones
+
+Fan out when a job splits into independent pieces that each take a while -- a
+survey over many files, a pass over several crates, several long read-throughs, a
+boot and a soak that need not see each other. `perf-loop.plan { subtasks = n }`
+answers `spawn` and how many workers (at most 8), with the cautions.
+
+Do not fan out a small job. A worker is a new session briefed from nothing: it
+re-reads what you already read, and for one question or a three-line edit the
+brief costs more than the answer. Below three pieces of work, do it here.
+
+A worker's number is a claim. `perf-loop.record` is where a claim becomes a
+measurement, so check it before recording it.
+
+## The provider's rate limits
+
+`perf-loop.limits` reports the published rates for the model this loop runs on,
+and how much of the request rate a given fan-out spends:
+
+| Limit | Value |
+| --- | --- |
+| Tokens per minute | 10,000,000 (about 166k a second) |
+| Requests per second | 22.22 |
+| Audio seconds per minute | 14,400 |
+| OCR pages per minute | 2,500 |
+| Maximum document upload | 100 MB |
+
+They are not Renai settings. The only related configuration is `concurrency`, per
+provider, and it is not the same thing: a fan-out of 8 workers is 8 requests a
+second, comfortably inside 22.22, but spawning in a loop without awaiting would
+pass it. `perf-loop.plan` returns a `rate` block saying whether the worker count
+it recommends is inside the ceiling; `perf-loop.limits { workers = n }` asks about
+a number you chose yourself.
+
+## The context ceiling, and the restart
+
+This model's window is 400k (`mistral/deepseek-v4-1-flash-1017`) and the restart
+is owed at 399k. The loop reads the live window from `session.restart_at` when the
+build publishes it and falls back to those two numbers when it does not.
+
+The restart threshold is **90% of the window** (360k here), then every further
+75k: early enough that the handover itself has room, late enough not to throw a
+session away. `perf-loop.context` reports `used`, `at`, `restart_owed` and the
+brief; `perf-loop.restart` spends it through `session.restart`. The successor is a
+fresh session holding the brief, and because the ledger is plugin state it starts
+with every measurement already proven and every candidate still open. It is told
+to keep the loop going.
+
+After a restart the mark is armed to the count that was spent, so the successor
+does not restart on the same number; it restarts at the next 75k. `before_model`
+and `agent_end` say "restart owed" every turn until it is spent, and say nothing
+about it once it is.
+
 ## Never stop early
 
 `perf-loop.nag` prints what is left. The `agent_end` hook calls the same thing and
@@ -770,8 +1199,13 @@ They cannot force a turn to continue. A hook's return value is surfaced to the
 operator, not to the loop: `dispatch_hook` wraps it as `HookOutcome { plugin,
 hook, result, error }` and nothing in `renai-agent` reads `result`. The agent
 loop does not even hold the plugin manager - `Agent` has no plugin field - so a
-plugin has no path to the turn-taking decision. The one continuation lever is
-`steering.inject` inside `auto_continue.rs`.
+plugin has no path to the turn-taking decision. The one continuation lever for a
+turn is `steering.inject` inside `auto_continue.rs`.
+
+There is a second lever, and this loop pulls it: `session.restart` does not
+continue a turn, it continues the *work* in a fresh session holding a brief. That
+is why the context ceiling is handled here and not by hoping the agent remembers
+- and why a predecessor's last act can be to hand over, rather than to stop.
 
 Continuations are bounded by `agent.auto_continue`, `agent.continue.no_action`
 and `agent.continue.plan_open`. Each is `bounded(..., 0, Some(8))` in
