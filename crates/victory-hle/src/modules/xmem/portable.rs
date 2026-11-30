@@ -112,6 +112,18 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
     };
     // SAFETY: the layout has a non-zero size (checked above).
     let block = unsafe { std::alloc::alloc_zeroed(layout) };
+    // The result is what a crash needs, and this allocator is where a
+    // container's memory comes from: `XMemVirtualAlloc`'s seven calls are
+    // arenas, not objects, so a pointer in a fault report that is in none of
+    // them came from here.
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        tracing::warn!(
+            result = format_args!("{block:p}"),
+            size,
+            alignment,
+            "TRACE XMemAlloc"
+        );
+    }
     block.cast()
 }
 
@@ -259,7 +271,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     // needs a range to carve; the largest one that fits is a true answer, and
     // `XMemVirtualQuery` reports what it really got, so it is not a lie. A
     // *commit*, by contrast, is refused honestly below.
-    if mapped == libc::MAP_FAILED && reserves && !address.is_null() == false {
+    if mapped == libc::MAP_FAILED && reserves && address.is_null() {
         // Halving from the ask is the right shape but the wrong start when
         // the ask is "everything": a title that passes `(size_t)-2` would pay
         // a `mmap` per halving down from 16 EiB. Starting at the largest
