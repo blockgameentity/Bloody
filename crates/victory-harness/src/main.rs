@@ -293,9 +293,9 @@ struct Report {
     /// as well as the answer: an address in no region is a fact, and a blank
     /// would not say which address it was blank for.
     watched: Option<u64>,
-    /// The first eight bytes seen at that address, before the title changed
-    /// them: what it read when it read them.
-    word: Option<u64>,
+    /// Every distinct value the eight bytes at that address took while the
+    /// run lasted, in order: what a guard held before it was tested.
+    words: Vec<u64>,
 }
 
 impl Report {
@@ -352,8 +352,9 @@ impl Report {
                 "mapping       {address:#x} -> {}",
                 self.mapping.as_deref().unwrap_or("not mapped")
             ));
-            if let Some(word) = self.word {
-                lines.push(format!("word          {address:#x} = {word:#x}"));
+            let words: Vec<String> = self.words.iter().map(|w| format!("{w:#x}")).collect();
+            if !words.is_empty() {
+                lines.push(format!("word          {address:#x} was {}", words.join(" -> ")));
             }
         }
         if self.crashed {
@@ -413,7 +414,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
     // seen with it mapped. `None` means "not mapped when last sampled", which
     // is itself an answer once the run has ended.
     let seen_mapping: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let seen_word: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let seen_word: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let watch = options.watch;
     let collector = {
         let tail = Arc::clone(&tail);
@@ -452,17 +453,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
                                         *seen_mapping.lock() = Some(what);
                                     }
                                 }
-                                // The first word too: a mapping says a page
-                                // exists, and the question is often what the
-                                // title read from it. The first sample is kept,
-                                // because a guard that is about to be set is
-                                // only interesting before it is.
-                                let first = seen_word.lock().clone();
-                                if first.is_none() {
-                                    if let Some(word) = soak::word_of(pid, address) {
-                                        *seen_word.lock() = Some(word);
-                                    }
-                                }
+
                             }
                             *last.lock() = Instant::now();
                             let mut tail = tail.lock();
@@ -491,6 +482,20 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
         rss_peak = rss_peak
             .max(soak::resident_of(child.id()))
             .max(peak.load(std::sync::atomic::Ordering::Relaxed));
+        // `--watch`: sampled here and not from the output readers, because a
+        // title that prints nothing for 200 ms never reaches them — and the
+        // value a guard holds in that window is the whole question. Every
+        // distinct value is kept, in order: a flag that changes from 0 to 1
+        // before it is tested says one thing, and one that is already 1 says
+        // another.
+        if let Some(address) = watch {
+            if let Some(word) = soak::word_of(child.id(), address) {
+                let mut seen = seen_word.lock();
+                if seen.last() != Some(&word) {
+                    seen.push(word);
+                }
+            }
+        }
         // A run past its own ceiling is a leak, and killing it here is what
         // keeps one leak from being the machine's problem.
         if max_rss > 0 && soak::resident_of(child.id()) > max_rss {
@@ -578,7 +583,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
         // Taken from the sample the reader threads left behind: the child is
         // gone by now, so `/proc` has no answer left to give.
         mapping: seen_mapping.lock().clone(),
-        word: seen_word.lock().clone(),
+        words: seen_word.lock().clone(),
     })
 }
 
