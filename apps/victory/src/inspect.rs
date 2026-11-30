@@ -13,6 +13,40 @@ use victory_pe::{ImageInfo, layout};
 /// a hand-computed `rva - 0x1000 + 0x400` is right only for `.text` and only
 /// if nothing else was misread. Half a day of this project's bring-up was spent
 /// on addresses that were one digit short.
+/// The `.pdata` entry covering `rva`: `(begin, end, unwind)`.
+///
+/// `.pdata` is what the title's own unwinder uses to decide where a function
+/// starts, and it is sorted by begin rva, so a question about a code address
+/// has an exact answer — the function's bounds — instead of whatever the bytes
+/// before it happened to decode as. Slicing at a guessed offset is how a
+/// disassembly comes out one instruction off and reads as nonsense.
+fn function_of(data: &[u8], info: &ImageInfo, rva: u32) -> Option<(u32, u32, u32)> {
+    let section = info.sections.iter().find(|s| s.name.trim_end_matches('\0') == ".pdata")?;
+    let count = (section.file_size / 12) as usize;
+    let base = section.file_offset as usize;
+    let word = |index: usize, nth: usize| -> Option<u32> {
+        let at = base + index * 12 + nth * 4;
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let (mut low, mut high) = (0usize, count);
+    while low < high {
+        let mid = (low + high) / 2;
+        let (Some(begin), Some(end), Some(unwind)) = (word(mid, 0), word(mid, 1), word(mid, 2))
+        else {
+            return None;
+        };
+        if rva < begin {
+            high = mid;
+        } else if rva >= end {
+            low = mid + 1;
+        } else {
+            return Some((begin, end, unwind));
+        }
+    }
+    None
+}
+
 fn disasm(file: &Path, data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
     let (rva_text, len_text) = match spec.split_once(':') {
         Some((rva, len)) => (rva, len),
@@ -42,6 +76,13 @@ fn disasm(file: &Path, data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> 
         info.image_base + rva as u64,
         section.name.trim_end_matches('\0'),
     );
+    match function_of(data, info, rva) {
+        Some((begin, end, unwind)) => println!(
+            "               in function {begin:#x}..{end:#x} (+{:#x}), unwind info {unwind:#x}",
+            rva - begin
+        ),
+        None => println!("               (no .pdata entry covers this rva)"),
+    }
     if take == 0 {
         println!("               (nothing of this range is in the file)");
         return Ok(());
