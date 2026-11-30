@@ -82,6 +82,11 @@ struct Options {
     /// overriding an explicit value makes the flag untestable and the A/B
     /// meaningless.
     period_set: bool,
+    /// An address to report the child's mapping for, sampled while it runs
+    /// (`--watch 0x1471c1560`). A fault report names a pointer; whether that
+    /// pointer was mapped, and writable, is the first thing to know about it,
+    /// and `/proc/<pid>/maps` only answers while the process is alive.
+    watch: Option<u64>,
     /// How many times to run the identical command and count how it ended.
     /// `None` or 1 is the single run. This exists because a boot that
     /// sometimes faults and sometimes hangs cannot be driven to a fix one run
@@ -277,6 +282,17 @@ struct Report {
     rss_peak: u64,
     /// The signal it died of, when it did.
     signal: Option<i32>,
+    /// What `--watch`'s address was mapped as, from the sample the reader
+    /// thread took while the child was alive. It is `None` both when no
+    /// address was asked about and when the process was never alive long
+    /// enough to answer, so the report can only tell those apart by looking
+    /// at the flag: a missing answer for an address someone asked about is
+    /// itself the news.
+    mapping: Option<String>,
+    /// The address `--watch` asked about, so the report says *what was asked*
+    /// as well as the answer: an address in no region is a fact, and a blank
+    /// would not say which address it was blank for.
+    watched: Option<u64>,
 }
 
 impl Report {
@@ -323,6 +339,16 @@ impl Report {
         }
         if let Some(reason) = self.stopped {
             lines.push(format!("stopped       {reason}"));
+        }
+        // Only printed when an address was asked about: a mapping line in
+        // every report would be a fact nobody requested, and "not mapped" is
+        // the answer for an address in no region rather than the absence of
+        // one.
+        if let Some(address) = self.watched {
+            lines.push(format!(
+                "mapping       {address:#x} -> {}",
+                self.mapping.as_deref().unwrap_or("not mapped")
+            ));
         }
         if self.crashed {
             lines.push("verdict       CRASHED".to_owned());
@@ -377,10 +403,16 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
     // alive by the loop, and its memory would be reported as the harness's
     // own.
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // The mapping of `--watch`'s address, taken the first time the child is
+    // seen with it mapped. `None` means "not mapped when last sampled", which
+    // is itself an answer once the run has ended.
+    let seen_mapping: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let watch = options.watch;
     let collector = {
         let tail = Arc::clone(&tail);
         let last = Arc::clone(&last);
         let peak = Arc::clone(&peak);
+        let seen_mapping = Arc::clone(&seen_mapping);
         let pid = child.id();
         let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -396,10 +428,22 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
                     let tail = Arc::clone(&tail);
                     let last = Arc::clone(&last);
                     let peak = Arc::clone(&peak);
+                    let seen_mapping = Arc::clone(&seen_mapping);
                     std::thread::spawn(move || {
                         for line in BufReader::new(sink).lines() {
                             let Ok(line) = line else { break };
                             peak.fetch_max(soak::resident_of(pid), std::sync::atomic::Ordering::Relaxed);
+                            // `--watch`: what the child has at that address,
+                            // sampled here because this is the only moment
+                            // `/proc/<pid>/maps` exists to answer.
+                            if let Some(address) = watch {
+                                let seen = seen_mapping.lock().clone();
+                                if seen.is_none() {
+                                    if let Some(what) = soak::mapping_of(pid, address) {
+                                        *seen_mapping.lock() = Some(what);
+                                    }
+                                }
+                            }
                             *last.lock() = Instant::now();
                             let mut tail = tail.lock();
                             if tail.len() == TAIL_LINES {
@@ -510,6 +554,10 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
         rss_end,
         rss_peak,
         signal,
+        watched: options.watch,
+        // Taken from the sample the reader threads left behind: the child is
+        // gone by now, so `/proc` has no answer left to give.
+        mapping: seen_mapping.lock().clone(),
     })
 }
 
@@ -628,6 +676,7 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
         vram: Some(1024),
         period: Duration::from_millis(250),
         period_set: false,
+        watch: None,
         repeat: None,
     };
     let mut argv = argv.peekable();
@@ -658,6 +707,14 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
             "--period" => {
                 options.period = Duration::from_millis(value("--period")?.parse()?);
                 options.period_set = true;
+            }
+            "--watch" => {
+                let text = value("--watch")?;
+                let text = text.trim_start_matches("0x");
+                options.watch = Some(
+                    u64::from_str_radix(text, 16)
+                        .with_context(|| format!("--watch wants a hex address, not `{text}`"))?,
+                );
             }
             "--repeat" => options.repeat = Some(value("--repeat")?.parse()?),
             "--scenario" => options.scenario = Some(PathBuf::from(value("--scenario")?)),
