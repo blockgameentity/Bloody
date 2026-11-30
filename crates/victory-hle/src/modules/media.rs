@@ -152,7 +152,7 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
     local(wide).map_err(|(scheme, host)| {
         static REFUSED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
-        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut refused = REFUSED.lock();
         if refused
             .get_or_insert_with(HashSet::new)
             .insert((scheme.clone(), host.clone()))

@@ -87,7 +87,7 @@ pub(crate) fn checks() -> bool {
 }
 
 fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
-    f(BOOK.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Book::default))
+    f(BOOK.lock().get_or_insert_with(Book::default))
 }
 
 impl Book {
@@ -303,7 +303,7 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
         return None;
     }
     let host = crate::host::made_host()?;
-    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = SLOT.lock();
     if slot.is_none() {
         // SAFETY: plain heap creation.
         let heap: ID3D12DescriptorHeap = unsafe {
@@ -445,7 +445,7 @@ pub(crate) fn named(object: &ID3D12Object, what: impl FnOnce() -> String) {
 /// A root descriptor was set by address.
 pub(crate) fn root(gpu: u64, bytes: u64) {
     if on() {
-        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots = ROOTS.lock();
         if roots.len() >= 16_384 {
             roots.pop_front();
         }
@@ -646,7 +646,7 @@ pub(crate) fn at_loss(va: u64) -> String {
         text
     });
     {
-        let roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let roots = ROOTS.lock();
         let mut near: Vec<(u64, u64, u64)> = roots.iter().filter(|r| r.1 <= va && va - r.1 < 4 << 30).copied().collect();
         near.sort_by_key(|r| va - r.1);
         near.dedup_by_key(|r| r.1);

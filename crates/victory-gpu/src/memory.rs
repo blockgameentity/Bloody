@@ -1006,13 +1006,13 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
 static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
 
 fn size_page(at: u64) {
-    SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
+    SIZE_PAGES.lock().insert(at / 4096);
 }
 
 /// Whether `[at, at + len)` lies in pages the builder's programs of a size
 /// store in.
 pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
-    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let pages = SIZE_PAGES.lock();
     len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
 }
 
@@ -1092,7 +1092,7 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = MEMORY.lock();
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1172,7 +1172,7 @@ pub(crate) fn ready(
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
             list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if let Some(m) = MEMORY.lock().as_mut() {
                     m.land(at);
                 }
             });

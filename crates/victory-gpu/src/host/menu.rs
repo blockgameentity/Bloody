@@ -382,7 +382,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        keys().lock().push(vk);
                     }
                     was[i] = down;
                 }
@@ -947,7 +947,7 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        let pressed = std::mem::take(&mut *keys().lock());
         if pressed.is_empty() {
             self.hear_binding();
             return;

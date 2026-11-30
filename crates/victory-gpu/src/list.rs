@@ -487,7 +487,7 @@ fn cut(this: This, wait: ValueWait) {
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            
             .replay(host);
     }
 }
@@ -2753,7 +2753,7 @@ fn value_written(this: This, address: u64, value: u64) {
         if let Some(host) = list.host.as_ref() {
             list.state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                
                 .replay(host);
         }
     }

@@ -6,7 +6,8 @@
 //! overlap them with per-submission fences once more than clears run.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -288,7 +289,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut aside = ASIDE.lock();
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -367,7 +368,7 @@ pub(crate) fn with_copy_queue_sync(
     f: impl FnOnce(&ID3D12CommandQueue),
 ) -> windows::core::Result<()> {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut aside = ASIDE.lock();
     // SAFETY: plain queue/fence/event initialization and synchronous fence wait.
     unsafe {
         if aside.is_none() {
@@ -574,7 +575,6 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
@@ -588,7 +588,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    RETIRED.lock().push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -611,7 +611,7 @@ fn bury_lag() -> u64 {
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED.lock();
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
         if n == 0 {
             return;
@@ -662,7 +662,7 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
         return;
     }
     let entry = (now_us(), thread_id(), what());
-    let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut trail = TRAIL.lock();
     if trail.len() >= TRAIL_MOST {
         trail.pop_front();
     }
@@ -703,7 +703,7 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let trail = TRAIL.lock();
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -783,7 +783,9 @@ struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    // `std::sync::Mutex` by name: `sent` is a `std::sync::Condvar`, whose
+    // `wait` takes that guard and returns a `Result`.
+    state: std::sync::Mutex<(u64, Option<(std::time::Instant, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -1283,7 +1285,7 @@ mod tests {
             assert!(!VirtualAlloc(at.cast(), K, MEM_COMMIT, PAGE_READWRITE).is_null());
             at.write_bytes(0x11, K);
             let views = [(at as usize + K, K, pages.as_ptr() as usize), (at as usize + 3 * K, K, more.as_ptr() as usize)];
-            IN_BOOKS.lock().unwrap().extend(views);
+            IN_BOOKS.lock().extend(views);
             let expected = |from: usize| match from / K {
                 0 => 0x11,
                 1 => 0x22,
@@ -1311,7 +1313,7 @@ mod tests {
             assert!(crate::texture::committed(at.add(K + 5), K - 5));
             assert!(!crate::texture::committed(at, 3 * K));
             assert!(crate::texture::committed(at.add(3 * K), K));
-            IN_BOOKS.lock().unwrap().retain(|view| !views.contains(view));
+            IN_BOOKS.lock().retain(|view| !views.contains(view));
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
         }
     }
@@ -1508,7 +1510,7 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self.prelude.get_mut().is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -1775,7 +1777,7 @@ impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = self.made.lock();
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
             return pipeline.clone();
         }
@@ -1878,7 +1880,7 @@ fn record_plane_pass(
     // SAFETY: a plain query on the device that owns the plane and heap.
     let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     let heap = {
-        let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+        let mut views = views.lock();
         match views.as_ref() {
             Some(heap) => heap.clone(),
             None => match plane_views(&host.device, plane, &twin, step) {
@@ -2168,7 +2170,7 @@ struct BudgetFree(usize, u64);
 
 impl Drop for BudgetFree {
     fn drop(&mut self) {
-        BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).1.push((self.0, self.1));
+        BUDGET_SLABS.lock().1.push((self.0, self.1));
     }
 }
 
@@ -2184,7 +2186,7 @@ impl Budget {
             let (b, d) = host()?.shared_buffer(BUDGET_SLOT)?;
             return Some(Budget::Own(b, d as usize));
         }
-        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slabs = BUDGET_SLABS.lock();
         if slabs.1.is_empty() {
             let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
             name(&buffer, || "indirect budgets".into());
@@ -2432,7 +2434,7 @@ fn scratch_wb() -> bool {
 /// and never swap with write-back scratch chunks.
 fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
+        && let Some(chunk) = SPARE.lock().take_if(size, |c| c.wb == wb)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -2462,7 +2464,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     let mut freed = Vec::new();
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = SPARE.lock();
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
@@ -2495,7 +2497,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
         if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim();
+            let trimmed = SPARE.lock().trim();
             for (chunk, size) in trimmed {
                 ALIVE[3].fetch_sub(1, Ordering::Relaxed);
                 ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -2531,7 +2533,7 @@ fn upload_pool_most() -> u64 {
 }
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
-    UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
+    UPLOAD_SPARE[usize::from(shared)].lock().take_if(class, |c| !c.wb)
 }
 
 /// The copy sources of a list whose submissions have run.
@@ -2542,7 +2544,7 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     let most = upload_pool_most();
     let mut freed = Vec::new();
     for (chunk, class, shared) in pooled {
-        if let Some(chunk) = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).give(chunk, class, most) {
+        if let Some(chunk) = UPLOAD_SPARE[usize::from(shared)].lock().give(chunk, class, most) {
             freed.push(chunk);
         }
     }
@@ -2557,7 +2559,7 @@ fn trim_spare_uploads() {
     let most = if keeps_under_pressure() { SPARE_MOST } else { 0 };
     let mut freed = Vec::new();
     for spare in &UPLOAD_SPARE {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = spare.lock();
         while spare.bytes > most && !spare.kept.is_empty() {
             let (chunk, size) = spare.kept.remove(0);
             spare.bytes -= size;
@@ -2590,7 +2592,7 @@ pub(crate) fn drop_spare_chunks() {
 /// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = SPARE.lock();
         if spare.kept.is_empty() {
             return;
         }
@@ -3358,7 +3360,7 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
+static LINE: std::sync::Mutex<Line> = std::sync::Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
     lists: 0,
@@ -3372,8 +3374,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
-fn line() -> std::sync::MutexGuard<'static, Line> {
-    LINE.lock().unwrap_or_else(|e| e.into_inner())
+fn line() -> parking_lot::MutexGuard<'static, Line> {
+    LINE.lock()
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -3501,7 +3503,7 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
     if len < 1 << 20 {
         return;
     }
-    let mut all = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = WIDE_WRITES.lock();
     let e = all
         .get_or_insert_with(Default::default)
         .entry((address as usize, (address + len) as usize, pipeline))
@@ -3522,7 +3524,7 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
 fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
     let i = written.partition_point(|r| r.1 <= at);
     let (from, to) = written.get(i).copied().unwrap_or((0, 0));
-    let mut blamed = BLAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut blamed = BLAMED.lock();
     let why = blamed.1;
     blamed.0 = Some(((kind, why, len, from, to - from), at));
 }
@@ -3530,7 +3532,7 @@ fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) 
 /// Why [`card_steps`] left the submission to the wait that comes next.
 #[cfg(feature = "diagnostics")]
 fn refused(why: &'static str) {
-    *BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, why);
+    *BLAMED.lock() = (None, why);
 }
 
 /// The wait that comes next is for these ranges ([`stale_under_flights`]).
@@ -3539,7 +3541,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
     if let Some((shadow, from, _)) = stale.first() {
         let (start, len) = shadow.span();
         let key = ("title memory changed under shader writes", crate::shadow::stale_why(), 0, start as usize, len as usize);
-        BLAMED.lock().unwrap_or_else(|e| e.into_inner()).0 = Some((key, *from));
+        BLAMED.lock().0 = Some((key, *from));
     }
 }
 
@@ -3547,7 +3549,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock());
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -3564,7 +3566,7 @@ fn blamed(why: usize, us: u64) {
             ((kind, "", 0, 0, 0), 0)
         }
     };
-    let mut all = BLAME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = BLAME.lock();
     let e = all.get_or_insert_with(Default::default).entry(key).or_default();
     *e = (e.0 + 1, e.1 + us, at);
 }
@@ -3572,8 +3574,8 @@ fn blamed(why: usize, us: u64) {
 /// For the frame-rate line: the five that waited longest.
 #[cfg(feature = "diagnostics")]
 fn log_blame(frames: f64) {
-    let all = BLAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let wide = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let all = BLAME.lock().take().unwrap_or_default();
+    let wide = WIDE_WRITES.lock().take().unwrap_or_default();
     let mut all: Vec<_> = all.into_iter().collect();
     all.sort_unstable_by_key(|(_, (_, us, _))| std::cmp::Reverse(*us));
     for ((kind, why, len, from, size), (n, us, at)) in all.into_iter().take(5) {
@@ -3936,7 +3938,7 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = host.submitted.lock();
     host.settle(&mut submitted, why);
 }
 
@@ -4093,7 +4095,7 @@ fn late_helper() {
         // SAFETY: our fence and event.
         unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
         {
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = host.submitted.lock();
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
             if line().target != target {
@@ -4859,7 +4861,7 @@ impl Host {
             )?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
+                *prelude.lock() = self.make_prelude().map(|p| (p, now_ms()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4871,7 +4873,7 @@ impl Host {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
-                let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                let mut all = LIST_NOTES.lock();
                 if number.is_multiple_of(256) {
                     all.retain(|_, l| l.0.strong_count() > 0);
                 }
@@ -4969,7 +4971,7 @@ impl Host {
         static READY: OnceLock<bool> = OnceLock::new();
         *READY.get_or_init(|| match self.make_card_work() {
             Ok(work) => {
-                *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                *CARD_WORK.lock() = Some(work);
                 true
             }
             Err(e) => {
@@ -5042,7 +5044,7 @@ impl Host {
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
-        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut order = relay().then(|| QUEUE_ORDER.lock());
         let sent_as = match order.as_mut() {
             Some(order) => {
                 **order += 1;
@@ -5056,7 +5058,7 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = CARD_WORK.lock();
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
@@ -5315,7 +5317,6 @@ impl Host {
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
     }
@@ -5334,7 +5335,7 @@ impl Host {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = CARD_WORK.lock();
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -5407,7 +5408,7 @@ impl Host {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let work = CARD_WORK.lock();
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
@@ -5508,7 +5509,7 @@ impl Host {
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => *QUEUE_ORDER.lock(),
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -5558,7 +5559,7 @@ impl Host {
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
-                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let order = QUEUE_ORDER.lock();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5807,7 +5808,7 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = CARD_WORK.lock();
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -6280,14 +6281,14 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(parking_lot::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.submitted.lock();
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -6680,7 +6681,7 @@ impl Host {
             if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let commands = runs[i].notes.lock().len();
                 tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
                 for (ms, op) in runs[i].slowest(frequency, 6) {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
@@ -6698,7 +6699,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().clone())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -6707,7 +6708,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().clone())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
@@ -6767,7 +6768,7 @@ impl Host {
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
         if relay() {
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::shadow::relay_fetched(*QUEUE_ORDER.lock());
         }
         batch.give_back();
         working(was_working);
@@ -6869,13 +6870,13 @@ impl Host {
                     // Not one of the caller's: by the name.
                     #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
-                        let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        let all = LIST_NOTES.lock();
                         all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
                     });
                     #[cfg(feature = "diagnostics")]
                     let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
                         let n = list_number(&named)?;
-                        LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
+                        LIST_NOTES.lock().get(&n)?.2.upgrade()
                     });
                     #[cfg(not(feature = "diagnostics"))]
                     #[allow(clippy::type_complexity)]
@@ -6886,7 +6887,7 @@ impl Host {
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
                     let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
-                        let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                        let notes = notes.lock();
                         history
                             .iter()
                             .enumerate()
@@ -6914,7 +6915,7 @@ impl Host {
                     if (done == 0 || markers.is_empty())
                         && let Some(bound) = bound
                     {
-                        let pipelines = bound.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = bound.lock();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -7114,7 +7115,7 @@ impl HostList {
     /// (milliseconds, text) (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
-        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let notes = self.notes.lock();
         let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
             return Vec::new();
         };
@@ -7147,7 +7148,7 @@ impl HostList {
         self.leave_mesh();
         self.twins_to_depth();
         self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let scratch = self.indirect_args.lock().clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
@@ -7156,7 +7157,7 @@ impl HostList {
         self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            let count = (self.notes.lock().len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -7177,12 +7178,12 @@ impl HostList {
         self.take_coming();
         let at = self.deferred().copies.len();
         let coming = aside::begin(work);
-        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+        *self.coming.lock() = Some((at, coming));
     }
 
     /// The refreshes that were still to come are put among the steps.
     fn take_coming(&self) {
-        let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some((at, coming)) = self.coming.lock().take() else {
             return;
         };
         let found = coming.wait();
@@ -7249,10 +7250,10 @@ impl HostList {
         if !prelude_pool() {
             return;
         }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(prelude) = self.prelude.lock().take() else {
             return;
         };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = PRELUDES.lock();
         if kept.len() < PRELUDES_KEPT {
             kept.push(prelude);
         } else {
@@ -7271,25 +7272,25 @@ impl HostList {
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
-        *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.indirect_run.lock() = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.coming.lock() = None;
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.states.lock().clear();
+        self.twins.lock().clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().clear();
         #[cfg(feature = "diagnostics")]
-        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.indirects.lock().clear();
         #[cfg(feature = "diagnostics")]
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.notes.lock().clear();
         {
-            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scratch = self.scratch.lock();
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
@@ -7307,7 +7308,7 @@ impl HostList {
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let mut allocator = self.allocator.lock();
             let (allocator, made) = &mut *allocator;
             let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
             // SAFETY: the list is not executing; a fresh allocator is new
@@ -7412,8 +7413,8 @@ impl HostList {
     /// The list's run of indirect executions ([`crate::indirect::merge`]).
     pub(crate) fn indirect_run(
         &self,
-    ) -> std::sync::MutexGuard<'_, Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>> {
-        self.indirect_run.lock().unwrap_or_else(|e| e.into_inner())
+    ) -> parking_lot::MutexGuard<'_, Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>> {
+        self.indirect_run.lock()
     }
 
     /// The list's run holds its execution back from here on.
@@ -7425,7 +7426,7 @@ impl HostList {
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.states.lock().is_empty()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -7443,7 +7444,7 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased_rt = copy.aliased_rt;
         let wanted = legal_for(copy.flags(), wanted);
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = self.states.lock();
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
@@ -7487,7 +7488,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = self.states.lock();
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
@@ -7543,7 +7544,7 @@ impl HostList {
             return false;
         };
         let side = usize::from(colour);
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut twins = self.twins.lock();
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -7647,7 +7648,7 @@ impl HostList {
     /// map for reading but the pass that fills the next one).
     fn twins_to_depth(&self) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut twins = self.twins.lock();
         let written: Vec<_> = twins
             .values_mut()
             .filter(|u| u.behind[0] == Some(true) || u.late)
@@ -7714,7 +7715,7 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut twins = self.twins.lock();
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
@@ -7753,8 +7754,8 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let states = self.states.lock();
+        let twins = self.twins.lock();
         if twins.is_empty() && uploads.is_empty() && states.is_empty() {
             return None;
         }
@@ -7864,9 +7865,9 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.prelude.lock();
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let kept = if prelude_pool() { PRELUDES.lock().pop() } else { None };
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
@@ -7938,7 +7939,7 @@ impl HostList {
         }
         {
             let started = std::time::Instant::now();
-            let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+            let at = self.notes.lock().len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
@@ -7953,7 +7954,6 @@ impl HostList {
             };
             self.notes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .push((what, range));
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
@@ -7977,8 +7977,8 @@ impl HostList {
                 return false;
             }
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.states.lock().is_empty()
+            && self.twins.lock().is_empty()
     }
 
     /// Notes an indirect execution, while device-removed data is kept
@@ -7986,13 +7986,13 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         if dred_on() || dred_light() {
-            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+            self.indirects.lock().note(pipeline, name, kind, count, user);
         }
     }
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipelines = self.pipelines.lock();
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
@@ -8013,8 +8013,8 @@ impl HostList {
         self.used_pipeline(name);
     }
 
-    fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
-        self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    fn deferred(&self) -> parking_lot::MutexGuard<'_, Deferred> {
+        self.deferred.lock()
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -8186,7 +8186,7 @@ impl HostList {
     /// GPU virtual address, byte offset in the buffer, and CPU pointer.
     fn scratch_alloc(&self, len: u64, need_buffer: bool) -> Option<(Option<ID3D12Resource>, u64, u64, *mut u8)> {
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.scratch.lock();
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             // One-shot streaming allocation (>4 MiB): stay write-combined to avoid L3 eviction.
@@ -8225,7 +8225,7 @@ impl HostList {
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none while lists share their chunks).
     pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = self.scratch.lock();
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
@@ -8348,7 +8348,7 @@ impl HostList {
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.indirect_args.lock();
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
         {
@@ -8377,7 +8377,7 @@ impl HostList {
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
-        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let mut args = self.batch_args.lock();
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
@@ -8395,7 +8395,7 @@ impl HostList {
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
-        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let mut args = self.batch_args.lock();
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
@@ -10862,13 +10862,13 @@ impl Meter {
         // presenting never waits; it takes the newest text when free.
         static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
         static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        *PENDING.lock() = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("victory-caption".into())
                 .spawn(|| {
                     loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let next = PENDING.lock().take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
@@ -10925,7 +10925,7 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
-        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut presentation = self.presenter.lock();
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
@@ -11232,7 +11232,7 @@ impl Host {
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
+        *self.presenter.lock() = Presentation::default();
     }
 
     fn presenter(
@@ -11803,7 +11803,7 @@ fn last_notes(runs: &[&HostList]) -> String {
     {
         let mut text = String::new();
         for (i, r) in runs.iter().enumerate() {
-            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let notes = r.notes.lock();
             for (n, _) in notes.iter().rev().take(6).rev() {
                 text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
             }
@@ -11842,7 +11842,7 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 #[cfg(feature = "diagnostics")]
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
-    let all = all.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.lock();
     let mut text = String::new();
     let mut shown = 0;
     let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
@@ -11942,7 +11942,7 @@ fn defrag_buffer(
 /// in before the dispatch, on that same list.
 pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u64> {
     let host = host()?;
-    let mut slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = DEFRAG_COUNTER.lock();
     if slot.is_none() {
         let gpu = defrag_buffer(
             &host.device,
@@ -12031,7 +12031,7 @@ pub fn log_defrag_counters() {
 
 impl Host {
     fn read_defrag_counters(&self) -> Option<(u64, u64, u64)> {
-        let slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = DEFRAG_COUNTER.lock();
         let counter = slot.as_ref()?;
         if !counter.armed {
             return Some((0, 0, 0));
@@ -12390,9 +12390,9 @@ mod refresh_tests {
     /// refreshing: 4 of 40 runs of these tests with `watch::`'s left a copy
     /// behind, with every hold of pages, 1 of 40 holding all memory; none
     /// in 60 of the test alone.)
-    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
+    fn one_submission() -> parking_lot::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
+        ONE.lock()
     }
 
     /// Prepares as a submission does: one asking for all the ranges, the
@@ -12601,7 +12601,7 @@ mod refresh_tests {
 
         /// What changed on the CPU's side goes up.
         fn send(&self) {
-            let mut card = self.card.lock().unwrap();
+            let mut card = self.card.lock();
             card.0 += 1;
             let (number, merged) = (card.0, card.1);
             for (a, b) in self.shadow.send_up(number, merged) {
@@ -12687,7 +12687,7 @@ mod refresh_tests {
                         let c = &carded[which];
                         // Fetched: the card's bytes, behind every send so far.
                         let (after, now) = {
-                            let card = c.card.lock().unwrap();
+                            let card = c.card.lock();
                             (card.0, card.2.clone())
                         };
                         // By piece: 64 KiB of title memory.
@@ -12715,7 +12715,7 @@ mod refresh_tests {
                         }
                         let done: Vec<_> = ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect();
                         c.shadow.copy_back_done(&done);
-                        c.card.lock().unwrap().1 = after;
+                        c.card.lock().1 = after;
                         c.flying.store(false, Ordering::Release);
                     }
                 });
@@ -12753,7 +12753,7 @@ mod refresh_tests {
                 check(round, &mut random, false);
                 if exact {
                     let c = &carded[0];
-                    let mut card = c.card.lock().unwrap();
+                    let mut card = c.card.lock();
                     for _ in 0..40 {
                         value += 1;
                         let at = random.below(LEN / 32) * 32 + 4 * 6;
@@ -12780,7 +12780,7 @@ mod refresh_tests {
                         c.shadow.writing(c.start + from, to - from);
                     }
                     {
-                        let mut card = c.card.lock().unwrap();
+                        let mut card = c.card.lock();
                         for &(from, to) in &ranges {
                             for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
                                 card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -12805,7 +12805,7 @@ mod refresh_tests {
                 for c in &carded {
                     let (held, there) = (bytes(c.data, c.len), bytes(c.start, c.len));
                     assert_eq!(first(held, there), None, "round {round}: a card copy's CPU side (class {})", c.class);
-                    let card = c.card.lock().unwrap();
+                    let card = c.card.lock();
                     let mut side = card.2.clone();
                     if c.class == carded[0].class {
                         // (They may have been landed meanwhile, by a flight

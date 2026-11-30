@@ -111,7 +111,12 @@ unsafe fn run_initterm(first: *const InitTerm, last: *const InitTerm, careful: b
         // SAFETY: inside the range the caller named, whose entries are the
         // image's `.CRT` initialisers.
         let word = unsafe { std::ptr::read_unaligned(at.cast::<usize>()) } as *const ();
-        if !word.is_null() {
+        // `-1` is a sentinel, not an entry. MSVC fills unused `.CRT` slots with
+        // `0xffffffffffffffff`, and a walk that only skips null calls it: the
+        // fault reads `0xffffffffffffffff` inside `_initterm`, which is what
+        // the title did 0.1 s in (2026-11-30). Both spellings of "no entry"
+        // are skipped here, because the table's contract allows either.
+        if !word.is_null() && word as usize != usize::MAX {
             // SAFETY: a non-null word from a `.CRT` array, which holds the
             // addresses of the image's initialisers.
             let entry: InitTerm = unsafe { std::mem::transmute::<*const (), InitTerm>(word) };

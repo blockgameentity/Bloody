@@ -14,10 +14,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use parking_lot::Mutex;
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
 
@@ -144,8 +144,8 @@ struct State {
     dequeued: u32,
 }
 
-fn lock(connection: &Connection) -> std::sync::MutexGuard<'_, State> {
-    connection.state.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(connection: &Connection) -> parking_lot::MutexGuard<'_, State> {
+    connection.state.lock()
 }
 
 /// `XApuConnect`: the memory, the event, and a decoder slot per stream.

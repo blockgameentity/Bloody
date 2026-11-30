@@ -866,7 +866,7 @@ pub(crate) fn note_miss(note: MissNote) {
         }
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.lock();
     let now = std::time::Instant::now();
     let Some(since) = *last else {
         *last = Some(now);
@@ -989,7 +989,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = SAID.lock();
         if *said < 5 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");

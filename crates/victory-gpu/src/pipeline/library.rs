@@ -319,7 +319,7 @@ fn call(what: &'static str, name: &str) -> Call {
     let label = LABEL.with(|l| l.borrow().clone());
     CALLS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        
         .push((thread, what, format!("{name} {label}"), since));
     Call(thread, since)
 }
@@ -328,7 +328,7 @@ impl Drop for Call {
     fn drop(&mut self) {
         CALLS
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            
             .retain(|c| (c.0, c.3) != (self.0, self.1));
     }
 }

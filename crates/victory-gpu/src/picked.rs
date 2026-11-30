@@ -133,7 +133,7 @@ fn ask(shader: Arc<crate::pipeline::Shader>) {
         });
         Mutex::new(send)
     });
-    let _ = asks.lock().unwrap_or_else(|e| e.into_inner()).send(shader);
+    let _ = asks.lock().send(shader);
 }
 
 /// Whether the code of `program` stores to a buffer through a descriptor
@@ -238,7 +238,7 @@ impl State {
 /// The pass over the heap's buffer views (`crate::draw`): the unordered ones
 /// it looked at (copy, from, to); `all` if those are all there are.
 pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock();
     let state = state.get_or_insert_with(State::default);
     if all {
         state.shown.clear();
@@ -272,7 +272,7 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
     if !on() || !runs.iter().any(|list| list.used(KEY)) {
         return Ranges::default();
     }
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock();
     let Some(state) = state.as_mut() else {
         return Ranges::default();
     };
@@ -297,7 +297,7 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
 /// The compare found a piece changed (it begins at offset `at` of `copy`)
 /// where it only looked: something wrote it through a view nobody declared.
 pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock();
     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
         let (start, len) = copy.span();
         tracing::info!(
@@ -316,7 +316,7 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let [declared, looked] = [0, 1].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames / (1 << 20) as f64);
-    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = STATE.lock();
     let (shown, found) = state.as_ref().map_or((0, 0), |s| (s.shown.len(), s.found.len()));
     tracing::info!(
         "views picked from the heap, per frame (VICTORY_PICKED_WRITES=1): {declared:.1} MB declared for them, {looked:.1} MB \

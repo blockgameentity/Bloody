@@ -269,7 +269,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
     // The copy: its bytes, and per block the asking that last took it.
     let copy: Mutex<(Vec<u8>, Vec<u64>)> = Mutex::new((vec![0; LEN], vec![0; BLOCKS]));
     let refresh = || {
-        let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copy = copy.lock();
         let (now, written) = crate::watch::writes(at, at + LEN, true).expect("a view");
         let (bytes, taken) = &mut *copy;
         for block in 0..BLOCKS {
@@ -349,7 +349,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
         }
     });
     refresh();
-    let copy = copy.into_inner().unwrap_or_else(|e| e.into_inner());
+    let copy = copy.into_inner();
     assert!(copy.0 == title.bytes(), "a write was not told to the copy");
 }
 

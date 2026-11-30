@@ -32,7 +32,7 @@ impl Coming {
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
             }
-            found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
+            found = self.1.wait(found);
         }
     }
 

@@ -128,7 +128,7 @@ fn load() -> Option<Bindings> {
 fn config() -> Option<Arc<Bindings>> {
     static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
     let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
-    let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = CONFIG.lock();
     match &c.1 {
         None => *c = (changed, Some(load().map(Arc::new))),
         Some(Some(_)) if c.0 != changed => {
@@ -155,9 +155,9 @@ struct Mouse {
     last_motion: Option<Instant>,
     centered: bool,
 }
-fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
+fn mouse() -> parking_lot::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
-    STATE.get_or_init(Default::default).lock().unwrap()
+    STATE.get_or_init(Default::default).lock()
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.

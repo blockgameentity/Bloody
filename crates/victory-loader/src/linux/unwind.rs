@@ -4,7 +4,8 @@
 //! the Microsoft C++ documentation): `RUNTIME_FUNCTION`, `UNWIND_INFO`
 //! versions 1 and 2, `UNWIND_CODE`.
 
-use std::sync::{LazyLock, RwLock};
+use parking_lot::RwLock;
+use std::sync::LazyLock;
 
 use super::asm;
 use super::context::*;
@@ -42,8 +43,8 @@ static TABLES: LazyLock<RwLock<Vec<Table>>> = LazyLock::new(|| {
     }])
 });
 
-fn tables_mut() -> std::sync::RwLockWriteGuard<'static, Vec<Table>> {
-    TABLES.write().unwrap_or_else(|e| e.into_inner())
+fn tables_mut() -> parking_lot::RwLockWriteGuard<'static, Vec<Table>> {
+    TABLES.write()
 }
 
 /// Registers the image mapped at `base` (`size` bytes): its exception
@@ -187,7 +188,7 @@ pub(crate) fn remove_table(id: usize) -> bool {
 /// Every registered image's `[start, end)`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
-    let tables = TABLES.read().unwrap_or_else(|e| e.into_inner());
+    let tables = TABLES.read();
     tables
         .iter()
         .filter(|t| t.image.is_some())
@@ -197,7 +198,7 @@ pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
 
 /// The registered image `pc` is in: its base, and its name.
 pub(crate) fn image_of(pc: usize) -> Option<(usize, String)> {
-    let tables = TABLES.try_read().ok()?;
+    let tables = TABLES.try_read()?;
     let t = tables
         .iter()
         .find(|t| t.image.is_some() && (t.start..t.end).contains(&pc))?;
@@ -299,7 +300,7 @@ pub unsafe fn virtual_unwind_for_title(
 pub(crate) fn lookup(pc: u64) -> Entry {
     let pc = pc as usize;
     let found = {
-        let tables = TABLES.read().unwrap_or_else(|e| e.into_inner());
+        let tables = TABLES.read();
         tables
             .iter()
             .find(|t| (t.start..t.end).contains(&pc))

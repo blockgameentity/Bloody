@@ -319,7 +319,7 @@ impl Recording {
     pub(crate) fn wait(&self) {
         let mut inner = held(&self.inner);
         while !self.done() {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            inner = self.moved.wait(inner);
         }
     }
 
@@ -353,7 +353,7 @@ impl Recording {
         let target = inner.handed;
         inner.waiters += 1;
         while inner.translated < target {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            inner = self.moved.wait(inner);
         }
         inner.waiters -= 1;
     }
@@ -413,7 +413,7 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.get_mut();
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -467,7 +467,7 @@ fn start() {
                     loop {
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => ready = WORK.wait(ready),
                         }
                     }
                 };
@@ -1096,7 +1096,7 @@ mod tests {
                         let ready = held(&READY);
                         let (mut ready, _) = WORK
                             .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
-                            .unwrap_or_else(|e| e.into_inner());
+                            ;
                         ready.pop_front()
                     };
                     match next {

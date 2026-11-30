@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -109,7 +110,7 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shaders = SHADERS.lock();
     shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
@@ -356,7 +357,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
 pub(crate) fn builder_rests(why: &'static str) {
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = BUILDER.lock();
     b.rests = crate::frame::current() + 2;
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
@@ -378,7 +379,7 @@ pub(crate) fn builder_runs() -> bool {
     if !builder_allowed() {
         return false;
     }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = BUILDER.lock();
     if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
         return false;
     }
@@ -622,14 +623,14 @@ pub(crate) fn note_drop(this: This) {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut drops = DROPS.lock();
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let drops = DROPS.lock().take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
@@ -666,7 +667,7 @@ fn hand_out(
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
-        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = BUILDER.lock();
         b.pipelines.push(host.clone());
         b.whole = false;
     }

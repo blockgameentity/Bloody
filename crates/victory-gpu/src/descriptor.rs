@@ -384,11 +384,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let mut asked = r.0 != r.1;
                 while !asked {
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
-                        r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                        r = SYNC_ROUNDS.1.wait(r);
                         asked = r.0 != r.1;
                         continue;
                     };
-                    let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
+                    let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every);
                     r = back;
                     asked = r.0 != r.1;
                     if over.timed_out() {
@@ -503,7 +503,7 @@ impl Drop for SyncedHeaps {
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock();
         while rounds.1 < mine {
-            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+            rounds = SYNC_ROUNDS.1.wait(rounds);
         }
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -687,7 +687,7 @@ pub(crate) fn sync_heaps() {
         });
         drop(copied);
         for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut part = part.into_inner();
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -1648,7 +1648,7 @@ pub(crate) fn make_waiting() {
     for resource in made {
         let handles = WAITING
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            
             .remove(&resource);
         for handle in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
@@ -1820,7 +1820,7 @@ pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
     WAITING
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        
         .remove(&resource);
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {

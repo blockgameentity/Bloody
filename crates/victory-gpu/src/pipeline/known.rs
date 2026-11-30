@@ -96,7 +96,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     for (at, b) in id.iter_mut().enumerate() {
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
-    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = book.lock();
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
@@ -128,7 +128,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
 fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
-        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = book.lock();
         if book.added == 0 {
             return;
         }

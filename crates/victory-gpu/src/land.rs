@@ -224,7 +224,7 @@ unsafe impl Send for Work {}
 
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
@@ -255,7 +255,7 @@ impl Pool {
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
-                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self.more.wait(state);
                 continue;
             };
             state.running += 1;
@@ -282,7 +282,7 @@ impl Pool {
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = self.turn.lock();
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -313,7 +313,7 @@ impl Pool {
             state = self.state();
         }
         while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.idle.wait(state);
         }
         let panicked = state.panicked;
         drop(state);

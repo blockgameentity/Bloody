@@ -19,7 +19,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -191,7 +191,7 @@ pub extern "win64" fn XDspActivate(
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = dsp.active.lock();
         if *active >= dsp.max_streams {
             return E_OUTOFMEMORY;
         }
@@ -225,7 +225,7 @@ pub extern "win64" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    *dsp.active.lock() -= 1;
     S_OK
 }
 

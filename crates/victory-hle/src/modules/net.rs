@@ -21,7 +21,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
 
@@ -69,7 +69,7 @@ type Handle = *mut c_void;
 /// Logs `what` for `destination` the first time (no payload, ever).
 fn once(what: &'static str, destination: String) {
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock();
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
         tracing::info!(%destination, "{what}");
         seen.push((what, destination));

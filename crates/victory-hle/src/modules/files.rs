@@ -16,7 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -42,7 +42,7 @@ pub(crate) use host;
 static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
 
 fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+    DRIVES.lock()
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already

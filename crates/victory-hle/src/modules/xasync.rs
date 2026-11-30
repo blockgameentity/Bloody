@@ -840,7 +840,10 @@ pub fn pending_with(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+    // Its own parking_lot lock: this state is shared with a spawned thread and
+    // a cancel, and neither should be able to poison the other's result. The
+    // Condvar-paired locks in this file stay std::sync (see `Port`).
+    type Data = parking_lot::Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
     extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is the
         // shared state until cleanup releases it.
@@ -860,7 +863,7 @@ pub fn pending_with(
                     Arc::increment_strong_count(state);
                     Arc::from_raw(state)
                 };
-                let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                let work = state.lock().0.take();
                 let block = data.block as usize;
                 std::thread::spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
@@ -869,7 +872,7 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        state.lock().1 = bytes;
                     }
                     // Completes the call this began with, not whatever the
                     // block holds by now: a canceled call is over (and does
@@ -880,7 +883,7 @@ pub fn pending_with(
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
+                let state = (*state).lock();
                 data.buffer
                     .cast::<u8>()
                     .copy_from(state.1.as_ptr(), state.1.len());
@@ -889,7 +892,7 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let state: Arc<Data> = Arc::new(parking_lot::Mutex::new((Some(Box::new(work)), Vec::new())));
     let context = Arc::into_raw(state);
     let hr = XAsyncBegin(
         block,

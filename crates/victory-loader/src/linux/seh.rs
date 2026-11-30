@@ -12,7 +12,7 @@
 //! here into title code goes through `asm::frame_call`, which leads a walk
 //! started inside it back into title frames.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::asm;
@@ -258,7 +258,7 @@ const MAX_VECTORED: usize = 64;
 /// `AddVectoredContinueHandler`; the handle removes it.
 pub fn add_vectored_handler(continue_handler: bool, first: bool, handler: usize) -> usize {
     let handle = NEXT_HANDLE.fetch_add(0x10, Ordering::Relaxed);
-    let mut lists = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lists = VECTORED.lock();
     let list = &mut lists[usize::from(continue_handler)];
     list.insert(if first { 0 } else { list.len() }, (handle, handler));
     handle
@@ -266,7 +266,7 @@ pub fn add_vectored_handler(continue_handler: bool, first: bool, handler: usize)
 
 /// `RemoveVectoredExceptionHandler` / `RemoveVectoredContinueHandler`.
 pub fn remove_vectored_handler(continue_handler: bool, handle: usize) -> bool {
-    let mut lists = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lists = VECTORED.lock();
     let list = &mut lists[usize::from(continue_handler)];
     let before = list.len();
     list.retain(|&(h, _)| h != handle);
@@ -283,7 +283,7 @@ fn call_vectored(
 ) -> bool {
     let mut handlers = [0usize; MAX_VECTORED];
     let n = {
-        let lists = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
+        let lists = VECTORED.lock();
         let list = &lists[usize::from(continue_handler)];
         for (slot, &(_, h)) in handlers.iter_mut().zip(list) {
             *slot = h;
@@ -1229,7 +1229,6 @@ mod tests {
         let (record, context) = unsafe { (&*(*info).record, &mut *(*info).context) };
         let Some(&page) = PAGES
             .lock()
-            .unwrap()
             .iter()
             .find(|&&p| (p..p + 0x800).contains(&record.address))
         else {
@@ -1270,7 +1269,7 @@ mod tests {
         // 0x40: mov [0x18], eax (a write); ret
         code(0x40, &[0x89, 0x04, 0x25, 0x18, 0, 0, 0, 0xC3], 0x40, 7);
         let page = code_page(&bytes);
-        PAGES.lock().unwrap().push(page);
+        PAGES.lock().push(page);
         let run = |at: usize| {
             // SAFETY: the code above, which returns eax.
             let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(page + at) };

@@ -23,7 +23,7 @@
 //!   `\` and `.`/`..` are resolved here instead.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
@@ -36,7 +36,7 @@ const LONG: usize = 248;
 static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
 
 fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+    DRIVES.lock()
 }
 
 /// A bitmask of the drive letters the *host* is using, `A` = bit 0.
@@ -290,7 +290,7 @@ mod tests {
     /// Every test mounts into a shared table, so they take turns.
     fn serial() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
-        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = LOCK.lock();
         clear();
         guard
     }

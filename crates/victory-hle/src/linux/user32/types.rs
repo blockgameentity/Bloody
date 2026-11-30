@@ -84,10 +84,10 @@ pub(crate) struct Desktop {
     pub(crate) queues: HashMap<u32, VecDeque<Msg>>,
 }
 
-pub(crate) static DESKTOP: Mutex<Option<Desktop>> = Mutex::new(None);
+pub(crate) static DESKTOP: parking_lot::Mutex<Option<Desktop>> = parking_lot::Mutex::new(None);
 
 pub(crate) fn desktop<R>(f: impl FnOnce(&mut Desktop) -> R) -> R {
-    let mut d = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = DESKTOP.lock();
     f(d.get_or_insert_with(|| Desktop {
         next_atom: 0xC000,
         next_window: 0x1_0010,

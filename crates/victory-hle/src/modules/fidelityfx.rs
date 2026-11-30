@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use victory_gpu::object::Object;
@@ -174,7 +174,7 @@ fn original(i: usize) -> Option<*const ()> {
 }
 
 fn contexts<T>(f: impl FnOnce(&mut HashMap<usize, Created>) -> T) -> T {
-    let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut contexts = CONTEXTS.lock();
     f(contexts.get_or_insert_with(HashMap::new))
 }
 
@@ -283,7 +283,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         // SAFETY: the title passes a description.
         let kind = unsafe { (*desc).kind };
         static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = SEEN.lock();
         if !seen.contains(&kind) && seen.len() < 32 {
             seen.push(kind);
             tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
@@ -335,7 +335,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 /// Each reason the title's own upscaling ran instead, once.
 fn refused(why: &'static str) {
     static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock();
     if !seen.contains(&why) {
         seen.push(why);
         tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");

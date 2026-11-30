@@ -67,9 +67,8 @@ static STUBS: parking_lot::RwLock<Option<(usize, usize)>> = parking_lot::RwLock:
 pub fn in_stubs(address: usize) -> bool {
     STUBS
         .read()
-        .ok()
-        .and_then(|range| *range)
-        .is_some_and(|(start, end)| (start..end).contains(&address))
+        .as_ref()
+        .is_some_and(|&(start, end)| (start..end).contains(&address))
 }
 
 /// Total number of calls that reached an unimplemented-import stub.
@@ -360,7 +359,8 @@ impl ThunkBlock {
             .map_err(|e| anyhow::anyhow!("reserving {len} bytes for import stubs: {e}"))?;
         // Recorded before anything can call a stub, so a fault handler running
         // on another thread sees the range.
-        if let Ok(mut range) = STUBS.write() {
+        {
+            let mut range = STUBS.write();
             let start = memory.as_ptr() as usize;
             *range = Some((start, start + memory.len()));
         }

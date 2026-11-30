@@ -153,12 +153,21 @@ static SHELL_VTABLE: Methods<6> = Methods([
     acquire_deferral as *const (), // 0x20
     close_deferral as *const (),   // 0x28
 ]);
+// The same shape as the Windows table, and it has to be: a title indexes a
+// method by *offset*, not by name, so `[shell + 0x20]` is slot 4 whatever the
+// host. A 4-slot table made that read land past the end of the array, on
+// whatever static data happened to follow, and calling it jumped into padding --
+// the `int3` at `+0x2219650` that the title never recovers from (2026-11-30).
+// An absent method answers through `missing::<N>`, which reports the slot and
+// returns NOT_IMPLEMENTED; it is never a shorter array.
 #[cfg(not(windows))]
-static SHELL_VTABLE: Methods<4> = Methods([
+static SHELL_VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     launch_uri as *const (),
+    missing::<4> as *const (),
+    missing::<5> as *const (),
 ]);
 
 static CAPTURE_VTABLE: Methods<6> = Methods([

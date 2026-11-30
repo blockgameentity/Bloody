@@ -11,7 +11,7 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -139,8 +139,8 @@ struct State {
     dequeued: u32,
 }
 
-fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
-    c.state.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(c: &Connection) -> parking_lot::MutexGuard<'_, State> {
+    c.state.lock()
 }
 
 pub extern "win64" fn XApuConnect(

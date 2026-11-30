@@ -348,7 +348,7 @@ impl Pending {
             }
         });
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = lock.lock();
         done.notify_all();
     }
 }
@@ -519,7 +519,7 @@ static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::Z
 /// when its frames stop that long (the access violation at
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spent = COMPUTE_SPENT.lock();
     if spent.0 != frame {
         *spent = (frame, Duration::ZERO);
     }
@@ -528,7 +528,7 @@ fn compute_room(frame: u64) -> bool {
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
 fn compute_spent(frame: u64, took: Duration) {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spent = COMPUTE_SPENT.lock();
     if spent.0 != frame {
         *spent = (frame, Duration::ZERO);
     }
@@ -592,7 +592,7 @@ fn wait(p: &Pending, frame: u64) {
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
     let left = {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = spent_of.lock();
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
@@ -607,13 +607,13 @@ fn wait(p: &Pending, frame: u64) {
     }
     let started = Instant::now();
     let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = lock.lock();
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done.wait_timeout(held, rest).0;
     }
     drop(held);
     let waited = started.elapsed().min(left);
@@ -626,7 +626,7 @@ fn wait(p: &Pending, frame: u64) {
         );
     }
     {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = spent_of.lock();
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
             if shared {
@@ -774,7 +774,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -789,12 +789,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
 const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = AVAILABLE.wait(queue);
     }
 }
 
@@ -849,7 +849,7 @@ fn workers() -> bool {
                         let p = next(screens_only);
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut queue = QUEUE.lock();
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }

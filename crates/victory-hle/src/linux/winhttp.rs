@@ -8,9 +8,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use victory_loader::linux::teb;
@@ -43,7 +43,7 @@ struct Session {
 static SESSIONS: Mutex<Option<HashMap<Hinternet, Session>>> = Mutex::new(None);
 
 fn sessions<R>(f: impl FnOnce(&mut HashMap<Hinternet, Session>) -> R) -> R {
-    let mut s = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = SESSIONS.lock();
     f(s.get_or_insert_with(HashMap::new))
 }
 

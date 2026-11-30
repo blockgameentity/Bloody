@@ -613,7 +613,7 @@ impl Capture {
         if let Some(e) = lock(&failed).take() {
             return Err(e.into());
         }
-        self.contents = contents.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.contents = contents.into_inner();
         Ok(())
     }
 
@@ -781,7 +781,7 @@ impl Capture {
         if let Some(e) = lock(&failed).take() {
             return Err(e.into());
         }
-        let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut out = out.into_inner();
         out.sort_by_key(|d| (d.res, d.at));
         Ok(out)
     }

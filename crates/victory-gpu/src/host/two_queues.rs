@@ -311,7 +311,7 @@ pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait) {
     let Some(by) = super::late_met_by(wait) else {
         return;
     };
-    let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut after = AFTER.lock();
     match after.iter_mut().find(|a| a.0 == queue) {
         Some(a) => a.1 = a.1.max(by),
         None => after.push((queue, by)),
@@ -324,7 +324,7 @@ pub(crate) fn take_after(queue: usize) -> u64 {
     if !on() {
         return 0;
     }
-    let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut after = AFTER.lock();
     match after.iter().position(|a| a.0 == queue) {
         Some(i) => after.swap_remove(i).1,
         None => 0,
@@ -353,7 +353,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
     let mut textures = Vec::new();
     for list in runs {
-        let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+        let states = list.states.lock();
         for (key, (first, last, copy)) in states.iter() {
             textures.push(*key);
             holds |= holds_of(*first, *last);
@@ -362,7 +362,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
             }
         }
         drop(states);
-        if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if !list.twins.lock().is_empty() {
             holds |= TWINS;
         }
     }
@@ -406,7 +406,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
         after: probe.title.map_or(0, |t| t.1),
     };
     let placed = {
-        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plan = PLAN.lock();
         plan.get_or_insert_with(Plan::default).place(&ask, finished)
     };
     let by = match title {

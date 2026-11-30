@@ -1024,14 +1024,14 @@ impl Player {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
                         made.lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            
                             .push((p.id, m));
                     }
                 });
             }
         });
         let mut refused = Vec::new();
-        for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (id, m) in made.into_inner() {
             match m {
                 Ok(p) => drop(self.pipelines.insert(id, p)),
                 Err(e) => refused.push((id, e)),
@@ -1483,14 +1483,14 @@ impl Player {
                             } else if let Err(e) = read_at(file, to, *from) {
                                 failed
                                     .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
+                                    
                                     .get_or_insert(e);
                             }
                         }
                     });
                 }
             });
-            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(e) = failed.into_inner() {
                 return Err(e).context("the capture's contents");
             }
             let list: Vec<(&T, u64, u64)> = batch

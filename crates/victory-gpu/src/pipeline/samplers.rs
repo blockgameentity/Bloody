@@ -109,7 +109,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
     let supported = crate::sampler::aniso_point_mip(&host.device);
     let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
-        let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
+        let seen = SEEN.read();
         if seen.as_ref().is_some_and(|seen| words.iter().all(|w| seen.contains(w))) {
             return;
         }
@@ -173,7 +173,7 @@ fn open_alone() -> Option<std::fs::File> {
 /// list's order, then `mine` where new (added to the list). How many this
 /// process has made in all.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = MADE.lock();
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
@@ -211,7 +211,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
         }
     }
     drop(file);
-    let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.write();
     seen.get_or_insert_default().extend(new);
     made.known.len()
 }

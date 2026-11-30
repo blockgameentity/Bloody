@@ -86,15 +86,15 @@ pub extern "win64" fn malloc(n: usize) -> *mut u8 {
 /// So `malloc` records each block it grants, and `free` releases only a
 /// recorded one. A pointer that is not ours is *ignored*, which is what a
 /// title's own static storage deserves: it is not ours to release.
-static GRANTED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
-    std::sync::Mutex::new(None);
+static GRANTED: parking_lot::Mutex<Option<std::collections::HashSet<usize>>> =
+    parking_lot::Mutex::new(None);
 
 /// Records a block as ours.
 fn remember(block: *mut u8) {
     if block.is_null() {
         return;
     }
-    let mut granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut granted = GRANTED.lock();
     granted
         .get_or_insert_with(std::collections::HashSet::new)
         .insert(block as usize);
@@ -102,7 +102,7 @@ fn remember(block: *mut u8) {
 
 /// Forgets a block, answering whether it was ours.
 fn forget(block: *mut u8) -> bool {
-    let mut granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut granted = GRANTED.lock();
     granted
         .as_mut()
         .is_some_and(|set| set.remove(&(block as usize)))

@@ -58,7 +58,7 @@ pub(crate) struct Job {
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
+        let mut then = self.then.lock();
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
@@ -101,7 +101,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     };
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let way = ON_THEIR_WAY.lock();
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
@@ -111,7 +111,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || copy.holds.lock().is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
         || crate::resource::is_aliased(resource)
@@ -136,7 +136,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut way = ON_THEIR_WAY.lock();
         way.push((job.copy.serial, job.clone()));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
     }
@@ -145,7 +145,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    QUEUE.0.lock().push_back(job.clone());
     QUEUE.1.notify_one();
 }
 
@@ -156,13 +156,13 @@ pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut way = ON_THEIR_WAY.lock();
     let waiting = way.len();
     let started = std::time::Instant::now();
     while !way.is_empty() && started.elapsed().as_millis() < 2000 {
         way = LANDED
             .wait_timeout(way, std::time::Duration::from_millis(50))
-            .unwrap_or_else(|e| e.into_inner())
+            
             .0;
     }
     waiting
@@ -175,10 +175,10 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut way = ON_THEIR_WAY.lock();
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).0;
     }
 }
 
@@ -240,9 +240,9 @@ impl Worker {
         loop {
             let mut jobs = Vec::new();
             {
-                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queue = QUEUE.0.lock();
                 while queue.is_empty() {
-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    queue = QUEUE.1.wait(queue);
                 }
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
@@ -333,7 +333,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let then = job.then.lock().take();
         for f in then.into_iter().flatten() {
             f();
         }
@@ -341,7 +341,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
     {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut way = ON_THEIR_WAY.lock();
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();

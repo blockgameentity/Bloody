@@ -298,7 +298,7 @@ impl Asking {
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                    held = ASKING.1.wait(held);
                 }
                 held
             });
@@ -353,7 +353,7 @@ impl Askings {
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                    held = ASKING.1.wait(held);
                 }
                 held
             });
@@ -636,7 +636,7 @@ fn ask_early(every: std::time::Duration) {
             let now = ASKED.load(Relaxed);
             idle = if now == last { idle + 1 } else { 0 };
             while idle > IDLE {
-                hot = HOT_MOVED.wait(hot).unwrap_or_else(|e| e.into_inner());
+                hot = HOT_MOVED.wait(hot);
                 idle = 0;
             }
             round += 1;
@@ -747,7 +747,7 @@ impl AskedFirst {
         let done = &*self.0;
         let mut made = done.0.lock();
         while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+            made = done.1.wait(made);
         }
     }
 }

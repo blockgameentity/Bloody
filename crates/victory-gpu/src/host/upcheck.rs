@@ -114,7 +114,7 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
     }
     let at = at + skip;
     let (mut was, new) = (was[skip..skip + n].to_vec(), new[skip..skip + n].to_vec());
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = NOTED.lock();
     let noted = noted.entry(copy).or_default();
     // What was noted before in this submission has not gone up yet: the card
     // knows what stood there before that. And what it took is not what goes
@@ -157,7 +157,7 @@ pub(super) fn record(
     list: &ID3D12GraphicsCommandList,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Looks> {
-    let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut noted = std::mem::take(&mut *NOTED.lock());
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
     let mut total = 0;
     for (shadow, _) in dirty {
@@ -220,7 +220,7 @@ impl Looks {
     pub(super) fn read(self) {
         // SAFETY: the mapping holds an answer for each; the card has run.
         let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
-        let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stale = STALE.lock();
         for ((shadow, bytes), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
             let (start, len) = shadow.span();
             let e = stale.entry((start, len)).or_default();
@@ -281,7 +281,7 @@ static KNOWN: Mutex<BTreeMap<u64, Known>> = Mutex::new(BTreeMap::new());
 
 /// Offsets `[from, to)` of a copy were declared as written.
 pub(super) fn declared(copy: u64, from: usize, to: usize) {
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = KNOWN.lock();
     let known = known.entry(copy).or_default();
     if !known.declared.iter().any(|r| r.0 <= from && to <= r.1) {
         join_ranges(&mut known.declared, [(from, to)]);
@@ -290,7 +290,7 @@ pub(super) fn declared(copy: u64, from: usize, to: usize) {
 
 /// A piece from offset `at` on of a copy was fetched.
 pub(super) fn fetched(copy: u64, at: usize) {
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = KNOWN.lock();
     known.entry(copy).or_default().fetched.insert(at / PIECE, crate::frame::current());
 }
 
@@ -303,7 +303,7 @@ fn forget_gone(known: &mut BTreeMap<u64, Known>, live: impl IntoIterator<Item = 
 }
 
 fn known(copy: u64, at: usize) -> String {
-    let all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let all = KNOWN.lock();
     let Some(known) = all.get(&copy) else {
         return "no shader was declared to write the buffer".into();
     };
@@ -344,7 +344,7 @@ pub(super) fn reads(runs: &[&HostList]) {
     if writes.is_empty() {
         return;
     }
-    let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut crossed = CROSSED.lock();
     for list in runs {
         for step in &list.deferred().copies {
             let Step::Refresh(shadow, at, len) = step else {
@@ -391,7 +391,7 @@ pub(super) fn order(runs: &[&HostList]) {
     let (mut read, mut written, mut copied): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) =
         (Vec::new(), Vec::new(), Vec::new());
     let meets = |all: &[(usize, usize)], from: usize, to: usize| all.iter().rev().find(|r| r.0 < to && from < r.1).copied();
-    let mut misplaced = MISPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut misplaced = MISPLACED.lock();
     for list in runs {
         for step in &list.deferred().copies {
             match step {
@@ -524,7 +524,7 @@ fn look(host: &Host) -> Option<u64> {
     // what is known of copies that are gone is let go, or `KNOWN` would keep
     // an entry per copy ever written.)
     {
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = KNOWN.lock();
         forget_gone(&mut known, copies.iter().map(|s| s.id()));
     }
     let pass = pass(host)?;
@@ -677,7 +677,7 @@ mod tests {
         // Bytes 5..18 of a copy: the words at 8 and 12.
         let (was, new): (Vec<u8>, Vec<u8>) = ((5..18).collect(), (105..118).collect());
         note(u64::MAX, 5, &was, &new);
-        let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&u64::MAX).expect("noted");
+        let noted = NOTED.lock().remove(&u64::MAX).expect("noted");
         let [t] = &noted[..] else { panic!("one piece") };
         assert_eq!((t.at, &t.was[..], &t.new[..]), (8, &was[3..11], &new[3..11]));
     }
@@ -862,7 +862,7 @@ mod tests {
         host.execute_own(&b);
         settle_now(WHY_SYNC);
         let undone = card(host, &shadow)[(5 << 16) + 512] == 0;
-        let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = STALE.lock();
         let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
         eprintln!("undone on the card: {undone}; the check found {found} words");
         assert_eq!((undone, found), (true, 16));
@@ -967,7 +967,7 @@ mod tests {
             }
         }
         eprintln!("read another submission's value (round, submission, whose + 1): {wrong:?}");
-        let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = STALE.lock();
         let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
         eprintln!("the check at sends found {found} words");
         assert!(wrong.is_empty());

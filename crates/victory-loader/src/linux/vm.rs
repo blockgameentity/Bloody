@@ -49,7 +49,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// `SYSTEM_INFO.dwPageSize`.
 pub const PAGE: usize = 0x1000;
@@ -212,7 +212,7 @@ struct State {
 
 type Shown = BTreeMap<(usize, u64), Vec<usize>>;
 
-static STATE: Mutex<State> = Mutex::new(State {
+static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     runs: BTreeMap::new(),
     pool: None,
     pool_pages: 0,
@@ -220,8 +220,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     shown: BTreeMap::new(),
 });
 
-fn state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> parking_lot::MutexGuard<'static, State> {
+    STATE.lock()
 }
 
 fn down(a: usize, step: usize) -> usize {
@@ -1549,7 +1549,7 @@ mod tests {
 
     /// The physical pool is one per process: tests that check which pages
     /// they get back take turns.
-    static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static POOL_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     fn q(a: usize) -> MemoryBasicInformation {
         query(a).unwrap()
@@ -1874,7 +1874,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_free() {
-        let _pool = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = POOL_TESTS.lock();
         let mut pages = [0u64; 3];
         phys_alloc(&mut pages).unwrap();
         assert!(phys_fd().is_some());
@@ -1908,7 +1908,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_into_a_placeholder() {
-        let _pool = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = POOL_TESTS.lock();
         let mut pages = [0u64; 2];
         phys_alloc(&mut pages).unwrap();
         let g = PHYS_PAGE;
@@ -2051,7 +2051,7 @@ mod tests {
     #[test]
     fn writes_through_any_alias_count() {
         crate::linux::signals::install();
-        let _pool = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = POOL_TESTS.lock();
         let g = PHYS_PAGE;
         let mut pages = [0u64; 2];
         phys_alloc(&mut pages).unwrap();

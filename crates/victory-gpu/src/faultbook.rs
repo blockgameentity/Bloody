@@ -76,7 +76,7 @@ pub(crate) fn note(what: What, a: usize, b: usize, c: u64) {
     // SAFETY: a question about this thread.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let record = Record { at: ticks(), a: a as u64, b: b as u64, c, thread, what: what as u32 };
-    BOOK.lock().unwrap_or_else(|e| e.into_inner()).push(record);
+    BOOK.lock().push(record);
 }
 
 /// A frame ended.
@@ -100,7 +100,7 @@ pub(crate) fn frame() {
             return;
         }
         ON.store(false, Relaxed);
-        let records = std::mem::take(&mut *BOOK.lock().unwrap_or_else(|e| e.into_inner()));
+        let records = std::mem::take(&mut *BOOK.lock());
         let file = format!("{file}.{}.bin", MADE.fetch_add(1, Relaxed));
         std::thread::spawn(move || {
             // SAFETY: plain data, every byte of it written.

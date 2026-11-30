@@ -526,7 +526,7 @@ pub(crate) fn presented() {
         writing: false,
         before: None,
     });
-    let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stage = STAGE.lock();
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
@@ -575,7 +575,7 @@ pub(crate) fn presented() {
         let data = end();
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
         crate::host::timeline_restart();
-        let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stage = STAGE.lock();
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;
     };

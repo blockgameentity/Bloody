@@ -481,8 +481,8 @@ mod tests {
     /// failure, and a machine with one gets a queue whose fence starts at 0.
     #[test]
     fn a_queue_opens_or_skips_cleanly() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _serial = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _serial = LOCK.lock();
         let recorder = match Recorder::open(c"victory record test", &[], 2) {
             Ok(Some(recorder)) => recorder,
             Ok(None) => return, // no loader or no adapter here

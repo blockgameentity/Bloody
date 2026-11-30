@@ -75,7 +75,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
-    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut phase = PHASE.lock();
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
         number: 0,

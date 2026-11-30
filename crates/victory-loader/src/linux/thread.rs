@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::image::LoadedImage;
 use super::teb::{self, Teb};
@@ -159,15 +159,11 @@ pub fn current_id() -> u32 {
 
 /// Code run when an attached thread goes away, after `DLL_THREAD_DETACH`
 /// and before its TLS blocks and TEB are freed (FLS callbacks).
-static EXIT_HOOKS: Mutex<Vec<fn(&mut Teb)>> = Mutex::new(Vec::new());
+static EXIT_HOOKS: parking_lot::Mutex<Vec<fn(&mut Teb)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Adds a hook every detaching thread runs; hooks are never removed.
 pub fn add_exit_hook(hook: fn(&mut Teb)) {
-    EXIT_HOOKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(hook);
-}
+    EXIT_HOOKS.lock().push(hook);}
 
 /// The calling thread's TEB, its stack bounds, TLS blocks and GS base:
 /// everything of an attach but `DLL_THREAD_ATTACH`.
@@ -225,7 +221,7 @@ fn detach() {
         return;
     }
     notify_all(DLL_THREAD_DETACH);
-    let hooks = EXIT_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hooks = EXIT_HOOKS.lock().clone();
     for hook in hooks {
         // SAFETY: the calling thread's own TEB.
         hook(unsafe { &mut *teb });
@@ -328,7 +324,7 @@ struct Mapped {
 }
 
 /// Every title image we mapped; attached ones in initialisation order.
-static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
+static IMAGES: parking_lot::Mutex<Vec<Mapped>> = parking_lot::Mutex::new(Vec::new());
 
 fn images() -> parking_lot::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock()

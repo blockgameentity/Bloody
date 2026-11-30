@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -106,7 +106,7 @@ impl Made {
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks[index as usize % Self::LOCKS].lock()
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -275,11 +275,11 @@ static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec:
 /// texture at `start` ends there, whatever its full size. `None`: no view
 /// in a slot shaders pick by index describes memory in that range.
 pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = PLACED_SPANS.lock();
     heaps
         .iter()
         .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).next_start(start, end))
+        .filter_map(|spans| spans.lock().next_start(start, end))
         .min()
 }
 
@@ -287,11 +287,11 @@ pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.
 pub(crate) fn first_viewed(start: u64) -> Option<u32> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = PLACED_SPANS.lock();
     heaps
         .iter()
         .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).first_viewed(start))
+        .filter_map(|spans| spans.lock().first_viewed(start))
         .min()
 }
 
@@ -303,14 +303,14 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
-    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+    RESHOWN.lock().push(start);
 }
 
 /// [`levels_changed`] once the submissions begun so far (that of the list
 /// whose step calls this among them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
     let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    RESHOWN_AFTER.lock().push((after, start));
 }
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -407,7 +407,7 @@ static BEFORE: Mutex<std::collections::BTreeMap<u32, (u64, u64, (u64, u64), &'st
 fn note_before(index: u32, was: u64, by: &'static str) {
     if crate::book::on() {
         let entry = (was, crate::host::now_ms(), crate::host::submissions(), by);
-        BEFORE.lock().unwrap_or_else(|e| e.into_inner()).insert(index, entry);
+        BEFORE.lock().insert(index, entry);
     }
 }
 
@@ -557,7 +557,7 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
-    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = PENDING_LIST_FLIPS.lock();
     let pos = pending.iter().position(|p| p.id == id)?;
     let entry = pending.swap_remove(pos);
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -601,7 +601,7 @@ static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::co
 /// its memory alone, where a texture refused for want of room is tried
 /// again.
 pub(crate) fn levels_waiting(start: u64) {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
+    WAITING.lock().insert(start, crate::host::moment());
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
@@ -618,7 +618,7 @@ const SHORT_IN_A_ROW: u32 = 8;
 
 /// The placed texture at `start` was filled with less than was mapped.
 pub(crate) fn read_short(start: u64) {
-    let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut short = SHORT.lock();
     let times = short.1.entry(start).or_insert(0);
     *times += 1;
     if *times <= SHORT_IN_A_ROW {
@@ -628,7 +628,7 @@ pub(crate) fn read_short(start: u64) {
 
 /// The placed texture at `start` was filled with all that was mapped.
 pub(crate) fn read_all(start: u64) {
-    let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut short = SHORT.lock();
     if !short.1.is_empty() {
         short.1.remove(&start);
     }
@@ -907,7 +907,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ranges = PAGE_WRITTEN.lock();
     PAGE_WRITES[0].fetch_add(1, Relaxed);
     if let Some(last) = ranges.last_mut()
         && last.1 == start
@@ -969,7 +969,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ranges = REMAPPED.lock();
     STALE[1].fetch_add(1, Relaxed);
     // Pages are mapped one after the other.
     if let Some(last) = ranges.last_mut()
@@ -2132,7 +2132,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().1.get((index - host.count) as usize).copied();
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2142,7 +2142,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         if let Some(at) = host.written.get(slot as usize) {
             text.push_str(&format!(", written last at {:.1} s", f64::from(at.load(Relaxed)) / 1e3));
         }
-        let before = BEFORE.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
+        let before = BEFORE.lock().get(&index).copied();
         if let Some((was, at, (started, finished), by)) = before {
             let what = match view_at(was as u32, (was >> 32) as u32) {
                 _ if was == 0 => "nothing (or the neutral texture)".into(),
@@ -2191,7 +2191,7 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = GPU_RANGES.lock();
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -2457,7 +2457,7 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+        GPU_RANGES.lock().push((
             gpu,
             u64::from(size) * u64::from(step),
             u64::from(step),
@@ -2516,7 +2516,6 @@ impl HostHeap {
                 if !sampler {
                     PLACED_SPANS
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .push(std::sync::Arc::downgrade(&spans));
                 }
                 spans
@@ -2648,7 +2647,7 @@ impl HostHeap {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let started = std::time::Instant::now();
-                let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                let queue = self.textures.lock();
                 super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
                 queue
             }
@@ -2678,7 +2677,7 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.next.lock();
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -2823,7 +2822,7 @@ impl HostHeap {
         } else {
             self.queue(super::queue_site::OTHER).writes
         };
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
@@ -2912,13 +2911,13 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *REMAPPED.lock());
         if ranges.is_empty() {
             return 0;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
         };
         slots.sort_unstable();
@@ -2941,12 +2940,12 @@ impl HostHeap {
         if self.sampler {
             return 0;
         }
-        let starts = std::mem::take(&mut SHORT.lock().unwrap_or_else(|e| e.into_inner()).0);
+        let starts = std::mem::take(&mut SHORT.lock().0);
         if starts.is_empty() {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -2975,14 +2974,14 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock());
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = BAKE_PAGE_WRITTEN.lock();
             kept.extend(ranges);
             if kept.len() > 256 {
                 join(&mut kept);
@@ -3000,13 +2999,13 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock());
         if ranges.is_empty() {
             return 0;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
         if slots.is_empty() {
@@ -3032,7 +3031,7 @@ impl HostHeap {
     fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
         slots.sort_unstable();
@@ -3107,7 +3106,7 @@ impl HostHeap {
             return 0;
         }
         let starts: Vec<u64> = {
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting = WAITING.lock();
             if waiting.is_empty() {
                 return 0;
             }
@@ -3126,7 +3125,7 @@ impl HostHeap {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -3154,10 +3153,10 @@ impl HostHeap {
             return 0;
         }
         {
-            let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut after = RESHOWN_AFTER.lock();
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
-                let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
+                let mut now = RESHOWN.lock();
                 after.retain(|&(at, start)| {
                     if at <= finished {
                         now.push(start);
@@ -3166,12 +3165,12 @@ impl HostHeap {
                 });
             }
         }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+        let starts = std::mem::take(&mut *RESHOWN.lock());
         if starts.is_empty() {
             return 0;
         }
         let slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
@@ -3215,7 +3214,7 @@ impl HostHeap {
         };
         let now = crate::host::now_ms();
         {
-            let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let mut away = self.away.lock();
             match away.get(&index) {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
@@ -3312,7 +3311,7 @@ impl HostHeap {
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            FLIPS.lock().push(flip);
         });
     }
 
@@ -3341,7 +3340,7 @@ impl HostHeap {
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = PENDING_LIST_FLIPS.lock();
             pending.push(PendingListFlip {
                 id,
                 origin,
@@ -3369,7 +3368,7 @@ impl HostHeap {
                 return;
             };
             flip.after = crate::host::submissions().0;
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            FLIPS.lock().push(flip);
         });
     }
 
@@ -3380,18 +3379,18 @@ impl HostHeap {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = PENDING_LIST_FLIPS.lock();
             if pending.iter().any(|p| p.flip.heap == own) {
                 return true;
             }
         }
         {
-            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let flips = FLIPS.lock();
             if flips.iter().any(|f| f.heap == own && f.after > finished) {
                 return true;
             }
         }
-        let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+        let after = RESHOWN_AFTER.lock();
         after.iter().any(|&(at, _)| at > finished)
     }
 
@@ -3404,7 +3403,7 @@ impl HostHeap {
             return Vec::new();
         }
         let own = std::ptr::from_ref(self) as usize;
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = PENDING_LIST_FLIPS.lock();
         let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
             pending.drain(..).partition(|p| p.flip.heap == own);
         *pending = rest;
@@ -3416,7 +3415,7 @@ impl HostHeap {
     /// [`HostHeap::take_pending_list_flips`] so its originating command list
     /// still flips it out of `neutral()` once submitted.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = PENDING_LIST_FLIPS.lock();
         pending.push(item);
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
     }
@@ -3479,7 +3478,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut flips = FLIPS.lock();
             if flips.is_empty() {
                 return 0;
             }
@@ -3491,7 +3490,7 @@ impl HostHeap {
         };
         // Held back by `show_new_later`: no longer once flipped.
         {
-            let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = NEW_PENDING.lock();
             if !pending.is_empty() {
                 for f in &ready {
                     pending.remove(&(f.heap, f.index, f.key));
@@ -3588,7 +3587,7 @@ impl HostHeap {
             .filter_map(|(i, slot)| {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let r = slot.lock();
                     windows::core::Interface::as_raw(r.as_ref()?) as usize
                 };
                 raws.contains(&raw).then(|| {
@@ -3631,7 +3630,7 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
-        let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+        let mut away = self.away.lock();
         if !away.is_empty() {
             away.remove(&index);
         }
@@ -3934,7 +3933,7 @@ impl HostHeap {
         } else {
             use std::sync::atomic::Ordering::Relaxed;
             SPANS_QUICK[1].fetch_add(1, Relaxed);
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut placed = self.placed.lock();
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
@@ -4020,7 +4019,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.next.lock();
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
@@ -4161,7 +4160,7 @@ impl HostHeap {
         };
         let old = {
             use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = slot.lock();
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
@@ -4183,7 +4182,7 @@ impl HostHeap {
         };
         let old = {
             use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = slot.lock();
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
@@ -4199,7 +4198,7 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index as usize)?.lock().clone()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4430,7 +4429,7 @@ impl HostHeap {
     /// start again, and the buffer pass would look at 2,048 slots for one
     /// that changed.
     pub(crate) fn copied_begin(&self, step: usize) -> Copied<'_> {
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.copied.lock();
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
@@ -4469,13 +4468,13 @@ impl HostHeap {
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+        self.waiting.lock().push_back((frame, slots));
     }
 
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = self.waiting.lock();
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
             out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
@@ -4618,7 +4617,7 @@ impl HostHeap {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
                 let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                if !NEW_PENDING.lock().insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -4637,7 +4636,7 @@ impl HostHeap {
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                FLIPS.lock().push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
@@ -4757,13 +4756,13 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     impl Drop for Place {
         fn drop(&mut self) {
             if let Some(place) = self.0 {
-                PLACES.lock().unwrap_or_else(|e| e.into_inner()).0.push(place);
+                PLACES.lock().0.push(place);
             }
         }
     }
     thread_local! {
         static PLACE: Place = {
-            let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut places = PLACES.lock();
             Place(places.0.pop().or_else(|| {
                 (places.1 < THREADS).then(|| {
                     places.1 += 1;
@@ -5576,7 +5575,7 @@ fn make_twinned(
                     let own = unsafe { texture.GetDesc() }.Format.0;
                     if matches!(own, 19..=22 | 44..=47) {
                         static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut seen = SEEN.lock();
                         if seen.len() < 64 && !seen.contains(&(own, *desc)) {
                             seen.push((own, *desc));
                             tracing::info!(
@@ -5729,7 +5728,7 @@ fn make_twinned(
                     static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                     static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut said = SAID.lock();
                     if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
                         tracing::warn!(
                             address = format_args!("{at:#x}"),
@@ -8717,7 +8716,7 @@ mod bake_flip_tests {
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = PENDING_LIST_FLIPS.lock();
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
@@ -8743,7 +8742,7 @@ mod bake_flip_tests {
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = PENDING_LIST_FLIPS.lock();
             for (id, idx) in [(id1, 10), (id2, 11)] {
                 pending.push(PendingListFlip {
                     id,

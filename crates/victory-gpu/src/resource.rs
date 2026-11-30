@@ -4033,7 +4033,7 @@ fn hand_out_resource(
             TARGET_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TARGETS_AT
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                
                 .insert(resource.data() as u64, at);
         }
         if !lazy() {
@@ -4070,7 +4070,7 @@ impl Drop for Resource {
             .host
             .made
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            
             .take();
         #[cfg(feature = "diagnostics")]
         if made

@@ -578,7 +578,7 @@ impl Player {
                 });
             }
         });
-        Ok(out.into_inner().unwrap_or_else(|e| e.into_inner()))
+        Ok(out.into_inner())
     }
 
     /// Runs the unit `runs` times (memory is as at its start, and is put

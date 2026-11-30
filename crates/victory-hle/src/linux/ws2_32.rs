@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use victory_loader::linux::teb;
@@ -128,7 +128,7 @@ static STARTED: AtomicU32 = AtomicU32::new(0);
 static SOCKETS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
 
 fn sockets<R>(f: impl FnOnce(&mut HashSet<i32>) -> R) -> R {
-    let mut s = SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = SOCKETS.lock();
     f(s.get_or_insert_with(HashSet::new))
 }
 
@@ -339,7 +339,7 @@ fn loopback(ip: IpAddr) -> bool {
 
 fn once(what: &'static str, to: SocketAddr) {
     static SEEN: Mutex<Vec<(&str, SocketAddr)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock();
     if !seen.contains(&(what, to)) {
         tracing::info!(%to, "{what}");
         seen.push((what, to));

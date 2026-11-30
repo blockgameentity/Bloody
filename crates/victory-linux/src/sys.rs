@@ -204,9 +204,9 @@ mod tests {
     /// One mapping test at a time, against the process's single table: two
     /// simultaneous reservations would be given different bases, but the
     /// address space is shared and the point of these tests is the mapping.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    fn serial() -> parking_lot::MutexGuard<'static, ()> {
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        LOCK.lock()
     }
 
     #[test]

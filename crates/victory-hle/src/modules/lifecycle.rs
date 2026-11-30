@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -35,11 +35,11 @@ static ROUTINES: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 static CONSTRAINED: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 
 fn routines() -> MutexGuard<'static, Vec<Registration>> {
-    ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+    ROUTINES.lock()
 }
 
 fn constrained() -> MutexGuard<'static, Vec<Registration>> {
-    CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
+    CONSTRAINED.lock()
 }
 
 /// How long the console lets suspend routines run before it ends the title.
@@ -290,7 +290,7 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
 
 fn capture_mouse(hwnd: HWND, active: bool) {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
-    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = MOUSE_CAPTURE.lock();
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
@@ -323,7 +323,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
-    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = MOUSE_CAPTURE.lock();
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
         if state.window == 0 || wm::GetForegroundWindow() as usize != state.window { return None; }
@@ -602,7 +602,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+        let mut then = then.lock();
         tracing::info!("{how}; ending the title");
         if let Some(then) = then.take() {
             then();

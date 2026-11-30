@@ -58,8 +58,8 @@ pub fn append_to_log(text: &str) {
 }
 
 /// The title's last lines of debug output, kept for crash reports.
-static SAID: std::sync::Mutex<std::collections::VecDeque<String>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static SAID: parking_lot::Mutex<std::collections::VecDeque<String>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
 const SAID_LINES: usize = 8;
 
 /// Keeps a line of the title's debug output for the next crash report.
@@ -67,7 +67,7 @@ pub fn note_title_output(line: &str) {
     if line.is_empty() {
         return;
     }
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock();
     if said.len() == SAID_LINES {
         said.pop_front();
     }
@@ -77,7 +77,9 @@ pub fn note_title_output(line: &str) {
 /// The kept lines, one per report line; nothing if another thread holds
 /// them (it may be the one that faulted).
 pub fn title_output() -> String {
-    let Ok(said) = SAID.try_lock() else {
+    // `parking_lot`'s `try_lock` answers `Option`, not `Result`: there is no
+    // poison to report, only "someone else holds it".
+    let Some(said) = SAID.try_lock() else {
         return String::new();
     };
     said.iter()

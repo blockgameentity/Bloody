@@ -127,7 +127,7 @@ pub(crate) fn reserve_early() {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if builder { 3200 } else { 0 });
-        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut early = EARLY.lock();
         for _ in 0..(mb << 20) / EARLY_PIECE {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH) else {
                 break;
@@ -155,7 +155,7 @@ fn from_early(len: usize) -> Option<usize> {
 }
 
 fn commit_early_piece(pieces: &Mutex<Vec<usize>>, commit: impl FnOnce(usize) -> bool) -> Option<usize> {
-    let mut pieces = pieces.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pieces = pieces.lock();
     let &at = pieces.last()?;
     if commit(at) {
         return pieces.pop();
@@ -182,7 +182,7 @@ pub fn reserve_space() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = POOL.lock();
         for _ in 0..POOL_PIECES {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN) else {
                 break;
@@ -197,7 +197,7 @@ fn from_pool(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     static TOLD: std::sync::Once = std::sync::Once::new();
     let len = len.div_ceil(BLOCK).checked_mul(BLOCK)?;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = POOL.lock();
     TOLD.call_once(|| {
         let lowest = pool.iter().map(|p| p.0).min().unwrap_or(0);
         tracing::info!(
@@ -269,7 +269,7 @@ impl Upload {
             return Self::from_heap(len);
         }
         let n = len.max(1).div_ceil(BLOCK);
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arenas = ARENAS.lock();
         let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.ends, n)?)));
         let (a, first) = match found {
             Some(place) => place,
@@ -308,7 +308,7 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         let Kind::Low(at, len) = self.0 else { return };
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arenas = ARENAS.lock();
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.ends.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.ends[first..first + len.max(1).div_ceil(BLOCK)].fill(0);
@@ -319,7 +319,7 @@ impl Drop for Upload {
 /// Initialized bytes from the block containing `address` to the end of
 /// that upload.
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
-    let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let arenas = ARENAS.lock();
     arenas.iter().find_map(|arena| arena.block_at(address))
 }
 

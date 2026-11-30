@@ -365,7 +365,7 @@ unsafe impl Send for BakeList {}
 /// Serializes synchronous one-shot ped/decoration bake uploads across
 /// concurrent `VICTORY_THIN=1` recording threads and owns the reusable
 /// upload-only host command list.
-static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
+static BAKE_UPLOAD: parking_lot::Mutex<Option<BakeList>> = parking_lot::Mutex::new(None);
 
 /// Pending descriptor publications for a synchronous bake upload pass: slots
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
@@ -541,11 +541,11 @@ struct Batch {
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
-static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+static ARGUMENT_COPIES: parking_lot::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = parking_lot::Mutex::new(Vec::new());
 
 /// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut copies = ARGUMENT_COPIES.lock();
     let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
     *copies = std::iter::once(first)
         .chain(&live)
@@ -748,12 +748,12 @@ pub(crate) fn drawn() -> u64 {
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
-static FRAME: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static FRAME: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
 /// The draws traced since the last call.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_frame() -> Vec<String> {
-    std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *FRAME.lock())
 }
 
 /// Whether draws under the console's sample mask use the pixel shader that discards the
@@ -1009,12 +1009,12 @@ fn first_upload_window_bytes() -> u64 {
     })
 }
 
-static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+static FIRST_UPLOAD_WINDOW: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::new((0, 0));
 
 fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let now = crate::host::now_ms() / first_upload_window_ms();
     let cap = first_upload_window_cap(memory, reserve);
-    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut window = FIRST_UPLOAD_WINDOW.lock();
     first_upload_spend(&mut window, now, bytes, cap)
 }
 
@@ -1329,7 +1329,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
     crate::pipeline::note_drop(pipeline as This);
-    if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
+    if let Some(last) = FRAME.lock().last_mut() {
         last.push_str(" DROPPED");
     }
 }
@@ -1412,7 +1412,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // at best); all of them every 16 passes, because a view of a
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
-    let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = host.buffer_sweep.lock();
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
@@ -3228,7 +3228,7 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
-            let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bake_slot = BAKE_UPLOAD.lock();
             let gpu = crate::host::host();
             if bake_slot.is_none()
                 && let Some(gpu) = gpu
@@ -4511,8 +4511,8 @@ impl State {
                 crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
-                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                static SEEN: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock();
                 if seen.len() < 16 && !seen.contains(&p.name) {
                     seen.push(p.name.clone());
                     let held: Vec<String> = t
@@ -4915,10 +4915,10 @@ impl State {
             ("42683eebec081520", "depth_pyramid_cpu_occlusion"),
         ];
         type Census = (u64, std::collections::BTreeMap<[i32; 4], u32>, [u32; 9]);
-        static CENSUS: std::sync::Mutex<Census> =
-            std::sync::Mutex::new((u64::MAX, std::collections::BTreeMap::new(), [0; 9]));
+        static CENSUS: parking_lot::Mutex<Census> =
+            parking_lot::Mutex::new((u64::MAX, std::collections::BTreeMap::new(), [0; 9]));
         let frame = crate::frame::current();
-        let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut census = CENSUS.lock();
         if census.0 != frame {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
@@ -5296,7 +5296,7 @@ impl State {
         if logged {
             tracing::debug!("draw {line}");
         }
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frame = FRAME.lock();
         if frame.len() < 256 {
             frame.push(line);
         }
@@ -6027,7 +6027,7 @@ mod thread_tests {
 /// traffic per indirect execution and zero COM calls during thread teardown).
 fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     type Entry = ((u32, u32), &'static ID3D12CommandSignature);
-    static MADE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    static MADE: parking_lot::Mutex<Vec<Entry>> = parking_lot::Mutex::new(Vec::new());
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -6041,7 +6041,7 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
         return Some(sig);
     }
     let sig = {
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = MADE.lock();
         if let Some(&(_, s)) = made.iter().find(|&&(k, _)| k == key) {
             s
         } else {

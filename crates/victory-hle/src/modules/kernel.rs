@@ -513,7 +513,12 @@ fn argv() -> &'static TitleArgv {
 pub extern "win64" fn __p___argc() -> *mut i32 {
     let at = argv().count.get();
     if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-        tracing::warn!(ptr = %format!("{at:p}"), value = format_args!("{:#x}", at as usize), "TRACE __p___argc");
+        // The count *behind* the pointer, not the pointer twice: logging the
+        // address as both fields made a wrong argc (the number the title's
+        // start-up branches on) invisible.
+        // SAFETY: `at` is this process's live `i32` (see `title_argv`).
+        let value = unsafe { at.read_unaligned() };
+        tracing::warn!(ptr = %format!("{at:p}"), value, "TRACE __p___argc");
     }
     at
 }

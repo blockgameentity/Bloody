@@ -6,8 +6,8 @@
 //! nothing from the rest of the module but `fail`/`EINVAL`. The handlers run
 //! in reverse on execute, as the C standard says, and only once.
 
+use parking_lot::Mutex;
 use std::ffi::c_int;
-use std::sync::Mutex;
 
 use crate::linux::ucrt_runtime::{EINVAL, fail};
 
@@ -98,7 +98,7 @@ pub extern "win64" fn _crt_at_quick_exit(handler: unsafe extern "win64" fn()) ->
 
 /// Runs `f` with the onexit table, making one when there is none.
 fn with_table<T>(f: impl FnOnce(&mut Table) -> T) -> T {
-    let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = TABLE.lock();
     let table = table.get_or_insert_with(|| Table {
         handlers: Vec::new(),
         started: false,

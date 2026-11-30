@@ -630,7 +630,7 @@ impl Tiled {
 
 impl Drop for Tiled {
     fn drop(&mut self) {
-        let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
+        let given = self.given.get_mut();
         let mut bytes = 0;
         let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
         for &(index, start, tiles) in &given.runs {

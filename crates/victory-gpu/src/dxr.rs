@@ -304,7 +304,7 @@ fn max_size(this: *mut c_void, inputs: &Inputs, at: u64) -> Option<(u64, &'stati
     let told = geometries(inputs).and_then(|g| {
         TOLD_SIZES
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            
             .sizes
             .get(&inputs.key(&g))
             .copied()

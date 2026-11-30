@@ -108,7 +108,7 @@ pub(super) unsafe fn send(
     if total == 0 || total > 512 << 20 {
         return None;
     }
-    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = QUEUE.lock();
     let q = guard.get_or_insert_with(|| make_queue(&host.device)).as_mut()?;
     // SAFETY: free slots have completed their drawing fence; caller retains sources.
     let made = unsafe {
@@ -167,7 +167,7 @@ pub(super) unsafe fn send(
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
 pub(super) fn give_back(slot: Slot) {
-    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = QUEUE.lock();
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
         while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > 256 << 20 {

@@ -136,7 +136,7 @@ mod imp {
 
     fn module(dll: &str) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
-        let cache = || MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = || MODULES.lock();
         let cached = cache().get(&key).copied();
         if cached.is_some() {
             return cached;

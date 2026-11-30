@@ -131,17 +131,27 @@ pub unsafe extern "win64" fn CreateThread(
     // and a host thread that started anyway would read half-written state.
     // The gate is the `suspended` count below, opened by `ResumeThread`.
     let suspended = u32::from(flags & 0x4 != 0);
-    let started = THREADS.lock().len();
-    let handle = 0x1_0000 + started * 4;
-    let record: &'static GuestThread = Box::leak(Box::new(GuestThread {
-        handle,
-        priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
-        // A live thread, until its entry point answers.
-        exit_code: AtomicU32::new(STILL_ACTIVE),
-        resumed: AtomicU32::new(0),
-        suspended: AtomicU32::new(suspended),
-    }));
-    THREADS.lock().push(record);
+    // Numbered and pushed under one lock. Reading `len()`, dropping that guard
+    // and re-locking to push let two `CreateThread` calls racing each other
+    // read the same length: both threads got the same handle and the same
+    // `guest-N` name, and the first one's table entry was overwritten. A title
+    // that then resumes or waits on the duplicate holds a handle for a thread
+    // it no longer owns -- and the thread it does own is never told to run.
+    let (started, handle, record) = {
+        let mut threads = THREADS.lock();
+        let started = threads.len();
+        let handle = 0x1_0000 + started * 4;
+        let record: &'static GuestThread = Box::leak(Box::new(GuestThread {
+            handle,
+            priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
+            // A live thread, until its entry point answers.
+            exit_code: AtomicU32::new(STILL_ACTIVE),
+            resumed: AtomicU32::new(0),
+            suspended: AtomicU32::new(suspended),
+        }));
+        threads.push(record);
+        (started, handle, record)
+    };
     if !thread_id.is_null() {
         // SAFETY: the title passes room for the id, or NULL.
         unsafe { thread_id.write_unaligned(handle as u32) };

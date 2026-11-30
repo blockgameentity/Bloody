@@ -29,7 +29,8 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -161,8 +162,8 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
-    MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+fn movies() -> parking_lot::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+    MOVIES.lock()
 }
 
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie

@@ -19,7 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -33,7 +34,7 @@ const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock()
 }
 
 // The APU heap.
@@ -271,7 +272,7 @@ pub extern "win64" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) 
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
     *allocated = Some(arrays.map(|p| p as usize));
-    let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
+    let mut xma = XMA.write();
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
     S_OK
@@ -280,7 +281,7 @@ pub extern "win64" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) 
 pub extern "win64" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
-            *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            *XMA.write() = Xma::EMPTY;
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -370,7 +371,7 @@ impl Xma {
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
 fn xma() -> RwLockReadGuard<'static, Xma> {
-    XMA.read().unwrap_or_else(|e| e.into_inner())
+    XMA.read()
 }
 
 /// A context's words in title memory.
