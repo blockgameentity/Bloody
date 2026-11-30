@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use victory_vulkan::surface::{headless, headless_extension_refusal, Surface};
+use victory_vulkan::surface::{Surface, headless, headless_surface_refusal};
 use victory_vulkan::{Device, Presenter};
 use victory_window::{ApplicationHandler, EventLoop};
 
