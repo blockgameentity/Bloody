@@ -227,6 +227,16 @@ enum Command {
         /// List every exported function.
         #[arg(long)]
         exports: bool,
+        /// Print the bytes at an RVA (hex, `0x` optional) as hex and as
+        /// instruction boundaries, e.g. `--disasm 0x56a1ec8:64`.
+        ///
+        /// The offset from RVA to file position is the image's own, from the
+        /// section table, so this cannot be wrong the way a hand-computed
+        /// offset can: reading a PE by arithmetic outside this program is how
+        /// several hours of this project's bring-up were spent on addresses
+        /// that were simply not the ones meant.
+        #[arg(long, value_name = "RVA[:LEN]")]
+        disasm: Option<String>,
     },
     /// Aggregate the imports of every PE image under the given paths and
     /// show which ones our runtime covers. Defaults to the configured
@@ -469,7 +479,8 @@ fn main() -> Result<()> {
             file,
             imports,
             exports,
-        } => inspect::run(&file, imports, exports),
+            disasm,
+        } => inspect::run(&file, imports, exports, disasm.as_deref()),
         Command::Census {
             paths,
             strict,

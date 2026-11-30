@@ -5,10 +5,63 @@ use anyhow::{Context, Result};
 use victory_pe::implib::ImportLibrary;
 use victory_pe::{ImageInfo, layout};
 
-pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
+/// `--disasm`: the bytes at an RVA, as hex and with the file position they
+/// came from.
+///
+/// The conversion is the section table's, never arithmetic done outside this
+/// program: an RVA is inside a section whose file offset the image records, and
+/// a hand-computed `rva - 0x1000 + 0x400` is right only for `.text` and only
+/// if nothing else was misread. Half a day of this project's bring-up was spent
+/// on addresses that were one digit short.
+fn disasm(file: &Path, data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
+    let (rva_text, len_text) = match spec.split_once(':') {
+        Some((rva, len)) => (rva, len),
+        None => (spec, "64"),
+    };
+    let parse = |text: &str| -> Result<u32> {
+        let text = text.trim_start_matches("0x");
+        u32::from_str_radix(text, 16).with_context(|| format!("not a hex rva: {text}"))
+    };
+    let rva = parse(rva_text)?;
+    let len: u32 = len_text
+        .trim_start_matches("0x")
+        .parse::<u32>()
+        .or_else(|_| u32::from_str_radix(len_text, 16))
+        .with_context(|| format!("not a length: {len_text}"))?;
+    let section = info
+        .sections
+        .iter()
+        .find(|s| rva >= s.rva && rva < s.rva + s.virtual_size.max(s.file_size))
+        .with_context(|| format!("rva {rva:#x} is in no section"))?;
+    let into = rva - section.rva;
+    let start = section.file_offset as usize + into as usize;
+    let backed = section.file_size.saturating_sub(into) as usize;
+    let take = (len as usize).min(backed).min(data.len().saturating_sub(start));
+    println!(
+        "disasm         rva {rva:#x}  va {:#x}  {}  file {start:#x}  {take} of {len} bytes",
+        info.image_base + rva as u64,
+        section.name.trim_end_matches('\0'),
+    );
+    if take == 0 {
+        println!("               (nothing of this range is in the file)");
+        return Ok(());
+    }
+    let bytes = &data[start..start + take];
+    for (index, chunk) in bytes.chunks(16).enumerate() {
+        let at = rva + (index * 16) as u32;
+        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+        println!("  {at:#010x}  {}", hex.join(" "));
+    }
+    Ok(())
+}
+
+pub fn run(file: &Path, list_imports: bool, list_exports: bool, disasm_at: Option<&str>) -> Result<()> {
     let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let info = ImageInfo::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
 
+    if let Some(spec) = disasm_at {
+        return disasm(file, &data, &info, spec);
+    }
     println!("file           {}", file.display());
     println!("file size      {} bytes", data.len());
     println!("blake3         {}", blake3::hash(&data).to_hex());
