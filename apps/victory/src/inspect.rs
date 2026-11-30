@@ -93,7 +93,36 @@ fn disasm(file: &Path, data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> 
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         println!("  {at:#010x}  {}", hex.join(" "));
     }
+    // Where a branch at this rva goes, in the same units as the input.
+    //
+    // `e9`/`e8` + rel32 is most of what a thunk is, and following it by hand
+    // means adding a signed displacement to an address that is sometimes an
+    // RVA and sometimes a VA. That is a sum done wrong repeatedly in this
+    // project's bring-up, always in the same way: two bases mixed, and an
+    // address outside the image that silently disassembles to nothing.
+    if let Some(target) = branch_target(bytes, rva) {
+        println!("               branches to rva {target:#x}  va {:#x}", info.image_base + target as u64);
+    }
     Ok(())
+}
+
+/// The target of a `jmp`/`call rel32` at the start of `bytes`, as an RVA.
+fn branch_target(bytes: &[u8], rva: u32) -> Option<u32> {
+    // e9 = jmp rel32, e8 = call rel32, eb = jmp rel8, 0f 8x = jcc rel32.
+    let (opcode_len, disp_len) = match bytes.first()? {
+        0xe9 | 0xe8 => (1usize, 4usize),
+        0xeb => (1, 1),
+        0x0f if bytes.get(1)? & 0xf0 == 0x80 => (2, 4),
+        0x74 | 0x75 | 0x7c | 0x7d | 0x7e | 0x7f | 0x72 | 0x73 => (1, 1),
+        _ => return None,
+    };
+    let disp = bytes.get(opcode_len..opcode_len + disp_len)?;
+    let offset = match disp_len {
+        1 => i64::from(disp[0] as i8),
+        _ => i64::from(i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]])),
+    };
+    let next = i64::from(rva) + (opcode_len + disp_len) as i64;
+    u32::try_from(next + offset).ok()
 }
 
 pub fn run(file: &Path, list_imports: bool, list_exports: bool, disasm_at: Option<&str>) -> Result<()> {
