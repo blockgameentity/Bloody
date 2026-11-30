@@ -29,6 +29,17 @@ pub struct ImageInfo {
     pub exports: Vec<ExportInfo>,
     pub tls: Option<TlsInfo>,
     pub has_relocations: bool,
+    /// What kind of base relocation the `.reloc` directory writes, or `None`
+    /// when it holds no entry this loader can apply.
+    ///
+    /// A file says this in its first typed entry, and reading it is not
+    /// optional: a whole console title's table is `IMAGE_REL_BASED_HIGHLOW`
+    /// entries in a 64-bit image, where the word at the target is a 32-bit
+    /// delta from the preferred base rather than a pointer. Applying a
+    /// pointer's 8-byte relocation to it wrote eight bytes over a four-byte
+    /// field and turned `0x01a0021` into `0x140000000` plus whatever the
+    /// neighbouring dword was, which the title then followed.
+    pub relocation_type: Option<u16>,
     pub has_exception_table: bool,
     pub has_load_config: bool,
     pub codeview: Option<CodeViewInfo>,
@@ -214,6 +225,7 @@ impl ImageInfo {
             delay_imports,
             exports,
             tls,
+            relocation_type: base_relocation_type(&file, dir_present(dir::BASERELOC)),
             has_relocations: dir_present(dir::BASERELOC)
                 && !has_flag(
                     fh.characteristics.get(LE).0,
@@ -258,6 +270,40 @@ impl ImageInfo {
             _ => "other",
         }
     }
+}
+
+/// The relocation type a `.reloc` directory uses, from its first block that
+/// names one (`IMAGE_REL_BASED_ABSOLUTE` is padding, not a type).
+///
+/// Read even when the image is excluded from relocating: the table is the
+/// image's own statement about the form of every entry, and a caller that
+/// rewrites one entry (the TLS callback) needs it.
+fn base_relocation_type(file: &PeFile64<'_>, present: bool) -> Option<u16> {
+    present.then_some(())?;
+    let table = file.data_directory(dir::BASERELOC)?;
+    let at = usize::try_from(table.virtual_address.get(LE)).ok()?;
+    let size = usize::try_from(table.size.get(LE)).ok()?;
+    let data = file
+        .data()
+        .get(at..at.checked_add(size)?)?
+        .as_chunks::<2>()
+        .0;
+    let mut block = 0;
+    while block + 4 <= data.len() {
+        let word = (data[block + 2], data[block + 3]);
+        let bytes = u32::from_le_bytes([word.0[0], word.0[1], word.1[0], word.1[1]]) as usize;
+        if bytes < 8 || block + bytes / 2 > data.len() {
+            return None;
+        }
+        for entry in &data[block + 4..block + bytes / 2] {
+            let kind = u16::from_le_bytes(*entry) >> 12;
+            if kind != 0 {
+                return Some(kind);
+            }
+        }
+        block += bytes / 2;
+    }
+    None
 }
 
 fn has_flag(value: u16, flag: u16) -> bool {

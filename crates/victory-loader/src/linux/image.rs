@@ -253,6 +253,13 @@ fn relocate(image: &mut [u8], original: &[u8], delta: u64) -> Result<()> {
     const ABSOLUTE: u16 = 0;
     const HIGHLOW: u16 = 3;
     const DIR64: u16 = 10;
+    // What the table actually writes. A 64-bit image may name HIGHLOW for
+    // every one of its entries (a console title does), and then the field at
+    // the target is a 32-bit delta rather than a pointer: reading it as eight
+    // bytes takes the neighbouring dword with it and writes both back.
+    let declared = ImageInfo::parse(original)
+        .ok()
+        .and_then(|info| info.relocation_type);
     let at = layout::data_directory_offset(original, dir::BASERELOC).context("no relocations")?;
     let rva = layout::read_u32(original, at).context("no relocations")? as usize;
     let len = layout::read_u32(original, at + 4).context("no relocations")? as usize;
@@ -271,11 +278,18 @@ fn relocate(image: &mut [u8], original: &[u8], delta: u64) -> Result<()> {
         for entry in table[at + 8..at + block].as_chunks::<2>().0 {
             let entry = u16::from_le_bytes([entry[0], entry[1]]);
             let target = page + usize::from(entry & 0xFFF);
-            let (kind, width) = match entry >> 12 {
-                ABSOLUTE => continue,
-                DIR64 => (DIR64, 8),
-                HIGHLOW => (HIGHLOW, 4),
-                other => bail!("unsupported relocation type {other}"),
+            let named = entry >> 12;
+            if named == ABSOLUTE {
+                continue;
+            }
+            let (kind, width) = match (named, declared) {
+                // The table's own type wins over the entry's, which is
+                // padding-of-the-same-width when the two disagree little.
+                (_, Some(declared)) if declared == DIR64 => (DIR64, 8),
+                (_, Some(declared)) if declared == HIGHLOW => (HIGHLOW, 4),
+                (DIR64, _) => (DIR64, 8),
+                (HIGHLOW, _) => (HIGHLOW, 4),
+                (other, _) => bail!("unsupported relocation type {other}"),
             };
             let field = image
                 .get_mut(target..target + width)
@@ -562,13 +576,28 @@ impl LoadedImage {
     }
 
     /// The protection of the section holding `rva` (headers: read-only).
+    ///
+    /// A range past the last section that *contains* `rva` is the image's
+    /// zero-filled tail, which is not a section at all: it is mapped
+    /// read-write, because that is where a title puts objects it makes at
+    /// run time (its own image's `.data` extent ends before its
+    /// `SizeOfImage`). Reporting the last section's protection for it would
+    /// claim read-only or execute-only over memory the title writes.
     fn protection_at(&self, rva: usize) -> ProtFlags {
         self.info
             .sections
             .iter()
             .rev()
-            .find(|s| rva >= s.rva as usize)
-            .map_or(ProtFlags::READ, |s| native_protection(s.characteristics))
+            .find(|s| {
+                let len = match s.virtual_size {
+                    0 => s.file_size,
+                    vs => vs,
+                } as usize;
+                rva >= s.rva as usize && rva < s.rva as usize + len
+            })
+            .map_or(ProtFlags::READ | ProtFlags::WRITE, |s| {
+                native_protection(s.characteristics)
+            })
     }
 
     /// Headers read-only, then each section's own protection, also as the
@@ -604,6 +633,22 @@ impl LoadedImage {
             if rva < size && len != 0 {
                 set(rva, len.min(size - rva), s.characteristics);
             }
+        }
+        // `SizeOfImage` can end past the last section: what is left is the
+        // zero-filled tail. No section covers it, so without this it keeps
+        // whatever the mapping started with rather than the read-write a
+        // title expects of image bytes it makes up at run time. It is data,
+        // not code: read and write.
+        let mut end_of_sections = 0usize;
+        for s in &self.info.sections {
+            let len = match s.virtual_size {
+                0 => s.file_size,
+                vs => vs,
+            } as usize;
+            end_of_sections = end_of_sections.max(s.rva as usize + len);
+        }
+        if end_of_sections < size {
+            set(end_of_sections, size - end_of_sections, SCN_MEM_READ | SCN_MEM_WRITE);
         }
     }
 

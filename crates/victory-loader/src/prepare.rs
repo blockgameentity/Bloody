@@ -156,6 +156,19 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
                     write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
                 }
             }
+            // A table whose entries are 32-bit deltas lists the callback
+            // field's address as the low word of its 64-bit pointer; that
+            // entry is the same no-op, and leaving it in would put `delta`
+            // where the cleared pointer is.
+            if info.relocation_type == Some(3) {
+                for (entry, target) in typed_relocations(&bytes, &info) {
+                    if u64::from(target) == u64::from(field_rva)
+                        || u64::from(target) == u64::from(field_rva) + 4
+                    {
+                        write_u16(&mut bytes, entry, 0)?;
+                    }
+                }
+            }
         }
     }
 
@@ -170,9 +183,20 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
+/// Every base relocation of any type but `IMAGE_REL_BASED_ABSOLUTE`: (file
+/// offset of its entry, RVA it patches).
+fn typed_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+    relocations_of(bytes, info, None)
+}
+
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+    relocations_of(bytes, info, Some(10))
+}
+
+/// The base relocations `only` asks for, or every typed one when it is `None`.
+fn relocations_of(bytes: &[u8], info: &ImageInfo, only: Option<u16>) -> Vec<(usize, u32)> {
     const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
@@ -203,7 +227,8 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
             let e = u16::from_le_bytes([e[0], e[1]]);
             // A target past the top of the 32-bit RVA space can only come from
             // a malformed page RVA: skip it rather than wrap around.
-            if e >> 12 == DIR64
+            if only.is_none_or(|only| e >> 12 == only)
+                && e >> 12 != 0
                 && let Some(target) = page.checked_add(u32::from(e & 0xFFF))
             {
                 out.push((entry, target));
