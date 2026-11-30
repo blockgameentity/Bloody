@@ -519,7 +519,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
 /// the title made, in what order, with what sizes. Forty is enough to see a
 /// fault and too few to see its cause — the startup trace alone is longer —
 /// so the report was throwing away the evidence it kept the fault for.
-const TAIL_LINES: usize = 400;
+const TAIL_LINES: usize = 2000;
 
 /// This process's resident set size, or 0 where the host does not say.
 fn resident() -> u64 {
@@ -638,13 +638,22 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
                 .map(|v| v.to_string_lossy().into_owned())
                 .with_context(|| format!("{what} needs a value"))
         };
+        // A duration in seconds, fractions included: a bring-up run dies in a
+        // fifth of a second, so a whole-second floor is most of what a stalled
+        // batch costs. Only `value` reads `argv`; this parses what it returned.
+        let mut seconds = |what: &str| -> Result<Duration> {
+            duration_of(what, &value(what)?)
+        };
         match arg.as_str() {
             "--" => {
                 options.command.extend(argv);
                 break;
             }
-            "--for" => options.for_duration = Duration::from_secs(value("--for")?.parse()?),
-            "--stall" => options.stall = Duration::from_secs(value("--stall")?.parse()?),
+            "--for" => options.for_duration = seconds("--for")?,
+            // Fractional, because a bring-up run dies in a fifth of a second:
+            // `--stall 0.25` notices a hang before the next boot would start,
+            // where `--stall 1` makes every stalled run cost a whole second.
+            "--stall" => options.stall = seconds("--stall")?,
             "--out" => options.out = PathBuf::from(value("--out")?),
             "--period" => {
                 options.period = Duration::from_millis(value("--period")?.parse()?);
@@ -698,6 +707,21 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
 /// change with it.
 pub fn headless() -> bool {
     std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v != "0")
+}
+
+/// `text` as a duration in seconds, fractions included.
+///
+/// `--stall 0.25` is the point: a run that dies in 0.2 s has to be noticed
+/// before the next one starts, and a whole-second floor makes every stalled
+/// run in a batch cost a second of waiting.
+fn duration_of(what: &str, text: &str) -> Result<Duration> {
+    let secs: f64 = text
+        .parse()
+        .with_context(|| format!("{what} wants a number of seconds, not `{text}`"))?;
+    if !(secs.is_finite() && secs >= 0.0) {
+        anyhow::bail!("{what} wants a number of seconds >= 0, not `{text}`");
+    }
+    Ok(Duration::from_secs_f64(secs))
 }
 
 #[allow(dead_code)]
