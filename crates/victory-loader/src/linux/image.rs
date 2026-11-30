@@ -701,8 +701,19 @@ impl LoadedImage {
             type TlsCallback = unsafe extern "win64" fn(usize, u32, *mut c_void);
             // SAFETY: the RVA came from the image's own TLS directory.
             let callback: TlsCallback = unsafe { std::mem::transmute(self.base + rva as usize) };
+            // TLS callbacks run before the entry point and are where a title
+            // sets up the structures its entry needs. One that runs and does
+            // nothing, or does not run at all, is invisible in every other
+            // diagnostic, so the pair is logged: a boot that fails in the
+            // first milliseconds should be able to say whether they happened.
+            if std::env::var_os("VICTORY_TLS_TRACE").is_some() {
+                tracing::warn!(rva = format_args!("{rva:#x}"), reason, "TLS callback entering");
+            }
             // SAFETY: the caller guarantees imports are bound.
             unsafe { callback(self.base, reason, reserved) };
+            if std::env::var_os("VICTORY_TLS_TRACE").is_some() {
+                tracing::warn!(rva = format_args!("{rva:#x}"), reason, "TLS callback returned");
+            }
         }
     }
 
