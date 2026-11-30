@@ -387,9 +387,10 @@ pub(crate) fn capture_context_address() -> usize {
     victory_seh_capture_context as *const () as usize
 }
 
-/// The state of the caller of this function as it returns: a context for
-/// tests.
-#[cfg(test)]
+/// This thread's state as of this function's caller.
+///
+/// The stub writes the `Context` it is given, so the context is a local: it
+/// is aligned by construction, and nothing is cast from an address.
 #[inline(always)]
 pub(crate) fn capture() -> Context {
     let mut c = Context::zeroed();

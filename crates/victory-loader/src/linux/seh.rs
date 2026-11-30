@@ -54,10 +54,7 @@ pub fn image_base(address: usize) -> Option<usize> {
 /// The capture stub fills a `Context` in *this* frame, so the walk from it
 /// starts at the caller — which is what a diagnostic wants to name.
 pub fn context_here() -> Context {
-    let address = capture_context_address();
-    // SAFETY: the stub wrote a `Context` at the address it returned, and it
-    // is this thread's own, read immediately.
-    unsafe { *(address as *const Context) }
+    asm::capture()
 }
 
 /// The guest's own frames from `context`, innermost first, as `module+rva`.
