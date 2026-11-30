@@ -835,7 +835,7 @@ pub(crate) fn step(c: &mut Context) -> bool {
 
 /// Up to `frames.len()` code addresses: `context.rip` first, then each
 /// caller's return address, until the title frames end. Never faults.
-pub(crate) fn walk(context: &Context, frames: &mut [u64]) -> usize {
+pub fn walk(context: &Context, frames: &mut [u64]) -> usize {
     let mut c = *context;
     let mut n = 0;
     while n < frames.len() {

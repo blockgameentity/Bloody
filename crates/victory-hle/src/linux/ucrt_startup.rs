@@ -323,22 +323,16 @@ pub extern "win64" fn _exit(code: c_int) -> ! {
     tracing::info!(code, "the title called _exit");
     if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
         // Who asked: an exit is the end of the run, and its caller is the
-        // whole of the diagnosis when the code is not what was expected. The
-        // guest keeps no frame data we can walk into Rust, so the stack from
-        // here up is scanned for addresses in a mapped image: those are the
-        // guest's own return addresses, innermost first.
-        let mut stack = 0usize;
-        // SAFETY: this thread's own stack pointer; nothing is written.
-        unsafe { std::arch::asm!("mov {}, rsp", out(reg) stack, options(nostack, preserves_flags)) };
-        let mut found = Vec::new();
-        for index in 0..192 {
-            // SAFETY: reading upward from our own stack, which is mapped.
-            let word = unsafe { ((stack + index * 8) as *const usize).read_volatile() };
-            if word != 0 && victory_loader::linux::seh::image_base(word).is_some() {
-                found.push(victory_loader::linux::seh::locate(word));
-            }
-        }
-        eprintln!("VIctory: _exit({code:#x}) from {}", found.join(" <- "));
+        // whole of the diagnosis when the code is not what was expected.
+        //
+        // The frames come from the image's own `.pdata` through the unwinder
+        // the fault path uses, not from scanning the stack: a scan reports
+        // whatever numbers happen to be there — addresses past the end of the
+        // image, and zeros that never were return addresses — which is worse
+        // than no answer because it looks like one.
+        let context = victory_loader::linux::seh::context_here();
+        let frames = victory_loader::linux::seh::backtrace(&context);
+        eprintln!("VIctory: _exit({code:#x}) from {}", frames.join(" <- "));
     }
     // SAFETY: the C `exit` of this process; it does not return, so no Rust
     // destructor below it runs, which is what the guest asked for.

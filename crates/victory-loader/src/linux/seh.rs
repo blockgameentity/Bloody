@@ -49,6 +49,28 @@ pub fn image_base(address: usize) -> Option<usize> {
     unwind::image_of(address).map(|(base, _)| base)
 }
 
+/// This thread's own context, as of the caller of this function.
+///
+/// The capture stub fills a `Context` in *this* frame, so the walk from it
+/// starts at the caller — which is what a diagnostic wants to name.
+pub fn context_here() -> Context {
+    let address = capture_context_address();
+    // SAFETY: the stub wrote a `Context` at the address it returned, and it
+    // is this thread's own, read immediately.
+    unsafe { *(address as *const Context) }
+}
+
+/// The guest's own frames from `context`, innermost first, as `module+rva`.
+///
+/// The image's `.pdata` says which functions really called; a stack scan
+/// cannot, and reports whatever numbers happen to be on the stack. This is
+/// the walk the fault path already does, for a diagnostic that is not a fault.
+pub fn backtrace(context: &Context) -> Vec<String> {
+    let mut frames = [0u64; 64];
+    let n = unwind::walk(context, &mut frames);
+    frames[..n].iter().map(|&pc| locate(pc as usize)).collect()
+}
+
 /// `module+rva` of a registered image, or the bare address.
 ///
 /// An address inside the import stubs is named as such: a fault there is this
