@@ -483,6 +483,36 @@ pub(crate) fn resident_of(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether `address` is mapped in `pid`'s address space, and with what
+/// permissions, sampled while the process is still running.
+///
+/// A title that faults on a pointer needs one question answered before any of
+/// the disassembly: is the address it touched mapped at all, and writable if
+/// it wrote it? `/proc/<pid>/maps` says so, but only while the process lives —
+/// after it exits the file is gone, which is why this is sampled in the loop
+/// that already samples `resident_of` rather than after the run.
+pub(crate) fn mapping_of(pid: u32, address: u64) -> Option<String> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    for line in maps.lines() {
+        // A line that does not parse is skipped, not a reason to give up: the
+        // file's shape is the kernel's, and one odd entry says nothing about
+        // the address asked for.
+        let Some((range, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((lo, hi)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else {
+            continue;
+        };
+        if address >= lo && address < hi {
+            return Some(format!("{range} {}", rest.trim()));
+        }
+    }
+    None
+}
+
 /// Reduces `session` towards the smallest session that still fails the same
 /// way.
 ///
