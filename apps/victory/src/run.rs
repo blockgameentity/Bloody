@@ -247,9 +247,17 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // The manifest's own spelling is `MicrosoftGame.Config`, capital C. The
+    // read used to ask for `MicrosoftGame.config`, which is the same file on
+    // Windows and a different one everywhere else: on Linux the read failed,
+    // the manifest was empty, and the title booted with id 0 and no storage
+    // quota -- `title 00000000, storage ... (0 MB)` in every report -- which
+    // is a startup check a shipping title fails fatally. Both spellings are
+    // tried, because a package can ship either.
+    let manifest = ["MicrosoftGame.Config", "MicrosoftGame.config"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(title_dir.join(name)).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -958,8 +966,15 @@ pub fn run(
     let _ = strict;
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // `MicrosoftGame.Config` is the spelling the package ships. Asking for
+    // `MicrosoftGame.config` is the same file on Windows and a missing one
+    // elsewhere: on Linux the read failed and the title booted with id 0 and
+    // no storage quota, which is a startup check a shipping title fails
+    // fatally. Both are tried; a package can ship either.
+    let manifest = ["MicrosoftGame.Config", "MicrosoftGame.config"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(title_dir.join(name)).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(

@@ -19,6 +19,9 @@ pub struct Module {
     sections: [Vec<u32>; Section::COUNT],
     /// One past the largest id handed out.
     bound: u32,
+    /// Operand words for [`Module::op_with`]: an inline array that spills to
+    /// the heap only for an instruction with more than eight operands.
+    operands: Operands,
     /// The result type of each id handed out, by `id.0`. An emitter that
     /// stores a value in a typed variable has to know the type it computed,
     /// and the type is a property of the instruction that produced the id.
@@ -33,6 +36,58 @@ impl Default for Module {
             sections: Default::default(),
             bound: 1,
             result_types: Vec::new(),
+            operands: Operands::default(),
+        }
+    }
+}
+
+/// An instruction's operands, assembled without a heap allocation.
+///
+/// Eight words covers every instruction the emitter writes with a computed
+/// (rather than fixed) operand list; a longer one spills to `spilled`, which
+/// stays allocated for the next instruction.
+#[derive(Default)]
+pub struct Operands {
+    inline: [u32; Operands::INLINE],
+    len: usize,
+    spilled: Vec<u32>,
+}
+
+impl Operands {
+    /// How many operands fit without allocating.
+    const INLINE: usize = 8;
+
+    /// Empties the list, keeping any spilled capacity.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.spilled.clear();
+    }
+
+    /// Appends one operand.
+    pub fn push(&mut self, word: u32) {
+        if self.len < Operands::INLINE {
+            self.inline[self.len] = word;
+        } else {
+            self.spilled.push(word);
+        }
+        self.len += 1;
+    }
+
+    /// Appends a list of operands.
+    pub fn extend(&mut self, words: &[u32]) {
+        for &w in words {
+            self.push(w);
+        }
+    }
+}
+
+impl std::ops::Deref for Operands {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        if self.spilled.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
         }
     }
 }
@@ -115,6 +170,7 @@ impl Module {
             sections: Default::default(),
             bound: 1,
             result_types: Vec::new(),
+            operands: Operands::default(),
         }
     }
 
@@ -190,6 +246,29 @@ impl Module {
             section.push(r.0);
         }
         section.extend_from_slice(operands);
+    }
+
+    /// Appends `op` whose operands are built by `fill` into a scratch buffer
+    /// this module reuses, without allocating a slice per instruction.
+    ///
+    /// `op` takes its operands as a `&[u32]`, so a caller that concatenates
+    /// two lists has to build a `Vec` -- one allocation and one free for every
+    /// instruction of a shader's body. Most instructions have a fixed, short
+    /// operand list, so the words go into a stack array and only a longer list
+    /// spills to the heap; the scratch buffer keeps the spilled case from
+    /// paying it twice.
+    pub fn op_with(
+        &mut self,
+        op: Op,
+        result_type: Option<Id>,
+        result: Option<Id>,
+        mut fill: impl FnMut(&mut Operands),
+    ) {
+        let mut operands = std::mem::take(&mut self.operands);
+        operands.clear();
+        fill(&mut operands);
+        self.op(op, result_type, result, &operands);
+        self.operands = operands;
     }
 
     /// Appends `op` for a result of `ty`, id `result`.

@@ -1,0 +1,301 @@
+//! The console's virtual-memory calls: `XMemVirtualAlloc`, its free, and the
+//! query a title asks about a range it mapped.
+//!
+//! These are the *arenas* -- `XMemVirtualAlloc`'s handful of calls, not the
+//! per-object `XMemAlloc` in `portable.rs`. A title reserves a range and asks
+//! `VirtualQuery` about it, so a range this module mapped must answer for
+//! itself rather than fall through to "not mine", which would make a title
+//! allocate twice.
+#![allow(non_snake_case)]
+
+use super::*;
+
+/// `XMemVirtualAlloc`: reserve and commit, or reserve alone.
+///
+/// The result is `mmap`ped read-write and recorded, so
+/// [`XMemVirtualQuery`] can answer about it — a title that reserves a range and
+/// then queries it is doing the normal thing, and an answer of "not mine" would
+/// make it allocate twice.
+pub unsafe extern "win64" fn XMemVirtualAlloc(
+    address: *mut c_void,
+    size: usize,
+    allocation: u32,
+    attributes: u64,
+    protection: u32,
+) -> *mut c_void {
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 6 {
+            tracing::warn!(
+                n,
+                size,
+                allocation = format_args!("{allocation:#x}"),
+                protection = format_args!("{protection:#x}"),
+                attributes = format_args!("{attributes:#x}"),
+                address = format_args!("{address:p}"),
+                "TRACE XMemVirtualAlloc"
+            );
+        }
+    }
+    // A zero-byte request is not a no-op on the console.
+    //
+    // `VirtualAlloc(NULL, 0, MEM_RESERVE, ...)` legitimately returns a base
+    // -- a reservation is address *space*, and zero of it is still an
+    // allocation with a base. The title's static initialisers do exactly
+    // that and assert the result is non-null (`+0x1e1d01b`:
+    // `test rax, rax; jnz; int3`), so refusing here is what killed the boot.
+    //
+    // A zero-byte *commit* is still refused: there is no page to make.
+    if size == 0 {
+        let reserves = allocation & MEM_RESERVE != 0;
+        let commits = allocation == 0 || allocation & MEM_COMMIT != 0;
+        if !reserves && commits {
+            return std::ptr::null_mut();
+        }
+        // Follow the Windows spelling literally: a zero-size mapping of the
+        // smallest page the protection allows. The base is real, addressable
+        // and recorded, so a later query about it answers rather than
+        // saying "not mine" (which would make the title allocate twice).
+        return unsafe {
+            XMemVirtualAlloc(
+                address,
+                if attributes & 0x20 != 0 {
+                    2 << 20
+                } else if attributes & 0x10 != 0 {
+                    64 << 10
+                } else {
+                    4096
+                },
+                allocation,
+                attributes,
+                protection,
+            )
+        };
+    }
+    // A *reservation* is address space, not memory: the title's own start-up
+    // reserves tens of GiB of it (a 24 GiB heap arena is normal on the
+    // console) and commits pages into it later. Holding a reservation to the
+    // commit ceiling would refuse the one allocation a title must succeed at,
+    // and `MOST` is the ceiling on *memory*, so it applies only when the call
+    // commits. `MAP_NORESERVE` keeps the kernel from charging for it either.
+    let reserves = allocation & MEM_RESERVE != 0;
+    let commits = allocation == 0 || allocation & MEM_COMMIT != 0;
+    // A reserve-and-commit in one call is still an arena the title fills later:
+    // the console's own heap reserves 24 GiB and commits a fraction of it, and
+    // the host's `mmap` charges nothing until a page is touched. So the memory
+    // ceiling applies only to a bare commit with no reservation behind it.
+    let ceiling = if reserves { ADDRESS_SPACE } else { MOST };
+    // A reservation may ask for "everything": a title that passes a size like
+    // `(size_t)-2` is asking the console for the whole address space and
+    // carving from what it gets. Refusing that outright is a bring-up failure
+    // — the title asserts on the null — where clamping to the largest range
+    // the host can map is the answer the console's own contract permits, and
+    // the same one the fallback below already gives a merely-too-large
+    // reservation. A *commit* past the memory ceiling is still refused: that
+    // one would be a lie about memory rather than about address space.
+    let mut size = size;
+    if size > ceiling && reserves {
+        size = ceiling;
+    }
+    if size > ceiling {
+        let mut caller = 0usize;
+        // SAFETY: at entry the guest's return address is at the top of the
+        // stack; reading it is how a refusal names the call that asked.
+        unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) caller, options(nostack, preserves_flags)) };
+        tracing::warn!(
+            size,
+            allocation,
+            protection,
+            attributes = format_args!("{attributes:#x}"),
+            address = format_args!("{address:p}"),
+            caller = format_args!("{caller:#x}"),
+            "XMemVirtualAlloc refused an impossible size"
+        );
+        return std::ptr::null_mut();
+    }
+    let writable = commits && protection != PAGE_READONLY && protection != PAGE_NOACCESS;
+    let page = 4096usize;
+    let size = size.next_multiple_of(page);
+    let mut flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    if reserves || !commits {
+        flags |= libc::MAP_NORESERVE;
+    }
+    if !address.is_null() {
+        // A hint, and only a hint: the console lets a title ask for an address
+        // and take what it gets.
+        flags |= libc::MAP_FIXED_NOREPLACE;
+    }
+    let _ = reserves;
+    let protection_bits = if writable {
+        libc::PROT_READ | libc::PROT_WRITE
+    } else if commits {
+        libc::PROT_READ
+    } else {
+        libc::PROT_NONE
+    };
+    // SAFETY: a mapping request with a null fd, which `MAP_ANONYMOUS` allows.
+    let mut mapped = unsafe { libc::mmap(address, size, protection_bits, flags, -1, 0) };
+    // A reservation is address *space*, and this host has 128 TiB of it shared
+    // with everything else — a title that asks for a 116 TiB arena (which the
+    // console grants) is asking for a gap no Linux process has. The guest only
+    // needs a range to carve; the largest one that fits is a true answer, and
+    // `XMemVirtualQuery` reports what it really got, so it is not a lie. A
+    // *commit*, by contrast, is refused honestly below.
+    if mapped == libc::MAP_FAILED && reserves && address.is_null() {
+        // Halving from the ask is the right shape but the wrong start when
+        // the ask is "everything": a title that passes `(size_t)-2` would pay
+        // a `mmap` per halving down from 16 EiB. Starting at the largest
+        // reservation a Linux process can hold finds a range on the first or
+        // second try instead, and the count is bounded either way.
+        let mut try_size = size.min(MAX_RESERVATION);
+        for _ in 0..48 {
+            if try_size <= (1 << 30) {
+                break;
+            }
+            // SAFETY: as above, for a smaller range.
+            mapped = unsafe { libc::mmap(address, try_size, protection_bits, flags, -1, 0) };
+            if mapped != libc::MAP_FAILED {
+                tracing::warn!(
+                    asked = size,
+                    granted = try_size,
+                    "XMemVirtualAlloc: reservation smaller than asked (address space)"
+                );
+                return record(mapped, try_size, protection);
+            }
+            try_size /= 2;
+        }
+    }
+    if mapped == libc::MAP_FAILED {
+        tracing::warn!(
+            size,
+            allocation,
+            protection,
+            errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            "XMemVirtualAlloc: mmap failed"
+        );
+        return std::ptr::null_mut();
+    }
+    record(mapped, size, protection)
+}
+
+/// Records a mapping this module made, so a query about it answers.
+fn record(mapped: *mut c_void, size: usize, protection: u32) -> *mut c_void {
+    MAPPINGS.lock().insert(
+        mapped as usize,
+        Mapping {
+            size,
+            protection,
+        },
+    );
+    // The *result* is what a crash needs: a title that dereferences a null
+    // answers "why was it null" with the call that returned one. The request is
+    // already traced above; the answer is not, and the answer is the field an
+    // assert on a pointer is asserting about.
+    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+        tracing::warn!(
+            result = format_args!("{mapped:p}"),
+            size,
+            protection = format_args!("{protection:#x}"),
+            "TRACE XMemVirtualAlloc -> result"
+        );
+    }
+    mapped
+}
+
+/// `XMemVirtualFree`: release a mapping this module made.
+pub unsafe extern "win64" fn XMemVirtualFree(
+    address: *mut c_void,
+    _size: usize,
+    free_type: u32,
+) -> i32 {
+    if address.is_null() {
+        return 1;
+    }
+    let _ = free_type;
+    let removed = MAPPINGS.lock().remove(&(address as usize));
+    match removed {
+        Some(mapping) => {
+            // SAFETY: this module mapped this range with this length.
+            unsafe { libc::munmap(address, mapping.size) };
+            1
+        }
+        // Not ours: a title releasing something it did not map is answered
+        // "already free", which is what Windows says for a valid but unmapped
+        // range.
+        None => 1,
+    }
+}
+
+/// `MEMORY_BASIC_INFORMATION`, as a title lays it out.
+#[repr(C)]
+pub struct MemoryBasicInformation {
+    /// The base of the region this address is in.
+    pub base_address: *mut c_void,
+    /// The base of the allocation the region belongs to.
+    pub allocation_base: *mut c_void,
+    /// The allocation's protection.
+    pub allocation_protect: u32,
+    /// The partition, always zero here.
+    pub partition_id: u16,
+    /// Padding to the structure's natural layout.
+    pub _pad: u16,
+    /// How many bytes from `base_address` share this state and protection.
+    pub region_size: usize,
+    /// `MEM_COMMIT` or zero.
+    pub state: u32,
+    /// The region's protection.
+    pub protect: u32,
+    /// The page kind, always zero here.
+    pub kind: u32,
+}
+
+/// `XMemVirtualQuery`: what is at `address`, from this module's own record.
+pub unsafe extern "win64" fn XMemVirtualQuery(
+    address: *const c_void,
+    information: *mut MemoryBasicInformation,
+    length: usize,
+) -> usize {
+    if information.is_null() || length < std::mem::size_of::<MemoryBasicInformation>() {
+        return 0;
+    }
+    let mappings = MAPPINGS.lock();
+    // The mapping containing the address, which is one ordered lookup.
+    let found = mappings
+        .range(..=address as usize)
+        .next_back()
+        .filter(|(base, mapping)| (address as usize) < **base + mapping.size);
+    // SAFETY: the caller passes room for the structure (checked above).
+    unsafe {
+        match found {
+            Some((base, mapping)) => {
+                information.write(MemoryBasicInformation {
+                    base_address: *base as *mut c_void,
+                    allocation_base: *base as *mut c_void,
+                    allocation_protect: mapping.protection,
+                    partition_id: 0,
+                    _pad: 0,
+                    region_size: mapping.size - (address as usize - *base),
+                    state: MEM_COMMIT,
+                    protect: mapping.protection,
+                    kind: 0,
+                });
+            }
+            None => {
+                information.write(MemoryBasicInformation {
+                    base_address: std::ptr::null_mut(),
+                    allocation_base: std::ptr::null_mut(),
+                    allocation_protect: 0,
+                    partition_id: 0,
+                    _pad: 0,
+                    region_size: 0,
+                    state: 0,
+                    protect: 0,
+                    kind: 0,
+                });
+            }
+        }
+    }
+    std::mem::size_of::<MemoryBasicInformation>()
+}
+

@@ -1123,9 +1123,21 @@ extern "win64" fn unregister_callback(this: This, token: u64, timeout: u64) -> b
 }
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
-extern "win64" fn create_dispatcher(_: This, out: Out) -> HRESULT {
-    tracing::warn!("input dispatcher not implemented");
-    fail(out, E_NOTIMPL)
+/// The aggregate dispatcher: the same object, which already answers
+/// `current_reading` with `device == null` across every connected device.
+///
+/// This used to answer `E_NOTIMPL` and write null, and the title used the null
+/// anyway: it called a method through the returned pointer and asserted with
+/// `rCX == 0` at `game_scarlett_master.exe+0x2237178`, right after the first
+/// device callback. A dispatcher that aggregates across devices is exactly what
+/// the input object already does, so handing it back is the whole fix.
+extern "win64" fn create_dispatcher(this: This, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the object outlives the process.
+    unsafe { out.write((this as *const c_void).cast()) };
+    S_OK
 }
 extern "win64" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
     tracing::warn!("aggregate input device not implemented");

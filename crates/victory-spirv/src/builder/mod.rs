@@ -43,26 +43,46 @@ pub struct ImageType {
     pub format: u32,
 }
 
+/// An image type as a map key: every field of [`ImageType`] as a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ImageKey([u32; 7]);
+
+impl ImageKey {
+    fn of(image: &ImageType) -> ImageKey {
+        ImageKey([
+            image.sampled.0,
+            image.dim as u32,
+            image.depth,
+            u32::from(image.arrayed),
+            u32::from(image.multisampled),
+            image.sampled_kind,
+            image.format,
+        ])
+    }
+}
+
 /// The types a module has declared, so each is emitted once.
 #[derive(Default)]
 struct Declared {
     void: Option<Id>,
     bool_: Option<Id>,
     /// By `(bits, signed)`.
-    ints: Vec<(u32, bool, Id)>,
-    floats: Vec<(u32, Id)>,
-    vectors: Vec<(Id, u32, Id)>,
-    matrices: Vec<(Id, u32, Id)>,
-    arrays: Vec<(Id, u32, Id)>,
+    ints: rustc_hash::FxHashMap<(u32, bool), Id>,
+    floats: rustc_hash::FxHashMap<u32, Id>,
+    /// By the component id and the count.
+    vectors: rustc_hash::FxHashMap<(u32, u32), Id>,
+    matrices: rustc_hash::FxHashMap<(u32, u32), Id>,
+    /// By the element id and the length (zero for a runtime array).
+    arrays: rustc_hash::FxHashMap<(u32, u32), Id>,
     /// By the ids of the fields, in order.
-    structs: Vec<(Vec<u32>, Id)>,
+    structs: rustc_hash::FxHashMap<Box<[u32]>, Id>,
     /// By `(storage class, pointee)`.
-    pointers: Vec<(u32, Id, Id)>,
+    pointers: rustc_hash::FxHashMap<(u32, u32), Id>,
     /// By `(result, parameter types)`.
-    functions: Vec<(Id, Vec<Id>, Id)>,
-    images: Vec<(ImageType, Id)>,
+    functions: rustc_hash::FxHashMap<(u32, Box<[u32]>), Id>,
+    images: rustc_hash::FxHashMap<ImageKey, Id>,
     sampler: Option<Id>,
-    sampled_images: Vec<(Id, Id)>,
+    sampled_images: rustc_hash::FxHashMap<u32, Id>,
 }
 
 /// A module under construction: its words, its ids and its declared types.
@@ -184,110 +204,85 @@ impl Builder {
 
     /// An integer of `bits`, `signed` or unsigned.
     pub fn int(&mut self, bits: u32, signed: bool) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .ints
-            .iter()
-            .find(|(b, s, _)| *b == bits && *s == signed)
-        {
-            return *t;
+        if let Some(&t) = self.declared.ints.get(&(bits, signed)) {
+            return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeInt, None, Some(t), &[bits, u32::from(signed)]);
-        self.declared.ints.push((bits, signed, t));
+        self.declared.ints.insert((bits, signed), t);
         t
     }
 
     /// A float of `bits`.
     pub fn float(&mut self, bits: u32) -> Id {
-        if let Some((_, t)) = self.declared.floats.iter().find(|(b, _)| *b == bits) {
-            return *t;
+        if let Some(&t) = self.declared.floats.get(&bits) {
+            return t;
         }
         let t = self.module.id();
         self.module.op(Op::TypeFloat, None, Some(t), &[bits]);
-        self.declared.floats.push((bits, t));
+        self.declared.floats.insert(bits, t);
         t
     }
 
     /// `vec<count>` of `component`.
     pub fn vector(&mut self, component: Id, count: u32) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .vectors
-            .iter()
-            .find(|(c, n, _)| *c == component && *n == count)
-        {
-            return *t;
+        if let Some(&t) = self.declared.vectors.get(&(component.0, count)) {
+            return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeVector, None, Some(t), &[component.0, count]);
-        self.declared.vectors.push((component, count, t));
+        self.declared.vectors.insert((component.0, count), t);
         t
     }
 
     /// A matrix of `columns` columns of type `column`.
     pub fn matrix(&mut self, column: Id, columns: u32) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .matrices
-            .iter()
-            .find(|(c, n, _)| *c == column && *n == columns)
-        {
-            return *t;
+        if let Some(&t) = self.declared.matrices.get(&(column.0, columns)) {
+            return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeMatrix, None, Some(t), &[column.0, columns]);
-        self.declared.matrices.push((column, columns, t));
+        self.declared.matrices.insert((column.0, columns), t);
         t
     }
 
     /// An array of `length` elements of `element`.
     pub fn array(&mut self, element: Id, length: u32) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .arrays
-            .iter()
-            .find(|(e, n, _)| *e == element && *n == length)
-        {
-            return *t;
+        if let Some(&t) = self.declared.arrays.get(&(element.0, length)) {
+            return t;
         }
         let t = self.module.id();
         let len = self.constant_u32(length);
         self.module
             .op(Op::TypeArray, None, Some(t), &[element.0, len.0]);
-        self.declared.arrays.push((element, length, t));
+        self.declared.arrays.insert((element.0, length), t);
         t
     }
 
     /// An array whose length the pipeline fixes (`OpTypeRuntimeArray`).
     pub fn runtime_array(&mut self, element: Id) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .arrays
-            .iter()
-            .find(|(e, n, _)| *e == element && *n == 0)
-        {
-            return *t;
+        if let Some(&t) = self.declared.arrays.get(&(element.0, 0)) {
+            return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeRuntimeArray, None, Some(t), &[element.0]);
-        self.declared.arrays.push((element, 0, t));
+        self.declared.arrays.insert((element.0, 0), t);
         t
     }
 
     /// A plain struct of `fields`.
     pub fn struct_of(&mut self, fields: &[Id]) -> Id {
-        let key: Vec<u32> = fields.iter().map(|f| f.0).collect();
-        if let Some((_, t)) = self.declared.structs.iter().find(|(f, _)| *f == key) {
-            return *t;
+        let key: Box<[u32]> = fields.iter().map(|f| f.0).collect();
+        if let Some(&t) = self.declared.structs.get(&key) {
+            return t;
         }
         let t = self.module.id();
         self.module.op(Op::TypeStruct, None, Some(t), &key);
-        self.declared.structs.push((key, t));
+        self.declared.structs.insert(key, t);
         t
     }
 
@@ -300,44 +295,33 @@ impl Builder {
 
     /// `space`-pointer to `pointee`.
     pub fn pointer(&mut self, space: StorageClass, pointee: Id) -> Id {
-        let key = space as u32;
-        if let Some((_, _, t)) = self
-            .declared
-            .pointers
-            .iter()
-            .find(|(s, p, _)| *s == key && *p == pointee)
-        {
-            return *t;
+        let key = (space as u32, pointee.0);
+        if let Some(&t) = self.declared.pointers.get(&key) {
+            return t;
         }
         let t = self.module.id();
         self.module
-            .op(Op::TypePointer, None, Some(t), &[key, pointee.0]);
-        self.declared.pointers.push((key, pointee, t));
+            .op(Op::TypePointer, None, Some(t), &[key.0, pointee.0]);
+        self.declared.pointers.insert(key, t);
         t
     }
 
     /// A function type: `result` from `params`.
     pub fn function_type(&mut self, result: Id, params: &[Id]) -> Id {
-        if let Some((_, _, t)) = self
-            .declared
-            .functions
-            .iter()
-            .find(|(r, p, _)| *r == result && p.as_slice() == params)
-        {
-            return *t;
-        }
+        let key: Box<[u32]> = params.iter().map(|p| p.0).collect();
         let mut operands = vec![result.0];
-        operands.extend(params.iter().map(|p| p.0));
+        operands.extend_from_slice(&key);
         let t = self.module.id();
         self.module.op(Op::TypeFunction, None, Some(t), &operands);
-        self.declared.functions.push((result, params.to_vec(), t));
+        self.declared.functions.insert((result.0, key), t);
         t
     }
 
     /// An image type.
     pub fn image(&mut self, image: ImageType) -> Id {
-        if let Some((_, t)) = self.declared.images.iter().find(|(i, _)| *i == image) {
-            return *t;
+        let key = ImageKey::of(&image);
+        if let Some(&t) = self.declared.images.get(&key) {
+            return t;
         }
         let operands = [
             image.sampled.0,
@@ -350,7 +334,7 @@ impl Builder {
         ];
         let t = self.module.id();
         self.module.op(Op::TypeImage, None, Some(t), &operands);
-        self.declared.images.push((image, t));
+        self.declared.images.insert(key, t);
         t
     }
 
@@ -367,18 +351,13 @@ impl Builder {
 
     /// The type of a combined image and sampler of `image`.
     pub fn sampled_image_type(&mut self, image: Id) -> Id {
-        if let Some((_, t)) = self
-            .declared
-            .sampled_images
-            .iter()
-            .find(|(i, _)| *i == image)
-        {
-            return *t;
+        if let Some(&t) = self.declared.sampled_images.get(&image.0) {
+            return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeSampledImage, None, Some(t), &[image.0]);
-        self.declared.sampled_images.push((image, t));
+        self.declared.sampled_images.insert(image.0, t);
         t
     }
 

@@ -159,16 +159,28 @@ pub unsafe extern "win64" fn CreateThread(
             // Waiting without a bound is a title that never resumes hanging
             // the whole boot, which is worse than a thread that started a
             // little early.
-            if suspended != 0 {
-                let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
-                while record.resumed.load(Ordering::SeqCst) < suspended
-                    && std::time::Instant::now() < until
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+            // The contract is that a suspended thread does not run until it
+            // is resumed, and that is load-bearing here rather than a nicety:
+            // the title creates a worker suspended, installs what it needs,
+            // and only then resumes it. Running early made the worker read a
+            // half-initialised global and assert.
+            //
+            // It waits without a deadline, and the boot cannot hang on that:
+            // a `CREATE_SUSPENDED` thread nobody resumes is a thread the
+            // title deliberately parked, and the process exits with it still
+            // parked. The old 100 ms bound traded exactly that hang for this
+            // race.
+            while suspended != 0 && record.resumed.load(Ordering::SeqCst) < suspended {
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
             }
             if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-                eprintln!("VIctory: guest thread {handle:#x} running");
+                // The start address names *which* worker a fault is on: a
+                // report that says only a thread handle cannot be traced back
+                // to the title code the thread runs.
+                eprintln!(
+                    "VIctory: guest thread {handle:#x} running start={}",
+                    victory_loader::linux::seh::locate(start as usize)
+                );
             }
             let code = start(argument as *mut c_void);
             record.exit_code.store(code, Ordering::SeqCst);

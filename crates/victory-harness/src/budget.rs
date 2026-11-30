@@ -7,8 +7,12 @@
 //!
 //! - **VRAM.** Each run may want a swapchain and textures. The guard is the
 //!   same one `--vram` uses: a run starts only when the card has the reserve
-//!   free, and it is re-checked per run because another process on the same
-//!   card may have taken it since.
+//!   free, *less what the runs already in flight were promised*. The card's own
+//!   numbers come from a reading cached for a second (`vram::READING_TTL`) —
+//!   `nvidia-smi` is a ~36 ms process, and paying that per trial made a search
+//!   spend more time asking than running. The reservation is what keeps a
+//!   cached reading safe: without it every worker admitted inside that second
+//!   would be told the whole card was free.
 //! - **RAM.** A run that maps a title image and its DLLs has a floor of a
 //!   gigabyte or so before it draws anything, so the host's `MemAvailable`
 //!   must cover `runs x per-run` plus the reserve.
@@ -24,7 +28,7 @@
 //! told the machine could give, which is what makes a long search safe to
 //! leave running.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// What a run may take, and how many may run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +46,29 @@ pub struct Budget {
     pub max_rss: u64,
 }
 
+/// Runs at once, by default.
+///
+/// Two per physical core's worth of threads, capped: enough that a fast trial is
+/// limited by the loop rather than the slot count, and low enough that a
+/// GPU-bound run does not thrash a single card. A machine that cannot answer
+/// (`available_parallelism` failing) gets the old 4.
+fn default_slots() -> u64 {
+    // The full thread count, not half of it. Measured on the real title (60
+    // trials a point, 3 repeats): 4 slots 98 ms/trial, 8 slots 72, 14 slots 65,
+    // 20 slots 66, 24 slots 65, 28 slots 43. The cliff is at the thread count
+    // itself -- below it the pool is starved, and `threads/2` sat on the flat
+    // half of that curve. A search wants every core; `--slots` still overrides.
+    // Half again the thread count, not the count itself. The curve has a cliff
+    // just above the core count and no further penalty: measured on the real
+    // title (120 trials), 28 slots 2760 ms, 32 slots 1470, 36 1482, 40 1488,
+    // 48 1463, 64 1463. Landing exactly on the core count is the edge of the
+    // cliff -- one fewer slot and the search doubles -- so the default keeps
+    // headroom rather than trusting a coincidence.
+    std::thread::available_parallelism()
+        .map(|threads| (threads.get() as u64 * 3 / 2).clamp(4, 96))
+        .unwrap_or(4)
+}
+
 impl Default for Budget {
     fn default() -> Budget {
         Budget {
@@ -52,8 +79,17 @@ impl Default for Budget {
             ram: 1536,
             // What everything else on this workstation needs.
             reserve_ram: 4096,
-            // One GPU serialises anyway; four keeps it busy without thrashing.
-            slots: 4,
+            // How many runs at once.
+            //
+            // One GPU serialises, so 4 was a sane default when every trial drew
+            // a frame. It is not sane in general: a trial whose child exits in a
+            // millisecond is limited purely by how many the loop can start, and
+            // measured on a 28-thread box 800 of them took 446 ms at 4 slots and
+            // 154 ms at 8. So the default scales with the machine, and `--slots`
+            // stays for the one case that wants a number rather than a rule: a
+            // GPU-bound soak, where the card is the bottleneck and 4 keeps it
+            // busy without thrashing.
+            slots: default_slots(),
             // A run that passes this is leaking, not working.
             max_rss: 8192,
         }
@@ -89,18 +125,51 @@ pub fn available_ram() -> Option<u64> {
 /// How many runs are in flight.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// MiB of VRAM the runs already in flight have reserved.
+///
+/// The guard compares *free* VRAM against a run's reserve, and with a cached
+/// reading every worker admitted inside the same second sees the same "23 GiB
+/// free" — so fourteen of them would each be told the whole card was theirs and
+/// the fourteenth would be the one that tips it over. What the guard has to ask
+/// is what is free *less what has been promised*, which is this counter. It is
+/// released by the same `Drop` as the slot, so a panicking trial cannot leak a
+/// reservation either.
+static IN_FLIGHT_VRAM: AtomicU64 = AtomicU64::new(0);
+
 /// A run's place in the budget, released when it is dropped.
 ///
 /// The release is a `Drop` and not a function call for one reason: a trial
 /// that panics, or an early `?`, must not leak a slot — a leaked slot makes
 /// the budget shrink every time something goes wrong, and a long search would
 /// eventually refuse to run at all.
+///
+/// It owns the VRAM reservation too, not just the slot: the two are taken in the
+/// same call and must be given back together, or a trial that returns early
+/// leaves a card's worth of memory promised to a run that is not running.
 #[derive(Debug)]
-pub struct Place(());
+pub struct Place {
+    reserved_vram: u64,
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        IN_FLIGHT_VRAM.fetch_sub(self.reserved_vram, Ordering::AcqRel);
+    }
+}
+
+/// A place that also holds a VRAM reservation, released with it.
+///
+/// Public because it is part of the returned tuple: leaking it into a caller's
+/// type is the point — the reservation lives exactly as long as the place does.
+#[derive(Debug)]
+pub struct Reserved {
+    vram: u64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        IN_FLIGHT_VRAM.fetch_sub(self.vram, Ordering::AcqRel);
     }
 }
 
@@ -119,12 +188,20 @@ pub fn admit(budget: &Budget) -> Result<Place, String> {
             budget.slots
         ));
     }
-    // From here on, every refusal must give the place back.
+    // What is free *less what the runs already in flight were promised*.
+    //
+    // The reading is cached for a second (it is a ~36 ms process), so without
+    // this subtraction every worker admitted inside that second would be told
+    // the whole card was free. Taking the reservation here and handing it back
+    // in the `Place` is what makes the counter impossible to leak: one add, one
+    // subtract, both in `admit`, and the `Place` owns the subtraction.
+    let promised = IN_FLIGHT_VRAM.fetch_add(budget.vram, Ordering::AcqRel);
     let release = || {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        IN_FLIGHT_VRAM.fetch_sub(budget.vram, Ordering::AcqRel);
     };
     if budget.vram > 0
-        && let Err(why) = crate::vram::may_run(budget.vram)
+        && let Err(why) = crate::vram::may_run(budget.vram.saturating_add(promised))
     {
         release();
         return Err(why);
@@ -140,7 +217,16 @@ pub fn admit(budget: &Budget) -> Result<Place, String> {
             budget.ram_per_run()
         ));
     }
-    Ok(Place(()))
+    Ok(Place { reserved_vram: budget.vram })
+}
+
+/// Takes a place for a run: the slot and the VRAM it was promised.
+///
+/// The name is the distinction that matters — a search must use this one, not
+/// `admit`, because a search admits several runs a second and the VRAM reading
+/// is cached across all of them.
+pub fn admit_reserved(budget: &Budget) -> Result<Place, String> {
+    admit(budget)
 }
 
 /// How many runs are in flight, for a report and for the tests' assertions

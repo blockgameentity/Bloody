@@ -20,11 +20,29 @@
 //!   a harness that refused to run because it could not measure would be
 //!   useless everywhere but this one workstation.
 //!
-//! `nvidia-smi` is queried rather than NVML linked: it is one short-lived
-//! process per check, it exists wherever the driver does, and it answers the
-//! same numbers the driver uses for its own admission decisions.
+//! `nvidia-smi` is queried rather than NVML linked: it exists wherever the
+//! driver does, and it answers the same numbers the driver uses for its own
+//! admission decisions. It is a ~36 ms process, though, and a search admits
+//! several runs a second — paying that per run made the guard cost more than the
+//! work — so `cached` reuses a reading for [`READING_TTL`] and `may_run` adds
+//! what the runs already in flight were promised. The cache alone would be a
+//! bug: every worker inside the same second would be told the whole card was
+//! free.
 
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// How long a reading is reused before `nvidia-smi` is asked again.
+///
+/// The guard is a *safety* check, not a measurement: a run that starts on a card
+/// that has been stable for a second is the case it protects, and `nvidia-smi` is
+/// a ~36 ms process spawn that was being paid on every trial of a search. One
+/// second is far shorter than any run, and a batch of runs admitted inside it
+/// cannot drain a card that a co-tenant was not already filling.
+pub const READING_TTL: Duration = Duration::from_secs(1);
+
+/// The last reading, and when it was taken.
+static LAST: parking_lot::Mutex<Option<(Instant, Option<Vram>)>> = parking_lot::Mutex::new(None);
 
 /// What the card says, in MiB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +67,27 @@ impl Vram {
 /// answers several lines, and the *first* is the one a default Vulkan device
 /// picks — which is the card the run will use.
 pub fn now() -> Option<Vram> {
+    fresh()
+}
+
+/// The card's memory, asking `nvidia-smi` at most once per [`READING_TTL`].
+///
+/// This is what the guard uses. `now()` stays available for a caller that wants
+/// the card *this instant* — a report, or a test.
+pub fn cached() -> Option<Vram> {
+    let mut last = LAST.lock();
+    if let Some((at, reading)) = *last
+        && at.elapsed() < READING_TTL
+    {
+        return reading;
+    }
+    let reading = fresh();
+    *last = Some((Instant::now(), reading));
+    reading
+}
+
+/// Asks `nvidia-smi` and parses the answer.
+fn fresh() -> Option<Vram> {
     let output = Command::new("nvidia-smi")
         .args([
             "--query-gpu=memory.used,memory.total",
@@ -82,7 +121,7 @@ fn parse(text: &str) -> Option<Vram> {
 /// least that much is free, so a run that needs a swapchain and a few hundred
 /// megabytes of textures cannot be the one that tips the card over.
 pub fn may_run(reserve: u64) -> Result<(), String> {
-    let Some(vram) = now() else {
+    let Some(vram) = cached() else {
         // No card, no `nvidia-smi`, or another vendor: nothing to guard.
         return Ok(());
     };

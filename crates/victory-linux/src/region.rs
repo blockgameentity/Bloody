@@ -95,8 +95,15 @@ struct Reservation {
     kind: u32,
     /// One bit per page: committed, or not.
     committed: BitVec,
-    /// The protection of each page; meaningful only where `committed`.
-    protect: Vec<u32>,
+    /// The protection of each *committed* page, by index within the
+    /// reservation.
+    ///
+    /// A reservation is usually committed in a few runs rather than page by
+    /// page, and a page that was never committed has no protection to keep,
+    /// so this is filled as pages are committed: a reservation of a gigabyte
+    /// that commits one page costs no more than that page. `committed` is
+    /// still the source of truth for which pages exist.
+    protect: std::collections::BTreeMap<usize, u32>,
 }
 
 impl Reservation {
@@ -230,7 +237,7 @@ impl Table {
             allocation_protect: PAGE_NOACCESS,
             kind: MEM_PRIVATE,
             committed: bitvec![0; pages],
-            protect: vec![0; pages],
+            protect: std::collections::BTreeMap::new(),
         });
         tracing::debug!(base, size, top_down, "reserved");
         Ok(base)
@@ -243,7 +250,7 @@ impl Table {
         self.for_pages(base, size, |reservation, first, last| {
             for page in first..last {
                 reservation.committed.set(page, true);
-                reservation.protect[page] = protect;
+                reservation.protect.insert(page, protect);
             }
             Ok(())
         })
@@ -255,7 +262,7 @@ impl Table {
         self.for_pages(base, size, |reservation, first, last| {
             for page in first..last {
                 reservation.committed.set(page, false);
-                reservation.protect[page] = 0;
+                reservation.protect.remove(&page);
             }
             Ok(())
         })
@@ -268,7 +275,7 @@ impl Table {
                 if !reservation.committed[page] {
                     return Err(RegionError::InvalidAddress);
                 }
-                reservation.protect[page] = protect;
+                reservation.protect.insert(page, protect);
             }
             Ok(())
         })
@@ -301,14 +308,43 @@ impl Table {
         } else {
             MEM_RESERVE
         };
-        let protect = reservation.protect[page];
-        let mut end = page + 1;
-        while end < reservation.protect.len()
-            && reservation.committed[end] == reservation.committed[page]
-            && reservation.protect[end] == protect
-        {
-            end += 1;
-        }
+        let protect = reservation.protect.get(&page).copied().unwrap_or(0);
+        // The run is as long as this page's state and protection last.
+        //
+        // `protect` is a sorted map holding only pages that were committed,
+        // so the next page whose protection differs is the next key above
+        // this one: a lookup, not a probe per page. The scan it replaces was
+        // paid per page, and a reservation that is mostly reserved is mostly
+        // pages `protect` has no entry for -- the free region above a title's
+        // heap cost the whole reservation to query. `committed` still ends
+        // the run at the first page of the other state.
+        let total = reservation.committed.len();
+        let next_different_state = || {
+            // Invariant: `page` matches and `hi` is past the end, so the
+            // answer is in `(page, total]`. The midpoint rounds up, so a
+            // range of two always makes progress.
+            let (mut lo, mut hi) = (page, total);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if reservation.committed[mid] == reservation.committed[page] {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hi
+        };
+        // The next recorded page whose protection actually differs. Every
+        // committed page has an entry, so the entries in between are pages
+        // with this page's own protection and the walk past them is short --
+        // the alternative, comparing each page's entry, is what the old loop
+        // did and this only pays for the pages that were recorded.
+        let by_protect = reservation
+            .protect
+            .range((page + 1)..)
+            .find(|&(_, &other)| other != protect)
+            .map_or(total, |(&next, _)| next);
+        let end = by_protect.min(next_different_state());
         Some(BasicInformation {
             base_address: reservation.base + page as u64 * PAGE,
             allocation_base: reservation.base,

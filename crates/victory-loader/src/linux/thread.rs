@@ -330,8 +330,8 @@ struct Mapped {
 /// Every title image we mapped; attached ones in initialisation order.
 static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
-fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
-    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+fn images() -> parking_lot::MutexGuard<'static, Vec<Mapped>> {
+    IMAGES.lock()
 }
 
 pub(crate) fn mapped(image: &LoadedImage) {

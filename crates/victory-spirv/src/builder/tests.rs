@@ -96,7 +96,8 @@ fn a_type_is_declared_once() {
     let a = b.vector(scalar, 4);
     let c = b.vector(scalar, 4);
     assert_eq!(a, c);
-    let instructions = parse(&b.finish()).unwrap();
+    let module = b.finish();
+    let instructions = parse(&module).unwrap();
     let vectors = instructions
         .iter()
         .filter(|i| i.op == Op::TypeVector as u32)
@@ -112,7 +113,8 @@ fn a_constant_is_declared_once() {
     let d = b.constant_f32(2.5);
     assert_eq!(a, c);
     assert_ne!(a, d);
-    let instructions = parse(&b.finish()).unwrap();
+    let module = b.finish();
+    let instructions = parse(&module).unwrap();
     let constants = instructions
         .iter()
         .filter(|i| i.op == Op::Constant as u32)

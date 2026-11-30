@@ -276,8 +276,19 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    object.state.lock().count = 1;
-    object.changed.notify_all();
+    // The lock must be HELD across the notify. `object.state.lock().count = 1;`
+    // drops the guard at the end of that statement, so the notify below ran with
+    // the lock free: a waiter could observe "not ready" in `wait_one`, take the
+    // lock after this thread set the count and released, then block on a notify
+    // that had already gone by. That is a lost wakeup on an event that IS
+    // signalled, and it showed up as ~10% of boots parking forever in
+    // futex(FUTEX_WAIT_PRIVATE, timeout=0). `ReleaseMutex` already holds its
+    // guard across `notify_one`; this is the one that did not.
+    {
+        let mut state = object.state.lock();
+        state.count = 1;
+        object.changed.notify_all();
+    }
     1
 }
 

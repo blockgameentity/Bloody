@@ -52,27 +52,124 @@ fn an_unknown_format_list_falls_back_to_the_first_entry() {
     );
 }
 
+/// Runs `f` with `VICTORY_PRESENT` set to `value`.
+///
+/// The mode choice reads the environment, so a test that sets it must not run
+/// beside one that does not: nextest gives every test its own process, but
+/// `cargo test` does not, and a flaky ordering here would be a test that
+/// passes on one runner and fails on another.
+fn with_present(value: Option<&str>, f: impl FnOnce()) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A poison here is a previous test failing, which nextest isolates; the
+    // lock is only amortising, so a poisoned one is still usable.
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var_os("VICTORY_PRESENT");
+    match value {
+        // SAFETY: the lock is held, so no other test in this process is
+        // reading or writing the variable concurrently.
+        Some(v) => unsafe { std::env::set_var("VICTORY_PRESENT", v) },
+        // SAFETY: as above.
+        None => unsafe { std::env::remove_var("VICTORY_PRESENT") },
+    }
+    f();
+    // SAFETY: as above; restore whatever this process started with.
+    unsafe {
+        match previous {
+            Some(v) => std::env::set_var("VICTORY_PRESENT", v),
+            None => std::env::remove_var("VICTORY_PRESENT"),
+        }
+    }
+}
+
 #[test]
-fn fifo_is_preferred_over_mailbox() {
-    let available = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO];
-    assert_eq!(choose_present_mode(&available), vk::PresentModeKHR::FIFO);
+fn fifo_is_preferred_over_mailbox_by_default() {
+    with_present(None, || {
+        let available = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO];
+        assert_eq!(choose_present_mode(&available), vk::PresentModeKHR::FIFO);
+    });
 }
 
 #[test]
 fn mailbox_is_next_then_immediate() {
-    assert_eq!(
-        choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]),
-        vk::PresentModeKHR::MAILBOX
-    );
-    assert_eq!(
-        choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE]),
-        vk::PresentModeKHR::IMMEDIATE
-    );
+    with_present(None, || {
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE]),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+    });
 }
 
 #[test]
 fn an_empty_mode_list_is_fifo() {
-    assert_eq!(choose_present_mode(&[]), vk::PresentModeKHR::FIFO);
+    with_present(None, || {
+        assert_eq!(choose_present_mode(&[]), vk::PresentModeKHR::FIFO);
+    });
+}
+
+/// `VICTORY_PRESENT=vsync-off` is what lifts the 60 fps cap that `FIFO`
+/// imposes, so it must pick an uncapped mode whenever the surface offers one.
+#[test]
+fn vsync_off_lifts_the_cap() {
+    with_present(Some("vsync-off"), || {
+        let available = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+        assert_eq!(
+            choose_present_mode(&available),
+            vk::PresentModeKHR::MAILBOX,
+            "mailbox is uncapped and cannot tear, so it is the first choice"
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE]),
+            vk::PresentModeKHR::IMMEDIATE,
+            "immediate is the only uncapped mode offered"
+        );
+        // A surface that offers nothing else still gets FIFO, because the
+        // specification guarantees it exists and a swapchain must be made.
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO]),
+            vk::PresentModeKHR::FIFO
+        );
+    });
+}
+
+/// `immediate` is asked for by name when tearing is acceptable.
+#[test]
+fn immediate_can_be_asked_for() {
+    with_present(Some("immediate"), || {
+        let available = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+        assert_eq!(
+            choose_present_mode(&available),
+            vk::PresentModeKHR::MAILBOX,
+            "no immediate on this surface, so the next uncapped one"
+        );
+    });
+}
+
+/// `vsync-off` with a surface that offers no uncapped mode must still return
+/// FIFO: the swapchain has to be created, and the specification guarantees
+/// FIFO exists even when the driver did not list it.
+#[test]
+fn vsync_off_falls_back_to_fifo_when_nothing_is_uncapped() {
+    with_present(Some("vsync-off"), || {
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO]),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(choose_present_mode(&[]), vk::PresentModeKHR::FIFO);
+    });
+}
+
+/// An unrecognised value must not unlock anything: a typo should leave the
+/// title in the mode it expects, not silently uncap and tear.
+#[test]
+fn an_unknown_mode_stays_on_vsync() {
+    with_present(Some("mialbox"), || {
+        let available = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO];
+        assert_eq!(choose_present_mode(&available), vk::PresentModeKHR::FIFO);
+    });
 }
 
 #[test]

@@ -18,38 +18,104 @@ pub fn read_string(words: &[u32]) -> Option<String> {
     None
 }
 
-/// An instruction as [`Module::parse`] finds it.
-#[derive(Clone, Debug)]
-pub struct Instruction {
+/// An instruction's operand words, read straight out of the module.
+///
+/// A module is little-endian words, so operands are read where they lie
+/// rather than parsed into a `Vec` first. A `Vec` per instruction was the
+/// whole cost of [`parse`]: a module of a few thousand instructions paid a
+/// few thousand allocations and frees to read bytes that were already
+/// arranged the way they were wanted.
+///
+/// It derefs to `&[u32]`, so a caller sees the operands as an ordinary slice
+/// and `.to_vec()` still gives an owned copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Operands<'a> {
+    /// The module's bytes, starting at the instruction's first operand.
+    words: &'a [u8],
+}
+
+// A slice of `u32` over the module's own bytes.
+//
+// The alternative -- decode each word into a `Vec<u32>` -- allocates per
+// instruction. A module is little-endian words, so on a little-endian host
+// (every host this runs on) the operand words *are* an aligned `[u32]` and
+// can be borrowed straight out of the file. On a big-endian host the bytes
+// are not the words, and the view would be wrong, so the compile-time
+// assertion below refuses that host rather than misreading it.
+const LITTLE_ENDIAN: () = assert!(cfg!(target_endian = "little"));
+
+impl<'a> Operands<'a> {
+    /// The operands as words, borrowed from the module.
+    fn words_slice(&self) -> &'a [u32] {
+        const { LITTLE_ENDIAN };
+        // SAFETY: `words` is four times a word count because it was cut from
+        // the operand range of one instruction, whose word count said so.
+        // `align_of::<u32>()` is 4 and the module's start is at least
+        // 4-aligned (a `Vec<u8>`'s allocation), but the operand range's
+        // offset is a whole number of words, so it is 4-aligned too.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u32>(), self.words.len() / 4) }
+    }
+}
+
+impl std::ops::Deref for Operands<'_> {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        self.words_slice()
+    }
+}
+
+/// An instruction as [`parse`] finds it.
+///
+/// It borrows the module it was read from, so reading a module allocates one
+/// vector for the instruction list and nothing per instruction.
+#[derive(Clone, Copy, Debug)]
+pub struct Instruction<'a> {
     pub op: u32,
     /// Operand words, without the opcode's word.
-    pub operands: Vec<u32>,
+    pub operands: Operands<'a>,
 }
 
 /// Every instruction of a finished module, so tests can check a build
 /// without an external tool. `None` if the buffer is not a module.
-pub fn parse(module: &[u8]) -> Option<Vec<Instruction>> {
-    let words: Vec<u32> = module
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    if words.len() < 5 || words[0] != MAGIC || words[1] != VERSION {
+pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
+    let mut out = Vec::new();
+    if module.len() < 20 {
         return None;
     }
-    let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
+    // The operands are borrowed from the module rather than decoded into a
+    // vector each: the file already holds them as words (see [`Operands`]).
+    let mut at = 20;
+    while at < module.len() {
+        let mut word = [0u8; 4];
+        word.copy_from_slice(&module[at..at + 4]);
+        let count = (u32::from_le_bytes(word) >> 16) as usize;
+        if count == 0 || at + count * 4 > module.len() {
             return None;
         }
         out.push(Instruction {
-            op: words[i] & 0xFFFF,
-            operands: words[i + 1..i + count].to_vec(),
+            op: u32::from_le_bytes(word) & 0xFFFF,
+            operands: Operands {
+                words: &module[at + 4..at + count * 4],
+            },
         });
-        i += count;
+        at += count * 4;
+    }
+    // The header is checked after the walk so a buffer that is not a module
+    // fails the same way whether it is short, misaligned or foreign.
+    let magic = read_word(module, 0);
+    let version = read_word(module, 4);
+    if magic != MAGIC || version != VERSION {
+        return None;
     }
     Some(out)
+}
+
+/// The word at `byte` of a module (zero past its end).
+fn read_word(module: &[u8], byte: usize) -> u32 {
+    module
+        .get(byte..byte + 4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .unwrap_or(0)
 }
 #[cfg(test)]
 mod tests {

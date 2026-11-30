@@ -174,7 +174,21 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let found = host_override(module, name)
+            .unwrap_or_else(|| host::get_proc_address(module, name));
+        if std::env::var_os("VICTORY_TRACE_CALLS").is_some() {
+            // The host branch used to return before any log, so a lookup that
+            // went there — and answered null — was invisible, and the trace
+            // showed only that `GetProcAddress` was called.
+            let asked = if (name as usize) < 0x1_0000 {
+                format!("#{}", name as usize)
+            } else {
+                // SAFETY: not an ordinal, so the title passes a C string.
+                unsafe { CStr::from_ptr(name.cast()).to_string_lossy().into_owned() }
+            };
+            eprintln!("VIctory: GetProcAddress(host) {asked} -> {found:p}");
+        }
+        return found;
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -203,6 +217,13 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
         }
     }
     tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+    // Straight to stderr as well: a miss is followed within microseconds by the
+    // title using the null, and a buffered `tracing` line is not always
+    // flushed before the process leaves. This is the one line that names what
+    // the title wanted.
+    if std::env::var_os("VICTORY_TRACE_CALLS").is_some() {
+        eprintln!("VIctory: GetProcAddress miss {module:?} {name:?}");
+    }
     if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
         let asked = registry().iter().map(|m| m.name).collect::<Vec<_>>();
         tracing::warn!(module = m.name, %name, ?asked, "TRACE miss");

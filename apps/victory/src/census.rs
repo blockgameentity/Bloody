@@ -202,6 +202,7 @@ mod tests {
             exports: Vec::new(),
             tls: None,
             has_relocations: false,
+            relocation_type: None,
             has_exception_table: false,
             has_load_config: false,
             codeview: None,

@@ -8,7 +8,7 @@
 //! hand out the indices.
 
 use std::alloc::Layout;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use anyhow::{Result, bail};
 
@@ -33,8 +33,11 @@ static STATE: Mutex<State> = Mutex::new(State {
     threads: Vec::new(),
 });
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> parking_lot::MutexGuard<'static, State> {
+    // `parking_lot`, not `std::sync::Mutex`: this repo forbids the standard
+    // one, whose guard arrives inside a `Result` that a poisoned lock turns
+    // into an `Err` -- shared TLS state would then be silently unguarded.
+    STATE.lock()
 }
 
 /// A fresh block for `m`; null if the image has no TLS data.
@@ -84,6 +87,17 @@ pub(crate) unsafe fn add(base: usize, directory_rva: u32, is_exe: bool) -> Resul
         n => (1usize << (n - 1)).max(16),
     };
     let layout = Layout::from_size_align(raw + zero_fill as usize, align)?;
+    // The block's size is what a title's `__declspec(thread)` variables are
+    // addressed from: a store past the end is a silent access violation, so
+    // the numbers behind the layout are worth having when one happens.
+    tracing::debug!(
+        index_wanted = is_exe,
+        raw,
+        zero_fill,
+        align,
+        total = layout.size(),
+        "TLS block"
+    );
     let module = Module {
         template: start as usize,
         raw,

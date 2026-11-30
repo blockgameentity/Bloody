@@ -47,6 +47,14 @@ use super::ucrt_heap::malloc;
 use super::ucrt_runtime::{EINVAL, errno, fail, errno_set};
 use crate::{HleModule, hle_export};
 
+#[path = "ucrt_assert.rs"]
+mod ucrt_assert;
+pub use ucrt_assert::_wassert;
+#[path = "ucrt_onexit.rs"]
+mod ucrt_onexit;
+// The `atexit` entry points, re-exported where `hle_export!` looks for them.
+pub use ucrt_onexit::{_crt_at_quick_exit, _crt_atexit, _execute_onexit_table, _initialize_onexit_table, _register_onexit_function, OnexitTable};
+
 /// `_set_app_type`'s argument: a console application.
 pub const CONSOLE: i32 = 0;
 /// `_set_app_type`'s argument: a windowed one.
@@ -61,101 +69,6 @@ static INVALID_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// The per-process locale `_configthreadlocale` reports.
 static LOCALE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// One thread's `atexit` table: the handlers, in the order they were asked
-/// for (they run in reverse, as the C standard says).
-struct Table {
-    handlers: Vec<unsafe extern "win64" fn()>,
-    /// Whether the table was initialised, which is what lets
-    /// `_register_onexit_function` refuse before it.
-    started: bool,
-    /// Whether it has been run, so a second `_execute_onexit_table` is a
-    /// success with nothing left rather than running them twice.
-    run: bool,
-}
-
-static TABLE: Mutex<Option<Table>> = Mutex::new(None);
-
-/// The guest's onexit table, as the UCRT's opaque `_onexit_table_t` is: two
-/// pointers and an index, which is all a title ever stores.
-#[derive(Default, Clone, Copy)]
-#[repr(C)]
-pub struct OnexitTable {
-    first: *mut unsafe extern "win64" fn(),
-    last: *mut unsafe extern "win64" fn(),
-    end: *mut unsafe extern "win64" fn(),
-}
-
-/// `_initialize_onexit_table`: an empty table, ready for handlers.
-pub extern "win64" fn _initialize_onexit_table(table: *mut OnexitTable) -> c_int {
-    if table.is_null() {
-        return fail(EINVAL);
-    }
-    with_table(|t| {
-        t.handlers.clear();
-        t.started = true;
-        t.run = false;
-    });
-    // SAFETY: checked non-null; the title passes its own structure.
-    unsafe { *table = OnexitTable::default() };
-    0
-}
-
-/// `_register_onexit_function`: one more handler for this thread.
-pub extern "win64" fn _register_onexit_function(
-    _table: *mut OnexitTable,
-    handler: unsafe extern "win64" fn(),
-) -> c_int {
-    if handler as usize == 0 {
-        return fail(EINVAL);
-    }
-    with_table(|t| {
-        t.started = true;
-        t.handlers.push(handler);
-    });
-    0
-}
-
-/// `_execute_onexit_table`: runs the handlers in reverse, once.
-pub extern "win64" fn _execute_onexit_table(_table: *mut OnexitTable) -> c_int {
-    let handlers = with_table(|t| {
-        if t.run {
-            return Vec::new();
-        }
-        t.run = true;
-        let mut handlers = std::mem::take(&mut t.handlers);
-        handlers.reverse();
-        handlers
-    });
-    for handler in handlers {
-        // SAFETY: a handler the title registered through
-        // `_register_onexit_function`, on this thread's table.
-        unsafe { handler() };
-    }
-    0
-}
-
-/// `_crt_atexit`/`atexit`: one handler, no table argument.
-pub extern "win64" fn _crt_atexit(handler: unsafe extern "win64" fn()) -> c_int {
-    _register_onexit_function(std::ptr::null_mut(), handler)
-}
-
-/// `_crt_at_quick_exit`: as `_crt_atexit`, in its own list on Windows; here
-/// the same table, because a quick exit that skipped a handler is worse than
-/// one that ran it.
-pub extern "win64" fn _crt_at_quick_exit(handler: unsafe extern "win64" fn()) -> c_int {
-    _register_onexit_function(std::ptr::null_mut(), handler)
-}
-
-/// Runs `f` with the onexit table, making one when there is none.
-fn with_table<T>(f: impl FnOnce(&mut Table) -> T) -> T {
-    let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let table = table.get_or_insert_with(|| Table {
-        handlers: Vec::new(),
-        started: false,
-        run: false,
-    });
-    f(table)
-}
 
 /// What `_initterm`/`_initterm_e` walk: a NULL-terminated array of function
 /// pointers from the image’s `.CRT` section.
@@ -187,17 +100,24 @@ unsafe fn run_initterm(first: *const InitTerm, last: *const InitTerm, careful: b
     }
     let mut at = first;
     while at < last {
-        // SAFETY: inside the range the caller named.
-        let entry = unsafe { std::ptr::read(at) };
-        if (entry as usize) != 0 {
-            // SAFETY: a `.CRT` initialiser of the image being initialised.
+        // The entry is read as a **raw word**, and nullness is decided on that
+        // word. Reading it as a function pointer first is what broke this:
+        // a null `fn()` is not a valid value of its own type, so
+        // `(entry as usize) != 0` is a test the optimiser is free to fold
+        // away -- and it did, calling 0x0 on an entry it had just logged as
+        // null. The title died in msvcp140's static initialisers because of
+        // it.
+        //
+        // SAFETY: inside the range the caller named, whose entries are the
+        // image's `.CRT` initialisers.
+        let word = unsafe { std::ptr::read_unaligned(at.cast::<usize>()) } as *const ();
+        if !word.is_null() {
+            // SAFETY: a non-null word from a `.CRT` array, which holds the
+            // addresses of the image's initialisers.
+            let entry: InitTerm = unsafe { std::mem::transmute::<*const (), InitTerm>(word) };
+            // SAFETY: as above: an initialiser of the image being
+            // initialised, called once.
             unsafe { entry() };
-            if careful {
-                // The UCRT's `_initterm_e` answers the failure of an
-                // initialiser that is a `_PIFV`; ours take no argument and
-                // cannot report, so a panic would be the only failure and the
-                // host has already caught it above.
-            }
         }
         // SAFETY: advancing within the range.
         at = unsafe { at.add(1) };
@@ -330,10 +250,38 @@ pub extern "win64" fn _set_errno(value: c_int) -> c_int {
 /// named.
 extern "win64" fn _exit_impl(code: c_int, _: usize, _: usize, _: usize, caller: *mut c_void) -> ! {
     tracing::info!(code, "the title called _exit");
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    // The trace is kept in memory and written here: recording it with a file
+    // handle per call was slow enough to move the boot onto a different path.
+    victory_loader::thunks::write_trace();
+    // Its own switch, not `VICTORY_HLE_TRACE`: the full trace slows the boot
+    // enough to expose a hang after the guest threads start, so a diagnostic
+    // that only fires at `_exit` must not depend on it.
+    if std::env::var_os("VICTORY_EXIT_TRACE").is_some() {
         // SAFETY: the stub passes this thread's own live context.
-        let frames = unsafe { victory_loader::linux::seh::backtrace_of(caller) };
-        eprintln!("VIctory: _exit({code:#x}) from {}", frames.join(" <- "));
+        let guest = unsafe { victory_loader::linux::seh::backtrace_of(caller) };
+        // The guest walk stops at the first frame in our code, because our
+        // frames carry DWARF and the walker reads the title's `.pdata`. So
+        // the *host* unwinder names where we were called from, which is the
+        // frame that says which of our calls the title was inside.
+        let host: Vec<String> = std::backtrace::Backtrace::force_capture()
+            .to_string()
+            .lines()
+            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()) || l.trim_start().starts_with("at "))
+            .take(12)
+            .map(str::to_owned)
+            .collect();
+        // The unwinder stops at our frames, so the stack is scanned for
+        // plausible return addresses: that is what names the title function
+        // that asked us to exit, which neither unwinder can.
+        // SAFETY: `caller` is this thread's live context, captured by the stub.
+        let scanned = unsafe {
+            victory_loader::linux::seh::stack_scan(&*caller.cast::<victory_loader::linux::context::Context>(), 512)
+        };
+        eprintln!("VIctory: _exit({code:#x}) guest: {}", guest.join(" <- "));
+        eprintln!("VIctory:   stack: {}", scanned.join(" | "));
+        for frame in &host {
+            eprintln!("VIctory:   host {frame}");
+        }
     }
     // SAFETY: the C `exit` of this process; it does not return, so no Rust
     // destructor below it runs, which is what the guest asked for.
@@ -445,6 +393,7 @@ static COMMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 static ACMDLN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static ARGC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+
 /// The process's own command line as a stable C string, built once.
 fn acmdln() -> *const std::ffi::c_char {
     *ACMDLN.get_or_init(|| {
@@ -506,6 +455,7 @@ pub extern "win64" fn __acrt_iob_func(which: u32) -> *mut c_void {
     let index = usize::try_from(which).unwrap_or(0).min(STREAMS.len() - 1);
     STREAMS[index] as *mut c_void
 }
+
 
 /// The C runtime's `stdio`, over this process's own streams.
 ///
@@ -651,46 +601,19 @@ pub unsafe extern "win64" fn _beginthreadex(
 /// `_endthreadex`: end this thread with `code`.
 pub extern "win64" fn _endthreadex(code: u32) -> ! {
     tracing::debug!(code, "the title ended a CRT thread");
-    std::thread::park();
-    // `park` never returns while the thread lives; if it somehow did, the
-    // process ending is the only honest answer.
-    // SAFETY: the C `_exit` of this process.
-    unsafe { libc::_exit(code as i32) }
+    // The thread ends, and only this thread. `park()` used to stand here so the
+    // thread would never return to its caller -- but parked is not ended: the
+    // thread stays alive holding its stack, and the title's own count of live
+    // threads never drains. A stalled run showed sixteen guest threads all in
+    // `futex(202) op=0x80` with no timeout, each on its own stack, which is
+    // exactly a pool of parked threads nobody will ever wake.
+    //
+    // `_exit` of the *thread* is what `_endthreadex` means: the Windows API
+    // ends the calling thread with `code`, and the process carries on.
+    // SAFETY: the C `exit` of this thread.
+    unsafe { libc::pthread_exit(code as usize as *mut c_void) };
 }
 
-/// `_wassert`: the CRT's assertion. The report names the expression, the file
-/// and the line, and then the process ends as a debug build's assert does.
-pub unsafe extern "win64" fn _wassert(
-    expression: *const u16,
-    file: *const u16,
-    line: u32,
-) -> ! {
-    let read = |text: *const u16| {
-        let mut units = Vec::new();
-        let mut at = 0usize;
-        if text.is_null() {
-            return String::new();
-        }
-        loop {
-            // SAFETY: the title's own NUL-terminated string.
-            let unit = unsafe { text.add(at).read_unaligned() };
-            if unit == 0 {
-                break;
-            }
-            units.push(unit);
-            at += 1;
-        }
-        String::from_utf16_lossy(&units)
-    };
-    tracing::error!(
-        expression = %read(expression),
-        file = %read(file),
-        line,
-        "the title's C runtime assertion failed"
-    );
-    // SAFETY: the title asked for the assert's own abort.
-    unsafe { libc::abort() }
-}
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -767,101 +690,5 @@ pub(crate) fn module() -> HleModule {
 
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The onexit table runs its handlers in reverse, once: the C standard's
-    /// order, and a second `_execute` is a success with nothing left.
-    #[test]
-    fn the_onexit_table_runs_backwards_and_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static ORDER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        static FIRST: AtomicUsize = AtomicUsize::new(0);
-        fn push(n: u32) {
-            ORDER.lock().unwrap().push(n);
-        }
-        // The handlers are `extern "win64"` with no captured state, so their
-        // bodies say which they are.
-        extern "win64" fn one() {
-            push(1);
-        }
-        extern "win64" fn two() {
-            push(2);
-        }
-        let mut table = OnexitTable::default();
-        assert_eq!(_initialize_onexit_table(&mut table), 0);
-        assert_eq!(_register_onexit_function(&mut table, one), 0);
-        assert_eq!(_register_onexit_function(&mut table, two), 0);
-        assert_eq!(_execute_onexit_table(&mut table), 0);
-        assert_eq!(*ORDER.lock().unwrap(), vec![2, 1], "reverse order");
-        assert_eq!(_execute_onexit_table(&mut table), 0);
-        assert_eq!(*ORDER.lock().unwrap(), vec![2, 1], "and not twice");
-        let _ = FIRST.load(Ordering::Relaxed);
-    }
-
-    /// `_initterm_e` calls each initialiser in the array and stops being
-    /// called an array with a null in it: a `.CRT` table is exactly this.
-    #[test]
-    fn initterm_calls_each_entry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        extern "win64" fn bump() {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-        let entries: [InitTerm; 3] = [bump, bump, bump];
-        // SAFETY: the array and its bounds are ours, and `bump` is a valid
-        // initialiser.
-        let failed = unsafe { _initterm_e(entries.as_ptr(), entries.as_ptr().add(3)) };
-        assert_eq!(failed, 0);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
-
-        // Null range: nothing, no failure.
-        // SAFETY: both are null, which the function refuses.
-        assert_eq!(unsafe { _initterm_e(std::ptr::null(), std::ptr::null()) }, 0);
-    }
-
-    /// The application type is remembered, which is what a report reads.
-    #[test]
-    fn the_app_type_is_remembered() {
-        _set_app_type(GUI);
-        assert_eq!(app_type(), GUI);
-        _set_app_type(CONSOLE);
-        assert_eq!(app_type(), CONSOLE);
-    }
-
-    /// `_get_errno` writes the thread's errno through the pointer and answers
-    /// the UCRT's success; `_set_errno` sets it.
-    #[test]
-    fn errno_goes_through_the_ucrts_out_pointer() {
-        assert_eq!(_set_errno(super::super::ucrt_runtime::ERANGE), 0);
-        let mut out = 0i32;
-        // SAFETY: room for one `int`.
-        assert_eq!(unsafe { _get_errno(&mut out) }, 0);
-        assert_eq!(out, super::super::ucrt_runtime::ERANGE);
-        // SAFETY: a null out pointer is refused, not written.
-        assert_eq!(unsafe { _get_errno(std::ptr::null_mut()) }, EINVAL);
-    }
-
-    /// The command line is a NUL-terminated C string that starts with this
-    /// program's own name, and the same pointer every time.
-    #[test]
-    fn the_command_line_is_this_programs() {
-        let p = _get_narrow_winmain_command_line();
-        assert!(!p.is_null());
-        // SAFETY: `p` is a NUL-terminated string this module allocated.
-        let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
-        assert!(!text.is_empty(), "{text}");
-        assert_eq!(_get_narrow_winmain_command_line(), p, "built once");
-    }
-
-    /// An invalid parameter is logged and does not take the process down; the
-    /// handler the title installed comes back when it replaces it.
-    #[test]
-    fn an_invalid_parameter_is_not_fatal() {
-        extern "win64" fn handler() {}
-        let previous = _set_invalid_parameter_handler(handler as usize);
-        assert_eq!(invalid_parameter_handler(), handler as usize);
-        _invalid_parameter_noinfo();
-        let _ = _set_invalid_parameter_handler(previous);
-    }
-}
+#[path = "ucrt_startup_tests.rs"]
+mod tests;

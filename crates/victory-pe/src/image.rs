@@ -255,6 +255,22 @@ impl ImageInfo {
             (delta < backed).then(|| s.file_offset.checked_add(delta))?
         })
     }
+    /// The rva backing a file offset, or `None` when no section holds it.
+    ///
+    /// The inverse of [`Self::rva_to_file_offset`], and it exists because
+    /// hand-rolling it went wrong repeatedly: a scan that walks file bytes
+    /// and computes a `rip`-relative destination needs the *rva* of the
+    /// instruction, and mixing file offsets with rvas silently matches
+    /// nothing at all. The section table already knows the mapping.
+    ///
+    /// Only the raw-data part of a section maps back: a section's virtual
+    /// tail has no file bytes, so no offset can address it.
+    pub fn file_offset_to_rva(&self, offset: u32) -> Option<u32> {
+        self.sections.iter().find_map(|s| {
+            let delta = offset.checked_sub(s.file_offset)?;
+            (delta < s.file_size).then(|| s.rva.checked_add(delta))?
+        })
+    }
 
     pub fn import_count(&self) -> usize {
         self.imports.iter().map(|m| m.entries.len()).sum()
@@ -483,7 +499,10 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
 }
 
-#[cfg(test)]
+/// The image tests read the test binary itself, so they only mean anything
+/// on the host whose linker produced one: a Linux test binary is an ELF and
+/// `ImageInfo::parse` refuses it, which says nothing about the parser.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -619,8 +619,14 @@ pub type ConditionVariable = *const Waiter;
 
 /// The `Waiter` a `CONDITION_VARIABLE` names, made if it is still zero.
 fn waiter(cv: *mut ConditionVariable) -> Option<&'static Waiter> {
-    use std::sync::{Mutex as StdMutex, OnceLock};
-    static MAKING: OnceLock<StdMutex<()>> = OnceLock::new();
+    use std::sync::OnceLock;
+    // `parking_lot`, not `std::sync::Mutex`: this repo forbids the standard
+    // one because a panic while holding it poisons it for the process, and
+    // here that would be worse than usual -- `std`'s `lock()` returns the
+    // guard *inside* a `Result`, so on poison `_making` below would bind an
+    // `Err` and hold no lock at all, letting two threads race the
+    // check-then-store that `waiter` exists to serialise.
+    static MAKING: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
     if cv.is_null() {
         return None;
     }

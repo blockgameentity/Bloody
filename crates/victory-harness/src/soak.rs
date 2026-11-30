@@ -105,6 +105,8 @@ pub struct Search {
 /// What a search found.
 #[derive(Default)]
 pub struct Found {
+    /// How long the search took, for the throughput line.
+    pub elapsed: Duration,
     /// How many seeds were tried.
     pub tried: u64,
     /// How many were not `Fine`.
@@ -126,6 +128,24 @@ impl Found {
                 100.0 * self.interesting as f64 / self.tried as f64
             }
         )];
+        // Throughput, because a rate is what tells you whether the harness or
+        // the workload is the thing to look at: 40 trials a second means the
+        // loop overhead dominates and is worth attacking; 2 a second means the
+        // title does.
+        //
+        // `as_secs()` truncated to whole seconds, so every search faster than a
+        // second reported `seconds=0` and a change that made it ten times faster
+        // was invisible in the report that is supposed to measure it.
+        let seconds = self.elapsed.as_secs_f64();
+        if self.tried > 0 && seconds > 0.0 {
+            lines.push(format!(
+                "rate          {:.1} trials/s ({:.2}s for {} trials, {:.1} ms each)",
+                self.tried as f64 / seconds,
+                seconds,
+                self.tried,
+                seconds * 1000.0 / self.tried as f64
+            ));
+        }
         for (seed, path, verdict) in &self.kept {
             lines.push(format!("  seed {seed:>6}  {}  {}", verdict.line(), path.display()));
         }
@@ -208,19 +228,35 @@ pub fn search(search: &Search) -> Result<Found> {
 /// timeout takes a minute, so a fixed split would leave workers idle while one
 /// grinds. Each worker takes the next seed when it is free.
 ///
-/// A worker that fails to *start* a trial (the host is full) stops taking
-/// work; the others keep going, and the search reports what it got. That is
-/// the same rule the single-threaded loop uses, applied per worker.
+/// A worker that fails to *start* a trial (the host is full) waits and tries
+/// again rather than stopping: with several workers admitting inside the same
+/// second the VRAM reservation makes them take turns, and treating the first
+/// refusal as the end turned a sixty-trial search into a three-trial one. Only
+/// `STARVE_LIMIT` consecutive refusals stop it, which is the difference between
+/// a full host and a budget that can never be met.
+///
+/// Consecutive refusals a search tolerates before it stops.
+///
+/// A full host is a reason to wait — another run finishes and the slot comes
+/// back — not a reason to abandon the seeds that were asked for. Long enough to
+/// outlast a slow trial, short enough that a genuinely impossible budget (a
+/// reserve larger than the card) still ends rather than spinning.
+const STARVE_LIMIT: u64 = 2000;
+
 fn pool(search: &Search, findings: &Path, began: Instant) -> Result<Found> {
     let next = std::sync::atomic::AtomicU64::new(0);
     let found = Mutex::new(Found::default());
     let stop = std::sync::atomic::AtomicBool::new(false);
+    // Consecutive refusals, so a search waits out a full host instead of dying
+    // on it. Reset on every successful admission.
+    let starve = std::sync::atomic::AtomicU64::new(0);
     let workers = search.budget.slots.max(1) as usize;
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let next = &next;
             let found = &found;
             let stop = &stop;
+            let starve = &starve;
             scope.spawn(move || {
                 loop {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -232,12 +268,31 @@ fn pool(search: &Search, findings: &Path, began: Instant) -> Result<Found> {
                     }
                     let seed = search.first_seed.wrapping_add(offset);
                     let session = mutate(&search.base, seed);
-                    let place = match crate::budget::admit(&search.budget) {
+                    // Reserved, not just admitted: the admission reading is
+                    // cached for a second, so the place must also hold what this
+                    // run was promised or every worker in the same second would
+                    // be told the whole card was free.
+                    let place = match crate::budget::admit_reserved(&search.budget) {
                         Ok(place) => place,
                         Err(why) => {
-                            tracing::warn!(seed, %why, "a worker stopped: the host is full");
-                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return;
+                            // A refusal is a *waiting* condition, not the end of
+                            // the search. With several workers in one second the
+                            // VRAM reservation is the thing that makes them take
+                            // turns, and shutting the pool down on the first one
+                            // turned a sixty-trial search into a three-trial one.
+                            // Give the seed back and try again shortly; the loop
+                            // only stops when nothing changes for `STARVE_LIMIT`
+                            // consecutive refusals.
+                            next.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            starve.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if starve.load(std::sync::atomic::Ordering::Relaxed) > STARVE_LIMIT {
+                                tracing::warn!(seed, %why, "the search stopped: the host stayed full");
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                            tracing::debug!(seed, %why, "waiting for the host to have room");
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
                         }
                     };
                     let verdict = match trial(search, &session) {
@@ -290,7 +345,8 @@ fn pool(search: &Search, findings: &Path, began: Instant) -> Result<Found> {
             });
         }
     });
-    let found = found.into_inner();
+    let mut found = found.into_inner();
+    found.elapsed = began.elapsed();
     tracing::info!(
         tried = found.tried,
         interesting = found.interesting,
@@ -314,7 +370,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     let mut child = Command::new(&search.command[0])
         .args(&search.command[1..])
         .env("VICTORY_SCENARIO", &path)
-        .env("VICTORY_HEADLESS", "1")
+        .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("RUST_BACKTRACE", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -369,13 +425,21 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     // Watch for the two failures a child cannot report itself: a hang and a
     // leak.
     let mut peak = 0u64;
+    let mut sampled = Instant::now();
     let mut stalled = false;
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        peak = peak.max(resident_of(child.id()));
+        // Sampled on its own clock, not per poll: the poll is 1 ms while a trial
+        // is young, and a `/proc` read at that rate would cost more than the poll
+        // it sits in. A leak is something that grows over the run; 20 ms resolves
+        // that as finely as anything watches it.
+        if sampled.elapsed() >= Duration::from_millis(20) {
+            peak = peak.max(resident_of(child.id()));
+            sampled = Instant::now();
+        }
         if began.elapsed() > search.per_trial {
             // Stopped for taking too long, which is a finding of its own and
             // not a fault of the title.
@@ -389,7 +453,16 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
             let _ = child.kill();
             break child.wait().ok();
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Poll tight while a trial is young and coarse once it is off the
+        // ground. Trials in a bring-up or bring-up-like search are short, and a
+        // fixed 50 ms poll is paid in full by every one of them: a `true` child
+        // exits in a millisecond and still cost 13 ms a trial, almost all of it
+        // this sleep.
+        std::thread::sleep(if began.elapsed() < Duration::from_millis(500) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(50)
+        });
     };
     // The output is drained with a short grace period and then left alone.
     // Joining outright is a hang waiting to happen: a trial we killed may have
@@ -397,9 +470,14 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     // title that forks a worker would make a one-second stall cost a minute
     // per trial, and the search would appear to be stuck. Whatever arrived in
     // the grace period is what the verdict is read from.
-    let grace = Instant::now() + Duration::from_millis(500);
+    // The stay is short: a reader that has hit end-of-file is already done, and
+    // this loop exists for the one that is still inside a line when the child
+    // exited. 500 ms was paid by every trial of a search, including the ones
+    // whose child printed nothing — a quarter of a second per trial of pure
+    // waiting adds up to minutes over a thousand seeds.
+    let grace = Instant::now() + Duration::from_millis(50);
     while running.load(std::sync::atomic::Ordering::Acquire) > 0 && Instant::now() < grace {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
     drop(readers);
     let text = text.lock().clone();
@@ -481,6 +559,81 @@ pub(crate) fn resident_of(pid: u32) -> u64 {
         .and_then(|kib| kib.parse::<u64>().ok())
         .map(|kib| kib * 1024)
         .unwrap_or(0)
+}
+
+/// Where `pid`'s main thread is waiting, as the kernel names it.
+///
+/// When a run stalls, the question is never "did it hang" — the clock already
+/// said that — it is "what was it waiting for". `/proc/<pid>/wchan` answers it
+/// with the kernel function the thread is parked in (`futex_wait`, `do_epoll_wait`,
+/// `pipe_read`, ...), which separates "blocked on a lock we hold wrong" from
+/// "waiting for input that will never come" without a debugger. This host has no
+/// `gdb`, `lldb` or `eu-stack`, so it is the only such answer available.
+///
+/// Empty or `0` where the host does not say, which is also a legitimate answer:
+/// a thread that is running rather than sleeping has no wait channel.
+pub(crate) fn wchan_of(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/wchan"))
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Every thread's wait channel, as `name channel`, sorted.
+///
+/// `/proc/<pid>/wchan` reports the *main* thread only, which cannot tell a
+/// deadlock from a healthy worker: a process whose main thread sits in a futex
+/// while its audio thread works looks identical to one whose audio thread is
+/// wedged. Walking `/proc/<pid>/task/*/wchan` names each thread, so the answer
+/// is "which one is stuck", not just "something is".
+///
+/// Thread names come from each task's `comm`; an unnamed thread gets its tid.
+/// Sorted, so the line is stable across runs rather than reflecting whatever
+/// order the kernel listed tasks in.
+pub(crate) fn threads_of(pid: u32) -> Vec<String> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for task in tasks.flatten() {
+        let tid = task.file_name().to_string_lossy().into_owned();
+        let channel = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        // A thread that is running, not sleeping, has an empty or `0` channel;
+        // naming it would bury the ones that are actually waiting.
+        if channel.is_empty() || channel == "0" {
+            continue;
+        }
+        let name = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_else(|_| tid.clone());
+        // The blocked syscall and its arguments. For a futex that is the address
+        // being waited on, which is the one fact a wait *channel* cannot give:
+        // "parked on a lock" names no lock.
+        let syscall = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        // The run state as well as the channel. A healthy run shows
+        // `title-main R` (running) while its guest threads sit in `S`; a stalled
+        // run shows `title-main S` too. That difference is the diagnosis, and the
+        // channel alone cannot express it.
+        let state = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat"))
+            .ok()
+            .and_then(|text| {
+                let close = text.rfind(')')?;
+                text[close + 1..].split_whitespace().next().map(str::to_owned)
+            })
+            .unwrap_or_default();
+        // `running` is what /proc says for a thread that is not blocked; it adds
+        // nothing to a report and would bury the rows that matter.
+        if syscall == "running" || syscall.is_empty() {
+            out.push(format!("{name} {state} {channel}"));
+        } else {
+            out.push(format!("{name} {state} {channel} [{syscall}]"));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Whether `address` is mapped in `pid`'s address space, and with what

@@ -98,6 +98,21 @@ impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
+            // A fault address can only be named if the resolutions are known:
+            // "the title asserted after some call" is not actionable, and
+            // `addr2line` has nothing to say about an import stub. This is
+            // binding time, so it costs one write per import, once.
+            if std::env::var_os("VICTORY_IMPORTS").is_some() {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("target/imports.txt")
+                    .ok();
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{address:#x} {dll}!{symbol}");
+                }
+            }
             return Resolution::Found {
                 address,
                 provenance: Provenance::Hle,

@@ -17,7 +17,7 @@ use victory_pe::layout::{self, dir};
 use victory_pe::{ImageInfo, ImportSymbol};
 
 use super::{seh, teb, thread, tls, vm};
-use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
+use crate::thunks::{ImportSite, ThunkBlock, TraceSite, UnimplementedPolicy};
 use crate::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, Provenance, Resolution};
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -524,6 +524,14 @@ impl LoadedImage {
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
         let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
 
+        // Tracing: when asked for, every HLE import is bound through a stub
+        // that records the call before jumping to the export. That is the only
+        // way to see which of hundreds of imports the title was inside when it
+        // stopped -- a bound import is otherwise a raw address, and four boot
+        // diagnoses were guesses at the disassembly because of it.
+        let mut trace_block = std::env::var_os("VICTORY_TRACE_CALLS")
+            .map(|_| ThunkBlock::new_for_trace(1024))
+            .transpose()?;
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper never runs.
         for module in self.info.imports.iter().chain(&self.info.delay_imports) {
@@ -538,6 +546,17 @@ impl LoadedImage {
                             Provenance::Host => report.host += 1,
                             Provenance::Title => report.title += 1,
                         }
+                        let address = match trace_block.as_mut() {
+                            Some(block) if provenance == Provenance::Hle => {
+                                let name: &'static str = Box::leak(
+                                    format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),
+                                );
+                                let site: &'static TraceSite =
+                                    Box::leak(Box::new(TraceSite { name, target: address }));
+                                block.emit_trace(site)?
+                            }
+                            _ => address,
+                        };
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
@@ -565,6 +584,9 @@ impl LoadedImage {
             block.seal()?;
         }
 
+        if let Some(block) = trace_block {
+            block.seal()?;
+        }
         self.write_slots(&slots)?;
         tracing::info!(
             hle = report.hle,

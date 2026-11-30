@@ -34,10 +34,14 @@ fn reserve_and_release(bencher: divan::Bencher) {
 #[divan::bench]
 fn query_the_last_reservation(bencher: divan::Bencher) {
     let table = table();
-    // The worst case for a scan: the newest reservation is the last one the
-    // table holds, so every other entry is walked first.
-    let base = table.reserve(GRANULARITY, false).expect("a page");
-    let address = base + PAGE;
+    // The worst case for a scan, in both of its two dimensions: the newest
+    // reservation is the last one the table holds (every other entry is
+    // walked first), and it is a large one that is almost entirely in the
+    // reserve state, which is what a title's heap reservation looks like.
+    // A query into that free region has to find the end of a run of pages
+    // that were never committed -- the case a per-page scan pays in full.
+    let base = table.reserve(1024 * GRANULARITY, false).expect("1024 pages");
+    let address = base + 512 * PAGE;
     bencher.bench_local(|| divan::black_box(table.query(address)));
 }
 

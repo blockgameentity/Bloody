@@ -32,7 +32,8 @@
 --    restart is owed at 399k, so the loop measures its own context every turn
 --    (`session.restart_at` / `restart_now`: the window and the restart
 --    threshold; `perf-loop.context` for the same numbers). At 90% of the
---    window, and again every 75k tokens after that, `perf-loop.context` writes
+--    window (and again 75k later in a session that kept running past its own
+--    restart point), `perf-loop.context` writes
 --    the handover brief for the successor and `perf-loop.restart` spends it:
 --    `session.restart` mints a fresh session, the loop's ledger lives in
 --    plugin state so the successor starts where this session stopped, and the
@@ -65,7 +66,8 @@ local GATE = "perf-loop:restart-gate:v1"
 local WINDOW = 400000
 local RESTART_AT = 399000
 -- A restart too early throws away a session that still had room; one too late
--- is compaction. So: at 90% of the window, then after each further 75k.
+-- is compaction. So: at 90% of the window -- which, for a successor that starts
+-- near zero, is simply the same 360k again.
 local AT_PERCENT = 0.9
 local REARM = 75000
 
@@ -85,34 +87,72 @@ local CANDIDATES = {
     {
         id = "boot",
         area = "bringup",
-        claim = "The title does not reach its own main",
-        bench = "./target/debug/victory run <title> --execute --unimplemented trap",
-        metric = "unimplemented imports before the first title output",
-        hint = "`--unimplemented trap` names the first import that is not served, one per run. Each is a function to write, not a guess.",
+        claim = "The title stops at a breakpoint after xgameruntime, and sometimes hangs instead",
+        bench = "./target/debug/victory-soak --scenario <file> --trials 40 --stall 2 --for 15 -- <victory> run <exe> --execute --unimplemented trap",
+        metric = "faulted vs stalled, per 40 trials",
+        -- `--scenario --trials` runs the pool in parallel; `--repeat` runs one at a
+        -- time. Measured 30 runs of the same title: 1909 ms search versus 3017 ms
+        -- repeat, 1.58x. Use `--repeat` only when you want its per-run summary of
+        -- a SINGLE command; use the search path when you want throughput.,
+        hint = "Measured: 378 HLE imports bound, xgameruntime init, GameInput created, then `_exit(0x80000003)` at ~178 ms. About 10% of runs instead park forever (10 of 40, 12 of 60). ptrace IS available: the debugger must be the PARENT (`r2 -d <binary>`), because `ptrace_scope=1` permits descendants only and `r2 -d attach://<pid>` is refused — that is yama, not capabilities. Getting a stack OF THE HANG is still unsolved, but the shape is now known: `victory-soak` is the child's PARENT, so it is the only process allowed to ptrace the hung title -- an external r2 cannot, and r2-as-parent needs an interactive interrupt that the `-c` script form cannot express. The next step is stack capture INSIDE the harness at the stall point (it already samples /proc there), not a debugger bolted on from outside. Measured for sizing: the title reaches 20 threads within 180 ms. The stall now resolves further: every waiting thread is in futex(202) op=0x80 (FUTEX_WAIT|FUTEX_PRIVATE), timeout=0 (infinite), and each guest-N waits on its OWN distinct address -- so it is not one contended lock but a pool whose wakeup never arrives. `title-main` is state S when stalled and R when healthy; that is the discriminator. CORRECTION on the fix: an earlier note here claimed holding `SetEvent`'s lock across `notify_all` fixed the hang, on 120 clean runs. A controlled revert disproved it -- with the fix reverted, 0 of 60 runs stalled too, and a further 520 consecutive runs have since shown no stall, so the hang has stopped reproducing and those runs had no power to attribute it. The guard is correct on its own terms (a waiter can race a freed lock) and stays, but it is NOT established as the cause. Treat this as unexplained-absent rather than fixed: if it returns, capture the stack inside the harness at the stall point.",
     },
     {
         id = "boot-dlls",
         area = "bringup",
-        claim = "A DLL the title needs is refused at attach",
-        bench = "./target/debug/victory run <title> --execute --unimplemented zero",
-        metric = "hle imports bound",
-        hint = "The `bound` line counts HLE bindings; a higher count is a DLL that got further.",
+        claim = "Every DLL the title needs attaches, and the run hangs anyway",
+        bench = "./target/debug/victory-soak --stall 3 --for 30 -- <victory> run <exe> --execute --unimplemented zero",
+        metric = "imports with missing>0, and s before the hang",
+        -- Examined: see the hint. A flag rather than only a `settle` record, so
+        -- the fact survives a session where that tool is not reachable.
+        settled = true,
+        hint = "Measured: 8 DLLs bound, 378 HLE imports, missing=0 on every one, then SIGKILL at 48 s. The old premise (`a DLL is refused at attach`) is disproven — do not re-test it. What is left is the hang, which is `boot`'s fault, not this one's.",
     },
     {
         id = "soak-findings",
         area = "quality",
         claim = "A mutated session reaches a place the spawn point cannot",
+        -- Measured once, no improvement to claim: this is a quality signal, not
+        -- a speed one. Retired so `next` moves to a candidate with a number.
+        settled = true,
         bench = "./target/debug/victory-soak --scenario <file> --trials 100 --vram 1024 -- ./target/debug/victory run <title>",
         metric = "interesting seeds per 100",
-        hint = "Every kept finding is a file with the seed that made it. A rate of zero means the mutation does not reach new code.",
+        hint = "Measured: 40 of 40 seeds interesting at 472.7 ms/trial. The findings split into four kinds — `_exit(0x80000003)`, `victory+0x72c870`, guest `+0x4fac413`, and one stall — so the search does find distinct failures rather than one repeated symptom. A rate of zero would mean the mutation reaches no new code.",
+    },
+    -- The instrument, measured like anything else: a harness that spends a
+    -- process per trial, or a reader that does a file read per line, is a number
+    -- the loop pays on every iteration of every other candidate.
+    {
+        id = "harness-admit",
+        area = "harness",
+        claim = "Admission spawns `nvidia-smi` for every run",
+        bench = "./target/debug/victory-soak --repeat 200 -- true",
+        metric = "ms for 200 admitted runs",
+        hint = "`budget::admit` calls the VRAM guard; a cached reading makes the per-run cost a mutex, not a process. Parallelism scales with the trial count, measured on the real title (median of 3, default 28 slots vs forced 14): 30 trials 2020 vs 2004 ms (1.0x -- a fixed start-up cost hides it), 60 trials 2585 vs 3887 (1.5x), 120 trials 2575 vs 7719 (3.0x). The 28-slot column barely grows with trial count; the 14-slot column grows linearly. So a search wants every core and a sample under ~60 trials cannot show it. `default_slots()` used to halve the thread count and cap at 16 -- that is fixed.",
+    },
+    {
+        id = "harness-reader",
+        area = "harness",
+        claim = "The output reader costs a file read per line",
+        bench = "./target/debug/victory-soak --for 2000 -- sh -c 'yes line | head -n 200000'",
+        metric = "ms for 200k output lines",
+        hint = "`resident_of` per line and `Vec::remove(0)` on a 2000-line ring, both per line printed.",
+    },
+    {
+        id = "harness-trial",
+        area = "harness",
+        claim = "A search trial pays more harness work than the run itself",
+        bench = "./target/debug/victory-soak --scenario <file> --trials 100 -- true",
+        metric = "ms/trial with a trivial child",
+        hint = "With `true` as the command, the number is pure harness: admission, spawn, read, verdict.",
     },
     {
         id = "frame-time",
         area = "end-to-end",
         claim = "Frame time has a long tail a mean would hide",
+        settled = true,
         bench = "./target/debug/victory-soak --for 60 -- ./target/debug/victory run <title>",
         metric = "ms/frame p99",
-        hint = "The release profile, and the same scene, or the number is not comparable.",
+        hint = "Not measurable on this title yet: 5 of 5 runs fault in 0.2 s, so no frame is ever drawn and p99 has no samples. This becomes measurable the moment `boot` stops faulting — it is blocked on that, not on the harness.",
     },
     {
         id = "spirv-build",
@@ -260,24 +300,28 @@ end
 -- all, which a soak report cannot tell apart from the title dying on its first
 -- instruction. So ask `victory config` where the game is and join the two: the
 -- path becomes a fact instead of an assumption about the working directory.
+-- A resolution that found nothing is not worth caching: a build in progress, a
+-- `victory.toml` the operator is editing, or a `victory config` that raced the
+-- binary would otherwise pin a bare filename for the whole session. The same
+-- failure made `probe_machine` cache a four-thread box forever.
 local function title_path()
     local s = state:for_plugin()
-    local cached = s:get(TITLE_PATH)
-    if cached ~= nil then
+    local cached, resolved = s:get(TITLE_PATH)
+    if cached ~= nil and resolved == true then
         return cached
     end
-    local path = TITLE
+    local path, absolute = TITLE, false
     local config = run_child(VICTORY, { "config" }, 30000)
     if config ~= nil then
         local dir = out_tail(config):match("game_dir%s*:%s*([^\n]+)")
         if dir ~= nil then
             dir = dir:gsub("%s+$", ""):gsub("/+$", "")
             if dir ~= "" and dir ~= "none" then
-                path = dir .. "/" .. TITLE
+                path, absolute = dir .. "/" .. TITLE, true
             end
         end
     end
-    s:set(TITLE_PATH, path)
+    s:set(TITLE_PATH, { path, resolved = absolute })
     return path
 end
 
@@ -303,11 +347,15 @@ local function context()
             now = info
         end
     end
-    -- The threshold is the lower of the two, and the gate only ever raises it:
-    -- after a restart at 360k the next one is due at 435k, not immediately.
     local at = math.min(threshold, math.floor(window * AT_PERCENT))
+    -- The gate stops a second restart in the session that already spent one: it
+    -- only raises the bar while the count is still at or past the previous
+    -- restart point. A successor starts near zero, so it is below the gate and
+    -- gets the plain threshold -- which is what makes the loop survive more than
+    -- one handover. Re-arming unconditionally would set the bar at gate+75k,
+    -- past a 400k window, and the successor would run to the ceiling instead.
     local gate = number(s:get(GATE)) or 0
-    if gate > 0 then
+    if gate > 0 and now ~= nil and now >= gate then
         at = math.max(at, gate + REARM)
     end
     local restart = now ~= nil and now >= at
@@ -363,6 +411,160 @@ local function rate_check(workers)
     }
 end
 
+-- What this machine can actually run at once.
+--
+-- A worker is a session, but the work it does lands on this box: its reads, its
+-- cargo builds, its boot and its soak. So the fan-out is bounded by the box, and
+-- the box is measured rather than assumed -- `nproc`, `free -m` and `nvidia-smi`
+-- once, then cached in plugin state, because a probe per turn is a process per
+-- turn.
+--
+-- The VRAM budget reserves headroom for whatever else holds the card. This is
+-- the case the reserve exists for: training on the same 4090, where a fan-out
+-- that took every free MiB would take the session down with it.
+local HW = "perf-loop:machine:v1"
+-- How long a machine reading is reused.
+--
+-- Five minutes for a reading that worked: a title build or a training run
+-- changes what is free, and the loop should notice without the agent remembering
+-- to ask. Thirty seconds for one that measured nothing, so a transient failure
+-- does not become the session's answer.
+local MACHINE_TTL_S = 300
+local FAILED_TTL_S = 30
+local VRAM_PER_WORKER = 1024
+local VRAM_RESERVE_MIB = 6144
+local RAM_PER_WORKER = 1024
+local RAM_RESERVE_MIB = 2048
+-- `swarm.subagent_spawn`'s concurrency is a `u8` in `AgentConfig`, 8 by way of
+-- being the most a fan-out can hold at once, not a limit of this machine.
+local WORKER_CAP = 8
+
+local function csv_numbers(text)
+    local out = {}
+    for tok in text:gmatch("%d+") do out[#out + 1] = tonumber(tok) end
+    return out
+end
+
+local function probe_machine()
+    local m = { probed = time.iso8601(), source = "probed" }
+    -- `getconf` first: it is in the shell's own package, so it is the one that is
+    -- nearly always there. `nproc` is the fallback, not the primary.
+    for _, probe in ipairs({ { "getconf", { "_NPROCESSORS_ONLN" } }, { "nproc", {} } }) do
+        local r = run_child(probe[1], probe[2], 5000)
+        local n = r ~= nil and tonumber((out_tail(r):gsub("%s+", ""))) or nil
+        if n ~= nil and n > 0 then
+            m.threads = n
+            m.threads_from = probe[1]
+            break
+        end
+    end
+    local f = run_child("free", { "-m" }, 5000)
+    if f ~= nil then
+        local line = out_tail(f):match("Mem:[^\n]*")
+        local nums = line and csv_numbers(line) or {}
+        m.ram_total_mib = nums[1]
+        m.ram_available_mib = nums[#nums]
+    end
+    local g = run_child("nvidia-smi", {
+        "--query-gpu=name,memory.total,memory.free,utilization.gpu",
+        "--format=csv,noheader",
+    }, 5000)
+    if g ~= nil then
+        local csv = out_tail(g)
+        m.gpu = csv:match("^%s*([^,\n]+)")
+        local nums = csv_numbers(csv:match("^%s*[^,\n]+,(.*)") or "")
+        m.vram_total_mib = nums[1]
+        m.vram_free_mib = nums[2]
+        m.gpu_percent = nums[3]
+    end
+    return m
+end
+
+local function machine(refresh)
+    local s = state:for_plugin()
+    if type(refresh) ~= "boolean" or not refresh then
+        local cached = s:get(HW)
+        -- A probe is reused for a while, but not forever: a build or a training
+        -- run changes what is free, and `refresh = true` asks again immediately.
+        --
+        -- The age check matters more than it looks. `nag()` runs from
+        -- `before_model`, i.e. on every model call, and it needs the worker
+        -- count. Without a TTL a measurement is taken once and a machine that
+        -- starts training afterwards keeps a stale answer; without a *cache at
+        -- all* every turn would pay three process spawns — the exact cost this
+        -- loop spent a session removing from the harness.
+        --
+        -- A probe that measured nothing is cached too, but only briefly: a
+        -- missing binary at the top of a session may exist a minute later, and
+        -- re-probing on every turn to find out is the cost this is avoiding.
+        if type(cached) == "table" and type(cached.probed_at) == "number" then
+            local age = os.time() - cached.probed_at
+            local ttl = cached.threads ~= nil and MACHINE_TTL_S or FAILED_TTL_S
+            if age >= 0 and age < ttl then
+                return cached
+            end
+        end
+    end
+    local probed = probe_machine()
+    probed.probed_at = os.time()
+    s:set(HW, probed)
+    return probed
+end
+
+-- The worker count this box and the provider both allow, and the term that bound
+-- it. Every term is answered, so a surprising number has a named cause.
+local function capacity(refresh)
+    local m = machine(refresh)
+    local terms = {
+        provider_rate = math.floor(LIMITS.requests_per_second),
+        session_cap = WORKER_CAP,
+        -- 1.5x the threads, matching `budget::default_slots()`. Measured on the
+        -- real title (120 trials): 28 slots 2763 ms, 42 slots 1443, 64 slots 1474;
+        -- the cliff is between 28 and 32 and it is flat above that. It is a
+        -- property of the TITLE, not of the harness: with a trivial `true` child
+        -- the same 120 trials are 28 slots 32 ms, 42 slots 27, 64 slots 29 --
+        -- flat, no cliff. A title trial spins up its own guest threads (a run
+        -- that gets far enough shows ~20), so a CPU-bound trial needs more
+        -- in-flight processes than there are cores.
+        cpu = m.threads ~= nil and math.max(1, math.floor(m.threads * 3 / 2)) or 4,
+        ram = m.ram_available_mib ~= nil
+                and math.max(1, math.floor((m.ram_available_mib - RAM_RESERVE_MIB) / RAM_PER_WORKER))
+            or 2,
+        -- No card is not a small card: vram must not bind a box that has no GPU.
+        vram = m.vram_free_mib ~= nil
+                and math.max(1, math.floor((m.vram_free_mib - VRAM_RESERVE_MIB) / VRAM_PER_WORKER))
+            or math.huge,
+    }
+    local workers, bound = terms.session_cap, "session_cap"
+    for _, key in ipairs({ "provider_rate", "cpu", "ram", "vram" }) do
+        if terms[key] < workers then
+            workers, bound = terms[key], key
+        end
+    end
+    if workers < 1 then
+        workers = 1
+    end
+    return {
+        workers = workers,
+        bound_by = bound,
+        terms = terms,
+        machine = m,
+        gpu = m.gpu,
+        reserve = {
+            vram_mib = VRAM_RESERVE_MIB,
+            ram_mib = RAM_RESERVE_MIB,
+            vram_per_worker_mib = VRAM_PER_WORKER,
+            ram_per_worker_mib = RAM_PER_WORKER,
+        },
+        why = string.format(
+            "%d worker(s): bound by %s (%s by rate, %s by session cap, %s by cpu, %s by ram, %s by vram; "
+                .. "%d MiB vram reserved for whatever else holds the card)",
+            workers, bound, tostring(terms.provider_rate), tostring(terms.session_cap), tostring(terms.cpu),
+            tostring(terms.ram), tostring(terms.vram), VRAM_RESERVE_MIB
+        ),
+    }
+end
+
 local function plan(subtasks)
     local n = math.floor(number(subtasks) or 1)
     if n < 1 then
@@ -380,15 +582,19 @@ local function plan(subtasks)
             ),
         }
     end
-    local workers = math.min(n, 8)
+    local cap = capacity()
+    local workers = math.min(n, cap.workers)
     return {
         spawn = true,
         workers = workers,
+        wanted = n,
+        queued = n > workers and (n - workers) or 0,
+        capacity = cap,
         rate = rate_check(workers),
         why = string.format(
-            "%d independent pieces: one worker each (at most 8 at once), briefed from nothing, "
+            "%d independent pieces: run %d at once and the rest after an await (%s). Brief each from nothing, "
                 .. "then perf-loop.record for each number they bring back.",
-            n
+            n, workers, cap.why
         ),
         how = "swarm:subagent_spawn({ task = <self-contained brief>, budget_tokens = <what it may spend> }), "
             .. "then swarm:subagent_await per id; a worker is only as useful as its brief, so name the files, "
@@ -401,9 +607,14 @@ local function plan(subtasks)
     }
 end
 
+-- `summarise` is defined below this, and a local declared later is a nil global
+-- here: the forward declaration is what makes the brief callable at all.
+local summarise
+
 -- The successor's first message, written for a session that has read nothing.
 local function brief_for(entries)
     local proven, rejected, _, best = summarise(entries)
+    local cap = capacity()
     local lines = {
         "Continue the perf loop in this repository (VIctory-NVIDIA). Read docs for the rules; do not re-measure what is below.",
         "",
@@ -415,9 +626,18 @@ local function brief_for(entries)
             lines[#lines + 1] = string.format("- proven %s: %s %s (command: %s)", c.id, tostring(b.after), b.unit, tostring(b.command))
         end
     end
+    -- Settled candidates are skipped here too: a successor told to measure a
+    -- premise this session already disproved would spend its first turn
+    -- re-establishing a negative result.
+    local settled = {}
+    for _, e in ipairs(entries) do
+        if e.verdict == "examined" then
+            settled[e.candidate] = true
+        end
+    end
     local nextc = nil
     for _, c in ipairs(CANDIDATES) do
-        if best[c.id] == nil then
+        if best[c.id] == nil and not settled[c.id] and not c.settled then
             nextc = c
             break
         end
@@ -431,24 +651,57 @@ local function brief_for(entries)
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = table.concat({
+        string.format(
+            "This box runs %d worker(s) at once, bound by %s: perf-loop.fan takes one brief per worker and spawns "
+                .. "the wave, await included. A job of 3 or more independent pieces is worth that; below three, "
+                .. "doing it here is faster. Refresh with perf-loop.machine { refresh = true } after a build.",
+            cap.workers, cap.bound_by
+        ),
         "Do not stop after one number: perf-loop.next names the next measurement, perf-loop.record proves it,",
-        "and perf-loop.nag says what is left. When a job is several independent pieces, perf-loop.plan says",
-        "whether to fan it out to subagents (swarm.spawn) -- big jobs yes, small jobs no.",
+        "and perf-loop.nag says what is left. A number a worker reports is a claim until perf-loop.record sees it.",
         "Watch perf-loop.context: at its `at` threshold, write the brief and call perf-loop.restart.",
     }, " ")
     return table.concat(lines, "\n")
 end
 
-local function summarise(entries)
+-- The forward declaration is above `brief_for`; this assigns to it. Written as
+-- `function name` rather than `local function` on purpose — `local function`
+-- here would declare a *second*, file-scoped local and leave the forward
+-- declaration nil, which is the bug this shape exists to avoid.
+function summarise(entries)
     local proven, rejected, pending = 0, 0, 0
     local best = {}
+    -- A withdrawal supersedes the claim it withdraws, and says which one: an
+    -- entry whose `retracts` names a sequence number is a retraction, and the
+    -- `kept` entry at that sequence stops counting as proof. Without this a
+    -- retracted claim still counted, the brief still advertised it as proven, and
+    -- the next session inherited a number the ledger itself had withdrawn.
+    local retracted = {}
     for _, e in ipairs(entries) do
-        if e.verdict == "kept" then
+        if number(e.retracts) ~= nil then
+            retracted[math.floor(number(e.retracts))] = true
+        end
+    end
+    for index, e in ipairs(entries) do
+        if e.verdict == "kept" and not retracted[math.floor(number(e.seq) or index)] then
             proven = proven + 1
             local b = best[e.candidate]
-            if b == nil or e.after < b.after then
+            -- Ascending when the unit is a rate or a rate-of-improvement, but the
+            -- unit is recorded per entry, so compare in the entry's own direction.
+            local better = b == nil
+            if not better then
+                if e.direction == "higher" then
+                    better = e.after > b.after
+                else
+                    better = e.after < b.after
+                end
+            end
+            if better then
                 best[e.candidate] = e
             end
+        elseif e.verdict == "kept" then
+            -- Counted as rejected: the claim was withdrawn.
+            rejected = rejected + 1
         elseif e.verdict == "rejected" then
             rejected = rejected + 1
         else
@@ -487,9 +740,18 @@ local function nag()
             proven, rejected, #entries
         )
     end
+    -- A settled candidate is not "unproven": its premise was examined and the
+    -- answer was that there is nothing to measure. Naming it every turn is how a
+    -- session re-tests what it already disproved.
+    local settled = {}
+    for _, e in ipairs(entries) do
+        if e.verdict == "examined" then
+            settled[e.candidate] = true
+        end
+    end
     local named = false
     for _, c in ipairs(CANDIDATES) do
-        if best[c.id] == nil then
+        if best[c.id] == nil and not settled[c.id] and not c.settled then
             lines[#lines + 1] = string.format("Unproven: %s — %s. Measure with: %s", c.id, c.claim, c.bench)
             named = true
             break
@@ -517,12 +779,14 @@ local function nag()
                 tostring(last.session), tostring(last.brief_seq)
             )
         end
+        local cap = capacity()
         lines[#lines + 1] = string.format(
             "Context: %s of %s tokens; the restart is owed at %d. A job of 3 or more independent pieces goes to "
-                .. "subagents (perf-loop.plan says whether); below that, doing it here is faster. The provider allows "
-                .. "%.2f requests a second -- perf-loop.limits for the rest -- so await a batch before spawning another.",
+                .. "subagents (perf-loop.plan says whether); below that, doing it here is faster. This box runs %d "
+                .. "worker(s) at once, bound by %s -- perf-loop.fan spawns a wave for you and perf-loop.machine explains "
+                .. "the number. The provider allows %.2f requests a second, so await a wave before spawning the next.",
             ctx.used ~= nil and tostring(ctx.used) or "unmeasured", tostring(ctx.window), ctx.at,
-            LIMITS.requests_per_second
+            cap.workers, cap.bound_by, LIMITS.requests_per_second
         )
     end
     lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate. "
@@ -538,7 +802,7 @@ return {
     version = "2.0.0",
     api = 1,
     description = "The project's loop: prove a number, boot the title, and never stop early",
-    permissions = { "state_read", "state_write", "process_spawn" },
+    permissions = { "state_read", "state_write", "process_spawn", "session_read", "session_write" },
     tools = {
         status = {
             summary = "The measurement ledger: proven wins, rejected claims and what is still unproven",
@@ -575,8 +839,17 @@ return {
             run = function()
                 local _, entries = ledger()
                 local _, _, _, best = summarise(entries)
+                -- A candidate that has been examined and settled is done too:
+                -- `record` only takes a numeric gain, so a probe whose premise
+                -- turned out false would otherwise be offered forever.
+                local settled = {}
+                for _, e in ipairs(entries) do
+                    if e.verdict == "examined" then
+                        settled[e.candidate] = true
+                    end
+                end
                 for _, c in ipairs(CANDIDATES) do
-                    if best[c.id] == nil then
+                    if best[c.id] == nil and not settled[c.id] and not c.settled then
                         return {
                             candidate = c.id,
                             area = c.area,
@@ -607,6 +880,7 @@ return {
                     before = { type = "string", description = "the number before the change, in `unit`" },
                     after = { type = "string", description = "the number after the change, in `unit`" },
                     spread = { type = "string", description = "the noise of the measurement, in `unit` (optional)" },
+                    retracts = { type = "integer", description = "the `seq` of an earlier `kept` entry this record withdraws; the withdrawn claim stops counting as proof" },
                     direction = {
                         type = "string",
                         description = "which way is better: `lower` (default) or `higher`. A memory hold, an import count or a hit rate improves upward, and without this the loop reads an honest fix as a regression.",
@@ -690,6 +964,7 @@ return {
                 local s, entries = ledger()
                 entries[#entries + 1] = {
                     seq = #entries + 1,
+                    retracts = number(args.retracts) ~= nil and math.floor(number(args.retracts)) or nil,
                     candidate = args.candidate,
                     hypothesis = args.hypothesis,
                     unit = stripped,
@@ -785,6 +1060,43 @@ return {
             end,
         },
 
+        settle = {
+            summary = "Mark a candidate examined with no gain, so `next` stops offering it",
+            description = "For the finding that is not a number: a premise that turned out "
+                .. "false, a change that was measured and made no difference, a fault that "
+                .. "cannot be chased here. `record` only accepts a before/after gain, so "
+                .. "without this a disproven candidate is offered again forever — which is "
+                .. "what happened to `boot-dlls`.",
+            parameters = {
+                type = "object",
+                properties = {
+                    candidate = { type = "string" },
+                    finding = { type = "string", description = "what was established, in a sentence" },
+                    command = { type = "string", description = "what produced it" },
+                },
+                required = { "candidate", "finding" },
+            },
+            run = function(args)
+                if find_candidate(args.candidate) == nil then
+                    local ids = {}
+                    for _, known in ipairs(CANDIDATES) do
+                        ids[#ids + 1] = known.id
+                    end
+                    return { settled = false, refused = "no candidate named " .. tostring(args.candidate), known = ids }
+                end
+                local s, entries = ledger()
+                entries[#entries + 1] = {
+                    candidate = args.candidate,
+                    verdict = "examined",
+                    finding = args.finding,
+                    command = args.command,
+                    at = time.iso8601(),
+                }
+                s:set(LEDGER, entries)
+                return { settled = true, candidate = args.candidate, records = #entries }
+            end,
+        },
+
         candidate = {
             summary = "The full definition of one candidate: the claim, the command and the hint",
             parameters = {
@@ -823,6 +1135,97 @@ return {
             end,
         },
 
+        fan = {
+            summary = "Spawn one subagent per brief, up to what this box allows, and await them all "
+                .. "(needs a swarm grant this plugin does not have: it refuses, and says to spawn yourself)",
+            parameters = {
+                type = "object",
+                properties = {
+                    briefs = {
+                        type = "array",
+                        items = { type = "string" },
+                        description = "one self-contained brief per worker: files, command, and what a useful answer holds",
+                    },
+                    budget_tokens = { type = "integer", minimum = 1000, description = "per worker" },
+                    wait_ms = { type = "integer", minimum = 0, description = "how long to await each before returning ids only" },
+                },
+                required = { "briefs" },
+            },
+            run = function(args)
+                local briefs = args.briefs
+                if type(briefs) ~= "table" or #briefs == 0 then
+                    return { fanned = false, refused = "pass `briefs`, one per worker" }
+                end
+                if swarm == nil or type(swarm.subagent_spawn) ~= "function" then
+                    return { fanned = false, refused = "this session has no swarm: spawn workers yourself, or run the pieces here" }
+                end
+                local cap = capacity()
+                -- The waves are the point: more pieces than the box allows is fine,
+                -- it just takes more than one round -- and a round that overruns the
+                -- rate is a 429 that loses the workers already running.
+                local spawned, refused = {}, {}
+                for index, brief in ipairs(briefs) do
+                    if index > cap.workers then
+                        refused[#refused + 1] = {
+                            index = index,
+                            reason = string.format("wave 2+: this box allows %d at once (%s)", cap.workers, cap.bound_by),
+                        }
+                    else
+                        local called, id = pcall(swarm.subagent_spawn, swarm, {
+                            task = brief,
+                            budget_tokens = args.budget_tokens,
+                        })
+                        if called and type(id) == "table" and id.id ~= nil then
+                            spawned[#spawned + 1] = { index = index, id = id.id, status = id.status }
+                        else
+                            refused[#refused + 1] = { index = index, reason = tostring(id) }
+                        end
+                    end
+                end
+                local results = {}
+                if (args.wait_ms or 0) > 0 then
+                    for _, worker in ipairs(spawned) do
+                        local called, outcome = pcall(swarm.subagent_await, swarm, {
+                            id = worker.id,
+                            timeout_ms = args.wait_ms,
+                            wait = true,
+                        })
+                        results[#results + 1] = {
+                            id = worker.id,
+                            ok = called and type(outcome) == "table",
+                            status = called and type(outcome) == "table" and outcome.status or tostring(outcome),
+                            summary = called and type(outcome) == "table" and (outcome.result_summary or outcome.result_artifact) or nil,
+                        }
+                    end
+                end
+                return {
+                    fanned = #spawned > 0,
+                    spawned = spawned,
+                    refused = refused,
+                    results = results,
+                    capacity = cap,
+                    next = #refused > 0
+                        and "await this wave, then call fan again with the remaining briefs"
+                        or "check every summary before perf-loop.record: a worker's number is a claim",
+                }
+            end,
+        },
+
+        machine = {
+            summary = "What this box can run at once, and which term bounds the fan-out",
+            parameters = {
+                type = "object",
+                properties = {
+                    refresh = { type = "boolean", description = "re-probe instead of using the cached reading" },
+                },
+            },
+            run = function(args)
+                local cap = capacity(args.refresh)
+                cap.note = "cached in plugin state; pass refresh = true after a build or a training run changes what is free"
+                return cap
+            end,
+        },
+
         limits = {
             summary = "The provider's rate limits, and what a fan-out of n workers spends of them",
             parameters = {
@@ -848,6 +1251,7 @@ return {
                 end
                 answer.at_workers = workers
                 answer.rate = rate_check(workers)
+                answer.machine = capacity()
                 answer.worker_cap = math.min(workers, math.floor(LIMITS.requests_per_second))
                 return answer
             end,
@@ -867,7 +1271,7 @@ return {
                     window = ctx.window,
                     restart_at = ctx.at,
                     restart_owed = ctx.restart,
-                    next_restart_at = math.max(ctx.at, ctx.gate + REARM),
+                    next_restart_at = ctx.at,
                     records = #entries,
                     note = ctx.used ~= nil
                         and "pass nothing to perf-loop.restart when `restart_owed` is true"
@@ -912,11 +1316,44 @@ return {
                 local last = marks[#marks]
                 local key = args.idempotency_key
                     or ("perf-loop-restart:" .. tostring(math.max(gate, math.floor(used))) .. ":" .. tostring(last and last.session))
-                local outcome = session:restart({
-                    brief = args.brief or brief_for(entries),
-                    title = "perf-loop: " .. tostring(#entries) .. " recorded iterations",
+                local brief = args.brief or brief_for(entries)
+                local title = "perf-loop: " .. tostring(#entries) .. " recorded iterations"
+                -- The plugin holds no `session_read`/`session_write` unless the operator
+                -- approved them, and there is no prompt for a plugin permission: only
+                -- `[plugins.approve]` grants it, read at process start. So a refusal is
+                -- expected, and the answer is the call the agent can make itself -- its
+                -- own `session` tool asks the user, and that dialog is the consent this
+                -- handover needs.
+                local called, outcome = pcall(session.restart, session, {
+                    brief = brief,
+                    title = title,
                     idempotency_key = key,
                 })
+                if not called or type(outcome) ~= "table" or outcome.session == nil then
+                    local why = tostring(outcome)
+                    local handover = string.format(
+                        "session:restart({\n  brief = %q,\n  title = %q,\n})",
+                        brief, title
+                    )
+                    return {
+                        restarted = false,
+                        used = used,
+                        restart_at = ctx.at,
+                        refused = why:find("permission", 1, true)
+                                and "this plugin holds no session_write, and a plugin permission is granted only from [plugins.approve] at process start -- there is no prompt for it"
+                            or why,
+                        -- The point: the agent makes the call, and the client's own
+                        -- approval dialog is the consent.
+                        do_this_instead = {
+                            tool = "session",
+                            arguments = { brief = brief, title = title },
+                            luau = handover,
+                            why = "the session tool asks you, so the handover gets a real approval instead of a silent grant",
+                        },
+                        ledger_records = #entries,
+                        note = "nothing was minted; the brief above is the same one perf-loop.restart would have sent",
+                    }
+                end
                 marks[#marks + 1] = {
                     session = outcome.session,
                     slug = outcome.slug,
@@ -940,7 +1377,7 @@ return {
                     process = process and process.recorded and "a new process is recorded for after this turn"
                         or (process and process.refused) or "this process keeps running",
                     ledger_records = #entries,
-                    next_restart_at = math.max(ctx.at, math.floor(used) + REARM),
+                    next_restart_at = ctx.at,
                     note = "the successor holds the ledger and the brief; this session stays readable and is not continued",
                 }
             end,
@@ -954,6 +1391,7 @@ return {
                 properties = {
                     mode = { type = "string", description = "`trap` names the first unimplemented import; `zero` lets it run" },
                     seconds = { type = "integer", minimum = 1, maximum = 300 },
+                    stall = { type = "integer", minimum = 1, description = "seconds with no output before the boot counts as hung (default 3)" },
                 },
             },
             run = function(args)
@@ -962,7 +1400,10 @@ return {
                 local title = title_path()
                 local result, why = run_child(SOAK, {
                     "--for", tostring(seconds),
-                    "--stall", tostring(math.max(5, seconds - 5)),
+                    -- Not `seconds - 5`: the boot's stop is either ~0.2 s or never,
+                    -- so a 25 s window only makes a hung boot take 25 s to say so.
+                    -- 3 s is past any boot that is working.
+                    "--stall", tostring(args.stall or 3),
                     "--out", "target/loop/boot",
                     "--no-cpu",
                     "--vram", "1024",
@@ -1016,23 +1457,48 @@ return {
                     trials = { type = "integer", minimum = 1, maximum = 100000 },
                     seed = { type = "integer" },
                     vram = { type = "integer", description = "MiB that must be free before each trial (default 1024)" },
+                    slots = { type = "integer", minimum = 1, description = "in-flight trials; omitted, the harness default (1.5x the threads)" },
+                    stall = { type = "integer", minimum = 1, description = "seconds with no output before a trial counts as hung (default 5)" },
                 },
                 required = { "scenario" },
             },
             run = function(args)
                 local title = title_path()
-                local result, why = run_child(SOAK, {
+                -- `--stall 30` was the old default and it is the wrong shape: a hung
+                -- trial costs the whole window, so 30 s a trial turns a search of
+                -- hangs into a half-hour wait. 5 s is longer than any trial that
+                -- is working and short enough that a search survives finding one.
+                local slots = {}
+                if args.slots ~= nil then
+                    slots = { "--slots", tostring(args.slots) }
+                end
+                local argv = {
                     "--for", "60",
-                    "--stall", "30",
+                    "--stall", tostring(args.stall or 5),
                     "--out", "target/loop/soak",
                     "--no-cpu",
                     "--vram", tostring(args.vram or 1024),
                     "--scenario", args.scenario,
                     "--trials", tostring(args.trials or 100),
                     "--seed", tostring(args.seed or 1),
-                    "--",
+                                        "--",
                     VICTORY, "run", title, "--execute", "--unimplemented", "zero",
-                }, 1800000)
+                }
+                -- Before the `--`, not somewhere in the command it separates: the
+                -- title's own argv starts after that marker and must stay intact.
+                if #slots > 0 then
+                    local at = 1
+                    for index, value in ipairs(argv) do
+                        if value == "--" then
+                            at = index
+                            break
+                        end
+                    end
+                    for offset, flag in ipairs(slots) do
+                        table.insert(argv, at + offset - 1, flag)
+                    end
+                end
+                local result, why = run_child(SOAK, argv, 1800000)
                 if result == nil then
                     return { ran = "not run", title = title, tried = why, remedy = why }
                 end
@@ -1122,7 +1588,12 @@ The loop is three steps and you do not stop until the numbers say so:
    stated spread.
 
 `perf-loop.gate` answers whether a new number beats the best recorded one, so a
-second change cannot take credit for the first one's win.
+second change cannot take credit for the first one's win. `perf-loop.next` names
+the highest-value unproven candidate with its command; `perf-loop.candidate`
+returns any candidate's full definition; `perf-loop.status` is the whole ledger
+(proven, rejected, unproven) and `perf-loop.history` the recorded iterations for
+one candidate, newest last. `perf-loop.reset` clears the ledger and the nag
+counter -- it keeps nothing, so say why first.
 
 ## The harness
 
@@ -1148,6 +1619,46 @@ brief costs more than the answer. Below three pieces of work, do it here.
 
 A worker's number is a claim. `perf-loop.record` is where a claim becomes a
 measurement, so check it before recording it.
+
+`perf-loop.fan { briefs = {...}, budget_tokens = n, wait_ms = n }` spends the
+answer: one self-contained brief per worker, spawned up to the count `plan`
+recommends, awaited, with each result's status and summary returned. Above the
+limit the overflow comes back in `refused` as "wave 2+", so a large job is several
+calls rather than one call that overruns the rate.
+
+When a finding is not a number -- a premise that turned out false, a change that
+measured no difference, a fault that cannot be chased here -- `perf-loop.settle`
+records it as `examined`. `record` refuses anything without a before/after, so
+without `settle` a disproven candidate is offered again forever. `next`, `nag` and
+the handover brief all skip a settled candidate.
+
+## What this box can run at once
+
+`perf-loop.machine` probes the box -- `nproc`, `free -m`, `nvidia-smi` -- caches
+it in plugin state, and reports the worker count the machine allows along with the
+term that bound it. `perf-loop.plan` uses that count, so a fan-out is the size of
+the machine rather than a number in the source.
+
+Every term is answered, so a small number has a named cause:
+
+| Term | Bound |
+| --- | --- |
+| `provider_rate` | 22 workers (the requests-per-second limit) |
+| `session_cap` | 8 (the swarm's own concurrency) |
+| `cpu` | 1.5x the threads (42 here) |
+| `ram` | available MiB, less a 2 GiB reserve, at 1 GiB a worker |
+| `vram` | free MiB, less a 6 GiB reserve, at 1 GiB a worker |
+
+Two different limits are in play and they are not interchangeable: this count
+(`session_cap`, 8) is how many **subagents** can run at once, while the soak
+harness's own `--slots` sizes its **trial pool** and defaults to 1.5x the threads.
+The subagent cap is the swarm's, not this plugin's, so it is reported rather than
+raised.
+
+The VRAM reserve is the one that matters on a card that is also training: taking
+every free MiB is what crashes the session, so 6 GiB stays unclaimed. Pass
+`refresh = true` after a training run or a build changes what is free; the probe
+is cached because a probe per turn is a process per turn.
 
 ## The provider's rate limits
 
@@ -1175,16 +1686,18 @@ This model's window is 400k (`mistral/deepseek-v4-1-flash-1017`) and the restart
 is owed at 399k. The loop reads the live window from `session.restart_at` when the
 build publishes it and falls back to those two numbers when it does not.
 
-The restart threshold is **90% of the window** (360k here), then every further
-75k: early enough that the handover itself has room, late enough not to throw a
-session away. `perf-loop.context` reports `used`, `at`, `restart_owed` and the
-brief; `perf-loop.restart` spends it through `session.restart`. The successor is a
+The restart threshold is **90% of the window** -- 360k here: early enough that
+the handover itself has room, late enough not to throw a session away. A session
+that keeps running past its own restart point waits a further 75k.
+`perf-loop.context` reports `used`, `at`, `restart_owed` and the brief; `perf-loop.restart` spends it through `session.restart`. The successor is a
 fresh session holding the brief, and because the ledger is plugin state it starts
 with every measurement already proven and every candidate still open. It is told
 to keep the loop going.
 
 After a restart the mark is armed to the count that was spent, so the successor
-does not restart on the same number; it restarts at the next 75k. `before_model`
+does not restart on the same number, and the successor -- starting near zero --
+gets the ordinary threshold back, so the loop survives handover after handover; a
+session that has not restarted is never held back by the mark. `before_model`
 and `agent_end` say "restart owed" every turn until it is spent, and say nothing
 about it once it is.
 
@@ -1203,9 +1716,18 @@ plugin has no path to the turn-taking decision. The one continuation lever for a
 turn is `steering.inject` inside `auto_continue.rs`.
 
 There is a second lever, and this loop pulls it: `session.restart` does not
-continue a turn, it continues the *work* in a fresh session holding a brief. That
-is why the context ceiling is handled here and not by hoping the agent remembers
-- and why a predecessor's last act can be to hand over, rather than to stop.
+continue a turn, it continues the *work* in a fresh session holding a brief.
+Verified live once: the call minted a successor and returned `brief_seq`, `slug`
+and `previous`. `perf-loop.restart` is the same call, but it refuses until the
+operator approves `session_read`/`session_write` in `[plugins.approve]` -- those
+are read by the composition root at process start, so a `plugin.reload` cannot
+pick them up and the grant needs a renai restart. Until then, call
+`session:restart{ brief = <perf-loop.context's brief>, title = ... }` yourself;
+the agent's own tool goes through the normal approval prompt.
+
+That is why the context ceiling is handled here and not by hoping the agent
+remembers - and why a predecessor's last act can be to hand over, rather than to
+stop.
 
 Continuations are bounded by `agent.auto_continue`, `agent.continue.no_action`
 and `agent.continue.plan_open`. Each is `bounded(..., 0, Some(8))` in

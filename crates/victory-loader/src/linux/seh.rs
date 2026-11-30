@@ -97,6 +97,37 @@ pub fn locate(address: usize) -> String {
     }
 }
 
+/// Every plausible guest return address on the stack at `context`.
+///
+/// The unwinder needs `.pdata` and dies where our own frames begin, and the
+/// host unwinder needs DWARF that our assembly capture stub does not carry.
+/// Neither answers "which title function called into us", so the stack is
+/// scanned for words that land inside a loaded image. It cannot tell a real
+/// return address from a stale one, which is why it reports a list.
+///
+/// # Safety
+///
+/// `context` must be this thread's live context with a readable stack.
+pub unsafe fn stack_scan(context: &Context, words: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = context.rsp() as usize;
+    for _ in 0..words {
+        if at == 0 {
+            break;
+        }
+        // SAFETY: the caller guarantees the stack is readable from `rsp`.
+        let word = unsafe { std::ptr::read_unaligned(at as *const u64) };
+        if let Some((base, name)) = unwind::image_of(word as usize) {
+            let rva = word as usize - base;
+            if rva > 0x1000 {
+                out.push(format!("{name}+{rva:#x}"));
+            }
+        }
+        at += 8;
+    }
+    out
+}
+
 /// `file+offset (symbol)` of an address in our own binary or a host
 /// library, for `addr2line -e <file> <offset>`.
 fn host_location(address: usize) -> Option<String> {
@@ -370,8 +401,12 @@ fn formats_arguments(context: &Context) -> String {
     let gpr = &context.gpr;
     let first = gpr[RCX];
     let mut text = format!(
-        " regs@fault[rCX={first:#x} rDX={:#x} r8={:#x} r9={:#x}]",
-        gpr[RDX], gpr[R8], gpr[R9]
+        // `rAX` is the *call's own result*: an `int3` after `test eax, eax` is
+        // a title asserting on what we returned, so without the value the
+        // report says "it asserted" and not "it asserted because the call
+        // answered 0".
+        " regs@fault[rAX={:#x} rCX={first:#x} rDX={:#x} r8={:#x} r9={:#x}]",
+        gpr[0], gpr[RDX], gpr[R8], gpr[R9]
     );
     // SAFETY: reading the guest's own memory. Two reads, both bounded to four
     // words: the object `rCX` points at (its first word is its vtable, which
@@ -402,6 +437,10 @@ fn formats_arguments(context: &Context) -> String {
 /// then the top-level filter and the end of the process. Returns only by
 /// loading a context.
 pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> ! {
+    // The import trace is kept in memory, so it has to be written before the
+    // process leaves: an exit that does not go through `_exit` (an access
+    // violation, an abort) would otherwise lose it.
+    crate::thunks::write_trace();
     if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
         // Always on stderr, not through `tracing`: this runs on the faulting
         // thread with a title context, and the report is the whole point.
