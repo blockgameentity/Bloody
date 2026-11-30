@@ -40,6 +40,21 @@ const ALT_STACK_BYTES: usize = 64 * 1024;
 /// Installs the handler, once per process; also gives the calling thread
 /// an alternate signal stack. [`seh::register_image`] calls it.
 pub fn install() {
+    // Under a debugger this handler is what hides the fault: it turns a title
+    // fault into a guest `ExceptionRecord` and jumps into the title's own
+    // handlers, so a breakpoint stops with no registers to read — and gdb
+    // reported "the program is not being run" every time. The switch leaves
+    // the signals to whoever else is watching, which is the only way to see
+    // the guest's own instruction and frame.
+    //
+    // Diagnostic only: with it set, a title fault stops the process where it
+    // happened instead of being dispatched.
+    if std::env::var_os("VICTORY_YIELD_TO_DEBUGGER").is_some_and(|v| v != "0") {
+        tracing::warn!(
+            "VICTORY_YIELD_TO_DEBUGGER: signal handlers are not installed; a fault stops here"
+        );
+        return;
+    }
     INSTALL.call_once(|| {
         // CPUID leaf 0xD sub-leaf 2: the AVX state component (zero where absent).
         let ymm = core::arch::x86_64::__cpuid_count(0xD, 2);
