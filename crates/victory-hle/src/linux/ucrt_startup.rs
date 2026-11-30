@@ -319,24 +319,34 @@ pub extern "win64" fn _set_errno(value: c_int) -> c_int {
 /// end the API promises. Answering with `unreachable_unchecked` was a lie the
 /// compiler is allowed to exploit, and it did: an `_exit` whose argument was a
 /// `0xC0000005` became a panic in a `no-unwind` frame instead of an exit code.
-pub extern "win64" fn _exit(code: c_int) -> ! {
+/// [`_exit`]'s body, reached through a `capture_stub!` entry rather than from
+/// the guest directly.
+///
+/// The stub exists for the reason `RaiseException`'s does: the walk that names
+/// a caller cannot cross a Rust frame, because our frames carry DWARF unwind
+/// data and the title's walker reads `.pdata` — a pc in our code ends the walk
+/// there. Capturing the guest's registers in a stub first puts the title's own
+/// frame at the bottom of that walk, which is the only way the caller is ever
+/// named.
+extern "win64" fn _exit_impl(code: c_int, _: usize, _: usize, _: usize, caller: *mut c_void) -> ! {
     tracing::info!(code, "the title called _exit");
     if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-        // Who asked: an exit is the end of the run, and its caller is the
-        // whole of the diagnosis when the code is not what was expected.
-        //
-        // The frames come from the image's own `.pdata` through the unwinder
-        // the fault path uses, not from scanning the stack: a scan reports
-        // whatever numbers happen to be there — addresses past the end of the
-        // image, and zeros that never were return addresses — which is worse
-        // than no answer because it looks like one.
-        let context = victory_loader::linux::seh::context_here();
-        let frames = victory_loader::linux::seh::backtrace(&context);
+        // SAFETY: the stub passes this thread's own live context.
+        let frames = unsafe { victory_loader::linux::seh::backtrace_of(caller) };
         eprintln!("VIctory: _exit({code:#x}) from {}", frames.join(" <- "));
     }
     // SAFETY: the C `exit` of this process; it does not return, so no Rust
     // destructor below it runs, which is what the guest asked for.
     unsafe { libc::_exit(code) }
+}
+
+victory_loader::capture_stub!(_exit_entry => _exit_impl);
+
+/// The address the title's `_exit` import is bound to: the capture stub, so
+/// the walk that names its caller starts at the title's frame.
+pub fn _exit_address() -> usize {
+    // The macro emits the stub as `_exit_entry` in this module.
+    _exit_entry as *const () as usize
 }
 
 /// `_c_exit`/`_cexit`: run the onexit table, then for `_exit`, end here.
@@ -721,7 +731,11 @@ pub(crate) fn module() -> HleModule {
     hle_export!(_invoke_watson),
     hle_export!(_get_errno),
     hle_export!(_set_errno),
-    hle_export!(_exit),
+    // The stub, not a Rust function: see `_exit_impl`.
+    crate::HleExport {
+        name: "_exit",
+        address: _exit_address(),
+    },
     hle_export!(_cexit),
     hle_export!(_c_exit),
     hle_export!(_set_new_mode),

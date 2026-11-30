@@ -62,6 +62,20 @@ pub fn context_here() -> Context {
 /// The image's `.pdata` says which functions really called; a stack scan
 /// cannot, and reports whatever numbers happen to be on the stack. This is
 /// the walk the fault path already does, for a diagnostic that is not a fault.
+/// [`backtrace`] for a `capture_stub!` entry, whose context arrives as an
+/// opaque pointer: the stub's target is in another crate and cannot name
+/// `Context`.
+///
+/// # Safety
+/// `context` is the stub's own live context, or null.
+pub unsafe fn backtrace_of(context: *const std::ffi::c_void) -> Vec<String> {
+    if context.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the caller passes the stub's live context.
+    unsafe { backtrace(&*context.cast::<Context>()) }
+}
+
 pub fn backtrace(context: &Context) -> Vec<String> {
     let mut frames = [0u64; 64];
     let n = unwind::walk(context, &mut frames);
