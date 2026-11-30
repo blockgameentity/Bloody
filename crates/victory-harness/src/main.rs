@@ -293,6 +293,9 @@ struct Report {
     /// as well as the answer: an address in no region is a fact, and a blank
     /// would not say which address it was blank for.
     watched: Option<u64>,
+    /// The first eight bytes seen at that address, before the title changed
+    /// them: what it read when it read them.
+    word: Option<u64>,
 }
 
 impl Report {
@@ -349,6 +352,9 @@ impl Report {
                 "mapping       {address:#x} -> {}",
                 self.mapping.as_deref().unwrap_or("not mapped")
             ));
+            if let Some(word) = self.word {
+                lines.push(format!("word          {address:#x} = {word:#x}"));
+            }
         }
         if self.crashed {
             lines.push("verdict       CRASHED".to_owned());
@@ -407,12 +413,14 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
     // seen with it mapped. `None` means "not mapped when last sampled", which
     // is itself an answer once the run has ended.
     let seen_mapping: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_word: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let watch = options.watch;
     let collector = {
         let tail = Arc::clone(&tail);
         let last = Arc::clone(&last);
         let peak = Arc::clone(&peak);
         let seen_mapping = Arc::clone(&seen_mapping);
+        let seen_word = Arc::clone(&seen_word);
         let pid = child.id();
         let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -429,6 +437,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
                     let last = Arc::clone(&last);
                     let peak = Arc::clone(&peak);
                     let seen_mapping = Arc::clone(&seen_mapping);
+                    let seen_word = Arc::clone(&seen_word);
                     std::thread::spawn(move || {
                         for line in BufReader::new(sink).lines() {
                             let Ok(line) = line else { break };
@@ -441,6 +450,17 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
                                 if seen.is_none() {
                                     if let Some(what) = soak::mapping_of(pid, address) {
                                         *seen_mapping.lock() = Some(what);
+                                    }
+                                }
+                                // The first word too: a mapping says a page
+                                // exists, and the question is often what the
+                                // title read from it. The first sample is kept,
+                                // because a guard that is about to be set is
+                                // only interesting before it is.
+                                let first = seen_word.lock().clone();
+                                if first.is_none() {
+                                    if let Some(word) = soak::word_of(pid, address) {
+                                        *seen_word.lock() = Some(word);
                                     }
                                 }
                             }
@@ -558,6 +578,7 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
         // Taken from the sample the reader threads left behind: the child is
         // gone by now, so `/proc` has no answer left to give.
         mapping: seen_mapping.lock().clone(),
+        word: seen_word.lock().clone(),
     })
 }
 

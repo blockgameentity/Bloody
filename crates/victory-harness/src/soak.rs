@@ -491,6 +491,21 @@ pub(crate) fn resident_of(pid: u32) -> u64 {
 /// it wrote it? `/proc/<pid>/maps` says so, but only while the process lives —
 /// after it exits the file is gone, which is why this is sampled in the loop
 /// that already samples `resident_of` rather than after the run.
+/// The eight bytes at `address` in `pid`, while it runs.
+///
+/// A mapping tells you a page exists and is writable; it does not tell you
+/// what the title read. A guard flag whose value decides whether the run
+/// continues is exactly that case, and `/proc/<pid>/mem` is the only place
+/// that answers it — `.data`'s BSS tail is never in the file, so nothing
+/// static can say what it holds at the first instruction that reads it.
+pub(crate) fn word_of(pid: u32, address: u64) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
+    let mut word = [0u8; 8];
+    file.read_exact_at(&mut word, address).ok()?;
+    Some(u64::from_le_bytes(word))
+}
+
 pub(crate) fn mapping_of(pid: u32, address: u64) -> Option<String> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
     for line in maps.lines() {
