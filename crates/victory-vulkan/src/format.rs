@@ -49,7 +49,10 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         91 => F::B8G8R8A8_SRGB,
         111 => F::R16G16B16A16_SNORM,
         115 => F::R32_UINT,
-        // Depth, and the one combined depth-stencil layout.
+        // Depth, and the combined depth-stencil layouts. A title's depth
+        // target is 19 (`D32_FLOAT_S8X24_UINT`, the console's own depth
+        // format) as often as it is 40, and a run asked for it first.
+        19 => F::D32_SFLOAT_S8_UINT,
         40 => F::D32_SFLOAT,
         45 => F::D24_UNORM_S8_UINT,
         55 => F::D16_UNORM,
@@ -96,6 +99,8 @@ pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
         | F::D24_UNORM_S8_UINT => 4,
         // Two bytes a texel.
         F::R8G8_UNORM | F::R16_UNORM | F::R16_SFLOAT | F::D16_UNORM => 2,
+        // Eight: four of depth and four of stencil, one image of two aspects.
+        F::D32_SFLOAT_S8_UINT => 8,
         // One byte a texel.
         F::R8_UNORM => 1,
         // A block-compressed layout's size is a property of its blocks, and
@@ -160,6 +165,7 @@ mod tests {
             (91, vk::Format::B8G8R8A8_SRGB),
             (111, vk::Format::R16G16B16A16_SNORM),
             (115, vk::Format::R32_UINT),
+            (19, vk::Format::D32_SFLOAT_S8_UINT),
             (40, vk::Format::D32_SFLOAT),
             (45, vk::Format::D24_UNORM_S8_UINT),
             (55, vk::Format::D16_UNORM),
@@ -179,7 +185,7 @@ mod tests {
     #[test]
     fn every_listed_value_is_distinct_and_known() {
         let values: Vec<u32> = (0..=200).filter(|v| from_console(*v).is_some()).collect();
-        assert_eq!(values.len(), 31, "one mapping per listed value: {values:?}");
+        assert_eq!(values.len(), 32, "one mapping per listed value: {values:?}");
         for value in values {
             assert_ne!(from_console(value), Some(vk::Format::UNDEFINED));
         }

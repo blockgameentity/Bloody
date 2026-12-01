@@ -135,7 +135,18 @@ pub(super) extern "win64" fn targets(
     // SAFETY: the title passes a depth handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     for view in views.into_iter().chain([depth]) {
-        let Some(record) = crate::descriptor::rtv_record(view) else {
+        // A null handle is no target: a call with no depth and no colour
+        // names nothing to make, and counting it as a miss said the device
+        // could not express a target the title never named.
+        if view == 0 {
+            continue;
+        }
+        // A depth view is recorded under its own tag (`descriptor::create_dsv`)
+        // and is a target exactly as a colour view is, so both tags answer
+        // here; the first frame reported `vDSV` handles only ever refused.
+        let Some(record) = crate::descriptor::rtv_record(view)
+            .or_else(|| crate::descriptor::dsv_record(view))
+        else {
             crate::target::missed(view);
             continue;
         };

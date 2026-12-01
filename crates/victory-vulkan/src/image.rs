@@ -214,15 +214,11 @@ impl Image {
     /// copy. The aspect follows from the format: a depth image has only a
     /// depth aspect, and passing `COLOR` for it is a validation error.
     pub fn whole(&self) -> vk::ImageSubresourceRange {
+        // The aspects are `format::aspect`'s answer, not a second table here:
+        // a combined depth-stencil view that names only DEPTH is refused by
+        // `vkCreateImageView`, which is what a title's depth target is.
         vk::ImageSubresourceRange::default()
-            .aspect_mask(match self.description.format {
-                vk::Format::D16_UNORM
-                | vk::Format::D32_SFLOAT
-                | vk::Format::D32_SFLOAT_S8_UINT
-                | vk::Format::D24_UNORM_S8_UINT
-                | vk::Format::D16_UNORM_S8_UINT => vk::ImageAspectFlags::DEPTH,
-                _ => vk::ImageAspectFlags::COLOR,
-            })
+            .aspect_mask(crate::format::aspect(self.description.format))
             .level_count(self.description.mip_levels())
             .layer_count(self.description.array_layers())
     }
