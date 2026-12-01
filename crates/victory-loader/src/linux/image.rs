@@ -59,12 +59,13 @@ pub struct BindReport {
 /// trampoline pushes a host return address with no `.pdata`, breaking SEH and
 /// C++ exception unwinding.
 fn is_stack_sensitive(symbol: &victory_pe::ImportSymbol) -> bool {
-    let victory_pe::ImportSymbol::Name(name) = symbol else {
+    let victory_pe::ImportSymbol::Name { name, .. } = symbol else {
         return false;
     };
     matches!(
         name.as_str(),
         "RaiseException"
+            | "RaiseFailFastException"
             | "RtlUnwind"
             | "RtlUnwindEx"
             | "RtlCaptureContext"

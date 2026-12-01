@@ -138,6 +138,12 @@ pub unsafe extern "win64" fn localeconv() -> *mut LocaleConv {
     /// everywhere else.
     static DECIMAL: [std::ffi::c_char; 2] = [b'.' as std::ffi::c_char, 0];
     static EMPTY: [std::ffi::c_char; 1] = [0];
+    /// The wide twins, which the UCRT keeps in the same structure.
+    static WDECIMAL: [u16; 2] = [b'.' as u16, 0];
+    static WEMPTY: [u16; 1] = [0];
+    /// `CHAR_MAX` for every field the C locale does not define: the standard's
+    /// "not available in this locale", and what the UCRT answers.
+    const UNDEFINED: std::ffi::c_char = std::ffi::c_char::MAX;
     static CONV: LocaleConv = LocaleConv {
         decimal_point: DECIMAL.as_ptr(),
         thousands_sep: EMPTY.as_ptr(),
@@ -149,18 +155,35 @@ pub unsafe extern "win64" fn localeconv() -> *mut LocaleConv {
         mon_grouping: EMPTY.as_ptr(),
         positive_sign: EMPTY.as_ptr(),
         negative_sign: EMPTY.as_ptr(),
-        frac_digits: 0,
-        p_cs_precedes: 0,
-        n_cs_precedes: 0,
-        p_sep_by_space: 0,
-        n_sep_by_space: 0,
-        p_sign_posn: 0,
-        n_sign_posn: 0,
+        int_frac_digits: UNDEFINED,
+        frac_digits: UNDEFINED,
+        p_cs_precedes: UNDEFINED,
+        p_sep_by_space: UNDEFINED,
+        n_cs_precedes: UNDEFINED,
+        n_sep_by_space: UNDEFINED,
+        p_sign_posn: UNDEFINED,
+        n_sign_posn: UNDEFINED,
+        wdecimal_point: WDECIMAL.as_ptr(),
+        wthousands_sep: WEMPTY.as_ptr(),
+        wgrouping: WEMPTY.as_ptr(),
+        wint_curr_symbol: WEMPTY.as_ptr(),
+        wcurrency_symbol: WEMPTY.as_ptr(),
+        wmon_decimal_point: WEMPTY.as_ptr(),
+        wmon_thousands_sep: WEMPTY.as_ptr(),
+        wmon_grouping: WEMPTY.as_ptr(),
+        wpositive_sign: WEMPTY.as_ptr(),
+        wnegative_sign: WEMPTY.as_ptr(),
     };
     &CONV as *const LocaleConv as *mut LocaleConv
 }
 
 /// `lconv`, as a title lays it out.
+///
+/// The wide tail is not the standard's `lconv` and is not optional: it is the
+/// UCRT's, and the C++ runtime reads `_Wgrouping` and the rest straight out of
+/// this structure when it builds a `std::locale`. A structure that ends at
+/// `n_sign_posn` leaves those reads looking into whatever follows in memory --
+/// a `msvcp140.dll` `_wcsdup` of a small integer, in the crash that found this.
 #[repr(C)]
 pub struct LocaleConv {
     decimal_point: *const std::ffi::c_char,
@@ -173,13 +196,24 @@ pub struct LocaleConv {
     mon_grouping: *const std::ffi::c_char,
     positive_sign: *const std::ffi::c_char,
     negative_sign: *const std::ffi::c_char,
+    int_frac_digits: std::ffi::c_char,
     frac_digits: std::ffi::c_char,
     p_cs_precedes: std::ffi::c_char,
-    n_cs_precedes: std::ffi::c_char,
     p_sep_by_space: std::ffi::c_char,
+    n_cs_precedes: std::ffi::c_char,
     n_sep_by_space: std::ffi::c_char,
     p_sign_posn: std::ffi::c_char,
     n_sign_posn: std::ffi::c_char,
+    wdecimal_point: *const u16,
+    wthousands_sep: *const u16,
+    wgrouping: *const u16,
+    wint_curr_symbol: *const u16,
+    wcurrency_symbol: *const u16,
+    wmon_decimal_point: *const u16,
+    wmon_thousands_sep: *const u16,
+    wmon_grouping: *const u16,
+    wpositive_sign: *const u16,
+    wnegative_sign: *const u16,
 }
 
 // SAFETY: everything in it is a pointer to static storage that is never
@@ -324,6 +358,51 @@ pub fn ctype(c: i32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `lconv` is the UCRT's layout, wide tail included: the C++ runtime reads
+    /// the wide pointers by offset, out of a structure it did not lay out.
+    #[test]
+    fn the_conv_structure_is_the_ucrts() {
+        assert_eq!(std::mem::offset_of!(LocaleConv, decimal_point), 0x00);
+        assert_eq!(std::mem::offset_of!(LocaleConv, negative_sign), 0x48);
+        assert_eq!(std::mem::offset_of!(LocaleConv, int_frac_digits), 0x50);
+        assert_eq!(std::mem::offset_of!(LocaleConv, frac_digits), 0x51);
+        assert_eq!(std::mem::offset_of!(LocaleConv, p_cs_precedes), 0x52);
+        assert_eq!(std::mem::offset_of!(LocaleConv, p_sep_by_space), 0x53);
+        assert_eq!(std::mem::offset_of!(LocaleConv, n_cs_precedes), 0x54);
+        assert_eq!(std::mem::offset_of!(LocaleConv, n_sep_by_space), 0x55);
+        assert_eq!(std::mem::offset_of!(LocaleConv, p_sign_posn), 0x56);
+        assert_eq!(std::mem::offset_of!(LocaleConv, n_sign_posn), 0x57);
+        assert_eq!(std::mem::offset_of!(LocaleConv, wdecimal_point), 0x58);
+        assert_eq!(std::mem::offset_of!(LocaleConv, wgrouping), 0x68);
+        assert_eq!(std::mem::offset_of!(LocaleConv, wmon_grouping), 0x90);
+        assert_eq!(std::mem::offset_of!(LocaleConv, wnegative_sign), 0xa0);
+        assert_eq!(std::mem::size_of::<LocaleConv>(), 0xa8);
+    }
+
+    /// Every wide string the structure answers is a NUL-terminated `u16` a
+    /// title can `wcsdup`, and the ones the C locale leaves empty are empty.
+    #[test]
+    fn the_wide_strings_are_readable() {
+        // SAFETY: the static structure, with no caller state.
+        let conv = unsafe { &*localeconv() };
+        for pointer in [
+            conv.wdecimal_point,
+            conv.wthousands_sep,
+            conv.wgrouping,
+            conv.wmon_grouping,
+            conv.wnegative_sign,
+        ] {
+            assert!(!pointer.is_null());
+            // SAFETY: a static string, NUL-terminated.
+            let first = unsafe { *pointer };
+            assert!(first == 0 || first == u16::from(b'.'));
+        }
+        // SAFETY: the field is a static `.` and a NUL.
+        let decimal = unsafe { std::slice::from_raw_parts(conv.wdecimal_point, 2) };
+        assert_eq!(decimal, [u16::from(b'.'), 0]);
+        assert_eq!(conv.int_frac_digits, std::ffi::c_char::MAX);
+    }
 
     /// The classes are the C locale's: ASCII only, and a byte above 0x7F is
     /// in none of them.

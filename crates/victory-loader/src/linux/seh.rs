@@ -19,6 +19,19 @@ use super::asm;
 use super::context::*;
 use super::unwind::{self, Entry};
 
+/// `MS_VC_EXCEPTION`: how the MSVC runtime hands a *thread name* to whoever
+/// is listening, by `RaiseException`ing it and expecting the raise to be
+/// swallowed by a vectored handler (or a debugger) and execution to continue.
+///
+/// It is not a fault and never was: the parameters are the `THREADNAME_INFO`
+/// and the payload is for a debugger's benefit. A title that raises it --
+/// `Bink2Scarlett.dll` does, once per worker thread -- is not reporting a
+/// problem, so this layer dispatches the record like any other (a registered
+/// handler must get its chance to swallow it) but does not print it as a
+/// first-chance fault: a report per thread name reads as a crash that never
+/// happened.
+pub const MS_VC_EXCEPTION: u32 = 0x406d_1388;
+
 /// Makes the image mapped at `base` (`size` bytes) known to the
 /// dispatcher and unwinder: its exception directory is read from its
 /// headers.
@@ -575,7 +588,9 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
     // `trace::enter_report`.
     let was_tracing = crate::trace::enter_report();
     crate::thunks::write_trace();
-    if std::env::var_os("VICTORY_SEH_TRACE").is_some_and(|v| v != "0") {
+    if record.code != MS_VC_EXCEPTION
+        && std::env::var_os("VICTORY_SEH_TRACE").is_some_and(|v| v != "0")
+    {
         // Always on stderr, not through `tracing`: this runs on the faulting
         // thread with a title context, and the report is the whole point.
         // Eight frames, named cheaply: this runs on the alternate signal
@@ -599,7 +614,9 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
         );
         super::fault_dump::print_details(context);
     }
-    if tracing::enabled!(target: "victory_loader::seh", tracing::Level::DEBUG) {
+    if record.code != MS_VC_EXCEPTION
+        && tracing::enabled!(target: "victory_loader::seh", tracing::Level::DEBUG)
+    {
         let mut frames = [0u64; 12];
         let n = unwind::walk(context, &mut frames);
         let frames: Vec<String> = frames[..n].iter().map(|&pc| locate(pc as usize)).collect();
@@ -1096,7 +1113,7 @@ pub unsafe extern "win64" fn raise_exception(
         };
     }
     record.number_parameters = copy as u32;
-    if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+    if code != MS_VC_EXCEPTION && std::env::var_os("VICTORY_SEH_TRACE").is_some() {
         // Where the throw came from, and what it carried: the frame is the
         // title's own, so its rva in the image names the throwing function.
         // `locate` names the frame the way the crash report does: the

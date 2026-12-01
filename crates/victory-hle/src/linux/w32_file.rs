@@ -1349,18 +1349,34 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     1
 }
 
-/// `AddVectoredExceptionHandler`: a console program's frame handler. There is
-/// one guest exception path here (the loader's), so a title's own vectored
-/// handler is not run; registering it succeeds so its start-up continues, and
-/// the return value is the token a later removal uses.
-pub unsafe extern "win64" fn AddVectoredExceptionHandler(_first: u32, _handler: *mut c_void) -> *mut c_void {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+/// `AddVectoredExceptionHandler`: the title's own first-chance handler,
+/// registered in the loader's list and called by its dispatcher before any
+/// frame handler.
+///
+/// It has to be that list and not a token that pretends to work: Bink2 names
+/// its threads by raising `MS_VC_EXCEPTION` and swallowing it in a vectored
+/// handler (`cmp [record], 0x406d1388` then `EXCEPTION_CONTINUE_EXECUTION`).
+/// A title whose handler never runs dies inside its own thread-naming call,
+/// several frames from anything it did wrong. `first` puts it at the head of
+/// the list, which is the order Windows calls them in.
+pub unsafe extern "win64" fn AddVectoredExceptionHandler(
+    first: u32,
+    handler: *mut c_void,
+) -> *mut c_void {
+    if handler.is_null() {
+        return std::ptr::null_mut();
+    }
+    victory_loader::linux::seh::add_vectored_handler(false, first != 0, handler as usize)
+        as *mut c_void
 }
 
-/// `RemoveVectoredExceptionHandler`.
-pub extern "win64" fn RemoveVectoredExceptionHandler(_token: *mut c_void) -> u32 {
-    1
+/// `RemoveVectoredExceptionHandler`: non-zero when the token was one of the
+/// handles the loader handed out.
+pub extern "win64" fn RemoveVectoredExceptionHandler(token: *mut c_void) -> u32 {
+    u32::from(victory_loader::linux::seh::remove_vectored_handler(
+        false,
+        token as usize,
+    ))
 }
 
 /// `WerRegisterFile`: the crash reporter is this program's own log, so there
