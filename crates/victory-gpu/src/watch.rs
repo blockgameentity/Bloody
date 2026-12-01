@@ -3590,7 +3590,6 @@ mod parts_tests {
 }
 
 #[cfg(test)]
-#[path = "watch/tests.rs"]
 mod tests;
 
 
@@ -3645,7 +3644,6 @@ mod mapping_tests {
 }
 
 #[cfg(test)]
-#[path = "watch/many_askers_tests.rs"]
 mod many_askers_tests;
 
 
