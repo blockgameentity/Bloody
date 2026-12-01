@@ -74,6 +74,10 @@ struct State {
     owner: u32,
     /// How many times that thread holds it.
     recursion: u32,
+    /// Where the object was made, from its creator's return address, so a wait
+    /// that is never satisfied can name the code that made what it is waiting
+    /// for and not just the handle number.
+    made_at: usize,
 }
 
 struct Waitable {
@@ -91,6 +95,7 @@ impl Waitable {
                 manual,
                 owner: 0,
                 recursion: 0,
+                made_at: caller(),
             }),
             changed: Condvar::new(),
         }
@@ -106,6 +111,7 @@ impl Waitable {
                 manual: false,
                 owner: if owned { me } else { 0 },
                 recursion: u32::from(owned),
+                made_at: caller(),
             }),
             changed: Condvar::new(),
         }
@@ -120,6 +126,7 @@ impl Waitable {
                 manual: false,
                 owner: 0,
                 recursion: 0,
+                made_at: caller(),
             }),
             changed: Condvar::new(),
         }
@@ -148,7 +155,7 @@ impl Waitable {
     /// it is an event nobody set, a mutex someone is holding, or a semaphore
     /// that ran out.
     fn describe(state: &State) -> String {
-        match state.kind {
+        let what = match state.kind {
             Kind::Event => format!(
                 "event count={} {}",
                 state.count,
@@ -159,6 +166,17 @@ impl Waitable {
                 "mutex owner={:#x} recursion={}",
                 state.owner, state.recursion
             ),
+        };
+        if state.made_at == 0 {
+            what
+        } else {
+            // The handle number says nothing about which code made it; the
+            // call that created it does, and that is where the code that
+            // should have set it lives.
+            format!(
+                "{what}, made at {}",
+                victory_loader::linux::seh::locate(state.made_at)
+            )
         }
     }
     /// Takes the object for this thread, as a satisfied wait does.
@@ -212,6 +230,16 @@ fn object(handle: usize) -> Option<&'static Waitable> {
         return None;
     }
     TABLE.lock().get(index).copied().flatten()
+}
+
+/// The return address of the title's call into this module: what `locate` turns
+/// into `exe+0x…`, so an object says where it was made.
+#[inline(never)]
+fn caller() -> usize {
+    let mut address = 0usize;
+    // SAFETY: reading our own caller's return address; nothing is written.
+    unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) address, options(nostack, preserves_flags)) };
+    address
 }
 
 /// Waits for `handle` to be ready, and says how the wait ended.
