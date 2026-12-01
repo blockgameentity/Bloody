@@ -194,7 +194,7 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
     let block = &lines[s - 1..e];
     let inner = inline_module(block);
     let mut body = String::new();
-    if let Some((open, body_lines, gated)) = &inner {
+    if let Some((open, body_lines, _gated)) = &inner {
         // The gate goes on the declaration in the parent, not here: a part
         // that was already `#[cfg(test)] mod tests` keeps its own body as it
         // was, minus one level of indentation.
