@@ -46,9 +46,9 @@ in the table.
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
 | Console services up | `xgameruntime` (InitializeApiImplEx2), GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR) |
 | Vulkan device | created, **0 validation errors** under `VK_LAYER_KHRONOS_validation` |
-| Frames presented | up to **1024** before the run stops |
+| Frames presented | **1730 in a 60 s run**, ~29/s, and still going when `--for` ends it |
 | Frames drawn | **0** — no draw or dispatch reaches the card yet |
-| Where it stops | 13 parked guest threads, each on an auto-reset event (`count=0`) made by the title's own per-subsystem worker runtime (`+0x55e85a0` → constructor `+0x55e86a0`: critical section, doorbell semaphore at `+0x118`, ack at `+0x120`, one thread at `+0x55e8b00`). No job is ever posted to them, so `title-main` blocks in `+0x55e8b00` → `WaitForSingleObject` and 0% CPU follows |
+| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`). 40-odd guest threads are parked on their own auto-reset events, which is a title waiting for work it has not posted yet, not a hang |
 | Crashes | **none** in the current runs: the boot no longer faults at all |
 
 What works, end to end:
@@ -68,11 +68,10 @@ What does not, yet:
   pipeline a draw would need never exists. Draws and dispatches with no
   pipeline are dropped rather than recorded (that is what a missing pipeline
   costs), which is why `draws=0 dispatch=0` on every line;
-- **the title waits forever** a few seconds in. It has built 13 per-subsystem
-  worker runtimes and posted no work to any of them, so each worker's first
-  `WaitForSingleObject` on its own doorbell never returns. What is missing is
-  the call that *posts* a job — which subsystem's queue the HLE should be
-  feeding — not a timeout, a clock or a scheduler;
+- **the title presents but posts no work to its workers.** It has built its
+  per-subsystem worker runtimes and parked a thread on each one's doorbell;
+  what is missing is the call that *posts* a job — which subsystem's queue the
+  HLE should be feeding — not a timeout, a clock or a scheduler;
 - **`wait_one` now says what a blocked wait is on**, and where the object was
   made (`handle 0x1488 (event count=0 auto, made at victory+0x723b14)`), which
   is how the above was found.
