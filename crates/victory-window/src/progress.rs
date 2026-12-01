@@ -105,6 +105,9 @@ pub fn show<F>(application: &str, work: F) -> Result<(), String>
 where
     F: FnOnce(Reporter) + Send + 'static,
 {
+    if crate::headless() {
+        return Err("VICTORY_HEADLESS is set: skipping progress window".to_owned());
+    }
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(std::time::Instant::now() + POLL));
     let (sender, receiver) = channel();

@@ -180,4 +180,70 @@ pub fn dump_stacks() {
             );
         }
     }
+    eprintln!("VIctory: stacks done");
+}
+
+/// Pipe write end used by the async-signal-safe `SIGUSR2` handler to wake the
+/// dumper thread without allocating or locking in signal context.
+static DUMP_WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_sigusr2(_: libc::c_int) {
+    let fd = DUMP_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `write(2)` of one byte to a non-blocking pipe is async-signal-safe.
+        unsafe {
+            libc::write(fd, (&raw const byte).cast(), 1);
+        }
+    }
+}
+
+/// Installs a `SIGUSR2` handler that triggers [`dump_stacks`] on demand.
+///
+/// `victory-soak` sends `SIGUSR2` when a run stalls so the child can dump every
+/// thread's `.pdata`/image-resolved stack before being killed.
+pub fn install_dump_on_sigusr2() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `pipe2` initializes the two descriptors in `fds`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return;
+        }
+        // Make the write end non-blocking so a burst of signals never blocks in
+        // signal context.
+        // SAFETY: valid fd just created by `pipe2`.
+        unsafe {
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        DUMP_WAKE_FD.store(fds[1], Ordering::Release);
+        let read_fd = fds[0];
+        let _ = std::thread::Builder::new()
+            .name("victory-stack-dumper".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 16];
+                loop {
+                    // SAFETY: `read_fd` is owned exclusively by this thread.
+                    let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        if n == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    dump_stacks();
+                }
+            });
+        // SAFETY: `on_sigusr2` only reads an atomic fd and calls async-signal-safe `write`.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_sigusr2 as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+        }
+    });
 }

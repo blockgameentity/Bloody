@@ -1,0 +1,393 @@
+//! Single-run execution engine: spawns the child, watches liveness, RSS,
+//! `--watch` memory targets, and captures stall stacks before killing.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+
+use crate::cli::{Options, WatchSpec};
+use crate::gpu_lines::GpuSummary;
+use crate::procfs::{self, MemReader};
+use crate::report::{Progress, Report, WatchReport, strip_ansi};
+use crate::run::end;
+use crate::{headless_setting, sample};
+
+/// How many of the child's last lines the report keeps.
+const TAIL_LINES: usize = 2000;
+/// How often the reader thread samples the child's RSS.
+const RSS_SAMPLE: Duration = Duration::from_millis(50);
+/// How often a run's CPU and I/O counters are read while it is alive.
+const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
+/// Unique trace sequence so parallel runs never collide on the same `calls-*.txt`.
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Runs the workload once and returns its report.
+pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> {
+    let rss_start = resident();
+    let began = Instant::now();
+    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let trace_file = options.out.join(format!(
+        "calls-{attempt_id}-{}-{seq}.txt",
+        std::process::id()
+    ));
+
+    let mut cmd = Command::new(&options.command[0]);
+    cmd.args(&options.command[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("RUST_BACKTRACE", "1")
+        .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
+        .env("VICTORY_TRACE_FILE", &trace_file)
+        .envs(
+            options
+                .scenario
+                .as_ref()
+                .map(|path| ("VICTORY_SCENARIO", path)),
+        );
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
+
+    let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let peak = Arc::new(AtomicU64::new(0));
+    let image_base = Arc::new(AtomicU64::new(0));
+    let active_readers = Arc::new(AtomicUsize::new(0));
+    let stop_matched = Arc::new(AtomicBool::new(false));
+    let stop_on: Arc<Option<String>> = Arc::new(options.stop_on.clone());
+
+    let watch_specs: Arc<Vec<WatchSpec>> = Arc::new(options.watches.clone());
+    let seen_mappings: Arc<Mutex<Vec<Option<String>>>> =
+        Arc::new(Mutex::new(vec![None; options.watches.len()]));
+    let mut seen_words: Vec<Vec<u64>> = vec![Vec::new(); options.watches.len()];
+
+    let collector = spawn_collector(
+        &mut child,
+        Arc::clone(&tail),
+        Arc::clone(&last),
+        Arc::clone(&peak),
+        Arc::clone(&image_base),
+        Arc::clone(&active_readers),
+        Arc::clone(&stop_on),
+        Arc::clone(&stop_matched),
+        Arc::clone(&watch_specs),
+        Arc::clone(&seen_mappings),
+    );
+
+    let profiled = options.cpu.then(|| Hotspots::start(options));
+    let cost_start = sample::Sample::take(child.id()).unwrap_or_default();
+    let mut cost_last = cost_start;
+    let mut cost_sampled = Instant::now();
+    let mut mem_reader = MemReader::new(child.id());
+    let mut rss_peak = rss_start.max(cost_start.rss);
+    let mut stalled = false;
+    let mut waiting_in = String::new();
+    let mut waiting_threads: Vec<String> = Vec::new();
+    let mut stall_stacks: Vec<String> = Vec::new();
+    let mut stopped = None;
+    let mut passed_early = false;
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if stop_matched.load(Ordering::Acquire) {
+            passed_early = true;
+            stopped = Some("reached --stop-on");
+            end(&mut child);
+            break child.wait().ok();
+        }
+        if cost_sampled.elapsed() >= SAMPLE_CLOCK {
+            if let Some(now) = sample::Sample::take(child.id()) {
+                cost_last = now;
+            }
+            cost_sampled = Instant::now();
+        }
+        // Reuse `/proc/<pid>/stat`'s RSS instead of opening `/proc/<pid>/status` twice per poll.
+        let current_rss = if cost_last.rss > 0 {
+            cost_last.rss
+        } else {
+            procfs::resident_of(child.id())
+        };
+        rss_peak = rss_peak
+            .max(current_rss)
+            .max(peak.load(Ordering::Relaxed));
+
+        if !options.watches.is_empty() {
+            let base = {
+                let b = image_base.load(Ordering::Acquire);
+                (b != 0).then_some(b)
+            };
+            for (idx, spec) in options.watches.iter().enumerate() {
+                if let Some(addr) = spec.resolve(base)
+                    && let Some(word) = mem_reader.read_word(addr)
+                    && seen_words[idx].last() != Some(&word)
+                {
+                    seen_words[idx].push(word);
+                }
+            }
+        }
+
+        if max_rss > 0 && current_rss > max_rss {
+            tracing::warn!(ceiling = max_rss, "killed a run past its RSS ceiling");
+            end(&mut child);
+            stopped = Some("past its RSS ceiling");
+            break child.wait().ok();
+        }
+        if began.elapsed() > options.for_duration {
+            end(&mut child);
+            stopped = Some("ran past --for");
+            break child.wait().ok();
+        }
+        if last.lock().elapsed() > options.stall {
+            stalled = true;
+            waiting_in = procfs::wchan_of(child.id());
+            waiting_threads = procfs::threads_of(child.id());
+            stall_stacks = procfs::capture_stall_stacks(child.id(), &tail);
+            end(&mut child);
+            stopped = Some("stalled: no output");
+            break child.wait().ok();
+        }
+        std::thread::sleep(if options.period_set || began.elapsed() >= Duration::from_secs(2) {
+            options.period
+        } else {
+            options.period.min(Duration::from_millis(5))
+        });
+    };
+
+    let ran = began.elapsed();
+    // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
+    // Bounded grace prevents a leaked grandchild fd from hanging the harness.
+    let drain_deadline = Instant::now() + Duration::from_millis(250);
+    while active_readers.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if active_readers.load(Ordering::Acquire) == 0 {
+        let _ = collector.join();
+    }
+
+    let rss_peak = rss_peak
+        .max(peak.load(Ordering::Relaxed))
+        .max(cost_last.rss);
+    let rss_end = if rss_peak > 0 { rss_peak } else { rss_start };
+    let cost = cost_last.since(&cost_start);
+    let frames = options
+        .timeline
+        .as_deref()
+        .map(sample::Frames::load)
+        .unwrap_or_default();
+    let tail = tail.lock().clone();
+
+    let signal = status.and_then(|s| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            s.signal()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    });
+    let panicked = tail.iter().any(|l| l.contains("panicked at"));
+    let crashed = (stopped.is_none()
+        && (signal.is_some() || status.is_some_and(|s| !s.success())))
+        || panicked;
+
+    if let Some(profiler) = profiled {
+        profiler.stop();
+    }
+
+    let base = {
+        let b = image_base.load(Ordering::Acquire);
+        (b != 0).then_some(b)
+    };
+    let mappings = seen_mappings.lock().clone();
+    let watches: Vec<WatchReport> = options
+        .watches
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| WatchReport {
+            spec: spec.label(),
+            address: spec.resolve(base),
+            mapping: mappings.get(i).cloned().flatten(),
+            words: std::mem::take(&mut seen_words[i]),
+        })
+        .collect();
+
+    let trace_opt = trace_file.exists().then_some(trace_file);
+    let progress = Progress::from_output(&tail, trace_opt.as_deref(), ran, crashed);
+    let gpu = GpuSummary::from_output(&tail);
+
+    Ok(Report {
+        ran,
+        status,
+        crashed,
+        stopped,
+        passed_early,
+        tail,
+        stalled,
+        waiting_in,
+        waiting_threads,
+        stall_stacks,
+        rss_start,
+        rss_end,
+        rss_peak,
+        cost,
+        frames,
+        gpu,
+        signal,
+        watches,
+        progress,
+        trace_file: trace_opt,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_collector(
+    child: &mut std::process::Child,
+    tail: Arc<Mutex<VecDeque<String>>>,
+    last: Arc<Mutex<Instant>>,
+    peak: Arc<AtomicU64>,
+    image_base: Arc<AtomicU64>,
+    active_readers: Arc<AtomicUsize>,
+    stop_on: Arc<Option<String>>,
+    stop_matched: Arc<AtomicBool>,
+    watch_specs: Arc<Vec<WatchSpec>>,
+    seen_mappings: Arc<Mutex<Vec<Option<String>>>>,
+) -> std::thread::JoinHandle<()> {
+    let pid = child.id();
+    let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        sinks.push(Box::new(out));
+    }
+    if let Some(err) = child.stderr.take() {
+        sinks.push(Box::new(err));
+    }
+    active_readers.store(sinks.len(), Ordering::Release);
+    std::thread::spawn(move || {
+        let readers: Vec<_> = sinks
+            .into_iter()
+            .map(|sink| {
+                let tail = Arc::clone(&tail);
+                let last = Arc::clone(&last);
+                let peak = Arc::clone(&peak);
+                let image_base = Arc::clone(&image_base);
+                let active_readers = Arc::clone(&active_readers);
+                let stop_on = Arc::clone(&stop_on);
+                let stop_matched = Arc::clone(&stop_matched);
+                let watch_specs = Arc::clone(&watch_specs);
+                let seen_mappings = Arc::clone(&seen_mappings);
+                std::thread::spawn(move || {
+                    let mut last_sample = Instant::now() - RSS_SAMPLE;
+                    for line in BufReader::new(sink).lines() {
+                        let Ok(line) = line else { break };
+                        if let Some(needle) = stop_on.as_deref()
+                            && line.contains(needle)
+                        {
+                            stop_matched.store(true, Ordering::Release);
+                        }
+                        if last_sample.elapsed() >= RSS_SAMPLE {
+                            peak.fetch_max(procfs::resident_of(pid), Ordering::Relaxed);
+                            last_sample = Instant::now();
+                        }
+                        if image_base.load(Ordering::Relaxed) == 0
+                            && let Some(base) = parse_mapped_base(&line)
+                        {
+                            image_base.store(base, Ordering::Release);
+                        }
+                        if !watch_specs.is_empty() {
+                            let base = {
+                                let b = image_base.load(Ordering::Acquire);
+                                (b != 0).then_some(b)
+                            };
+                            let mut maps = seen_mappings.lock();
+                            for (idx, spec) in watch_specs.iter().enumerate() {
+                                if maps[idx].is_none()
+                                    && let Some(addr) = spec.resolve(base)
+                                    && let Some(what) = procfs::mapping_of(pid, addr)
+                                {
+                                    maps[idx] = Some(what);
+                                }
+                            }
+                        }
+                        *last.lock() = Instant::now();
+                        let mut tail = tail.lock();
+                        if tail.len() == TAIL_LINES {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line);
+                    }
+                    active_readers.fetch_sub(1, Ordering::AcqRel);
+                })
+            })
+            .collect();
+        for reader in readers {
+            let _ = reader.join();
+        }
+    })
+}
+
+/// Parses `mapped at      0x140000000 (preferred ...)` from `victory run` stdout.
+fn parse_mapped_base(line: &str) -> Option<u64> {
+    let clean = strip_ansi(line);
+    let rest = clean.trim().strip_prefix("mapped at")?;
+    let tok = rest.split_whitespace().next()?;
+    let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn resident() -> u64 {
+    memory_stats::memory_stats()
+        .map(|stats| stats.physical_mem as u64)
+        .unwrap_or(0)
+}
+
+struct Hotspots {
+    guard: Option<hotpath::HotpathGuard>,
+    out: PathBuf,
+}
+
+impl Hotspots {
+    fn start(options: &Options) -> Hotspots {
+        Hotspots {
+            guard: Some(hotpath::HotpathGuardBuilder::new("victory-soak").build()),
+            out: options.out.join("hotspots"),
+        }
+    }
+
+    fn stop(self) {
+        let _guard = self.guard;
+        tracing::info!(
+            dir = %self.out.display(),
+            "hotspot report written (hotpath names its files)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mapped_base_line() {
+        assert_eq!(
+            parse_mapped_base("mapped at      0x140000000 (preferred 0x140000000)"),
+            Some(0x140000000)
+        );
+        assert_eq!(parse_mapped_base("other line"), None);
+    }
+}

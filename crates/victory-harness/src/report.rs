@@ -1,0 +1,433 @@
+//! Single-run reports, diagnosis hints, progression metrics, and JSON output.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
+
+use crate::gpu_lines::GpuSummary;
+use crate::sample;
+
+/// What a single `--watch` target observed while the child ran.
+#[derive(Clone, Debug)]
+pub struct WatchReport {
+    pub spec: String,
+    pub address: Option<u64>,
+    pub mapping: Option<String>,
+    pub words: Vec<u64>,
+}
+
+/// Bring-up progression counters extracted from the child's output and trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub imports_bound: u64,
+    pub tls_callbacks: u64,
+    pub hle_calls: u64,
+    pub time_to_fault_ms: Option<u64>,
+}
+
+impl Progress {
+    pub fn from_output(tail: &VecDeque<String>, trace_file: Option<&Path>, ran: Duration, crashed: bool) -> Self {
+        let mut imports_bound = 0u64;
+        let mut tls_callbacks = 0u64;
+        for raw in tail {
+            let line = strip_ansi(raw);
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("bound ") {
+                if let Some((_, counts)) = rest.split_once(':') {
+                    for part in counts.split(',') {
+                        let mut toks = part.split_whitespace();
+                        if let (Some(num), Some(kind)) = (toks.next(), toks.next())
+                            && matches!(kind, "hle" | "host" | "title")
+                            && let Ok(n) = num.parse::<u64>()
+                        {
+                            imports_bound += n;
+                        }
+                    }
+                }
+            }
+            if trimmed.contains("tls callback") && trimmed.contains("returned") {
+                tls_callbacks += 1;
+            }
+        }
+        let hle_calls = trace_file
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+            .unwrap_or(0);
+        let time_to_fault_ms = if crashed {
+            Some(ran.as_millis() as u64)
+        } else {
+            None
+        };
+        Progress {
+            imports_bound,
+            tls_callbacks,
+            hle_calls,
+            time_to_fault_ms,
+        }
+    }
+}
+
+/// What the harness saw in one run.
+pub struct Report {
+    pub ran: Duration,
+    pub status: Option<std::process::ExitStatus>,
+    pub crashed: bool,
+    pub tail: VecDeque<String>,
+    pub stalled: bool,
+    pub waiting_in: String,
+    pub waiting_threads: Vec<String>,
+    pub stall_stacks: Vec<String>,
+    pub stopped: Option<&'static str>,
+    pub passed_early: bool,
+    pub rss_start: u64,
+    pub rss_end: u64,
+    pub rss_peak: u64,
+    pub cost: sample::Sample,
+    pub frames: sample::Frames,
+    pub gpu: Option<GpuSummary>,
+    pub signal: Option<i32>,
+    pub watches: Vec<WatchReport>,
+    pub progress: Progress,
+    pub trace_file: Option<PathBuf>,
+}
+
+impl Report {
+    pub fn stop_reason(&self) -> &'static str {
+        if let Some(reason) = self.stopped {
+            return reason;
+        }
+        if self.crashed {
+            return "faulted";
+        }
+        if self.stalled {
+            return "stalled";
+        }
+        "exited"
+    }
+
+    /// Normalized fault site from the first `VIctory:` line in `tail`, if any.
+    pub fn fault_site(&self) -> Option<String> {
+        self.tail.iter().find_map(|raw| {
+            let line = strip_ansi(raw);
+            let trimmed = line.trim();
+            trimmed
+                .split_once("VIctory: ")
+                .map(|(_, rest)| rest.trim().to_owned())
+        })
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("ran           {:.3}s", self.ran.as_secs_f64()),
+            match (self.status, self.signal) {
+                (Some(status), _) => format!("exit          {status}"),
+                (None, Some(signal)) => format!("signal        {signal}"),
+                (None, None) => "exit          still running".to_owned(),
+            },
+            format!(
+                "rss           {} MiB at start, {} MiB at end, {} MiB peak",
+                self.rss_start >> 20,
+                self.rss_end >> 20,
+                self.rss_peak >> 20
+            ),
+        ];
+        lines.extend(self.cost.report_lines());
+        if self.progress.imports_bound > 0
+            || self.progress.tls_callbacks > 0
+            || self.progress.hle_calls > 0
+        {
+            lines.push(format!(
+                "progress      {} imports bound, {} tls callbacks, {} traced calls",
+                self.progress.imports_bound, self.progress.tls_callbacks, self.progress.hle_calls
+            ));
+        }
+        if let Some(frames) = sample::frame_line(&self.frames) {
+            lines.push(format!("frames        {frames}"));
+        }
+        if let Some(gpu) = &self.gpu {
+            lines.push(format!("gpu           {}", gpu.line()));
+        }
+        if self.stalled {
+            lines.push(format!(
+                "stalled       no output for {:.1}s",
+                self.ran.as_secs_f64()
+            ));
+            if !self.waiting_in.is_empty() {
+                lines.push(format!("waiting in    {}", self.waiting_in));
+            }
+            for thread in &self.waiting_threads {
+                lines.push(format!("  thread      {thread}"));
+            }
+            if !self.stall_stacks.is_empty() {
+                lines.push("stall stacks:".to_owned());
+                for s in &self.stall_stacks {
+                    lines.push(format!("  {}", strip_ansi(s)));
+                }
+            }
+        }
+        if let Some(reason) = self.stopped {
+            lines.push(format!("stopped       {reason}"));
+        }
+        for w in &self.watches {
+            let label = match w.address {
+                Some(addr) if w.spec.starts_with('+') => format!("{} ({addr:#x})", w.spec),
+                Some(addr) => format!("{addr:#x}"),
+                None => format!("{} (unresolved)", w.spec),
+            };
+            lines.push(format!(
+                "mapping       {label} -> {}",
+                w.mapping.as_deref().unwrap_or("not mapped")
+            ));
+            if !w.words.is_empty() {
+                let words: Vec<String> = w.words.iter().map(|v| format!("{v:#x}")).collect();
+                lines.push(format!("word          {label} was {}", words.join(" -> ")));
+            }
+        }
+        if self.crashed {
+            let calls: Vec<&String> = self
+                .tail
+                .iter()
+                .filter(|l| l.trim().contains('!') && !l.trim().starts_with("last output"))
+                .collect();
+            if !calls.is_empty() {
+                lines.push("runtime calls  (oldest first)".to_owned());
+                for call in calls.iter().rev().take(8).rev() {
+                    lines.push(format!("  {}", strip_ansi(call.trim())));
+                }
+            }
+            lines.push("verdict       CRASHED".to_owned());
+        } else if self.passed_early {
+            lines.push("verdict       PASSED (reached --stop-on)".to_owned());
+        } else if self.stalled {
+            lines.push("verdict       STALLED".to_owned());
+        } else if let Some(reason) = self.stopped {
+            lines.push(format!("verdict       STOPPED ({reason})"));
+        } else {
+            lines.push("verdict       ran".to_owned());
+        }
+        lines.extend(self.diagnosis());
+        if !self.tail.is_empty() {
+            lines.push("last output:".to_owned());
+            for line in &self.tail {
+                lines.push(format!("  {}", strip_ansi(line)));
+            }
+        }
+        lines
+    }
+
+    pub fn json(&self, lines: &[String]) -> String {
+        let hints: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("hint          "))
+            .map(strip_ansi)
+            .collect();
+        let fault = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("fault at      "))
+            .map(strip_ansi)
+            .or_else(|| self.fault_site());
+        let gpu_json = self
+            .gpu
+            .as_ref()
+            .map(GpuSummary::json)
+            .unwrap_or_else(|| "null".to_owned());
+        format!(
+            "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"stall_stacks\":{},\
+             \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
+             \"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
+             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3}}}",
+            json_quoted(self.stop_reason()),
+            json_quoted(self.stopped.unwrap_or("")),
+            self.passed_early,
+            fault.map_or_else(|| "null".to_owned(), |f| json_quoted(&f)),
+            json_list(&hints),
+            json_list(&self.stall_stacks),
+            self.progress.imports_bound,
+            self.progress.tls_callbacks,
+            self.progress.hle_calls,
+            self.progress
+                .time_to_fault_ms
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            gpu_json,
+            json_list(lines),
+            self.ran.as_secs_f64(),
+            self.status
+                .map(|s| s.code().unwrap_or(-1).to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.signal
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.crashed,
+            self.stalled,
+            self.rss_start,
+            self.rss_end,
+            self.rss_peak,
+            self.cost.cpu_ticks as f64 / 100.0,
+        )
+    }
+
+    pub fn diagnosis(&self) -> Vec<String> {
+        let all = strip_ansi(&self.tail.iter().cloned().collect::<Vec<_>>().join("\n"));
+        let mut out = Vec::new();
+        if let Some(site) = all
+            .lines()
+            .find_map(|l| l.split_once("unhandled exception ").map(|(_, rest)| rest.to_owned()))
+        {
+            out.push(format!("fault at      {site}"));
+        }
+        if all.contains("0xc00000fd") {
+            out.push(
+                "hint          stack overflow: an unbounded recursion, not a bad pointer -- \
+                 the frames above repeat, or a traced import recursed into itself"
+                    .to_owned(),
+            );
+            out.push(
+                "hint          if this build has VICTORY_TRACE_CALLS=1 set, re-run it with \
+                 `VICTORY_TRACE_CALLS=0`: the trampoline is in every import's path"
+                    .to_owned(),
+            );
+        }
+        if all.contains("(read 0x0)") {
+            out.push(
+                "hint          a read at address 0: the callee dereferenced a null it was \
+                 handed. The trace's argument column names which one"
+                    .to_owned(),
+            );
+        }
+        if all.contains("0x80000003") {
+            out.push(
+                "hint          an int3: the title's own __debugbreak. Its assert condition is \
+                 what to find, not the break at this pc"
+                    .to_owned(),
+            );
+        }
+        if all.contains("unimplemented import") {
+            out.push(
+                "hint          an unimplemented import was called: that name is the work to do"
+                    .to_owned(),
+            );
+        }
+        if let Some(code) = all.lines().find_map(|l| {
+            l.split_once("the title called _exit code=")
+                .and_then(|(_, rest)| rest.trim().parse::<i64>().ok())
+        }) {
+            let status = code as u32;
+            out.push(format!(
+                "hint          the title exited deliberately with {status:#010x} ({}), \
+                 not a fault",
+                status_name(status)
+            ));
+        }
+        if all.contains("(in ") {
+            out.push(
+                "hint          an export was resolved for a frame: that name is where to look"
+                    .to_owned(),
+            );
+        }
+        if let Some(signal) = self.signal
+            && (signal == 9 || signal == 15)
+        {
+            out.push(format!(
+                "hint          signal {signal}: the harness stopped it (stall or timeout), \
+                 so the exit is not the title's own"
+            ));
+        }
+        out
+    }
+}
+
+pub fn write_report(out: &Path, report: &Report) -> Result<()> {
+    let lines = report.lines();
+    let mut text = std::fs::File::create(out.join("report.txt"))?;
+    for line in &lines {
+        writeln!(text, "{line}")?;
+    }
+    text.flush()?;
+    std::fs::write(out.join("report.json"), report.json(&lines))?;
+    Ok(())
+}
+
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn json_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn json_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|i| json_quoted(i)).collect();
+    format!("[{}]", quoted.join(","))
+}
+
+fn status_name(status: u32) -> &'static str {
+    match status {
+        0xC000_0005 => "access violation",
+        0xC000_000D => "invalid parameter",
+        0xC000_001D => "illegal instruction",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_00FD => "stack overflow",
+        0xC000_013A => "control-C exit",
+        0xC000_0409 => "no memory",
+        0x8000_0003 => "breakpoint / __debugbreak, which the title turned into _exit",
+        0x8000_0004 => "single step",
+        _ => "unrecognised status",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_parses_bound_imports_and_tls() {
+        let mut tail = VecDeque::new();
+        tail.push_back("bound          game.exe: 378 hle, 0 host, 12 title, 0 missing".into());
+        tail.push_back("tls callback 0 returned".into());
+        let p = Progress::from_output(&tail, None, Duration::from_millis(180), true);
+        assert_eq!(p.imports_bound, 390);
+        assert_eq!(p.tls_callbacks, 1);
+        assert_eq!(p.time_to_fault_ms, Some(180));
+    }
+
+    #[test]
+    fn strip_ansi_removes_sgr_sequences() {
+        assert_eq!(
+            strip_ansi("the title called _exit \x1b[3mcode\x1b[0m=-1"),
+            "the title called _exit code=-1"
+        );
+    }
+}

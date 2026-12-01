@@ -54,6 +54,11 @@ local LEDGER = "perf-loop:ledger:v1"
 local BUDGET = "perf-loop:budget:v1"
 local NAGS = "perf-loop:nags:v1"
 local CTX = "perf-loop:context:v1"
+local DYNAMIC_CANDIDATES = "perf-loop:candidates:v1"
+local HINT_OVERRIDES = "perf-loop:hints:v1"
+local CHECKPOINT = "perf-loop:checkpoint:v1"
+local AUTO_CONTINUE_CACHE = "perf-loop:auto-continue:v1"
+local BOOT_SLOT = "perf-loop:boot-slot:v1"
 -- One restart per threshold crossed. The successor inherits plugin state, so
 -- without this mark the first turn after a restart would read the old count
 -- again and mint a second session that minted a third.
@@ -88,8 +93,8 @@ local CANDIDATES = {
         id = "boot",
         area = "bringup",
         claim = "The title stops at a breakpoint after xgameruntime, and sometimes hangs instead",
-        bench = "./target/debug/victory-soak --scenario <file> --trials 40 --stall 2 --for 15 -- <victory> run <exe> --execute --unimplemented trap",
-        metric = "faulted vs stalled, per 40 trials",
+        bench = "./target/debug/victory-soak --repeat 8 --parallel 8 --stall 2 --for 15 --no-cpu --vram 1024 -- ./target/debug/victory run <exe> --execute --unimplemented trap",
+        metric = "faulted vs stalled, per 8 runs",
         -- `--scenario --trials` runs the pool in parallel; `--repeat` runs one at a
         -- time. Measured 30 runs of the same title: 1909 ms search versus 3017 ms
         -- repeat, 1.58x. Use `--repeat` only when you want its per-run summary of
@@ -198,7 +203,7 @@ local CANDIDATES = {
         id = "heap-suballoc",
         area = "gpu",
         claim = "A title's small allocations still cost a driver call each",
-        bench = "nix develop --impure --command cargo test -p victory-vulkan -- heap_tests --nocapture",
+        bench = "nix develop --impure --command cargo nextest run -p victory-vulkan -E 'test(heap_tests)'",
         metric = "reservations/heap",
         hint = "`Heap::reserve` is in place; the command layer must record with the offset rather than allocate its own VkDeviceMemory.",
     },
@@ -206,7 +211,7 @@ local CANDIDATES = {
         id = "xmem-reuse",
         area = "memory",
         claim = "Every console allocation is kept to the end of the process",
-        bench = "nix develop --impure --command cargo test -p victory-hle -- xmem --nocapture",
+        bench = "nix develop --impure --command cargo nextest run -p victory-hle -E 'test(xmem)'",
         metric = "MiB held at end of run",
         hint = "The portable `XMemFree` keeps its blocks because a bare pointer's layout is not recoverable. A header word before each block would make free exact — measure whether the hold matters first.",
     },
@@ -226,8 +231,51 @@ local function ledger()
     return s, entries
 end
 
-local function find_candidate(id)
+-- Merges static CANDIDATES with dynamic candidates and hint overrides stored in plugin state.
+local function all_candidates()
+    local s = state:for_plugin()
+    local overrides = s:get(HINT_OVERRIDES) or {}
+    local dyn = s:get(DYNAMIC_CANDIDATES) or {}
+    local out = {}
+    local seen = {}
     for _, c in ipairs(CANDIDATES) do
+        local copy = {
+            id = c.id,
+            area = c.area,
+            claim = c.claim,
+            bench = c.bench,
+            metric = c.metric,
+            settled = c.settled,
+            hint = overrides[c.id] or c.hint,
+        }
+        out[#out + 1] = copy
+        seen[c.id] = #out
+    end
+    for _, c in ipairs(dyn) do
+        if type(c) == "table" and type(c.id) == "string" then
+            local copy = {
+                id = c.id,
+                area = c.area or "dynamic",
+                claim = c.claim or "",
+                bench = c.bench or "",
+                metric = c.metric or "",
+                settled = c.settled,
+                hint = overrides[c.id] or c.hint or "",
+                dynamic = true,
+            }
+            if seen[c.id] ~= nil then
+                out[seen[c.id]] = copy
+            else
+                out[#out + 1] = copy
+                seen[c.id] = #out
+            end
+        end
+    end
+    return out
+end
+
+local function find_candidate(id)
+    for _, c in ipairs(all_candidates()) do
         if c.id == id then
             return c
         end
@@ -306,9 +354,9 @@ end
 -- failure made `probe_machine` cache a four-thread box forever.
 local function title_path()
     local s = state:for_plugin()
-    local cached, resolved = s:get(TITLE_PATH)
-    if cached ~= nil and resolved == true then
-        return cached
+    local cached = s:get(TITLE_PATH)
+    if type(cached) == "table" and cached.resolved == true and type(cached.path) == "string" then
+        return cached.path
     end
     local path, absolute = TITLE, false
     local config = run_child(VICTORY, { "config" }, 30000)
@@ -321,7 +369,7 @@ local function title_path()
             end
         end
     end
-    s:set(TITLE_PATH, { path, resolved = absolute })
+    s:set(TITLE_PATH, { path = path, resolved = absolute })
     return path
 end
 
@@ -692,22 +740,81 @@ local summarise
 
 -- The successor's first message, written for a session that has read nothing.
 local function brief_for(entries)
+    local s = state:for_plugin()
     local proven, rejected, _, best = summarise(entries)
     local cap = capacity()
+    local cands = all_candidates()
     local lines = {
         "Continue the perf loop in this repository (VIctory-NVIDIA). Read docs for the rules; do not re-measure what is below.",
         "",
         string.format("The ledger holds %d records: %d proven, %d rejected. It lives in the perf-loop plugin's own state, so it is here with you already.", #entries, proven, rejected),
     }
-    for _, c in ipairs(CANDIDATES) do
+    for _, c in ipairs(cands) do
         local b = best[c.id]
         if b ~= nil then
             lines[#lines + 1] = string.format("- proven %s: %s %s (command: %s)", c.id, tostring(b.after), b.unit, tostring(b.command))
         end
     end
-    -- Settled candidates are skipped here too: a successor told to measure a
-    -- premise this session already disproved would spend its first turn
-    -- re-establishing a negative result.
+
+    -- Include recent bring-up milestones and rejected hypotheses so the successor
+    -- does not repeat dead ends or lose track of where bring-up stopped.
+    local milestones, rejections, examined = {}, {}, {}
+    for _, e in ipairs(entries) do
+        if e.verdict == "milestone" then
+            milestones[#milestones + 1] = e
+        elseif e.verdict == "rejected" then
+            rejections[#rejections + 1] = e
+        elseif e.verdict == "examined" then
+            examined[#examined + 1] = e
+        end
+    end
+    if #milestones > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "Recent bring-up milestones:"
+        local start = math.max(1, #milestones - 4)
+        for i = start, #milestones do
+            local m = milestones[i]
+            lines[#lines + 1] = string.format(
+                "- [%s] %s (hle_calls=%s, elapsed_ms=%s): %s",
+                tostring(m.candidate), tostring(m.fault_site or "?"),
+                tostring(m.hle_calls or "?"), tostring(m.elapsed_ms or "?"),
+                tostring(m.note or "")
+            )
+        end
+    end
+    if #rejections > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "Recent rejected attempts (do not repeat unchanged):"
+        local start = math.max(1, #rejections - 5)
+        for i = start, #rejections do
+            local r = rejections[i]
+            lines[#lines + 1] = string.format(
+                "- %s (%s -> %s %s): %s",
+                tostring(r.candidate), tostring(r.before), tostring(r.after),
+                tostring(r.unit or ""), tostring(r.hypothesis or "")
+            )
+        end
+    end
+    if #examined > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "Settled / disproven premises:"
+        for _, ex in ipairs(examined) do
+            lines[#lines + 1] = string.format("- %s: %s", tostring(ex.candidate), tostring(ex.finding or ""))
+        end
+    end
+
+    local cp = s:get(CHECKPOINT)
+    if type(cp) == "table" then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "Active working checkpoint:"
+        if cp.fault then lines[#lines + 1] = "- active fault: " .. tostring(cp.fault) end
+        if cp.next_hypothesis then lines[#lines + 1] = "- next hypothesis: " .. tostring(cp.next_hypothesis) end
+        if cp.watch then lines[#lines + 1] = "- watch: " .. tostring(cp.watch) end
+        if cp.files then lines[#lines + 1] = "- files: " .. tostring(cp.files) end
+        if cp.ruled_out then lines[#lines + 1] = "- ruled out: " .. tostring(cp.ruled_out) end
+        if cp.last_boot then lines[#lines + 1] = "- last boot: " .. tostring(cp.last_boot) end
+    end
+
     local settled = {}
     for _, e in ipairs(entries) do
         if e.verdict == "examined" then
@@ -715,7 +822,7 @@ local function brief_for(entries)
         end
     end
     local nextc = nil
-    for _, c in ipairs(CANDIDATES) do
+    for _, c in ipairs(cands) do
         if best[c.id] == nil and not settled[c.id] and not c.settled then
             nextc = c
             break
@@ -726,18 +833,16 @@ local function brief_for(entries)
         lines[#lines + 1] = string.format("Next unproven candidate: %s -- %s. Measure with: %s", nextc.id, nextc.claim, nextc.bench)
         lines[#lines + 1] = "Hint: " .. nextc.hint
     else
-        lines[#lines + 1] = "Every candidate has a proven number: re-measure the worst one, or add a candidate from a profile."
+        lines[#lines + 1] = "Every candidate has a proven number: re-measure the worst one, or add a candidate with perf-loop.add_candidate."
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = table.concat({
         string.format(
-            "This box runs %d worker(s) at once, bound by %s: perf-loop.fan takes one brief per worker and spawns "
-                .. "the wave, await included. A job of 3 or more independent pieces is worth that; below three, "
-                .. "doing it here is faster. Refresh with perf-loop.machine { refresh = true } after a build.",
+            "This box allows %d concurrent subagent(s), bound by %s (spawn directly when a job has 3+ independent pieces; below 3, do it here).",
             cap.workers, cap.bound_by
         ),
-        "Do not stop after one number: perf-loop.next names the next measurement, perf-loop.record proves it,",
-        "and perf-loop.nag says what is left. A number a worker reports is a claim until perf-loop.record sees it.",
+        "Do not stop after one number: perf-loop.next names the next measurement, perf-loop.boot runs bring-up with baseline diff + auto-disasm,",
+        "perf-loop.measure runs repeated samples with median+spread, perf-loop.record proves it, and perf-loop.checkpoint saves active context.",
         "Watch perf-loop.context: at its `at` threshold, write the brief and call perf-loop.restart.",
     }, " ")
     return table.concat(lines, "\n")
@@ -805,94 +910,22 @@ end
 -- The only exit is the operator's: `/stop`. Nothing here can be talked out of
 -- running by the agent, and nothing here spends the run's budget on nags that
 -- do not name a command.
-local function nag()
-    local s, entries = ledger()
-    local proven, rejected, _, best = summarise(entries)
-    local nags = (s:get(NAGS) or 0) + 1
-    s:set(NAGS, nags)
-    local lines = {}
-    if #entries == 0 then
-        lines[#lines + 1] = "No measurement has been recorded yet: the ledger is empty, and an empty ledger means nothing was proven."
-    else
-        lines[#lines + 1] = string.format(
-            "The ledger holds %d proven and %d rejected of %d recorded. That is progress only if the next candidate moves.",
-            proven, rejected, #entries
-        )
-    end
-    -- A settled candidate is not "unproven": its premise was examined and the
-    -- answer was that there is nothing to measure. Naming it every turn is how a
-    -- session re-tests what it already disproved.
-    local settled = {}
-    for _, e in ipairs(entries) do
-        if e.verdict == "examined" then
-            settled[e.candidate] = true
+-- Cached `agent.auto_continue` probe (read once per 10 minutes instead of
+-- spawning `printenv` + `cat` on every single model turn).
+local function auto_continue_value()
+    local s = state:for_plugin()
+    local cached = s:get(AUTO_CONTINUE_CACHE)
+    if type(cached) == "table" and type(cached.at) == "number" then
+        local age = os.time() - cached.at
+        if age >= 0 and age < 600 then
+            return cached.value
         end
     end
-    local named = false
-    for _, c in ipairs(CANDIDATES) do
-        if best[c.id] == nil and not settled[c.id] and not c.settled then
-            lines[#lines + 1] = string.format("Unproven: %s — %s. Measure with: %s", c.id, c.claim, c.bench)
-            named = true
-            break
-        end
-    end
-    if not named then
-        lines[#lines + 1] = "Every candidate has a proven number: re-measure the slowest one, or add a candidate from a profile."
-    end
-    local ctx = context()
-    if ctx.restart then
-        lines[#lines + 1] = string.format(
-            "Context: %s of %s tokens, past the restart threshold of %d. Write the brief and spend it now: "
-                .. "perf-loop.context gives the brief, perf-loop.restart hands it to a successor that carries this loop on. "
-                .. "A session that compacts down to fit loses the measurements it is made of.",
-            tostring(ctx.used), tostring(ctx.window), ctx.at
-        )
-    else
-        local s = state:for_plugin()
-        local marks = s:get("perf-loop:restarts:v1") or {}
-        local last = marks[#marks]
-        if last ~= nil then
-            lines[#lines + 1] = string.format(
-                "This session is the successor: it took over from %s at sequence %s, and the ledger came with it. "
-                    .. "Nothing above has to be done again.",
-                tostring(last.session), tostring(last.brief_seq)
-            )
-        end
-        local cap = capacity()
-        lines[#lines + 1] = string.format(
-            "Context: %s of %s tokens; the restart is owed at %d. A job of 3 or more independent pieces goes to "
-                .. "subagents (perf-loop.plan says whether); below that, doing it here is faster. This box runs %d "
-                .. "worker(s) at once, bound by %s -- perf-loop.fan spawns a wave for you and perf-loop.machine explains "
-                .. "the number. %s",
-            ctx.used ~= nil and tostring(ctx.used) or "unmeasured", tostring(ctx.window), ctx.at,
-            cap.workers, cap.bound_by, rate_sentence()
-        )
-    end
-    -- The continuation lever, read from the running configuration rather than
-    -- assumed. A session that recorded a number and simply ended was never being
-    -- continued: `auto_continue` was at its default because no `[agent]` section
-    -- existed anywhere, and no hook can continue a turn on its own. Printing the
-    -- value here is what turns "the plugin is loaded" into "the loop is armed".
-    -- Read through a child process, not a file call: a plugin sandbox has no
-    -- filesystem of its own (`out_tail`'s comment says why), and `process_spawn` is
-    -- already granted for the harness. There is no `config` namespace to ask, so the
-    -- file is the only honest source. A missing file prints nothing, which is the
-    -- "not set" answer rather than an error.
-    -- `grep`, not `/bin/sh -c`: `check.run` refuses a shell with an inline command
-    -- string (it is not a check), so the shell form failed every time and reported
-    -- "unreadable". A real program with argv is what the harness accepts, and one
-    -- file at a time keeps a missing file a plain "no answer" rather than a failure.
-    -- `$HOME` from `printenv`, not `os.getenv`: the sandbox has no `os.getenv`
-    -- (`attempt to call a nil value` at the first call), and every other probe in
-    -- this file asks a real binary for the same reason.
     local home = ""
     local env = run_child("printenv", { "HOME" }, 5000)
     if env ~= nil then
         home = (out_tail(env) or ""):gsub("%s+", "")
     end
-    -- `cat`, then match here. `check.run` refuses `grep` and `/bin/sh -c` (both
-    -- reimplement a native capability), so a search tool is not available to a
-    -- plugin; a program that prints the file and a pattern in Luau is.
     local lever = nil
     for _, file in ipairs({ home .. "/.config/renai/config.toml", "/etc/renai/config.toml" }) do
         if home ~= "" or file:sub(1, 1) == "/" then
@@ -909,21 +942,100 @@ local function nag()
     if lever == nil then
         lever = "0 (not set in any config file)"
     end
+    s:set(AUTO_CONTINUE_CACHE, { value = lever, at = os.time() })
+    return lever
+end
+
+-- Compact 2-3 line status injected by `before_model` to avoid wasting
+-- hundreds of context tokens and child spawns on every LLM turn.
+local function compact_status()
+    local _, entries = ledger()
+    local proven, rejected, _, best = summarise(entries)
+    local settled = {}
+    for _, e in ipairs(entries) do
+        if e.verdict == "examined" then
+            settled[e.candidate] = true
+        end
+    end
+    local next_id = "none (add with perf-loop.add_candidate)"
+    for _, c in ipairs(all_candidates()) do
+        if best[c.id] == nil and not settled[c.id] and not c.settled then
+            next_id = c.id
+            break
+        end
+    end
+    local ctx = context()
+    local lines = {
+        string.format(
+            "ledger %d (%d proven, %d rejected) | next: %s | ctx: %s/%s (restart at %d)",
+            #entries, proven, rejected, next_id,
+            ctx.used ~= nil and tostring(ctx.used) or "?", tostring(ctx.window), ctx.at
+        ),
+    }
+    if ctx.restart then
+        lines[#lines + 1] = "RESTART OWED NOW: call perf-loop.context then perf-loop.restart."
+    end
+    local lever = auto_continue_value()
+    if tonumber(lever) == nil or tonumber(lever) <= 0 then
+        lines[#lines + 1] = "WARNING: agent.auto_continue = " .. lever .. " (turns will not auto-continue)."
+    end
+    return table.concat(lines, "\n")
+end
+
+local function nag()
+    local s, entries = ledger()
+    local proven, rejected, _, best = summarise(entries)
+    local nags = (s:get(NAGS) or 0) + 1
+    s:set(NAGS, nags)
+    local lines = {}
+    if #entries == 0 then
+        lines[#lines + 1] = "No measurement has been recorded yet: the ledger is empty, and an empty ledger means nothing was proven."
+    else
+        lines[#lines + 1] = string.format(
+            "The ledger holds %d proven and %d rejected of %d recorded. That is progress only if the next candidate moves.",
+            proven, rejected, #entries
+        )
+    end
+    local settled = {}
+    for _, e in ipairs(entries) do
+        if e.verdict == "examined" then
+            settled[e.candidate] = true
+        end
+    end
+    local named = false
+    for _, c in ipairs(all_candidates()) do
+        if best[c.id] == nil and not settled[c.id] and not c.settled then
+            lines[#lines + 1] = string.format("Unproven: %s — %s. Measure with: %s", c.id, c.claim, c.bench)
+            named = true
+            break
+        end
+    end
+    if not named then
+        lines[#lines + 1] = "Every candidate has a proven number: re-measure the slowest one, or add a candidate with perf-loop.add_candidate."
+    end
+    local ctx = context()
+    if ctx.restart then
+        lines[#lines + 1] = string.format(
+            "Context: %s of %s tokens, past the restart threshold of %d. Call perf-loop.context then perf-loop.restart.",
+            tostring(ctx.used), tostring(ctx.window), ctx.at
+        )
+    else
+        local cap = capacity()
+        lines[#lines + 1] = string.format(
+            "Context: %s/%s tokens (restart at %d). Box allows %d concurrent subagent(s) (bound by %s). %s",
+            ctx.used ~= nil and tostring(ctx.used) or "unmeasured", tostring(ctx.window), ctx.at,
+            cap.workers, cap.bound_by, rate_sentence()
+        )
+    end
+    local lever = auto_continue_value()
     lines[#lines + 1] = string.format(
         "Continuation: agent.auto_continue = %s. %s",
         lever,
         (tonumber(lever) ~= nil and tonumber(lever) > 0)
             and "The loop will carry itself between turns."
-            or "It is 0 or unset, so NOTHING continues this turn automatically: the nag is logged and the "
-                .. "turn ends anyway. Ask the operator to set [agent] auto_continue = 8 in "
-                .. "~/.config/renai/config.toml and restart renai; do not report the loop as running "
-                .. "until that value is above 0."
+            or "It is 0 or unset, so NOTHING continues this turn automatically. Ask the operator to set [agent] auto_continue = 8 in ~/.config/renai/config.toml."
     )
-    lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate. "
-        .. "The loop ends only when the operator stops it, so stopping is not one of your options — "
-        .. "if you are blocked, say what blocked you and what you will measure next, then measure it. "
-        .. "A blocker that is a fact about the harness is itself a finding: fix it, or name it and move "
-        .. "to the next measurement."
+    lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate."
     return table.concat(lines, "\n"), nags
 end
 
@@ -941,7 +1053,7 @@ return {
                 local _, entries = ledger()
                 local proven, rejected, pending, best = summarise(entries)
                 local rows = {}
-                for _, c in ipairs(CANDIDATES) do
+                for _, c in ipairs(all_candidates()) do
                     local b = best[c.id]
                     rows[#rows + 1] = {
                         candidate = c.id,
@@ -949,10 +1061,10 @@ return {
                         metric = c.metric,
                         best = b and b.after or nil,
                         proven = b ~= nil,
+                        dynamic = c.dynamic or false,
                     }
                 end
                 return {
-                    build = "sync-probe-1",
                     iterations = #entries,
                     proven = proven,
                     rejected = rejected,
@@ -978,7 +1090,7 @@ return {
                         settled[e.candidate] = true
                     end
                 end
-                for _, c in ipairs(CANDIDATES) do
+                for _, c in ipairs(all_candidates()) do
                     if best[c.id] == nil and not settled[c.id] and not c.settled then
                         return {
                             candidate = c.id,
@@ -994,7 +1106,7 @@ return {
                 return {
                     candidate = nil,
                     done = true,
-                    note = "every candidate has a proven number; re-measure the worst one, or add a candidate from a profile",
+                    note = "every candidate has a proven number; re-measure the worst one, or add a candidate with perf-loop.add_candidate",
                 }
             end,
         },
@@ -1030,20 +1142,21 @@ return {
                             .. " after=" .. tostring(args.after),
                     }
                 end
-                if before <= 0 or after <= 0 then
-                    return { recorded = false, refused = "a measurement must be positive; " .. args.unit .. " cannot be zero or negative" }
+                if before < 0 or after < 0 then
+                    return { recorded = false, refused = "a measurement cannot be negative; " .. tostring(args.unit) }
                 end
                 -- A typo in the candidate id is not a measurement: it would sit
                 -- in the ledger under a name no candidate answers to, and the
                 -- loop would keep proposing the candidate it was meant to prove.
                 if find_candidate(args.candidate) == nil then
                     local ids = {}
-                    for _, known in ipairs(CANDIDATES) do
+                    for _, known in ipairs(all_candidates()) do
                         ids[#ids + 1] = known.id
                     end
                     return {
                         recorded = false,
-                        refused = "no candidate named " .. tostring(args.candidate) .. "; known: " .. table.concat(ids, ", "),
+                        refused = "no candidate named " .. tostring(args.candidate) .. "; known: " .. table.concat(ids, ", ")
+                            .. " (or add one with perf-loop.add_candidate)",
                     }
                 end
                 local spread = number(args.spread) or 0
@@ -1079,9 +1192,12 @@ return {
                 local gain
                 local better
                 if direction == "higher" then
-                    gain = (after - before) / before
+                    gain = before > 0 and ((after - before) / before) or (after > 0 and 1.0 or 0.0)
                     better = after > before + spread
                 else
+                    if before <= 0 then
+                        return { recorded = false, refused = "before must be > 0 when direction is lower" }
+                    end
                     gain = (before - after) / before
                     better = after < before - spread
                 end
@@ -1129,7 +1245,6 @@ return {
                 end
                 return {
                     recorded = true,
-                    marker = "v3-build",
                     verdict = verdict,
                     gain = string.format("%.1f%%", gain * 100),
                     iterations = #entries,
@@ -1227,7 +1342,7 @@ return {
             run = function(args)
                 if find_candidate(args.candidate) == nil then
                     local ids = {}
-                    for _, known in ipairs(CANDIDATES) do
+                    for _, known in ipairs(all_candidates()) do
                         ids[#ids + 1] = known.id
                     end
                     return { settled = false, refused = "no candidate named " .. tostring(args.candidate), known = ids }
@@ -1256,12 +1371,358 @@ return {
                 local c = find_candidate(args.id)
                 if c == nil then
                     local ids = {}
-                    for _, known in ipairs(CANDIDATES) do
+                    for _, known in ipairs(all_candidates()) do
                         ids[#ids + 1] = known.id
                     end
                     return { found = false, known = ids }
                 end
                 return { found = true, candidate = c }
+            end,
+        },
+
+        add_candidate = {
+            summary = "Add or update a dynamic candidate in plugin state without editing init.luau",
+            parameters = {
+                type = "object",
+                properties = {
+                    id = { type = "string", description = "short kebab-case id" },
+                    area = { type = "string", description = "subsystem area (bringup, gpu, shader, memory, harness, etc.)" },
+                    claim = { type = "string", description = "what is suspected or being measured" },
+                    bench = { type = "string", description = "exact command that measures it" },
+                    metric = { type = "string", description = "unit of measurement" },
+                    hint = { type = "string", description = "notes, clues, or measurements so far" },
+                },
+                required = { "id", "claim", "bench", "metric" },
+            },
+            run = function(args)
+                local id = tostring(args.id or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if id == "" then
+                    return { added = false, refused = "id must be non-empty" }
+                end
+                local s = state:for_plugin()
+                local dyn = s:get(DYNAMIC_CANDIDATES) or {}
+                local entry = {
+                    id = id,
+                    area = args.area or "dynamic",
+                    claim = args.claim,
+                    bench = args.bench,
+                    metric = args.metric,
+                    hint = args.hint or "",
+                    added_at = time.iso8601(),
+                }
+                local replaced = false
+                for i, existing in ipairs(dyn) do
+                    if type(existing) == "table" and existing.id == id then
+                        dyn[i] = entry
+                        replaced = true
+                        break
+                    end
+                end
+                if not replaced then
+                    dyn[#dyn + 1] = entry
+                end
+                s:set(DYNAMIC_CANDIDATES, dyn)
+                return { added = true, replaced = replaced, candidate = entry, total_dynamic = #dyn }
+            end,
+        },
+
+        update_hint = {
+            summary = "Update a candidate's hint in plugin state as new evidence arrives",
+            parameters = {
+                type = "object",
+                properties = {
+                    id = { type = "string" },
+                    hint = { type = "string" },
+                },
+                required = { "id", "hint" },
+            },
+            run = function(args)
+                if find_candidate(args.id) == nil then
+                    return { updated = false, refused = "no candidate named " .. tostring(args.id) }
+                end
+                local s = state:for_plugin()
+                local overrides = s:get(HINT_OVERRIDES) or {}
+                overrides[args.id] = args.hint
+                s:set(HINT_OVERRIDES, overrides)
+                return { updated = true, id = args.id, hint = args.hint }
+            end,
+        },
+
+        milestone = {
+            summary = "Record a qualitative bring-up progression milestone (e.g. fault moved to a later RVA or more HLE calls reached)",
+            parameters = {
+                type = "object",
+                properties = {
+                    candidate = { type = "string", description = "candidate id (usually `boot`)" },
+                    fault_site = { type = "string", description = "new fault site, import name, or state reached" },
+                    hle_calls = { type = "integer", description = "traced HLE calls reached before stopping" },
+                    elapsed_ms = { type = "number", description = "ms elapsed before stopping" },
+                    note = { type = "string", description = "what changed and why this is forward progress" },
+                    command = { type = "string", description = "command that verified it" },
+                },
+                required = { "candidate", "fault_site", "note" },
+            },
+            run = function(args)
+                if find_candidate(args.candidate) == nil then
+                    return { recorded = false, refused = "no candidate named " .. tostring(args.candidate) }
+                end
+                local s, entries = ledger()
+                entries[#entries + 1] = {
+                    seq = #entries + 1,
+                    candidate = args.candidate,
+                    verdict = "milestone",
+                    fault_site = args.fault_site,
+                    hle_calls = number(args.hle_calls),
+                    elapsed_ms = number(args.elapsed_ms),
+                    note = args.note,
+                    command = args.command,
+                    at = time.iso8601(),
+                }
+                s:set(LEDGER, entries)
+                return { recorded = true, seq = #entries, verdict = "milestone", candidate = args.candidate, fault_site = args.fault_site }
+            end,
+        },
+
+        checkpoint = {
+            summary = "Save or read active working state so 360k-token handovers lose zero context",
+            parameters = {
+                type = "object",
+                properties = {
+                    fault = { type = "string", description = "current active fault site or blocker" },
+                    next_hypothesis = { type = "string", description = "the next thing to test" },
+                    ruled_out = { type = "string", description = "hypotheses already disproved" },
+                    watch = { type = "string", description = "active --watch address or +RVA" },
+                    files = { type = "string", description = "key files currently under investigation/edit" },
+                    clear = { type = "boolean", description = "clear the checkpoint" },
+                },
+            },
+            run = function(args)
+                local s = state:for_plugin()
+                if args.clear == true then
+                    s:set(CHECKPOINT, nil)
+                    return { cleared = true }
+                end
+                local cp = s:get(CHECKPOINT)
+                if type(cp) ~= "table" then
+                    cp = {}
+                end
+                local updated = false
+                for _, field in ipairs({ "fault", "next_hypothesis", "ruled_out", "watch", "files" }) do
+                    if args[field] ~= nil then
+                        cp[field] = args[field]
+                        updated = true
+                    end
+                end
+                if updated then
+                    cp.updated_at = time.iso8601()
+                    s:set(CHECKPOINT, cp)
+                end
+                return { checkpoint = cp, updated = updated }
+            end,
+        },
+
+        measure = {
+            summary = "Run a command N times (with optional warmup), extract a numeric metric, compute median + MAD spread, and check gate",
+            parameters = {
+                type = "object",
+                properties = {
+                    candidate = { type = "string", description = "candidate id to gate against" },
+                    command = { type = "string", description = "executable path" },
+                    args = { type = "array", items = { type = "string" }, description = "argv list" },
+                    pattern = { type = "string", description = "Lua pattern with one numeric capture (default matches `p50 ([%d%.]+)` or `ran%s+([%d%.]+)s`)" },
+                    samples = { type = "integer", minimum = 1, maximum = 25, description = "measured runs (default 5)" },
+                    warmup = { type = "integer", minimum = 0, maximum = 5, description = "unmeasured warmup runs (default 1)" },
+                    direction = { type = "string", description = "`lower` (default) or `higher`" },
+                    timeout_ms = { type = "integer", minimum = 1000, description = "per-run timeout ms (default 60000)" },
+                },
+                required = { "command" },
+            },
+            run = function(args)
+                local samples = math.max(1, math.min(25, math.floor(number(args.samples) or 5)))
+                local warmup = math.max(0, math.min(5, math.floor(number(args.warmup) or 1)))
+                local timeout = math.floor(number(args.timeout_ms) or 60000)
+                local argv = type(args.args) == "table" and args.args or {}
+                local pattern = args.pattern
+
+                local function extract(text)
+                    if type(pattern) == "string" and pattern ~= "" then
+                        return number(text:match(pattern))
+                    end
+                    return number(text:match("p50%s+([%d%.]+)"))
+                        or number(text:match("([%d%.]+)%s+ms each"))
+                        or number(text:match("ran%s+([%d%.]+)s"))
+                end
+
+                for _ = 1, warmup do
+                    local r, why = run_child(args.command, argv, timeout)
+                    if r == nil then
+                        return { measured = false, refused = why }
+                    end
+                end
+
+                local vals = {}
+                local raw_last = ""
+                for _ = 1, samples do
+                    local r, why = run_child(args.command, argv, timeout)
+                    if r == nil then
+                        return { measured = false, refused = why }
+                    end
+                    raw_last = out_tail(r)
+                    local v = extract(raw_last)
+                    if v ~= nil then
+                        vals[#vals + 1] = v
+                    end
+                end
+                if #vals == 0 then
+                    return {
+                        measured = false,
+                        refused = "could not extract a numeric metric from output",
+                        tail = raw_last:sub(-800),
+                    }
+                end
+
+                table.sort(vals)
+                local median = vals[math.ceil(#vals / 2)]
+                local devs = {}
+                for i, v in ipairs(vals) do
+                    devs[i] = math.abs(v - median)
+                end
+                table.sort(devs)
+                local mad = devs[math.ceil(#devs / 2)]
+                local min_v, max_v = vals[1], vals[#vals]
+
+                local gate_res = nil
+                if type(args.candidate) == "string" and args.candidate ~= "" then
+                    local _, entries = ledger()
+                    local _, _, _, best = summarise(entries)
+                    local b = best[args.candidate]
+                    if b == nil then
+                        gate_res = { promote = true, reason = "no baseline yet" }
+                    else
+                        local dir = args.direction or b.direction or "lower"
+                        local beats = dir == "higher" and (median > b.after + mad) or (median < b.after - mad)
+                        gate_res = {
+                            promote = beats,
+                            baseline = b.after,
+                            unit = b.unit,
+                            reason = beats and "beats best outside MAD spread" or "inside spread or worse than best",
+                        }
+                    end
+                end
+
+                return {
+                    measured = true,
+                    samples = #vals,
+                    values = vals,
+                    median = median,
+                    spread_mad = mad,
+                    min = min_v,
+                    max = max_v,
+                    gate = gate_res,
+                }
+            end,
+        },
+
+        ab = {
+            summary = "Interleaved A/B benchmark (A, B, A, B, ...) to cancel thermal/load drift and compute paired deltas + win rate",
+            parameters = {
+                type = "object",
+                properties = {
+                    candidate = { type = "string", description = "optional candidate id to gate B against" },
+                    a_command = { type = "string", description = "baseline executable" },
+                    a_args = { type = "array", items = { type = "string" } },
+                    b_command = { type = "string", description = "candidate executable (defaults to a_command)" },
+                    b_args = { type = "array", items = { type = "string" } },
+                    pattern = { type = "string", description = "Lua pattern with one numeric capture" },
+                    pairs = { type = "integer", minimum = 2, maximum = 25, description = "interleaved A/B pairs (default 7)" },
+                    warmup = { type = "integer", minimum = 0, maximum = 5, description = "warmup pairs (default 1)" },
+                    direction = { type = "string", description = "`lower` (default) or `higher`" },
+                    timeout_ms = { type = "integer", minimum = 1000, description = "per-run timeout ms (default 60000)" },
+                },
+                required = { "a_command" },
+            },
+            run = function(args)
+                local pairs_n = math.max(2, math.min(25, math.floor(number(args.pairs) or 7)))
+                local warmup = math.max(0, math.min(5, math.floor(number(args.warmup) or 1)))
+                local timeout = math.floor(number(args.timeout_ms) or 60000)
+                local a_cmd = args.a_command
+                local b_cmd = args.b_command or a_cmd
+                local a_argv = type(args.a_args) == "table" and args.a_args or {}
+                local b_argv = type(args.b_args) == "table" and args.b_args or a_argv
+                local dir = args.direction or "lower"
+                local pattern = args.pattern
+
+                local function extract(text)
+                    if type(pattern) == "string" and pattern ~= "" then
+                        return number(text:match(pattern))
+                    end
+                    return number(text:match("p50%s+([%d%.]+)"))
+                        or number(text:match("([%d%.]+)%s+ms each"))
+                        or number(text:match("ran%s+([%d%.]+)s"))
+                end
+
+                local function med(list)
+                    local copy = {}
+                    for i, v in ipairs(list) do copy[i] = v end
+                    table.sort(copy)
+                    return copy[math.ceil(#copy / 2)]
+                end
+
+                for _ = 1, warmup do
+                    run_child(a_cmd, a_argv, timeout)
+                    run_child(b_cmd, b_argv, timeout)
+                end
+
+                local a_vals, b_vals, deltas = {}, {}, {}
+                local wins = 0
+                for p = 1, pairs_n do
+                    -- Alternate A/B vs B/A order on odd/even pairs to eliminate order bias.
+                    local ra, rb
+                    if p % 2 == 1 then
+                        ra = run_child(a_cmd, a_argv, timeout)
+                        rb = run_child(b_cmd, b_argv, timeout)
+                    else
+                        rb = run_child(b_cmd, b_argv, timeout)
+                        ra = run_child(a_cmd, a_argv, timeout)
+                    end
+                    local va = ra and extract(out_tail(ra)) or nil
+                    local vb = rb and extract(out_tail(rb)) or nil
+                    if va ~= nil and vb ~= nil then
+                        a_vals[#a_vals + 1] = va
+                        b_vals[#b_vals + 1] = vb
+                        local d = vb - va
+                        deltas[#deltas + 1] = d
+                        if (dir == "lower" and vb < va) or (dir == "higher" and vb > va) then
+                            wins = wins + 1
+                        end
+                    end
+                end
+                if #deltas == 0 then
+                    return { measured = false, refused = "no complete A/B pairs extracted a numeric metric" }
+                end
+
+                local med_a = med(a_vals)
+                local med_b = med(b_vals)
+                local med_delta = med(deltas)
+                local devs = {}
+                for i, d in ipairs(deltas) do devs[i] = math.abs(d - med_delta) end
+                local delta_mad = med(devs)
+                local improved = (dir == "lower" and med_delta < -delta_mad)
+                    or (dir == "higher" and med_delta > delta_mad)
+
+                return {
+                    measured = true,
+                    pairs = #deltas,
+                    direction = dir,
+                    median_a = med_a,
+                    median_b = med_b,
+                    median_paired_delta = med_delta,
+                    delta_spread_mad = delta_mad,
+                    wins = string.format("%d of %d pairs improved", wins, #deltas),
+                    clear_win = improved,
+                    a_values = a_vals,
+                    b_values = b_vals,
+                }
             end,
         },
 
@@ -1547,38 +2008,145 @@ return {
 
         -- The harness, as tools: a boot and a soak search, through one binary.
         boot = {
-            summary = "Run the title headless and answer where it stopped: the fault, the missing import, or its first output",
+            summary = "Run the title headless via victory-soak with optional repeat/parallel, trace_calls, watch, auto-baseline diff, and auto-disasm on guest faults",
             parameters = {
                 type = "object",
                 properties = {
                     mode = { type = "string", description = "`trap` names the first unimplemented import; `zero` lets it run" },
-                    seconds = { type = "integer", minimum = 1, maximum = 300 },
-                    stall = { type = "integer", minimum = 1, description = "seconds with no output before the boot counts as hung (default 3)" },
+                    seconds = { type = "number", minimum = 0.25, maximum = 300, description = "max duration per run (default 20)" },
+                    stall = { type = "number", minimum = 0.2, description = "seconds with no output before hung (default 3)" },
+                    repeat_count = { type = "integer", minimum = 1, maximum = 64, description = "runs in a batch (default 1; pass 8 for bring-up flake/fault rates)" },
+                    parallel = { type = "integer", minimum = 1, maximum = 32, description = "concurrent runs when repeat_count > 1 (default min(repeat_count, 8))" },
+                    trace_calls = { type = "boolean", description = "set VICTORY_TRACE_CALLS=1 for HLE call trace & common_calls" },
+                    watch = { type = "string", description = "address or +RVA (comma-separated) passed to --watch" },
+                    patch = { type = "string", description = "zero-rebuild guest code patch for VICTORY_TITLE_PATCH (`<rva>:<old>:<new>,...`)" },
+                    hle_ret = { type = "string", description = "zero-rebuild HLE return override for VICTORY_HLE_RET (`<Symbol>=<hex>,...`)" },
+                    env = { type = "array", items = { type = "string" }, description = "extra `KEY=VAL` env vars for the child" },
+                    stop_on = { type = "string", description = "stop early with PASSED as soon as output contains this substring" },
+                    fail_fast = { type = "boolean", description = "abort --repeat batch on the first crash or stall" },
+                    baseline = { type = "boolean", description = "compare against the previous boot slot (default true when repeat_count > 1)" },
+                    rebuild = { type = "boolean", description = "run `nix develop --impure --command cargo build -p victory -p victory-harness` first" },
+                    disasm = { type = "boolean", description = "auto-run `victory inspect --disasm <rva>` on guest fault RVAs (default true)" },
                 },
             },
             run = function(args)
+                local stale_warning = nil
+                if args.rebuild == true then
+                    local b, bwhy = run_child("nix", {
+                        "develop", "--impure", "--command",
+                        "cargo", "build", "-p", "victory", "-p", "victory-harness",
+                    }, 300000)
+                    if b == nil then
+                        return { ran = "not run", stopped_at = "build failed to spawn: " .. tostring(bwhy) }
+                    end
+                    if b.status ~= "ok" and b.exit_code ~= 0 then
+                        return { ran = "build_failed", stopped_at = "cargo build failed", report = out_tail(b) }
+                    end
+                else
+                    -- Detect stale binary vs modified Rust files so an agent never measures an old build.
+                    local bin_stat = run_child("stat", { "-c", "%Y", VICTORY }, 5000)
+                    local bin_mtime = bin_stat and tonumber((out_tail(bin_stat):gsub("%s+", ""))) or nil
+                    if bin_mtime ~= nil then
+                        local diff = run_child("git", { "diff", "--name-only", "HEAD", "--", "crates", "apps" }, 5000)
+                        if diff ~= nil then
+                            for file in out_tail(diff):gmatch("[^\n]+") do
+                                if file:sub(-3) == ".rs" then
+                                    local fs = run_child("stat", { "-c", "%Y", file }, 5000)
+                                    local fm = fs and tonumber((out_tail(fs):gsub("%s+", ""))) or nil
+                                    if fm ~= nil and fm > bin_mtime then
+                                        stale_warning = file .. " is newer than " .. VICTORY .. " (pass rebuild = true)"
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
                 local mode = args.mode or "trap"
-                local seconds = args.seconds or 30
+                local seconds = number(args.seconds) or 20
+                local stall = number(args.stall) or 3
+                local rep = math.max(1, math.floor(number(args.repeat_count) or 1))
+                local par = math.max(1, math.floor(number(args.parallel) or math.min(rep, 8)))
                 local title = title_path()
-                local result, why = run_child(SOAK, {
+
+                -- Alternate between two boot output slots (`a` and `b`) so every run
+                -- automatically has the previous run available as `--baseline`.
+                local s = state:for_plugin()
+                local prev_slot = s:get(BOOT_SLOT)
+                local curr_slot = (prev_slot == "a") and "b" or "a"
+                local out_dir = "target/loop/boot-" .. curr_slot
+                local prev_dir = prev_slot ~= nil and ("target/loop/boot-" .. prev_slot) or nil
+                s:set(BOOT_SLOT, curr_slot)
+
+                local argv = {
                     "--for", tostring(seconds),
-                    -- Not `seconds - 5`: the boot's stop is either ~0.2 s or never,
-                    -- so a 25 s window only makes a hung boot take 25 s to say so.
-                    -- 3 s is past any boot that is working.
-                    "--stall", tostring(args.stall or 3),
-                    "--out", "target/loop/boot",
+                    "--stall", tostring(stall),
+                    "--out", out_dir,
                     "--no-cpu",
                     "--vram", "1024",
-                    "--",
-                    VICTORY, "run", title, "--execute", "--unimplemented", mode,
-                }, (seconds + 30) * 1000)
+                }
+                if rep > 1 then
+                    argv[#argv + 1] = "--repeat"
+                    argv[#argv + 1] = tostring(rep)
+                    argv[#argv + 1] = "--parallel"
+                    argv[#argv + 1] = tostring(par)
+                    if args.baseline ~= false and prev_dir ~= nil then
+                        argv[#argv + 1] = "--baseline"
+                        argv[#argv + 1] = prev_dir
+                    end
+                end
+                if type(args.watch) == "string" and args.watch ~= "" then
+                    argv[#argv + 1] = "--watch"
+                    argv[#argv + 1] = args.watch
+                end
+                if type(args.stop_on) == "string" and args.stop_on ~= "" then
+                    argv[#argv + 1] = "--stop-on"
+                    argv[#argv + 1] = args.stop_on
+                end
+                if args.fail_fast == true then
+                    argv[#argv + 1] = "--fail-fast"
+                end
+                argv[#argv + 1] = "--"
+                local env_vars = {}
+                if args.trace_calls == true then
+                    env_vars[#env_vars + 1] = "VICTORY_TRACE_CALLS=1"
+                end
+                if type(args.patch) == "string" and args.patch ~= "" then
+                    env_vars[#env_vars + 1] = "VICTORY_TITLE_PATCH=" .. args.patch
+                end
+                if type(args.hle_ret) == "string" and args.hle_ret ~= "" then
+                    env_vars[#env_vars + 1] = "VICTORY_HLE_RET=" .. args.hle_ret
+                end
+                if type(args.env) == "table" then
+                    for _, kv in ipairs(args.env) do
+                        if type(kv) == "string" and kv:find("=", 1, true) ~= nil then
+                            env_vars[#env_vars + 1] = kv
+                        end
+                    end
+                end
+                if #env_vars > 0 then
+                    argv[#argv + 1] = "env"
+                    for _, kv in ipairs(env_vars) do
+                        argv[#argv + 1] = kv
+                    end
+                end
+                argv[#argv + 1] = VICTORY
+                argv[#argv + 1] = "run"
+                argv[#argv + 1] = title
+                argv[#argv + 1] = "--execute"
+                argv[#argv + 1] = "--unimplemented"
+                argv[#argv + 1] = mode
+
+                local timeout = math.floor((seconds * math.ceil(rep / par) + 45) * 1000)
+                local result, why = run_child(SOAK, argv, timeout)
                 if result == nil then
                     return { ran = "not run", title = title, stopped_at = why, remedy = why }
                 end
-                -- The report is the answer: its `verdict` line and the child's
-                -- last output are what say where the run stopped.
                 local report = out_tail(result)
                 local stopped = nil
+                local fault_rva = nil
+                local diff_lines = {}
                 for line in report:gmatch("[^\n]+") do
                     local unimpl = line:match("unimplemented import ([%w%._%-]+!?[%w_@#$.]*) called")
                     if unimpl ~= nil then
@@ -1589,29 +2157,184 @@ return {
                     if fault ~= nil and stopped == nil then
                         stopped = fault
                     end
+                    if fault_rva == nil then
+                        local rva = line:match("%.exe%+0x([0-9a-fA-F]+)")
+                        if rva ~= nil then
+                            fault_rva = "0x" .. rva
+                        end
+                    end
+                    if line:match("^%s+gone%s+") or line:match("^%s+new%s+") or line:match("^%s+still there%s+") then
+                        diff_lines[#diff_lines + 1] = line:gsub("^%s+", "")
+                    end
                 end
                 local verdict = report:match("verdict%s+([^\n]+)")
-                -- A launcher that refused the command is not the title
-                -- crashing: it says the invocation was wrong, and rerunning it
-                -- unchanged would say the same thing again.
                 if stopped == nil and verdict ~= nil and verdict:find("CRASHED", 1, true) ~= nil then
                     local cause = report:match("Error:%s*([^\n]+)") or report:match("panicked at[^\n]*")
                     stopped = cause and ("the launcher stopped: " .. cause)
                         or "the launcher stopped before the title ran (read the tail below)"
                 end
+
+                -- Auto-disassemble guest fault RVA so the agent gets `.pdata` function
+                -- bounds, bytes, and branch target without spending an extra turn.
+                local disasm_out = nil
+                if args.disasm ~= false and fault_rva ~= nil then
+                    local d = run_child(VICTORY, { "inspect", title, "--disasm", fault_rva }, 15000)
+                    if d ~= nil then
+                        disasm_out = out_tail(d)
+                    end
+                end
+
+                -- Auto-save into working checkpoint for lossless handovers.
+                local cp = s:get(CHECKPOINT)
+                if type(cp) ~= "table" then cp = {} end
+                cp.last_boot = string.format("%s | %s (out=%s)", tostring(verdict or "?"), tostring(stopped or "clean"), out_dir)
+                if stopped ~= nil then cp.fault = stopped end
+                cp.updated_at = time.iso8601()
+                s:set(CHECKPOINT, cp)
+
                 return {
                     ran = result.status,
                     title = title,
+                    out_dir = out_dir,
+                    baseline_dir = (rep > 1 and args.baseline ~= false) and prev_dir or nil,
+                    stale_warning = stale_warning,
                     verdict = verdict,
                     stopped_at = stopped or "no fault: the run ended without an exception",
+                    fault_rva = fault_rva,
+                    disasm = disasm_out,
+                    baseline_diff = #diff_lines > 0 and diff_lines or nil,
                     report = report,
-                    next = "fix that one thing, then `perf-loop.boot` again; each run names exactly one",
+                    next = "fix that one thing, then `perf-loop.boot` again; use `perf-loop.milestone` when the fault advances",
+                }
+            end,
+        },
+
+        probe_ret = {
+            summary = "Sweep VICTORY_HLE_RET=<sym>=<val> over the last non-zero HLE calls (or an explicit list) to find which return value moves the fault site",
+            parameters = {
+                type = "object",
+                properties = {
+                    symbols = { type = "array", items = { type = "string" }, description = "optional list of `dll!symbol` or `symbol` names; omitted, reads the last non-zero calls from the latest boot trace" },
+                    override_value = { type = "string", description = "return value to test (default `0`; e.g. `0` for S_OK, `1` for TRUE)" },
+                    limit = { type = "integer", minimum = 1, maximum = 16, description = "max distinct non-zero symbols to probe (default 8)" },
+                    seconds = { type = "number", minimum = 0.5, maximum = 30, description = "per-probe --for seconds (default 5)" },
+                    stall = { type = "number", minimum = 0.2, maximum = 10, description = "per-probe --stall seconds (default 2)" },
+                    mode = { type = "string", description = "`trap` (default) or `zero`" },
+                },
+            },
+            run = function(args)
+                local title = title_path()
+                local val = tostring(args.override_value or "0")
+                local limit = math.max(1, math.min(16, math.floor(number(args.limit) or 8)))
+                local seconds = number(args.seconds) or 5
+                local stall = number(args.stall) or 2
+                local mode = args.mode or "trap"
+
+                local function extract_fault(text)
+                    for line in text:gmatch("[^\n]+") do
+                        local unimpl = line:match("unimplemented import ([%w%._%-]+!?[%w_@#$.]*) called")
+                        if unimpl ~= nil then return "unimplemented import " .. unimpl end
+                        local fault = line:match("(VIctory: [^\n]+)")
+                        if fault ~= nil then return fault end
+                    end
+                    return text:match("verdict%s+([^\n]+)") or "unknown"
+                end
+
+                local s = state:for_plugin()
+                local cp = s:get(CHECKPOINT)
+                local baseline_fault = type(cp) == "table" and cp.fault or nil
+
+                local targets = {}
+                if type(args.symbols) == "table" and #args.symbols > 0 then
+                    for _, sym in ipairs(args.symbols) do
+                        if type(sym) == "string" and sym ~= "" then
+                            targets[#targets + 1] = sym
+                        end
+                    end
+                else
+                    local slot = s:get(BOOT_SLOT) or "a"
+                    local boot_dir = "target/loop/boot-" .. slot
+                    local ls = run_child("ls", { "-t", boot_dir }, 5000)
+                    local trace_file = nil
+                    if ls ~= nil then
+                        for name in out_tail(ls):gmatch("[^\n]+") do
+                            if name:match("^calls%-.*%.txt$") then
+                                trace_file = boot_dir .. "/" .. name
+                                break
+                            end
+                        end
+                    end
+                    if trace_file == nil then
+                        return { probed = false, refused = "no calls-*.txt found in " .. boot_dir .. "; run perf-loop.boot first or pass `symbols`" }
+                    end
+                    local cat = run_child("cat", { trace_file }, 5000)
+                    if cat == nil then
+                        return { probed = false, refused = "could not read " .. trace_file }
+                    end
+                    local all_lines = {}
+                    for line in out_tail(cat):gmatch("[^\n]+") do
+                        all_lines[#all_lines + 1] = line
+                    end
+                    local seen = {}
+                    for i = #all_lines, 1, -1 do
+                        local sym, ret = all_lines[i]:match("^([^%s]+)%s*%->%s*0x([0-9a-fA-F]+)$")
+                        if sym ~= nil and ret ~= nil and ret ~= "0" and not seen[sym] then
+                            seen[sym] = true
+                            targets[#targets + 1] = sym
+                            if #targets >= limit then
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if #targets == 0 then
+                    return { probed = false, refused = "no non-zero HLE return values found to probe" }
+                end
+
+                local results, moved = {}, {}
+                for idx, sym in ipairs(targets) do
+                    local out_dir = "target/loop/probe-ret-" .. tostring(idx)
+                    local r = run_child(SOAK, {
+                        "--for", tostring(seconds),
+                        "--stall", tostring(stall),
+                        "--out", out_dir,
+                        "--no-cpu",
+                        "--vram", "1024",
+                        "--",
+                        "env", "VICTORY_HLE_RET=" .. sym .. "=" .. val,
+                        VICTORY, "run", title, "--execute", "--unimplemented", mode,
+                    }, math.floor((seconds + 15) * 1000))
+                    local text = r and out_tail(r) or ""
+                    local fault = extract_fault(text)
+                    local verdict = text:match("verdict%s+([^\n]+)") or "unknown"
+                    local did_move = baseline_fault ~= nil and fault ~= baseline_fault
+                    local row = {
+                        symbol = sym,
+                        override = val,
+                        verdict = verdict,
+                        fault = fault,
+                        moved = did_move,
+                    }
+                    results[#results + 1] = row
+                    if did_move then
+                        moved[#moved + 1] = row
+                    end
+                end
+
+                return {
+                    probed = true,
+                    baseline_fault = baseline_fault,
+                    tested = #results,
+                    moved_count = #moved,
+                    moved = moved,
+                    results = results,
                 }
             end,
         },
 
         soak = {
-            summary = "Search mutated recorded sessions for a crash and keep what fails, with the VRAM guard on",
+            summary = "Search mutated recorded sessions for a crash and keep deduplicated findings, with the VRAM guard on",
             parameters = {
                 type = "object",
                 properties = {
@@ -1620,46 +2343,47 @@ return {
                     seed = { type = "integer" },
                     vram = { type = "integer", description = "MiB that must be free before each trial (default 1024)" },
                     slots = { type = "integer", minimum = 1, description = "in-flight trials; omitted, the harness default (1.5x the threads)" },
-                    stall = { type = "integer", minimum = 1, description = "seconds with no output before a trial counts as hung (default 5)" },
+                    stall = { type = "number", minimum = 0.2, description = "seconds with no output before a trial counts as hung (default 5)" },
+                    for_seconds = { type = "number", minimum = 0.5, description = "max seconds per trial (default 60)" },
+                    mode = { type = "string", description = "`zero` (default) or `trap`" },
+                    shrink = { type = "integer", minimum = 0, description = "shrink rounds per unique finding (default 40; 0 skips shrinking)" },
+                    dedup = { type = "boolean", description = "deduplicate identical failures before shrinking (default true)" },
+                    out = { type = "string", description = "output directory (default target/loop/soak)" },
                 },
                 required = { "scenario" },
             },
             run = function(args)
                 local title = title_path()
-                -- `--stall 30` was the old default and it is the wrong shape: a hung
-                -- trial costs the whole window, so 30 s a trial turns a search of
-                -- hangs into a half-hour wait. 5 s is longer than any trial that
-                -- is working and short enough that a search survives finding one.
-                local slots = {}
-                if args.slots ~= nil then
-                    slots = { "--slots", tostring(args.slots) }
-                end
+                local out_dir = args.out or "target/loop/soak"
                 local argv = {
-                    "--for", "60",
-                    "--stall", tostring(args.stall or 5),
-                    "--out", "target/loop/soak",
+                    "--for", tostring(number(args.for_seconds) or 60),
+                    "--stall", tostring(number(args.stall) or 5),
+                    "--out", out_dir,
                     "--no-cpu",
                     "--vram", tostring(args.vram or 1024),
                     "--scenario", args.scenario,
                     "--trials", tostring(args.trials or 100),
                     "--seed", tostring(args.seed or 1),
-                                        "--",
-                    VICTORY, "run", title, "--execute", "--unimplemented", "zero",
                 }
-                -- Before the `--`, not somewhere in the command it separates: the
-                -- title's own argv starts after that marker and must stay intact.
-                if #slots > 0 then
-                    local at = 1
-                    for index, value in ipairs(argv) do
-                        if value == "--" then
-                            at = index
-                            break
-                        end
-                    end
-                    for offset, flag in ipairs(slots) do
-                        table.insert(argv, at + offset - 1, flag)
-                    end
+                if args.slots ~= nil then
+                    argv[#argv + 1] = "--slots"
+                    argv[#argv + 1] = tostring(args.slots)
                 end
+                if args.shrink ~= nil then
+                    argv[#argv + 1] = "--shrink"
+                    argv[#argv + 1] = tostring(math.max(0, math.floor(number(args.shrink) or 40)))
+                end
+                if args.dedup == false then
+                    argv[#argv + 1] = "--no-dedup"
+                end
+                argv[#argv + 1] = "--"
+                argv[#argv + 1] = VICTORY
+                argv[#argv + 1] = "run"
+                argv[#argv + 1] = title
+                argv[#argv + 1] = "--execute"
+                argv[#argv + 1] = "--unimplemented"
+                argv[#argv + 1] = args.mode or "zero"
+
                 local result, why = run_child(SOAK, argv, 1800000)
                 if result == nil then
                     return { ran = "not run", title = title, tried = why, remedy = why }
@@ -1671,7 +2395,7 @@ return {
                     title = title,
                     tried = first or "the search did not start (see the output)",
                     summary = summary,
-                    findings = "target/loop/soak/findings",
+                    findings = out_dir .. "/findings",
                     note = "a kept finding is a file with the seed that reproduces it: `victory-soak --scenario <that file>` replays it",
                 }
             end,
@@ -1709,22 +2433,10 @@ return {
             log.debug("perf-loop active: prove a number, boot the title, do not stop early")
             return nil
         end,
-        -- Before every model call. Unconditionally: this is the nag that survives an
-        -- agent that forgets to check, and a nag that only fires on an empty ledger
-        -- goes quiet the moment there is one number to its name.
+        -- Before every model call: compact 2-3 line delta (cached auto_continue,
+        -- single context() call, no NAGS inflation or 200-token wall per turn).
         before_model = function(ctx)
-            local text = nag()
-            -- The restart question is asked before the model speaks, not after:
-            -- a turn that runs out of context midway is a turn spent filling a
-            -- window that was already nearly full.
-            local c = context()
-            if c.restart then
-                text = text .. string.format(
-                    "\nRestart owed now: the context is %s of %s. perf-loop.context writes the brief, perf-loop.restart spends it.",
-                    tostring(c.used), tostring(c.window)
-                )
-            end
-            return { context = "perf-loop: " .. text }
+            return { context = "perf-loop: " .. compact_status() }
         end,
         -- When the agent ends a turn: count it, and answer with what is left.
         -- A turn that ends without a number is the thing this hook exists to

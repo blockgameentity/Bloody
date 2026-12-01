@@ -5,132 +5,30 @@ use anyhow::{Context, Result};
 use victory_pe::implib::ImportLibrary;
 use victory_pe::{ImageInfo, layout};
 
-/// `--disasm`: the bytes at an RVA, as hex and with the file position they
-/// came from.
-///
-/// The conversion is the section table's, never arithmetic done outside this
-/// program: an RVA is inside a section whose file offset the image records, and
-/// a hand-computed `rva - 0x1000 + 0x400` is right only for `.text` and only
-/// if nothing else was misread. Half a day of this project's bring-up was spent
-/// on addresses that were one digit short.
-/// The `.pdata` entry covering `rva`: `(begin, end, unwind)`.
-///
-/// `.pdata` is what the title's own unwinder uses to decide where a function
-/// starts, and it is sorted by begin rva, so a question about a code address
-/// has an exact answer — the function's bounds — instead of whatever the bytes
-/// before it happened to decode as. Slicing at a guessed offset is how a
-/// disassembly comes out one instruction off and reads as nonsense.
-fn function_of(data: &[u8], info: &ImageInfo, rva: u32) -> Option<(u32, u32, u32)> {
-    let section = info.sections.iter().find(|s| s.name.trim_end_matches('\0') == ".pdata")?;
-    let count = (section.file_size / 12) as usize;
-    let base = section.file_offset as usize;
-    let word = |index: usize, nth: usize| -> Option<u32> {
-        let at = base + index * 12 + nth * 4;
-        let bytes = data.get(at..at + 4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    };
-    let (mut low, mut high) = (0usize, count);
-    while low < high {
-        let mid = (low + high) / 2;
-        let (Some(begin), Some(end), Some(unwind)) = (word(mid, 0), word(mid, 1), word(mid, 2))
-        else {
-            return None;
-        };
-        if rva < begin {
-            high = mid;
-        } else if rva >= end {
-            low = mid + 1;
-        } else {
-            return Some((begin, end, unwind));
-        }
-    }
-    None
-}
+#[path = "disasm.rs"]
+mod disasm;
+#[path = "xrefs.rs"]
+mod xrefs;
 
-fn disasm(file: &Path, data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
-    let (rva_text, len_text) = match spec.split_once(':') {
-        Some((rva, len)) => (rva, len),
-        None => (spec, "64"),
-    };
-    let parse = |text: &str| -> Result<u32> {
-        let text = text.trim_start_matches("0x");
-        u32::from_str_radix(text, 16).with_context(|| format!("not a hex rva: {text}"))
-    };
-    let rva = parse(rva_text)?;
-    let len: u32 = len_text
-        .trim_start_matches("0x")
-        .parse::<u32>()
-        .or_else(|_| u32::from_str_radix(len_text, 16))
-        .with_context(|| format!("not a length: {len_text}"))?;
-    let section = info
-        .sections
-        .iter()
-        .find(|s| rva >= s.rva && rva < s.rva + s.virtual_size.max(s.file_size))
-        .with_context(|| format!("rva {rva:#x} is in no section"))?;
-    let into = rva - section.rva;
-    let start = section.file_offset as usize + into as usize;
-    let backed = section.file_size.saturating_sub(into) as usize;
-    let take = (len as usize).min(backed).min(data.len().saturating_sub(start));
-    println!(
-        "disasm         rva {rva:#x}  va {:#x}  {}  file {start:#x}  {take} of {len} bytes",
-        info.image_base + rva as u64,
-        section.name.trim_end_matches('\0'),
-    );
-    match function_of(data, info, rva) {
-        Some((begin, end, unwind)) => println!(
-            "               in function {begin:#x}..{end:#x} (+{:#x}), unwind info {unwind:#x}",
-            rva - begin
-        ),
-        None => println!("               (no .pdata entry covers this rva)"),
-    }
-    if take == 0 {
-        println!("               (nothing of this range is in the file)");
-        return Ok(());
-    }
-    let bytes = &data[start..start + take];
-    for (index, chunk) in bytes.chunks(16).enumerate() {
-        let at = rva + (index * 16) as u32;
-        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-        println!("  {at:#010x}  {}", hex.join(" "));
-    }
-    // Where a branch at this rva goes, in the same units as the input.
-    //
-    // `e9`/`e8` + rel32 is most of what a thunk is, and following it by hand
-    // means adding a signed displacement to an address that is sometimes an
-    // RVA and sometimes a VA. That is a sum done wrong repeatedly in this
-    // project's bring-up, always in the same way: two bases mixed, and an
-    // address outside the image that silently disassembles to nothing.
-    if let Some(target) = branch_target(bytes, rva) {
-        println!("               branches to rva {target:#x}  va {:#x}", info.image_base + target as u64);
-    }
-    Ok(())
-}
-
-/// The target of a `jmp`/`call rel32` at the start of `bytes`, as an RVA.
-fn branch_target(bytes: &[u8], rva: u32) -> Option<u32> {
-    // e9 = jmp rel32, e8 = call rel32, eb = jmp rel8, 0f 8x = jcc rel32.
-    let (opcode_len, disp_len) = match bytes.first()? {
-        0xe9 | 0xe8 => (1usize, 4usize),
-        0xeb => (1, 1),
-        0x0f if bytes.get(1)? & 0xf0 == 0x80 => (2, 4),
-        0x74 | 0x75 | 0x7c | 0x7d | 0x7e | 0x7f | 0x72 | 0x73 => (1, 1),
-        _ => return None,
-    };
-    let disp = bytes.get(opcode_len..opcode_len + disp_len)?;
-    let offset = match disp_len {
-        1 => i64::from(disp[0] as i8),
-        _ => i64::from(i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]])),
-    };
-    let next = i64::from(rva) + (opcode_len + disp_len) as i64;
-    u32::try_from(next + offset).ok()
-}
-
-pub fn run(file: &Path, list_imports: bool, list_exports: bool, disasm_at: Option<&str>) -> Result<()> {
+pub fn run(
+    file: &Path,
+    list_imports: bool,
+    list_exports: bool,
+    disasm_at: Option<&str>,
+    xrefs_query: Option<&str>,
+    find_string_query: Option<&str>,
+) -> Result<()> {
     let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let info = ImageInfo::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
 
     if let Some(spec) = disasm_at {
-        return disasm(file, &data, &info, spec);
+        return disasm::run(&data, &info, spec);
+    }
+    if let Some(query) = xrefs_query {
+        return xrefs::find_xrefs(&data, &info, query);
+    }
+    if let Some(needle) = find_string_query {
+        return xrefs::find_string(&data, &info, needle);
     }
     println!("file           {}", file.display());
     println!("file size      {} bytes", data.len());

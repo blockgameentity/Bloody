@@ -118,21 +118,88 @@ pub fn leave_report(was: bool) {
     REPORTING.store(was, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Records one traced call. A relaxed increment and a relaxed store: no lock,
-/// no syscall, and nothing the title can observe.
-pub extern "C" fn trace_enter(site: &'static TraceSite, a: u64, b: u64, c: u64, d: u64) {
+/// Return values of each traced call, paired with whether the call has returned.
+static RETVALS: [std::sync::atomic::AtomicU64; TRACE_DEPTH] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; TRACE_DEPTH];
+static HAS_RET: [std::sync::atomic::AtomicBool; TRACE_DEPTH] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; TRACE_DEPTH];
+
+/// Fixed-capacity `Copy` per-thread return stack (zero heap allocation, zero destructor).
+#[derive(Clone, Copy)]
+struct RetStack {
+    depth: usize,
+    entries: [(u64, usize); 64],
+}
+
+impl RetStack {
+    const fn new() -> Self {
+        Self {
+            depth: 0,
+            entries: [(0, 0); 64],
+        }
+    }
+}
+
+thread_local! {
+    static RET_STACK: std::cell::Cell<RetStack> = const { std::cell::Cell::new(RetStack::new()) };
+}
+
+/// Records one traced call and optionally returns the address of `victory_trace_ret`
+/// to capture the return value without shifting the Win64 stack frame.
+pub extern "C" fn trace_enter(
+    site: &'static TraceSite,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    orig_ret: u64,
+) -> u64 {
     if !enabled() {
-        return;
+        return orig_ret;
     }
     let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = slot % TRACE_DEPTH;
+    HAS_RET[at].store(false, std::sync::atomic::Ordering::Relaxed);
     CALLS[at].store(site as *const TraceSite as usize, std::sync::atomic::Ordering::Relaxed);
-    // The four argument words, side by side with the site. Which function was
-    // called says which subsystem; *with what* says why the call was wrong,
-    // and a null here is most of a diagnosis.
+    CALLERS[at].store(orig_ret, std::sync::atomic::Ordering::Relaxed);
     for (i, word) in [a, b, c, d].into_iter().enumerate() {
         ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    {
+        let pushed = RET_STACK.with(|cell| {
+            let mut st = cell.get();
+            if st.depth < st.entries.len() {
+                st.entries[st.depth] = (orig_ret, at);
+                st.depth += 1;
+                cell.set(st);
+                true
+            } else {
+                false
+            }
+        });
+        if pushed {
+            return crate::thunks::trace_ret_addr();
+        }
+    }
+    orig_ret
+}
+
+/// Called by `victory_trace_ret` when a traced HLE import returns; stores `ret`
+/// into the ring slot and returns the caller's original return address.
+pub extern "C" fn trace_leave(ret: u64) -> u64 {
+    RET_STACK.with(|cell| {
+        let mut st = cell.get();
+        if st.depth == 0 {
+            return 0;
+        }
+        st.depth -= 1;
+        let (orig_ret, at) = st.entries[st.depth];
+        cell.set(st);
+        RETVALS[at].store(ret, std::sync::atomic::Ordering::Relaxed);
+        HAS_RET[at].store(true, std::sync::atomic::Ordering::Relaxed);
+        orig_ret
+    })
 }
 
 /// The caller's return address for each traced call, one per slot.
@@ -160,25 +227,19 @@ pub fn recent_with_arguments(limit: usize) -> Vec<(&'static str, [u64; 4])> {
         .collect()
 }
 
-/// A traced call: its name, the address it came from, and its arguments.
+/// A traced call: its name, caller return address, arguments, and optional return value.
 pub struct Traced {
     /// `dll!symbol`.
     pub name: &'static str,
-    /// Where the call came from, as a raw return address, or 0 when the site
-    /// was reached without a title return address on the stack.
-    ///
-    /// Raw on purpose: this is read while a crash is being reported, and the
-    /// naming (`locate`) allocates. See `recent_full`.
+    /// Where the call came from, as a raw return address, or 0 when unavailable.
     pub caller: u64,
     /// The four argument words, in the title's own order.
     pub arguments: [u64; 4],
+    /// Return value (`rax`), or `None` if the call had not returned yet.
+    pub ret: Option<u64>,
 }
 
 /// The last `limit` calls with everything known about each, oldest first.
-///
-/// The caller is rendered through the loader's own `locate`, so a line says
-/// `in game_scarlett_master.exe+0x55dd4f4 (function +0x55dd4f4, 0x66 bytes)`:
-/// the caller's identity, not just the import that was called.
 pub fn recent_full(limit: usize) -> Vec<Traced> {
     use std::sync::atomic::Ordering::Relaxed;
     let next = NEXT.load(Relaxed);
@@ -195,20 +256,14 @@ pub fn recent_full(limit: usize) -> Vec<Traced> {
             for (j, word) in words.iter_mut().enumerate() {
                 *word = ARGS[at * 4 + j].load(Relaxed);
             }
-            // The caller's *address*, named later by the printer.
-            //
-            // Naming it here was a stack overflow: `locate` formats strings,
-            // formatting allocates, allocation is an HLE import, and that
-            // import is traced -- so the trace of the report fed itself. The
-            // ring keeps the raw word; `Traced::caller` is rendered by the
-            // caller of this function, outside the ring's iteration.
             let caller = CALLERS[at].load(Relaxed);
-            // SAFETY: as in `recent`: only `trace_enter` stores here, and each
-            // site is a leaked `TraceSite` that lives for the process.
+            let ret = HAS_RET[at].load(Relaxed).then(|| RETVALS[at].load(Relaxed));
+            // SAFETY: only `trace_enter` stores here, and each site is a leaked `TraceSite`.
             out.push(Traced {
                 name: unsafe { (*(site as *const TraceSite)).name },
                 caller,
                 arguments: words,
+                ret,
             });
         }
     }
@@ -285,13 +340,39 @@ pub fn write_trace() {
     // name and a newline allocates nothing.
     let from = next.saturating_sub(TRACE_DEPTH);
     for i in from..next {
-        let at = CALLS[i % TRACE_DEPTH].load(std::sync::atomic::Ordering::Relaxed);
+        let idx = i % TRACE_DEPTH;
+        let at = CALLS[idx].load(std::sync::atomic::Ordering::Relaxed);
         if at != 0 {
             // SAFETY: only `trace_enter` stores here, and each one is a leaked
             // `TraceSite` that lives for the process.
             let site = unsafe { &*(at as *const TraceSite) };
             let _ = f.write_all(site.name.as_bytes());
+            if HAS_RET[idx].load(std::sync::atomic::Ordering::Relaxed) {
+                let mut hex = [0u8; 22];
+                let slice = fmt_ret_hex(RETVALS[idx].load(std::sync::atomic::Ordering::Relaxed), &mut hex);
+                let _ = f.write_all(slice);
+            }
             let _ = f.write_all(b"\n");
         }
     }
+}
+
+/// Zero-allocation formatter for ` -> 0x...` on the alternate signal stack.
+fn fmt_ret_hex(mut val: u64, buf: &mut [u8; 22]) -> &[u8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf[0..6].copy_from_slice(b" -> 0x");
+    let mut digits = [0u8; 16];
+    let mut n = 0usize;
+    loop {
+        digits[n] = HEX[(val & 0xf) as usize];
+        n += 1;
+        val >>= 4;
+        if val == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        buf[6 + i] = digits[n - 1 - i];
+    }
+    &buf[..6 + n]
 }

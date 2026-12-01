@@ -534,10 +534,26 @@ impl LoadedImage {
         } else {
             None
         };
+        let mut override_block: Option<ThunkBlock> = None;
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper never runs.
         for module in self.info.imports.iter().chain(&self.info.delay_imports) {
             for entry in &module.entries {
+                let sym_name = entry.symbol.to_string();
+                if let Some(ret_val) = crate::thunks::hle_ret_override(&module.dll, &sym_name) {
+                    let block = match override_block.as_mut() {
+                        Some(b) => b,
+                        None => override_block.insert(ThunkBlock::new(64)?),
+                    };
+                    let stub = block.emit_ret_const(ret_val)?;
+                    println!(
+                        "hle override   {}!{} -> {ret_val:#x} (VICTORY_HLE_RET)",
+                        module.dll, sym_name
+                    );
+                    report.hle += 1;
+                    slots.push((entry.iat_slot_rva, stub));
+                    continue;
+                }
                 match resolver.resolve(&module.dll, &entry.symbol) {
                     Resolution::Found {
                         address,
@@ -586,6 +602,9 @@ impl LoadedImage {
             block.seal()?;
         }
 
+        if let Some(block) = override_block {
+            block.seal()?;
+        }
         if let Some(block) = trace_block {
             block.seal()?;
         }

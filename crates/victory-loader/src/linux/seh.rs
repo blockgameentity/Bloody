@@ -37,6 +37,7 @@ pub fn register_image(base: usize, size: usize) {
 /// handler); unhandled ones are reported to stderr and the crash log.
 pub fn report_crashes() {
     super::signals::install();
+    super::stacks::install_dump_on_sigusr2();
 }
 
 /// Forgets an image before it is unmapped.
@@ -209,8 +210,22 @@ impl Stack {
     fn current() -> Stack {
         Stack(stack_bounds())
     }
+
+    /// Whether `at` can be a stack address of this thread.
+    ///
+    /// The limit is the TEB's **snapshot** from thread attach, and a title's
+    /// thread keeps growing its stack afterwards: the frame of a title function
+    /// that called `RtlUnwindEx` sat 19 KiB *below* the recorded
+    /// `StackLimit`, so a walk that insisted on `low..high` rejected the very
+    /// first frame and every unwind ended in `STATUS_BAD_STACK` (0xc0000028 at
+    /// the vcruntime's `__NLG_Return2`, 0.15 s into the boot). Windows'
+    /// own `RtlUnwindEx` never consults `StackLimit` for an establisher frame
+    /// for exactly this reason: the limit moves. What is still checked is the
+    /// top — an address above `StackBase` is not on this thread at all — and
+    /// a walk that runs off the mapping ends at `asm::read64` returning
+    /// `None`, so an unbounded `low` costs nothing.
     fn contains(&self, at: u64) -> bool {
-        self.0.is_none_or(|(low, high)| at >= low && at < high)
+        self.0.is_none_or(|(_, high)| at < high)
     }
 }
 
@@ -375,6 +390,70 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
     let _ = SAVE.set(ranges);
 }
 
+/// Safely dereferences GP registers that look like pointers, printing image
+/// locations, printable ASCII/UTF-16LE strings, or C++ vtable hints.
+fn annotate_registers(report: &mut crate::crash_log::Report, gpr: &[u64; 16]) {
+    const NAMES: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    ];
+    for (idx, &val) in gpr.iter().enumerate() {
+        if val < 0x10000 || idx == 4 {
+            continue; // skip small ints and rsp
+        }
+        if let Some(base) = image_base(val as usize) {
+            let name = image_name(base).unwrap_or_default();
+            report.line(format!("  {} -> {name}+{:#x}", NAMES[idx], val as usize - base));
+            continue;
+        }
+        let mut buf = [0u8; 32];
+        let mut ok = true;
+        for chunk in 0..4 {
+            let Some(word) = asm::read64(val.wrapping_add((chunk * 8) as u64)) else {
+                ok = false;
+                break;
+            };
+            buf[chunk * 8..(chunk + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        if !ok {
+            continue;
+        }
+        let ascii_len = buf.iter().take_while(|&&b| (0x20..0x7f).contains(&b)).count();
+        if ascii_len >= 4 {
+            if let Ok(s) = std::str::from_utf8(&buf[..ascii_len]) {
+                report.line(format!("  {} -> \"{s}\"", NAMES[idx]));
+                continue;
+            }
+        }
+        let mut utf16 = String::new();
+        for pair in buf.chunks_exact(2) {
+            let ch = u16::from_le_bytes([pair[0], pair[1]]);
+            if ch == 0 {
+                break;
+            }
+            if (0x20..0x7f).contains(&ch) {
+                utf16.push(ch as u8 as char);
+            } else {
+                utf16.clear();
+                break;
+            }
+        }
+        if utf16.len() >= 4 {
+            report.line(format!("  {} -> L\"{utf16}\"", NAMES[idx]));
+            continue;
+        }
+        let first = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        if let Some(base) = image_base(first as usize) {
+            let name = image_name(base).unwrap_or_default();
+            report.line(format!(
+                "  {} -> [vtable {name}+{:#x}]",
+                NAMES[idx],
+                first as usize - base
+            ));
+        }
+    }
+}
+
 /// Reports an exception nobody handles, as the Windows crash reporter
 /// does (`module+rva`, registers, the stack), to stderr and the crash log.
 ///
@@ -392,6 +471,7 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
         record.parameters(),
     );
     report.registers(&context.gpr);
+    annotate_registers(&mut report, &context.gpr);
     let mut frames = [0u64; crate::crash_log::MAX_FRAMES];
     let n = unwind::walk(context, &mut frames);
     // `plain_location`, not `locate`: a report runs on the faulting thread's
@@ -437,8 +517,12 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
                 format!(" <- {}", crate::trace::plain_location(call.caller as usize))
             };
             let [a, b, c, d] = call.arguments;
+            let ret = match call.ret {
+                Some(v) => format!(" -> {v:#x}"),
+                None => " -> (in-flight)".to_owned(),
+            };
             report.line(format!(
-                "    {}{from} ({a:#x}, {b:#x}, {c:#x}, {d:#x})",
+                "    {}{from} ({a:#x}, {b:#x}, {c:#x}, {d:#x}){ret}",
                 call.name
             ));
         }
@@ -804,10 +888,29 @@ pub(crate) fn unwind(
         };
         *cur(previous) = *now;
         let unwound = unwind_frame(UNW_FLAG_UHANDLER, base, pc, function, cur(previous));
+        // What the walk found, kept before the filter consumes it: a walk that
+        // ends here is a stack the record cannot be unwound through, and the
+        // numbers are the only thing that says which frame and why.
+        let found = unwound.as_ref().map(|u| (u.establisher_frame, u.handler));
         let Some(mut u) = unwound.filter(|u| {
             let f = u.establisher_frame;
             stack.contains(f) && f & 7 == 0 && (target_frame == 0 || f <= target_frame)
         }) else {
+            if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+                let (frame, handler) = found.unwrap_or((0, 0));
+                tracing::warn!(
+                    target_frame = format_args!("{target_frame:#x}"),
+                    rip = format_args!("{:#x}", now.rip),
+                    rsp = format_args!("{:#x}", now.rsp()),
+                    establisher_frame = format_args!("{frame:#x}"),
+                    handler = format_args!("{handler:#x}"),
+                    stack = ?stack.0,
+                    in_stack = stack.contains(frame),
+                    aligned = frame & 7 == 0,
+                    below_target = target_frame == 0 || frame <= target_frame,
+                    "unwind: a frame no walk reaches"
+                );
+            }
             record.flags = flags;
             raise_status(STATUS_BAD_STACK, record, cur(current));
         };

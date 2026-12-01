@@ -237,6 +237,12 @@ enum Command {
         /// that were simply not the ones meant.
         #[arg(long, value_name = "RVA[:LEN]")]
         disasm: Option<String>,
+        /// Find `.pdata` functions referencing an IAT import, export, or hex RVA.
+        #[arg(long, value_name = "SYMBOL|RVA")]
+        xrefs: Option<String>,
+        /// Search sections for an ASCII/UTF-8 or UTF-16LE string and print its RVAs.
+        #[arg(long, value_name = "TEXT")]
+        find_string: Option<String>,
     },
     /// Aggregate the imports of every PE image under the given paths and
     /// show which ones our runtime covers. Defaults to the configured
@@ -480,7 +486,16 @@ fn main() -> Result<()> {
             imports,
             exports,
             disasm,
-        } => inspect::run(&file, imports, exports, disasm.as_deref()),
+            xrefs,
+            find_string,
+        } => inspect::run(
+            &file,
+            imports,
+            exports,
+            disasm.as_deref(),
+            xrefs.as_deref(),
+            find_string.as_deref(),
+        ),
         Command::Census {
             paths,
             strict,

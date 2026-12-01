@@ -17,7 +17,6 @@ mod emulate;
 pub mod image;
 pub mod seh;
 pub mod signals;
-#[cfg(feature = "diagnostics")]
 pub mod stacks;
 pub mod teb;
 pub mod thread;

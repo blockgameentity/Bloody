@@ -126,120 +126,54 @@ fn break_into_debugger() {
 }
 
 
-/// The tracing trampoline's template, assembled by the compiler.
-///
-/// Written as assembly with symbolic registers rather than as hand-computed
-/// bytes: encoding `mov [rsp+n], rcx` by arithmetic is how the first three
-/// attempts at this went wrong. The two immediates below are placeholders
-/// that `emit_trace` patches in afterwards -- the site pointer and the real
-/// export's address.
-///
-/// The spilling is what makes it invisible to the caller: the title's Win64
-/// convention puts arguments in rcx, rdx, r8, r9 and xmm0-3, and any of them
-/// could be live. xmm0-15 are saved because some exports take them, and the
-/// call to `trace_enter` clobbers all volatile state. The forward is a `jmp`
-/// so the title's return address stays where its own `call` left it.
+// Return trampoline for traced HLE calls: saves `rax` + `xmm0`, records the
+// return value via `trace_leave`, restores `rax` + `xmm0`, and jumps to the
+// caller's original return address (in volatile `r11`).
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 ::core::arch::global_asm!(
     concat!(
-        ".text\n.p2align 4\n.globl victory_trace_stub\nvictory_trace_stub:\n",
-        "subq $0x148, %rsp\n",
-        "movq %rcx, 0x00(%rsp)\n",
+        ".text\n.p2align 4\n.globl victory_trace_ret\nvictory_trace_ret:\n",
+        "subq $0x38, %rsp\n",
+        "movq %rax, 0x00(%rsp)\n",
         "movq %rdx, 0x08(%rsp)\n",
-        "movq %r8,  0x10(%rsp)\n",
-        "movq %r9,  0x18(%rsp)\n",
-        "movq %rax, 0x20(%rsp)\n",
-        "movq %r10, 0x28(%rsp)\n",
-        "movq %r11, 0x30(%rsp)\n",
-        // `rdi` and `rsi` are Win64 *nonvolatile*: a title's caller expects them
-        // back across an import call, and `trace_enter` -- a SysV function --
-        // takes them as its own first arguments. Without this spill the trace
-        // silently destroyed two guest registers on every import, which is what
-        // `0xc00000fd` before any report was: a wild jump through a clobbered
-        // pointer.
-        "movq %rdi, 0x38(%rsp)\n",
-        "movq %rsi, 0x140(%rsp)\n",
-        "movdqu %xmm0,  0x40(%rsp)\n",
-        "movdqu %xmm1,  0x50(%rsp)\n",
-        "movdqu %xmm2,  0x60(%rsp)\n",
-        "movdqu %xmm3,  0x70(%rsp)\n",
-        "movdqu %xmm4,  0x80(%rsp)\n",
-        "movdqu %xmm5,  0x90(%rsp)\n",
-        "movdqu %xmm6,  0xa0(%rsp)\n",
-        "movdqu %xmm7,  0xb0(%rsp)\n",
-        "movdqu %xmm8,  0xc0(%rsp)\n",
-        "movdqu %xmm9,  0xd0(%rsp)\n",
-        "movdqu %xmm10, 0xe0(%rsp)\n",
-        "movdqu %xmm11, 0xf0(%rsp)\n",
-        "movdqu %xmm12, 0x100(%rsp)\n",
-        "movdqu %xmm13, 0x110(%rsp)\n",
-        "movdqu %xmm14, 0x120(%rsp)\n",
-        "movdqu %xmm15, 0x130(%rsp)\n",
-        // The four argument words come back out of the spill, in the host's
-        // own argument registers, so `trace_enter` gets the call's actual
-        // arguments (`rdi` holds the site). Without them a trace says *which*
-        // function was called and not *with what*, and \"it faulted in the
-        // locale constructor\" becomes a disassembly of that constructor to
-        // find out which argument was null.
-        // Four words for `trace_enter`: the call's own arguments, in the host's
-        // argument registers. (`rdi` holds the site.)
-        "movq 0x00(%rsp), %rsi\n",
+        "movdqu %xmm0, 0x10(%rsp)\n",
+        "movq %rdi, 0x20(%rsp)\n",
+        "movq %rsi, 0x28(%rsp)\n",
+        "movq %rax, %rdi\n",
+        "callq {trace_leave}\n",
+        "movq %rax, %r11\n",
+        "movdqu 0x10(%rsp), %xmm0\n",
+        "movq 0x00(%rsp), %rax\n",
         "movq 0x08(%rsp), %rdx\n",
-        "movq 0x10(%rsp), %rcx\n",
-        "movq 0x18(%rsp), %r8\n",
-        "movabsq $0x1111111111111111, %rdi\n",
-        "movabsq $0x2222222222222222, %rax\n",
-        "callq *%rax\n",
-"movdqu 0x40(%rsp),  %xmm0\n",
-        "movdqu 0x50(%rsp),  %xmm1\n",
-        "movdqu 0x60(%rsp),  %xmm2\n",
-        "movdqu 0x70(%rsp),  %xmm3\n",
-        "movdqu 0x80(%rsp),  %xmm4\n",
-        "movdqu 0x90(%rsp),  %xmm5\n",
-        "movdqu 0xa0(%rsp),  %xmm6\n",
-        "movdqu 0xb0(%rsp),  %xmm7\n",
-        "movdqu 0xc0(%rsp),  %xmm8\n",
-        "movdqu 0xd0(%rsp),  %xmm9\n",
-        "movdqu 0xe0(%rsp),  %xmm10\n",
-        "movdqu 0xf0(%rsp),  %xmm11\n",
-        "movdqu 0x100(%rsp), %xmm12\n",
-        "movdqu 0x110(%rsp), %xmm13\n",
-        "movdqu 0x120(%rsp), %xmm14\n",
-        "movdqu 0x130(%rsp), %xmm15\n",
-        // Every argument register the export may read is put back: dropping
-        // `r9` here silently corrupted the fourth argument of every traced
-        // call, which is a fault somewhere else entirely.
-        "movq 0x00(%rsp), %rcx\n",
-        "movq 0x08(%rsp), %rdx\n",
-        "movq 0x10(%rsp), %r8\n",
-        "movq 0x18(%rsp), %r9\n",
-        "movq 0x20(%rsp), %rax\n",
-        "movq 0x38(%rsp), %rdi\n",
-        "movq 0x140(%rsp), %rsi\n",
-        "addq $0x148, %rsp\n",
-        "movabsq $0x3333333333333333, %rax\n",
-        "jmpq *%rax\n",
+        "movq 0x20(%rsp), %rdi\n",
+        "movq 0x28(%rsp), %rsi\n",
+        "addq $0x38, %rsp\n",
+        "jmpq *%r11\n",
     ),
+    trace_leave = sym crate::trace::trace_leave,
     options(att_syntax)
 );
 
-/// The template's bytes, so `emit_trace` can patch its three immediates.
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 unsafe extern "C" {
-    fn victory_trace_stub();
+    fn victory_trace_ret();
+}
+
+/// Address of the return trampoline used by `trace_enter`.
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+pub fn trace_ret_addr() -> u64 {
+    victory_trace_ret as *const () as u64
 }
 
 pub use crate::trace::{
     recent, recent_with_arguments, trace_enter, tracing, write_trace, TraceSite,
 };
 
-/// The template's bytes, as data the emitter can copy.
-///
-/// Emitted into `.rodata` by the assembler -- the same instructions as the
-/// executable `victory_trace_stub`, but readable as an array so the emitter
-/// can patch its three placeholders. Keeping the instruction text here and
-/// copying it is deliberate: a hand-encoded `mov` is what went wrong three
-/// times before, so the assembler writes these bytes, not arithmetic.
+// The tracing trampoline's template, assembled into `.rodata` so `emit_trace`
+// copies it and patches the three 64-bit placeholders. Passes the caller's
+// return address (`0x148(%rsp)`) as arg 6 (`%r9`) to `trace_enter`, and stores
+// the replacement return address back into `0x148(%rsp)` without shifting RSP
+// (so Win64 stack arguments `[rsp+0x28..]` stay at their exact offsets).
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 ::core::arch::global_asm!(
     ".section .rodata\n.p2align 4\n.globl victory_trace_template\nvictory_trace_template:\n\
@@ -273,9 +207,11 @@ movq 0x00(%rsp), %rsi\n\
 movq 0x08(%rsp), %rdx\n\
 movq 0x10(%rsp), %rcx\n\
 movq 0x18(%rsp), %r8\n\
+movq 0x148(%rsp), %r9\n\
 movabsq $0x1111111111111111, %rdi\n\
 movabsq $0x2222222222222222, %rax\n\
 callq *%rax\n\
+movq %rax, 0x148(%rsp)\n\
 movdqu 0x40(%rsp),  %xmm0\n\
 movdqu 0x50(%rsp),  %xmm1\n\
 movdqu 0x60(%rsp),  %xmm2\n\
@@ -385,6 +321,22 @@ impl ThunkBlock {
         Ok(at)
     }
 
+    /// Emits a zero-rebuild return-value override stub (`mov rax, imm64; ret`)
+    /// for `VICTORY_HLE_RET=<Symbol>=<hex>`.
+    pub fn emit_ret_const(&mut self, value: u64) -> Result<usize> {
+        if self.used + THUNK_SIZE > self.memory.len() {
+            bail!("import stub block is full");
+        }
+        let mut code = [0xCC_u8; THUNK_SIZE];
+        code[0..2].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        code[2..10].copy_from_slice(&value.to_le_bytes());
+        code[10] = 0xC3; // ret
+        self.memory[self.used..self.used + THUNK_SIZE].copy_from_slice(&code);
+        let at = self.memory.as_ptr() as usize + self.used;
+        self.used += THUNK_SIZE;
+        Ok(at)
+    }
+
     /// Emits a tracing trampoline for `site`, answering its address.
     ///
     /// The bytes are the assembler's, copied out of `victory_trace_template`
@@ -447,6 +399,39 @@ impl ThunkBlock {
     }
 }
 
+/// Checks `VICTORY_HLE_RET=<Symbol>=<hex>[,<Dll!Symbol>=<hex>...]` for a
+/// zero-rebuild return-value override for `dll!symbol`.
+pub fn hle_ret_override(dll: &str, symbol: &str) -> Option<u64> {
+    let raw = std::env::var("VICTORY_HLE_RET").ok()?;
+    parse_hle_ret_spec(&raw, dll, symbol)
+}
+
+fn parse_hle_ret_spec(spec: &str, dll: &str, symbol: &str) -> Option<u64> {
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((name, val_str)) = entry.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let matched = if let Some((want_dll, want_sym)) = name.split_once('!') {
+            want_dll.eq_ignore_ascii_case(dll) && want_sym == symbol
+        } else {
+            name == symbol
+        };
+        if matched {
+            let trimmed = val_str.trim();
+            let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<u64>().ok()
+            };
+            if parsed.is_some() {
+                return parsed;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +472,28 @@ mod tests {
         assert_eq!(sum(1, 2, 3, 4), 10, "every argument arrives");
         assert_eq!(sum(0, 0, 0, 0), 0);
         assert_eq!(sum(10, 20, 30, 40), 100);
+        // Verify 6-argument calls (2 stack args) survive return-value hooking intact.
+        extern "win64" fn sum6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+            a + b + c + d + e + f
+        }
+        let site6: &'static TraceSite = Box::leak(Box::new(TraceSite {
+            name: "probe!Sum6",
+            target: sum6 as *const () as usize,
+        }));
+        let mut block6 = ThunkBlock::new_for_trace(1).expect("trace block");
+        let at6 = block6.emit_trace(site6).expect("stub6");
+        block6.seal().expect("seal6");
+        let f6: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(at6) };
+        assert_eq!(f6(1, 2, 3, 4, 5, 6), 21, "stack args and return value preserved");
+    }
+
+    #[test]
+    fn hle_ret_override_parses_bare_and_qualified_names() {
+        let spec = "XGameRuntimeInitialize=0,kernel32.dll!GetLastError=0x5";
+        assert_eq!(parse_hle_ret_spec(spec, "xgameruntime.dll", "XGameRuntimeInitialize"), Some(0));
+        assert_eq!(parse_hle_ret_spec(spec, "KERNEL32.dll", "GetLastError"), Some(5));
+        assert_eq!(parse_hle_ret_spec(spec, "other.dll", "GetLastError"), None);
     }
     /// A stub is the bytes the module header says: `mov rdi`, `mov rax`,
     /// `jmp rax`, with the site and the handler as immediates.

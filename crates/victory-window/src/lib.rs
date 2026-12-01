@@ -85,6 +85,13 @@ pub use winit::dpi::LogicalSize;
 pub use winit::window::{Window, WindowId};
 pub use winit::application::ApplicationHandler;
 
+/// Whether the process is running headless (`VICTORY_HEADLESS` set and not `"0"`).
+///
+/// Set by `victory-soak` so soak runs skip window creation on machines without a display.
+pub fn headless() -> bool {
+    std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v != "0")
+}
+
 /// The event loop's entry point: runs `handler` until the loop exits.
 pub fn run<H>(event_loop: EventLoop<()>, mut handler: H) -> Result<(), winit::error::EventLoopError>
 where

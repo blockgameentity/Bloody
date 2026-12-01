@@ -5,30 +5,94 @@ Notes for anyone — human or agent — working in this repository.
 # Do not use shell grep and find, they are slow, use rg and fd for shell. Renai does not follow this rule and does not care since it gets executed in luau functions anyway
 
 ## Max 500-600 line cap, prefer 400.
-Depends on complexity but split up every .rs file if they are above a line cap. Use scripts/gate.sh (if it is not there then create it) for checking line cap and cargo check as the final gate, do not use it excessively.
+Depends on complexity but split up every .rs file if they are above a line cap. Use `scripts/gate.sh` (if it is not there then create it) for checking line cap and `cargo check` as the final gate, do not use it excessively.
 
-## Never run `victory` on its own. Always through `victory-soak`.
+## NEVER run `victory` directly. Every invocation goes through `victory-soak`.
 
-`./target/debug/victory run <title> --execute` tells you an exit code and
-nothing else, and a title that hangs there hangs *you*: there is no stall
-timer, no RSS ceiling, no VRAM guard, and no report. That is exactly what
-`victory-soak` exists for -- it runs the same command, bounds it, and answers
-with a verdict, the fault site, the runtime calls that led there, and what they
-mean:
+**This means `victory run`, and nothing excuses it.** Not one quick probe "to
+see if it still faults", not five in a row to "check whether it is flaky", not
+wrapped in `timeout`, not backgrounded, not through `env VAR=...`. If the
+title runs, it runs under `victory-soak`; the harness costs one line of argv
+and gives back a verdict instead of an exit code.
+
+Static subcommands (`inspect`, `config`, `census`) do not execute the title —
+they open a file and print what is in it — so they are allowed. They are also
+the only ones.
+
+The rule is not about politeness to a tool. `./target/debug/victory run <title>
+--execute` tells you an exit code and nothing else, and a title that hangs
+there hangs *you*: no stall timer, no RSS ceiling, no VRAM guard, and no
+report. Run it five times by hand and you have five exit codes; run it five
+times through the harness and you have five verdicts, five fault sites and the
+call trace that led to each one. Every hour this project lost to a bring-up was
+an hour spent reading one exit code that a soak report would have explained in
+its first three lines.
 
 ```sh
-./target/debug/victory-soak --for 20 --stall 5 --out target/loop/boot \
-    --no-cpu --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
+# THE ONLY FORM. Even a one-shot probe:
+./target/debug/victory-soak --for 20 --stall 5 --out target/loop/probe \
+    --vram 1024 -- ./target/debug/victory run <title.exe> --execute
+
+# Not this, ever:
+./target/debug/victory run <title.exe> --execute
+timeout 20 ./target/debug/victory run <title.exe> --execute
 ```
 
-A boot you are iterating on is `--repeat 8 --parallel 8`: eight runs in the time
-one takes, and the summary counts each fault site instead of printing
-`faulted`. Add `VICTORY_TRACE_CALLS=1` before `./target/debug/victory-soak` when
-you need the import trace (it is opt-in, because it changes the boot).
+The one exception is a run that *must* be interactive — a window, input, or a
+live frame time worth measuring — and it is a decision to state out loud in the
+same message that runs it, not a shortcut taken quietly.
 
-The only exception is a run that *must* be interactive -- a window, input, a
-frame time worth measuring -- and then the number it prints is why you left the
-soak.
+`victory-soak` runs the same command, bounds it, captures both stdout and
+stderr, and answers with a verdict, the fault site, stall thread stacks, the
+runtime calls that led there, and what they mean:
+
+```sh
+nix develop --impure --command cargo build -p victory -p victory-harness
+
+./target/debug/victory-soak --for 20 --stall 5 --out target/loop/boot \
+    --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
+```
+
+- **Batch iteration:** `--repeat 8 --parallel 8 --baseline <prev-out>` runs
+  eight boots in parallel, tallies each fault site, diffs `gone`/`new`/`still
+  there` rates against the previous batch, and writes `repeat.json` + `faults.txt`.
+- **Fast-path verification:** `--stop-on <substring>` exits `0` (`PASSED`) the
+  moment the target milestone line appears; `--fail-fast` aborts `--repeat` on
+  the first crash or stall.
+- **Live memory watch:** `--watch +0xRVA` (or absolute `0xADDR`, comma-separated
+  for multiple) samples mappings and distinct 64-bit values while the child runs.
+- **Stall diagnosis:** On stall, `victory-soak` captures thread stacks via
+  parent-side `ptrace` + `SIGUSR2` (`.pdata`/image-resolved in `victory-loader`)
+  before killing the process group.
+- **Call trace (`VICTORY_TRACE_CALLS`):** **On by default** (set
+  `VICTORY_TRACE_CALLS=0` when benchmarking untraced paths). Keeps a lock-free
+  ring of the last 4,096 HLE calls with **return values** (`dll!symbol -> 0x<ret>`),
+  written per run to `<out>/calls-*.txt` (`VICTORY_TRACE_FILE`). `victory-soak`
+  summarizes common and differential call tails automatically. Its sibling
+  `VICTORY_HLE_TRACE` is slow and changes timing — use only for targeted questions.
+- **CPU profiling:** `--no-cpu` is the default (`--cpu` opts in to `hotpath`).
+
+The only exception to running through `victory-soak` is a run that *must* be
+interactive — a window, input, or a live frame time worth measuring.
+
+## Bring-up & Perf Toolkit
+
+- **Annotated x86-64 disassembly & xrefs:**
+  - `victory inspect <title.exe> --disasm <rva[:len]>` decodes the `.pdata`
+    function with `-->` on the fault RVA, resolving RIP-relative IAT calls
+    (`; IAT dll!symbol`) and `.rdata` ASCII/UTF-16LE strings.
+  - `victory inspect <title.exe> --find-string <text>` locates ASCII/UTF-16LE
+    strings and their RVAs.
+  - `victory inspect <title.exe> --xrefs <symbol|rva>` finds `.pdata` functions
+    referencing an IAT import or RVA.
+- **Zero-rebuild hypothesis testing:**
+  - `VICTORY_HLE_RET=<Symbol>=<hex>[,<Dll!Symbol>=<hex>...]` overrides any
+    import's return value without recompiling.
+  - `VICTORY_TITLE_PATCH=<rva>:<old>:<new>` patches guest code bytes at load.
+- **`perf-loop` plugin tools:** `boot` (supports `repeat_count`, `parallel`,
+  `watch`, `patch`, `hle_ret`, `stop_on`, `fail_fast`, `rebuild`, auto-baseline
+  diff, auto-disasm, stale-binary check), `probe_ret` (parallel HLE return-value
+  sweep), `milestone`, `checkpoint`, `measure`, `ab`, `add_candidate`.
 
 ## Never run `cargo test`. Use the shell, and use nextest.
 
@@ -66,11 +130,7 @@ nix develop --impure --command cargo xtask shaders --strict
 A poisoned mutex is not a safety feature here, it is an outage. `std::sync::Mutex`
 marks itself poisoned when a thread panics while holding it, and from then on every
 `lock()` returns `Err`, so one panic in one worker silently disables that shared
-state for the rest of the process. In this project that state is a reporting
-channel: a panicking reader thread turned the harness's own output buffer and
-stall clock into permanently unavailable values, and the failure surfaced as "the
-run recorded nothing" instead of "a thread panicked". Chasing that costs more than
-the bug did.
+state for the rest of the process.
 
 `parking_lot::Mutex` never poisons, its guards are smaller, and it is already a
 workspace dependency:
@@ -106,40 +166,6 @@ when that happens.
 - `cargo xtask tune` prints the `-C target-cpu` this machine may use. A tuned
   build is opt-in and never the default.
 - `cargo xtask keys dump | scan | verify` is the remapper's toolkit.
-
-## Running the title: always through `victory-soak`, always with the call trace
-
-Do not judge a boot with a bare `victory run`. It tells you the exit code and
-nothing else, and it will sit there until your own timeout expires — a bare run
-that "hung for 60 s" turned out to be the harness waiting, not the title. The
-soak is the instrument:
-
-```sh
-nix develop --impure --command cargo build -p victory -p victory-soak
-
-VICTORY_TRACE_CALLS=1 ./target/debug/victory-soak --for 20 --stall 5 -- \
-    ./target/debug/victory run /path/to/title.exe --execute
-```
-
-`--stall 5` is what turns "it stopped" into a verdict: `CRASHED` with an exit
-code, `STALLED` with the waiting threads, or `PASSED`. Read the `verdict` line
-first, then `last output:` — the soak keeps only a ~32 KiB tail, so a noisy run
-can push the interesting line out. If the report cuts off, re-run with a shorter
-`--for` rather than guessing.
-
-**`VICTORY_TRACE_CALLS=1` is the one that names the culprit.** It writes the last
-256 HLE calls, oldest first, to `target/calls.txt` when the title exits, and
-`target/calls.txt` is the first thing to read when a boot breaks somewhere
-unexplained. It is deliberately lock-free and file-free until exit, because the
-earlier version changed the timing enough to move the boot onto a different
-path. Its sibling `VICTORY_HLE_TRACE` is *not* safe that way: it slows the boot
-enough to expose a different hang, so use it only to answer a specific question
-and never to decide what the title does normally.
-
-`GetProcAddress` hits and misses both print to stderr under
-`VICTORY_TRACE_CALLS`, so a run that resolves two procedures and then faults
-names both. Stderr is swallowed when the title runs under the soak; run
-`victory` directly when you need to read those lines.
 
 ## Platforms
 

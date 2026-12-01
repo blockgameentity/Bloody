@@ -186,7 +186,6 @@ pub(crate) fn remove_table(id: usize) -> bool {
 }
 
 /// Every registered image's `[start, end)`.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
     let tables = TABLES.read();
     tables

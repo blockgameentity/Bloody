@@ -983,6 +983,15 @@ pub fn run(
         storage.display(),
         title.storage_bytes >> 20
     );
+    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    // The drive model is portable (`victory_hle::volumes`), so a host that is
+    // not Windows mounts them the same way; without this the shims hand the
+    // host the title's own spelling (`G:\appdata0.rpf`) as a literal file
+    // name, every attribute query on the package answers "not found", and the
+    // title stops on its first startup check (the `int3` at +0x2237178).
+    victory_hle::volumes::mount_at('G', title_dir);
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    victory_hle::volumes::mount_at('T', &temp);
     println!(
         "console        {}",
         match console {

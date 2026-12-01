@@ -162,6 +162,7 @@ impl Drop for Place {
 ///
 /// Public because it is part of the returned tuple: leaking it into a caller's
 /// type is the point — the reservation lives exactly as long as the place does.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Reserved {
     vram: u64,
@@ -253,7 +254,7 @@ pub fn lines(budget: &Budget) -> Vec<String> {
             None => "host ram      not readable on this host".to_owned(),
         },
     ];
-    match crate::vram::now() {
+    match crate::vram::cached() {
         Some(card) => lines.push(format!(
             "host vram     {} MiB free of {} MiB",
             card.free(),

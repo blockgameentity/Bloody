@@ -260,6 +260,7 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn patches_own_test_binary() {
         let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
@@ -287,6 +288,7 @@ mod tests {
         assert_eq!(prepared.bytes.len(), original.len());
     }
 
+    #[cfg(windows)]
     #[test]
     fn keeps_iat_slots_when_import_size_excludes_the_terminator() {
         let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
@@ -363,7 +365,7 @@ mod tests {
     fn relocation_targets_past_the_top_of_the_rva_space_are_skipped() {
         use victory_pe::SectionInfo;
         const BLOCK_AT: usize = 0x200;
-        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut bytes = synthetic_pe();
         let mut info = ImageInfo::parse(&bytes).unwrap();
         // RVA 0x1000 is 12 bytes of file data at BLOCK_AT; nothing runs them.
         info.sections = vec![SectionInfo {
@@ -442,9 +444,37 @@ mod tests {
         );
     }
 
+    /// Minimal valid PE32+ image in memory so tests run on Linux and Windows alike.
+    fn synthetic_pe() -> Vec<u8> {
+        let mut image = vec![0u8; 0x400];
+        image[..2].copy_from_slice(b"MZ");
+        write_u32(&mut image, layout::DOS_E_LFANEW, 0x40).unwrap();
+        image[0x40..0x44].copy_from_slice(b"PE\0\0");
+        write_u16(&mut image, 0x44, victory_pe::MACHINE_AMD64).unwrap();
+        write_u16(&mut image, 0x46, 1).unwrap();
+        write_u16(&mut image, 0x54, 240).unwrap();
+        write_u16(&mut image, 0x56, 0x0022).unwrap();
+        let opt = 0x58;
+        write_u16(&mut image, opt, 0x20B).unwrap();
+        write_u64(&mut image, opt + 24, 0x1_4000_0000).unwrap();
+        write_u32(&mut image, opt + 32, 0x1000).unwrap();
+        write_u32(&mut image, opt + 36, 0x200).unwrap();
+        write_u32(&mut image, opt + 56, 0x2000).unwrap();
+        write_u32(&mut image, opt + 60, 0x200).unwrap();
+        write_u32(&mut image, opt + layout::OPT_NUMBER_OF_RVA_AND_SIZES, 16).unwrap();
+        let sec = opt + 240;
+        image[sec..sec + 5].copy_from_slice(b".text");
+        write_u32(&mut image, sec + 8, 0x200).unwrap();
+        write_u32(&mut image, sec + 12, 0x1000).unwrap();
+        write_u32(&mut image, sec + 16, 0x200).unwrap();
+        write_u32(&mut image, sec + 20, 0x200).unwrap();
+        image[0x210..0x214].copy_from_slice(&[0x48, 0x89, 0x5C, 0x24]);
+        image
+    }
+
     #[test]
     fn file_name_is_stable_per_build() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let original = synthetic_pe();
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
@@ -452,7 +482,7 @@ mod tests {
 
     #[test]
     fn title_patches_check_before_they_write() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let original = synthetic_pe();
         let mut prepared = prepare(&original).unwrap();
         let plain = prepared.file_name();
         let section = prepared.info.sections[0].clone();

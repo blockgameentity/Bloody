@@ -66,6 +66,7 @@ impl Vram {
 /// `memory.total`, in MiB, one line per device. A machine with several cards
 /// answers several lines, and the *first* is the one a default Vulkan device
 /// picks — which is the card the run will use.
+#[allow(dead_code)]
 pub fn now() -> Option<Vram> {
     fresh()
 }
