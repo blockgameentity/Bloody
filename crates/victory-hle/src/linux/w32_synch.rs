@@ -40,6 +40,9 @@ const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 /// `INFINITE`: wait with no deadline.
 const INFINITE: u32 = u32::MAX;
+/// How long an `INFINITE` wait sleeps between re-checks. Small enough that a
+/// stall is noticed and reported, large enough not to spin.
+const WAIT_SLICE: Duration = Duration::from_millis(250);
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_ALREADY_EXISTS`: what a named object creation reports.
@@ -226,13 +229,22 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
             }
         }
         match deadline {
-            None => object.changed.wait(&mut state),
+            // An infinite wait is waited for in slices, not once: a `Condvar`
+            // wait with no deadline never returns for the thread that entered
+            // it, so the "blocked for" line below could never run -- the one
+            // place that says *which* handle a title is stuck on was silent
+            // exactly when it was needed. A slice also lets a signaller that
+            // did not notify (a `SetEvent` racing a `ResetEvent`, say) be
+            // noticed by the next pass.
+            None => {
+                object.changed.wait_for(&mut state, WAIT_SLICE);
+            }
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return WAIT_TIMEOUT;
                 }
-                object.changed.wait_for(&mut state, deadline - now);
+                object.changed.wait_for(&mut state, (deadline - now).min(WAIT_SLICE));
             }
         }
     }
