@@ -2179,18 +2179,52 @@ mod state {
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
-    pub(super) use super::ignored_state as stencil_ref;
-    pub(super) use super::ignored_state as depth_bounds;
-    /// `OMSetRenderTargets`, counted: see [`saw_pipeline`].
+    /// `OMSetRenderTargets`: counted, and each target names a title resource
+    /// whose Vulkan image is made here if it is not there yet.
+    ///
+    /// Making the image is not binding it: nothing opens a rendering pass on
+    /// it yet ([`crate::target`]). What this buys is the measurement — how
+    /// many of the title's targets this device can express as an image, which
+    /// is the number the pass has to be written against, and a refusal names
+    /// itself the first time.
     pub(super) extern "win64" fn targets(
         _: This,
         count: u32,
-        _handles: *const u64,
-        _one_range: i32,
-        _depth: *const u64,
+        handles: *const u64,
+        one_range: i32,
+        depth: *const u64,
     ) {
         saw_targets(count);
+        let Some(queue) = crate::record::shared() else {
+            return;
+        };
+        let recorder = queue.lock();
+        // The handles a call names: with one range, the rest follow the first
+        // at the render target view size (128 bytes), as on the host path.
+        let views: Vec<u64> = if handles.is_null() {
+            Vec::new()
+        } else if one_range != 0 {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+        } else {
+            // SAFETY: the title passes `count` handles.
+            unsafe { std::slice::from_raw_parts(handles, count as usize) }.to_vec()
+        };
+        // SAFETY: the title passes a depth handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        for view in views.into_iter().chain([depth]) {
+            let Some(record) = crate::descriptor::rtv_record(view) else {
+                crate::target::missed();
+                continue;
+            };
+            if let Some(desc) = crate::resource::description_of(record.resource) {
+                crate::target::image(recorder.device(), record.resource, &desc);
+            }
+        }
     }
+    pub(super) use super::ignored_state as stencil_ref;
+    pub(super) use super::ignored_state as depth_bounds;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
     pub(super) use super::ignored_state as viewports;

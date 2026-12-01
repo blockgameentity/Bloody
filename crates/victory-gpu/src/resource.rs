@@ -3662,6 +3662,18 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// A title resource's description, for the target that has no host copy:
+/// its Vulkan image is made from this rather than from a D3D12 texture.
+#[cfg(not(windows))]
+pub(crate) fn description_of(this: This) -> Option<ResourceDesc> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our resources. It outlives the read:
+    // the object is not released from inside its own method.
+    Some(unsafe { (*this.cast::<Resource>()).desc })
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
@@ -3669,7 +3681,6 @@ pub(crate) fn is_resource(this: This) -> bool {
     crate::host::read_into(this.cast(), &mut table)
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
-
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

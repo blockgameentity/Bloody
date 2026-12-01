@@ -1147,7 +1147,11 @@ extern "win64" fn present(
             Some(format!(
                 "{rendering} rendering passes opened, {pipelines} pipelines bound \
                  (a draw needs one of each); the title asked for {target_calls} \
-                 target sets naming {targets} targets and {binds} pipeline binds"
+                 target sets naming {targets} targets and {binds} pipeline binds; \
+                 images {} made, {} targets named no view, {} descriptions Vulkan cannot express",
+                 crate::target::counts().0,
+                 crate::target::missed_count(),
+                 crate::target::counts().1
             ))
         } else {
             None
