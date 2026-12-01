@@ -104,6 +104,44 @@ nix develop --impure --command cargo build -p victory -p victory-harness
 The only exception to running through `victory-soak` is a run that *must* be
 interactive — a window, input, or a live frame time worth measuring.
 
+## `--screenshot <N>`: a report counts frames; it cannot show you one.
+
+A soak report counts presented frames, names the call that failed and tallies
+what led there, and none of that separates a wrong picture from a missing one: a
+frame cleared to the wrong colour presents, and so does geometry built from a
+vertex buffer read at the wrong stride. Both are green numbers over a black
+screen, and the report is honest about neither.
+
+So `victory-soak --screenshot <N>` writes frame N as a PNG, `--screenshot all`
+writes every frame the soak lists instead of just the one, and
+`--screenshot-dir <dir>` says where they land — otherwise they sit next to the
+`report.json` of the same `--out`. Ask for the frames you care about, then look
+at them; the file is the feedback.
+
+Reach for it whenever the question is visual: a shader that compiles, binds and
+draws nothing, the purple/pink of a texture uploaded in the wrong format or a
+sampler with nothing bound, a vertex buffer decoded at the wrong stride or
+offset, a frame that is one flat clear colour because nothing after the clear
+was recorded. Say what the image showed in the commit that fixes it.
+
+### The screenshot is the *current* status, not a pretty frame
+
+A screenshot of frame 8 of a healthy run shows a black screen and tells you
+nothing. What a Status section needs is the frame that shows **what is blocking
+now** — the defect itself, from the run that reproduces it:
+
+- the frame where the picture goes wrong, not where it is merely empty: a
+  crashed run's last presented frame, a frame that spikes (a stall's, an
+  out-of-memory run's, the frame a `--repeat` batch shows the fault on);
+- the run has to be the one that *failed*, so take it from that run's `--out`
+  directory (`--screenshot <N>` on the failing seeds, or `--screenshot all`
+  under `--repeat`/`--trials` and keep the one that faulted);
+- name what the defect looks like in the caption — "solid magenta", "half the
+  screen black", "one triangle in the corner" — because the next reader is
+  comparing their fix against that sentence, not against an abstract claim.
+
+A screenshot nobody captioned is a screenshot nobody can act on.
+
 ## Bring-up & Perf Toolkit
 
 - **Annotated x86-64 disassembly & xrefs:**
@@ -243,8 +281,14 @@ do this, in order:
 2. **Rewrite `README.md`'s [Status](#status) section** — frames presented, what
    is drawn, where the run stops, what crashes. Everything else in the file can
    stay; the Status table is the part that changes, and it has to be true.
-3. **Commit the README with that measurement** in the message.
-4. **Push.**
+3. **Screenshot the current status**, into the [Status](#status) section
+   beside the numbers: the frame that shows what is blocking — see
+   [the screenshot is the current status](#the-screenshot-is-the-current-status-not-a-pretty-frame).
+   Run the soak that reproduces the problem, ask for that frame, and put the
+   PNG in the repository with a caption saying what it shows. A push whose
+   Status has no image is a Status that has not been looked at.
+4. **Commit the README with that measurement** in the message.
+5. **Push.**
 
 Do not push with a stale Status, and do not rewrite the whole file when the
 status is what changed: a README whose diff is one table row plus one sentence

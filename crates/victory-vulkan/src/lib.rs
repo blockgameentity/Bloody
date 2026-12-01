@@ -34,6 +34,7 @@ pub mod pipeline;
 pub mod present;
 pub mod png;
 pub mod presenter;
+pub mod readback;
 pub mod query;
 pub mod resource;
 pub mod robust;
