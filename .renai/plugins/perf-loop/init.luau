@@ -28,12 +28,14 @@
 --    jobs this loop is made of, doing it here is faster. Both answers are the
 --    tool's: `perf-loop.plan { subtasks = n }` says whether to fan out.
 --
--- 4. **Do not reach the context ceiling.** This model's window is 1,048,560
---    tokens (neuralwatt/deepseek-v4.1-flash) and a restart is owed at 943,704,
+-- 4. **Do not reach the context ceiling.** The window is 1,048,560 tokens
+--    (neuralwatt/deepseek-v4.1-flash) and a restart is owed at 500,000 -- the
+--    point this project chose, comfortably inside the window rather than at
+--    its 90% mark, so a handover always has room to be written in,
 --    so the loop measures its own context every turn
 --    (`session:limits()` reports the window, the restart threshold and the
---    count used; `perf-loop.context` for the same numbers). At 90% of the
---    window (and again 75k later in a session that kept running past its own
+--    count used; `perf-loop.context` for the same numbers). At 500,000 tokens
+--    (and again 75k later in a session that kept running past its own
 --    restart point), `perf-loop.context` writes
 --    the handover brief for the successor and `perf-loop.restart` spends it:
 --    `session.restart` mints a fresh session, the loop's ledger lives in
@@ -75,15 +77,15 @@ local BOOT_SLOT = "perf-loop:boot-slot:v1"
 -- again and mint a second session that minted a third.
 local GATE = "perf-loop:restart-gate:v1"
 
--- The context this loop is written against: 1,048,560 tokens for
--- neuralwatt/deepseek-v4.1-flash, a restart owed at 943,704 -- 90% of that
--- window, so the handover has room. The live window is read from
--- `session:limits()` and only overrides these when one is published.
+-- The context this loop is written against: a 1,048,560-token window for
+-- neuralwatt/deepseek-v4.1-flash, with the restart owed at 500,000. The live
+-- window is read from `session:limits()` and only overrides the window when
+-- one is published; the threshold is this project's choice and stays.
 local WINDOW = 1048560
-local RESTART_AT = 943704
+local RESTART_AT = 500000
 -- A restart too early throws away a session that still had room; one too late
--- is compaction. So: at 90% of the window -- which, for a successor that starts
--- near zero, is simply the same 943k again.
+-- is compaction. 500,000 is roughly half the window, which is the point this
+-- project picked: the handover brief is long, and a successor starts near zero.
 local AT_PERCENT = 0.9
 local REARM = 75000
 
@@ -411,17 +413,21 @@ end
 local function context()
     local s = state:for_plugin()
     local now, window, threshold = nil, WINDOW, RESTART_AT
-    -- The window and the restart point are facts about the model, so they are read
-    -- from `session:limits()` (see `live_limits`) and never guessed from anything
-    -- narrower.
+    -- The window is a fact about the model, so it is read from
+    -- `session:limits()` (see `live_limits`) and never guessed from anything
+    -- narrower. The restart point is the project's own choice and is *not*
+    -- taken from the host: a host that publishes 90% of the window would put
+    -- the handover at the ceiling, and this loop restarts at `RESTART_AT`.
     local published = live_limits()
     if published ~= nil then
         window = number(published.context_window) or window
-        threshold = number(published.restart_at) or threshold
         now = number(published.used) or number(published.context_tokens)
             or number(published.used_tokens)
     end
     local at = math.min(threshold, math.floor(window * AT_PERCENT))
+    -- With `RESTART_AT` well inside the window (500,000 of 1,048,560) the
+    -- percentage never binds; it stays as the guard for a model whose window
+    -- is smaller than the threshold.
     -- The gate stops a second restart in the session that already spent one: it
     -- only raises the bar while the count is still at or past the previous
     -- restart point. A successor starts near zero, so it is below the gate and
@@ -1495,7 +1501,7 @@ return {
         },
 
         checkpoint = {
-            summary = "Save or read active working state so 943k-token handovers lose zero context",
+            summary = "Save or read active working state so 500k-token handovers lose zero context",
             parameters = {
                 type = "object",
                 properties = {
@@ -2591,12 +2597,14 @@ asks about a number you chose yourself.
 
 ## The context ceiling, and the restart
 
-This model's window is 1,048,560 tokens (`neuralwatt/deepseek-v4.1-flash`) and the
-restart is owed at 943,704. The loop reads both numbers live from
+The window is 1,048,560 tokens (`neuralwatt/deepseek-v4.1-flash`) and the
+restart is owed at **500,000** -- this project's own point, not the host's 90%
+mark, so a handover always has room to be written in. The loop reads the window
+live from
 `session:limits()` when the build publishes them, and only falls back to those two
 constants when it does not (an unpublished window is an assumption, not a fact).
 
-The restart threshold is **90% of the window** -- 943k here: early enough that
+The restart threshold is **500,000 tokens**: early enough that
 the handover itself has room, late enough not to throw a session away. A session
 that keeps running past its own restart point waits a further 75k.
 `perf-loop.context` reports `used`, `at`, `restart_owed` and the brief; `perf-loop.restart` spends it through `session.restart`. The successor is a
