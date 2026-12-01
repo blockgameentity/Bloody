@@ -16,6 +16,8 @@ use super::*;
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// What is being found, until it is.
+// `parking_lot` for both: its `Condvar` takes and returns its own guard, so
+// this pair is consistent -- no `std::sync` exception needed here.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, parking_lot::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close.
@@ -32,7 +34,7 @@ impl Coming {
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
             }
-            found = self.1.wait(found);
+            self.1.wait(&mut found);
         }
     }
 

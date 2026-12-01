@@ -1893,7 +1893,9 @@ fn wide(jobs: Vec<Job>) {
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // `std::sync::Mutex`: its partner is a `std::sync::Condvar`, whose `wait`
+    // hands that guard back (AGENTS.md's exception).
+    let left = Arc::new((std::sync::Mutex::new(jobs.len()), std::sync::Condvar::new()));
     // Jobs not done yet, for [`wait_spin`]: read without the lock the helpers
     // take when they are done (the count under the lock is the one waited on).
     let undone = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
@@ -1906,7 +1908,7 @@ fn wide(jobs: Vec<Job>) {
             queue.push_back(Box::new(move || {
                 job();
                 undone.fetch_sub(1, Ordering::Release);
-                let mut n = left.0.lock();
+                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {
                     left.1.notify_all();
@@ -1920,7 +1922,7 @@ fn wide(jobs: Vec<Job>) {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
     loop {
-        let job = workers.jobs.lock().pop_front();
+        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -1930,8 +1932,8 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     spin_for(wait_spin(), || undone.load(Ordering::Acquire) == 0);
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock();
+    spin(|| left.0.try_lock().map(|n| *n == 0).unwrap_or(false));
+    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
@@ -4205,7 +4207,6 @@ impl Shadow {
         let busy: Vec<(usize, usize)> = self
             .pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
@@ -4466,7 +4467,6 @@ impl Shadow {
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .copied()
             .filter(|&(a, e)| a < to && e > from)

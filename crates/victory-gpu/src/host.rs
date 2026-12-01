@@ -3367,8 +3367,10 @@ static LINE: std::sync::Mutex<Line> = std::sync::Mutex::new(Line {
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
-fn line() -> parking_lot::MutexGuard<'static, Line> {
-    LINE.lock()
+/// [`LINE`] held; a poisoned lock is still the flight line, so the value is
+/// taken rather than the guard refused.
+fn line() -> std::sync::MutexGuard<'static, Line> {
+    LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).

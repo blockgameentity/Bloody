@@ -196,12 +196,17 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        let run = || match &link {
-            None => victory_spirv_emit::translate(c).map(HostShader::from).map_err(|e| e.to_string()),
-            Some(MeshLink::Pixel) => emit::link_pixel(c),
-            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        // A SPIR-V module states its own interface, so there is nothing to
+        // link (`emit::link_pixel`/`link_mesh` answer `Err` for that reason):
+        // a linked or masked variant is a translation of the same container
+        // with the switch set.
+        let run = || {
+            let _ = &link;
+            victory_spirv_emit::translate(c)
+                .map(HostShader::from)
+                .map_err(|e| e.to_string())
         };
-        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
+        emit::with_program(&hash[..16], || emit::with_pixel_mask(masked, run))
         .map_err(|e| e.to_string())
     };
     let mut key = build();
@@ -406,7 +411,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let spirv = r.list()?;
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -452,7 +457,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     r.0.is_empty().then_some(HostShader {
         stage,
-        dxil,
+        spirv,
         user_data,
         samplers,
         static_samplers,
