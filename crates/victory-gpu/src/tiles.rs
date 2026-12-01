@@ -714,6 +714,6 @@ pub(crate) fn status() {
 }
 
 #[cfg(test)]
-#[path = "tiles/tests/part25.rs"]
-mod part25;
+#[path = "tiles/tests.rs"]
+mod tests;
 

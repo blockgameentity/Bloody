@@ -1588,6 +1588,6 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-#[path = "w32_base/tests/part112.rs"]
-mod part112;
+#[path = "w32_base/tests.rs"]
+mod tests;
 

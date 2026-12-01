@@ -329,6 +329,6 @@ static DEVICE_VTABLE: Methods<6> = Methods([
 ]);
 
 #[cfg(test)]
-#[path = "xuser/tests/part53.rs"]
-mod part53;
+#[path = "xuser/tests.rs"]
+mod tests;
 

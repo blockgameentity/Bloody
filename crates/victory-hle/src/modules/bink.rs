@@ -310,6 +310,5 @@ impl ImportResolver for SkipMovies<'_> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests;
 

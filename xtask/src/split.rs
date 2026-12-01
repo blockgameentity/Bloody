@@ -191,13 +191,15 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
     let block = &lines[s - 1..e];
     let inner = inline_module(block);
     let part = match &inner {
+        // An inline module keeps its own name: `mod tests { .. }` in
+        // `watch.rs` becomes `watch/tests.rs`, not `watch/tests/part12.rs`.
         Some((open, _, _)) => {
             let name = open
                 .trim_start_matches("mod ")
                 .trim_end_matches('{')
                 .trim()
                 .to_owned();
-            stem.join(&name).join(format!("part{k}.rs"))
+            stem.join(format!("{name}.rs"))
         }
         None => PathBuf::from(format!("{}_part{k}.rs", stem.display())),
     };

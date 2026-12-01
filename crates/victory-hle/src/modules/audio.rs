@@ -951,6 +951,6 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-#[path = "audio/tests/part84.rs"]
-mod part84;
+#[path = "audio/tests.rs"]
+mod tests;
 

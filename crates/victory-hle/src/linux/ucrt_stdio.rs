@@ -1398,6 +1398,6 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-#[path = "ucrt_stdio/tests/part81.rs"]
-mod part81;
+#[path = "ucrt_stdio/tests.rs"]
+mod tests;
 

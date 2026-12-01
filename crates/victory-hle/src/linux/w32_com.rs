@@ -335,6 +335,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests;
 
