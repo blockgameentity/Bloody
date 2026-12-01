@@ -346,6 +346,35 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// Reads `out.len()` bytes of `at` from this process's own address space,
+/// false (and `out` untouched) where any of them has nothing behind it.
+#[cfg(windows)]
+fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
+    crate::host::read_into(at as *const u8, out)
+}
+
+/// Reads `out.len()` bytes of `at` from this process's own address space,
+/// false where any of them has nothing behind it.
+///
+/// `/proc/self/mem` asks the page tables the same question a load would, and
+/// answers `EIO` for a page that is not there instead of raising; a read of a
+/// process's own memory needs no more than that, and it keeps this file's
+/// diagnostics off the fault path.
+#[cfg(not(windows))]
+fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(mem) = std::fs::File::open("/proc/self/mem") else {
+        return false;
+    };
+    match mem.read_exact_at(out, at as u64) {
+        Ok(()) => true,
+        Err(_) => {
+            out.fill(0);
+            false
+        }
+    }
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -370,24 +399,61 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
         unsafe { *out = std::ptr::null() };
     }
     if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
+        // Sixteen 64-bit words at `at`, or `None` where they cannot be read:
+        // neither pointer is known to be mapped, and the title may be
+        // writing them.
+        //
+        // Reading this was Windows-only, so on the machine the port is
+        // developed on the warning said `description=None` for both slots --
+        // the one fact that would let the two methods be written. Each host
+        // answers with the read it already has that fails instead of
+        // faulting: the kernel on Windows, `/proc/self/mem` here, where the
+        // page tables answer `EIO` for an address with nothing behind it.
         let words = |at: usize| -> Option<Vec<u64>> {
+            if at == 0 {
+                return None;
+            }
             let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
+            let read = read_without_faulting(at, &mut bytes);
+            read.then(|| {
                 bytes
-                    .as_chunks::<8>().0.iter()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
                     .collect()
             })
         };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        // What each `(pointer, length)` pair of the description points at, on
+        // the first call of each slot: the words after the first are pairs, and
+        // a pair whose length is a plausible byte count is a block of its own.
+        // Bounded to the first 32 bytes of each, because the point is to learn
+        // the shape, not to copy the title's data.
+        if calls == 1
+            && let Some(words) = description.as_ref()
+        {
+            for pair in words.get(1..).unwrap_or_default().chunks_exact(2) {
+                let (at, len) = (pair[0] as usize, pair[1]);
+                if at == 0 || len == 0 || len > 0x1_0000 {
+                    continue;
+                }
+                let mut bytes = [0u8; 32];
+                if !read_without_faulting(at, &mut bytes) {
+                    continue;
+                }
+                tracing::warn!(
+                    slot = format_args!("{:#x}", SLOT),
+                    at = format_args!("{at:x}"),
+                    len,
+                    first_bytes = format_args!("{bytes:x?}"),
+                    "a pipeline description points at a block"
+                );
+            }
+        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
