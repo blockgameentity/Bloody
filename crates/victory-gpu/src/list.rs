@@ -1403,7 +1403,18 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     // to tell apart from a title that never binds anything.
     #[cfg(not(windows))]
     {
-        let _ = this;
+        // The bind the counter only counted. A title pipeline becomes a
+        // Vulkan pipeline on its first use, and the list records the bind --
+        // so a draw that reaches `can_draw` has one, and the frame line's
+        // "pipelines bound" is a number that moves. The pipeline is made
+        // before the list is locked: making one takes the queue's lock.
+        let command = crate::pipeline::vulkan::bind_command(&crate::pipeline::shaders_of(pipeline));
+        if let Some(command) = command {
+            if let Some(mut list) = vulkan(this) {
+                list.stream_mut().push(command);
+            }
+            state::pushed_pipeline();
+        }
         state::saw_pipeline();
     }
 }

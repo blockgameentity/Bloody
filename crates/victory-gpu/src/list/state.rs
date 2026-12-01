@@ -41,10 +41,26 @@ pub(crate) fn asked() -> (u64, u64, u64) {
     )
 }
 
-/// The two counts. Nothing increments them yet: the console's
-/// `OMSetRenderTargets`/`SetPipelineState` calls do not reach this module
-/// as stream commands, so a screenshot has nothing to read and a draw has
-/// nothing to draw into. [`asked`] says whether the title asked at all.
+/// A `BindPipeline` was pushed into the list's Vulkan recording: the title
+/// pipeline became a Vulkan one on its first bind
+/// ([`crate::pipeline::vulkan`]), and a draw inside a rendering pass now has
+/// the half of `can_draw` a bind can supply.
+///
+/// The passes stay at zero because nothing opens one yet; [`asked`] says
+/// whether the title asked for a target set at all.
+pub(super) fn pushed_pipeline() {
+    PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A rendering pass opened on a title's targets ([`targets`]): the other half
+/// of `CommandBuffer::can_draw`.
+pub(super) fn pushed_pass() {
+    PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The two counts. `PASSES` rises when a rendering pass is opened -- which
+/// nothing does yet -- and `PIPELINES` when a title pipeline is bound as a
+/// Vulkan one. [`asked`] says whether the title asked at all.
 pub(crate) fn pushed() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (PASSES.load(Relaxed), PIPELINES.load(Relaxed))
@@ -109,7 +125,7 @@ pub(super) use super::ignored_state as scissors;
 /// is the number the pass has to be written against, and a refusal names
 /// itself the first time.
 pub(super) extern "win64" fn targets(
-    _: This,
+    this: This,
     count: u32,
     handles: *const u64,
     one_range: i32,
@@ -134,7 +150,15 @@ pub(super) extern "win64" fn targets(
     };
     // SAFETY: the title passes a depth handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-    for view in views.into_iter().chain([depth]) {
+    // What the pass names: the images and views just made, in attachment
+    // order, and which of them is the depth one.
+    let mut color: Vec<(u64, u64)> = Vec::new();
+    let mut depth_pair: Option<(u64, u64)> = None;
+    let mut color_formats: Vec<i32> = Vec::new();
+    let mut depth_format: Option<i32> = None;
+    let mut extent = (0u32, 0u32);
+    let last = views.len();
+    for (at, view) in views.into_iter().chain([depth]).enumerate() {
         // A null handle is no target: a call with no depth and no colour
         // names nothing to make, and counting it as a miss said the device
         // could not express a target the title never named.
@@ -150,10 +174,58 @@ pub(super) extern "win64" fn targets(
             crate::target::missed(view);
             continue;
         };
-        if let Some(desc) = crate::resource::description_of(record.resource) {
-            crate::target::image(recorder.device(), record.resource, &desc);
+        let Some(desc) = crate::resource::description_of(record.resource) else {
+            continue;
+        };
+        if crate::target::image(recorder.device(), record.resource, &desc).is_none() {
+            continue;
+        }
+        let Some((image, handle, format, width, height)) =
+            crate::target::handles(record.resource)
+        else {
+            continue;
+        };
+        if extent.0 == 0 {
+            extent = (width, height);
+        }
+        // `views` had `count` colour targets, so the handle at `last` is the
+        // depth one -- which is how the call itself names it.
+        if at >= last {
+            depth_pair = Some((image, handle));
+            depth_format = Some(format);
+        } else {
+            color.push((image, handle));
+            color_formats.push(format);
         }
     }
+    drop(recorder);
+    // The pass the frames are drawn in, recorded where the title asked for
+    // it: the title sets its targets, binds its pipeline against them, and
+    // draws. A call that names no target opens nothing, which is what a
+    // title that has just finished with its pass means.
+    if color.is_empty() && depth_pair.is_none() {
+        return;
+    }
+    crate::target::set_formats(color_formats, depth_format);
+    let Some(mut list) = super::vulkan(this) else {
+        return;
+    };
+    use victory_vulkan::stream::{Command, handles};
+    // One pass at a time: a title that sets its targets again closes the one
+    // it had, and `end_rendering` refuses a second close.
+    list.stream_mut().push(Command::EndRendering);
+    list.stream_mut().push(Command::BeginTarget {
+        color: color
+            .into_iter()
+            .map(|(image, view)| (handles::image(image), handles::image_view(view)))
+            .collect(),
+        depth: depth_pair.map(|(image, view)| {
+            (handles::image(image), handles::image_view(view))
+        }),
+        extent: handles::extent(extent.0.max(1), extent.1.max(1)),
+        clear: [0.0, 0.0, 0.0, 1.0],
+    });
+    pushed_pass();
 }
 pub(super) use super::ignored_state as stencil_ref;
 pub(super) use super::ignored_state as depth_bounds;

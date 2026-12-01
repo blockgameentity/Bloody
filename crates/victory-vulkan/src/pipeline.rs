@@ -591,6 +591,20 @@ impl Pipeline {
         self.pipeline
     }
 
+    /// This pipeline as the stream command that binds it.
+    ///
+    /// A caller that records into a stream (the console's list, replaying a
+    /// title's bind) needs the command rather than the call: a stream is a
+    /// value that can be built and replayed with no recording open, and the
+    /// bind is what `CommandBuffer::can_draw` is waiting for.
+    pub fn bind_command(&self) -> crate::stream::Command {
+        crate::stream::Command::BindPipeline {
+            point: self.point,
+            pipeline: self.pipeline,
+            layout: self.layout,
+        }
+    }
+
     /// Records a `vkCmdBindPipeline` plus the one descriptor set the layout
     /// has, so a caller cannot bind a pipeline without the parameters its
     /// shaders read.

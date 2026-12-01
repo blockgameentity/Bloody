@@ -1,0 +1,241 @@
+//! A title pipeline on this target's Vulkan device: what a console
+//! `SetPipelineState` is worth here.
+//!
+//! Without this, a bind was a counter: `list/state.rs` records how many times
+//! the title *asked* to bind a pipeline, and `CommandBuffer::can_draw` refuses
+//! every draw because no `vkCmdBindPipeline` was ever recorded. The frame line
+//! said so -- "0 rendering passes opened, 0 pipelines bound (a draw needs one
+//! of each)" -- and named only the half it could not fix.
+//!
+//! This is that half. A title pipeline's containers are translated to SPIR-V
+//! by the emitter every host already has, made into modules on the recorder's
+//! own device, and fixed into a `victory_vulkan::pipeline::Pipeline` against
+//! the layout every emitted module declares. Doing it on the first *bind*
+//! rather than at creation is decision 0007's: the title creates tens of
+//! thousands of pipelines while it loads and draws with a few thousand. Each
+//! is kept for the life of the process (a bound pipeline's handle is named by
+//! streams still in flight, so it is never destroyed), which leaks one
+//! `VkPipeline` per pipeline the title ever binds and nothing else.
+//!
+//! What this does not do yet: the rendering pass. A bind is legal outside one,
+//! and the counter it moves is the half of the blocked reason this module owns.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+
+use victory_vulkan::pipeline::{Graphics, Layout, Pipeline, Stage};
+use victory_vulkan::stream::Command;
+
+use super::Shader;
+
+/// `VICTORY_VULKAN_PIPELINES=1` turns it on; off by default.
+///
+/// Measured 2026-12-01, the run that made this the default: with it on, the
+/// boot aborts at 1.5 s with `parking_lot`'s "a condition variable with more
+/// than one mutex" out of `SleepConditionVariableCS`, on three of three runs;
+/// with it off, the same build runs its full 20 s (`ran past --for`). A
+/// pipeline made on a title thread is therefore not free and is not yet
+/// safe -- so it is a switch until the abort is understood, not a default.
+/// The translation is the other half: every pipeline the first frames bind
+/// was refused by the emitter (`v_mul_lo_u32` has no SPIR-V form, `spirv-val`
+/// OpStore type mismatch, a truncated `OpGroupAsyncCopy`), so no pipeline was
+/// made even with the switch on.
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VULKAN_PIPELINES").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Every pipeline made so far, by the stages and hashes it is built from.
+/// An entry with `None` is a pipeline that was asked for and refused, kept so
+/// that a title binding it every frame costs one lookup and no second warning.
+static MADE: OnceLock<Mutex<HashMap<String, Option<Arc<Pipeline>>>>> = OnceLock::new();
+
+/// The layout every emitted module is written against.
+static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// Pipelines made, and refused, since the start: what a report says instead of
+/// leaving a pipeline that never appeared to be guessed at.
+static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `(made, refused)`.
+pub(crate) fn counts() -> (u64, u64) {
+    (
+        COUNTS[0].load(Ordering::Relaxed),
+        COUNTS[1].load(Ordering::Relaxed),
+    )
+}
+
+/// One warning per distinct refusal: a title that binds a pipeline it cannot
+/// have does so every frame.
+fn refused(shaders: &[Arc<Shader>], why: &str) {
+    let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");
+    }
+}
+
+/// The stream command that binds the pipeline standing for `shaders`, making
+/// it on first use, or `None` where this target cannot make one.
+///
+/// The pass is part of the pipeline: under dynamic rendering a pipeline's
+/// attachment formats are checked against the pass it is drawn in, so the
+/// formats the title's last `OMSetRenderTargets` named are what this builds
+/// it for, and two passes with different formats are two pipelines.
+pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
+    if !on() || shaders.is_empty() {
+        return None;
+    }
+    // The window's format when the title has set no targets yet: a pipeline
+    // with no pass to match is one that will be drawn into the swapchain.
+    let (color, depth) = crate::target::formats().unwrap_or_else(|| {
+        (
+            vec![victory_vulkan::stream::handles::format_bits(
+                victory_vulkan::warm::window_format(),
+            )],
+            None,
+        )
+    });
+    let key = key(shaders, &color, depth);
+    let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    made.entry(key)
+        .or_insert_with(|| make(shaders, &color, depth))
+        .as_ref()
+        .map(|pipeline| pipeline.bind_command())
+}
+
+/// The pipeline a title pipeline's containers make, or `None`.
+fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Arc<Pipeline>> {
+    let queue = crate::record::shared()?;
+    let recorder = queue.lock();
+    let device = recorder.device();
+    let layout = match LAYOUT.get_or_init(|| Layout::new(device).ok()).as_ref() {
+        Some(layout) => layout,
+        None => {
+            refused(shaders, "vkCreatePipelineLayout refused the parameter block");
+            return None;
+        }
+    };
+    let mut modules = Vec::new();
+    for shader in shaders {
+        // The console's graphics stages that Vulkan takes as they are. A
+        // domain, hull or geometry shader is not made here: its stage needs
+        // state this module has no way to state yet, and a pipeline built
+        // without it would draw the wrong thing rather than nothing.
+        let stage = match shader.stage {
+            "vertex" => 0u8,
+            "pixel" => 1,
+            _ => continue,
+        };
+        let translation = match victory_spirv_emit::translate(shader.container()) {
+            Ok(translation) => translation,
+            Err(e) => {
+                refused(shaders, &format!("{} {} does not translate: {e}", shader.stage, shader.hash));
+                return None;
+            }
+        };
+        let module = match device.shader_module(&translation.spirv) {
+            Ok(module) => module,
+            Err(e) => {
+                refused(shaders, &format!("{} {} is not a module: {e}", shader.stage, shader.hash));
+                return None;
+            }
+        };
+        let flags = match victory_vulkan::warm::stage_of(stage) {
+            Ok(flags) => flags,
+            Err(e) => {
+                refused(shaders, &e);
+                return None;
+            }
+        };
+        modules.push((flags, module));
+    }
+    if modules.is_empty() {
+        refused(shaders, "no vertex or pixel stage to build a graphics pipeline from");
+        return None;
+    }
+    let stages: Vec<Stage<'_>> = modules
+        .iter()
+        .map(|(stage, module)| Stage {
+            stage: *stage,
+            module,
+        })
+        .collect();
+    use victory_vulkan::stream::handles::format;
+    let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
+    let depth = depth.map(format);
+    let began = std::time::Instant::now();
+    match Pipeline::graphics(
+        device,
+        layout,
+        &stages,
+        &color,
+        depth,
+        Graphics::default(),
+        Default::default(),
+    ) {
+        Ok(pipeline) => {
+            let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    pipelines = n,
+                    stages = ?shaders,
+                    ms = began.elapsed().as_secs_f64() * 1e3,
+                    "a title pipeline is now a Vulkan pipeline"
+                );
+            }
+            Some(Arc::new(pipeline))
+        }
+        Err(e) => {
+            refused(shaders, &e);
+            None
+        }
+    }
+}
+
+/// The stages and hashes a pipeline is built from, which is what makes two
+/// title pipelines the same pipeline here.
+fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> String {
+    let mut key = String::with_capacity(shaders.len() * 24 + 8 * color.len() + 8);
+    for shader in shaders {
+        key.push_str(shader.stage);
+        key.push(':');
+        key.push_str(&shader.hash);
+        key.push(';');
+    }
+    // The pass's formats, which a pipeline is fixed to: two draws of one
+    // title pipeline into two differently formatted targets are two host
+    // pipelines, and sharing one would be the validation error dynamic
+    // rendering reports rather than a wrong colour.
+    key.push('|');
+    for bits in color {
+        key.push_str(&format!("{bits:08x},"));
+    }
+    if let Some(bits) = depth {
+        key.push('/');
+        key.push_str(&format!("{bits:08x}"));
+    }
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_names_the_stages_hashes_and_the_pass() {
+        // No shaders is still a pass: the formats are what make two pipelines
+        // of the same shaders different host pipelines.
+        assert_eq!(key(&[], &[], None), "|");
+        assert_eq!(key(&[], &[0x25], Some(0x7e)), "|00000025,/0000007e");
+    }
+
+    #[test]
+    fn a_bind_needs_a_shader() {
+        assert!(bind_command(&[]).is_none());
+    }
+}

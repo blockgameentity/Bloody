@@ -15,6 +15,7 @@ use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
+use super::trans::Glsl;
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -53,6 +54,29 @@ impl<'a> Emitter<'a> {
                 let a = self.signed_of(b, inst, v.src[0], &v, 0);
                 let c = self.signed_of(b, inst, v.src[1], &v, 1);
                 b.isub(i32_, a, c)
+            }
+            // The low half of a 32-bit product, which is the whole of what
+            // `v_mul_lo_u32` promises: `OpIMul` on the bits, signed or
+            // unsigned, since the low 32 bits of a product are the same
+            // either way (SPIR-V's `IMul` is sign-agnostic for exactly this
+            // reason). A title's first frames call this on every index and
+            // offset arithmetic, and without it no pipeline translated at
+            // all -- `v_mul_lo_u32 has no SPIR-V form` refused the first two
+            // pipelines a bound list asked for.
+            "v_mul_lo_u32" | "v_mul_lo_i32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                b.imul(i32_, a, c)
+            }
+            // The high half of the unsigned product: `OpUMulExtended` gives
+            // both halves as a struct, and the second member is the one this
+            // keeps.
+            "v_mul_hi_u32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                let pair = b.struct_of(&[i32_, i32_]);
+                let halves = b.umul_extended(pair, a, c);
+                b.composite_extract(i32_, halves, 1)
             }
             "v_and_b32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
@@ -137,7 +161,12 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 };
-                let out = b.fma(f32_, a, c, d);
+                // GLSL.std.450's Fma, not a core opcode: SPIR-V has none,
+                // and the id this used to write (259) is `OpGroupAsyncCopy`,
+                // which is why every module with a fused multiply-add in it
+                // failed `spirv-val` with "End of input reached while
+                // decoding OpGroupAsyncCopy".
+                let out = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
                 self.output_modifier(b, out, &v)?
             }
             "v_mac_f32" => {
@@ -158,7 +187,7 @@ impl<'a> Emitter<'a> {
                     return Err(unsupported(inst));
                 };
                 let d = self.float_of(b, inst, third, &v, 2)?;
-                b.fma(f32_, a, c, d)
+                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
             }
             // `1 / x`, with the hardware's approximation off: SPIR-V's
             // `OpFDiv` is the exact divide, and the console's `iflag` form
@@ -215,7 +244,7 @@ impl<'a> Emitter<'a> {
             }
             // The legacy multiply ignores denormal flushing and has no
             // output modifier; for every finite input it is `OpFMul`.
-            "v_mul_legacy_f32" | "v_mul_f32" => {
+            "v_mul_legacy_f32" => {
                 let a = self.float_of(b, inst, v.src[0], &v, 0)?;
                 let c = self.float_of(b, inst, v.src[1], &v, 1)?;
                 b.fmul(f32_, a, c)

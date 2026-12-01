@@ -192,6 +192,20 @@ impl Image {
         self.image
     }
 
+    /// The same handle as the number a caller without `ash` can hold
+    /// (`victory-gpu` names a title texture's image by it, and
+    /// `stream::handles::image` turns it back).
+    pub fn raw(&self) -> u64 {
+        use ash::vk::Handle as _;
+        self.image.as_raw()
+    }
+
+    /// Its format as the number Vulkan gives it, likewise.
+    pub fn format_bits(&self) -> i32 {
+        use ash::vk::Handle as _;
+        self.description.format.as_raw()
+    }
+
     /// What it was created as.
     pub fn description(&self) -> Description {
         self.description
@@ -287,6 +301,12 @@ impl ImageView {
     /// The handle a descriptor or a rendering attachment names.
     pub fn handle(&self) -> vk::ImageView {
         self.view
+    }
+
+    /// The same handle as a number, for a caller without `ash`.
+    pub fn raw(&self) -> u64 {
+        use ash::vk::Handle as _;
+        self.view.as_raw()
     }
 }
 

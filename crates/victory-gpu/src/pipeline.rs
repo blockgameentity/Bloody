@@ -78,6 +78,13 @@ pub(crate) struct Shader {
     masked_twin: OnceLock<Arc<Shader>>,
 }
 
+impl Shader {
+    /// The console's bytes for this shader, which the emitter translates.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -502,7 +509,17 @@ pub(crate) fn bound(this: This) {
     }
 }
 
-/// The host pipeline of a title pipeline; `None` if one of its shaders does
+    /// The containers a pipeline was made from: what its first bind
+    /// translates and fixes into a Vulkan pipeline ([`vulkan::bind_command`]).
+    pub(crate) fn shaders_of(this: This) -> Vec<Arc<Shader>> {
+        if this.is_null() {
+            return Vec::new();
+        }
+        pipeline(this).shaders.clone()
+    }
+
+    /// The host pipeline of a title pipeline; `None` if one of its shaders does
+
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
@@ -923,6 +940,10 @@ pub(crate) mod description;
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// A bound title pipeline on the recorder's own device: the half of
+/// `CommandBuffer::can_draw` that a bind can supply without a rendering pass.
+#[cfg(not(windows))]
+pub(crate) mod vulkan;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run

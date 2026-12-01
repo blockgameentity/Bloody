@@ -332,6 +332,12 @@ fn dwords(name: &str) -> Option<u8> {
         .or_else(|| name.strip_prefix("global_store_"))
         .or_else(|| name.strip_prefix("flat_load_"))
         .or_else(|| name.strip_prefix("flat_store_"))
+        // A typed buffer read is the same dword count by the same suffix:
+        // `buffer_load_dwordx3` reads the three dwords `s_buffer_load_dwordx3`
+        // does, and refusing it left every shader that loads a struct through
+        // a descriptor untranslated.
+        .or_else(|| name.strip_prefix("buffer_load_"))
+        .or_else(|| name.strip_prefix("buffer_store_"))
         .or_else(|| name.strip_prefix("ds_read_"))
         .or_else(|| name.strip_prefix("ds_write_"))?;
     Some(match rest {

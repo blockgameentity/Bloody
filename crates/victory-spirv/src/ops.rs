@@ -103,7 +103,6 @@ pub enum Op {
     FSub = 131,
     IMul = 132,
     FMul = 133,
-    Fma = 259,
     UDiv = 134,
     SDiv = 135,
     FDiv = 136,

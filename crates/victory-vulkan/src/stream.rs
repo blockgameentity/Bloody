@@ -52,6 +52,25 @@ pub enum Command {
     },
     /// Closes the rendering pass.
     EndRendering,
+    /// Opens a rendering pass over a *title's* targets: the transitions those
+    /// images need from an undefined layout into a colour attachment, then
+    /// `vkCmdBeginRendering` over their views, cleared to `clear`.
+    ///
+    /// A separate variant from [`Command::BeginRendering`] because a title's
+    /// list names views it made itself and the layout it left them in is the
+    /// title's business: this is the whole of "start drawing into these",
+    /// with the two calls a pass needs kept together where a caller that has
+    /// no `ash` can reach them.
+    BeginTarget {
+        /// The colour images and their views, in attachment order.
+        color: Vec<(vk::Image, vk::ImageView)>,
+        /// The depth image and its view, when the pass has one.
+        depth: Option<(vk::Image, vk::ImageView)>,
+        /// The area the pass covers.
+        extent: vk::Extent2D,
+        /// What the colour attachments are cleared to.
+        clear: [f32; 4],
+    },
     /// Binds a pipeline and the layout its later commands use.
     BindPipeline {
         /// Graphics or compute.
@@ -324,11 +343,45 @@ pub mod handles {
     /// A byte count, which is `u64` in Vulkan and in the console's API.
     pub type DeviceSize = u64;
 
+    pub use ash::vk::Image;
+    pub use ash::vk::ImageView;
+
     /// A buffer handle from the address a title holds, or the null handle
     /// for the zero address the console uses for "none".
     pub fn buffer(address: u64) -> Buffer {
         Buffer::from_raw(address)
     }
+
+    /// An image handle from the number the caller holds: `victory-gpu` names
+    /// a title texture by the address of its record, and the image is that
+    /// number in a thinner type, exactly as `buffer` is for buffers.
+    pub fn image(address: u64) -> Image {
+        Image::from_raw(address)
+    }
+
+    /// A view handle, likewise ([`image`]).
+    pub fn image_view(address: u64) -> ImageView {
+        ImageView::from_raw(address)
+    }
+
+    /// An extent from two numbers, for a caller that has no `ash`.
+    pub fn extent(width: u32, height: u32) -> ash::vk::Extent2D {
+        ash::vk::Extent2D { width, height }
+    }
+
+    /// A format from the number `Image::format_bits` answers.
+    pub fn format(bits: i32) -> ash::vk::Format {
+        use ash::vk::Handle as _;
+        ash::vk::Format::from_raw(bits)
+    }
+
+    /// A format's number, the direction `format` reads.
+    pub fn format_bits(format: ash::vk::Format) -> i32 {
+        use ash::vk::Handle as _;
+        format.as_raw()
+    }
+
+
 }
 
 impl Command {
@@ -462,6 +515,45 @@ impl Command {
                 clears,
             } => commands.begin_rendering(color, *depth, *extent, clears),
             Command::EndRendering => commands.end_rendering(),
+            Command::BeginTarget {
+                color,
+                depth,
+                extent,
+                clear,
+            } => {
+                let mut barriers = Vec::with_capacity(color.len() + usize::from(depth.is_some()));
+                let mut views = Vec::with_capacity(color.len());
+                for (image, view) in color {
+                    barriers.push(crate::command::Barrier::Image {
+                        image: *image,
+                        from: vk::ImageLayout::UNDEFINED,
+                        to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        src: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        src_access: vk::AccessFlags2::empty(),
+                        dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    });
+                    views.push(*view);
+                }
+                let mut depth_view = None;
+                if let Some((image, view)) = depth {
+                    barriers.push(crate::command::Barrier::Image {
+                        image: *image,
+                        from: vk::ImageLayout::UNDEFINED,
+                        to: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        src: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+                        src_access: vk::AccessFlags2::empty(),
+                        dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    });
+                    depth_view = Some(*view);
+                }
+                commands.barrier(&barriers);
+                let clears = vec![vk::ClearValue {
+                    color: vk::ClearColorValue { float32: *clear },
+                }];
+                commands.begin_rendering(&views, depth_view, *extent, &clears);
+            }
             Command::BindPipeline {
                 point,
                 pipeline,
@@ -639,6 +731,7 @@ fn name_of(command: &Command) -> &'static str {
     match command {
         Command::Barrier(_) => "barrier",
         Command::BeginRendering { .. } => "begin_rendering",
+        Command::BeginTarget { .. } => "begin_target",
         Command::EndRendering => "end_rendering",
         Command::BindPipeline { .. } => "bind_pipeline",
         Command::PushConstants { .. } => "push_constants",

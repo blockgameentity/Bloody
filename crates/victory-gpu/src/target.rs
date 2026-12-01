@@ -112,6 +112,41 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     Some(())
 }
 
+/// The handles a rendering pass names for `resource`, with its format and
+/// size: `(image, view, format, width, height)`, all of them numbers so this
+/// crate keeps its distance from `ash`.
+pub(crate) fn handles(resource: This) -> Option<(u64, u64, i32, u32, u32)> {
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&(resource as usize))?;
+    let description = target.image.description();
+    Some((
+        target.image.raw(),
+        target.view.raw(),
+        target.image.format_bits(),
+        description.width,
+        description.height,
+    ))
+}
+
+/// The colour and depth formats the last `OMSetRenderTargets` named.
+///
+/// A pipeline is created with the formats of the pass it is drawn in -- a
+/// mismatch under dynamic rendering is a validation error rather than a
+/// wrong colour -- and a title binds its pipeline *after* it sets its
+/// targets, so the targets that are set when the bind arrives are the pass
+/// the pipeline is for. Kept as numbers for the same reason as [`handles`].
+static FORMATS: Mutex<Option<(Vec<i32>, Option<i32>)>> = Mutex::new(None);
+
+/// Records the formats of the pass a new target set opens.
+pub(crate) fn set_formats(color: Vec<i32>, depth: Option<i32>) {
+    *FORMATS.lock() = Some((color, depth));
+}
+
+/// `(colour formats, depth format)` of the pass the title last set, if any.
+pub(crate) fn formats() -> Option<(Vec<i32>, Option<i32>)> {
+    FORMATS.lock().clone()
+}
+
 /// Whether `resource` has an image: the view a rendering pass will name is
 /// made from it, and this is the question that needs no `vk` type in the
 /// answer (`victory-gpu` has no `ash` dependency, deliberately).

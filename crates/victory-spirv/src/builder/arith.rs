@@ -205,14 +205,6 @@ impl Builder {
         id
     }
 
-    /// `OpFma`: `a * b + c`, fused to one rounding.
-    pub fn fma(&mut self, ty: Id, a: Id, b: Id, c: Id) -> Id {
-        let id = self.module.id();
-        self.module
-            .op(Op::Fma, Some(ty), Some(id), &[a.0, b.0, c.0]);
-        id
-    }
-
     /// `OpGroupNonUniformBroadcastFirst`: one lane's value, every lane.
     pub fn group_broadcast_first(&mut self, ty: Id, group: Id, value: Id) -> Id {
         let id = self.module.id();
