@@ -185,14 +185,30 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
         anyhow::bail!("{file:?} has {} block(s); no {k}", found.len());
     };
     let stem = file.with_extension("");
-    let part = PathBuf::from(format!("{}_part{k}.rs", stem.display()));
+    // Where the part goes: a sibling for a plain block, and inside the
+    // module's own directory for one that was `mod NAME { .. }`, because
+    // that is where `mod NAME;` in this file looks.
+    let block = &lines[s - 1..e];
+    let inner = inline_module(block);
+    let part = match &inner {
+        Some((open, _, _)) => {
+            let name = open
+                .trim_start_matches("mod ")
+                .trim_end_matches('{')
+                .trim()
+                .to_owned();
+            stem.join(&name).join(format!("part{k}.rs"))
+        }
+        None => PathBuf::from(format!("{}_part{k}.rs", stem.display())),
+    };
+    if let Some(dir) = part.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     // A block that is an inline module (`mod tests { ... }`) becomes a file
     // at module level: the module's own line goes, its body comes out one
     // level shallower, and the last line -- the module's closing brace --
     // goes with it. Doing this here is what saves the hand edit (and the
     // orphaned brace) at every cut.
-    let block = &lines[s - 1..e];
-    let inner = inline_module(block);
     let mut body = String::new();
     if let Some((open, body_lines, _gated)) = &inner {
         // The gate goes on the declaration in the parent, not here: a part
@@ -227,11 +243,30 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
     fs::write(&part, body).with_context(|| format!("writing {}", part.display()))?;
     let name = part.file_stem().and_then(|n| n.to_str()).context("a name")?;
     let mut rest: Vec<&str> = lines[..s - 1].to_vec();
-    // An inline module that was `#[cfg(test)]` keeps that gate on the
-    // declaration; anything else is a plain module.
+    // The declaration names the module the way this file can see it: the
+    // inline module's own name (`mod tests;`, which finds `<name>/partK.rs`
+    // under the directory Rust looks in), or the part's file name. An inline
+    // module that carried `#[cfg(test)]` keeps that gate.
     let declaration = match &inner {
-        Some((_, _, true)) => format!("#[cfg(test)]\nmod {name};"),
-        _ => format!("mod {name};"),
+        Some((_, _, gated)) => {
+            // The part sits at `<module>/partK.rs`, which `mod <module>;`
+            // finds only through `<module>/mod.rs` or `<module>.rs`. The
+            // tool writes the file; the declaration names it directly, and
+            // the caller keeps the module's own name as the directory.
+            // `#[path]` is relative to this file's directory, so the part's
+            // own path below it is what goes in.
+            let path = part.strip_prefix(file.parent().unwrap_or(Path::new("."))).ok();
+            let path = path
+                .and_then(|p| p.to_str())
+                .unwrap_or(name)
+                .to_owned();
+            if *gated {
+                format!("#[cfg(test)]\n#[path = \"{path}\"]\nmod {name};")
+            } else {
+                format!("#[path = \"{path}\"]\nmod {name};")
+            }
+        }
+        None => format!("mod {name};"),
     };
     rest.extend(declaration.lines());
     rest.push("");
