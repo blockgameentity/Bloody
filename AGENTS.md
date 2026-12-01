@@ -84,6 +84,40 @@ when that happens.
   build is opt-in and never the default.
 - `cargo xtask keys dump | scan | verify` is the remapper's toolkit.
 
+## Running the title: always through `victory-soak`, always with the call trace
+
+Do not judge a boot with a bare `victory run`. It tells you the exit code and
+nothing else, and it will sit there until your own timeout expires — a bare run
+that "hung for 60 s" turned out to be the harness waiting, not the title. The
+soak is the instrument:
+
+```sh
+nix develop --impure --command cargo build -p victory -p victory-soak
+
+VICTORY_TRACE_CALLS=1 ./target/debug/victory-soak --for 20 --stall 5 -- \
+    ./target/debug/victory run /path/to/title.exe --execute
+```
+
+`--stall 5` is what turns "it stopped" into a verdict: `CRASHED` with an exit
+code, `STALLED` with the waiting threads, or `PASSED`. Read the `verdict` line
+first, then `last output:` — the soak keeps only a ~32 KiB tail, so a noisy run
+can push the interesting line out. If the report cuts off, re-run with a shorter
+`--for` rather than guessing.
+
+**`VICTORY_TRACE_CALLS=1` is the one that names the culprit.** It writes the last
+256 HLE calls, oldest first, to `target/calls.txt` when the title exits, and
+`target/calls.txt` is the first thing to read when a boot breaks somewhere
+unexplained. It is deliberately lock-free and file-free until exit, because the
+earlier version changed the timing enough to move the boot onto a different
+path. Its sibling `VICTORY_HLE_TRACE` is *not* safe that way: it slows the boot
+enough to expose a different hang, so use it only to answer a specific question
+and never to decide what the title does normally.
+
+`GetProcAddress` hits and misses both print to stderr under
+`VICTORY_TRACE_CALLS`, so a run that resolves two procedures and then faults
+names both. Stderr is swallowed when the title runs under the soak; run
+`victory` directly when you need to read those lines.
+
 ## Platforms
 
 The internals stay platform-independent. Anything that only makes sense on one

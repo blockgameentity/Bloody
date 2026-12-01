@@ -30,8 +30,8 @@
 --
 -- 4. **Do not reach the context ceiling.** This model's window is 400k and a
 --    restart is owed at 399k, so the loop measures its own context every turn
---    (`session.restart_at` / `restart_now`: the window and the restart
---    threshold; `perf-loop.context` for the same numbers). At 90% of the
+--    (`session:limits()` reports the window, the restart threshold and the
+--    count used; `perf-loop.context` for the same numbers). At 90% of the
 --    window (and again 75k later in a session that kept running past its own
 --    restart point), `perf-loop.context` writes
 --    the handover brief for the successor and `perf-loop.restart` spends it:
@@ -62,7 +62,7 @@ local GATE = "perf-loop:restart-gate:v1"
 -- The context this loop is written against: compact size 400k for
 -- mistral/deepseek-v4-1-flash-1017, a restart owed at 399k, so the handover
 -- starts with 1k to spare. The live window is read from
--- `session.restart_at` and only overrides these when one is published.
+-- `session:limits()` and only overrides these when one is published.
 local WINDOW = 400000
 local RESTART_AT = 399000
 -- A restart too early throws away a session that still had room; one too late
@@ -325,27 +325,42 @@ local function title_path()
     return path
 end
 
+-- What the host states about this session's model, or nil when it states nothing.
+--
+-- Asked, never restated: the window, the restart point and the provider's published rates
+-- are facts the provider or the build owns (`crates/renai-provider/src/model/rates.rs`),
+-- and a copy of them in this plugin is a copy that goes stale silently. Declared above its
+-- first caller because Luau binds a `local function` from the line it is defined on.
+local function live_limits()
+    local fn = session and session.limits
+    if type(fn) ~= "function" then
+        return nil
+    end
+    local ok, info = pcall(fn, session)
+    if not ok or type(info) ~= "table" then
+        return nil
+    end
+    return info
+end
+
 -- How full this session's context is, and what that means for this loop.
 --
--- The window is whatever renai publishes (`session.restart_at`); the constants
--- above are the fallback for a build that does not publish it, which is the
--- 400k this loop was written for. `restart` is what `perf-loop.restart` acts
+-- The window is whatever renai publishes through `session:limits()`; the
+-- constants above are the fallback for a build that publishes nothing, which is
+-- the 400k this loop was written for. `restart` is what `perf-loop.restart` acts
 -- on: once owed, every turn keeps it owed until the session is handed over.
 local function context()
     local s = state:for_plugin()
     local now, window, threshold = nil, WINDOW, RESTART_AT
-    -- `session` here exposes only `restart`; the live counter is read when a
-    -- build publishes one, and this loop falls back to WINDOW/RESTART_AT.
-    local live = session and session.restart_at
-    if type(live) == "function" then
-        local called, info = pcall(live, session)
-        if called and type(info) == "table" then
-            now = number(info.used) or number(info.tokens) or number(info.context_tokens) or number(info.used_tokens)
-            window = number(info.window) or number(info.context_window) or window
-            threshold = number(info.restart_at) or threshold
-        elseif called and type(info) == "number" then
-            now = info
-        end
+    -- The window and the restart point are facts about the model, so they are read
+    -- from `session:limits()` (see `live_limits`) and never guessed from anything
+    -- narrower.
+    local published = live_limits()
+    if published ~= nil then
+        window = number(published.context_window) or window
+        threshold = number(published.restart_at) or threshold
+        now = number(published.used) or number(published.context_tokens)
+            or number(published.used_tokens)
     end
     local at = math.min(threshold, math.floor(window * AT_PERCENT))
     -- The gate stops a second restart in the session that already spent one: it
@@ -379,36 +394,96 @@ end
 -- agents make the work slower rather than faster.
 local FAN_IN_SUBTASKS = 3
 
--- The provider's own rates, as published for the model this loop runs on. They are
--- not a setting anywhere in the config (the only related knob is `concurrency`,
--- per provider), so the loop carries them: a fan-out is the one thing that spends
--- 22 requests a second, and a plan that ignores the ceiling is a plan that gets
--- `429` and then blames the workers.
-local LIMITS = {
-    model = "deepseek-v4-1-flash-1017",
-    requests_per_second = 22.22,
-    tokens_per_minute = 10000000,
-    audio_seconds_per_minute = 14400,
-    ocr_pages_per_minute = 2500,
-    max_upload_mb = 100,
-}
+-- The provider's published rates, for **one model** -- read from Renai, never restated
+-- here.
+--
+-- A request rate is a fact the provider states about a specific model, so Renai keeps
+-- it in the provider (`crates/renai-provider/src/model/rates.rs`) and publishes it as
+-- `session:limits()`. That table is Mistral's, and it is `deepseek-v4-1-flash-1017`'s:
+-- `mistral-large`, `mistral-medium` and every other model Mistral serves have their own
+-- limits, which are not these. A build that does not publish the operation leaves the
+-- rate **unstated**, and the loop says so instead of pacing a fan-out to a number the
+-- provider never published for the model it is actually running.
+-- The published limits that apply to this session, or `nil` and the reason.
+--
+-- Nothing is invented when the provider states nothing: no local copy, no provider-wide
+-- default, and no borrowing from the model the loop was first written for.
+local function published_limits()
+    local live = live_limits()
+    if live == nil then
+        return nil, "unstated: this build publishes no session:limits"
+    end
+    if type(live.model) ~= "string" then
+        return nil, "unstated: this build does not say which model the session runs on"
+    end
+    local bare = live.model:match("[^/]+$") or live.model
+    local rates = live.rates
+    if type(rates) ~= "table" or not rates.stated or rates.requests_per_second == nil then
+        return nil, "unstated: the provider publishes no request rate for " .. bare
+    end
+    local upload = rates.max_upload_bytes
+    return {
+        applies_to = bare,
+        requests_per_second = rates.requests_per_second,
+        tokens_per_minute = rates.tokens_per_minute,
+        audio_seconds_per_minute = rates.audio_seconds_per_minute,
+        ocr_pages_per_minute = rates.ocr_pages_per_minute,
+        max_upload_mb = upload ~= nil and math.floor(upload / (1024 * 1024)) or nil,
+        source = rates.source,
+    }, "published for " .. bare
+end
 
 -- How much of the request rate a fan-out of `workers` spends, assuming each turn
 -- takes about a second. Above the ceiling the workers queue and the run slows
 -- down, which is the failure this is meant to prevent, so the answer is a cap.
+--
+-- An unstated rate is not a cap of zero and not a cap of infinity: there is no
+-- answer, and the block says so rather than borrowing another model's number.
 local function rate_check(workers)
+    local limits, why = published_limits()
+    if limits == nil then
+        return {
+            stated = false,
+            planned_requests_per_second = workers,
+            note = why .. "; the loop will not pace a fan-out to another model's ceiling",
+        }
+    end
     local per_second = workers
     return {
-        requests_per_second = LIMITS.requests_per_second,
+        stated = true,
+        model = limits.applies_to,
+        source = limits.source,
+        requests_per_second = limits.requests_per_second,
         planned_requests_per_second = per_second,
-        within = per_second <= LIMITS.requests_per_second,
-        note = per_second <= LIMITS.requests_per_second
-            and "inside the provider's request rate"
+        within = per_second <= limits.requests_per_second,
+        note = per_second <= limits.requests_per_second
+            and "inside the provider's request rate for this model"
             or string.format(
-                "%d workers/sec is past the provider's %.2f/sec: spawn fewer at once, or await before spawning more",
-                per_second, LIMITS.requests_per_second
+                "%d workers/sec is past the provider's %.2f/sec for this model: spawn fewer at once, or await before spawning more",
+                per_second, limits.requests_per_second
             ),
     }
+end
+
+-- The one sentence the handover brief prints about the request rate.
+local function rate_sentence()
+    local limits = published_limits()
+    if limits == nil then
+        return "The provider's request rate for this model is unstated, so wait for a wave to finish rather than assuming a ceiling."
+    end
+    return string.format(
+        "The provider allows %.2f requests a second for %s, so await a wave before spawning the next.",
+        limits.requests_per_second, limits.applies_to
+    )
+end
+
+-- The worker count a request-rate ceiling allows, or the count itself when unstated.
+local function worker_cap(workers)
+    local limits = published_limits()
+    if limits == nil then
+        return workers
+    end
+    return math.min(workers, math.floor(limits.requests_per_second))
 end
 
 -- What this machine can actually run at once.
@@ -515,8 +590,11 @@ end
 -- it. Every term is answered, so a surprising number has a named cause.
 local function capacity(refresh)
     local m = machine(refresh)
+    local limits, why = published_limits()
     local terms = {
-        provider_rate = math.floor(LIMITS.requests_per_second),
+        -- An unstated rate bounds nothing here (the same rule VRAM follows when the
+        -- box has no card); the report names it instead of inventing a number.
+        provider_rate = limits ~= nil and math.floor(limits.requests_per_second) or math.huge,
         session_cap = WORKER_CAP,
         -- 1.5x the threads, matching `budget::default_slots()`. Measured on the
         -- real title (120 trials): 28 slots 2763 ms, 42 slots 1443, 64 slots 1474;
@@ -547,6 +625,7 @@ local function capacity(refresh)
     return {
         workers = workers,
         bound_by = bound,
+        rate_unstated = limits == nil and why or nil,
         terms = terms,
         machine = m,
         gpu = m.gpu,
@@ -559,7 +638,7 @@ local function capacity(refresh)
         why = string.format(
             "%d worker(s): bound by %s (%s by rate, %s by session cap, %s by cpu, %s by ram, %s by vram; "
                 .. "%d MiB vram reserved for whatever else holds the card)",
-            workers, bound, tostring(terms.provider_rate), tostring(terms.session_cap), tostring(terms.cpu),
+            workers, bound, limits ~= nil and tostring(terms.provider_rate) or "unstated", tostring(terms.session_cap), tostring(terms.cpu),
             tostring(terms.ram), tostring(terms.vram), VRAM_RESERVE_MIB
         ),
     }
@@ -574,7 +653,7 @@ local function plan(subtasks)
         return {
             spawn = false,
             workers = 0,
-            limits = LIMITS,
+            limits = published_limits(),
             why = string.format(
                 "%d piece(s) of work: brief one worker for each and the briefs cost more than the work. "
                     .. "Do it here, in one script, and record the number.",
@@ -784,9 +863,9 @@ local function nag()
             "Context: %s of %s tokens; the restart is owed at %d. A job of 3 or more independent pieces goes to "
                 .. "subagents (perf-loop.plan says whether); below that, doing it here is faster. This box runs %d "
                 .. "worker(s) at once, bound by %s -- perf-loop.fan spawns a wave for you and perf-loop.machine explains "
-                .. "the number. The provider allows %.2f requests a second, so await a wave before spawning the next.",
+                .. "the number. %s",
             ctx.used ~= nil and tostring(ctx.used) or "unmeasured", tostring(ctx.window), ctx.at,
-            cap.workers, cap.bound_by, LIMITS.requests_per_second
+            cap.workers, cap.bound_by, rate_sentence()
         )
     end
     -- The continuation lever, read from the running configuration rather than
@@ -1031,12 +1110,30 @@ return {
                 s:set(LEDGER, entries)
                 local budget = (s:get(BUDGET) or 0) + 1
                 s:set(BUDGET, budget)
+                -- A proven win that nobody committed is a session someone repeats.
+                -- The loop cannot commit for the agent -- a commit is the agent's
+                -- decision, and a hook that refused to end a turn over a dirty tree
+                -- would strand work that is deliberately half-done -- so it says
+                -- exactly what the commit has to carry: the pair, in this entry's own
+                -- unit and direction, and the command that produced it.
+                local commit_hint
+                if verdict == "kept" then
+                    commit_hint = string.format(
+                        "commit it now: `%s -> %s %s` (%s%.1f%%) measured by `%s`. The git commit message carries both numbers and the command; one commit per proven change.",
+                        tostring(before), tostring(after), args.unit,
+                        direction == "higher" and "+" or "-", gain * 100,
+                        tostring(args.command)
+                    )
+                else
+                    commit_hint = "do not commit a rejected change: report the pair, then revert or rework it"
+                end
                 return {
                     recorded = true,
                     marker = "v3-build",
                     verdict = verdict,
                     gain = string.format("%.1f%%", gain * 100),
                     iterations = #entries,
+                    commit = commit_hint,
                     note = verdict == "kept"
                         and "keep the change; it is outside the stated spread"
                         or "revert it: the difference is inside the noise or the wrong direction",
@@ -1181,7 +1278,7 @@ return {
                 local p = plan(args.subtasks)
                 p.subtasks = math.floor(number(args.subtasks) or 1)
                 p.fan_in_minimum = FAN_IN_SUBTASKS
-                p.limits = LIMITS
+                p.limits = published_limits()
                 return p
             end,
         },
@@ -1287,23 +1384,37 @@ return {
             },
             run = function(args)
                 local workers = math.floor(number(args.workers) or 0)
-                local answer = {
-                    model = LIMITS.model,
-                    requests_per_second = LIMITS.requests_per_second,
-                    tokens_per_minute = LIMITS.tokens_per_minute,
-                    tokens_per_second = math.floor(LIMITS.tokens_per_minute / 60),
-                    audio_seconds_per_minute = LIMITS.audio_seconds_per_minute,
-                    ocr_pages_per_minute = LIMITS.ocr_pages_per_minute,
-                    max_upload_mb = LIMITS.max_upload_mb,
-                    note = "these are the provider's published rates, not a Renai setting: `concurrency` is the only related knob and it is per provider",
-                }
+                local limits, why = published_limits()
+                local answer
+                if limits == nil then
+                    -- No number is borrowed from another model: the answer says the
+                    -- rate is unstated and names the model that has no publishing.
+                    answer = {
+                        stated = false,
+                        why = why,
+                        note = "the provider publishes no limit Renai can cite for this model; `concurrency` (per provider) is the only related setting",
+                    }
+                else
+                    answer = {
+                        stated = true,
+                        model = limits.applies_to,
+                        source = limits.source,
+                        requests_per_second = limits.requests_per_second,
+                        tokens_per_minute = limits.tokens_per_minute,
+                        tokens_per_second = math.floor(limits.tokens_per_minute / 60),
+                        audio_seconds_per_minute = limits.audio_seconds_per_minute,
+                        ocr_pages_per_minute = limits.ocr_pages_per_minute,
+                        max_upload_mb = limits.max_upload_mb,
+                        note = "these are the provider's published rates for this model, not a Renai setting: `concurrency` is the only related knob and it is per provider",
+                    }
+                end
                 if workers < 1 then
                     workers = 1
                 end
                 answer.at_workers = workers
                 answer.rate = rate_check(workers)
                 answer.machine = capacity()
-                answer.worker_cap = math.min(workers, math.floor(LIMITS.requests_per_second))
+                answer.worker_cap = worker_cap(workers)
                 return answer
             end,
         },
@@ -1636,7 +1747,11 @@ The loop is three steps and you do not stop until the numbers say so:
 2. Run it. Change one thing. Run it again.
 3. `perf-loop.record` with both numbers in the same unit. It refuses anything that
    is not a number, and marks a change `rejected` when the difference is inside the
-   stated spread.
+   stated spread. A `kept` record answers with `commit`: the pair and the command,
+   which is what the commit message carries. Commit a kept change in the same step
+   that proves it -- a proven fix nobody committed is a session someone repeats -- and
+   commit only the measured unit, so every number stays attributable to the code that
+   produced it.
 
 `perf-loop.gate` answers whether a new number beats the best recorded one, so a
 second change cannot take credit for the first one's win. `perf-loop.next` names
@@ -1713,10 +1828,12 @@ is cached because a probe per turn is a process per turn.
 
 ## The provider's rate limits
 
-`perf-loop.limits` reports the published rates for the model this loop runs on,
-and how much of the request rate a given fan-out spends:
+`perf-loop.limits` reports the request rate **the provider published for this
+session's model**, and how much of it a given fan-out spends. The numbers are
+Mistral's, and they are one model's: `deepseek-v4-1-flash-1017`, the DeepSeek model
+served through Mistral's API.
 
-| Limit | Value |
+| Limit (that model only) | Value |
 | --- | --- |
 | Tokens per minute | 10,000,000 (about 166k a second) |
 | Requests per second | 22.22 |
@@ -1724,18 +1841,32 @@ and how much of the request rate a given fan-out spends:
 | OCR pages per minute | 2,500 |
 | Maximum document upload | 100 MB |
 
-They are not Renai settings. The only related configuration is `concurrency`, per
-provider, and it is not the same thing: a fan-out of 8 workers is 8 requests a
-second, comfortably inside 22.22, but spawning in a loop without awaiting would
-pass it. `perf-loop.plan` returns a `rate` block saying whether the worker count
-it recommends is inside the ceiling; `perf-loop.limits { workers = n }` asks about
-a number you chose yourself.
+They are not Renai settings, and they are not a provider-wide ceiling either:
+`mistral-large`, `mistral-medium` and every other model Mistral serves have their
+own limits, which are not these. So the table is reported only when the session's
+model is the one it names.
+
+This plugin keeps **no copy of those numbers**. It asks `session:limits()` — the
+host capability (`crates/renai-provider/src/model/rates.rs`) that holds the
+published ceiling *and* the live context window — and prints the answer. When the
+provider published nothing for the model in use, the capability answers
+`stated = false` with a reason, and this plugin reports that verbatim instead of
+pacing a fan-out to a number nobody published. Editing the ceiling is a change to
+the provider, never to a Luau table.
+
+The only related configuration is `concurrency`, per provider, and it is not the
+same thing: a fan-out of 8 workers is 8 requests a second, comfortably inside
+22.22, but spawning in a loop without awaiting would pass it. `perf-loop.plan`
+returns a `rate` block saying whether the worker count it recommends is inside the
+ceiling (or `stated = false` when there is no published ceiling);
+`perf-loop.limits { workers = n }` asks about a number you chose yourself.
 
 ## The context ceiling, and the restart
 
 This model's window is 400k (`mistral/deepseek-v4-1-flash-1017`) and the restart
-is owed at 399k. The loop reads the live window from `session.restart_at` when the
-build publishes it and falls back to those two numbers when it does not.
+is owed at 399k. The loop reads both numbers live from `session:limits()` when the
+build publishes them, and only falls back to those two constants when it does not
+(an unpublished window is an assumption, not a fact).
 
 The restart threshold is **90% of the window** -- 360k here: early enough that
 the handover itself has room, late enough not to throw a session away. A session
