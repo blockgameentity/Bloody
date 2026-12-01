@@ -470,16 +470,16 @@ unsafe impl Sync for Library {}
 /// wait for each other (the host's one exception to the library's thread
 /// safety: such a load may change that pipeline's entry). Names share 64
 /// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+fn same_name(name: &str) -> parking_lot::MutexGuard<'static, ()> {
+    static LOADING: [parking_lot::Mutex<()>; 64] = [const { parking_lot::Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock()
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
-fn one_call() -> Option<MutexGuard<'static, ()>> {
+fn one_call() -> Option<parking_lot::MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
-    static CALLING: Mutex<()> = Mutex::new(());
+    static CALLING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
         .then(|| CALLING.lock())
 }

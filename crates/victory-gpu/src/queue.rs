@@ -668,14 +668,14 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
+        let host_lists: Vec<&crate::host::HostList> = lists
             .iter()
-            .filter_map(|&l| crate::list::host_list(l))
+            .filter_map(|l| crate::list::host_list(*l))
             .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // The same frame, on Vulkan: what the title recorded as a stream.
-        submit_to_vulkan(count, lists);
+        submit_to_vulkan(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
@@ -686,7 +686,8 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     // the submission. The records were made as the title called (see
     // `crate::list::record`), so a run here plays the frame that the title
     // recorded.
-    submit_to_vulkan(count, lists);
+    // SAFETY: the title passes `count` lists.
+    submit_to_vulkan(unsafe { std::slice::from_raw_parts(lists, count as usize) });
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -739,13 +740,11 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
 /// its list), then handed to the process's queue in order. A failure is
 /// logged rather than propagated: a submission is not a call the title can
 /// answer a failure to, and a missing Vulkan is already a clean skip.
-fn submit_to_vulkan(count: u32, lists: *const This) {
-    if lists.is_null() || count == 0 {
+fn submit_to_vulkan(lists: &[This]) {
+    if lists.is_empty() {
         return;
     }
-    // SAFETY: the title passes `count` lists.
-    let title = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    let Some(streams) = crate::list::vulkan_streams(title) else {
+    let Some(streams) = crate::list::vulkan_streams(lists) else {
         return;
     };
     let Some(queue) = crate::record::shared() else {
@@ -774,7 +773,7 @@ fn submit_to_vulkan(count: u32, lists: *const This) {
                     .map(|(kind, n)| format!("{kind}={n}"))
                     .collect();
                 tracing::info!(
-                    lists = count,
+                    lists = lists.len(),
                     commands,
                     value,
                     composition = %kinds.join(","),
@@ -790,7 +789,7 @@ fn submit_to_vulkan(count: u32, lists: *const This) {
             let commands: usize = streams.iter().map(|s| s.len()).sum();
             tracing::warn!(
                 %e,
-                lists = count,
+                lists = lists.len(),
                 commands,
                 "the frame's Vulkan submission failed"
             );

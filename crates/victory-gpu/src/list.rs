@@ -2019,7 +2019,7 @@ impl ValueWait {
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
-            && !crate::host::committed(self.address as *const u8, bytes)
+            && !crate::texture::committed(self.address as *const u8, bytes)
         {
             return true;
         }

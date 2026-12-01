@@ -390,7 +390,9 @@ pub(crate) fn hashes(p: &Pending) -> String {
 }
 
 /// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+// `std::sync::Mutex`: its partner is a `std::sync::Condvar`, whose
+// `wait_timeout` hands that guard back (AGENTS.md's exception).
+static DONE: (std::sync::Mutex<()>, Condvar) = (std::sync::Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -608,13 +610,13 @@ fn wait(p: &Pending, frame: u64) {
     }
     let started = Instant::now();
     let (lock, done) = &DONE;
-    let mut held = lock.lock();
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).0;
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
     let waited = started.elapsed().min(left);
@@ -760,7 +762,9 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
     }
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+// `std::sync::Mutex`: `AVAILABLE` is a `std::sync::Condvar`, whose `wait`
+// hands this guard back (AGENTS.md's exception).
+static QUEUE: std::sync::Mutex<Queue> = std::sync::Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
@@ -775,7 +779,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -790,12 +794,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
 const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool) -> Arc<Pending> {
-    let mut queue = QUEUE.lock();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
             return p;
         }
-        queue = AVAILABLE.wait(queue);
+        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -850,7 +854,7 @@ fn workers() -> bool {
                         let p = next(screens_only);
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock();
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
