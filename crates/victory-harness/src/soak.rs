@@ -75,6 +75,9 @@ pub struct Search {
     pub shrink_rounds: u32,
     pub dedup: bool,
     pub budget: crate::budget::Budget,
+    /// Passed to the child as `VICTORY_SKIP_MOVIE` (see
+    /// `cli::Options::skip_movie`).
+    pub skip_movie: Option<String>,
 }
 
 /// What a search found.
@@ -281,6 +284,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     cmd.args(&search.command[1..])
         .env("VICTORY_SCENARIO", &path)
         .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
+        .envs(search.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .env(
             "VICTORY_TRACE_FILE",
             search.out.join(format!("calls-{}.txt", session.seed)),
@@ -352,7 +356,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
         if began.elapsed() > search.per_trial {
             timed_out = true;
             end(&mut child);
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
         }
         if last.lock().elapsed() > search.stall {
             stalled = true;
@@ -366,7 +370,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
                 String::new()
             };
             end(&mut child);
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
         }
         std::thread::sleep(if began.elapsed() < Duration::from_millis(500) {
             Duration::from_millis(1)

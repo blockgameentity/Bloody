@@ -41,7 +41,38 @@ pub fn end(child: &mut std::process::Child) {
     }
     let _ = child.kill();
 }
-
+/// Reaps the child without ever blocking on it.
+///
+/// `Child::wait` is a `waitpid` with no deadline: it returns when the child is
+/// reaped, and it does not return while one is not. A child that is killed but
+/// whose group holds a process the kill missed -- a `nix develop` wrapper, a
+/// launcher -- leaves this loop unable to say the run is over, and the harness
+/// sits in `do_wait` until the watchdog. That is the hang the caller sees as a
+/// job that never finishes.
+///
+/// So the wait is bounded twice: a short grace while the child winds down, then
+/// [`end`] and another grace. `None` means "it was killed and is still not
+/// reaped", which is answered honestly in the report rather than waited out.
+pub fn reap(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    const GRACE: Duration = Duration::from_millis(300);
+    for round in 0..2 {
+        let until = Instant::now() + GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if round == 0 {
+            end(child);
+        }
+    }
+    None
+}
+///
 /// A wall-clock backstop: the process exits, whatever it is doing.
 ///
 /// Every wait in this program is supposed to be bounded -- a child is killed

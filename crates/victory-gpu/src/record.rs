@@ -118,6 +118,10 @@ pub struct Recorder {
     next: u64,
     /// The most lists one submission may hold, which is the ring's size.
     slots: usize,
+    /// Whether the device was lost: set by the first submission that answers
+    /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
+    /// advance in the harness instead (see [`Recorder::execute_streams`]).
+    lost: bool,
 }
 
 impl Recorder {
@@ -160,6 +164,7 @@ impl Recorder {
             ring,
             next: 0,
             slots: slots as usize,
+            lost: false,
         })
     }
 
@@ -240,6 +245,17 @@ impl Recorder {
     /// and the ring records that. An empty slice is a signal with nothing to
     /// run, exactly as in `execute`.
     pub fn execute_streams(&mut self, streams: &[victory_vulkan::stream::Stream]) -> Result<u64, String> {
+        // A lost device takes no more work: every later submission is
+        // `ERROR_DEVICE_LOST` at best and a crash inside the driver at worst
+        // (the loader's own bookkeeping is torn down while the title still
+        // submits). The fence still has to move -- a title waiting for it is
+        // not waiting for the card, it is waiting for this call to say the
+        // work is done -- so the values advance here and nothing is sent.
+        if self.lost {
+            let value = self.next + 1;
+            self.next = value;
+            return Ok(value);
+        }
         if streams.is_empty() {
             let value = self.next + 1;
             self.timeline.signal(self.ring.device(), value)?;
@@ -258,7 +274,15 @@ impl Recorder {
             self.ring.record(slot, |commands| stream.record(commands))?;
         }
         let slots: Vec<usize> = (0..streams.len()).collect();
-        self.ring.submit(&slots, &self.timeline, None, value)?;
+        if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
+            // The message spellings differ (`ERROR_DEVICE_LOST`,
+            // "The logical device has been lost"), so the test is the word.
+            if e.to_lowercase().contains("lost") {
+                self.lost = true;
+                tracing::warn!(%e, "the device was lost: later submissions advance the fence and send nothing");
+            }
+            return Err(e);
+        }
         self.next = value;
         Ok(value)
     }

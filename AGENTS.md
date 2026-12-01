@@ -123,6 +123,55 @@ interactive — a window, input, or a live frame time worth measuring.
   diff, auto-disasm, stale-binary check), `probe_ret` (parallel HLE return-value
   sweep), `milestone`, `checkpoint`, `measure`, `ab`, `add_candidate`.
 
+## Run everything inside `nix develop --impure`, or there is no Vulkan device.
+
+The dev shell is not only a set of build inputs: it is where the Vulkan loader
+and the NVIDIA ICD are found. Outside it, `victory` boots the title with **no
+Vulkan device at all** — `crates/victory-gpu/src/record.rs` logs "no Vulkan
+device on this machine: the console's command stream is recorded and not
+submitted" — and every later symptom is an artefact of a machine that cannot
+submit. Pipeline creation, fence waits and presents all behave differently when
+the queue is a recorder, so a fault found outside the shell says nothing about
+the one inside it.
+
+So every command that *runs* something — a soak, a boot, a test, a bench, a
+build — is prefixed. Only static subcommands (`victory inspect`, `victory
+config`, `victory census`) read a file and are fine either way.
+
+```sh
+nix develop --impure --command ./target/debug/victory-soak --for 20 --stall 5 \
+    --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
+```
+
+Not this:
+
+```sh
+./target/debug/victory run /path/to/title.exe --execute   # wrong: no ICD, no device
+```
+
+## `VICTORY_SKIP_MOVIE`: skip the movie, not Bink.
+
+A headless box has nothing to show a movie on, and a movie being decoded costs a
+decoder thread and a frame buffer a soak does not need — it is also where a run
+that would otherwise report a fault instead sits in `BinkWait`. So `victory-soak`
+asks for movies to be skipped by default:
+
+```sh
+--skip-movie all      # every movie (the harness default)
+--skip-movie 1        # only the ones that play once: logos, intros
+--no-skip-movie       # the title's own behaviour
+```
+
+The child sees it as `VICTORY_SKIP_MOVIE`; `VICTORY_SKIP_BINK` is the older
+spelling and still read. `1` and `all` are the only values.
+
+What is skipped is the **movie**, not Bink2: the title's own DLL stays loaded,
+every export is bound, every open happens, and a skipped movie is put on its
+last frame before its first is shown so the title's own end-of-movie check ends
+it at once (`crates/victory-hle/src/modules/bink.rs`). Nothing about the title's
+decoder is bypassed, which is what keeps this from being a second, separate
+source of crashes.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system

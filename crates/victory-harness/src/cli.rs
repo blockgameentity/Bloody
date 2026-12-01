@@ -80,6 +80,16 @@ pub struct Options {
     pub hle_ret: Option<String>,
     pub patch: Option<String>,
     pub build: bool,
+    /// What to do with the title's Bink **movies**: `all` skips every one of
+    /// them, `1` only those that play once (logos, intros), unset means the
+    /// title's own behaviour. Passed to the child as `VICTORY_SKIP_MOVIE`.
+    ///
+    /// This skips the movie, not Bink2: the title's own DLL stays loaded, every
+    /// export is bound and every open still happens — a skipped movie is put on
+    /// its last frame before its first is shown and no frame of it is decoded,
+    /// so the title's own end-of-movie check ends it at once. Nothing is left
+    /// to be surprised by in a decoder a headless box has no use for.
+    pub skip_movie: Option<String>,
 }
 
 /// Parses CLI arguments for `victory-soak`.
@@ -118,6 +128,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         hle_ret: None,
         patch: None,
         build: false,
+        // A headless run has nothing to show a movie on, and a movie that is
+        // decoding is a decoder (and a frame buffer) a soak does not need: the
+        // default skips every movie, which skips the decoding and leaves Bink2
+        // itself loaded and bound. `--no-skip-movie` asks for the title's own
+        // behaviour, `--skip-movie 1` for the intros only.
+        skip_movie: Some("all".to_owned()),
     };
     let mut argv = argv.peekable();
     while let Some(arg) = argv.next() {
@@ -172,6 +188,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--break" => options.break_rva = Some(value("--break")?),
             "--hle-ret" => options.hle_ret = Some(value("--hle-ret")?),
             "--patch" => options.patch = Some(value("--patch")?),
+            "--skip-movie" | "--skip-bink" => options.skip_movie = Some(value("--skip-movie")?),
+            "--no-skip-movie" | "--no-skip-bink" => options.skip_movie = None,
             "--build" => options.build = true,
             "--heap" => options.heap = true,
             "--help" | "-h" => {
@@ -181,6 +199,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--period MS] \
+                     [--skip-movie 1|all | --no-skip-movie] \
                      -- COMMAND [ARGS...]"
                 );
                 std::process::exit(EXIT_OK);

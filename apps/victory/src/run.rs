@@ -325,6 +325,7 @@ pub fn run(
     // The title's Bink exports go through the movie skipper when
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
+    victory_hle::modules::bink::announce();
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     // The builder's two methods get wrappers when compacted sizes are
     // answered; every other import binds as before.

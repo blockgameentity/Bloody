@@ -28,8 +28,9 @@
 --    jobs this loop is made of, doing it here is faster. Both answers are the
 --    tool's: `perf-loop.plan { subtasks = n }` says whether to fan out.
 --
--- 4. **Do not reach the context ceiling.** This model's window is 400k and a
---    restart is owed at 399k, so the loop measures its own context every turn
+-- 4. **Do not reach the context ceiling.** This model's window is 1,048,560
+--    tokens (neuralwatt/deepseek-v4.1-flash) and a restart is owed at 943,704,
+--    so the loop measures its own context every turn
 --    (`session:limits()` reports the window, the restart threshold and the
 --    count used; `perf-loop.context` for the same numbers). At 90% of the
 --    window (and again 75k later in a session that kept running past its own
@@ -64,15 +65,15 @@ local BOOT_SLOT = "perf-loop:boot-slot:v1"
 -- again and mint a second session that minted a third.
 local GATE = "perf-loop:restart-gate:v1"
 
--- The context this loop is written against: compact size 400k for
--- mistral/deepseek-v4-1-flash-1017, a restart owed at 399k, so the handover
--- starts with 1k to spare. The live window is read from
+-- The context this loop is written against: 1,048,560 tokens for
+-- neuralwatt/deepseek-v4.1-flash, a restart owed at 943,704 -- 90% of that
+-- window, so the handover has room. The live window is read from
 -- `session:limits()` and only overrides these when one is published.
-local WINDOW = 400000
-local RESTART_AT = 399000
+local WINDOW = 1048560
+local RESTART_AT = 943704
 -- A restart too early throws away a session that still had room; one too late
 -- is compaction. So: at 90% of the window -- which, for a successor that starts
--- near zero, is simply the same 360k again.
+-- near zero, is simply the same 943k again.
 local AT_PERCENT = 0.9
 local REARM = 75000
 
@@ -395,7 +396,7 @@ end
 --
 -- The window is whatever renai publishes through `session:limits()`; the
 -- constants above are the fallback for a build that publishes nothing, which is
--- the 400k this loop was written for. `restart` is what `perf-loop.restart` acts
+-- the window this loop was written for. `restart` is what `perf-loop.restart` acts
 -- on: once owed, every turn keeps it owed until the session is handed over.
 local function context()
     local s = state:for_plugin()
@@ -416,7 +417,7 @@ local function context()
     -- restart point. A successor starts near zero, so it is below the gate and
     -- gets the plain threshold -- which is what makes the loop survive more than
     -- one handover. Re-arming unconditionally would set the bar at gate+75k,
-    -- past a 400k window, and the successor would run to the ceiling instead.
+    -- past a 1,048,560-token window, and the successor would run to the ceiling.
     local gate = number(s:get(GATE)) or 0
     if gate > 0 and now ~= nil and now >= gate then
         at = math.max(at, gate + REARM)
@@ -447,11 +448,11 @@ local FAN_IN_SUBTASKS = 3
 --
 -- A request rate is a fact the provider states about a specific model, so Renai keeps
 -- it in the provider (`crates/renai-provider/src/model/rates.rs`) and publishes it as
--- `session:limits()`. That table is Mistral's, and it is `deepseek-v4-1-flash-1017`'s:
--- `mistral-large`, `mistral-medium` and every other model Mistral serves have their own
--- limits, which are not these. A build that does not publish the operation leaves the
--- rate **unstated**, and the loop says so instead of pacing a fan-out to a number the
--- provider never published for the model it is actually running.
+-- `session:limits()`. neuralwatt publishes no request or token rate for
+-- `neuralwatt/deepseek-v4.1-flash`, and every other model a provider serves has its
+-- own limits, which are not this one's. So the rate is **unstated** here as a fact
+-- rather than a failure, and the loop says so instead of pacing a fan-out to a
+-- number nobody published for the model it is actually running.
 -- The published limits that apply to this session, or `nil` and the reason.
 --
 -- Nothing is invented when the provider states nothing: no local copy, no provider-wide
@@ -1484,7 +1485,7 @@ return {
         },
 
         checkpoint = {
-            summary = "Save or read active working state so 360k-token handovers lose zero context",
+            summary = "Save or read active working state so 943k-token handovers lose zero context",
             parameters = {
                 type = "object",
                 properties = {
@@ -2521,11 +2522,15 @@ Every term is answered, so a small number has a named cause:
 
 | Term | Bound |
 | --- | --- |
-| `provider_rate` | 22 workers (the requests-per-second limit) |
+| `provider_rate` | the provider's published requests-per-second, when there is one |
 | `session_cap` | 8 (the swarm's own concurrency) |
 | `cpu` | 1.5x the threads (42 here) |
 | `ram` | available MiB, less a 2 GiB reserve, at 1 GiB a worker |
 | `vram` | free MiB, less a 6 GiB reserve, at 1 GiB a worker |
+
+`provider_rate` only appears once the provider publishes a request rate for the
+session's model; neuralwatt publishes none for `neuralwatt/deepseek-v4.1-flash`,
+so the term is absent and the box is what bounds a fan-out.
 
 Two different limits are in play and they are not interchangeable: this count
 (`session_cap`, 8) is how many **subagents** can run at once, while the soak
@@ -2541,22 +2546,23 @@ is cached because a probe per turn is a process per turn.
 ## The provider's rate limits
 
 `perf-loop.limits` reports the request rate **the provider published for this
-session's model**, and how much of it a given fan-out spends. The numbers are
-Mistral's, and they are one model's: `deepseek-v4-1-flash-1017`, the DeepSeek model
-served through Mistral's API.
+session's model**, and how much of it a given fan-out spends. This loop is written
+for `neuralwatt/deepseek-v4.1-flash`, and neuralwatt publishes **no** rate table
+for it: no tokens a minute, no requests a second, no upload ceiling.
 
-| Limit (that model only) | Value |
+| Limit (that model) | Value |
 | --- | --- |
-| Tokens per minute | 10,000,000 (about 166k a second) |
-| Requests per second | 22.22 |
-| Audio seconds per minute | 14,400 |
-| OCR pages per minute | 2,500 |
-| Maximum document upload | 100 MB |
+| Tokens per minute | unstated |
+| Requests per second | unstated |
+| Audio seconds per minute | unstated |
+| OCR pages per minute | unstated |
+| Maximum document upload | unstated |
 
-They are not Renai settings, and they are not a provider-wide ceiling either:
-`mistral-large`, `mistral-medium` and every other model Mistral serves have their
-own limits, which are not these. So the table is reported only when the session's
-model is the one it names.
+That is not a gap to fill in with someone else's numbers. Rates belong to one
+model at one provider -- every other model neuralwatt (or any other provider)
+serves has its own -- so `perf-loop.limits` reports `stated = false` and the reason
+rather than a ceiling nobody published. A fan-out is paced by the box instead (see
+`perf-loop.capacity`), and by awaiting a wave before spawning the next.
 
 This plugin keeps **no copy of those numbers**. It asks `session:limits()` — the
 host capability (`crates/renai-provider/src/model/rates.rs`) that holds the
@@ -2567,20 +2573,20 @@ pacing a fan-out to a number nobody published. Editing the ceiling is a change t
 the provider, never to a Luau table.
 
 The only related configuration is `concurrency`, per provider, and it is not the
-same thing: a fan-out of 8 workers is 8 requests a second, comfortably inside
-22.22, but spawning in a loop without awaiting would pass it. `perf-loop.plan`
+same thing: it bounds how many requests a provider handles at once, while a fan-out
+that spawns in a loop without awaiting is a request per turn. `perf-loop.plan`
 returns a `rate` block saying whether the worker count it recommends is inside the
-ceiling (or `stated = false` when there is no published ceiling);
-`perf-loop.limits { workers = n }` asks about a number you chose yourself.
+ceiling (here `stated = false`: there is none); `perf-loop.limits { workers = n }`
+asks about a number you chose yourself.
 
 ## The context ceiling, and the restart
 
-This model's window is 400k (`mistral/deepseek-v4-1-flash-1017`) and the restart
-is owed at 399k. The loop reads both numbers live from `session:limits()` when the
-build publishes them, and only falls back to those two constants when it does not
-(an unpublished window is an assumption, not a fact).
+This model's window is 1,048,560 tokens (`neuralwatt/deepseek-v4.1-flash`) and the
+restart is owed at 943,704. The loop reads both numbers live from
+`session:limits()` when the build publishes them, and only falls back to those two
+constants when it does not (an unpublished window is an assumption, not a fact).
 
-The restart threshold is **90% of the window** -- 360k here: early enough that
+The restart threshold is **90% of the window** -- 943k here: early enough that
 the handover itself has room, late enough not to throw a session away. A session
 that keeps running past its own restart point waits a further 75k.
 `perf-loop.context` reports `used`, `at`, `restart_owed` and the brief; `perf-loop.restart` spends it through `session.restart`. The successor is a

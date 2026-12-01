@@ -28,6 +28,11 @@ const TAIL_LINES: usize = 2000;
 const RSS_SAMPLE: Duration = Duration::from_millis(50);
 /// How often a run's CPU and I/O counters are read while it is alive.
 const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
+/// How long a child may sit at zero resident memory before the harness takes
+/// it for gone and stops watching. Long enough that a genuinely empty page set
+/// (a process that has just forked) is not mistaken for one, short enough that
+/// a reaped child never costs a stall timeout.
+const EMPTY_GRACE: Duration = Duration::from_secs(1);
 /// Unique trace sequence so parallel runs never collide on the same `calls-*.txt`.
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -66,9 +71,42 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
                 .map(|v| ("VICTORY_BREAK_RVA", v)),
         )
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
-        .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)));
+        .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
+        .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)));
+    // Said here as well as by the child: the harness is what decided it, and
+    // a run whose report keeps only the child's last lines would otherwise
+    // never show which way movies were asked for.
+    println!(
+        "movies         VICTORY_SKIP_MOVIE={}",
+        options.skip_movie.as_deref().unwrap_or("(unset: the title's own)")
+    );
     #[cfg(unix)]
     cmd.process_group(0);
+    // No core dump: a crash is a report, not a 9 GiB file.
+    //
+    // The title's address space is the whole console's, so a fault in it makes
+    // the kernel write gigabytes of core before the process is reapable --
+    // seconds to minutes during which the run looks exactly like a stall (the
+    // threads sit in `coredump_task_exit`, at 0% CPU, writing nothing to the
+    // pipe) and the harness waits out its stall timer for a process that had
+    // already died. Its RSS is the whole point: the run is over at the fault,
+    // and the trace, the stacks and the fault site are all in the report.
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `setrlimit` on our own process, in the child between
+            // fork and exec, where nothing else is running.
+            if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+                tracing::debug!("could not turn core dumps off for the run");
+            }
+            Ok(())
+        });
+    }
 
     let mut child = cmd
         .spawn()
@@ -113,6 +151,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     let mut stall_stacks: Vec<String> = Vec::new();
     let mut stopped = None;
     let mut passed_early = false;
+    let mut empty_since: Option<Instant> = None;
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -122,7 +161,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
             passed_early = true;
             stopped = Some("reached --stop-on");
             end(&mut child);
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
         }
         if cost_sampled.elapsed() >= SAMPLE_CLOCK {
             if let Some(now) = sample::Sample::take(child.id()) {
@@ -159,12 +198,31 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
             tracing::warn!(ceiling = max_rss, "killed a run past its RSS ceiling");
             end(&mut child);
             stopped = Some("past its RSS ceiling");
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
+        }
+        // RSS at zero is a child with no resident pages, and in practice that
+        // is a child that is gone: `/proc/<pid>/stat` stops answering the
+        // moment the process is reaped by someone else, `resident_of` answers
+        // 0, and the poll loop below would keep waiting for output that
+        // nothing left alive can write. Tried `try_wait` first, so this is a
+        // child the kernel still lists (a zombie of ours) or one whose stat
+        // has gone: either way there is no run left to watch, and waiting on
+        // it is the hang.
+        if current_rss == 0 && rss_start > 0 {
+            if empty_since.is_none() {
+                empty_since = Some(Instant::now());
+            } else if empty_since.is_some_and(|at| at.elapsed() > EMPTY_GRACE) {
+                end(&mut child);
+                stopped = Some("the child held no memory: nothing left to watch");
+                break crate::run::reap(&mut child);
+            }
+        } else {
+            empty_since = None;
         }
         if began.elapsed() > options.for_duration {
             end(&mut child);
             stopped = Some("ran past --for");
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
         }
         if last.lock().elapsed() > options.stall {
             stalled = true;
@@ -181,7 +239,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
             );
             end(&mut child);
             stopped = Some("stalled: no output");
-            break child.wait().ok();
+            break crate::run::reap(&mut child);
         }
         std::thread::sleep(if options.period_set || began.elapsed() >= Duration::from_secs(2) {
             options.period

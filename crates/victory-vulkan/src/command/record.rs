@@ -346,6 +346,16 @@ impl CommandBuffer<'_> {
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
     ) {
+        // A null pipeline is not a bind: the driver dereferences the handle
+        // and the process dies at an address inside it (signal 11 at a small
+        // offset, which is a null-pointer field read dressed up as a driver
+        // fault). A caller whose pipeline could not be made -- the device's
+        // unimplemented creation slot answers `E_NOTIMPL` -- records the bind
+        // anyway, so this is where that has to stop.
+        if pipeline == vk::Pipeline::null() {
+            tracing::warn!(?bind_point, "a null host pipeline was bound: the bind is dropped");
+            return;
+        }
         // `vkCmdBindPipeline` does not take the layout, but every later
         // push constant and descriptor bind does; a null one here is a
         // caller about to record a draw that names no constants.

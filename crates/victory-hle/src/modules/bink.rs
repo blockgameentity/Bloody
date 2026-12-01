@@ -56,7 +56,7 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_MOVIE: expected 1 or all; not skipping"
             );
             Mode::Off
         }
@@ -121,15 +121,44 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 /// The address an import of `dll!name` found at `address` is bound to: a
 /// wrapper for a wrapped Bink export (whether or not movies are skipped).
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    wrap_with(mode(), dll, name, address)
+}
+/// The [`Mode`] this run asks for, read from the environment once.
+///
+/// `VICTORY_SKIP_MOVIE` first: it is the name `victory-soak --skip-movie`
+/// sets, and a headless run has nothing to show a movie on. The older
+/// `VICTORY_SKIP_BINK` still works for a hand-run boot.
+fn mode() -> Mode {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
-    let mode = *FROM_ENV.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
+    *FROM_ENV.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_SKIP_MOVIE")
+            .or_else(|| std::env::var_os("VICTORY_SKIP_BINK"));
+        let mode = parse_mode(asked.as_deref());
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
         mode
-    });
-    wrap_with(mode, dll, name, address)
+    })
+}
+/// Says what this run will do with movies, once, at startup.
+///
+/// Whether an export is wrapped is decided per import, and a title that never
+/// looks a Bink export up would never log anything -- so a run whose movies
+/// were meant to be skipped and whose title is stuck before its first
+/// `BinkWait` looks the same as one that was never asked. This makes the
+/// setting visible in a report either way, and a value that is not `1` or
+/// `all` is reported at startup instead of at the first movie.
+pub fn announce() {
+    let mode = mode();
+    let asked = std::env::var_os("VICTORY_SKIP_MOVIE")
+        .or_else(|| std::env::var_os("VICTORY_SKIP_BINK"))
+        .and_then(|v| v.to_str().map(str::to_owned));
+    // Printed, not logged: a report keeps the child's output either way, and
+    // this has to be visible in a run that sets the wrong value.
+    println!(
+        "movies         {mode:?} (asked: {})",
+        asked.as_deref().unwrap_or("nothing")
+    );
 }
 
 fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {

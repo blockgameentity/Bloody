@@ -79,6 +79,19 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0xcc, 0x4c, 0x89, 0xf1],
             write: &[0x90, 0x4c, 0x89, 0xf1],
         },
+        // A resize/append on the title's own `std::vector`-alike: the capacity
+        // came out below the size it was asked for, so the compiler's check
+        // traps with `int3` instead of growing. On a host that never expects a
+        // debugger it is the process dying, ten seconds into the boot, on a
+        // branch the following `jmp` already carries past -- the bytes after the
+        // trap are `jmp` to the common return, so a no-op there is exactly what
+        // the trap was standing in for.
+        CodePatch {
+            name: "debug break stub (vector growth check)",
+            rva: 0x4dc_bc9d,
+            expect: &[0xcc, 0xeb],
+            write: &[0x90, 0xeb],
+        },
     ],
 }];
 
