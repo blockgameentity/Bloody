@@ -85,6 +85,8 @@ local harness = require("harness.luau")
 local limits = require("limits.luau")
 
 local brief = require("brief.luau")
+local compact_status = brief.compact_status
+local nag = brief.nag
 
 
 local tools_ledger = require("tools/ledger.luau")
