@@ -22,7 +22,8 @@
 //! buffer, in the middle of the picture.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;

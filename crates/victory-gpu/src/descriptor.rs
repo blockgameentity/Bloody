@@ -958,7 +958,7 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
 /// one (nothing is waited for).
 #[cfg(windows)]
 pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
-    let heaps = SHADER_HEAPS.try_read().ok()?;
+    let heaps = SHADER_HEAPS.try_read()?;
     let host = heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).

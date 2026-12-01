@@ -1030,13 +1030,6 @@ fn create() -> anyhow::Result<Host> {
             // The card the monitor is on, else the one with the most memory (or the one
             // VICTORY_ADAPTER names), not Windows' first adapter, which is
             // often an integrated GPU.
-            if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
-                && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                    .inspect_err(|e| tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"))
-                    .is_ok()
-            {
-                tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
-            }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
                     .context("D3D12CreateDevice(default adapter, FL 12_0, ID3D12Device)")?;

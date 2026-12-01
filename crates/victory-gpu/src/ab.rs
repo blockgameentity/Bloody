@@ -7,7 +7,8 @@
 //! named here does not go by its own variable any more.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 struct Asked {
     seconds: f64,

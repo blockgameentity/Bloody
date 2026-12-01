@@ -54,7 +54,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 /// The list type of a title queue whose work would go to the compute queue.
 pub(crate) const COMPUTE: u32 = 2;

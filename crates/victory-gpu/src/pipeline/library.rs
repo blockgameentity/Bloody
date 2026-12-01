@@ -50,7 +50,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use std::sync::{MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -630,12 +632,12 @@ pub(crate) fn pipeline(
     note_live(&wide, &pso);
     let _all = one_call();
     match library.saving.try_read() {
-        Ok(_stores) => store(library, &wide, &pso),
+        Some(_stores) => store(library, &wide, &pso),
         // A save is writing the library out: stored after it ([`store_later`]).
-        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+        None if store_later() => {
             LATER.lock().push((wide, Later(pso.clone())));
         }
-        Err(_) => {
+        None => {
             let _stores = library.saving.read();
             store(library, &wide, &pso);
         }

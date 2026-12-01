@@ -2,7 +2,7 @@
 //! a `CopyTextureRegion` into a buffer costs on the host.
 
 #[cfg(windows)]
-use super::{COPY_DEST, COPY_SOURCE, buffer_range, ensure_state, host_list, unlike};
+use super::{COPY_DEST, COPY_SOURCE, SELF_COPIES, buffer_range, ensure_state, host_list, unlike};
 use super::This;
 /// A copy location as titles pass it, laid out as the host's: a resource,
 /// then a subresource index (type 0) or a placed footprint (type 1).

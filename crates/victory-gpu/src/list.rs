@@ -1735,6 +1735,7 @@ pub(crate) fn asked() -> (u64, u64, u64) {
     state::asked()
 }
 
+#[cfg(not(windows))]
 pub(crate) fn take_state_counts() -> (u64, u64) {
     use std::sync::atomic::AtomicU64;
     static PASSES: AtomicU64 = AtomicU64::new(0);

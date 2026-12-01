@@ -4,7 +4,8 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 /// What an event is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

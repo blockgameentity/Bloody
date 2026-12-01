@@ -45,7 +45,7 @@ pub(crate) fn asked() -> (u64, u64, u64) {
 /// `OMSetRenderTargets`/`SetPipelineState` calls do not reach this module
 /// as stream commands, so a screenshot has nothing to read and a draw has
 /// nothing to draw into. [`asked`] says whether the title asked at all.
-pub(super) fn pushed() -> (u64, u64) {
+pub(crate) fn pushed() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (PASSES.load(Relaxed), PIPELINES.load(Relaxed))
 }

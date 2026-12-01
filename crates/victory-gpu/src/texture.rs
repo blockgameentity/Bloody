@@ -18,7 +18,8 @@
 pub(crate) mod ahead;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::{Arc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 

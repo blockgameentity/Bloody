@@ -105,7 +105,7 @@ impl Made {
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
-    fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+    fn lock(&self, index: u32) -> parking_lot::MutexGuard<'_, ()> {
         self.locks[index as usize % Self::LOCKS].lock()
     }
 
@@ -2609,7 +2609,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// (`super::queue_site`): for the places that hold it for many slots at a
 /// time, how long it was held is counted when it is let go.
 struct QueueGuard<'a> {
-    queue: std::sync::MutexGuard<'a, TextureQueue>,
+    queue: parking_lot::MutexGuard<'a, TextureQueue>,
     held: Option<(usize, std::time::Instant)>,
 }
 
@@ -2643,9 +2643,8 @@ impl HostHeap {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
         let queue = match self.textures.try_lock() {
-            Ok(queue) => queue,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+            Some(queue) => queue,
+            None => {
                 let started = std::time::Instant::now();
                 let queue = self.textures.lock();
                 super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
@@ -6021,7 +6020,7 @@ pub(crate) struct Copied<'a> {
     at: *mut u8,
     len: usize,
     step: usize,
-    _held: std::sync::MutexGuard<'a, Vec<u8>>,
+    _held: parking_lot::MutexGuard<'a, Vec<u8>>,
 }
 
 // SAFETY: the bytes are reached through `changes` alone, whose callers take

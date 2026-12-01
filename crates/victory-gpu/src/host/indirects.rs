@@ -12,7 +12,8 @@
 //! `VICTORY_D3D12_DRED=faults` and no data at all: nothing is noted.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::{Arc};
 
 /// The kind of a direct mesh dispatch.
 pub(crate) const DIRECT: u32 = u32::MAX;

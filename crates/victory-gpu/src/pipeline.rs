@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 use parking_lot::Mutex;
+use std::sync::OnceLock;
 use std::sync::Arc;
 
 use crate::object::{

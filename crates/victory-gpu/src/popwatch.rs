@@ -17,7 +17,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, mpsc};
+use parking_lot::Mutex;
+use std::sync::{OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 

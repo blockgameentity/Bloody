@@ -54,7 +54,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;

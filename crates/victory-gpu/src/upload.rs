@@ -13,7 +13,8 @@
 //! address for good, so the same addresses must stay the same copy.
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
 
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;

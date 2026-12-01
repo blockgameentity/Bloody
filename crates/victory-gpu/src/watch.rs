@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
-use std::sync::{Condvar, Mutex, RwLock};
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use std::sync::{Condvar};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -225,14 +227,14 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 });
 
 fn journal() -> parking_lot::RwLockReadGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_read() {
+    if let Some(j) = JOURNAL.try_read() {
         return j;
     }
     waited(1, || JOURNAL.read())
 }
 
 fn journal_mut() -> parking_lot::RwLockWriteGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_write() {
+    if let Some(j) = JOURNAL.try_write() {
         return j;
     }
     waited(2, || JOURNAL.write())
@@ -2059,11 +2061,11 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
 fn guards() -> parking_lot::MutexGuard<'static, Guards> {
+    // `parking_lot` does not poison, so there is no guard to recover from:
+    // the lock is either free now or waited for.
     let mut g = match GUARDS.try_lock() {
-        Ok(g) => g,
-        // (Held by this, whoever panicked with it: not to be asked for again.)
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock()),
+        Some(g) => g,
+        None => waited(3, || GUARDS.lock()),
     };
     settle(&mut g);
     g
@@ -3107,11 +3109,7 @@ pub fn title_memory_reading() -> Reading {
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+    MAPPING.try_read().map(Reading)
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,

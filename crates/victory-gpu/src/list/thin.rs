@@ -30,7 +30,8 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{Arc, Condvar, OnceLock};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};

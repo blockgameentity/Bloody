@@ -8,7 +8,8 @@
 #![cfg(feature = "diagnostics")]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{OnceLock};
 
 /// What a record is of.
 #[derive(Clone, Copy)]

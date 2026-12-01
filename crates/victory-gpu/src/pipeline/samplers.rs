@@ -32,7 +32,9 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, RwLock};
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use std::sync::{OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_shader::emit::StaticSampler;

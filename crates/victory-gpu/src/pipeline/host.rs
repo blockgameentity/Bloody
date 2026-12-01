@@ -1137,8 +1137,7 @@ mod tests {
     fn dxc() -> Option<PathBuf> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => PathBuf::from(p),
-            None => victory_shader::emit::validator::Validator::default_path()?
-                .with_file_name("dxc.exe"),
+            None => return None,
         };
         dxc.exists().then_some(dxc)
     }

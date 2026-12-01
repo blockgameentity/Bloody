@@ -214,11 +214,6 @@ fn dxc_library() -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
             p
         });
     }
-    if let Some(dir) = victory_shader::emit::validator::Validator::default_path()
-        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-    {
-        paths.push(dir.join("dxcompiler.dll"));
-    }
     for path in paths.iter().filter(|p| p.is_file()) {
         // SAFETY: a NUL-terminated path; its folder (dxil.dll) is searched first.
         if let Ok(m) = unsafe {

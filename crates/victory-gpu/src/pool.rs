@@ -49,10 +49,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
+    if let Some(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
+    if let Some(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure || host_low {
@@ -70,7 +70,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         BUFFERS_KEPT
     };
     for buffers in [&UPLOADS, &SHARED] {
-        if let Ok(mut pool) = buffers.try_lock() {
+        if let Some(mut pool) = buffers.try_lock() {
             pool.reclaim(tick, buffers_limit, true);
         }
     }

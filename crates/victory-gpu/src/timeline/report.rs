@@ -903,7 +903,8 @@ mod tests {
     #[test]
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
-        use std::sync::{Arc, Condvar, Mutex};
+use parking_lot::Mutex;
+use std::sync::{Arc, Condvar};
         hooks::wrap_own();
         record::make_room();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));

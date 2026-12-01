@@ -1137,8 +1137,10 @@ extern "win64" fn present(
         // stream has a command for each. Neither is ever pushed on this
         // target, so this says which half is missing instead of leaving the
         // zero to be guessed at.
+        #[cfg(windows)]
+        let blocked: Option<String> = None;
         #[cfg(not(windows))]
-        let blocked = if drawn == 0 {
+        let blocked: Option<String> = if drawn == 0 {
             let (rendering, pipelines) = crate::list::take_state_counts();
             // What the title asked for, which is the other half: these two
             // counts stayed at zero and nobody could say whether that was a
