@@ -1,0 +1,167 @@
+//! `list.rs`'s tests: the reuse rules, the barrier groups and the state
+//! counters, each against the functions they name.
+
+use super::*;
+use crate::object::slot;
+
+    /// Only the oldest idle lists, those past the age, are stale (memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    #[cfg(windows)]
+    #[test]
+    fn only_the_oldest_idle_lists_are_stale() {
+        assert_eq!(stale([10, 20, 900, 950].into_iter(), 1000, 100), 2);
+        assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
+        assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
+        // A clock that reads earlier than a push does not make it stale.
+        assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    /// What barrier groups say of unordered access, from the access before
+    /// and after of each barrier; groups not understood count as ending one.
+    #[test]
+    fn barrier_groups_are_read_for_unordered_access() {
+        const UNORDERED: u32 = 0x10;
+        // Global barriers: sync before, sync after, access before, access after.
+        let global = |access: [[u32; 2]; 2]| access.map(|[before, after]| [0u32, 0, before, after]);
+        let writes = |kind: u32, barriers: &[[u32; 4]]| {
+            let group = Group { kind, count: barriers.len() as u32, barriers: barriers.as_ptr().cast() };
+            // SAFETY: one group of that many barriers, alive for the call.
+            unsafe { group_writes(std::ptr::from_ref(&group).cast(), 1) }
+        };
+        assert_eq!(writes(0, &global([[1, 2], [UNORDERED, 2]])), GroupWrites::Ended);
+        assert_eq!(writes(0, &global([[1, UNORDERED], [2, 4]])), GroupWrites::Begun);
+        assert_eq!(writes(0, &global([[1, 2], [4, 8]])), GroupWrites::Other);
+        // A kind unknown, and no groups given.
+        assert_eq!(writes(3, &global([[1, 2], [4, 8]])), GroupWrites::Ended);
+        // SAFETY: nothing is read.
+        assert_eq!(unsafe { group_writes(std::ptr::null(), 2) }, GroupWrites::Ended);
+    }
+
+    #[test]
+    fn every_inline_command_falls_back_to_the_table() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        let hr = create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list);
+        assert_eq!(hr, S_OK);
+        // What the title's inline draw checks: put < draw limit.
+        // SAFETY: the list is 0x560 bytes.
+        let (put, draw_limit, api_limit) = unsafe {
+            let at = |o: usize| list.cast::<u8>().add(o).cast::<u64>().read();
+            (at(0x18), at(0x28), at(0x30))
+        };
+        assert!(put >= draw_limit && put >= api_limit);
+        // The console's ID3D12GraphicsCommandList6, as the title asks.
+        let mut same = null;
+        assert_eq!(list_query(list, &LIST_IIDS[7], &mut same), S_OK);
+        assert_eq!(same, list);
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(list, 0x10)(list), 1);
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(list, 0x40)(list), 0);
+        assert_eq!(
+            slot::<extern "win64" fn(This) -> HRESULT>(list, 0x48)(list),
+            S_OK
+        );
+        // List-owned upload memory: aligned, writable, gone at reset.
+        let p = allocate_upload(list, 40, 0x100);
+        assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+        // SAFETY: 40 bytes were handed out.
+        unsafe { p.write_bytes(0xab, 40) };
+        assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        assert_eq!(reset(list, allocator, null), S_OK);
+        // SAFETY: the list is ours.
+        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().is_empty());
+        let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// An offset near `u64::MAX` must not overflow and write outside the
+    /// query destination buffer.
+    #[test]
+    fn resolve_queries_rejects_overflowing_offset() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let buffer = crate::resource::test_buffer(64);
+        // Used to overflow `offset + count * 8` (panic in debug, wrap in release).
+        resolve_queries(list, null, 0, 0, 2, buffer, u64::MAX - 8);
+        let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
+        for object in [buffer, list, allocator] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    /// A back-copied texture written, whose memory the title then reuses
+    /// (its ticket goes stale), and written again in the same list: the
+    /// second write re-registers the read-back. The old dedup stopped at the
+    /// stale entry and dropped it, a missed read-back (the title's ocean
+    /// height map read back nothing).
+    #[cfg(windows)]
+    #[test]
+    fn a_rewritten_back_texture_after_reuse_is_read_back() {
+        use crate::object::guid;
+        use crate::resource::{create_committed, readback_test_descriptions};
+        let Some(_) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        // Make 256x256 R32_FLOAT a back-copied kind, deterministically,
+        // independent of the environment.
+        let _test_kinds = ResetTestKinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+        struct ResetTestKinds(Option<&'static [(u64, u32, u32)]>);
+        impl Drop for ResetTestKinds {
+            fn drop(&mut self) {
+                crate::texback::TEST_KINDS.set(self.0);
+            }
+        }
+        let null = std::ptr::null();
+        let (heap, desc) = readback_test_descriptions();
+        let resource = guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut tex = null;
+        assert_eq!(
+            create_committed(null, &heap, 0, &desc, 0, null.cast(), &resource, &mut tex),
+            S_OK
+        );
+        let (_, at, _) = crate::resource::title_texture(tex).expect("synthetic title texture");
+        let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
+        let new_list = || {
+            let mut allocator = null;
+            assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+            let mut list = null;
+            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+            (list, allocator)
+        };
+        let (list, allocator) = new_list();
+        let host = host_list(list).expect("a host list");
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the write registered a read-back");
+        // The title reuses the texture's memory: the ticket goes stale.
+        crate::texback::replaced(at);
+        assert!(!host.back_wanted_fresh(tex), "the reuse invalidated the read-back");
+        // Written again in the same list: the read-back is re-registered, not
+        // dropped (the old dedup saw an entry for this texture and stopped).
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the second write re-registered the read-back");
+        host.close();
+        assert_eq!(host.texture_back_count(), 1, "the rewritten texture was read back");
+        eprintln!("texture ticket regression exercised on host device");
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+        assert_eq!(release(tex), 0);
+    }

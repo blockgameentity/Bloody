@@ -132,9 +132,26 @@ pub(crate) fn counts() -> (u64, u64) {
 /// saw created, or one the title made before this runtime recorded it.
 static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Counts one.
-pub(crate) fn missed() {
-    MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Counts one, and the first few say what the handle held instead: a
+/// handle that names no record is either a view made before this runtime
+/// started recording (there is nowhere it could be) or a slot whose record
+/// this target never writes, and the two want different fixes.
+pub(crate) fn missed(handle: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = MISSED.fetch_add(1, Relaxed) + 1;
+    if seen <= 4 {
+        let mut words = [0u32; 8];
+        // SAFETY: the handle is a descriptor slot the title passed back, and
+        // a slot is at least 128 bytes; the read is its first 32.
+        if handle != 0 {
+            unsafe { std::ptr::copy_nonoverlapping(handle as *const u32, words.as_mut_ptr(), 8) };
+        }
+        tracing::warn!(
+            handle = format_args!("{handle:x}"),
+            words = format_args!("{words:x?}"),
+            "a target handle names no view record"
+        );
+    }
 }
 
 /// How many target handles resolved to no view record at all.
