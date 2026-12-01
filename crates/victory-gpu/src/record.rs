@@ -118,6 +118,16 @@ pub struct Recorder {
     next: u64,
     /// The most lists one submission may hold, which is the ring's size.
     slots: usize,
+    /// The timeline value each ring slot was last submitted with, 0 for a slot
+    /// that has never been submitted.
+    ///
+    /// A slot is recorded into again only after the submission that used it
+    /// has been reached, which is what `VUID-vkResetCommandBuffer-
+    /// commandBuffer-00045` ("must not be in the pending state") is about: the
+    /// ring hands buffers out round-robin, and a frame that reuses the slot
+    /// three frames ago without waiting for it resets a buffer the GPU still
+    /// owns. Waiting on the value is the whole answer.
+    slot_values: Vec<u64>,
     /// Whether the device was lost: set by the first submission that answers
     /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
     /// advance in the harness instead (see [`Recorder::execute_streams`]).
@@ -164,6 +174,7 @@ impl Recorder {
             ring,
             next: 0,
             slots: slots as usize,
+            slot_values: vec![0; slots as usize],
             lost: false,
         })
     }
@@ -193,7 +204,11 @@ impl Recorder {
     }
     /// Blocks until the GPU reaches `value`: `SetEventOnCompletion`'s wait.
     pub fn wait(&self, value: u64) -> Result<(), String> {
-        if self.lost || self.next >= value {
+        // `next` is the last value *issued*, not the last one reached: it is
+        // not evidence that the work has run, and answering from it would make
+        // every wait a no-op (which is what reset a command buffer still in
+        // the pending state).
+        if self.lost {
             return Ok(());
         }
         self.timeline.wait(value)
@@ -283,7 +298,18 @@ impl Recorder {
         }
         let value = self.next + 1;
         for (slot, stream) in streams.iter().enumerate() {
+            // The buffer is not recorded into again until the submission that
+            // last used it has been reached: without this the ring resets a
+            // buffer the GPU still has, and the driver loses the device.
+            if let Some(&used) = self.slot_values.get(slot)
+                && used != 0
+            {
+                self.wait(used)?;
+            }
             self.ring.record(slot, |commands| stream.record(commands))?;
+            if let Some(entry) = self.slot_values.get_mut(slot) {
+                *entry = value;
+            }
         }
         let slots: Vec<usize> = (0..streams.len()).collect();
         if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
