@@ -198,7 +198,9 @@ pub(crate) fn log(frames: f64) {
 
 /// Threads kept for landing, and the work they are at.
 struct Pool {
-    state: Mutex<State>,
+    // `std::sync::Mutex`: `more` and `idle` are `std::sync::Condvar`s, whose
+    // `wait` hands this guard back (AGENTS.md's exception).
+    state: std::sync::Mutex<State>,
     more: Condvar,
     idle: Condvar,
     /// One batch at a time.
@@ -224,16 +226,18 @@ struct Work(*const (dyn Fn(usize) + Sync));
 unsafe impl Send for Work {}
 
 impl Pool {
+    /// The pool's state; a poisoned lock is still the pool, so the value is
+    /// taken rather than the guard refused.
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock()
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: std::sync::Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
-            turn: Mutex::new(()),
+            turn: parking_lot::Mutex::new(()),
             threads,
         }));
         for i in 1..threads {
@@ -256,7 +260,7 @@ impl Pool {
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
-                state = self.more.wait(state);
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             state.running += 1;
@@ -314,7 +318,7 @@ impl Pool {
             state = self.state();
         }
         while state.running > 0 {
-            state = self.idle.wait(state);
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         let panicked = state.panicked;
         drop(state);

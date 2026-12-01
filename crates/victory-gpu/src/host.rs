@@ -4927,7 +4927,7 @@ impl Host {
                 let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
                     fence,
-                    state: Mutex::new((0, None)),
+                    state: std::sync::Mutex::new((0, None)),
                     sent: std::sync::Condvar::new(),
                 })
             })

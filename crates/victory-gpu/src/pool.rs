@@ -749,7 +749,7 @@ unsafe fn ours(this: *mut c_void) -> bool {
         return false;
     }
     // SAFETY: the caller says this is a COM object.
-    let count = unsafe { std::ptr::addr_of!((*this).references).read() };
+    let count = unsafe { &(*this).references }.load(std::sync::atomic::Ordering::Relaxed);
     count < (1 << 24)
 }
 

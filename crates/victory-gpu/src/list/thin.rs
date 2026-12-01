@@ -231,13 +231,13 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
-            let mut inner = held(&recording.inner);
+            let mut inner = recording.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.chunks.push_back(words);
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            ready().push_back(recording.clone());
             WORK.notify_one();
         }
     }
@@ -255,7 +255,9 @@ impl Front {
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+// `std::sync::Mutex`: `WORK` is a `std::sync::Condvar`, whose `wait` hands
+// this guard back (AGENTS.md's exception).
+static READY: std::sync::Mutex<VecDeque<Arc<Recording>>> = std::sync::Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
@@ -272,11 +274,19 @@ fn held<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
     m.lock()
 }
 
+/// [`READY`] held: `WORK` is a `std::sync::Condvar`, so that one lock is
+/// `std::sync` and its guard is taken from a lock that may have poisoned.
+fn ready() -> std::sync::MutexGuard<'static, VecDeque<Arc<Recording>>> {
+    READY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
-    inner: Mutex<Inner>,
+    // `std::sync::Mutex`: `moved` is a `std::sync::Condvar`, whose `wait`
+    // hands this guard back (AGENTS.md's exception).
+    inner: std::sync::Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
@@ -305,7 +315,7 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
-            inner: Mutex::default(),
+            inner: std::sync::Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -318,22 +328,22 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
-        let mut inner = held(&self.inner);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while !self.done() {
-            inner = self.moved.wait(inner);
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
-        held(&self.inner).back as This
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).back as This
     }
 
     /// Translates what there is.
     fn run(&self) {
         loop {
             let (chunk, back) = {
-                let mut inner = held(&self.inner);
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
@@ -350,11 +360,11 @@ impl Recording {
 
     /// Waits until all that was handed over of it by now is translated.
     fn caught_up(&self) {
-        let mut inner = held(&self.inner);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let target = inner.handed;
         inner.waiters += 1;
         while inner.translated < target {
-            inner = self.moved.wait(inner);
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
         inner.waiters -= 1;
     }
@@ -363,7 +373,7 @@ impl Recording {
     /// translated elsewhere ([`Front::here`]).
     fn translate_one(&self, words: Vec<u64>) {
         let back = {
-            let mut inner = held(&self.inner);
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.back == 0 {
                 inner.back = back_list(self.kind) as usize;
             }
@@ -387,7 +397,7 @@ impl Recording {
 
     /// A stream is translated (`handed`: one that was handed over).
     fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
-        let mut inner = held(&self.inner);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.kept.push(chunk);
         if handed {
             inner.translated += 1;
@@ -414,7 +424,7 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let inner = self.inner.get_mut();
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -464,11 +474,11 @@ fn start() {
             crate::queue::no_drain_here();
             loop {
                 let recording = {
-                    let mut ready = held(&READY);
+                    let mut ready = ready();
                     loop {
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready),
+                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
@@ -1094,10 +1104,10 @@ mod tests {
             std::thread::spawn(move || {
                 loop {
                     let next = {
-                        let ready = held(&READY);
+                        let ready = ready();
                         let (mut ready, _) = WORK
                             .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
-                            ;
+                            .unwrap_or_else(|e| e.into_inner());
                         ready.pop_front()
                     };
                     match next {

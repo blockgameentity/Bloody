@@ -180,8 +180,11 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// The line's state; a poisoned lock is still the line, so the value is
+    /// taken rather than the guard refused (`work`/`moved` are `std`
+    /// condvars, whose `wait` hands this guard back).
     fn lock(&self) -> MutexGuard<'_, State<W>> {
-        self.state.lock()
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
@@ -245,7 +248,7 @@ impl<W: Work> Lane<W> {
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
-            state = self.moved.wait(state);
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -253,7 +256,7 @@ impl<W: Work> Lane<W> {
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
         while state.presents > most {
-            state = self.moved.wait(state);
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -262,7 +265,7 @@ impl<W: Work> Lane<W> {
     pub(super) fn wait_runs(&self, most: usize) {
         let mut state = self.lock();
         while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state);
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -273,12 +276,14 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
-                        state = self.work.wait(state);
+                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
-                        let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1));
+                        let (back, out) = self
+                            .work
+                            .wait_timeout(state, Duration::from_millis(1))
+                            .unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
                             break;
