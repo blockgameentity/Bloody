@@ -42,6 +42,28 @@ local function run_child(command, args, timeout_ms)
     return result, nil
 end
 
+-- The dev shell, and every run of the title goes through it.
+--
+-- Outside `nix develop --impure`, `vulkan-loader` is not on `LD_LIBRARY_PATH`
+-- and no ICD is found, so `victory` records the console's command stream and
+-- never submits it. The run still presents frames and reports no crash, so the
+-- report reads healthy while nothing has reached the card at all -- a missing
+-- device is a silent number, not an error. A soak an agent starts by hand from
+-- inside the shell hides that; a soak this plugin starts is outside it by
+-- construction, so the shell is part of the command instead of something a
+-- caller might remember. `--impure` because the shell reads the working tree.
+local SHELL = { "nix", "develop", "--impure", "--command" }
+
+-- `run_child` takes the program separately from its arguments, so the binary
+-- `nix` is named once and the shell's own words are the ones that follow it.
+local function run_in_shell(command, args, timeout_ms)
+    local argv = {}
+    for i = 2, #SHELL do argv[#argv + 1] = SHELL[i] end
+    argv[#argv + 1] = command
+    for _, v in ipairs(args) do argv[#argv + 1] = v end
+    return run_child(SHELL[1], argv, timeout_ms)
+end
+
 -- What the child printed, as text. The harness echoes its own report and its
 -- search summary on stdout, so that *is* the report. Reading the file it also
 -- writes would mean asking for a workspace permission this loop does not need,
@@ -186,6 +208,7 @@ end
 return {
     spawnable = spawnable,
     run_child = run_child,
+    run_in_shell = run_in_shell,
     out_tail = out_tail,
     title_path = title_path,
     HW = HW,

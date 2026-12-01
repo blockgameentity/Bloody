@@ -12,7 +12,7 @@ local number = core.number
 
 local harness = require("harness.luau")
 local out_tail = harness.out_tail
-local run_child = harness.run_child
+local run_in_shell = harness.run_in_shell
 local title_path = harness.title_path
 
 return {
@@ -67,7 +67,7 @@ return {
             argv[#argv + 1] = "--unimplemented"
             argv[#argv + 1] = args.mode or "zero"
 
-            local result, why = run_child(SOAK, argv, 1800000)
+            local result, why = run_in_shell(SOAK, argv, 1800000)
             if result == nil then
                 return { ran = "not run", title = title, tried = why, remedy = why }
             end

@@ -15,6 +15,7 @@ local number = core.number
 local harness = require("harness.luau")
 local out_tail = harness.out_tail
 local run_child = harness.run_child
+local run_in_shell = harness.run_in_shell
 local title_path = harness.title_path
 
 return {
@@ -149,12 +150,30 @@ return {
             argv[#argv + 1] = "--unimplemented"
             argv[#argv + 1] = mode
 
-            local timeout = math.floor((seconds * math.ceil(rep / par) + 45) * 1000)
-            local result, why = run_child(SOAK, argv, timeout)
+            -- The extra 20 s is the shell's own start-up, which a cold Nix
+            -- evaluation can spend a few seconds on before the soak begins.
+            local timeout = math.floor((seconds * math.ceil(rep / par) + 65) * 1000)
+            local result, why = run_in_shell(SOAK, argv, timeout)
             if result == nil then
                 return { ran = "not run", title = title, stopped_at = why, remedy = why }
             end
             local report = out_tail(result)
+            -- A child that never started looks exactly like a run with nothing
+            -- to say, and the two want opposite responses: one is a broken
+            -- spawn (a missing binary, a refused grant), the other is a title
+            -- that printed nothing. Carry the spawn's own answer when the
+            -- output is empty so the first is never mistaken for the second.
+            local spawn = nil
+            if report == "" then
+                local out = result.output or {}
+                spawn = {
+                    status = result.status,
+                    exit_code = result.exit_code,
+                    stderr = text.elide((out.stderr and out.stderr.tail) or "", 600),
+                    notice = result.notice,
+                    failures = result.failures,
+                }
+            end
             local stopped = nil
             local fault_rva = nil
             local diff_lines = {}
@@ -178,6 +197,10 @@ return {
                     diff_lines[#diff_lines + 1] = line:gsub("^%s+", "")
                 end
             end
+            -- A soak that found no Vulkan device still presents frames and
+            -- reports no fault, so this is the one line that says the numbers
+            -- above describe a recorder rather than the card.
+            local no_device = report:find("no Vulkan device on this machine", 1, true) ~= nil
             local verdict = report:match("verdict%s+([^\n]+)")
             if stopped == nil and verdict ~= nil and verdict:find("CRASHED", 1, true) ~= nil then
                 local cause = report:match("Error:%s*([^\n]+)") or report:match("panicked at[^\n]*")
@@ -210,11 +233,13 @@ return {
                 baseline_dir = (rep > 1 and args.baseline ~= false) and prev_dir or nil,
                 stale_warning = stale_warning,
                 verdict = verdict,
+                vulkan = no_device and "NO DEVICE: the run was recorded, not submitted" or nil,
                 stopped_at = stopped or "no fault: the run ended without an exception",
                 fault_rva = fault_rva,
                 disasm = disasm_out,
                 baseline_diff = #diff_lines > 0 and diff_lines or nil,
                 report = report,
+                spawn = spawn,
                 next = "fix that one thing, then `perf-loop.boot` again; use `perf-loop.milestone` when the fault advances",
             }
         end,
@@ -306,7 +331,7 @@ return {
             local results, moved = {}, {}
             for idx, sym in ipairs(targets) do
                 local out_dir = "target/loop/probe-ret-" .. tostring(idx)
-                local r = run_child(SOAK, {
+                local r = run_in_shell(SOAK, {
                     "--for", tostring(seconds),
                     "--stall", tostring(stall),
                     "--out", out_dir,
