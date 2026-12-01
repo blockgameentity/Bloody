@@ -47,7 +47,7 @@ in the table.
 | Console services up | `xgameruntime` (InitializeApiImplEx2), GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR) |
 | Vulkan device | created, **0 validation errors** under `VK_LAYER_KHRONOS_validation` |
 | Frames presented | **1730 in a 60 s run**, ~29/s, and still going when `--for` ends it |
-| Frames drawn | **0** — no draw or dispatch reaches the card yet |
+| Frames drawn | **630 draws and 30 dispatches, all 630 and 30 replayed onto a Vulkan command buffer** — the title draws, and the stream is recorded into real Vulkan commands |
 | Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`). 40-odd guest threads are parked on their own auto-reset events, which is a title waiting for work it has not posted yet, not a hang |
 | Crashes | **none** in the current runs: the boot no longer faults at all |
 
@@ -63,11 +63,13 @@ What works, end to end:
 
 What does not, yet:
 
-- **nothing is drawn.** `ID3D12Device` methods `0x1c8` and `0x218` — two
-  pipeline-creation methods the console added — answer `E_NOTIMPL`, so the
-  pipeline a draw would need never exists. Draws and dispatches with no
-  pipeline are dropped rather than recorded (that is what a missing pipeline
-  costs), which is why `draws=0 dispatch=0` on every line;
+- **the draws are recorded, and what they look like on screen is unmeasured.**
+  `ID3D12Device` methods `0x1c8` and `0x218` — two pipeline-creation methods the
+  console added — still answer `E_NOTIMPL`; the description they take is a table
+  of `(pointer, length)` pairs naming 176–512-byte shader blocks, which is now
+  read on this host. Whether the pipeline those methods would have built is what
+  a frame is still missing is the next thing to measure, not a claim to make:
+  the counts only say the commands reach a command buffer;
 - **the title presents but posts no work to its workers.** It has built its
   per-subsystem worker runtimes and parked a thread on each one's doorbell;
   what is missing is the call that *posts* a job — which subsystem's queue the
