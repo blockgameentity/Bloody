@@ -371,6 +371,10 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
         .args(&search.command[1..])
         .env("VICTORY_SCENARIO", &path)
         .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
+        // Its own trace file, beside its own scenario: a search runs several
+        // trials at once, and a shared `target/calls.txt` was whichever trial
+        // finished last. The child writes this at exit, including a fault.
+        .env("VICTORY_TRACE_FILE", search.out.join(format!("calls-{}.txt", session.seed)))
         .env("RUST_BACKTRACE", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

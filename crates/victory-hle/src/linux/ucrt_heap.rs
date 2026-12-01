@@ -141,11 +141,18 @@ pub extern "win64" fn calloc(n: usize, size: usize) -> *mut u8 {
     let total = match n.checked_mul(size) {
         Some(total) => total,
         None => {
+            // A product that does not fit is a caller whose length came from
+            // the wrong place; the two factors are the whole diagnosis, and a
+            // bare null from here reads like "out of memory".
+            tracing::error!(n, size, "calloc of a product that does not fit");
             super::ucrt_runtime::errno_set(ENOMEM);
             return std::ptr::null_mut();
         }
     };
     let p = malloc(total);
+    if p.is_null() {
+        tracing::warn!(n, size, total, "calloc refused");
+    }
     if !p.is_null() {
         // SAFETY: `p` is a fresh allocation of at least `total` bytes.
         unsafe { std::ptr::write_bytes(p, 0, total) };

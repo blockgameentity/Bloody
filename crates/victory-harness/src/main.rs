@@ -104,6 +104,23 @@ struct Options {
     /// at a time: the two outcomes need different work, and a single run picks
     /// one at random. Asking "is it flaky" needs a rate, not a verdict.
     repeat: Option<u64>,
+    /// A previous batch's `report.json` to compare this one against.
+    ///
+    /// The question after every fix is "did that change anything", and answering
+    /// it by eye means re-reading two batches and diffing by hand. With a
+    /// baseline the harness answers it: which fault sites are gone, which are
+    /// new, and which are still there and how often.
+    baseline: Option<PathBuf>,
+    /// How many of a `--repeat`'s runs may be in flight at once.
+    ///
+    /// One is the careful mode: two of the same title at once contend for the
+    /// card and the cache, which adds a difference that is not the title's.
+    /// More is the fast mode, and it is the right one for the question this
+    /// mode exists to answer -- "does this fault every time" is answered by
+    /// eight runs at once in the time one takes. What it may not be used for is
+    /// a *number*: a frame time measured with other runs on the card is not
+    /// comparable, so timing work stays at one.
+    parallel: u64,
 }
 
 fn main() {
@@ -251,12 +268,78 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// Runs the identical command `times` times and reports how it ended each time.
+/// Runs the same command `times` times, `parallel` of them at a time, and
+/// answers each attempt with its report.
 ///
-/// Sequential on purpose: two runs of the same title at once contend for the
-/// same card and the same cache, which would add a difference that is not the
-/// title's. This is the mode that answers "is this flaky, and in what ratio",
-/// which a single verdict cannot.
+/// One at a time is the careful mode: two runs of the same title at once
+/// contend for the card and the cache, which adds a difference that is not the
+/// title's, and a *number* measured that way is not comparable. More than one
+/// is for the other question this mode exists to answer -- "does this fault
+/// every time" -- where eight runs at once say it in the time one takes and the
+/// contention is beside the point.
+///
+/// Results come back in attempt order whatever order they finished in, so the
+/// printed log is stable and a diff of two soaks lines up.
+fn batch(
+    options: &Options,
+    budget: &budget::Budget,
+    times: u64,
+    parallel: u64,
+) -> Result<Vec<(u64, Report)>> {
+    use std::sync::atomic::Ordering;
+    let workers = parallel.clamp(1, times);
+    if workers == 1 {
+        let mut out = Vec::with_capacity(usize::try_from(times).unwrap_or(0));
+        for attempt in 1..=times {
+            let place = budget::admit(budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+            let report = soak(options, budget.max_rss << 20)?;
+            drop(place);
+            out.push((attempt, report));
+        }
+        return Ok(out);
+    }
+    // One admission for the whole batch, not one per run: the budget's slots
+    // are what `--parallel` is spending, and admitting each run against a
+    // machine that is already full of this batch's own runs would refuse the
+    // second one.
+    let place = budget::admit(budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let collected: Mutex<Vec<(u64, Report)>> = Mutex::new(Vec::new());
+    // The first failure stops the batch: one bad spawn is not something to
+    // repeat seven more times, and the error has to reach the caller rather
+    // than being swallowed by a worker thread.
+    let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let collected = &collected;
+            let failure = &failure;
+            scope.spawn(move || loop {
+                let attempt = next.fetch_add(1, Ordering::Relaxed);
+                if attempt > times || failure.lock().is_some() {
+                    break;
+                }
+                match soak(options, budget.max_rss << 20) {
+                    Ok(report) => collected.lock().push((attempt, report)),
+                    Err(why) => {
+                        failure.lock().replace(why);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    drop(place);
+    if let Some(why) = failure.into_inner() {
+        return Err(why);
+    }
+    let mut out = collected.into_inner();
+    out.sort_by_key(|(attempt, _)| *attempt);
+    Ok(out)
+}
+
+/// The mode that answers "is this flaky, and in what ratio", which a single
+/// verdict cannot.
 fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<()> {
     let mut seen: Vec<(&'static str, u64)> = Vec::new();
     // Where the stalled runs were waiting, and how often. A hang is only
@@ -265,10 +348,12 @@ fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<()> 
     let mut waits: Vec<(String, u64)> = Vec::new();
     let mut threads: Vec<(String, u64)> = Vec::new();
     let mut slowest = Duration::ZERO;
-    for attempt in 1..=times {
-        let place = budget::admit(budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
-        let report = soak(options, budget.max_rss << 20)?;
-        drop(place);
+    // Where each run stopped, by name: `faulted` is not a diagnosis, and
+    // "faulted at game+0x56a2090, 8 of 8" is. The site comes out of the
+    // report's own first `VIctory:` line, which is the one that names the
+    // module, the offset and the access.
+    let mut sites: Vec<(String, u64)> = Vec::new();
+    for (attempt, report) in batch(options, budget, times, options.parallel)? {
         slowest = slowest.max(report.ran);
         let reason = report.stop_reason();
         match seen.iter_mut().find(|(name, _)| *name == reason) {
@@ -298,6 +383,19 @@ fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<()> 
         );
         if let Some(first) = report.tail.iter().find(|line| line.contains("VIctory:")) {
             println!("           {}", first.trim());
+            // Tallied as well as printed: a hundred runs print the same line a
+            // hundred times, and the question at the end is which sites, and
+            // how many runs each. Normed to the text after `VIctory: ` so two
+            // runs of one fault read as one row.
+            let site = first
+                .trim()
+                .split_once("VIctory: ")
+                .map_or("", |(_, rest)| rest)
+                .to_owned();
+            match sites.iter_mut().find(|(name, _)| *name == site) {
+                Some((_, count)) => *count += 1,
+                None => sites.push((site, 1)),
+            }
         }
         // A stall's detail, at the moment it happens. The summary carries the
         // same rows, but a hundred-run search prints them minutes later, and the
@@ -331,6 +429,34 @@ fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<()> 
     threads.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (thread, count) in &threads {
         lines.push(format!("  thread        {thread} ({count} of {times})"));
+    }
+    // Which fault, and in how many runs: the one line a bring-up reads first.
+    sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (site, count) in &sites {
+        lines.push(format!("  fault         {site} ({count} of {times})"));
+    }
+    // A batch's own fault sites, as a file the next batch can compare
+    // against. `report.json` is the single-run report, so it cannot be the
+    // baseline for a batch: a batch has many runs and many sites.
+    let mut faults = std::fs::File::create(options.out.join("faults.txt"))?;
+    for (site, count) in &sites {
+        writeln!(faults, "{site}\t{count}\t{times}")?;
+    }
+    faults.flush()?;
+    // Against a previous batch: what changed. The three answers a fix needs,
+    // and each one is a line rather than a paragraph.
+    if let Some(baseline) = &options.baseline {
+        lines.extend(compare(baseline, &sites, times));
+    }
+    // The calls every traced run made in the same order, nearest the end: the
+    // chain that led to where the batch stopped. Only from runs that wrote a
+    // trace (`VICTORY_TRACE_CALLS=1`), and only when two or more did.
+    let common = common_calls(&options.out);
+    if !common.is_empty() {
+        lines.push("common calls  (every traced run, nearest the end)".to_owned());
+        for call in &common {
+            lines.push(format!("  {call}"));
+        }
     }
     lines.push(format!("slowest run   {:.1}s", slowest.as_secs_f64()));
     lines.push(format!(
@@ -477,7 +603,23 @@ impl Report {
                 lines.push(format!("word          {address:#x} was {}", words.join(" -> ")));
             }
         }
+        // A crash report names the fault and the stack; these name the runtime
+        // calls that led there, which is what a diagnosis actually needs. The
+        // child prints them with the report, so they are already in the tail --
+        // picking them out here is the difference between reading them and
+        // scrolling a soak's output.
         if self.crashed {
+            let calls: Vec<&String> = self
+                .tail
+                .iter()
+                .filter(|l| l.trim().contains('!') && !l.trim().starts_with("last output"))
+                .collect();
+            if !calls.is_empty() {
+                lines.push("runtime calls  (oldest first)".to_owned());
+                for call in calls.iter().rev().take(8).rev() {
+                    lines.push(format!("  {}", call.trim()));
+                }
+            }
             lines.push("verdict       CRASHED".to_owned());
         } else if self.stalled {
             lines.push("verdict       STALLED".to_owned());
@@ -486,13 +628,347 @@ impl Report {
         } else {
             lines.push("verdict       ran".to_owned());
         }
+        // What to do next, in one line each. This is the part a reader (or a
+        // model) needs and cannot get from the raw report: the fault, the
+        // stack and the arguments say *what happened*, and none of them says
+        // *what that means*. Each hint below is a conclusion this harness can
+        // actually draw from what it saw, and only printed when it applies.
+        lines.extend(self.diagnosis());
         if !self.tail.is_empty() {
+            // Colour escapes are stripped here too: the report is read by a
+            // person or a model, and `\e[2m2026-…\e[0m` is neither. It also
+            // makes two reports of two runs diffable.
             lines.push("last output:".to_owned());
             for line in &self.tail {
-                lines.push(format!("  {line}"));
+                lines.push(format!("  {}", strip_ansi(line)));
             }
         }
         lines
+    }
+
+    /// This report as one JSON object, so a script or a model reads facts
+    /// instead of prose.
+    ///
+    /// `lines` is the same text `report.txt` holds; the fields beside it are
+    /// the ones a caller branches on -- how it stopped, the fault site, the
+    /// hints, and the cost. Everything here is what the harness measured;
+    /// nothing is inferred about the title beyond what its own output said.
+    fn json(&self, lines: &[String]) -> String {
+        // Escaped by hand: the harness has no serde, and a report is one object
+        // of strings and numbers.
+        fn quoted(text: &str) -> String {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('"');
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    '\r' => out.push_str("\\r"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        fn list(items: &[String]) -> String {
+            let quoted: Vec<String> = items.iter().map(|i| quoted(i)).collect();
+            format!("[{}]", quoted.join(","))
+        }
+        let hints: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("hint          "))
+            .map(strip_ansi)
+            .collect();
+        let fault = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("fault at      "))
+            .map(strip_ansi);
+        format!(
+            "{{\"verdict\":{},\"stopped\":{},\"fault\":{},\"hints\":{},\"lines\":{},\
+             \"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
+             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3}}}",
+            quoted(self.stop_reason()),
+            quoted(self.stopped.unwrap_or("")),
+            fault.map_or_else(|| "null".to_owned(), |f| quoted(&f)),
+            list(&hints),
+            list(lines),
+            self.ran.as_secs_f64(),
+            self.status
+                .map(|s| s.code().unwrap_or(-1).to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.signal
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.crashed,
+            self.stalled,
+            self.rss_start,
+            self.rss_end,
+            self.rss_peak,
+            self.cost.cpu_ticks as f64 / 100.0,
+        )
+    }
+
+    /// What the run's own output means, one hint per conclusion.
+    ///
+    /// Deliberately narrow: a hint is printed only when the evidence for it is
+    /// in the output this run captured, because a wrong hint costs more than no
+    /// hint -- it sends the reader somewhere the fault is not.
+    fn diagnosis(&self) -> Vec<String> {
+        // Colour is stripped first. The child writes ANSI escapes through
+        // `tracing`, so the raw text is `the title called _exit \e[3mcode\e[0m\e[2m=\e[0m-1`
+        // and every `contains` below would miss: a hint that cannot match the
+        // line it is about is worse than no hint, because it looks like the
+        // fault has no explanation.
+        let all = strip_ansi(&self.tail.iter().cloned().collect::<Vec<_>>().join("\n"));
+        let mut out = Vec::new();
+        // A fault site, named once: every later hint refers to it.
+        if let Some(site) = all
+            .lines()
+            .find_map(|l| l.split_once("unhandled exception ").map(|(_, rest)| rest.to_owned()))
+        {
+            out.push(format!("fault at      {site}"));
+        }
+        if all.contains("0xc00000fd") {
+            out.push(
+                "hint          stack overflow: an unbounded recursion, not a bad pointer -- \
+                 the frames above repeat, or a traced import recursed into itself"
+                    .to_owned(),
+            );
+            out.push(
+                "hint          if this build has VICTORY_TRACE_CALLS=1 set, re-run it with \
+                 `VICTORY_TRACE_CALLS=0`: the trampoline is in every import's path"
+                    .to_owned(),
+            );
+        }
+        if all.contains("(read 0x0)") {
+            out.push(
+                "hint          a read at address 0: the callee dereferenced a null it was \
+                 handed. The trace's argument column names which one"
+                    .to_owned(),
+            );
+        }
+        if all.contains("0x80000003") {
+            out.push(
+                "hint          an int3: the title's own __debugbreak. Its assert condition is \
+                 what to find, not the break at this pc"
+                    .to_owned(),
+            );
+        }
+        if all.contains("unimplemented import") {
+            out.push(
+                "hint          an unimplemented import was called: that name is the work to do"
+                    .to_owned(),
+            );
+        }
+        // The title's own `_exit`, with the status it chose. A console status is
+        // a number nobody can read; the name is the whole message, and a
+        // deliberate exit with a failure status is a *different* problem from
+        // a fault, which is what this line makes visible.
+        if let Some(code) = all.lines().find_map(|l| {
+            l.split_once("the title called _exit code=")
+                .and_then(|(_, rest)| rest.trim().parse::<i64>().ok())
+        }) {
+            let status = code as u32;
+            out.push(format!(
+                "hint          the title exited deliberately with {status:#010x} ({}), \
+                 not a fault",
+                status_name(status)
+            ));
+        }
+        if all.contains("(in ") {
+            out.push(
+                "hint          an export was resolved for a frame: that name is where to look"
+                    .to_owned(),
+            );
+        }
+        if let Some(signal) = self.signal {
+            if signal == 9 || signal == 15 {
+                out.push(format!(
+                    "hint          signal {signal}: the harness stopped it (stall or timeout), \
+                     so the exit is not the title's own"
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// `text` with ANSI SGR escapes removed.
+///
+/// A child's log is coloured when it thinks it is on a terminal, and a soak's
+/// pipe still gets the escapes. They are noise for a reader and they break
+/// string matching, so they go before anything looks at the text.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // `ESC [` … a final byte in `@`..=`~` ends the sequence.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What every run that faulted did in common, from the traces it left.
+///
+/// The traces are the import trace's output, one file per run, and the chain
+/// they share is the answer to "what led here": the calls a failing run and a
+/// passing run differ on are the ones to suspect, and the calls *every* failing
+/// run made are the ones that cannot be a coincidence.
+///
+/// Common-prefix-of-the-tail, not longest common subsequence: the end of the
+/// list is the call nearest the fault, and a fault's cause is nearest its own
+/// last call. Reading from the end, the first line that differs ends it.
+fn common_calls(out: &Path) -> Vec<String> {
+    let mut traces: Vec<Vec<String>> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(out) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("calls-") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.to_owned())
+            .collect();
+        if !lines.is_empty() {
+            traces.push(lines);
+        }
+    }
+    if traces.len() < 2 {
+        // One trace is not a common chain, and calling it one would be a claim
+        // the data does not support.
+        return Vec::new();
+    }
+    let mut common: Vec<String> = Vec::new();
+    let shortest = traces.iter().map(|t| t.len()).min().unwrap_or(0);
+    for back in 1..=shortest {
+        let candidate = &traces[0][traces[0].len() - back];
+        if traces.iter().all(|t| &t[t.len() - back] == candidate) {
+            common.push(candidate.clone());
+        } else {
+            break;
+        }
+    }
+    common.reverse();
+    // The tail nearest the fault is the part that explains it; a hundred lines
+    // of startup chatter is a list nobody reads. Eight is what a reader (or a
+    // model) can hold at once, and it is the end of the chain.
+    let keep = common.len().saturating_sub(8);
+    common.split_off(keep)
+}
+
+/// This batch's fault sites against a previous one's, as lines to print.
+///
+/// The baseline is a `report.json` (or the `repeat.txt` beside it): anything
+/// with `"fault"` strings in it. Counting is by the fault's *text*, which
+/// carries the module, the offset and the function's bounds -- so a fault that
+/// merely moved by a byte is a new row, which is honest: it is a different
+/// instruction.
+///
+/// Three answers, because those are the three the next decision needs:
+///
+/// - **gone**: sites the baseline had and this batch does not -- a fix landed,
+///   or the fault moved earlier;
+/// - **new**: sites this batch has and the baseline did not -- the fix moved
+///   the fault, which is progress but not a fix;
+/// - **still there**: sites in both, with how often each, so a rate that fell
+///   from 6/6 to 1/6 reads as progress instead of "unchanged".
+fn compare(baseline: &Path, sites: &[(String, u64)], times: u64) -> Vec<String> {
+    // A batch writes `faults.txt` (site, count, runs); an older output has
+    // only `report.json`, whose per-run lines spell a site after `fault at`.
+    // Both are read, so a baseline can be either.
+    let dir = if baseline.is_dir() {
+        baseline.to_path_buf()
+    } else {
+        baseline.parent().unwrap_or(Path::new(".")).to_path_buf()
+    };
+    let mut before: Vec<String> = Vec::new();
+    let faults = dir.join("faults.txt");
+    if let Ok(text) = std::fs::read_to_string(&faults) {
+        for line in text.lines() {
+            if let Some((site, _)) = line.split_once('\t') {
+                before.push(site.to_owned());
+            }
+        }
+    } else {
+        let report = if baseline.is_dir() {
+            baseline.join("report.json")
+        } else {
+            baseline.to_path_buf()
+        };
+        let Ok(text) = std::fs::read_to_string(&report) else {
+            return vec![format!(
+                "baseline      {} could not be read, so there is nothing to compare",
+                dir.display()
+            )];
+        };
+        before = strip_ansi(&text)
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("fault at      "))
+            .map(|l| l.to_owned())
+            .collect();
+    }
+    // A batch's own summary rows live in `sites`, and its report.json may be
+    // the single run's; take whichever is non-empty.
+    let mut out = vec![format!("baseline      {}", dir.display())];
+    let mut gone = 0;
+    for old in &before {
+        if !sites.iter().any(|(site, _)| site.trim_end_matches(|c: char| c == ')' || c.is_ascii_digit()) .contains(old.trim())) {
+            out.push(format!("  gone        {old}"));
+            gone += 1;
+        }
+    }
+    let mut fresh = 0;
+    for (site, count) in sites {
+        let seen = before.iter().any(|old| site.contains(old.trim()));
+        if seen {
+            out.push(format!("  still there {site} ({count} of {times})"));
+        } else {
+            out.push(format!("  new         {site} ({count} of {times})"));
+            fresh += 1;
+        }
+    }
+    if gone == 0 && fresh == 0 && sites.is_empty() {
+        out.push("  (no faults in either batch)".to_owned());
+    }
+    out
+}
+
+/// A console status code's name, for the statuses a bring-up actually meets.
+///
+/// `0x80000003` in an exit status reads as "-2147483645" until someone looks
+/// it up; the name is the whole diagnosis and costs one match.
+fn status_name(status: u32) -> &'static str {
+    match status {
+        0xC000_0005 => "access violation",
+        0xC000_000D => "invalid parameter",
+        0xC000_001D => "illegal instruction",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_00FD => "stack overflow",
+        0xC000_013A => "control-C exit",
+        0xC000_0409 => "no memory",
+        0x8000_0003 => "breakpoint / __debugbreak, which the title turned into _exit",
+        0x8000_0004 => "single step",
+        _ => "unrecognised status",
     }
 }
 
@@ -532,6 +1008,17 @@ fn soak(options: &Options, max_rss: u64) -> Result<Report> {
         // harness is headless, so the child is told so and the layer honours
         // it (`VICTORY_HEADLESS` skips window creation).
         .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
+        // Each run's trace, in the output directory, named by when it started
+        // so two runs never share a file. It is the *only* thing that says
+        // which imports a run called and in what order, and a batch of them is
+        // what `common_calls` reduces to the chain a fault has in common.
+        .env("VICTORY_TRACE_FILE", options.out.join(format!(
+            "calls-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        )))
         // The title's input comes from the file when one was given, which is
         // what makes a soak finding reproducible rather than "it happened
         // once, in a street".
@@ -865,30 +1352,13 @@ impl Hotspots {
 /// Writes `report` as `report.txt` beside the profilers' files, and a
 /// machine-readable `report.json` a CI job can read.
 fn write_report(out: &Path, report: &Report) -> Result<()> {
+    let lines = report.lines();
     let mut text = std::fs::File::create(out.join("report.txt"))?;
-    for line in report.lines() {
+    for line in &lines {
         writeln!(text, "{line}")?;
     }
     text.flush()?;
-    let json = format!(
-        "{{\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
-         \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{}}}",
-        report.ran.as_secs_f64(),
-        report
-            .status
-            .map(|s| s.code().unwrap_or(-1).to_string())
-            .unwrap_or_else(|| "null".to_owned()),
-        report
-            .signal
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "null".to_owned()),
-        report.crashed,
-        report.stalled,
-        report.rss_start,
-        report.rss_end,
-        report.rss_peak
-    );
-    std::fs::write(out.join("report.json"), json)?;
+    std::fs::write(out.join("report.json"), report.json(&lines))?;
     Ok(())
 }
 
@@ -920,6 +1390,8 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
         period_set: false,
         watch: None,
         repeat: None,
+        parallel: 1,
+        baseline: None,
     };
     let mut argv = argv.peekable();
     while let Some(arg) = argv.next() {
@@ -960,6 +1432,8 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
                 );
             }
             "--repeat" => options.repeat = Some(value("--repeat")?.parse()?),
+            "--parallel" => options.parallel = value("--parallel")?.parse::<u64>()?.max(1),
+            "--baseline" => options.baseline = Some(PathBuf::from(value("--baseline")?)),
             "--scenario" => options.scenario = Some(PathBuf::from(value("--scenario")?)),
             "--trials" => options.trials = Some(value("--trials")?.parse()?),
             "--seed" => options.seed = value("--seed")?.parse()?,
@@ -975,7 +1449,7 @@ fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> {
             "--heap" => options.heap = true,
             "--help" | "-h" => {
                 println!(
-                    "victory-soak --for SECONDS --stall SECONDS --out DIR [--repeat N] [--no-cpu] [--heap] \
+                    "victory-soak --for SECONDS --stall SECONDS --out DIR [--repeat N] [--parallel N] [--no-cpu] [--heap] \
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] \
                      [--shrink N] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--period MS] \

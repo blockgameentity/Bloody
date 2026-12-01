@@ -7,6 +7,29 @@ Notes for anyone — human or agent — working in this repository.
 ## Max 500-600 line cap, prefer 400.
 Depends on complexity but split up every .rs file if they are above a line cap. Use scripts/gate.sh (if it is not there then create it) for checking line cap and cargo check as the final gate, do not use it excessively.
 
+## Never run `victory` on its own. Always through `victory-soak`.
+
+`./target/debug/victory run <title> --execute` tells you an exit code and
+nothing else, and a title that hangs there hangs *you*: there is no stall
+timer, no RSS ceiling, no VRAM guard, and no report. That is exactly what
+`victory-soak` exists for -- it runs the same command, bounds it, and answers
+with a verdict, the fault site, the runtime calls that led there, and what they
+mean:
+
+```sh
+./target/debug/victory-soak --for 20 --stall 5 --out target/loop/boot \
+    --no-cpu --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
+```
+
+A boot you are iterating on is `--repeat 8 --parallel 8`: eight runs in the time
+one takes, and the summary counts each fault site instead of printing
+`faulted`. Add `VICTORY_TRACE_CALLS=1` before `./target/debug/victory-soak` when
+you need the import trace (it is opt-in, because it changes the boot).
+
+The only exception is a run that *must* be interactive -- a window, input, a
+frame time worth measuring -- and then the number it prints is why you left the
+soak.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system

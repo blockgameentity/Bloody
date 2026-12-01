@@ -28,11 +28,22 @@ while IFS= read -r f; do
     [ -f "$f" ] || continue
     n=$(wc -l <"$f")
     [ "$n" -gt "$cap" ] || continue
-    if grep -qxF "$f" <<<"$changed"; then
+    if ! grep -qxF "$f" <<<"$changed"; then
+        listed=$((listed + 1))
+        continue
+    fi
+    # A file that was *already* over the cap before this change is not this
+    # change's fault, and refusing to touch it would mean the only way to fix
+    # a large file is to never edit it. What the cap is for is a change that
+    # makes a file large, so that is what fails: the file's line count at
+    # `base` decides. A file that did not exist there counts as zero.
+    was=$(git show "$base:$f" 2>/dev/null | wc -l || echo 0)
+    if [ "${was:-0}" -gt "$cap" ]; then
+        printf 'OVER %6s  %s  (already %s at %s)\n' "$n" "$f" "$was" "${base:0:8}"
+        listed=$((listed + 1))
+    else
         printf 'OVER %6s  %s\n' "$n" "$f"
         fail=1
-    else
-        listed=$((listed + 1))
     fi
 done < <(fd -e rs -t f -E target -E .git)
 

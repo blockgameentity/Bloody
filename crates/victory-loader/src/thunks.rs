@@ -151,6 +151,14 @@ fn break_into_debugger() {
         "movq %rax, 0x20(%rsp)\n",
         "movq %r10, 0x28(%rsp)\n",
         "movq %r11, 0x30(%rsp)\n",
+        // `rdi` and `rsi` are Win64 *nonvolatile*: a title's caller expects them
+        // back across an import call, and `trace_enter` -- a SysV function --
+        // takes them as its own first arguments. Without this spill the trace
+        // silently destroyed two guest registers on every import, which is what
+        // `0xc00000fd` before any report was: a wild jump through a clobbered
+        // pointer.
+        "movq %rdi, 0x38(%rsp)\n",
+        "movq %rsi, 0x140(%rsp)\n",
         "movdqu %xmm0,  0x40(%rsp)\n",
         "movdqu %xmm1,  0x50(%rsp)\n",
         "movdqu %xmm2,  0x60(%rsp)\n",
@@ -167,6 +175,18 @@ fn break_into_debugger() {
         "movdqu %xmm13, 0x110(%rsp)\n",
         "movdqu %xmm14, 0x120(%rsp)\n",
         "movdqu %xmm15, 0x130(%rsp)\n",
+        // The four argument words come back out of the spill, in the host's
+        // own argument registers, so `trace_enter` gets the call's actual
+        // arguments (`rdi` holds the site). Without them a trace says *which*
+        // function was called and not *with what*, and \"it faulted in the
+        // locale constructor\" becomes a disassembly of that constructor to
+        // find out which argument was null.
+        // Four words for `trace_enter`: the call's own arguments, in the host's
+        // argument registers. (`rdi` holds the site.)
+        "movq 0x00(%rsp), %rsi\n",
+        "movq 0x08(%rsp), %rdx\n",
+        "movq 0x10(%rsp), %rcx\n",
+        "movq 0x18(%rsp), %r8\n",
         "movabsq $0x1111111111111111, %rdi\n",
         "movabsq $0x2222222222222222, %rax\n",
         "callq *%rax\n",
@@ -186,11 +206,16 @@ fn break_into_debugger() {
         "movdqu 0x110(%rsp), %xmm13\n",
         "movdqu 0x120(%rsp), %xmm14\n",
         "movdqu 0x130(%rsp), %xmm15\n",
+        // Every argument register the export may read is put back: dropping
+        // `r9` here silently corrupted the fourth argument of every traced
+        // call, which is a fault somewhere else entirely.
         "movq 0x00(%rsp), %rcx\n",
         "movq 0x08(%rsp), %rdx\n",
         "movq 0x10(%rsp), %r8\n",
         "movq 0x18(%rsp), %r9\n",
         "movq 0x20(%rsp), %rax\n",
+        "movq 0x38(%rsp), %rdi\n",
+        "movq 0x140(%rsp), %rsi\n",
         "addq $0x148, %rsp\n",
         "movabsq $0x3333333333333333, %rax\n",
         "jmpq *%rax\n",
@@ -204,61 +229,10 @@ unsafe extern "C" {
     fn victory_trace_stub();
 }
 
-/// One bound import, recorded so a trampoline can report it.
-#[derive(Debug)]
-pub struct TraceSite {
-    /// `dll!symbol`, leaked: lives for the process.
-    pub name: &'static str,
-    /// Where the export really is.
-    pub target: usize,
-}
+pub use crate::trace::{
+    recent, recent_with_arguments, trace_enter, tracing, write_trace, TraceSite,
+};
 
-/// The calls made so far, as a fixed ring: written out at exit.
-///
-/// Recorded through a lock-free index rather than a file handle: the earlier
-/// version opened and closed the trace file per call and took a mutex each
-/// time, which was slow enough to move the boot onto a different path than
-/// the untraced one. A trace that changes what it observes is not a trace.
-static CALLS: [std::sync::atomic::AtomicUsize; TRACE_DEPTH] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; TRACE_DEPTH];
-static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// How many calls the ring keeps before it wraps.
-pub const TRACE_DEPTH: usize = 256;
-
-/// Records one traced call. A relaxed increment and a relaxed store: no lock,
-/// no syscall, and nothing the title can observe.
-pub(crate) extern "C" fn trace_enter(site: &'static TraceSite) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_CALLS").is_some()) {
-        return;
-    }
-    let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    CALLS[slot % TRACE_DEPTH]
-        .store(site as *const TraceSite as usize, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Writes the recorded calls to `target/calls.txt`, oldest first.
-pub fn write_trace() {
-    let next = NEXT.load(std::sync::atomic::Ordering::Relaxed);
-    if next == 0 {
-        return;
-    }
-    use std::io::Write;
-    let Ok(mut f) = std::fs::File::create("target/calls.txt") else {
-        return;
-    };
-    let from = next.saturating_sub(TRACE_DEPTH);
-    for i in from..next {
-        let at = CALLS[i % TRACE_DEPTH].load(std::sync::atomic::Ordering::Relaxed);
-        if at != 0 {
-            // SAFETY: only `trace_enter` stores here, and each one is a leaked
-            // `TraceSite` that lives for the process.
-            let site = unsafe { &*(at as *const TraceSite) };
-            let _ = writeln!(f, "{}", site.name);
-        }
-    }
-}
 /// The template's bytes, as data the emitter can copy.
 ///
 /// Emitted into `.rodata` by the assembler -- the same instructions as the
@@ -277,6 +251,8 @@ movq %r9,  0x18(%rsp)\n\
 movq %rax, 0x20(%rsp)\n\
 movq %r10, 0x28(%rsp)\n\
 movq %r11, 0x30(%rsp)\n\
+movq %rdi, 0x38(%rsp)\n\
+movq %rsi, 0x140(%rsp)\n\
 movdqu %xmm0,  0x40(%rsp)\n\
 movdqu %xmm1,  0x50(%rsp)\n\
 movdqu %xmm2,  0x60(%rsp)\n\
@@ -293,6 +269,10 @@ movdqu %xmm12, 0x100(%rsp)\n\
 movdqu %xmm13, 0x110(%rsp)\n\
 movdqu %xmm14, 0x120(%rsp)\n\
 movdqu %xmm15, 0x130(%rsp)\n\
+movq 0x00(%rsp), %rsi\n\
+movq 0x08(%rsp), %rdx\n\
+movq 0x10(%rsp), %rcx\n\
+movq 0x18(%rsp), %r8\n\
 movabsq $0x1111111111111111, %rdi\n\
 movabsq $0x2222222222222222, %rax\n\
 callq *%rax\n\
@@ -317,6 +297,8 @@ movq 0x08(%rsp), %rdx\n\
 movq 0x10(%rsp), %r8\n\
 movq 0x18(%rsp), %r9\n\
 movq 0x20(%rsp), %rax\n\
+movq 0x38(%rsp), %rdi\n\
+movq 0x140(%rsp), %rsi\n\
 addq $0x148, %rsp\n\
 movabsq $0x3333333333333333, %rax\n\
 jmpq *%rax\n\

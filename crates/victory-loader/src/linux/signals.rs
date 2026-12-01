@@ -35,7 +35,14 @@ static GUARD_HOOK: AtomicUsize = AtomicUsize::new(0);
 const GUARD_SPAN: u64 = 0x10000;
 /// What a dispatch needs below the faulting rsp before it can call a handler.
 const DISPATCH_ROOM: u64 = 0x6000;
-const ALT_STACK_BYTES: usize = 64 * 1024;
+/// The alternate signal stack, in bytes.
+///
+/// 64 KiB was enough to *reach* the handler and not enough to report from it:
+/// the handler formats its whole report there, every line allocating, and a
+/// report with a stack walk and a dozen trace lines drowned the stack it was
+/// running on -- `0xc00000fd`, from inside the report, with no report written.
+/// A megabyte costs one `mmap` per thread and makes the report survivable.
+const ALT_STACK_BYTES: usize = 1024 * 1024;
 
 /// Installs the handler, once per process; also gives the calling thread
 /// an alternate signal stack. [`seh::register_image`] calls it.

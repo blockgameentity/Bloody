@@ -529,9 +529,11 @@ impl LoadedImage {
         // way to see which of hundreds of imports the title was inside when it
         // stopped -- a bound import is otherwise a raw address, and four boot
         // diagnoses were guesses at the disassembly because of it.
-        let mut trace_block = std::env::var_os("VICTORY_TRACE_CALLS")
-            .map(|_| ThunkBlock::new_for_trace(1024))
-            .transpose()?;
+        let mut trace_block = if crate::thunks::tracing() {
+            Some(ThunkBlock::new_for_trace(4096)?)
+        } else {
+            None
+        };
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper never runs.
         for module in self.info.imports.iter().chain(&self.info.delay_imports) {

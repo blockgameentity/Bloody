@@ -25,6 +25,12 @@ use super::unwind::{self, Entry};
 pub fn register_image(base: usize, size: usize) {
     super::signals::install();
     unwind::add_image(base, size);
+    // Its export directory too: a shipping title carries no PDB here, so its
+    // own exported names are the entire symbol table a report can use. Reading
+    // it once, at map time, is what lets a stack line say
+    // `msvcp140.dll+0x39c5 (in _LocaleUpdate::+0x… )` instead of only the
+    // offset that has to be disassembled to mean anything.
+    crate::exports::register(base, size);
 }
 
 /// Turns faults in title code into exceptions (installs the signal
@@ -36,6 +42,7 @@ pub fn report_crashes() {
 /// Forgets an image before it is unmapped.
 pub fn unregister_image(base: usize) {
     unwind::remove_image(base);
+    crate::exports::forget(base);
 }
 
 /// The name crash reports give the image at `base` (else its export
@@ -47,6 +54,11 @@ pub fn name_image(base: usize, name: &str) {
 /// The base of the registered image holding `address`.
 pub fn image_base(address: usize) -> Option<usize> {
     unwind::image_of(address).map(|(base, _)| base)
+}
+
+/// The name crash reports give the image at `base`, if it is registered.
+pub fn image_name(base: usize) -> Option<String> {
+    unwind::image_of(base).map(|(_, name)| name)
 }
 
 /// This thread's own context, as of the caller of this function.
@@ -92,7 +104,31 @@ pub fn locate(address: usize) -> String {
         return format!("an import stub ({address:#x})");
     }
     match unwind::image_of(address) {
-        Some((base, name)) => format!("{name}+{:#x}", address - base),
+        // Alongside the offset, what the image itself can say about it, in
+        // descending order of how much it tells a reader:
+        //
+        // 1. the export it is inside -- a name its author wrote, when the
+        //    address is within a plausible distance of one;
+        // 2. the function its own `.pdata` bounds it by -- an anonymous start
+        //    and a size, which is exactly what a disassembly of the fault
+        //    needs and what no name can provide;
+        // 3. the offset alone.
+        //
+        // 2 is what makes this useful for a stripped title: its 378 exports
+        // are stubs and its crash sites are inside functions nothing names.
+        Some((base, name)) => {
+            let rva = address - base;
+            if let Some((export, delta)) = crate::exports::nearest(address) {
+                return format!("{name}+{rva:#x} (in {export}+{delta:#x})");
+            }
+            match unwind::function_of(address) {
+                Some((start, size)) => format!(
+                    "{name}+{rva:#x} (function {name}+{:#x}, {size:#x} bytes)",
+                    start - base
+                ),
+                None => format!("{name}+{rva:#x}"),
+            }
+        }
         None => host_location(address).unwrap_or_else(|| format!("{address:#x}")),
     }
 }
@@ -358,8 +394,54 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
     report.registers(&context.gpr);
     let mut frames = [0u64; crate::crash_log::MAX_FRAMES];
     let n = unwind::walk(context, &mut frames);
+    // `plain_location`, not `locate`: a report runs on the faulting thread's
+    // alternate signal stack, and `locate` reaches the export table, the
+    // `.pdata` reader and the demangler for every frame. The function bounds
+    // are already printed for the faulting pc; for the rest, an offset is the
+    // honest answer and the cheap one.
     for (i, &pc) in frames[..n].iter().enumerate() {
-        report.line(format!("  #{i:<2} {}", locate(pc as usize)));
+        report.line(format!("  #{i:<2} {}", crate::trace::plain_location(pc as usize)));
+    }
+    // What the process was doing, in the runtime's own words: the last calls
+    // into us, oldest first, across every thread. A stack names the title's
+    // functions and ours; the subsystem that *led* there -- the CRT's locale
+    // constructor, a thread pool's allocator -- is only visible from the
+    // calls, and reading it here is the difference between one report and an
+    // hour of disassembly. Several threads' calls are interleaved, which is
+    // why the stack is still printed first.
+    // Twelve, not twenty-four: this runs on the signal handler's own
+    // alternate stack, which is kilobytes, and every line here allocates. At
+    // twenty-four the report overflowed the stack it was reporting from and
+    // the process died with `0xc00000fd` and no report at all -- a diagnostic
+    // that kills its own output is worse than a shorter one.
+    // Opt-in, on its own switch: the list is the most useful part of a report
+    // and it is also the most expensive (a dozen formatted lines, each
+    // allocating, on a stack the fault already ate into). `VICTORY_TRACE_FULL=1`
+    // turns it back on once the report path is measured safe; until then it
+    // must not be able to take the report down with it.
+    let calls = if std::env::var_os("VICTORY_TRACE_FULL").is_some() {
+        crate::trace::recent_full(12)
+    } else {
+        Vec::new()
+    };
+    if !calls.is_empty() {
+        report.line("  last calls into the runtime:".to_owned());
+        for call in calls {
+            // What was called, from where, and with what. The caller is named
+            // *cheaply* -- module+rva only: resolving it to an export or a
+            // `.pdata` bound costs allocations this stack cannot afford, and
+            // the offset is enough to find the frame in a disassembly.
+            let from = if call.caller == 0 {
+                String::new()
+            } else {
+                format!(" <- {}", crate::trace::plain_location(call.caller as usize))
+            };
+            let [a, b, c, d] = call.arguments;
+            report.line(format!(
+                "    {}{from} ({a:#x}, {b:#x}, {c:#x}, {d:#x})",
+                call.name
+            ));
+        }
     }
     report.finish(true);
     #[cfg(feature = "diagnostics")]
@@ -440,13 +522,25 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
     // The import trace is kept in memory, so it has to be written before the
     // process leaves: an exit that does not go through `_exit` (an access
     // violation, an abort) would otherwise lose it.
+    // The report must not be traced: its own formatting allocates, that is an
+    // HLE import, and tracing it re-enters the report. See
+    // `trace::enter_report`.
+    let was_tracing = crate::trace::enter_report();
     crate::thunks::write_trace();
     if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
         // Always on stderr, not through `tracing`: this runs on the faulting
         // thread with a title context, and the report is the whole point.
-        let mut frames = [0u64; 16];
+        // Eight frames, named cheaply: this runs on the alternate signal
+        // stack, and `locate` formats a string per frame -- each one allocating,
+        // each allocation an HLE import, each import traced. A dozen of those is
+        // more stack than the report has, and the report then dies of
+        // `0xc00000fd` with nothing printed.
+        let mut frames = [0u64; 8];
         let n = unwind::walk(context, &mut frames);
-        let named: Vec<String> = frames[..n].iter().map(|&pc| locate(pc as usize)).collect();
+        let named: Vec<String> = frames[..n]
+            .iter()
+            .map(|&pc| crate::trace::plain_location(pc as usize))
+            .collect();
         // The arguments the faulting function was *given*, in the guest's own
         // convention (rcx, rdx, r8, r9). A title's assert is usually "a field
         // of my argument is wrong", and without these the report names the
@@ -475,6 +569,7 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
         );
     }
     if call_vectored(false, record, context) || call_frame_handlers(record, context) {
+        crate::trace::leave_report(was_tracing);
         call_vectored(true, record, context);
         restore_context(context, None);
     }

@@ -196,6 +196,33 @@ pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// `pc`'s function, as `(entry address, size)`, from the image's own
+/// `.pdata`.
+///
+/// This is the whole reason a stack can be read without symbols: a
+/// `RUNTIME_FUNCTION` says where a function begins and ends, whether or not
+/// anything names it. A report that says
+/// `game_scarlett_master.exe+0x55dd546 (function +0x55dd4cc, 0x2a bytes)` names
+/// the function's start -- which is what a disassembly needs -- without a PDB
+/// and without a guess from the nearest export.
+pub(crate) fn function_of(pc: usize) -> Option<(usize, usize)> {
+    let tables = TABLES.try_read()?;
+    let table = tables
+        .iter()
+        .find(|t| (t.start..t.end).contains(&pc) && t.entries != 0 && t.count != 0)?;
+    // SAFETY: the table's `entries` are `count` `RUNTIME_FUNCTION`s inside the
+    // image, which is alive while it is registered.
+    let list = unsafe { std::slice::from_raw_parts(table.entries as *const RuntimeFunction, table.count) };
+    let at = list.partition_point(|f| (table.base + f.begin as usize) <= pc);
+    if at == 0 {
+        return None;
+    }
+    let f = &list[at - 1];
+    let begin = table.base + f.begin as usize;
+    let end = table.base + f.end as usize;
+    (end > begin).then_some((begin, end - begin))
+}
+
 /// The registered image `pc` is in: its base, and its name.
 pub(crate) fn image_of(pc: usize) -> Option<(usize, String)> {
     let tables = TABLES.try_read()?;

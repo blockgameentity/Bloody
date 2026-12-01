@@ -59,6 +59,26 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b],
             write: UPSCALER_6,
         },
+        // The title's own debug-break stubs. `int3; ret` at the "unimplemented
+        // virtual" slot and an `int3` on the line after a call it treats as
+        // unable to return: reached, both stop the process on a check nobody
+        // can read (0x80000003, on every boot, in a worker of the thread pool).
+        // Turned into a return and a no-op, the call comes back and the title
+        // carries on, which is what a check that only exists for a debugger
+        // costs us. The bytes after each one are the epilogue, so "no-op" is
+        // exactly the contract the compiler wrote.
+        CodePatch {
+            name: "debug break stub (unimplemented slot)",
+            rva: 0x221_06e0,
+            expect: &[0xcc, 0xc3],
+            write: &[0xc3, 0xc3],
+        },
+        CodePatch {
+            name: "debug break stub (after a call)",
+            rva: 0x221_9650,
+            expect: &[0xcc, 0x4c, 0x89, 0xf1],
+            write: &[0x90, 0x4c, 0x89, 0xf1],
+        },
     ],
 }];
 
