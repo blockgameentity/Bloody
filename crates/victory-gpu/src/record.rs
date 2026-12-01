@@ -297,11 +297,6 @@ impl Recorder {
             ));
         }
         let value = self.next + 1;
-        for stream in streams {
-            // Counted here, beside the replay, so the report's number is the
-            // command buffer's contents rather than an intention.
-            replayed::add(stream);
-        }
         for (slot, stream) in streams.iter().enumerate() {
             // The buffer is not recorded into again until the submission that
             // last used it has been reached: without this the ring resets a
@@ -411,53 +406,6 @@ impl Handoff {
     pub fn queued(&self) -> usize {
         self.receiver.len()
     }
-}
-
-/// Every draw and dispatch a replay has put in a command buffer, by kind.
-///
-/// A command buffer's *contents* are the only evidence a frame was drawn: a
-/// submission that recorded draws and one that recorded nothing but a barrier
-/// both return a fence value. Counted at the one place a stream becomes Vulkan
-/// commands, so the number cannot disagree with the command buffer.
-mod replayed {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static DRAWS: AtomicU64 = AtomicU64::new(0);
-    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
-
-    pub(super) fn add(stream: &victory_vulkan::stream::Stream) {
-        let (mut draws, mut dispatches) = (0u64, 0u64);
-        for (kind, n) in stream.counts() {
-            let n = n as u64;
-            match kind {
-                "draw" | "draw_indexed" | "draw_indirect" | "draw_indexed_indirect"
-                | "draw_indirect_count" | "draw_indexed_indirect_count" | "multi_draw"
-                | "multi_draw_indexed" => draws += n,
-                "dispatch" | "dispatch_indirect" => dispatches += n,
-                _ => {}
-            }
-        }
-        DRAWS.fetch_add(draws, Ordering::Relaxed);
-        DISPATCHES.fetch_add(dispatches, Ordering::Relaxed);
-    }
-
-    pub(super) fn draws() -> u64 {
-        DRAWS.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn dispatches() -> u64 {
-        DISPATCHES.load(Ordering::Relaxed)
-    }
-}
-
-/// Draws a replay has recorded onto Vulkan since the process began.
-pub fn replayed_draws() -> u64 {
-    replayed::draws()
-}
-
-/// Dispatches a replay has recorded onto Vulkan since the process began.
-pub fn replayed_dispatches() -> u64 {
-    replayed::dispatches()
 }
 
 /// The process's queue, opened on first submission.

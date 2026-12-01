@@ -165,6 +165,15 @@ impl CommandBuffer<'_> {
     pub(crate) fn can_draw(&self) -> bool {
         self.pass_open.get() && self.graphics_pipeline.get()
     }
+    /// Notes what became of a draw this list was asked to record.
+    ///
+    /// `can_draw` is a gate two console states can close -- no render pass
+    /// open, no graphics pipeline bound -- and a closed gate records nothing
+    /// while looking exactly like a draw that was recorded. Counting both
+    /// sides is what tells a frame that drew from a frame that could not.
+    fn note_draw(&self, recorded: bool) {
+        crate::command::issued::note(recorded, false);
+    }
     /// Records that a graphics pipeline is bound (or, for a null one, that
     /// none is).
     pub(crate) fn bind_graphics(&self, bound: bool) {
@@ -172,6 +181,7 @@ impl CommandBuffer<'_> {
     }
     /// Draws `vertex_count` vertices, `instance_count` times.
     pub fn draw(&self, vertex_count: u32, instance_count: u32, first: u32, first_instance: u32) {
+        self.note_draw(self.can_draw());
         if !self.can_draw() {
             return;
         }
@@ -197,6 +207,7 @@ impl CommandBuffer<'_> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
+        self.note_draw(self.can_draw());
         if !self.can_draw() {
             return;
         }

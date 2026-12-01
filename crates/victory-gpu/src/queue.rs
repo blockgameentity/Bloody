@@ -1013,19 +1013,25 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// The draws and dispatches the last Vulkan replay put in a command buffer,
-/// since the previous call to the frame line.
+/// The `vkCmdDraw`/`vkCmdDispatch` calls issued since the frame line before
+/// this one -- not the draws the title *asked* for.
 ///
-/// A command buffer with no `vkCmdDraw` in it leaves the target without
-/// pixels, which is a thing a report has to be able to say.
-#[cfg(not(windows))]
+/// The two differ by a gate (`CommandBuffer::can_draw`): a stream always
+/// records its draws, and none reaches the card until a rendering pass is
+/// open and a graphics pipeline is bound. Reporting the stream's count here
+/// would say a frame drew when nothing had been drawn.
 fn replayed_counts() -> (u64, u64) {
+    /// One counter's rise since the previous call to this function.
+    fn since(last: &AtomicU64, now: u64) -> u64 {
+        now - last.swap(now, Ordering::Relaxed)
+    }
     static DRAWN: AtomicU64 = AtomicU64::new(0);
     static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-    let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+    let (_, issued_draws) = victory_vulkan::command::issued::draws();
+    let (_, issued_dispatches) = victory_vulkan::command::issued::dispatches();
     (
-        since(&DRAWN, crate::record::replayed_draws()),
-        since(&DISPATCHED, crate::record::replayed_dispatches()),
+        since(&DRAWN, issued_draws),
+        since(&DISPATCHED, issued_dispatches),
     )
 }
 

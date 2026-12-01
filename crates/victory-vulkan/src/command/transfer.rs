@@ -201,6 +201,10 @@ impl CommandBuffer<'_> {
         // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
         // Same story as a draw -- the title's pipeline may be one the device
         // could not make -- and the same answer: no pipeline, no dispatch.
+        crate::command::issued::note(
+            self.graphics_pipeline.get() && self.compute_pipeline.get(),
+            true,
+        );
         if !self.compute_pipeline.get() {
             return;
         }
