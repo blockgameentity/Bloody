@@ -7,6 +7,8 @@ Notes for anyone — human or agent — working in this repository.
 ## Max 500-600 line cap, prefer 400.
 Depends on complexity but split up every .rs file if they are above a line cap. Use `scripts/gate.sh` (if it is not there then create it) for checking line cap and `cargo check` as the final gate, do not use it excessively.
 
+A `.luau` file is capped lower: **400 lines, no exceptions.** Split it into a module that `require`s the one below it rather than growing the file. The `perf-loop` plugin is the reference shape -- `keys`, `config`, `core`, `harness`, `limits`, `brief`, `tools/*`, `docs`, all under 400 with `init.luau` merging the tools.
+
 ## NEVER run `victory` directly. Every invocation goes through `victory-soak`.
 
 **This means `victory run`, and nothing excuses it.** Not one quick probe "to
