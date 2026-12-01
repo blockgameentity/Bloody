@@ -198,6 +198,18 @@ impl CommandBuffer<'_> {
 
     /// Dispatches `x` by `y` by `z` workgroups.
     pub fn dispatch(&self, x: u32, y: u32, z: u32) {
+        // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
+        // Same story as a draw -- the title's pipeline may be one the device
+        // could not make -- and the same answer: no pipeline, no dispatch.
+        if !self.compute_pipeline.get() {
+            return;
+        }
+        // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
+        // Same story as a draw -- the title's pipeline may be one the device
+        // could not make -- and the same answer: no pipeline, no dispatch.
+        if !self.graphics_pipeline.get() || !self.compute_pipeline.get() {
+            return;
+        }
         // SAFETY: recording is open with a compute pipeline bound; a zero
         // workgroup count is legal and runs nothing.
         unsafe { self.device().cmd_dispatch(self.raw(), x, y, z) };

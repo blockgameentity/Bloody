@@ -94,10 +94,17 @@ impl CommandBuffer<'_> {
         // views they name borrow for the duration of the call, and the
         // device was created with dynamic rendering enabled.
         unsafe { device.cmd_begin_rendering(self.raw(), &info) };
+        self.pass_open.set(true);
     }
 
     /// Closes the rendering pass `begin_rendering` opened.
     pub fn end_rendering(&self) {
+        if !self.pass_open.replace(false) {
+            // Nothing open: `vkCmdEndRendering` with no pass is
+            // `VUID-vkCmdEndRendering-None-06161`, and on this driver it is a
+            // device loss rather than a message.
+            return;
+        }
         let device = self.device();
         // SAFETY: recording is open and a rendering pass is the one
         // `begin_rendering` opened; the pair is the only way to reach here.
@@ -152,8 +159,22 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// Whether a draw may be recorded now: a rendering pass is open and a
+    /// graphics pipeline is bound, which Vulkan requires and a console title
+    /// only skips when the pipeline it bound never existed.
+    pub(crate) fn can_draw(&self) -> bool {
+        self.pass_open.get() && self.graphics_pipeline.get()
+    }
+    /// Records that a graphics pipeline is bound (or, for a null one, that
+    /// none is).
+    pub(crate) fn bind_graphics(&self, bound: bool) {
+        self.graphics_pipeline.set(bound);
+    }
     /// Draws `vertex_count` vertices, `instance_count` times.
     pub fn draw(&self, vertex_count: u32, instance_count: u32, first: u32, first_instance: u32) {
+        if !self.can_draw() {
+            return;
+        }
         // SAFETY: recording is open inside a rendering pass with a graphics
         // pipeline bound, and a zero count is legal (it draws nothing).
         unsafe {
@@ -176,6 +197,9 @@ impl CommandBuffer<'_> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
+        if !self.can_draw() {
+            return;
+        }
         // SAFETY: as `draw`; the index buffer is bound.
         unsafe {
             self.device().cmd_draw_indexed(
@@ -191,6 +215,9 @@ impl CommandBuffer<'_> {
 
     /// Draws `count` draws whose arguments are read from `buffer`.
     pub fn draw_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize, count: u32) {
+        if !self.can_draw() {
+            return;
+        }
         // SAFETY: recording is open; `buffer` holds `count` valid
         // `VkDrawIndirectCommand` at `offset`, which is the caller's
         // obligation, and `stride` is the command's own size.

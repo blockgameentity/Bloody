@@ -198,6 +198,9 @@ impl<'a> Pool<'a> {
                 device: self.device,
                 buffer,
                 recording: false,
+                pass_open: std::cell::Cell::new(false),
+                graphics_pipeline: std::cell::Cell::new(false),
+                compute_pipeline: std::cell::Cell::new(false),
             })
             .collect())
     }
@@ -223,6 +226,19 @@ pub struct CommandBuffer<'a> {
     /// Whether `begin` has run and `end` has not: the only state Vulkan
     /// accepts a recording command in.
     recording: bool,
+    /// Whether a dynamic rendering pass is open, and whether a graphics
+    /// pipeline is bound: the two things a draw needs and a console title does
+    /// not have to be careful about, because its own pipeline always existed.
+    ///
+    /// Here it may not: `ID3D12Device` methods 0x1c8 and 0x218 answer
+    /// `E_NOTIMPL`, so a title that binds one of those pipelines binds nothing
+    /// and draws anyway (`VUID-vkCmdDraw-None-08606`, and a draw outside any
+    /// pass is `VUID-vkCmdDraw-renderpass`). Dropping the draw is what a
+    /// missing pipeline costs; recording it is what loses the device.
+    pub(crate) pass_open: std::cell::Cell<bool>,
+    pub(crate) graphics_pipeline: std::cell::Cell<bool>,
+    /// Whether a compute pipeline is bound: what a dispatch needs.
+    pub(crate) compute_pipeline: std::cell::Cell<bool>,
 }
 
 impl<'a> CommandBuffer<'a> {
@@ -234,6 +250,9 @@ impl<'a> CommandBuffer<'a> {
             device,
             buffer,
             recording: false,
+            pass_open: std::cell::Cell::new(false),
+            graphics_pipeline: std::cell::Cell::new(false),
+            compute_pipeline: std::cell::Cell::new(false),
         }
     }
 
@@ -354,7 +373,17 @@ impl CommandBuffer<'_> {
         // anyway, so this is where that has to stop.
         if pipeline == vk::Pipeline::null() {
             tracing::warn!(?bind_point, "a null host pipeline was bound: the bind is dropped");
+            if bind_point == vk::PipelineBindPoint::GRAPHICS {
+                self.bind_graphics(false);
+            } else {
+                self.compute_pipeline.set(false);
+            }
             return;
+        }
+        if bind_point == vk::PipelineBindPoint::GRAPHICS {
+            self.bind_graphics(true);
+        } else {
+            self.compute_pipeline.set(true);
         }
         // `vkCmdBindPipeline` does not take the layout, but every later
         // push constant and descriptor bind does; a null one here is a
