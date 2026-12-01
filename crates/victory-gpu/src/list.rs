@@ -1761,8 +1761,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_binding(this, |state| state.set_pipeline(pipeline));
+    // Counted before it is dropped: with no host there is no `vk::Pipeline`
+    // to bind, but whether the *title* asked is what a report has to be able
+    // to tell apart from a title that never binds anything.
     #[cfg(not(windows))]
-    let _ = this;
+    {
+        let _ = this;
+        state::saw_pipeline();
+    }
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
@@ -2084,9 +2090,40 @@ mod state {
     static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// How many times the title *asked* to bind a pipeline, and with how
+    /// many render targets. Not what was pushed: with no host GPU nothing is.
+    /// The pair is what separates "the title never asked" from "it asked and
+    /// the request was dropped", which `pushed()` alone cannot say.
+    static ASKED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ASKED_TARGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TARGET_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// `SetPipelineState` arrived.
+    pub(super) fn saw_pipeline() {
+        ASKED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `OMSetRenderTargets` arrived with `count` targets.
+    pub(super) fn saw_targets(count: u32) {
+        TARGET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ASKED_TARGETS.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(calls to OMSetRenderTargets, targets those calls named, calls to
+    /// SetPipelineState)` ever.
+    pub(crate) fn asked() -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            TARGET_CALLS.load(Relaxed),
+            ASKED_TARGETS.load(Relaxed),
+            ASKED_PIPELINES.load(Relaxed),
+        )
+    }
+
     /// The two counts. Nothing increments them yet: the console's
-    /// `OMSetRenderTargets`/`SetPipelineState` calls do not reach this module,
-    /// so a screenshot has nothing to read and a draw has nothing to draw into.
+    /// `OMSetRenderTargets`/`SetPipelineState` calls do not reach this module
+    /// as stream commands, so a screenshot has nothing to read and a draw has
+    /// nothing to draw into. [`asked`] says whether the title asked at all.
     pub(super) fn pushed() -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (PASSES.load(Relaxed), PIPELINES.load(Relaxed))
@@ -2144,7 +2181,16 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
-    pub(super) use super::ignored_state as targets;
+    /// `OMSetRenderTargets`, counted: see [`saw_pipeline`].
+    pub(super) extern "win64" fn targets(
+        _: This,
+        count: u32,
+        _handles: *const u64,
+        _one_range: i32,
+        _depth: *const u64,
+    ) {
+        saw_targets(count);
+    }
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
     pub(super) use super::ignored_state as viewports;
@@ -2163,6 +2209,10 @@ fn count_draw() {
 /// Nothing on this target pushes either command yet, so both read zero; the
 /// pair is what turns `drawn=0` into a named cause.
 #[cfg(not(windows))]
+pub(crate) fn asked() -> (u64, u64, u64) {
+    state::asked()
+}
+
 pub(crate) fn take_state_counts() -> (u64, u64) {
     use std::sync::atomic::AtomicU64;
     static PASSES: AtomicU64 = AtomicU64::new(0);

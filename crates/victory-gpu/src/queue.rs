@@ -1140,9 +1140,14 @@ extern "win64" fn present(
         #[cfg(not(windows))]
         let blocked = if drawn == 0 {
             let (rendering, pipelines) = crate::list::take_state_counts();
+            // What the title asked for, which is the other half: these two
+            // counts stayed at zero and nobody could say whether that was a
+            // title that never binds a pipeline or a call we threw away.
+            let (target_calls, targets, binds) = crate::list::asked();
             Some(format!(
                 "{rendering} rendering passes opened, {pipelines} pipelines bound \
-                 (a draw needs one of each)"
+                 (a draw needs one of each); the title asked for {target_calls} \
+                 target sets naming {targets} targets and {binds} pipeline binds"
             ))
         } else {
             None
