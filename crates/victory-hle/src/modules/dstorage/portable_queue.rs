@@ -23,6 +23,9 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
+/// The largest single transfer a request may describe. A title's own reads are
+/// tens of KiB; anything near this is a request read through the wrong offsets.
+const MAX_TRANSFER: usize = 64 << 20;
 
 /// Generic ref-counted COM instance with vtable first.
 #[repr(C)]
@@ -107,15 +110,19 @@ pub fn file_vtable() -> &'static [usize] {
     VT.get_or_init(|| {
         Box::leak(
             vec![
-                query_instance::<DStorageFile> as usize,
-                add_ref_instance::<DStorageFile> as usize,
-                release_instance::<DStorageFile> as usize,
-                file_close as usize, // 0x18
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
+                query_instance::<QueueState> as usize,
+                add_ref_instance::<QueueState> as usize,
+                release_instance::<QueueState> as usize,
+                enqueue_request as usize,  // 0x18
+                enqueue_status as usize,   // 0x20
+                enqueue_signal as usize,   // 0x28
+                submit as usize,           // 0x30
+                file_stub as usize,        // 0x38 cancel
+                queue_close as usize,      // 0x40
+                error_event as usize,      // 0x48
+                error_record as usize,     // 0x50
+                query_queue as usize,      // 0x58
+                file_stub as usize,        // 0x60
                 file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,
@@ -230,10 +237,19 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     }
     let req = unsafe { *request };
-    if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
+    if req.options & MEMORY_SOURCE == 0 && plausible_object(req.source) {
         add_ref_instance(req.source.cast::<Instance<DStorageFile>>());
     }
     unsafe { &*this }.state.pending.lock().push(Command::Read(req));
+}
+
+/// Whether `pointer` could be a COM object at all: non-null and 8-byte
+/// aligned. The `*mut`/`*const` arguments of this module come from title code,
+/// so they are untrusted; the check is what keeps a bad one a no-op instead of
+/// a fault inside this module, where the report would name our frame and not
+/// the title's.
+fn plausible_object(pointer: *const c_void) -> bool {
+    !pointer.is_null() && (pointer as usize) % 8 == 0
 }
 
 extern "win64" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
@@ -252,7 +268,18 @@ extern "win64" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
 }
 
 extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) {
-    if fence.is_null() {
+    if !plausible_object(fence) {
+        // A fence pointer that cannot be a COM object (null, or not even
+        // 8-byte aligned, which is what `ID3D12Fence*` always is). Calling
+        // through it would fault inside this module; there is nothing to
+        // signal, so the batch simply completes without one.
+        if !fence.is_null() {
+            tracing::warn!(
+                fence = format_args!("{fence:p}"),
+                value,
+                "dstorage: a queued signal named a fence that is not an object, ignored"
+            );
+        }
         return;
     }
     let f = fence as usize;
@@ -348,21 +375,32 @@ extern "win64" fn query_queue(this: QueueRef, out: *mut QueueInfo) {
 pub fn queue_vtable() -> &'static [usize] {
     static VT: OnceLock<&'static [usize]> = OnceLock::new();
     VT.get_or_init(|| {
+        // `IDStorageQueue`, in the order this title calls it.
+        //
+        // The slots are what a title indexes by, so one that is off is not a
+        // load failure -- it sends the call to a neighbour that takes arguments
+        // of the same shape and does the wrong thing with them, which corrupts
+        // guest memory or silently drops the work. The order below is the one
+        // read off the title's own calls: 0x18 receives a request
+        // (`{kind, buffer, 0, size, file, offset}`) and 0x30 is called with no
+        // arguments after the queue on every frame, i.e. `Submit`. `Query` is
+        // the one a title may never call at all, so it sits where the header
+        // puts it and nothing depends on it.
         Box::leak(
             vec![
                 query_instance::<QueueState> as usize,
                 add_ref_instance::<QueueState> as usize,
                 release_instance::<QueueState> as usize,
-                enqueue_request as usize, // 0x18
-                enqueue_status as usize,  // 0x20
-                enqueue_signal as usize,  // 0x28
-                submit as usize,          // 0x30
-                file_stub as usize,       // 0x38 cancel
-                queue_close as usize,     // 0x40
-                error_event as usize,     // 0x48
-                error_record as usize,    // 0x50
-                query_queue as usize,     // 0x58
-                file_stub as usize,       // 0x60
+                enqueue_request as usize,  // 0x18
+                enqueue_status as usize,   // 0x20
+                enqueue_signal as usize,   // 0x28
+                submit as usize,           // 0x30
+                file_stub as usize,        // 0x38 cancel
+                queue_close as usize,      // 0x40
+                error_event as usize,      // 0x48
+                error_record as usize,     // 0x50
+                query_queue as usize,      // 0x58
+                file_stub as usize,        // 0x60
                 file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,
@@ -371,6 +409,7 @@ pub fn queue_vtable() -> &'static [usize] {
         )
     })
 }
+
 
 fn execute_read(req: &Request) -> Result<(), i32> {
     if req.destination.is_null() {
@@ -382,9 +421,22 @@ fn execute_read(req: &Request) -> Result<(), i32> {
     }
     let src_len = req.source_size as usize;
     let dst_len = req.destination_size as usize;
+    // A request's sizes come from the title, so they are bounded before they
+    // become an allocation: `vec![0u8; source_size]` with a word read off the
+    // wrong offset is a 4 GiB ask.
+    if src_len > MAX_TRANSFER || dst_len > MAX_TRANSFER {
+        return Err(E_INVALIDARG);
+    }
     let mut src = vec![0u8; src_len];
     read_source(req, &mut src)?;
 
+    // Bit 0 is set on every one of this title's reads (`options == 1`), each
+    // with a destination of 64 KiB and a source of ~18 KiB: a compressed chunk
+    // with the uncompressed size in the destination. `UncompressedSize` itself
+    // stays zero, so it cannot be used to tell a compressed request from a
+    // plain one -- copying these through raw instead feeds the title its own
+    // compressed bytes, which it consumes as data and dies on (`+0x248febc`,
+    // inside its `unordered_map`).
     let use_zlib = req.options & ZLIB != 0;
     let bc_fmt = ((req.options & BCPACK) >> 1) as u8;
 
@@ -422,7 +474,7 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
         }
         return Ok(());
     }
-    if req.source.is_null() {
+    if !plausible_object(req.source) {
         return Err(E_INVALIDARG);
     }
     let file = &unsafe { &*req.source.cast::<Instance<DStorageFile>>() }.state;
@@ -480,6 +532,54 @@ fn unpack_bcpack(source: &[u8], fmt: u8, dst_len: usize) -> Result<Vec<u8>, i32>
     Ok(out)
 }
 
+/// Slot `slot` of `object`'s vtable, read the way a caller would read it.
+///
+/// # Safety
+/// `object` is a COM object the title owns, and the returned signature matches
+/// the slot's.
 unsafe fn com<F: Copy>(object: usize, slot: usize) -> F {
-    unsafe { std::mem::transmute_copy(&*(*(object as *const *const usize)).add(slot / 8)) }
+    // `read_unaligned` on both hops: a pointer that is not 8-byte aligned is
+    // not a COM object, and the alternatives are worse than reading it anyway.
+    // A misaligned read is a *panic* in this crate, and a panic inside an
+    // `extern "win64"` function cannot unwind -- it aborts the whole emulator
+    // with `SIGABRT` and nothing about the guest in the report. Reading the
+    // word lets a real fault surface as the guest exception it is, where the
+    // dispatcher can name the frame that passed the pointer.
+    unsafe {
+        let vtable = (object as *const usize).read_unaligned();
+        let entry = (vtable as *const usize).add(slot / 8).read_unaligned();
+        std::mem::transmute_copy(&entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue's slots, in the order this title calls them.
+    ///
+    /// A slot that is off is not a load failure -- it hands the call to a
+    /// neighbour that takes arguments of the same shape and does the wrong
+    /// thing with them, which corrupts guest memory or silently drops the work.
+    /// Every assertion below is one this title's calls were watched confirming:
+    /// 0x18 receives `{kind, buffer, 0, size, file, offset, length}`, 0x20
+    /// receives a status array this module handed out, and 0x30 is called with
+    /// nothing after the queue on every frame, i.e. `Submit`.
+    #[test]
+    fn the_queue_slots_are_the_titles() {
+        let slots = queue_vtable();
+        assert_eq!(slots[0], query_instance::<QueueState> as usize, "0x00");
+        assert_eq!(slots[3], enqueue_request as usize, "0x18 EnqueueRequest");
+        assert_eq!(slots[4], enqueue_status as usize, "0x20 EnqueueStatus");
+        assert_eq!(slots[6], submit as usize, "0x30 Submit");
+        assert_eq!(slots[8], queue_close as usize, "0x40 Close");
+    }
+
+    /// A pointer that cannot be an object is not one, and is not dereferenced.
+    #[test]
+    fn an_impossible_object_is_recognised() {
+        assert!(!plausible_object(std::ptr::null()));
+        assert!(!plausible_object(1 as *const c_void), "odd address");
+        assert!(plausible_object(0x1000 as *const c_void));
+    }
 }

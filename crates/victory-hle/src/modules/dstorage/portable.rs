@@ -154,9 +154,17 @@ extern "win64" fn create_status_array(
     if out.is_null() {
         return E_POINTER;
     }
-    tracing::info!(capacity, name = c_name(name), "dstorage: status array");
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let obj = Instance::create(queue::status_vtable(), StatusArray { entries });
+    // The object's address, so a log line about a status can be matched to the
+    // array it names: the same 0x18 bytes are what a title polls, and a queue
+    // that reported someone else's object would look identical otherwise.
+    tracing::info!(
+        capacity,
+        name = c_name(name),
+        at = format_args!("{obj:p}"),
+        "dstorage: status array"
+    );
     unsafe { out.write(obj) };
     S_OK
 }
