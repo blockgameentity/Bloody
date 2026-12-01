@@ -758,7 +758,28 @@ fn submit_to_vulkan(count: u32, lists: *const This) {
             let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_multiple_of(4096) {
                 let commands: usize = streams.iter().map(|s| s.len()).sum();
-                tracing::info!(lists = count, commands, value, "frame submitted on Vulkan");
+                // What the frame is *made of*, not only how long it is: a
+                // submission of 630 draws with no pipeline bound and no render
+                // pass open records 630 draws and shows nothing, and the count
+                // alone cannot tell that apart from a frame that works.
+                let mut kinds: std::collections::BTreeMap<&'static str, usize> =
+                    std::collections::BTreeMap::new();
+                for stream in &streams {
+                    for (kind, n) in stream.counts() {
+                        *kinds.entry(kind).or_insert(0) += n;
+                    }
+                }
+                let kinds: Vec<String> = kinds
+                    .into_iter()
+                    .map(|(kind, n)| format!("{kind}={n}"))
+                    .collect();
+                tracing::info!(
+                    lists = count,
+                    commands,
+                    value,
+                    composition = %kinds.join(","),
+                    "frame submitted on Vulkan"
+                );
             }
         }
         Err(e) => {
