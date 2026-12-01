@@ -254,7 +254,11 @@ local function nag()
             and "The loop will carry itself between turns."
             or "It is 0 or unset, so NOTHING continues this turn automatically. Ask the operator to set [agent] auto_continue = 8 in ~/.config/renai/config.toml."
     )
-    lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate."
+    lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate. Do not call `done()`: it ends the run and no hook can continue it."
+    -- `done()` is a tool call, and the harness only continues a turn that made
+    -- none (`crates/renai-agent/src/turn/mod.rs`), so a hook cannot resume a run
+    -- that finished with `done`. The loop has to be told not to call it.
+    lines[#lines + 1] = "Do not call `done()` while the loop is running: it ends the run, and no hook can continue it. Finish a turn with the next candidate named and a change in the tree."
     return table.concat(lines, "\n"), nags
 end
 
