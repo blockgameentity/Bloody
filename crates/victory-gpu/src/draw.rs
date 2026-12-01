@@ -2336,7 +2336,12 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let memory = if t
+                .host
+                .root_srvs
+                .iter()
+                .any(|&s| u32::from(s) == victory_shader::emit::SLOT_MEMORY)
+            {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -2392,8 +2397,12 @@ impl State {
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+                // `views` is `(slot, root parameter)` per view, as the
+                // stage recorded them.
                 for &(slot, param) in views {
-                    if srv && slot == victory_shader::emit::SLOT_MEMORY {
+                    // The slot as the shader's own slot numbers are written (u32).
+                    let slot32 = u32::from(slot);
+                    if srv && slot32 == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
@@ -2408,7 +2417,7 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                    if srv && victory_shader::emit::SLOT_STRIDES.contains(&slot32) {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -2425,7 +2434,7 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                    if srv && victory_shader::emit::SLOT_TABLE_STRIDES.contains(&slot32) {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
                         // so bind the strides buffer without sweeping the heap.
@@ -2489,7 +2498,8 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
-                if slot == victory_shader::emit::SLOT_MEET {
+                let slot32 = u32::from(slot);
+                if slot32 == victory_shader::emit::SLOT_MEET {
                     if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
                         // SAFETY: an open list; the buffer lives for the process.
                         unsafe {
@@ -2500,7 +2510,7 @@ impl State {
                     }
                     continue;
                 }
-                if slot == victory_shader::emit::SLOT_FAULTS {
+                if slot32 == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
                         // SAFETY: an open list; the buffer lives as long as
@@ -2515,7 +2525,7 @@ impl State {
                     }
                     continue;
                 }
-                if slot == victory_shader::emit::SLOT_SAMPLED {
+                if slot32 == victory_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
                     if let Some(gpu) = crate::sampled::gpu() {
                         // SAFETY: an open list; the buffer lives as long as

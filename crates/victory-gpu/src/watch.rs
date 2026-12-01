@@ -28,9 +28,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
-use parking_lot::Mutex;
+// `std::sync::Mutex` where the lock's partner is a `std::sync::Condvar`:
+// `wait` hands that guard back, and `ASKING` is the only one that pairs this
+// way (AGENTS.md's exception for a condition variable). Everything else is
+// `parking_lot`, named where it is declared.
 use parking_lot::RwLock;
-use std::sync::{Condvar};
+use std::sync::Condvar;
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -177,7 +180,7 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: parking_lot::Mutex<BTreeMap<usize, u64>>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -190,7 +193,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: parking_lot::Mutex::default(),
     })
 }
 
@@ -288,19 +291,26 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+static ASKING: (std::sync::Mutex<Vec<(usize, usize)>>, Condvar) =
+    (std::sync::Mutex::new(Vec::new()), Condvar::new());
+
+/// [`ASKING`]'s list, held. A poisoned lock is still the list, so the value
+/// is taken rather than the guard refused.
+fn asking() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    ASKING.0.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock();
+        let mut held = asking();
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held);
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
@@ -317,7 +327,7 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock();
+        let mut held = asking();
         if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
             held.swap_remove(i);
         }
@@ -350,12 +360,12 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
-        let mut held = ASKING.0.lock();
+        let mut held = asking();
         if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-                    held = ASKING.1.wait(held);
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
@@ -373,7 +383,7 @@ impl Askings {
 
 impl Drop for Askings {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock();
+        let mut held = asking();
         for range in &self.0 {
             if let Some(i) = held.iter().position(|r| r == range) {
                 held.swap_remove(i);
@@ -589,7 +599,9 @@ fn early() -> Option<std::time::Duration> {
 
 /// The pieces of memory (by [`EARLY_PIECE`] pages) that submissions' askings
 /// found written lately: how many pages each, halved every round of 64.
-static HOT: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+// `std::sync::Mutex`: [`HOT_MOVED`] is a `std::sync::Condvar`, whose `wait`
+// hands this guard back (AGENTS.md's exception).
+static HOT: std::sync::Mutex<BTreeMap<usize, u32>> = std::sync::Mutex::new(BTreeMap::new());
 /// The pieces asked in a round, at most.
 const EARLY_MOST: usize = 24;
 /// The pages of a piece: 2 MiB.
@@ -611,7 +623,7 @@ fn note_hot(written: &[(usize, u16)]) {
     let Some(every) = early() else {
         return;
     };
-    let mut hot = HOT.lock();
+    let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
     for (page, _) in written {
         let n = hot.entry(page / EARLY_PIECE).or_default();
         *n = (*n + 1).min(1 << 10);
@@ -634,11 +646,11 @@ fn ask_early(every: std::time::Duration) {
     loop {
         std::thread::sleep(every);
         let pieces: Vec<usize> = {
-            let mut hot = HOT.lock();
+            let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
             let now = ASKED.load(Relaxed);
             idle = if now == last { idle + 1 } else { 0 };
             while idle > IDLE {
-                hot = HOT_MOVED.wait(hot);
+                hot = HOT_MOVED.wait(hot).unwrap_or_else(|e| e.into_inner());
                 idle = 0;
             }
             round += 1;
@@ -741,15 +753,15 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(std::sync::Arc<(std::sync::Mutex<bool>, Condvar)>);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
         let done = &*self.0;
-        let mut made = done.0.lock();
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*made {
-            made = done.1.wait(made);
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -758,14 +770,15 @@ impl AskedFirst {
 /// here and now if there is no such thread.
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
-    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    static THREAD: std::sync::OnceLock<Option<parking_lot::Mutex<std::sync::mpsc::Sender<Job>>>> =
+        std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((std::sync::Mutex::new(false), Condvar::new()));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock() = true;
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.1.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
@@ -782,7 +795,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
                 })
             })
             .ok()
-            .map(|_| Mutex::new(send))
+            .map(|_| parking_lot::Mutex::new(send))
     });
     match thread {
         Some(send) => {
@@ -1358,7 +1371,7 @@ struct Opened {
 }
 
 /// Those whose notes are not settled yet ([`settle`]), and how many.
-static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+static OPENED: parking_lot::Mutex<Vec<Opened>> = parking_lot::Mutex::new(Vec::new());
 static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether a write fault opens a guarded block without the guards' lock
@@ -2046,7 +2059,7 @@ impl Guards {
     }
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+static GUARDS: parking_lot::Mutex<Guards> = parking_lot::Mutex::new(Guards {
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),

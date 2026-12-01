@@ -46,8 +46,10 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use parking_lot::Mutex;
-use std::sync::{Condvar, MutexGuard, OnceLock};
+// `std::sync::Mutex` and `Condvar` by name: this waits with `wait`'s
+// guard-returning API and `wait_timeout`'s timed-out flag, which is
+// `parking_lot`'s one documented exception (AGENTS.md).
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
