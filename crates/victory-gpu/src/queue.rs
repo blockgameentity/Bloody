@@ -3,6 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -990,6 +992,28 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether this frame is one the title's line is printed for.
+///
+/// One a second, whatever the frame rate: logging only power-of-two frames is
+/// a log every 8.5 s at 30 fps and every 17 s at 60, so a title that is
+/// presenting perfectly well goes silent for longer than a soak's `--stall`
+/// and is killed as a stall. `victory-soak` measures liveness by output, and
+/// this line is the only thing a running title says.
+///
+/// The milliseconds since the first frame are the clock, and `compare_exchange`
+/// is what makes the decision: whoever moves the deadline on prints, and a
+/// present a microsecond later does not print a second line.
+fn presented_due() -> bool {
+    static FIRST_FRAME: OnceLock<Instant> = OnceLock::new();
+    static DEADLINE: AtomicU64 = AtomicU64::new(0);
+    let now = FIRST_FRAME.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let deadline = DEADLINE.load(Ordering::Relaxed);
+    now >= deadline
+        && DEADLINE
+            .compare_exchange(deadline, now + 1000, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -1039,7 +1063,15 @@ extern "win64" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if frame.is_power_of_two() {
+    // One line a second, whatever the frame rate.
+    //
+    // Logging only power-of-two frames is a log every 8.5 s at 30 fps and
+    // every 17 s at 60, so a title that is presenting perfectly well is silent
+    // for longer than a soak's `--stall` and is killed as a stall:
+    // `victory-soak` measures liveness by output, and this line is the only
+    // thing a running title says. A line a second says the same thing at any
+    // rate and cannot be mistaken for a hang.
+    if presented_due() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
