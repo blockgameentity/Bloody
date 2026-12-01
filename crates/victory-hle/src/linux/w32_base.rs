@@ -310,14 +310,15 @@ pub extern "win64" fn SwitchToThread() -> c_int {
 /// `VICTORY_SPEED` so a title that paces itself with it paces itself faster.
 pub extern "win64" fn Sleep(milliseconds: u32) {
     let scale = speed();
-    let millis = if scale == 1.0 {
-        u64::from(milliseconds)
-    } else {
-        // At least a microsecond: a scaled-to-zero sleep would turn a title's
-        // frame limiter into a spin, which is a different program.
-        ((f64::from(milliseconds) / scale).max(0.001) * 1000.0) as u64
-    };
-    std::thread::sleep(std::time::Duration::from_micros(millis));
+    if scale == 1.0 {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
+        return;
+    }
+    // Microseconds, because a scaled sleep is rarely a whole millisecond; at
+    // least one, because a sleep rounded to zero turns a title's frame limiter
+    // into a spin, which is a different program.
+    let micros = (f64::from(milliseconds) * 1000.0 / scale).max(1.0) as u64;
+    std::thread::sleep(std::time::Duration::from_micros(micros));
 }
 
 /// `GetLastError`: the TEB's.

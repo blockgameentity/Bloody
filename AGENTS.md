@@ -221,6 +221,30 @@ title cannot tell you about more cheaply than by waiting for them.
 `1` is real time and the default; `0`, a negative number, or anything over
 `1000` is refused rather than silently treated as 1.
 
+## Every tenth local commit: rewrite README's Status, then push.
+
+`README.md` is the project's status page, and it is only worth anything if it
+describes the tree that is pushed, not the tree from ten commits ago. So:
+
+```sh
+git rev-list --count @{u}..HEAD    # how many local commits are unpushed
+```
+
+When that count reaches **10** — or before any push that is not an emergency —
+do this, in order:
+
+1. **Run the boot** and take the numbers from the report, not from memory:
+   `victory-soak --for 20 --stall 8 --out target/loop/readme -- ./target/debug/victory run <title> --execute`.
+2. **Rewrite `README.md`'s [Status](#status) section** — frames presented, what
+   is drawn, where the run stops, what crashes. Everything else in the file can
+   stay; the Status table is the part that changes, and it has to be true.
+3. **Commit the README with that measurement** in the message.
+4. **Push.**
+
+Do not push with a stale Status, and do not rewrite the whole file when the
+status is what changed: a README whose diff is one table row plus one sentence
+is a README a reader can trust.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system
