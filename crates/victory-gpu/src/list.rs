@@ -2072,7 +2072,7 @@ mod state {
 /// Without a host GPU every draw state call is ignored.
 #[cfg(not(windows))]
 mod state {
-    use super::{This, record_call};
+    use super::{This, count_dispatch, count_draw, record_call};
 
     // `draw`, `draw_indexed` and `dispatch` are recorded with their own
     // arguments rather than mapped onto one stub: the Vulkan stream
@@ -2085,6 +2085,11 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        // Counted here as the host path counts it: this is the draw the
+        // console sent, and it is in the stream. Counting it only where a
+        // host draws it made `draws=0` on this target read as "the title
+        // draws nothing", when every frame had been recording its draws.
+        count_draw();
         record_call::draw(this, vertices, instances, first, first_instance);
     }
     pub(super) extern "win64" fn draw_indexed(
@@ -2095,9 +2100,11 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        count_draw();
         record_call::draw_indexed(this, indices, instances, first, base, first_instance);
     }
     pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        count_dispatch();
         record_call::dispatch(this, x, y, z);
     }
     // A mesh dispatch is a draw as far as the host is concerned, and with no
