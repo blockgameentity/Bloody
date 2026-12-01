@@ -992,6 +992,22 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The draws and dispatches the last Vulkan replay put in a command buffer,
+/// since the previous call to the frame line.
+///
+/// A command buffer with no `vkCmdDraw` in it leaves the target without
+/// pixels, which is a thing a report has to be able to say.
+#[cfg(not(windows))]
+fn replayed_counts() -> (u64, u64) {
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+    let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+    (
+        since(&DRAWN, crate::record::replayed_draws()),
+        since(&DISPATCHED, crate::record::replayed_dispatches()),
+    )
+}
+
 /// Whether this frame is one the title's line is printed for.
 ///
 /// One a second, whatever the frame rate: logging only power-of-two frames is
@@ -1083,8 +1099,12 @@ extern "win64" fn present(
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
+        // The other target drew nothing because it had no host to draw on.
+        // This one replays the stream onto Vulkan, so the number that belongs
+        // here is the work that replay actually recorded: every draw and
+        // dispatch one of those commands put in a command buffer.
         #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
+        let (drawn, dispatched) = replayed_counts();
         tracing::info!(
             frame,
             draws,
