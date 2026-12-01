@@ -13,14 +13,33 @@ It is a bring-up in progress. It boots, presents frames, and then stops in the
 title's own wait — see [Status](#status), which is the part of this file that
 changes.
 
+## What is done
+
+- the test harness: `victory-soak` runs many scenarios, bounds each one, and
+  drives the performance loop that has produced everything else here (the
+  `perf-loop` plugin is built on it);
+- Vulkan, cross-platform — tested on Linux only so far;
+- dependencies swapped out for fast Cargo crates instead of hand-rolled FFI and
+  slow crates;
+- shader pre-compiler optimisations;
+- a keyboard remapper that swaps controller textures out for keyboard textures
+  (written, not yet tested);
+- and much more to come — not least a README that is more than notes.
+
+## Planned
+
+- inject code into the title, so it can have a real-looking video settings menu
+  and the port feels like a PC port.
+
 ---
 
 ## Status
 
 Measured, not assumed: every number below comes from `victory-soak` and its
-`report.json` on this machine — Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX
-4090**, NVIDIA driver 590, Vulkan 1.4.363, the title's Xbox Series build
-v1.0.2.1.
+`report.json` on this machine — **Intel Core i7-14700K** (28 threads), **32 GB
+RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.363,
+the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it is not
+in the table.
 
 | | |
 |---|---|
@@ -136,6 +155,17 @@ The Windows path the fork came from is still here and still builds:
 `scripts\play-nvidia.ps1`, `Get-NVIDIA-DLSS.cmd`, the F1 menu, DLSS and frame
 generation through NVIDIA Streamline. It is not what this tree is being
 developed against.
+
+### Reporting a problem
+
+Attach **both** logs from the run that went wrong, or the report `victory-soak`
+wrote (`report.txt` and `report.json`). Without them the diagnosis is a guess:
+
+1. the run's own output, which the harness keeps in `<out>/report.txt`;
+2. `<out>/calls-*.txt` — the last 4096 HLE calls, with their arguments.
+
+Also say the GPU, the driver version and the CPU: `nvidia-smi` and `lscpu` print
+all three, and a bring-up's result is a fact about a machine.
 
 ## Contributing, and what this project asks of a change
 

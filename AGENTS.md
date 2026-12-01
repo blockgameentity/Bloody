@@ -233,7 +233,10 @@ git rev-list --count @{u}..HEAD    # how many local commits are unpushed
 When that count reaches **10** — or before any push that is not an emergency —
 do this, in order:
 
-1. **Run the boot** and take the numbers from the report, not from memory:
+1. **Run the boot** and take the numbers from the report, not from memory —
+   including the machine itself (`lscpu`, `free -g`, `nvidia-smi`), because a
+   Status line that names the wrong CPU or the wrong amount of RAM is a lie a
+   reader cannot check:
    `victory-soak --for 20 --stall 8 --out target/loop/readme -- ./target/debug/victory run <title> --execute`.
 2. **Rewrite `README.md`'s [Status](#status) section** — frames presented, what
    is drawn, where the run stops, what crashes. Everything else in the file can

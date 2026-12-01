@@ -143,6 +143,24 @@ impl Waitable {
         }
     }
 
+    /// What this object is and what state it is in, for the blocked-wait line:
+    /// "which handle" is only half the question, and the other half is whether
+    /// it is an event nobody set, a mutex someone is holding, or a semaphore
+    /// that ran out.
+    fn describe(state: &State) -> String {
+        match state.kind {
+            Kind::Event => format!(
+                "event count={} {}",
+                state.count,
+                if state.manual { "manual" } else { "auto" }
+            ),
+            Kind::Semaphore => format!("semaphore count={} max={}", state.count, state.max),
+            Kind::Mutex => format!(
+                "mutex owner={:#x} recursion={}",
+                state.owner, state.recursion
+            ),
+        }
+    }
     /// Takes the object for this thread, as a satisfied wait does.
     fn take(state: &mut State) {
         match state.kind {
@@ -222,7 +240,8 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
                 // written.
                 unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) caller, options(nostack, preserves_flags)) };
                 eprintln!(
-                    "VIctory: a wait of {milliseconds} ms on handle {handle:#x} has been blocked for {:?}, caller {}",
+                    "VIctory: a wait of {milliseconds} ms on handle {handle:#x} ({}) has been blocked for {:?}, caller {}",
+                    Waitable::describe(&state),
                     began.elapsed(),
                     victory_loader::linux::seh::locate(caller)
                 );
