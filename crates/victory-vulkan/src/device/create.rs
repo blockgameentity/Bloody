@@ -9,6 +9,7 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+use super::features::{Offered, available_extensions, available_features};
 use super::queue;
 
 /// Which optional device extensions the backend got, so a caller can tell a
@@ -67,81 +68,6 @@ pub struct Extensions {
     pub dynamic_rendering: bool,
 }
 
-/// The features this adapter offers, queried once.
-///
-/// A feature that is offered but not enabled leaves the entry point the driver
-/// resolved for it unusable; asking here is what keeps the backend from calling
-/// `vkCmdPipelineBarrier2` on a device that never enabled `synchronization2` —
-/// which is a SIGSEGV, not an error.
-/// The core features the backend cannot work without, which live in
-/// different feature structs: dynamic rendering is Vulkan 1.2's and
-/// synchronization 2 is 1.3's.
-struct Offered {
-    dynamic_rendering: bool,
-    synchronization2: bool,
-    /// `VK_EXT_robustness2` is available *and* offers `nullDescriptor` and
-    /// `robustBufferAccess2`. Both are needed: the first is the unbound
-    /// descriptor rule, the second the out-of-range rule, and a driver with
-    /// one and not the other cannot be treated as either.
-    robustness2: bool,
-    /// The four descriptor-indexing rules the console's heaps need, all
-    /// offered.
-    descriptor_indexing: bool,
-    /// `timelineSemaphore`: what every fence this backend makes needs.
-    timeline_semaphore: bool,
-}
-
-fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
-    let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
-    let mut twelve = vk::PhysicalDeviceVulkan12Features::default();
-    let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    // `ash` master has no `push_next`: the chain is a raw `p_next`, built
-    // from the tail forward so every node's link is written once.
-    robust.p_next = std::ptr::null_mut();
-    twelve.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
-    thirteen.p_next = std::ptr::from_mut(&mut twelve).cast::<std::ffi::c_void>();
-    query.p_next = std::ptr::from_mut(&mut thirteen).cast::<std::ffi::c_void>();
-    // SAFETY: a physical device the caller's instance listed, and the query
-    // structs are locals that outlive the call.
-    unsafe { instance.get_physical_device_features2(physical, &mut query) };
-    Offered {
-        // Dynamic rendering was promoted in 1.3, so the 1.3 struct carries
-        // it; a 1.2 adapter reports the same bit through the KHR struct.
-        dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
-        synchronization2: thirteen.synchronization2 == vk::TRUE,
-        // Both robustness rules, together: a driver with one and not the
-        // other cannot carry the console's either.
-        robustness2: robust.null_descriptor == vk::TRUE
-            && robust.robust_buffer_access2 == vk::TRUE,
-        // The indexing rules the console's heaps need, all of them.
-        timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
-        descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
-            && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
-            && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
-            && twelve.descriptor_binding_partially_bound == vk::TRUE
-            && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE,
-    }
-}
-
-fn available_extensions(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Vec<String> {
-    // SAFETY: a physical device the caller's instance listed; the call fills
-    // an output list.
-    let Ok(props) = (unsafe { instance.enumerate_device_extension_properties(physical) }) else {
-        return Vec::new();
-    };
-    props
-        .into_iter()
-        .filter_map(|p| {
-            Some(
-                p.extension_name_as_c_str()
-                    .ok()?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        })
-        .collect()
-}
 use crate::loader::entry;
 
 /// A logical device, its one queue, and the instance they came from.
@@ -475,10 +401,6 @@ fn open(
         enabled.iter().map(|name| name.as_ptr()).collect();
 
     let offered = available_features(instance, chosen.physical);
-    let mut features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
-    if enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME) {
-        features = features.buffer_device_address(true);
-    }
     // `vkCmdPipelineBarrier2` is a `synchronization2` entry point, and calling
     // it without the feature enabled is a null dispatch — a SIGSEGV, not a
     // validation message. The recording layer uses it (`CommandBuffer::barrier`),

@@ -10,6 +10,7 @@
 //! cleanly on a machine with no Vulkan at all.
 
 mod create;
+mod features;
 mod memory;
 mod queue;
 mod shader;
