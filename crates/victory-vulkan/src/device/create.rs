@@ -271,9 +271,21 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         // machine whose loader has it, never more than the pinned `ash`
         // (master, generated from the 1.4.352 headers) can name.
         .api_version(crate::instance::requested_version());
+    // `VUID-vkCreateDevice-ppEnabledExtensionNames-01387`: `VK_KHR_swapchain`
+    // is a device extension whose dependency, `VK_KHR_surface`, is an
+    // *instance* one, and the loader says so on a device created without it.
+    // The window layer may not have asked for a surface (a headless soak has
+    // none), so it is added here when the loader offers it: an instance
+    // extension that enables nothing costs nothing.
+    let mut wanted = required.to_vec();
+    if let Some(surface) = surface_offered(&entry)
+        && !wanted.iter().any(|name| *name == surface)
+    {
+        wanted.push(surface);
+    }
     // Vulkan wants the extension names as a slice of raw pointers.
     let extensions: Vec<*const std::os::raw::c_char> =
-        required.iter().map(|name| name.as_ptr()).collect();
+        wanted.iter().map(|name| name.as_ptr()).collect();
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_extension_names(&extensions);
@@ -282,7 +294,6 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     // life.
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(|e| format!("vkCreateInstance failed: {e}"))?;
-
     tracing::debug!(
         required = required.len(),
         "instance created; looking for an adapter"
@@ -409,6 +420,19 @@ pub(crate) fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
     .into_owned()
 }
 
+/// `VK_KHR_surface` when the loader offers it: the instance extension
+/// `VK_KHR_swapchain` depends on.
+fn surface_offered(entry: &ash::Entry) -> Option<&'static CStr> {
+    // SAFETY: the loader is open for the process's life and the call fills an
+    // output list.
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }.ok()?;
+    let wanted = vk::KHR_SURFACE_NAME.to_bytes();
+    available.iter().any(|p| {
+        // SAFETY: the loader fills `extension_name` with a NUL-terminated
+        // name, which is what `CStr::from_ptr` requires.
+        unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }.to_bytes() == wanted
+    }).then_some(vk::KHR_SURFACE_NAME)
+}
 /// The logical device with its single queue.
 fn open(
     instance: &ash::Instance,
@@ -499,6 +523,14 @@ fn open(
     if offered.timeline_semaphore {
         indexing = indexing.timeline_semaphore(true);
     }
+    // `VUID-VkDeviceCreateInfo-pNext-02830`: once a
+    // `VkPhysicalDeviceVulkan12Features` is in the chain, the promoted
+    // `VkPhysicalDeviceBufferDeviceAddressFeatures` must not be -- the same
+    // bit lives in the 1.2 struct. It was in both, and the loader said so.
+    let want_bda = enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME);
+    if want_bda {
+        indexing = indexing.buffer_device_address(true);
+    }
     if offered.descriptor_indexing {
         indexing = indexing
             .runtime_descriptor_array(true)
@@ -530,10 +562,6 @@ fn open(
         sync2.p_next = chain;
         chain = std::ptr::from_mut(&mut sync2).cast::<std::ffi::c_void>();
     }
-    if features.buffer_device_address == vk::TRUE {
-        features.p_next = chain;
-        chain = std::ptr::from_mut(&mut features).cast::<std::ffi::c_void>();
-    }
     create_info.p_next = chain;
 
     // SAFETY: `create_info` names one family that exists on this adapter, a
@@ -543,7 +571,7 @@ fn open(
     let device = unsafe { instance.create_device(chosen.physical, &create_info, None) }
         .map_err(|e| format!("vkCreateDevice failed: {e}"))?;
     let extensions = Extensions {
-        buffer_device_address: features.buffer_device_address == vk::TRUE,
+        buffer_device_address: want_bda,
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
         multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
         conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),
