@@ -1,7 +1,9 @@
-# VIctory: the title running on Linux, through Vulkan
+# Bloody: the title running on Linux, through Vulkan
 
-This repository is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
-that has grown into something else: **the Xbox Series build of the title is
+**Bloody** is a fork of
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — that is
+where it comes from, and the crates keep the name — but the project is Bloody,
+and it has grown into something else: **the Xbox Series build of the title is
 executed on Linux**, with the console's D3D12, XDK and Win32 surface replaced by
 a hand-written layer that maps every call onto Vulkan and the host's own
 libraries. No emulator, no box: the title's own machine code runs on this CPU,
@@ -154,7 +156,7 @@ developed against.
 
 ## Credits and licence
 
-The fork's ancestry is the VIctory ecosystem, and the tree carries
+Bloody's ancestry is the VIctory ecosystem, and the tree carries
 [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) as its
 Windows base; both are GPL-3.0-or-later, as is this. The title, its files and
 NVIDIA's SDKs are not here and never will be: this repository contains no game
