@@ -502,7 +502,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
             };
-            let dwords = t.user_data_dwords();
+            let dwords = t.host.user_data.len() as u32;
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(D3D12_ROOT_PARAMETER1 {
@@ -627,8 +627,8 @@ impl HostPipeline {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                    pShaderBytecode: t.host.spirv.as_ptr().cast(),
+                    BytecodeLength: t.host.spirv.len(),
                 },
             )
         };
@@ -754,14 +754,12 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
-            }
+        // The translator completes a rectangle list itself when it can
+        // (`victory_shader::emit::rect_list_gs`); when it cannot, the draws
+        // fall back on what `draw` does for rectangles.
+        let rect_gs: Option<D3D12_SHADER_BYTECODE> = None;
+        if g.topology.0 == RECTANGLES && !victory_shader::emit::rect_list_gs() {
+            tracing::warn!(?shaders, "no rectangle list handling for this pipeline");
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.

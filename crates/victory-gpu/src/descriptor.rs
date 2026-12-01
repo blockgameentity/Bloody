@@ -347,8 +347,19 @@ fn sync_early() -> Option<std::time::Duration> {
 // Not gated: a counter pair and a condvar. It is what `heap_marks` reads to
 // decide which round a submission needs, and that bookkeeping is portable even
 // where the round itself does no work.
-static SYNC_ROUNDS: (parking_lot::Mutex<(u64, u64)>, parking_lot::Condvar) =
-    (parking_lot::Mutex::new((0, 0)), parking_lot::Condvar::new());
+// `std::sync::Mutex` by name: its partner is a `std::sync::Condvar`, whose
+// `wait` hands the guard back and whose `wait_timeout` returns whether it
+// timed out -- the API this wait is written against, and the pairing
+// `parking_lot` does not have. (AGENTS.md's exception for a condition
+// variable.)
+static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+
+/// [`SYNC_ROUNDS`] held; a poisoned lock is still the counter, so the value
+/// is taken rather than the guard refused.
+fn synced_rounds() -> std::sync::MutexGuard<'static, (u64, u64)> {
+    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -368,12 +379,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
-            let rounds = || SYNC_ROUNDS.0.lock();
+            let rounds = synced_rounds;
             /// A round is over, however it ends.
             struct Over;
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().1 += 1;
+                    synced_rounds().1 += 1;
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -384,11 +395,14 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let mut asked = r.0 != r.1;
                 while !asked {
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
-                        r = SYNC_ROUNDS.1.wait(r);
+                        r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
                         asked = r.0 != r.1;
                         continue;
                     };
-                    let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every);
+                    let (back, over) = SYNC_ROUNDS
+                        .1
+                        .wait_timeout(r, every)
+                        .unwrap_or_else(|e| e.into_inner());
                     r = back;
                     asked = r.0 != r.1;
                     if over.timed_out() {
@@ -412,7 +426,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         sync_heaps();
         return SyncedHeaps(None);
     }
-    let mut rounds = SYNC_ROUNDS.0.lock();
+    let mut rounds = synced_rounds();
     rounds.0 += 1;
     let mine = rounds.0;
     drop(rounds);
@@ -430,7 +444,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
         return begin_sync_heaps();
     }
     // (The thread is started by the first `begin_sync_heaps`.)
-    let mut rounds = SYNC_ROUNDS.0.lock();
+    let mut rounds = synced_rounds();
     if rounds.1 == 0 && rounds.0 == 0 {
         drop(rounds);
         return begin_sync_heaps();
@@ -457,7 +471,7 @@ pub(crate) fn round_after_now() -> u64 {
     if !sync_aside() {
         return 0;
     }
-    let mut rounds = SYNC_ROUNDS.0.lock();
+    let mut rounds = synced_rounds();
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
     }
@@ -479,7 +493,7 @@ pub(crate) fn round_mark() -> u64 {
     if !sync_aside() {
         return 0;
     }
-    let rounds = SYNC_ROUNDS.0.lock();
+    let rounds = synced_rounds();
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
     }
@@ -501,9 +515,9 @@ impl Drop for SyncedHeaps {
             return;
         };
         let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock();
+        let mut rounds = synced_rounds();
         while rounds.1 < mine {
-            rounds = SYNC_ROUNDS.1.wait(rounds);
+            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
