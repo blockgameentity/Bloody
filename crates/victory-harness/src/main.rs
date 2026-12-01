@@ -117,6 +117,7 @@ fn run() -> Result<()> {
                 max_rss: options.max_rss,
             },
             skip_movie: options.skip_movie.clone(),
+            speed: options.speed_setting(),
         };
         let found = soak::search(&search)?;
         for line in found.lines() {

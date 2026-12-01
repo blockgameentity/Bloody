@@ -202,11 +202,46 @@ pub extern "win64" fn GetTickCount64() -> u64 {
     monotonic().as_millis() as u64
 }
 
-/// The host's monotonic clock.
+/// The host's monotonic clock, as the title sees it.
+///
+/// `VICTORY_SPEED=N` makes that clock run N times faster, which is how a soak
+/// reaches a title's later states in a fraction of the wall-clock time: every
+/// time-driven decision the title makes -- an animation's next frame, a
+/// streamer's budget, a timeout's expiry -- is read through here or through
+/// [`Sleep`], so scaling both scales the title's own sense of time without
+/// changing what it does. A value that is not a positive number is ignored.
+///
+/// The scale is read once: a run does not change it, and a title calling this
+/// every frame should not pay for an environment lookup.
+fn speed() -> f64 {
+    static SPEED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SPEED.get_or_init(|| {
+        let asked = std::env::var("VICTORY_SPEED").ok();
+        let parsed = asked
+            .as_deref()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        match parsed {
+            Some(v) => {
+                tracing::info!(speed = v, "the title's clock runs faster than the host's");
+                v
+            }
+            None => 1.0,
+        }
+    })
+}
 fn monotonic() -> std::time::Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed()
+    let real = start.elapsed();
+    let scale = speed();
+    if scale == 1.0 {
+        return real;
+    }
+    // Nanoseconds through `f64` lose precision above ~104 days of virtual
+    // time, which is far past any soak; a saturated value is still monotonic.
+    let scaled = real.as_secs_f64() * scale;
+    std::time::Duration::from_secs_f64(scaled.min(1.0e9))
 }
 
 /// `QueryPerformanceCounter`: the monotonic clock in ticks.
@@ -271,9 +306,18 @@ pub extern "win64" fn SwitchToThread() -> c_int {
     0
 }
 
-/// `Sleep`: the host's own sleep, in milliseconds.
+/// `Sleep`: the host's own sleep, in milliseconds, shortened by
+/// `VICTORY_SPEED` so a title that paces itself with it paces itself faster.
 pub extern "win64" fn Sleep(milliseconds: u32) {
-    std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
+    let scale = speed();
+    let millis = if scale == 1.0 {
+        u64::from(milliseconds)
+    } else {
+        // At least a microsecond: a scaled-to-zero sleep would turn a title's
+        // frame limiter into a spin, which is a different program.
+        ((f64::from(milliseconds) / scale).max(0.001) * 1000.0) as u64
+    };
+    std::thread::sleep(std::time::Duration::from_micros(millis));
 }
 
 /// `GetLastError`: the TEB's.

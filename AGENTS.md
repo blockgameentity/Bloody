@@ -199,6 +199,28 @@ Not this:
 git commit -m "fix stuff"   # six changes, one number, nobody can read it back
 ```
 
+## `--speed N`: run the title's clock faster, not the CPU.
+
+A soak's unit is a title state, and a title reaches its interesting states on
+its own clock: a streamer's budget, an animation's next frame, a timeout's
+expiry, a network retry. `victory-soak --speed N` (child: `VICTORY_SPEED=N`)
+multiplies that clock, so `--speed 8` reaches minute-twenty of gameplay in
+minute-two-and-a-half of wall time without making the host faster at anything.
+
+```sh
+victory-soak --speed 8 --for 120 -- ./target/debug/victory run title.exe --execute
+```
+
+What it scales, all in `crates/victory-hle/src/linux/w32_base.rs`:
+`QueryPerformanceCounter`/`Frequency` and `GetTickCount64` (one monotonic
+clock), and `Sleep`. What it does not scale is anything the host does — a
+`WaitForSingleObject` with a timeout still expires in real time, and GPU work
+still takes as long as the GPU takes. That is deliberate: those are the parts a
+title cannot tell you about more cheaply than by waiting for them.
+
+`1` is real time and the default; `0`, a negative number, or anything over
+`1000` is refused rather than silently treated as 1.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system

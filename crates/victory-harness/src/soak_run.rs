@@ -72,13 +72,18 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         )
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
         .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
-        .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)));
+        .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
+        .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)));
     // Said here as well as by the child: the harness is what decided it, and
     // a run whose report keeps only the child's last lines would otherwise
     // never show which way movies were asked for.
     println!(
         "movies         VICTORY_SKIP_MOVIE={}",
         options.skip_movie.as_deref().unwrap_or("(unset: the title's own)")
+    );
+    println!(
+        "speed          VICTORY_SPEED={}",
+        options.speed_setting().unwrap_or_else(|| "1 (real time)".to_owned())
     );
     #[cfg(unix)]
     cmd.process_group(0);

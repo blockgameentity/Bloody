@@ -78,6 +78,8 @@ pub struct Search {
     /// Passed to the child as `VICTORY_SKIP_MOVIE` (see
     /// `cli::Options::skip_movie`).
     pub skip_movie: Option<String>,
+    /// `VICTORY_SPEED` for the child (see `cli::Options::speed_setting`).
+    pub speed: Option<String>,
 }
 
 /// What a search found.
@@ -285,6 +287,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
         .env("VICTORY_SCENARIO", &path)
         .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .envs(search.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
+        .envs(search.speed.as_ref().map(|v| ("VICTORY_SPEED", v)))
         .env(
             "VICTORY_TRACE_FILE",
             search.out.join(format!("calls-{}.txt", session.seed)),

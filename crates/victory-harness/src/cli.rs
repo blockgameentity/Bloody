@@ -90,6 +90,20 @@ pub struct Options {
     /// so the title's own end-of-movie check ends it at once. Nothing is left
     /// to be surprised by in a decoder a headless box has no use for.
     pub skip_movie: Option<String>,
+    /// How much faster than the host the title's own clock should run
+    /// (`VICTORY_SPEED`): 2 reaches a title's later states in half the
+    /// wall-clock time. `None` is 1, the title's real speed.
+    pub speed: Option<f64>,
+}
+
+impl Options {
+    /// `VICTORY_SPEED` for the child, or `None` when it is 1: a value the run
+    /// does not need to be told about is better left unset, so a soak's own
+    /// environment stays out of the title's.
+    pub fn speed_setting(&self) -> Option<String> {
+        let speed = self.speed.filter(|v| (*v - 1.0).abs() > f64::EPSILON)?;
+        Some(format!("{speed}"))
+    }
 }
 
 /// Parses CLI arguments for `victory-soak`.
@@ -134,6 +148,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         // itself loaded and bound. `--no-skip-movie` asks for the title's own
         // behaviour, `--skip-movie 1` for the intros only.
         skip_movie: Some("all".to_owned()),
+        speed: None,
     };
     let mut argv = argv.peekable();
     while let Some(arg) = argv.next() {
@@ -190,6 +205,16 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--patch" => options.patch = Some(value("--patch")?),
             "--skip-movie" | "--skip-bink" => options.skip_movie = Some(value("--skip-movie")?),
             "--no-skip-movie" | "--no-skip-bink" => options.skip_movie = None,
+            "--speed" => {
+                let text = value("--speed")?;
+                let speed: f64 = text
+                    .parse()
+                    .with_context(|| format!("--speed wants a number, not `{text}`"))?;
+                if !(speed.is_finite() && speed > 0.0 && speed <= 1000.0) {
+                    anyhow::bail!("--speed wants 0 < N <= 1000, not `{text}`");
+                }
+                options.speed = Some(speed);
+            }
             "--build" => options.build = true,
             "--heap" => options.heap = true,
             "--help" | "-h" => {
@@ -199,7 +224,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--period MS] \
-                     [--skip-movie 1|all | --no-skip-movie] \
+                     [--skip-movie 1|all | --no-skip-movie] [--speed N] \
                      -- COMMAND [ARGS...]"
                 );
                 std::process::exit(EXIT_OK);
