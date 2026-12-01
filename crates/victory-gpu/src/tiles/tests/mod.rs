@@ -1,10 +1,10 @@
 use super::*;
+use crate::host::{compile, transition, warp_adapter};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
-use crate::host::{compile, transition, warp_adapter};
 
 const SIDE: u32 = 1024;
 const LEVELS: u16 = 11;
@@ -59,16 +59,23 @@ fn sub(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
     }
 }
 
-fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+fn placed(
+    buffer: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
         pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: footprint,
+        },
     }
 }
 
@@ -84,7 +91,11 @@ fn from_level(first: u32) -> u32 {
 /// (i) Levels arrive one by one: after each step every level with
 /// tiles reads back its own bytes and every level without reads zeros.
 fn levels_arrive(rig: &mut Rig, format: DXGI_FORMAT) {
-    rig.step = if format == DXGI_FORMAT_BC7_UNORM { "step 1, levels arrive (BC7)" } else { "step 1, levels arrive (BC3)" };
+    rig.step = if format == DXGI_FORMAT_BC7_UNORM {
+        "step 1, levels arrive (BC7)"
+    } else {
+        "step 1, levels arrive (BC3)"
+    };
     let desc = Rig::desc(format, SIDE, LEVELS, true);
     let (texture, tiled) = rig.reserved(&desc);
     // (The card packs the levels smaller than a tile into shared
@@ -96,7 +107,10 @@ fn levels_arrive(rig: &mut Rig, format: DXGI_FORMAT) {
         tiled.standard,
         tiled.packed
     );
-    assert!(!rig.card || tiled.packed > 0, "on the card a 1024 texture has levels smaller than a tile");
+    assert!(
+        !rig.card || tiled.packed > 0,
+        "on the card a 1024 texture has levels smaller than a tile"
+    );
     let layout = rig.footprints(&desc);
     let upload = rig.filled(&layout, |level| level as u8 + 1);
     for first in [3u32, 1, 0] {
@@ -104,8 +118,16 @@ fn levels_arrive(rig: &mut Rig, format: DXGI_FORMAT) {
         rig.give(&tiled, &texture, from_level(first));
         let read = rig.round_trip(&texture, &layout, Some(&upload));
         for (level, bytes) in read.iter().enumerate() {
-            let want = if tiled.has_tiles(level as u32) { level as u8 + 1 } else { 0 };
-            assert!(all(bytes, want), "format {} from level {first}: level {level} reads {bytes:?}, wanted {want}", format.0);
+            let want = if tiled.has_tiles(level as u32) {
+                level as u8 + 1
+            } else {
+                0
+            };
+            assert!(
+                all(bytes, want),
+                "format {} from level {first}: level {level} reads {bytes:?}, wanted {want}",
+                format.0
+            );
         }
     }
     assert!(tiled.whole());
@@ -168,18 +190,28 @@ fn sample_resident_views(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
         let mut shown = as_asked;
         show_from(&mut shown, tiled.first_shown()?, u32::from(LEVELS));
         assert_eq!(shown.Anonymous.Texture2D.MostDetailedMip, 1);
-        let step = rig.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = rig
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let mut at = views.GetCPUDescriptorHandleForHeapStart();
-        rig.device.CreateShaderResourceView(&texture, Some(&raw const shown), at);
+        rig.device
+            .CreateShaderResourceView(&texture, Some(&raw const shown), at);
         at.ptr += step;
-        rig.device.CreateShaderResourceView(&texture, Some(&raw const as_asked), at);
+        rig.device
+            .CreateShaderResourceView(&texture, Some(&raw const as_asked), at);
         let words = rig.buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             256,
         );
-        let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 256);
+        let back = rig.buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            256,
+        );
         (root, pipeline, views, words, back)
     };
     // Before the one dispatch: the pipeline and both views are sound.
@@ -187,14 +219,22 @@ fn sample_resident_views(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
     rig.run(|list| {
         // SAFETY: an open list and live objects.
         unsafe {
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.ResourceBarrier(&[transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pipeline);
             list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
             list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
-            list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.ResourceBarrier(&[transition(
+                &words,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             list.CopyBufferRegion(&back, 0, &words, 0, 16);
         }
     });

@@ -24,7 +24,11 @@ fn placeholder(blocks: usize) -> usize {
         assert_ne!(p, 0);
         for block in 0..blocks - 1 {
             assert_ne!(
-                VirtualFree((p + block * BLOCK) as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                VirtualFree(
+                    (p + block * BLOCK) as *mut _,
+                    BLOCK,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                ),
                 0
             );
         }
@@ -65,9 +69,7 @@ fn protection(at: usize) -> u32 {
 /// addresses.
 fn two_views(bytes: usize) -> (usize, usize, usize) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
-    };
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
     // SAFETY: a fresh pagefile section, mapped twice; the views keep
     // the section alive and the handle is closed by the caller.
     unsafe {
@@ -113,3 +115,15 @@ mod faults;
 mod guards;
 mod title;
 mod views;
+
+// The fault tests of `faults` are the others' writes run again with
+// faults that take no lock, so those are named here.
+use self::title::{
+    sets::bits_go_at_every_view, stores_and_copies_of_the_title_leave_the_guard,
+    what_the_title_puts_in_beside_a_guard_is_told,
+};
+use self::views::{
+    a_block_just_written_rests, a_write_is_reported_at_every_checked_view,
+    a_write_opens_the_view_it_goes_through,
+    a_write_through_another_view_is_reported_at_the_guarded_one,
+};

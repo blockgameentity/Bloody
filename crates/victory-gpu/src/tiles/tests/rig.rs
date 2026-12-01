@@ -4,7 +4,7 @@ impl Rig {
     /// The software adapter, or the default one with
     /// `VICTORY_TILES_TEST_CARD=1`; `None` without one, without tiled
     /// resources of tier 2, or on the card without the debug layer.
-    fn new() -> Option<Rig> {
+    pub(super) fn new() -> Option<Rig> {
         // SAFETY: plain object creation on a device of our own.
         unsafe {
             let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
@@ -15,7 +15,9 @@ impl Rig {
             let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
             layer.iter().for_each(|l| l.EnableDebugLayer());
             if card && !layered {
-                eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
+                eprintln!(
+                    "no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it"
+                );
                 return None;
             }
             let mut device: Option<ID3D12Device> = None;
@@ -37,9 +39,17 @@ impl Rig {
                 .ok()?;
             eprintln!(
                 "levels on demand, {}: tiled resources tier {}, debug layer {}",
-                if card { "ON THE CARD" } else { "on the software adapter" },
+                if card {
+                    "ON THE CARD"
+                } else {
+                    "on the software adapter"
+                },
                 options.TiledResourcesTier.0,
-                if messages.is_some() { "on" } else { "not installed" }
+                if messages.is_some() {
+                    "on"
+                } else {
+                    "not installed"
+                }
             );
             if options.TiledResourcesTier.0 < 2 {
                 return None;
@@ -50,8 +60,9 @@ impl Rig {
                     ..Default::default()
                 })
                 .ok()?;
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?;
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                 .ok()?;
@@ -74,7 +85,7 @@ impl Rig {
 
     /// Prints what the debug layer said since the last call; the first
     /// error among it (as `host.rs` `log_messages` reads them).
-    fn said(&self) -> Option<String> {
+    pub(super) fn said(&self) -> Option<String> {
         let queue = self.messages.as_ref()?;
         let mut first_error = None;
         // SAFETY: each message is read into a buffer of the size the
@@ -92,7 +103,10 @@ impl Rig {
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
-                    eprintln!("D3D12 says (severity {}, id {}): {text}", m.Severity.0, m.ID.0);
+                    eprintln!(
+                        "D3D12 says (severity {}, id {}): {text}",
+                        m.Severity.0, m.ID.0
+                    );
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -105,17 +119,26 @@ impl Rig {
 
     /// Stops the test, naming the step, if the device is lost or the
     /// debug layer reported an error: nothing more is sent after it.
-    fn check(&self, what: &str) {
+    pub(super) fn check(&self, what: &str) {
         let error = self.said();
         // SAFETY: a plain query.
         let removed = unsafe { self.device.GetDeviceRemovedReason() };
-        assert!(removed.is_ok(), "{}, {what}: the device is lost: {removed:?}", self.step);
-        assert!(error.is_none(), "{}, {what}: the debug layer reports an error: {}", self.step, error.unwrap_or_default());
+        assert!(
+            removed.is_ok(),
+            "{}, {what}: the device is lost: {removed:?}",
+            self.step
+        );
+        assert!(
+            error.is_none(),
+            "{}, {what}: the debug layer reports an error: {}",
+            self.step,
+            error.unwrap_or_default()
+        );
     }
 
     /// Gives tiles as a submission would, and stops if the mapping
     /// call was refused.
-    fn give(&self, tiled: &Tiled, texture: &ID3D12Resource, levels: u32) {
+    pub(super) fn give(&self, tiled: &Tiled, texture: &ID3D12Resource, levels: u32) {
         tiled.give_on(&self.queue, &self.device, texture, levels, levels);
         self.check("tiles given");
     }
@@ -123,7 +146,7 @@ impl Rig {
     /// Records with `record`, runs the list behind what is already on
     /// the queue (tile mappings among it), waits for the card and
     /// opens the list again.
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    pub(super) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
         record(&self.list);
         self.submitted += 1;
         // SAFETY: our list, queue and fence; the allocator is reset
@@ -133,7 +156,9 @@ impl Rig {
             let run: ID3D12CommandList = self.list.cast().unwrap();
             self.queue.ExecuteCommandLists(&[Some(run)]);
             self.queue.Signal(&self.fence, self.submitted).unwrap();
-            self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
+            self.fence
+                .SetEventOnCompletion(self.submitted, self.event)
+                .unwrap();
             // Never without end: a step is a few copies of a few
             // megabytes. On the card the limit stays under Windows' own
             // two seconds; the software adapter, which compiles its
@@ -151,7 +176,13 @@ impl Rig {
         }
     }
 
-    fn buffer(&self, kind: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES, bytes: u64) -> ID3D12Resource {
+    pub(super) fn buffer(
+        &self,
+        kind: D3D12_HEAP_TYPE,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+        bytes: u64,
+    ) -> ID3D12Resource {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: kind,
             ..Default::default()
@@ -162,7 +193,10 @@ impl Rig {
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: flags,
             ..Default::default()
@@ -180,7 +214,12 @@ impl Rig {
     /// A square texture description of `side` texels and `levels`
     /// levels; `reserved`: in the layout a texture without memory of
     /// its own must have.
-    fn desc(format: DXGI_FORMAT, side: u32, levels: u16, reserved: bool) -> D3D12_RESOURCE_DESC {
+    pub(super) fn desc(
+        format: DXGI_FORMAT,
+        side: u32,
+        levels: u16,
+        reserved: bool,
+    ) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(side),
@@ -188,30 +227,42 @@ impl Rig {
             DepthOrArraySize: 1,
             MipLevels: levels,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: if reserved { D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: if reserved {
+                D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+            } else {
+                D3D12_TEXTURE_LAYOUT_UNKNOWN
+            },
             ..Default::default()
         }
     }
 
     /// A texture without memory, in the state copies into it need, and
     /// how the card cuts it.
-    fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, Tiled) {
+    pub(super) fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, Tiled) {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation; a texture that is no target has no clear value.
         let asked = unsafe {
-            self.device
-                .CreateReservedResource(desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+            self.device.CreateReservedResource(
+                desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut made,
+            )
         };
         // The layer's reason first, if it refused.
         self.check("a texture without memory made");
         asked.expect("a reserved texture");
         let texture = made.expect("a reserved texture");
-        let tiled = Tiled::make(&self.device, &texture, u32::from(desc.MipLevels)).expect("the card says how it cuts the texture");
+        let tiled = Tiled::make(&self.device, &texture, u32::from(desc.MipLevels))
+            .expect("the card says how it cuts the texture");
         (texture, tiled)
     }
 
-    fn footprints(&self, desc: &D3D12_RESOURCE_DESC) -> Laid {
+    pub(super) fn footprints(&self, desc: &D3D12_RESOURCE_DESC) -> Laid {
         let levels = usize::from(desc.MipLevels);
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels];
         let mut rows = vec![0u32; levels];
@@ -240,16 +291,22 @@ impl Rig {
 
     /// An upload buffer of `total` bytes in which the bytes of each
     /// level are `byte(level)`.
-    fn filled(&self, layout: &Laid, byte: impl Fn(usize) -> u8) -> ID3D12Resource {
+    pub(super) fn filled(&self, layout: &Laid, byte: impl Fn(usize) -> u8) -> ID3D12Resource {
         let (footprints, rows) = (&layout.footprints, &layout.rows);
-        let upload = self.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, layout.total);
+        let upload = self.buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            layout.total,
+        );
         // SAFETY: the buffer is `total` bytes; each level's rows lie inside it.
         unsafe {
             let mut data = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut data)).unwrap();
             for (level, f) in footprints.iter().enumerate() {
                 let len = rows[level] as usize * f.Footprint.RowPitch as usize;
-                std::slice::from_raw_parts_mut(data.cast::<u8>().add(f.Offset as usize), len).fill(byte(level));
+                std::slice::from_raw_parts_mut(data.cast::<u8>().add(f.Offset as usize), len)
+                    .fill(byte(level));
             }
             upload.Unmap(0, None);
         }
@@ -260,27 +317,54 @@ impl Rig {
     /// back, and gives for each level the first sixteen bytes read of
     /// its first row and of the row and column half way (another tile
     /// of a level of several).
-    fn round_trip(
+    pub(super) fn round_trip(
         &mut self,
         texture: &ID3D12Resource,
         layout: &Laid,
         upload: Option<&ID3D12Resource>,
     ) -> Vec<[Vec<u8>; 2]> {
         let (footprints, rows) = (&layout.footprints, &layout.rows);
-        let back = self.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, layout.total);
+        let back = self.buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            layout.total,
+        );
         self.run(|list| {
             // SAFETY: an open list; the texture and buffers outlive the run.
             unsafe {
                 if let Some(upload) = upload {
                     for (level, f) in footprints.iter().enumerate() {
-                        list.CopyTextureRegion(&sub(texture, level as u32), 0, 0, 0, &placed(upload, *f), None);
+                        list.CopyTextureRegion(
+                            &sub(texture, level as u32),
+                            0,
+                            0,
+                            0,
+                            &placed(upload, *f),
+                            None,
+                        );
                     }
                 }
-                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.ResourceBarrier(&[transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
                 for (level, f) in footprints.iter().enumerate() {
-                    list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(texture, level as u32), None);
+                    list.CopyTextureRegion(
+                        &placed(&back, *f),
+                        0,
+                        0,
+                        0,
+                        &sub(texture, level as u32),
+                        None,
+                    );
                 }
-                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.ResourceBarrier(&[transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
             }
         });
         let mut read = Vec::new();
@@ -291,7 +375,10 @@ impl Rig {
             for (level, f) in footprints.iter().enumerate() {
                 let pitch = f.Footprint.RowPitch as usize;
                 let len = rows[level] as usize * pitch;
-                let bytes = std::slice::from_raw_parts(data.cast::<u8>().cast_const().add(f.Offset as usize), len);
+                let bytes = std::slice::from_raw_parts(
+                    data.cast::<u8>().cast_const().add(f.Offset as usize),
+                    len,
+                );
                 // The bytes of a row that are the level's own (its
                 // blocks or texels; the rest of the pitch is padding).
                 let own = layout.wide[level] as usize;

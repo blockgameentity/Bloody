@@ -7,7 +7,12 @@ use super::*;
 fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
     // SAFETY: a fresh write-watched allocation, freed at the end.
     let p = unsafe {
-        VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        VirtualAlloc(
+            std::ptr::null(),
+            4 * PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
     } as usize;
     assert_ne!(p, 0);
     // One range: `ask_ahead` leaves it.
@@ -19,7 +24,10 @@ fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
     ask_rest(&ranges);
     let last = journal().written.get(&(p / PAGE + 1)).copied();
     ask_once_end();
-    assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+    assert!(
+        last.is_some_and(|last| last > copied),
+        "{last:?} is not after {copied}"
+    );
     // SAFETY: our allocation.
     unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
 }
@@ -33,7 +41,12 @@ fn an_asking_begun_first_is_made_and_more_is_asked_for() {
     let fresh = || {
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
-            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
         } as usize;
         assert_ne!(p, 0);
         p
@@ -42,11 +55,20 @@ fn an_asking_begun_first_is_made_and_more_is_asked_for() {
     // SAFETY: committed pages of ours.
     unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
     ask_first(vec![(p, p + 4 * PAGE)]).wait();
-    assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+    assert!(
+        journal().written.contains_key(&(p / PAGE + 1)),
+        "the first asking did not note the page written"
+    );
     // SAFETY: committed pages of ours.
     unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
-    assert!(ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
-    assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+    assert!(
+        ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]),
+        "a range nobody held was not asked about"
+    );
+    assert!(
+        journal().written.contains_key(&(q / PAGE + 2)),
+        "the asking for more did not note the page written"
+    );
     ask_once_end();
     // An empty asking is waited for like any other.
     ask_first(Vec::new()).wait();
@@ -108,8 +130,8 @@ fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
 fn writes_in_partly_committed_view_blocks_are_reported() {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-        SEC_RESERVE, UnmapViewOfFile,
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, SEC_RESERVE,
+        UnmapViewOfFile,
     };
 
     const SIZE: usize = 3 * BLOCK;
@@ -169,8 +191,7 @@ fn writes_in_partly_committed_view_blocks_are_reported() {
 fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
-        MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
-        VirtualAlloc2,
+        MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a fresh placeholder of three blocks and a pagefile
@@ -230,7 +251,11 @@ fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
     // The range begins in the placeholder, its middle block is a view.
     assert!(is_view(p, p + 3 * BLOCK));
     assert_eq!(guard(p, p + 3 * BLOCK), Some(all));
-    assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()), "nothing written since");
+    assert_eq!(
+        guard(p, p + 3 * BLOCK),
+        Some(Vec::new()),
+        "nothing written since"
+    );
     // SAFETY: inside the mapped middle block.
     unsafe { ((p + BLOCK + 8) as *mut u8).write_volatile(1) };
     assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(1).collect()));
@@ -260,8 +285,7 @@ fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
 fn unmapped_blocks_are_reported_once_until_mapped() {
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
-        MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
-        VirtualAlloc2,
+        MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a fresh placeholder of three blocks and a pagefile

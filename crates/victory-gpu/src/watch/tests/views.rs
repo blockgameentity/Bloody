@@ -1,17 +1,24 @@
-use super::*;
 use super::super::test_books::{IN_BOOKS, books};
+use super::*;
 
 /// The title wrote the pages of a guarded texture through another view
 /// of them: the fault at that view is the guard's to see, and the
 /// guarded view's next check reports the pages written.
 #[test]
-fn a_write_through_another_view_is_reported_at_the_guarded_one() {
+pub(super) fn a_write_through_another_view_is_reported_at_the_guarded_one() {
     const SIZE: usize = 2 * BLOCK;
     let (section, guarded, other) = two_views(SIZE);
     let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
     // The first check takes it in (and every view of its pages).
-    assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
-    assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(vec![pages(0), pages(1)])
+    );
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(Vec::new()),
+        "nothing written yet"
+    );
     // Writing through the other view faults into the handler, which
     // opens that view and the guarded one: the next check sees it.
     // SAFETY: the second view, read-write once the handler has opened it.
@@ -28,11 +35,21 @@ fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
     const SIZE: usize = 2 * BLOCK;
     let (section, guarded, other) = two_views(SIZE);
     let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
-    assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
-    assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(vec![pages(0), pages(1)])
+    );
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(Vec::new()),
+        "nothing written yet"
+    );
     title_memory_remapped(other, SIZE);
     crate::inplace::title_memory_view(other, SIZE, section, 0);
-    assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(vec![pages(0), pages(1)])
+    );
     assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
     drop_views(section, &[guarded, other], SIZE);
 }
@@ -46,8 +63,9 @@ fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
 #[test]
 fn a_view_in_the_books_alone_is_guarded_there() {
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-        MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile,
+        VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const SIZE: usize = 2 * BLOCK;
@@ -65,7 +83,14 @@ fn a_view_in_the_books_alone_is_guarded_there() {
             0,
         ) as usize;
         assert_ne!(soft, 0);
-        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+        let section = CreateFileMappingW(
+            -1isize as _,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            SIZE as u32,
+            std::ptr::null(),
+        );
         assert!(!section.is_null());
         let real = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
         assert_ne!(real, 0);
@@ -85,7 +110,14 @@ fn a_view_in_the_books_alone_is_guarded_there() {
     // asked to protect the placeholder (which it refuses).
     assert_eq!(guard(soft, soft + SIZE), Some(blocks(soft)));
     assert_eq!(guard(soft, soft + SIZE), none);
-    assert!(guards().absent.range(soft / BLOCK..soft / BLOCK + 2).next().is_none(), "there, as far as the title goes");
+    assert!(
+        guards()
+            .absent
+            .range(soft / BLOCK..soft / BLOCK + 2)
+            .next()
+            .is_none(),
+        "there, as far as the title goes"
+    );
     // The view of the host's comes clean beside it.
     assert_eq!(guard(real, real + SIZE), Some(blocks(real)));
     assert_eq!(guard(real, real + SIZE), none);
@@ -109,7 +141,17 @@ fn a_view_in_the_books_alone_is_guarded_there() {
     // tells. Both views count as written, whatever was written.
     // SAFETY: the placeholder takes a view of the section.
     let view = unsafe {
-        MapViewOfFile3(section, GetCurrentProcess(), soft as *const _, 0, SIZE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0)
+        MapViewOfFile3(
+            section,
+            GetCurrentProcess(),
+            soft as *const _,
+            0,
+            SIZE,
+            MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     assert_eq!(view.Value as usize, soft);
     IN_BOOKS.lock().retain(|view| view.0 != soft);
@@ -130,7 +172,11 @@ fn a_view_in_the_books_alone_is_guarded_there() {
     for at in [soft, real] {
         title_memory_remapped(at, SIZE);
         // SAFETY: our views.
-        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut _,
+            })
+        };
     }
     // SAFETY: the section's last reference.
     unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
@@ -143,14 +189,24 @@ fn a_write_told_at_one_view_is_reported_at_the_others() {
     const SIZE: usize = 2 * BLOCK;
     let (section, guarded, other) = two_views(SIZE);
     let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
-    assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
-    assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(vec![pages(0), pages(1)])
+    );
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(Vec::new()),
+        "nothing written yet"
+    );
     writing(other + BLOCK, BLOCK);
     assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
     assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
     // Half a page and the next: both blocks, not just the first's.
     writing(other + BLOCK / 2, BLOCK);
-    assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
+    assert_eq!(
+        guard(guarded, guarded + SIZE),
+        Some(vec![pages(0), pages(1)])
+    );
     drop_views(section, &[guarded, other], SIZE);
 }
 
@@ -161,22 +217,45 @@ fn a_write_told_at_one_view_is_reported_at_the_others() {
 /// view's check must not note the second view clean, or its copy would
 /// keep the bytes from before the write.
 #[test]
-fn a_write_is_reported_at_every_checked_view() {
+pub(super) fn a_write_is_reported_at_every_checked_view() {
     const SIZE: usize = 2 * BLOCK;
     let (section, one, two) = two_views(SIZE);
     let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
-    assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 0), pages(one, 1)]));
-    assert_eq!(guard(two, two + SIZE), Some(vec![pages(two, 0), pages(two, 1)]), "the second view's first check");
-    assert_eq!(guard(one, one + SIZE), Some(Vec::new()), "nothing written yet");
-    assert_eq!(guard(two, two + SIZE), Some(Vec::new()), "nothing written yet");
+    assert_eq!(
+        guard(one, one + SIZE),
+        Some(vec![pages(one, 0), pages(one, 1)])
+    );
+    assert_eq!(
+        guard(two, two + SIZE),
+        Some(vec![pages(two, 0), pages(two, 1)]),
+        "the second view's first check"
+    );
+    assert_eq!(
+        guard(one, one + SIZE),
+        Some(Vec::new()),
+        "nothing written yet"
+    );
+    assert_eq!(
+        guard(two, two + SIZE),
+        Some(Vec::new()),
+        "nothing written yet"
+    );
     // SAFETY: the second view, read-write once the handler has opened it.
     unsafe { ((two + BLOCK + 8) as *mut u8).write(1) };
     assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 1)]));
-    assert_eq!(guard(two, two + SIZE), Some(vec![pages(two, 1)]), "written through this view, checked second");
+    assert_eq!(
+        guard(two, two + SIZE),
+        Some(vec![pages(two, 1)]),
+        "written through this view, checked second"
+    );
     // SAFETY: the first view, as above.
     unsafe { ((one + 8) as *mut u8).write(1) };
     assert_eq!(guard(two, two + SIZE), Some(vec![pages(two, 0)]));
-    assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 0)]), "written through this view, checked second");
+    assert_eq!(
+        guard(one, one + SIZE),
+        Some(vec![pages(one, 0)]),
+        "written through this view, checked second"
+    );
     assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
     assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
     drop_views(section, &[one, two], SIZE);
@@ -185,7 +264,7 @@ fn a_write_is_reported_at_every_checked_view() {
 /// A write opens the view it goes through and no other: the others stay
 /// read-only, are told as written, and take writes of their own.
 #[test]
-fn a_write_opens_the_view_it_goes_through() {
+pub(super) fn a_write_opens_the_view_it_goes_through() {
     let (section, one, two) = two_views(BLOCK);
     let page = |view: usize| view / PAGE;
     for view in [one, two] {
@@ -200,7 +279,11 @@ fn a_write_opens_the_view_it_goes_through() {
     assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
     // Written at the view that was left as it was, after the other.
     unsafe { ((two + 8) as *mut u8).write(1) };
-    assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "not clean, though never opened");
+    assert_eq!(
+        guard(one, one + BLOCK),
+        Some(vec![page(one)]),
+        "not clean, though never opened"
+    );
     assert!(!writable(two) && !writable(one));
     assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
     assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
@@ -216,20 +299,30 @@ fn a_write_opens_the_view_it_goes_through() {
 /// A block the title has just written is not made read-only, and is told
 /// as written at each asking, at every view of it, until it has rested.
 #[test]
-fn a_block_just_written_rests() {
+pub(super) fn a_block_just_written_rests() {
     let (section, one, two) = two_views(BLOCK);
     let page = one / PAGE;
-    let rests = |rests: bool| REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }));
+    let rests = |rests: bool| {
+        REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }))
+    };
     assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
     assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
     rests(true);
-    assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "nothing written: as it was");
+    assert_eq!(
+        guard(one, one + BLOCK),
+        Some(Vec::new()),
+        "nothing written: as it was"
+    );
     // SAFETY (all): a view, opened by the handler.
     unsafe { ((two + 8) as *mut u8).write(1) };
     for _ in 0..3 {
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
         assert!(writable(two), "no fault for the next write");
-        assert!(writes(two, two + BLOCK, true).is_some() && !published(two, two + BLOCK) && !published(one, one + BLOCK));
+        assert!(
+            writes(two, two + BLOCK, true).is_some()
+                && !published(two, two + BLOCK)
+                && !published(one, one + BLOCK)
+        );
         unsafe { ((two + 8) as *mut u8).write(1) };
     }
     rests(false);
@@ -264,8 +357,15 @@ fn a_block_written_again_and_again_rests_longer() {
     unsafe { ((two + 8) as *mut u8).write(2) };
     for _ in 0..3 {
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
-        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "the other view is not clean while it rests");
-        assert!(writable(two) && !writable(one), "no fault for the next write");
+        assert_eq!(
+            guard(one, one + BLOCK),
+            Some(vec![page(one)]),
+            "the other view is not clean while it rests"
+        );
+        assert!(
+            writable(two) && !writable(one),
+            "no fault for the next write"
+        );
         unsafe { ((two + 8) as *mut u8).write(3) };
     }
     std::thread::sleep(KEEP + std::time::Duration::from_millis(50));

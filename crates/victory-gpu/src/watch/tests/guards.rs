@@ -101,7 +101,9 @@ fn kernel_reads_into_guarded_blocks_after_opening() {
 #[test]
 fn a_refresh_leaves_open_what_the_kernel_is_writing() {
     use std::io::{Read, Seek, Write};
-    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+    };
     // SAFETY: a pagefile section of two blocks, mapped read-write.
     let view = unsafe {
         let section = CreateFileMappingW(
@@ -191,11 +193,19 @@ fn what_is_left_alone_is_no_known_hole() {
 /// begun to unmap: no note of it stays behind.
 #[test]
 fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
-    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+    };
     // SAFETY: a pagefile section of a block, mapped read-write.
     let view = unsafe {
-        let section =
-            CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+        let section = CreateFileMappingW(
+            -1isize as _,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            BLOCK as u32,
+            std::ptr::null(),
+        );
         assert!(!section.is_null());
         MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK)
     };
@@ -221,15 +231,21 @@ fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
 #[test]
 fn other_memory_at_a_guarded_address_keeps_its_protection() {
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_EXECUTE_READ,
-        PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
+        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let p = placeholder(3);
     // SAFETY: a section's block in place of the first placeholder.
     let view = unsafe {
-        let section =
-            CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+        let section = CreateFileMappingW(
+            -1isize as _,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            BLOCK as u32,
+            std::ptr::null(),
+        );
         assert!(!section.is_null());
         MapViewOfFile3(
             section,
@@ -249,7 +265,10 @@ fn other_memory_at_a_guarded_address_keeps_its_protection() {
     // Not told of what comes: the view goes, code is there; and private
     // memory in the holes.
     // SAFETY: our view.
-    assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) }, 0);
+    assert_ne!(
+        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) },
+        0
+    );
     private_at(p, PAGE_EXECUTE_READ);
     private_at(p + BLOCK, PAGE_READWRITE);
     private_at(p + 2 * BLOCK, PAGE_EXECUTE_READWRITE);
@@ -263,10 +282,17 @@ fn other_memory_at_a_guarded_address_keeps_its_protection() {
     let holes = [p / PAGE + 1, p / PAGE + 2];
     for _ in 0..2 {
         let written = guard(p, p + 3 * BLOCK).expect("as a view");
-        assert!(holes.iter().all(|page| written.contains(page)), "copied every time");
+        assert!(
+            holes.iter().all(|page| written.contains(page)),
+            "copied every time"
+        );
         as_made();
         let g = guards();
-        assert!(holes.iter().all(|&block| !g.held.contains(block) && !g.absent.contains(block)));
+        assert!(
+            holes
+                .iter()
+                .all(|&block| !g.held.contains(block) && !g.absent.contains(block))
+        );
     }
     writing(p, BLOCK);
     as_made();

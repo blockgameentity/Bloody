@@ -13,7 +13,11 @@ fn a_view_being_split_leaves_its_pages_unguarded_elsewhere() {
     title_memory_splitting(two, SIZE);
     title_memory_unmapping(two, SIZE);
     for _ in 0..2 {
-        assert_eq!(guard(one, one + SIZE), Some(pages.clone()), "written through the part that stays");
+        assert_eq!(
+            guard(one, one + SIZE),
+            Some(pages.clone()),
+            "written through the part that stays"
+        );
     }
     // The first and last page stay mapped.
     for k in [0, 2] {
@@ -101,7 +105,11 @@ fn a_fault_that_takes_no_lock_is_settled_by_the_next_holder() {
         // test's thread.
         let g = guards();
         assert!(!unsettled(block(one), block(one) + 1) && !unsettled(block(two), block(two) + 1));
-        assert!(!g.protected.contains(block(two)) && !g.clean.contains(block(two)) && !g.clean.contains(block(one)));
+        assert!(
+            !g.protected.contains(block(two))
+                && !g.clean.contains(block(two))
+                && !g.clean.contains(block(one))
+        );
         assert!(g.protected.contains(block(one)) && !PROTECTED.any(block(two), block(two) + 1));
     }
     assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -145,7 +153,13 @@ fn a_late_fault_leaves_the_guard_taken_since() {
     PUBLISHED.clear(block(two));
     {
         let mut opened = OPENED.lock();
-        opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
+        opened.push(Opened {
+            block: block(two),
+            at: std::time::Instant::now(),
+            others: vec![block(one)],
+            hot: None,
+            took: false,
+        });
         TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
     }
     assert!(unsettled(block(one), block(one) + 1));
@@ -157,12 +171,17 @@ fn a_late_fault_leaves_the_guard_taken_since() {
         let g = guards();
         assert!(g.protected.contains(block(two)) && g.clean.contains(block(two)));
         assert!(g.protected.contains(block(one)) && g.clean.contains(block(one)));
-        assert!(PROTECTED.any(block(two), block(two) + 1) && PROTECTED.any(block(one), block(one) + 1));
+        assert!(
+            PROTECTED.any(block(two), block(two) + 1) && PROTECTED.any(block(one), block(one) + 1)
+        );
         assert!(!TOLD.any(block(one), block(one) + 1));
         assert!(!unsettled(block(one), block(one) + 1));
         assert!(!OPENING.any(block(two), block(two) + 1) && !unsettled(block(two), block(two) + 1));
     }
-    assert!(!writable(one) && !writable(two), "the guard taken since is still there");
+    assert!(
+        !writable(one) && !writable(two),
+        "the guard taken since is still there"
+    );
 
     // The block is still ours: a genuine fault opens it, and the next
     // asking reports it once and then nothing.
@@ -205,15 +224,31 @@ fn an_unsettled_block_is_told_and_left_alone() {
         assert!(writes(two, two + BLOCK, true).is_some() && !published(two, two + BLOCK));
         assert!(!writable(two) && !writable(one), "nothing changed");
     }
-    assert!(!protect_alias(&mut guards(), block(two)), "being opened: no guard for another view");
+    assert!(
+        !protect_alias(&mut guards(), block(two)),
+        "being opened: no guard for another view"
+    );
     // The rest of the fault: the view is writable, and the next holder of
     // the lock settles it.
     let mut old = 0;
     // SAFETY: a block we made read-only.
-    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualProtect(
+            two as *const _,
+            BLOCK,
+            PAGE_READWRITE,
+            &mut old,
+        )
+    };
     {
         let mut opened = OPENED.lock();
-        opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: true });
+        opened.push(Opened {
+            block: block(two),
+            at: std::time::Instant::now(),
+            others: vec![block(one)],
+            hot: None,
+            took: true,
+        });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
     assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -245,7 +280,10 @@ fn faults_at_once_on_one_block_all_go_on() {
                     barrier.wait();
                     let view = if (round + t) % 3 == 0 { two } else { one };
                     // SAFETY: a word of a view, this thread's own.
-                    unsafe { ((view + round % 2 * BLOCK + t * 8) as *mut u64).write_volatile(round as u64) };
+                    unsafe {
+                        ((view + round % 2 * BLOCK + t * 8) as *mut u64)
+                            .write_volatile(round as u64)
+                    };
                     barrier.wait();
                 }
             });
@@ -257,11 +295,17 @@ fn faults_at_once_on_one_block_all_go_on() {
             let k = round % 2;
             for (v, view) in [one, two].into_iter().enumerate() {
                 let (now, written) = writes(view, view + 2 * BLOCK, true).expect("a view");
-                let number = written.iter().find(|w| w.0 == view / PAGE + k).map_or(0, |w| w.1);
+                let number = written
+                    .iter()
+                    .find(|w| w.0 == view / PAGE + k)
+                    .map_or(0, |w| w.1);
                 // (Not asserted here: the writers would wait at the
                 // barrier for good.)
                 if number <= last[v][k] && missed.is_none() {
-                    missed = Some(format!("round {round}, view {v}: {number} is not after {}", last[v][k]));
+                    missed = Some(format!(
+                        "round {round}, view {v}: {number} is not after {}",
+                        last[v][k]
+                    ));
                 }
                 last[v] = [now; 2];
             }
