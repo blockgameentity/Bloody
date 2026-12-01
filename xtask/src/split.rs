@@ -1,0 +1,193 @@
+//! The line cap (AGENTS.md): find the `.rs` files over it, and cut a file's
+//! top-level items out one at a time until it is under.
+//!
+//! A *block* is a top-level item: the `#[attr]`/doc-comment run in front of it
+//! and the item itself, found by brace depth from a column-0 keyword. `cut`
+//! moves one block to `<file>_part<N>.rs` and leaves `mod <part>;` where it
+//! was, which is the mechanical half of a split -- the new module still needs
+//! its own `use` lines, and that is a human's one-line edit.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::Subcommand;
+use walkdir::WalkDir;
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Every `.rs` file over the cap, largest first.
+    List {
+        /// The cap in lines (a `.rs` file's is 400; the gate's is 600).
+        #[arg(long, default_value_t = 400)]
+        cap: usize,
+        /// Where to look.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// The top-level items of one file, with their line spans.
+    Plan { file: PathBuf },
+    /// Move block `block` of `file` to its own module.
+    Cut {
+        file: PathBuf,
+        /// The block's index, as `plan` printed it.
+        block: usize,
+    },
+}
+
+const KEYWORDS: [&str; 14] = [
+    "fn", "struct", "enum", "impl", "mod", "const", "static", "use", "type", "trait", "union",
+    "macro_rules", "extern", "pub",
+];
+
+/// Whether `line` starts a top-level item: optionally `pub`, then a keyword.
+fn starts_item(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = after.trim_start();
+        // `pub(crate)`, `pub(super)`, `pub(in path)`.
+        if let Some(after) = rest.strip_prefix('(')
+            && let Some(close) = after.find(')')
+        {
+            rest = after[close + 1..].trim_start();
+        }
+    }
+    for word in ["async", "unsafe", "default"] {
+        if let Some(after) = rest.strip_prefix(word)
+            && after.starts_with(char::is_whitespace)
+        {
+            rest = after.trim_start();
+        }
+    }
+    if let Some(after) = rest.strip_prefix("extern")
+        && let Some(open) = after.find('"')
+        && let Some(close) = after[open + 1..].find('"')
+    {
+        rest = after[open + close + 2..].trim_start();
+    }
+    KEYWORDS
+        .iter()
+        .any(|k| rest == *k || rest.starts_with(&format!("{k} ")) || rest.starts_with(&format!("{k}(")))
+}
+
+/// Whether `line` decorates the item after it.
+fn is_attribute(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("#[") || t.starts_with("///") || t.starts_with("//!") || t.starts_with("/**")
+}
+
+/// `(start, end, header)` per top-level item, 1-based and inclusive.
+fn blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !(is_attribute(lines[i]) || starts_item(lines[i])) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0i32;
+        let mut seen = false;
+        let mut j = i;
+        loop {
+            if j >= lines.len() {
+                j = lines.len().saturating_sub(1);
+                break;
+            }
+            for ch in lines[j].chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        seen = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if seen && depth <= 0 {
+                break;
+            }
+            if !seen && lines[j].trim_end().ends_with(';') {
+                break;
+            }
+            j += 1;
+        }
+        let header = lines[start..=j]
+            .iter()
+            .find(|l| starts_item(l))
+            .map(|l| l.trim().chars().take(90).collect())
+            .unwrap_or_default();
+        out.push((start + 1, j + 1, header));
+        i = j + 1;
+    }
+    out
+}
+
+fn run_list(cap: usize, root: &Path) -> Result<()> {
+    let mut rows: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        if path.components().any(|c| {
+            let s = c.as_os_str();
+            s == ".git" || s == "target" || s == "node_modules"
+        }) {
+            continue;
+        }
+        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let n = text.lines().count();
+        if n > cap {
+            rows.push((n, path.to_path_buf()));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    for (n, path) in &rows {
+        println!("{n:7}  {}", path.display());
+    }
+    println!("{} file(s) over {cap}", rows.len());
+    Ok(())
+}
+
+fn run_plan(file: &Path) -> Result<()> {
+    let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, (s, e, header)) in blocks(&lines).iter().enumerate() {
+        println!("{i:5}  {s:6}..{e:<6} {:6}  {header}", e - s + 1);
+    }
+    Ok(())
+}
+
+fn run_cut(file: &Path, k: usize) -> Result<()> {
+    let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let found = blocks(&lines);
+    let Some(&(s, e, ref header)) = found.get(k) else {
+        anyhow::bail!("{file:?} has {} block(s); no {k}", found.len());
+    };
+    let stem = file.with_extension("");
+    let part = PathBuf::from(format!("{}_part{k}.rs", stem.display()));
+    let mut body = lines[s - 1..e].join("\n");
+    body.push('\n');
+    fs::write(&part, body).with_context(|| format!("writing {}", part.display()))?;
+    let name = part.file_stem().and_then(|n| n.to_str()).context("a name")?;
+    let mut rest: Vec<&str> = lines[..s - 1].to_vec();
+    let declaration = format!("mod {name};");
+    rest.push(&declaration);
+    rest.push("");
+    rest.extend_from_slice(&lines[e..]);
+    let mut out = rest.join("\n");
+    out.push('\n');
+    fs::write(file, out).with_context(|| format!("writing {}", file.display()))?;
+    println!("moved {} line(s) to {}: {header}", e - s + 1, part.display());
+    Ok(())
+}
+
+pub fn run(action: Action) -> Result<()> {
+    match action {
+        Action::List { cap, root } => run_list(cap, &root),
+        Action::Plan { file } => run_plan(&file),
+        Action::Cut { file, block } => run_cut(&file, block),
+    }
+}

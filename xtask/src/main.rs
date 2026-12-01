@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod keys;
+mod split;
 mod policy;
 
 use std::path::{Path, PathBuf};
@@ -59,6 +60,12 @@ enum Cmd {
     Keys {
         #[command(subcommand)]
         action: keys::Action,
+    },
+    /// The line cap: which `.rs` files are over it, one file's top-level
+    /// items, and moving one of them into its own module.
+    Split {
+        #[command(subcommand)]
+        action: split::Action,
     },
     /// Print the tuning this machine is allowed to use, and the portable
     /// answer for every other machine. Never edits anything: `RUSTFLAGS` for
@@ -170,6 +177,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Keys { action } => keys::run(action),
+        Cmd::Split { action } => split::run(action),
 
         Cmd::Tune => {
             let known = victory_core::tune::cpu();
