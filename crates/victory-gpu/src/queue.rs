@@ -760,10 +760,17 @@ fn submit_to_vulkan(count: u32, lists: *const This) {
             }
         }
         Err(e) => {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(%e, "the frame's Vulkan submission failed");
-            }
+            // What the card was asked to run when it went away is the only
+            // thing that says which command did it: the error names the call,
+            // not the work, and the counts are what a reader needs to find the
+            // kernel that faulted (`draw`/`dispatch` and their sizes).
+            let commands: usize = streams.iter().map(|s| s.len()).sum();
+            tracing::warn!(
+                %e,
+                lists = count,
+                commands,
+                "the frame's Vulkan submission failed"
+            );
         }
     }
 }

@@ -87,6 +87,8 @@ struct Offered {
     /// The four descriptor-indexing rules the console's heaps need, all
     /// offered.
     descriptor_indexing: bool,
+    /// `timelineSemaphore`: what every fence this backend makes needs.
+    timeline_semaphore: bool,
 }
 
 fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
@@ -113,6 +115,7 @@ fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) ->
         robustness2: robust.null_descriptor == vk::TRUE
             && robust.robust_buffer_access2 == vk::TRUE,
         // The indexing rules the console's heaps need, all of them.
+        timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
@@ -487,6 +490,15 @@ fn open(
     // optional: a device without them cannot run the world and is refused
     // below rather than degraded.
     let mut indexing = vk::PhysicalDeviceVulkan12Features::default();
+    // `timelineSemaphore` is not a nicety here: `crate::sync::Timeline` is
+    // what every `ID3D12Fence` becomes, and creating a timeline semaphore on
+    // a device that did not enable the feature is `VUID-...-03252` -- the
+    // driver may fault, and this machine's does (the device is lost on the
+    // first submission that names it). Validation reported it, so it is
+    // enabled whenever the adapter offers it.
+    if offered.timeline_semaphore {
+        indexing = indexing.timeline_semaphore(true);
+    }
     if offered.descriptor_indexing {
         indexing = indexing
             .runtime_descriptor_array(true)

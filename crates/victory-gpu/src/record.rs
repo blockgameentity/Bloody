@@ -179,14 +179,26 @@ impl Recorder {
     }
 
     /// The fence value the GPU has reached: `GetCompletedValue`.
+    ///
+    /// A lost device has no counter to read -- the query itself answers
+    /// `ERROR_DEVICE_LOST` -- and a title polling this is asking "may I reuse
+    /// that buffer yet", not "is the card alive". Everything it submitted is
+    /// recorded and never runs, so the honest answer is the last value this
+    /// queue issued: the work is done as far as anything can observe it.
     pub fn completed(&self) -> Result<u64, String> {
+        if self.lost {
+            return Ok(self.next);
+        }
         self.timeline.value()
     }
-
     /// Blocks until the GPU reaches `value`: `SetEventOnCompletion`'s wait.
     pub fn wait(&self, value: u64) -> Result<(), String> {
+        if self.lost || self.next >= value {
+            return Ok(());
+        }
         self.timeline.wait(value)
     }
+
 
     /// Executes `lists` in the order given and answers the fence value the
     /// submission signals.

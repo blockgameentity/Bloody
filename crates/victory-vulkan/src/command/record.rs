@@ -389,6 +389,15 @@ impl CommandBuffer<'_> {
         offset: u32,
         constants: &[u32],
     ) {
+        // A null layout is the same fault as a null pipeline, one call later:
+        // `vkCmdPushConstants` walks the layout's ranges, and the driver reads
+        // through the null handle. It is also the *usual* case once a bind has
+        // been dropped, because the caller that binds a pipeline the device
+        // could not make pushes its constants next.
+        if layout == vk::PipelineLayout::null() {
+            tracing::warn!(stages = ?stages, "push constants for a null layout were dropped");
+            return;
+        }
         if constants.is_empty() {
             return;
         }
@@ -413,6 +422,12 @@ impl CommandBuffer<'_> {
         first_set: u32,
         sets: &[vk::DescriptorSet],
     ) {
+        // As above: a null layout here is a null dereference inside the
+        // driver's validation-free path, and it is how the device is lost.
+        if layout == vk::PipelineLayout::null() {
+            tracing::warn!(?bind_point, "descriptor sets for a null layout were dropped");
+            return;
+        }
         if sets.is_empty() {
             return;
         }
