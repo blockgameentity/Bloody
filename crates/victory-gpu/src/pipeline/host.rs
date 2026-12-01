@@ -502,7 +502,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
             };
-            let dwords = t.host.user_data.len() as u32;
+            let dwords = t.user_data.len() as u32;
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(D3D12_ROOT_PARAMETER1 {
@@ -535,6 +535,9 @@ impl HostPipeline {
                 ),
             ] {
                 for &slot in slots {
+                    // The shader's slot is the width it was translated with;
+                    // the root signature's numbers are `u32`.
+                    let slot = u32::from(slot);
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
@@ -543,8 +546,8 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_MEET
                     } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                        victory_shader::emit::SLOT_STRIDES.contains(&slot)
+                            || victory_shader::emit::SLOT_TABLE_STRIDES.contains(&slot)
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -566,7 +569,7 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
+                        out.push((slot as u8, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -579,7 +582,7 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    out.push((slot, params.len() as u32));
+                    out.push((slot as u8, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -707,17 +710,17 @@ impl HostPipeline {
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                let pixel_spirv = linked_ps.as_ref().map(|pixel| pixel.spirv.as_slice());
+                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_spirv))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
                     .ok()?;
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
                     BytecodeLength: bytes.len(),
                 };
-                ms = bytecode(&linked_ms.dxil);
+                ms = bytecode(&linked_ms.spirv);
                 if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                    ps = bytecode(&shader.spirv);
                 }
             }
             let name = super::library::name(
@@ -766,12 +769,7 @@ impl HostPipeline {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            GS: rect_gs.unwrap_or_default(),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -821,15 +819,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
-            // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
-            host.log_messages();
-            desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
-            made = make(&desc, &name(None));
-        }
+        let made = make(&desc, &name(None));
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
