@@ -32,6 +32,7 @@ pub mod instance;
 pub mod loader;
 pub mod pipeline;
 pub mod present;
+pub mod png;
 pub mod presenter;
 pub mod query;
 pub mod resource;
