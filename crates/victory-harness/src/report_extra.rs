@@ -1,0 +1,436 @@
+//! High-signal single-run report helpers: auto-disassembly of fault frames,
+//! traced call tails from `calls-*.txt`, and startup-noise filtering for stdout.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+use crate::report::{Report, strip_ansi};
+
+/// Reads the last `limit` non-empty lines from `calls-*.txt`, run-length
+/// compressing repeating 1..=4 call poll cycles (e.g. `QPC; Sleep` x400) so
+/// the calls *before* a poll loop stay visible.
+pub fn call_tail(trace_file: Option<&Path>, limit: usize) -> Vec<String> {
+    let Some(path) = trace_file else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut compressed = compress_call_cycles(&raw);
+    if compressed.len() > limit {
+        compressed.drain(..compressed.len() - limit);
+    }
+    compressed
+}
+
+/// Collapses consecutive repeating cycles of period 1..=4 (when repeated >= 3x).
+pub fn compress_call_cycles(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len().min(64));
+    let mut i = 0usize;
+    while i < lines.len() {
+        let mut matched = None;
+        for period in 1..=4usize {
+            if i + period * 3 > lines.len() {
+                continue;
+            }
+            let pat = &lines[i..i + period];
+            let mut reps = 1usize;
+            while i + (reps + 1) * period <= lines.len()
+                && &lines[i + reps * period..i + (reps + 1) * period] == pat
+            {
+                reps += 1;
+            }
+            if reps >= 3 {
+                matched = Some((period, reps));
+                break;
+            }
+        }
+        if let Some((period, reps)) = matched {
+            if period == 1 {
+                out.push(format!("{}  (x{reps})", lines[i]));
+            } else {
+                out.push(format!(
+                    "[{}]  (x{reps})",
+                    lines[i..i + period].join(" ; ")
+                ));
+            }
+            i += period * reps;
+        } else {
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Checks if `bin` is older than the newest `.rs` file in `crates/` or `apps/`.
+pub fn check_stale_binary(bin: &OsString) -> Option<String> {
+    let bin_path = Path::new(bin);
+    let bin_mtime = std::fs::metadata(bin_path).ok()?.modified().ok()?;
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for root in ["crates", "apps"] {
+        scan_newest_rs(Path::new(root), &mut newest);
+    }
+    let (src_mtime, src_path) = newest?;
+    (src_mtime > bin_mtime).then(|| {
+        format!(
+            "warn          {} is older than {} (rebuild or pass --build)",
+            bin_path.display(),
+            src_path.display()
+        )
+    })
+}
+
+fn scan_newest_rs(dir: &Path, newest: &mut Option<(std::time::SystemTime, std::path::PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            scan_newest_rs(&path, newest);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+            && newest.as_ref().is_none_or(|(cur, _)| mtime > *cur)
+        {
+            *newest = Some((mtime, path));
+        }
+    }
+}
+
+/// Extra pattern-based bring-up diagnosis hints from disasm + call tail.
+pub fn extra_diagnosis(report: &Report, disasm: &[String], calls: &[String]) -> Vec<String> {
+    let mut hints = Vec::new();
+    let disasm_joined = disasm.join("\n");
+    if disasm_joined.contains("gs:[0x10]") && disasm_joined.contains("mov byte ptr [r11],0") {
+        hints.push(
+            "hint          __chkstk probed gs:[0x10] (TEB.StackLimit): worker thread likely \
+             inherited title-main's TEB instead of having its own TEB/stack bounds"
+                .to_owned(),
+        );
+    }
+    if report.crashed
+        && calls
+            .iter()
+            .any(|c| c.contains("CreateThread") || c.contains("ResumeThread -> 0x0"))
+        && report
+            .fault_site()
+            .is_some_and(|f| f.contains("0xc0000005") && f.contains("([0, 0])"))
+    {
+        hints.push(
+            "hint          null deref right after CreateThread/ResumeThread -> 0x0: check \
+             CREATE_SUSPENDED init ordering or worker thread setup"
+                .to_owned(),
+        );
+    }
+    hints
+}
+
+/// Symbolizes any `VIctory: in our own code at +0x...` host fault lines using `addr2line`.
+pub fn symbolize_host_faults(command: &[OsString], report: &Report) -> Vec<String> {
+    let Some(bin) = command.first() else {
+        return Vec::new();
+    };
+    let mut offsets = Vec::new();
+    for raw in &report.tail {
+        let clean = strip_ansi(raw);
+        if let Some((_, after)) = clean.split_once("in our own code at +0x") {
+            let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex_len > 0 {
+                let off = format!("0x{}", &after[..hex_len]);
+                if !offsets.contains(&off) {
+                    offsets.push(off);
+                }
+            }
+        }
+    }
+    if offsets.is_empty() || !Path::new(bin).exists() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("addr2line")
+        .arg("-e")
+        .arg(bin)
+        .args(["-f", "-C", "-s"])
+        .args(&offsets)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let mut resolved = Vec::new();
+    for off in offsets {
+        let func = lines.next().unwrap_or("??").trim();
+        let loc = lines.next().unwrap_or("??:?").trim();
+        if func != "??" {
+            resolved.push(format!("host fault    +{off}  {func} ({loc})"));
+        }
+    }
+    resolved
+}
+
+/// Extracts all `VIctory: probe ...` lines from `report.tail`.
+pub fn probe_lines(report: &Report) -> Vec<String> {
+    report
+        .tail
+        .iter()
+        .map(|l| strip_ansi(l))
+        .filter(|l| l.trim().starts_with("VIctory: probe "))
+        .map(|l| l.trim().to_owned())
+        .collect()
+}
+
+/// Runs `<victory> inspect <exe> --disasm <rva1>,<rva2>,<rva3>` for the top
+/// main-image frames in `fault_site`.
+pub fn disasm_fault(command: &[OsString], fault_site: &str) -> Vec<String> {
+    let Some((bin, exe)) = extract_victory_run(command) else {
+        return Vec::new();
+    };
+    let exe_name = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if exe_name.is_empty() {
+        return Vec::new();
+    }
+    let rvas = extract_frame_rvas(fault_site, exe_name, 3);
+    if rvas.is_empty() {
+        return Vec::new();
+    }
+    let spec = rvas
+        .iter()
+        .enumerate()
+        .map(|(i, rva)| {
+            let len = if i == 0 { 64 } else { 48 };
+            format!("{rva}:{len}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new(bin)
+        .arg("inspect")
+        .arg(exe)
+        .arg("--disasm")
+        .arg(&spec)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs `<victory> inspect <exe> --disasm <rva1>,<rva2>` for stalled guest threads.
+pub fn disasm_stall(command: &[OsString], stall_stacks: &[String]) -> Vec<String> {
+    let Some((bin, exe)) = extract_victory_run(command) else {
+        return Vec::new();
+    };
+    let exe_name = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if exe_name.is_empty() {
+        return Vec::new();
+    }
+    let rvas = crate::stall_fmt::extract_stall_guest_rvas(stall_stacks, exe_name, 2);
+    if rvas.is_empty() {
+        return Vec::new();
+    }
+    let spec = rvas
+        .iter()
+        .map(|rva| format!("{rva}:48"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new(bin)
+        .arg("inspect")
+        .arg(exe)
+        .arg("--disasm")
+        .arg(&spec)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns `(victory_bin, exe_path)` when `command` is `<victory> run <exe> ...`.
+fn extract_victory_run(command: &[OsString]) -> Option<(&OsString, &OsString)> {
+    let bin = command.first()?;
+    let run_idx = command.iter().position(|a| a == "run")?;
+    let exe = command[run_idx + 1..]
+        .iter()
+        .find(|a| !a.to_string_lossy().starts_with('-'))?;
+    Some((bin, exe))
+}
+
+/// Extracts up to `max` unique `0x...` RVAs belonging to `exe_name` from a
+/// `first chance ... frames ["exe+0x...", ...]` line.
+fn extract_frame_rvas(fault_site: &str, exe_name: &str, max: usize) -> Vec<String> {
+    let prefix = format!("{exe_name}+0x");
+    let mut out = Vec::new();
+    let mut rest = fault_site
+        .split_once("frames [")
+        .map_or(fault_site, |(_, after)| after);
+    while let Some(pos) = rest.find(&prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if hex_len > 0 {
+            let rva = format!("0x{}", &after[..hex_len]);
+            if !out.contains(&rva) {
+                out.push(rva);
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        rest = &after[hex_len..];
+    }
+    out
+}
+
+/// True for repetitive loader startup chatter that adds noise to terminal summaries
+/// (still preserved in full in `report.txt` and `report.json`).
+pub fn is_startup_noise(line: &str) -> bool {
+    let clean = strip_ansi(line);
+    let t = clean.trim();
+    t.starts_with("title dll ")
+        || t.starts_with("bound ")
+        || t.starts_with("title patch ")
+        || t.starts_with("build ")
+        || t.starts_with("mapped at ")
+        || t.contains("victory_loader::linux::image: image mapped")
+        || t.contains("victory_loader::linux::image: imports bound")
+        || t.contains("victory_hle::volumes: virtual drive")
+}
+
+/// High-signal terminal summary for a single run: verdict, fault/probe lines,
+/// auto-disasm, last traced calls (with args), and filtered non-noise output.
+pub fn terminal_lines(
+    command: &[OsString],
+    report: &Report,
+    disasm: &[String],
+    calls: &[String],
+) -> Vec<String> {
+    let mut out = report.header_lines(true);
+    out.extend(extra_diagnosis(report, disasm, calls));
+    out.extend(symbolize_host_faults(command, report));
+    let victory_lines: Vec<String> = report
+        .tail
+        .iter()
+        .map(|l| strip_ansi(l))
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("VIctory: first chance")
+                || t.starts_with("VIctory: fault ")
+                || t.starts_with("VIctory: probe ")
+        })
+        .collect();
+    if !victory_lines.is_empty() {
+        out.push("fault details:".to_owned());
+        for line in victory_lines {
+            out.push(format!("  {}", line.trim()));
+        }
+    }
+    if !disasm.is_empty() {
+        out.push("fault disasm:".to_owned());
+        for line in disasm {
+            out.push(format!("  {line}"));
+        }
+    }
+    if !calls.is_empty() {
+        out.push(format!("last {} traced calls:", calls.len()));
+        for call in calls {
+            out.push(format!("  {call}"));
+        }
+    }
+    let mut skipped = 0usize;
+    let mut interesting = Vec::new();
+    for raw in &report.tail {
+        let clean = strip_ansi(raw);
+        let t = clean.trim();
+        if t.starts_with("VIctory: first chance")
+            || t.starts_with("VIctory: fault ")
+            || t.starts_with("VIctory: probe ")
+            || crate::stall_fmt::is_stack_dump_line(t)
+        {
+            continue;
+        }
+        if is_startup_noise(&clean) {
+            skipped += 1;
+        } else {
+            interesting.push(clean);
+        }
+    }
+    if !interesting.is_empty() {
+        let keep = interesting.len().saturating_sub(15);
+        let kept = &interesting[keep..];
+        let hidden = skipped + keep;
+        if hidden > 0 {
+            out.push(format!(
+                "last output ({hidden} startup/earlier lines omitted; see report.txt):"
+            ));
+        } else {
+            out.push("last output:".to_owned());
+        }
+        for line in kept {
+            out.push(format!("  {line}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_unique_main_image_frame_rvas() {
+        let fault = "first chance 0x80000003 at game.exe+0x2237178 frames [\"game.exe+0x2237178\", \"game.exe+0x2236dae\", \"other.dll+0x10\", \"game.exe+0x2240eab\"]";
+        assert_eq!(
+            extract_frame_rvas(fault, "game.exe", 3),
+            vec!["0x2237178", "0x2236dae", "0x2240eab"]
+        );
+    }
+
+    #[test]
+    fn compresses_repeating_poll_cycles() {
+        let mut raw = vec!["OpenFile -> 0x0".to_owned()];
+        for _ in 0..5 {
+            raw.push("QPC -> 0x1".to_owned());
+            raw.push("Sleep -> 0x0".to_owned());
+        }
+        let compressed = compress_call_cycles(&raw);
+        assert_eq!(
+            compressed,
+            vec!["OpenFile -> 0x0", "[QPC -> 0x1 ; Sleep -> 0x0]  (x5)"]
+        );
+    }
+
+    #[test]
+    fn filters_loader_startup_noise() {
+        assert!(is_startup_noise("  title dll      msvcp140.dll at 0x180000000"));
+        assert!(is_startup_noise("  bound          game.exe: 378 hle, 0 host"));
+        assert!(!is_startup_noise("  INFO victory_hle::modules::gameinput: GameInputCreate"));
+    }
+}

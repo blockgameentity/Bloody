@@ -234,6 +234,7 @@ pub fn install_dump_on_sigusr2() {
                         }
                         continue;
                     }
+                    crate::trace::write_trace();
                     dump_stacks();
                 }
             });

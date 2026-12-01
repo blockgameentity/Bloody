@@ -165,6 +165,7 @@ pub extern "C" fn trace_enter(
     for (i, word) in [a, b, c, d].into_iter().enumerate() {
         ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::trace_args::capture(at, site.name, a, b, c, d);
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     {
         let pushed = RET_STACK.with(|cell| {
@@ -347,6 +348,13 @@ pub fn write_trace() {
             // `TraceSite` that lives for the process.
             let site = unsafe { &*(at as *const TraceSite) };
             let _ = f.write_all(site.name.as_bytes());
+            let mut preview = [0u8; crate::trace_args::PREVIEW_CAP];
+            let plen = crate::trace_args::copy_preview(idx, &mut preview);
+            if plen > 0 {
+                let _ = f.write_all(b"(\"");
+                let _ = f.write_all(&preview[..plen]);
+                let _ = f.write_all(b"\")");
+            }
             if HAS_RET[idx].load(std::sync::atomic::Ordering::Relaxed) {
                 let mut hex = [0u8; 22];
                 let slice = fmt_ret_hex(RETVALS[idx].load(std::sync::atomic::Ordering::Relaxed), &mut hex);

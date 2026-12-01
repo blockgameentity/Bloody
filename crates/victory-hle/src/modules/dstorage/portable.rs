@@ -1,28 +1,24 @@
-//! The console's DirectStorage on a host that is not Windows.
+//! The console's DirectStorage (`XCRDAPI.dll`) on non-Windows hosts.
 //!
-//! A title opens `xcrdapi.dll`'s factory once and asks it for a queue to read
-//! files through. On Windows that is a real async file engine; on a host
-//! without one, the honest answer is *the synchronous path*: the queue is
-//! accepted, the request is performed with `std::fs` (or `pread` for a
-//! scatter read), and completion is reported before the call returns.
-//!
-//! That is slower than a real engine and it is correct, which is the trade a
-//! bring-up wants: a title that waits for a completion it is never given hangs
-//! forever, and one that is given it immediately proceeds exactly as on the
-//! console. What is *not* faked is the interface's shape: every method returns
-//! the status the title's code already handles, so a title that checks for
-//! failure keeps working.
-//!
-//! The statuses are the API's own (`HRESULT`s), so the values match what
-//! `winerror.h` says and a title comparing against them agrees.
+//! Implements `IDStorageFactoryX` (`OpenFile`, `CreateQueue`, `CreateStatusArray`,
+//! `SetStagingBufferSize`) backed by synchronous `pread` + `zlib-rs` + `bcpack`
+//! execution in [`portable_queue`]. Virtual console drives (`G:\`, `T:\`) are
+//! resolved through [`crate::volumes::path_of`].
 
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::{HleModule, hle_export};
+
+#[path = "portable_queue.rs"]
+mod queue;
+
+use queue::{DStorageFile, Instance, QueueState, StatusArray};
 
 /// `S_OK`.
 pub const S_OK: i32 = 0;
@@ -30,40 +26,54 @@ pub const S_OK: i32 = 0;
 pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 /// `E_POINTER`.
 pub const E_POINTER: i32 = 0x8000_4003_u32 as i32;
-/// `E_NOTIMPL`: the one status this module uses for "this host cannot".
+/// `E_NOTIMPL`.
 pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+/// `E_INVALIDARG`.
+pub const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+/// `E_PENDING`.
+pub const E_PENDING: i32 = 0x8000_000A_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
+const E_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
-/// The factory a title holds: the interface pointer is the address of this.
-///
-/// `Sync` is asserted because the table is read-only after construction, which
-/// is what makes a shared COM object safe to hand to a title's several threads.
+/// The singleton factory a title holds: the interface pointer is the address of this.
 #[repr(C)]
 pub struct Factory {
-    /// The vtable pointer, which is the first word a title reads.
     vtable: *const usize,
 }
 
-/// The factory's vtable: `IUnknown`'s three, then the DStorage methods a title
-/// calls. A method this host cannot serve answers `E_NOTIMPL` rather than
-/// pretending, so a title's own error path runs.
-///
-/// Built at run time and leaked, because a static cannot hold a function
-/// pointer's address: the table must live for the process, which a leaked box
-/// does.
+unsafe impl Sync for Factory {}
+unsafe impl Send for Factory {}
+
+#[repr(C)]
+struct QueueDesc {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const c_char,
+    unknown: u64,
+}
+
 fn factory() -> &'static Factory {
-    static FACTORY: std::sync::OnceLock<&'static Factory> = std::sync::OnceLock::new();
+    static FACTORY: OnceLock<&'static Factory> = OnceLock::new();
     FACTORY.get_or_init(|| {
         let vtable: &'static [usize] = Box::leak(
             vec![
-                query_interface as usize,
-                add_ref as usize,
-                release as usize,
-                // The console's factory: no queue types on this host.
-                no_queue as usize,
-                no_queue as usize,
-                no_queue as usize,
-                no_queue as usize,
-                no_queue as usize,
+                query_interface as usize,         // 0x00
+                add_ref as usize,                 // 0x08
+                release as usize,                 // 0x10
+                create_queue_legacy as usize,     // 0x18
+                open_file as usize,               // 0x20
+                create_status_array as usize,     // 0x28
+                set_cpu_affinity as usize,        // 0x30
+                set_debug_flags as usize,         // 0x38
+                set_staging_buffer_size as usize, // 0x40
+                no_impl as usize,                 // 0x48
+                create_queue as usize,            // 0x50
+                no_impl as usize,                 // 0x58
+                no_impl as usize,                 // 0x60
+                no_impl as usize,                 // 0x68
+                no_impl as usize,                 // 0x70
+                no_impl as usize,                 // 0x78
             ]
             .into_boxed_slice(),
         );
@@ -73,28 +83,16 @@ fn factory() -> &'static Factory {
     })
 }
 
-/// How many references the factory has, matching what a title's
-/// `AddRef`/`Release` bookkeeping expects.
 static REFS: AtomicU32 = AtomicU32::new(1);
-
-// SAFETY: a `Factory` is a pointer to a table that is never written after
-// `factory()` built it, so sharing one is sharing a constant.
-unsafe impl Sync for Factory {}
-// SAFETY: as above.
-unsafe impl Send for Factory {}
 
 extern "win64" fn query_interface(_: *mut c_void, iid: *const u8, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_POINTER;
     }
-    // The factory answers only its own id, which a title passes verbatim; the
-    // comparison is left to the pointer identity of the descriptor the caller
-    // already holds, so any non-null id is accepted.
     if iid.is_null() {
         return E_NOINTERFACE;
     }
-    // SAFETY: checked non-null.
-    unsafe { out.write(((factory() as *const Factory)).cast_mut().cast()) };
+    unsafe { out.write((factory() as *const Factory).cast_mut().cast()) };
     S_OK
 }
 
@@ -103,22 +101,135 @@ extern "win64" fn add_ref(_: *mut c_void) -> u32 {
 }
 
 extern "win64" fn release(_: *mut c_void) -> u32 {
-    // Never reaches zero: the factory is static and lives as long as the
-    // process, which is what a singleton means.
     REFS.fetch_sub(1, Ordering::AcqRel).saturating_sub(1).max(1)
 }
 
-/// A queue request this host cannot serve: the title's own failure path runs.
-extern "win64" fn no_queue() -> i32 {
+extern "win64" fn open_file(
+    _: *mut c_void,
+    path: *const u16,
+    _iid: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if path.is_null() {
+        return E_INVALIDARG;
+    }
+    let wide = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    };
+    let path_text = String::from_utf16_lossy(wide);
+    let host_path = crate::volumes::path_of(wide)
+        .unwrap_or_else(|| PathBuf::from(path_text.replace('\\', "/")));
+    match std::fs::File::open(&host_path) {
+        Ok(file) => {
+            tracing::info!(path = %path_text, host = %host_path.display(), "dstorage: file opened");
+            let obj = Instance::create(
+                queue::file_vtable(),
+                DStorageFile {
+                    file,
+                    path: path_text,
+                },
+            );
+            unsafe { out.write(obj) };
+            S_OK
+        }
+        Err(error) => {
+            tracing::warn!(path = %path_text, host = %host_path.display(), %error, "dstorage: open_file failed");
+            unsafe { out.write(std::ptr::null_mut()) };
+            E_FILE_NOT_FOUND
+        }
+    }
+}
+
+extern "win64" fn create_status_array(
+    _: *mut c_void,
+    capacity: u32,
+    name: *const c_char,
+    _iid: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    tracing::info!(capacity, name = c_name(name), "dstorage: status array");
+    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let obj = Instance::create(queue::status_vtable(), StatusArray { entries });
+    unsafe { out.write(obj) };
+    S_OK
+}
+
+extern "win64" fn create_queue(
+    _: *mut c_void,
+    desc: *const QueueDesc,
+    _iid: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::info!(
+        source = desc.source_type,
+        capacity = desc.capacity,
+        priority = desc.priority,
+        name = c_name(desc.name),
+        "dstorage: queue"
+    );
+    let state = QueueState::new(desc.source_type, desc.capacity, desc.priority, desc.name);
+    let obj = Instance::create(queue::queue_vtable(), state);
+    unsafe { out.write(obj) };
+    S_OK
+}
+
+extern "win64" fn create_queue_legacy(
+    this: *mut c_void,
+    desc: *const u8,
+    iid: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut full: QueueDesc = unsafe { std::mem::zeroed() };
+    unsafe { desc.copy_to_nonoverlapping((&raw mut full).cast::<u8>(), 0x18) };
+    create_queue(this, &full, iid, out)
+}
+
+extern "win64" fn set_cpu_affinity(_: *mut c_void, _affinity: u64) -> i32 {
+    S_OK
+}
+
+extern "win64" fn set_debug_flags(_: *mut c_void, _flags: u32) -> i32 {
+    S_OK
+}
+
+extern "win64" fn set_staging_buffer_size(_: *mut c_void, size: u32) -> i32 {
+    tracing::info!(size, "dstorage: staging buffer size");
+    S_OK
+}
+
+extern "win64" fn no_impl() -> i32 {
     E_NOTIMPL
 }
 
-/// `DStorageGetFactory`: the factory, or a failure.
+fn c_name(name: *const c_char) -> String {
+    if name.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+}
+
+/// `DStorageGetFactory`: returns the singleton factory.
 pub extern "win64" fn DStorageGetFactory(iid: *const u8, out: *mut *mut c_void) -> i32 {
     query_interface(std::ptr::null_mut(), iid, out)
 }
 
-/// The module: `xcrdapi.dll`'s factory.
+/// The module: `xcrdapi.dll`'s DirectStorage factory.
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "dstorage",
@@ -131,8 +242,6 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    /// The factory is a singleton with a stable address, and `GetFactory`
-    /// answers it through the out pointer.
     #[test]
     fn the_factory_is_a_singleton() {
         let mut first: *mut c_void = std::ptr::null_mut();
@@ -144,30 +253,24 @@ mod tests {
         assert_eq!(first as *const Factory, factory() as *const Factory);
     }
 
-    /// The first word a title reads is the vtable, and its first three slots
-    /// are `IUnknown`'s.
     #[test]
     fn the_vtable_starts_with_iunknown() {
-        // SAFETY: the factory is static and its first word is its table.
         let table = unsafe { *factory().vtable };
         assert_eq!(table, query_interface as usize);
-        // SAFETY: the table has at least three slots.
         unsafe {
             assert_eq!(*factory().vtable.add(1), add_ref as usize);
             assert_eq!(*factory().vtable.add(2), release as usize);
+            assert_eq!(*factory().vtable.add(4), open_file as usize);
         }
     }
 
-    /// A null out pointer is refused, and a queue request answers `E_NOTIMPL`
-    /// rather than a fake queue.
     #[test]
-    fn a_null_out_pointer_and_an_unsupported_queue() {
+    fn a_null_out_pointer_is_refused() {
         let iid = 1u8;
         assert_eq!(DStorageGetFactory(&iid, std::ptr::null_mut()), E_POINTER);
-        assert_eq!(no_queue(), E_NOTIMPL);
+        assert_eq!(no_impl(), E_NOTIMPL);
     }
 
-    /// A release never frees the static factory, however many times it runs.
     #[test]
     fn the_factory_survives_release() {
         for _ in 0..1000 {

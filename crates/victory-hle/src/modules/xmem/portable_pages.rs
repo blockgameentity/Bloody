@@ -1,0 +1,278 @@
+//! Physical page pool (`XMemAllocatePhysicalPages`, `XMemFreePhysicalPages`,
+//! `XMemMapPhysicalPages`, `XMemMapPhysicalPagesScatter`) on non-Windows hosts.
+//!
+//! Backed by sparse `memfd_create` files on Linux (`mmap(MAP_FIXED | MAP_SHARED)`),
+//! so multi-gigabyte console reservations cost zero resident RAM until touched
+//! and multiple virtual mappings of the same physical page alias cleanly.
+
+#![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::RwLock;
+
+/// Console large page size (64 KiB).
+pub const PAGE: usize = 64 * 1024;
+/// 4 KiB frames per 64 KiB page (page numbers are multiples of 16, stored as 21-bit `num >> 4`).
+const FRAMES: usize = PAGE >> 12;
+
+#[cfg(target_os = "linux")]
+struct Backing {
+    fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: owned memfd descriptor.
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Backing;
+
+#[derive(Clone)]
+struct PageSlice {
+    backing: Arc<Backing>,
+    index: usize,
+}
+
+struct PageTable {
+    next_number: usize,
+    pages: HashMap<usize, PageSlice>,
+}
+
+impl PageTable {
+    fn new() -> Self {
+        Self {
+            // Start at 16 (page 0 is reserved as invalid/unmapped by the title).
+            next_number: FRAMES,
+            pages: HashMap::new(),
+        }
+    }
+}
+
+fn table() -> &'static RwLock<PageTable> {
+    static TABLE: OnceLock<RwLock<PageTable>> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(PageTable::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn create_backing(size: usize) -> Option<Arc<Backing>> {
+    let name = c"victory-xmem";
+    // SAFETY: valid NUL-terminated name and flags.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: newly created memfd sized to `size` bytes (sparse until touched).
+    if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    Some(Arc::new(Backing { fd }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_backing(_size: usize) -> Option<Arc<Backing>> {
+    Some(Arc::new(Backing))
+}
+
+/// `XMemAllocatePhysicalPages(flags, count, pages) -> BOOL`.
+pub extern "win64" fn XMemAllocatePhysicalPages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> i32 {
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null.
+    let n = unsafe { *count };
+    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+        return 0;
+    };
+    let Some(backing) = create_backing(size) else {
+        unsafe { count.write(0) };
+        return 0;
+    };
+    let mut t = table().write();
+    let first = t.next_number;
+    let Some(next) = first.checked_add(n.saturating_mul(FRAMES)) else {
+        unsafe { count.write(0) };
+        return 0;
+    };
+    t.next_number = next;
+    for index in 0..n {
+        t.pages.insert(
+            first + index * FRAMES,
+            PageSlice {
+                backing: Arc::clone(&backing),
+                index,
+            },
+        );
+    }
+    drop(t);
+    tracing::debug!(n, flags = format_args!("{flags:#x}"), first, "XMemAllocatePhysicalPages");
+    for index in 0..n {
+        // SAFETY: caller provides room for `n` page numbers.
+        unsafe { pages.add(index).write(first + index * FRAMES) };
+    }
+    1
+}
+
+/// `XMemFreePhysicalPages(n, pages) -> BOOL`.
+pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i32 {
+    if pages.is_null() {
+        return 0;
+    }
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    let mut t = table().write();
+    let gone: Vec<PageSlice> = numbers.iter().filter_map(|num| t.pages.remove(num)).collect();
+    drop(t);
+    drop(gone);
+    1
+}
+
+/// `XMemMapPhysicalPages(address, n, pages) -> *mut c_void`.
+pub unsafe extern "win64" fn XMemMapPhysicalPages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    if address.is_null() || n == 0 {
+        return std::ptr::null_mut();
+    }
+    if pages.is_null() {
+        // Unmap back to reserved PROT_NONE pages so the reservation stays intact.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::mmap(
+                address,
+                n * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+        }
+        return address;
+    }
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    let slices: Vec<Option<PageSlice>> = {
+        let t = table().read();
+        numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
+    };
+    #[cfg(target_os = "linux")]
+    map_contiguous_runs(address as usize, &slices);
+    #[cfg(not(target_os = "linux"))]
+    let _ = slices;
+    address
+}
+
+/// `XMemMapPhysicalPagesScatter(addresses, n, pages) -> BOOL`.
+pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
+    addresses: *const *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> i32 {
+    if addresses.is_null() || n == 0 {
+        return 0;
+    }
+    let addrs = unsafe { std::slice::from_raw_parts(addresses, n) };
+    if pages.is_null() {
+        #[cfg(target_os = "linux")]
+        for &addr in addrs {
+            if !addr.is_null() {
+                unsafe {
+                    libc::mmap(
+                        addr,
+                        PAGE,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    );
+                }
+            }
+        }
+        return 1;
+    }
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    let slices: Vec<Option<PageSlice>> = {
+        let t = table().read();
+        numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
+    };
+    #[cfg(target_os = "linux")]
+    for (&addr, slice) in addrs.iter().zip(&slices) {
+        if addr.is_null() {
+            continue;
+        }
+        if let Some(s) = slice {
+            unsafe {
+                libc::mmap(
+                    addr,
+                    PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    s.backing.fd,
+                    (s.index * PAGE) as libc::off_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slices;
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
+    let mut i = 0usize;
+    while i < slices.len() {
+        let Some(first) = &slices[i] else {
+            let addr = (base + i * PAGE) as *mut c_void;
+            unsafe {
+                libc::mmap(
+                    addr,
+                    PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                );
+            }
+            i += 1;
+            continue;
+        };
+        let mut run = 1usize;
+        while i + run < slices.len() {
+            let Some(next) = &slices[i + run] else {
+                break;
+            };
+            if Arc::ptr_eq(&first.backing, &next.backing) && next.index == first.index + run {
+                run += 1;
+            } else {
+                break;
+            }
+        }
+        let addr = (base + i * PAGE) as *mut c_void;
+        unsafe {
+            libc::mmap(
+                addr,
+                run * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                first.backing.fd,
+                (first.index * PAGE) as libc::off_t,
+            );
+        }
+        i += run;
+    }
+}

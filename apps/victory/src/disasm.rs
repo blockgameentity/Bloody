@@ -43,18 +43,35 @@ pub fn function_of(data: &[u8], info: &ImageInfo, rva: u32) -> Option<(u32, u32,
     None
 }
 
-/// Prints annotated x86-64 disassembly for `spec` (`<hex_rva>[:<byte_len>]`).
+/// Prints annotated x86-64 disassembly for one or more comma-separated specs
+/// (`<hex_rva>[:<byte_len>][,...]`).
 pub fn run(data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
+    let iat = build_iat_map(info);
+    let exports = build_export_map(info);
+    let mut first = true;
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !first {
+            println!();
+        }
+        first = false;
+        run_one(data, info, part, &iat, &exports)?;
+    }
+    Ok(())
+}
+
+fn run_one(
+    data: &[u8],
+    info: &ImageInfo,
+    spec: &str,
+    iat: &HashMap<u32, String>,
+    exports: &HashMap<u32, String>,
+) -> Result<()> {
     let (rva_text, len_text) = match spec.split_once(':') {
         Some((rva, len)) => (rva, len),
         None => (spec, "96"),
     };
     let rva = parse_hex_u32(rva_text)?;
-    let len: u32 = len_text
-        .trim_start_matches("0x")
-        .parse::<u32>()
-        .or_else(|_| u32::from_str_radix(len_text, 16))
-        .with_context(|| format!("not a length: {len_text}"))?;
+    let len = parse_len_u32(len_text)?;
 
     let section = section_of(info, rva).with_context(|| format!("rva {rva:#x} is in no section"))?;
     let func = function_of(data, info, rva);
@@ -98,9 +115,6 @@ pub fn run(data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
         None => println!("               (no .pdata entry covers this rva)"),
     }
 
-    let iat = build_iat_map(info);
-    let exports = build_export_map(info);
-
     let start_va = info.image_base + decode_start_rva as u64;
     let mut decoder = Decoder::with_ip(64, bytes, start_va, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
@@ -117,7 +131,7 @@ pub fn run(data: &[u8], info: &ImageInfo, spec: &str) -> Result<()> {
         text.clear();
         formatter.format(&instr, &mut text);
         let marker = if ins_rva == rva { "-->" } else { "   " };
-        let note = annotate(data, info, &instr, &iat, &exports);
+        let note = annotate(data, info, &instr, iat, exports);
         if note.is_empty() {
             println!("{marker} {ins_rva:#010x}  {text}");
         } else {
@@ -240,8 +254,23 @@ fn string_preview(data: &[u8], info: &ImageInfo, rva: u32) -> Option<String> {
 }
 
 fn parse_hex_u32(text: &str) -> Result<u32> {
-    let hex = text.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let hex = text
+        .trim()
+        .trim_start_matches('+')
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
     u32::from_str_radix(hex, 16).with_context(|| format!("not a hex rva: {text}"))
+}
+
+fn parse_len_u32(text: &str) -> Result<u32> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).with_context(|| format!("not a hex length: {text}"));
+    }
+    trimmed
+        .parse::<u32>()
+        .or_else(|_| u32::from_str_radix(trimmed, 16))
+        .with_context(|| format!("not a length: {text}"))
 }
 
 #[cfg(test)]

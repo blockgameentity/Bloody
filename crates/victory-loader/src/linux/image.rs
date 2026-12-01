@@ -54,6 +54,33 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
+/// Imports that capture or unwind the guest call stack directly (`capture_stub!`,
+/// `setjmp`/`longjmp`, exception handlers). Wrapping them in a call-based trace
+/// trampoline pushes a host return address with no `.pdata`, breaking SEH and
+/// C++ exception unwinding.
+fn is_stack_sensitive(symbol: &victory_pe::ImportSymbol) -> bool {
+    let victory_pe::ImportSymbol::Name(name) = symbol else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "RaiseException"
+            | "RtlUnwind"
+            | "RtlUnwindEx"
+            | "RtlCaptureContext"
+            | "_CxxThrowException"
+            | "longjmp"
+            | "_setjmp"
+            | "setjmp"
+            | "__C_specific_handler"
+            | "__CxxFrameHandler3"
+            | "__CxxFrameHandler4"
+            | "__GSHandlerCheck"
+            | "__GSHandlerCheck_SEH"
+            | "__GSHandlerCheck_EH4"
+    )
+}
+
 fn page_size() -> usize {
     // `rustix::param::page_size` is a cached read of the same value
     // `sysconf(_SC_PAGESIZE)` reports, without the call or the `unsafe`.
@@ -565,7 +592,10 @@ impl LoadedImage {
                             Provenance::Title => report.title += 1,
                         }
                         let address = match trace_block.as_mut() {
-                            Some(block) if provenance == Provenance::Hle => {
+                            Some(block)
+                                if provenance == Provenance::Hle
+                                    && !is_stack_sensitive(&entry.symbol) =>
+                            {
                                 let name: &'static str = Box::leak(
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),
                                 );

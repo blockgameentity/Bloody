@@ -43,6 +43,14 @@ use parking_lot::Mutex;
 
 use crate::{HleModule, hle_export};
 
+#[path = "portable_pages.rs"]
+mod pages;
+
+pub use pages::{
+    XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages,
+    XMemMapPhysicalPagesScatter,
+};
+
 /// `ERROR_NOT_SUPPORTED`, which every console caller of a device-specific
 /// allocation handles.
 pub const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -94,6 +102,35 @@ pub const ADDRESS_SPACE: usize = 1 << 47;
 /// and a 128 TiB host meet.
 pub const MAX_RESERVATION: usize = 1 << 46;
 
+type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+type FreeRoutine = extern "win64" fn(*mut c_void, u64);
+
+/// The allocation and free routines the title's exe exports as
+/// `__XMemAllocationHooks__`: `XMemAlloc` and `XMemFree` call them when
+/// present; the `…Default` exports do not.
+fn hooks() -> [usize; 2] {
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let at = match AT.get() {
+        Some(&at) => at,
+        None => match crate::runtime::main_image() {
+            Some(_) => *AT.get_or_init(|| {
+                let p = crate::modules::kernel::GetProcAddress(
+                    std::ptr::null_mut(),
+                    c"__XMemAllocationHooks__".as_ptr().cast(),
+                ) as usize;
+                tracing::info!(found = p != 0, "xmem allocation hooks");
+                p
+            }),
+            None => 0,
+        },
+    };
+    if at == 0 {
+        return [0; 2];
+    }
+    // SAFETY: the export is two routine pointers.
+    unsafe { (at as *const [usize; 2]).read() }
+}
+
 /// `XMemAlloc`: the console's allocator.
 ///
 /// `attributes` carries the alignment in its low bits and the memory class in
@@ -101,7 +138,14 @@ pub const MAX_RESERVATION: usize = 1 << 46;
 /// the alignment is honoured exactly, because a title that asks for a page and
 /// gets less will build a wrong descriptor.
 pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    XMemAllocDefault(size, attributes)
+    match hooks()[0] {
+        0 => XMemAllocDefault(size, attributes),
+        hook => {
+            // SAFETY: the title's own routine of this type.
+            let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
+            alloc(size, attributes)
+        }
+    }
 }
 
 /// [`XMemAlloc`]'s body, which a title may call directly (and a hook may
@@ -155,9 +199,18 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
 }
 
 /// `XMemFree`.
-pub unsafe extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
-    // SAFETY: forwarded; the caller passes an address from `XMemAlloc`.
-    unsafe { XMemFreeDefault(address, attributes) };
+pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
+    match hooks()[1] {
+        0 => {
+            // SAFETY: forwarded; the caller passes an address from `XMemAlloc`.
+            unsafe { XMemFreeDefault(address, attributes) };
+        }
+        hook => {
+            // SAFETY: the title's own routine of this type.
+            let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
+            free(address, attributes);
+        }
+    }
 }
 
 /// [`XMemFree`]'s body.
@@ -213,30 +266,6 @@ pub fn alignment_of(attributes: u64) -> usize {
         alignment = alignment.max(2 << 20);
     }
     alignment.min(2 << 20).max(16)
-}
-
-/// `XMemAllocatePhysicalPages`: refused, and honestly.
-///
-/// Physical pages are how a console title shares memory with the GPU. A host
-/// does that with DMA-BUF (`victory_vulkan::dmabuf`), not with this call, and
-/// answering "here you go" with ordinary memory would corrupt whatever the
-/// title builds on it. Every caller of this API handles failure.
-pub extern "win64" fn XMemAllocatePhysicalPages(
-    _size: usize,
-    _attributes: u64,
-    out: *mut *mut c_void,
-) -> i32 {
-    if !out.is_null() {
-        // SAFETY: checked non-null; the caller passes room for an address.
-        unsafe { out.write(std::ptr::null_mut()) };
-    }
-    victory_loader::linux::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    0
-}
-
-/// `XMemFreePhysicalPages`: nothing was granted, so nothing is released.
-pub extern "win64" fn XMemFreePhysicalPages(_address: *mut c_void, _size: usize) -> i32 {
-    1
 }
 
 /// `XMemIsToolsMemAvailable`: a title asks whether the debug tools' memory is
@@ -301,38 +330,6 @@ pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(
     // SAFETY: the caller passes room for the structure.
     unsafe { out.write_unaligned(filled) };
     1
-}
-
-/// `XMemMapPhysicalPages`: on a console this hands the GPU's own pages to the
-/// title at `address`; here memory is unified, so the pages a title already
-/// holds *are* the ones the GPU reads, and the address it gave is the answer.
-///
-/// Answering null would make every streaming path in the title fail on a host
-/// where it has nothing to fail about.
-pub unsafe extern "win64" fn XMemMapPhysicalPages(
-    address: *mut c_void,
-    count: usize,
-    _pages: *const u32,
-) -> *mut c_void {
-    if address.is_null() {
-        return std::ptr::null_mut();
-    }
-    let _ = count;
-    address
-}
-
-/// `XMemMapPhysicalPagesScatter`: as [`XMemMapPhysicalPages`], one address per
-/// page.
-pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
-    addresses: *const *mut c_void,
-    count: usize,
-    _pages: *const u32,
-) -> *mut c_void {
-    if addresses.is_null() || count == 0 {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the title passes `count` addresses, each one of its own.
-    unsafe { addresses.read_unaligned() }
 }
 
 /// `XMemTransferMemory`: a console copies between the title's pool and a

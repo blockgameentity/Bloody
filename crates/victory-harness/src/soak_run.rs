@@ -41,11 +41,16 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         std::process::id()
     ));
 
+    let seh_trace = std::env::var_os("VICTORY_SEH_TRACE")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "1".to_owned());
+
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("RUST_BACKTRACE", "1")
+        .env("VICTORY_SEH_TRACE", seh_trace)
         .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_TRACE_FILE", &trace_file)
         .envs(
@@ -53,7 +58,15 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
                 .scenario
                 .as_ref()
                 .map(|path| ("VICTORY_SCENARIO", path)),
-        );
+        )
+        .envs(
+            options
+                .break_rva
+                .as_ref()
+                .map(|v| ("VICTORY_BREAK_RVA", v)),
+        )
+        .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
+        .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)));
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -94,6 +107,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     let mut mem_reader = MemReader::new(child.id());
     let mut rss_peak = rss_start.max(cost_start.rss);
     let mut stalled = false;
+    let mut stall_kind = String::new();
     let mut waiting_in = String::new();
     let mut waiting_threads: Vec<String> = Vec::new();
     let mut stall_stacks: Vec<String> = Vec::new();
@@ -154,9 +168,17 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         }
         if last.lock().elapsed() > options.stall {
             stalled = true;
+            let probe_before = sample::Sample::take(child.id()).unwrap_or(cost_last);
+            std::thread::sleep(Duration::from_millis(150));
+            let probe_after = sample::Sample::take(child.id()).unwrap_or(probe_before);
+            let delta = probe_after.since(&probe_before);
+            stall_kind = crate::stall_fmt::classify_stall(delta.cpu_ticks, delta.read_bytes);
             waiting_in = procfs::wchan_of(child.id());
             waiting_threads = procfs::threads_of(child.id());
-            stall_stacks = procfs::capture_stall_stacks(child.id(), &tail);
+            stall_stacks = crate::stall_fmt::format_stall_stacks(
+                &options.command,
+                &procfs::capture_stall_stacks(child.id(), &tail),
+            );
             end(&mut child);
             stopped = Some("stalled: no output");
             break child.wait().ok();
@@ -171,7 +193,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     let ran = began.elapsed();
     // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
     // Bounded grace prevents a leaked grandchild fd from hanging the harness.
-    let drain_deadline = Instant::now() + Duration::from_millis(250);
+    let drain_deadline = Instant::now() + Duration::from_millis(1000);
     while active_readers.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -240,6 +262,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         passed_early,
         tail,
         stalled,
+        stall_kind,
         waiting_in,
         waiting_threads,
         stall_stacks,

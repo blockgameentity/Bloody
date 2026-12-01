@@ -17,12 +17,9 @@ extern "win64" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    // The title's own allocator, when the console's memory module is there:
-    // a host with no `xmem` (no Windows memory API behind it) leaves the
-    // device on its own allocator, which is what a Linux bring-up wants.
+    victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     #[cfg(windows)]
     {
-        victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
         victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
         victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     }

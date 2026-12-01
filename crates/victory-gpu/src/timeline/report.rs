@@ -93,7 +93,7 @@ pub(super) struct Names {
 /// The system's symbol library (asked for when a timeline is written, not
 /// at start).
 struct Symbols {
-    from_address: unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
+    from_address: unsafe extern "win64" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
     process: *mut std::ffi::c_void,
 }
 
@@ -101,8 +101,8 @@ impl Symbols {
     fn load() -> Option<Symbols> {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        type Initialize = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> i32;
-        type Options = unsafe extern "system" fn(u32) -> u32;
+        type Initialize = unsafe extern "win64" fn(*mut std::ffi::c_void, *const u16, i32) -> i32;
+        type Options = unsafe extern "win64" fn(u32) -> u32;
         // SAFETY: the system's own library and functions, by their names and
         // signatures.
         unsafe {
@@ -113,8 +113,8 @@ impl Symbols {
             let options: Options = std::mem::transmute(GetProcAddress(module, c"SymSetOptions".as_ptr().cast())?);
             let initialize: Initialize = std::mem::transmute(GetProcAddress(module, c"SymInitializeW".as_ptr().cast())?);
             let from_address = std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
+                unsafe extern "win64" fn() -> isize,
+                unsafe extern "win64" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
             >(GetProcAddress(module, c"SymFromAddr".as_ptr().cast())?);
             let process = GetCurrentProcess();
             // Undecorated names, loaded when asked for, no dialogs.

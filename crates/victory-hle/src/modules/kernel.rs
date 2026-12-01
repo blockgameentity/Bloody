@@ -786,8 +786,70 @@ mod host {
         std::ptr::null_mut()
     }
 
-    pub(super) fn get_proc_address(_: *mut c_void, _: *const u8) -> *mut c_void {
-        std::ptr::null_mut()
+    pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
+        if module.is_null() || name.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `module` is a mapped PE image base (e.g. `main_image()`).
+        unsafe { pe_export(module as usize, name) }
+    }
+
+    /// Walk a mapped PE32+ image's export directory by name or ordinal.
+    unsafe fn pe_export(base: usize, name: *const u8) -> *mut c_void {
+        unsafe {
+            let p = base as *const u8;
+            if p.read() != b'M' || p.add(1).read() != b'Z' {
+                return std::ptr::null_mut();
+            }
+            let e_lfanew = (p.add(0x3c) as *const u32).read_unaligned() as usize;
+            if e_lfanew == 0 || e_lfanew > 0x10_0000 {
+                return std::ptr::null_mut();
+            }
+            let nt = p.add(e_lfanew);
+            if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+                return std::ptr::null_mut();
+            }
+            let opt = nt.add(24);
+            if (opt as *const u16).read_unaligned() != 0x20b {
+                return std::ptr::null_mut();
+            }
+            let exp_rva = (opt.add(0x70) as *const u32).read_unaligned() as usize;
+            let exp_size = (opt.add(0x74) as *const u32).read_unaligned() as usize;
+            if exp_rva == 0 || exp_size == 0 {
+                return std::ptr::null_mut();
+            }
+            let exp = p.add(exp_rva);
+            let ord_base = (exp.add(0x10) as *const u32).read_unaligned();
+            let num_funcs = (exp.add(0x14) as *const u32).read_unaligned() as usize;
+            let num_names = (exp.add(0x18) as *const u32).read_unaligned() as usize;
+            let funcs = p.add((exp.add(0x1c) as *const u32).read_unaligned() as usize) as *const u32;
+            let names = p.add((exp.add(0x20) as *const u32).read_unaligned() as usize) as *const u32;
+            let ords = p.add((exp.add(0x24) as *const u32).read_unaligned() as usize) as *const u16;
+            if (name as usize) < 0x1_0000 {
+                let Some(idx) = (name as u32).checked_sub(ord_base) else {
+                    return std::ptr::null_mut();
+                };
+                if (idx as usize) >= num_funcs {
+                    return std::ptr::null_mut();
+                }
+                let rva = funcs.add(idx as usize).read_unaligned() as usize;
+                return if rva == 0 { std::ptr::null_mut() } else { p.add(rva) as *mut c_void };
+            }
+            let target = std::ffi::CStr::from_ptr(name.cast()).to_bytes();
+            for i in 0..num_names {
+                let n_rva = names.add(i).read_unaligned() as usize;
+                let exp_name = std::ffi::CStr::from_ptr(p.add(n_rva).cast()).to_bytes();
+                if exp_name == target {
+                    let ord = ords.add(i).read_unaligned() as usize;
+                    if ord >= num_funcs {
+                        return std::ptr::null_mut();
+                    }
+                    let rva = funcs.add(ord).read_unaligned() as usize;
+                    return if rva == 0 { std::ptr::null_mut() } else { p.add(rva) as *mut c_void };
+                }
+            }
+            std::ptr::null_mut()
+        }
     }
 
     pub(super) fn free_library(_: *mut c_void) -> i32 {

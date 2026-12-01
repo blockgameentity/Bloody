@@ -77,6 +77,7 @@ pub struct Report {
     pub crashed: bool,
     pub tail: VecDeque<String>,
     pub stalled: bool,
+    pub stall_kind: String,
     pub waiting_in: String,
     pub waiting_threads: Vec<String>,
     pub stall_stacks: Vec<String>,
@@ -108,18 +109,23 @@ impl Report {
         "exited"
     }
 
-    /// Normalized fault site from the first `VIctory:` line in `tail`, if any.
+    /// Normalized fault site from the first `VIctory: first chance` or
+    /// `VIctory: unhandled exception` line in `tail`, if any.
     pub fn fault_site(&self) -> Option<String> {
         self.tail.iter().find_map(|raw| {
             let line = strip_ansi(raw);
             let trimmed = line.trim();
-            trimmed
-                .split_once("VIctory: ")
-                .map(|(_, rest)| rest.trim().to_owned())
+            let (_, rest) = trimmed.split_once("VIctory: ")?;
+            let rest = rest.trim();
+            if rest.starts_with("first chance ") || rest.starts_with("unhandled exception ") {
+                Some(rest.to_owned())
+            } else {
+                None
+            }
         })
     }
 
-    pub fn lines(&self) -> Vec<String> {
+    pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
         let mut lines = vec![
             format!("ran           {:.3}s", self.ran.as_secs_f64()),
             match (self.status, self.signal) {
@@ -151,15 +157,30 @@ impl Report {
             lines.push(format!("gpu           {}", gpu.line()));
         }
         if self.stalled {
-            lines.push(format!(
-                "stalled       no output for {:.1}s",
-                self.ran.as_secs_f64()
-            ));
+            if self.stall_kind.is_empty() {
+                lines.push(format!(
+                    "stalled       no output for {:.1}s",
+                    self.ran.as_secs_f64()
+                ));
+            } else {
+                lines.push(format!(
+                    "stalled       {} (no output for {:.1}s)",
+                    self.stall_kind,
+                    self.ran.as_secs_f64()
+                ));
+            }
             if !self.waiting_in.is_empty() {
                 lines.push(format!("waiting in    {}", self.waiting_in));
             }
-            for thread in &self.waiting_threads {
-                lines.push(format!("  thread      {thread}"));
+            if compact_threads && !self.waiting_threads.is_empty() {
+                lines.push(format!(
+                    "threads       {}",
+                    crate::stall_fmt::summarize_waiting_threads(&self.waiting_threads)
+                ));
+            } else {
+                for thread in &self.waiting_threads {
+                    lines.push(format!("  thread      {thread}"));
+                }
             }
             if !self.stall_stacks.is_empty() {
                 lines.push("stall stacks:".to_owned());
@@ -209,6 +230,11 @@ impl Report {
             lines.push("verdict       ran".to_owned());
         }
         lines.extend(self.diagnosis());
+        lines
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.header_lines(false);
         if !self.tail.is_empty() {
             lines.push("last output:".to_owned());
             for line in &self.tail {
@@ -218,12 +244,18 @@ impl Report {
         lines
     }
 
-    pub fn json(&self, lines: &[String]) -> String {
-        let hints: Vec<String> = lines
+    pub fn json(&self, lines: &[String], disasm: &[String], calls: &[String]) -> String {
+        let mut hints: Vec<String> = lines
             .iter()
             .filter_map(|l| l.strip_prefix("hint          "))
             .map(strip_ansi)
             .collect();
+        for extra in crate::report_extra::extra_diagnosis(self, disasm, calls) {
+            if let Some(h) = extra.strip_prefix("hint          ") {
+                hints.push(h.to_owned());
+            }
+        }
+        let probes = crate::report_extra::probe_lines(self);
         let fault = lines
             .iter()
             .find_map(|l| l.strip_prefix("fault at      "))
@@ -235,7 +267,7 @@ impl Report {
             .map(GpuSummary::json)
             .unwrap_or_else(|| "null".to_owned());
         format!(
-            "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"stall_stacks\":{},\
+            "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"probes\":{},\"disasm\":{},\"calls_tail\":{},\"stall_kind\":{},\"stall_stacks\":{},\
              \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
              \"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
              \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3}}}",
@@ -244,6 +276,10 @@ impl Report {
             self.passed_early,
             fault.map_or_else(|| "null".to_owned(), |f| json_quoted(&f)),
             json_list(&hints),
+            json_list(&probes),
+            json_list(disasm),
+            json_list(calls),
+            json_quoted(&self.stall_kind),
             json_list(&self.stall_stacks),
             self.progress.imports_bound,
             self.progress.tls_callbacks,
@@ -340,14 +376,31 @@ impl Report {
     }
 }
 
-pub fn write_report(out: &Path, report: &Report) -> Result<()> {
+pub fn write_report(
+    out: &Path,
+    report: &Report,
+    disasm: &[String],
+    calls: &[String],
+) -> Result<()> {
     let lines = report.lines();
     let mut text = std::fs::File::create(out.join("report.txt"))?;
     for line in &lines {
         writeln!(text, "{line}")?;
     }
+    if !disasm.is_empty() {
+        writeln!(text, "fault disasm:")?;
+        for line in disasm {
+            writeln!(text, "  {line}")?;
+        }
+    }
+    if !calls.is_empty() {
+        writeln!(text, "last {} traced calls:", calls.len())?;
+        for call in calls {
+            writeln!(text, "  {call}")?;
+        }
+    }
     text.flush()?;
-    std::fs::write(out.join("report.json"), report.json(&lines))?;
+    std::fs::write(out.join("report.json"), report.json(&lines, disasm, calls))?;
     Ok(())
 }
 

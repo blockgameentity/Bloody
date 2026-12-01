@@ -950,6 +950,7 @@ pub fn run(
     // The *title's* path names the image in a crash report; the cache
     // directory is where the mapping lives, not what it is.
     let image = victory_loader::linux::image::load_prepared(&prepared, exe)?;
+    victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
     let image_name = prepared.file_name();
     drop(original);
     victory_hle::runtime::set_main_image(image.base());

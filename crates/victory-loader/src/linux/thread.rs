@@ -76,7 +76,7 @@ pub(crate) fn builder(stack_size: usize) -> std::thread::Builder {
 /// exists), delivers `DLL_THREAD_ATTACH`, runs `body` in a guest frame,
 /// then delivers `DLL_THREAD_DETACH` and detaches. Returns `body`'s result,
 /// or the code given to `ExitThread`.
-pub(crate) fn run_guest(ready: impl FnOnce(), body: impl FnOnce() -> u32) -> u32 {
+pub fn run_guest(ready: impl FnOnce(), body: impl FnOnce() -> u32) -> u32 {
     windows_fpu();
     let teb = attach_block();
     ready();

@@ -128,6 +128,7 @@ pub mod resource;
 #[cfg(windows)]
 pub mod save_share;
 pub mod root;
+mod root_portable;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

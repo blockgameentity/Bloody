@@ -75,6 +75,11 @@ pub struct Options {
     pub repeat: Option<u64>,
     pub baseline: Option<PathBuf>,
     pub parallel: u64,
+    pub disasm: bool,
+    pub break_rva: Option<String>,
+    pub hle_ret: Option<String>,
+    pub patch: Option<String>,
+    pub build: bool,
 }
 
 /// Parses CLI arguments for `victory-soak`.
@@ -108,6 +113,11 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         repeat: None,
         parallel: 1,
         baseline: None,
+        disasm: true,
+        break_rva: None,
+        hle_ret: None,
+        patch: None,
+        build: false,
     };
     let mut argv = argv.peekable();
     while let Some(arg) = argv.next() {
@@ -157,6 +167,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--no-vram" => options.vram = None,
             "--cpu" => options.cpu = true,
             "--no-cpu" => options.cpu = false,
+            "--disasm" => options.disasm = true,
+            "--no-disasm" => options.disasm = false,
+            "--break" => options.break_rva = Some(value("--break")?),
+            "--hle-ret" => options.hle_ret = Some(value("--hle-ret")?),
+            "--patch" => options.patch = Some(value("--patch")?),
+            "--build" => options.build = true,
             "--heap" => options.heap = true,
             "--help" | "-h" => {
                 println!(

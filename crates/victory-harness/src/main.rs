@@ -11,10 +11,12 @@ mod gpu_lines;
 mod procfs;
 mod repeat;
 mod report;
+mod report_extra;
 mod run;
 mod sample;
 mod soak;
 mod soak_run;
+mod stall_fmt;
 mod vram;
 
 use run::{EXIT_ERROR, EXIT_OK, Watchdog};
@@ -50,6 +52,31 @@ fn run() -> Result<()> {
         )
         .init();
     let options = cli::parse(std::env::args_os().skip(1))?;
+    if options.build {
+        let t0 = std::time::Instant::now();
+        let output = std::process::Command::new("nix")
+            .args([
+                "develop",
+                "--impure",
+                "--command",
+                "cargo",
+                "build",
+                "-p",
+                "victory",
+            ])
+            .output()
+            .context("running --build")?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            eprint!("{err}");
+            anyhow::bail!("--build failed with {}", output.status);
+        }
+        eprintln!("build         ok ({:.2}s)", t0.elapsed().as_secs_f64());
+    } else if let Some(bin) = options.command.first()
+        && let Some(warning) = report_extra::check_stale_binary(bin)
+    {
+        eprintln!("{warning}");
+    }
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("creating {}", options.out.display()))?;
 
@@ -129,8 +156,23 @@ fn run() -> Result<()> {
     let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
     let report = soak_run::soak(&options, budget.max_rss << 20, 1)?;
     drop(place);
-    report::write_report(&options.out, &report)?;
-    for line in report.lines() {
+    let disasm = if options.disasm && report.crashed {
+        report
+            .fault_site()
+            .map(|site| report_extra::disasm_fault(&options.command, &site))
+            .unwrap_or_default()
+    } else if options.disasm && report.stalled {
+        report_extra::disasm_stall(&options.command, &report.stall_stacks)
+    } else {
+        Vec::new()
+    };
+    let calls = if report.crashed || report.stalled {
+        report_extra::call_tail(report.trace_file.as_deref(), 20)
+    } else {
+        Vec::new()
+    };
+    report::write_report(&options.out, &report, &disasm, &calls)?;
+    for line in report_extra::terminal_lines(&options.command, &report, &disasm, &calls) {
         println!("{line}");
     }
     if !report.passed_early

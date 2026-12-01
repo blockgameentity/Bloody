@@ -11,10 +11,12 @@
 //! - [`watch`]: write watching for the GPU side's copies of title memory.
 //! - `stacks`: `VICTORY_STACKS` (diagnostics builds).
 
-mod asm;
+pub(crate) mod asm;
 pub mod context;
 mod emulate;
+pub(crate) mod fault_dump;
 pub mod image;
+pub mod probes;
 pub mod seh;
 pub mod signals;
 pub mod stacks;

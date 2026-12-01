@@ -398,12 +398,45 @@ pub unsafe extern "win64" fn CreateFile2(
 }
 
 /// `ReadFile`.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: usize,
+}
+
+fn overlapped_offset(overlapped: *mut c_void) -> Option<i64> {
+    if overlapped.is_null() {
+        return None;
+    }
+    // SAFETY: caller passed a valid `OVERLAPPED` structure.
+    let ov = unsafe { &*(overlapped.cast::<Overlapped>()) };
+    let off = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+    Some(off as i64)
+}
+
+fn complete_overlapped(overlapped: *mut c_void, transferred: usize) {
+    if overlapped.is_null() {
+        return;
+    }
+    // SAFETY: caller passed a valid writable `OVERLAPPED` structure.
+    let ov = unsafe { &mut *(overlapped.cast::<Overlapped>()) };
+    ov.internal = 0; // STATUS_SUCCESS
+    ov.internal_high = transferred;
+    let ev = ov.h_event & !1;
+    if ev != 0 {
+        crate::linux::w32_synch::SetEvent(ev);
+    }
+}
+
 pub unsafe extern "win64" fn ReadFile(
     handle: usize,
     buffer: *mut u8,
     count: u32,
     read: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
 ) -> i32 {
     if !read.is_null() {
         // SAFETY: the title passes room for the count.
@@ -413,10 +446,16 @@ pub unsafe extern "win64" fn ReadFile(
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let offset = overlapped_offset(overlapped);
     let got = with_file(handle, |file| {
         // SAFETY: a descriptor this module opened, and the title's buffer of
         // `count` writable bytes.
-        unsafe { libc::read(file.fd, buffer.cast(), count as usize) }
+        unsafe {
+            match offset {
+                Some(off) => libc::pread(file.fd, buffer.cast(), count as usize, off),
+                None => libc::read(file.fd, buffer.cast(), count as usize),
+            }
+        }
     });
     match got {
         Some(n) if n >= 0 => {
@@ -424,6 +463,7 @@ pub unsafe extern "win64" fn ReadFile(
                 // SAFETY: as above.
                 unsafe { read.write_unaligned(n as u32) };
             }
+            complete_overlapped(overlapped, n as usize);
             // A short read at the end is reported as EOF, as Windows does.
             if n == 0 && count > 0 {
                 teb::set_last_error(ERROR_HANDLE_EOF);
@@ -447,7 +487,7 @@ pub unsafe extern "win64" fn WriteFile(
     buffer: *const u8,
     count: u32,
     written: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
 ) -> i32 {
     if !written.is_null() {
         // SAFETY: the title passes room for the count.
@@ -457,10 +497,16 @@ pub unsafe extern "win64" fn WriteFile(
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let offset = overlapped_offset(overlapped);
     let put = with_file(handle, |file| {
         // SAFETY: a descriptor this module opened, and the title's buffer of
         // `count` readable bytes.
-        unsafe { libc::write(file.fd, buffer.cast(), count as usize) }
+        unsafe {
+            match offset {
+                Some(off) => libc::pwrite(file.fd, buffer.cast(), count as usize, off),
+                None => libc::write(file.fd, buffer.cast(), count as usize),
+            }
+        }
     });
     match put {
         Some(n) if n >= 0 => {
@@ -468,6 +514,7 @@ pub unsafe extern "win64" fn WriteFile(
                 // SAFETY: as above.
                 unsafe { written.write_unaligned(n as u32) };
             }
+            complete_overlapped(overlapped, n as usize);
             1
         }
         Some(_) => {

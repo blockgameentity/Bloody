@@ -339,26 +339,39 @@ impl std::fmt::Write for Line {
     }
 }
 
-/// Where `rip` is in this binary as a file offset, or `None` if it is not in
-/// it (a fault in a library, in a title image, or in a JIT's memory).
-///
-/// The mapping's own offset is used, not a base: the load address and the file
-/// offset differ by the ELF header, and only `/proc/self/maps` knows both.
+/// Where `rip` is in this binary as an ELF virtual address (ready for `addr2line`),
+/// or `None` if it is not in our executable.
 fn own_code_offset(rip: u64) -> Option<u64> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let line = maps.lines().find(|line| {
-        line.contains(" r-xp ")
-            && line
-                .rsplit(' ')
-                .next()
-                .is_some_and(|path| path.ends_with(env!("CARGO_PKG_NAME")) || path.contains("victory"))
-    })?;
-    let mut parts = line.split_whitespace();
-    let range = parts.next()?;
-    let _perms = parts.next()?;
-    let offset = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let start = u64::from_str_radix(range.split('-').next()?, 16).ok()?;
-    Some(offset.wrapping_add(rip.checked_sub(start)?))
+    struct Match {
+        rip: usize,
+        vaddr: Option<u64>,
+    }
+    unsafe extern "C" fn each(
+        info: *mut libc::dl_phdr_info,
+        _: libc::size_t,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        let (info, m) = unsafe { (&*info, &mut *data.cast::<Match>()) };
+        let base = info.dlpi_addr as usize;
+        for i in 0..info.dlpi_phnum as usize {
+            let ph = unsafe { &*info.dlpi_phdr.add(i) };
+            if ph.p_type == libc::PT_LOAD && ph.p_flags & libc::PF_X != 0 {
+                let lo = base.wrapping_add(ph.p_vaddr as usize);
+                let hi = lo.wrapping_add(ph.p_memsz as usize);
+                if m.rip >= lo && m.rip < hi {
+                    m.vaddr = Some((m.rip - base) as u64);
+                    return 1;
+                }
+            }
+        }
+        1 // only inspect the main executable (first entry)
+    }
+    let mut m = Match {
+        rip: rip as usize,
+        vaddr: None,
+    };
+    unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut m).cast()) };
+    m.vaddr
 }
 
 /// A fault that is not a title exception: say so, then pass it to the
@@ -438,6 +451,12 @@ extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, raw: *mut libc:
         return;
     }
     let trap = g[libc::REG_TRAPNO as usize] as u64;
+    if signal == libc::SIGTRAP && trap == 3 && super::probes::on_int3(uc) {
+        return;
+    }
+    if signal == libc::SIGTRAP && trap == 1 && super::probes::on_single_step(uc) {
+        return;
+    }
     // A write to a block the GPU side guards, by title code or ours: taken
     // before anyone sees it, and the write is retried.
     if signal == libc::SIGSEGV

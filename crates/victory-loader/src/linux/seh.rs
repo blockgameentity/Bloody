@@ -560,43 +560,7 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
 /// The first four words at `rcx` are read as well, guarded: the pointer may be
 /// nonsense, and a reporter that faults while reporting loses the report.
 fn formats_arguments(context: &Context) -> String {
-    const RCX: usize = 1;
-    const RDX: usize = 2;
-    const R8: usize = 8;
-    const R9: usize = 9;
-    let gpr = &context.gpr;
-    let first = gpr[RCX];
-    let mut text = format!(
-        // `rAX` is the *call's own result*: an `int3` after `test eax, eax` is
-        // a title asserting on what we returned, so without the value the
-        // report says "it asserted" and not "it asserted because the call
-        // answered 0".
-        " regs@fault[rAX={:#x} rCX={first:#x} rDX={:#x} r8={:#x} r9={:#x}]",
-        gpr[0], gpr[RDX], gpr[R8], gpr[R9]
-    );
-    // SAFETY: reading the guest's own memory. Two reads, both bounded to four
-    // words: the object `rCX` points at (its first word is its vtable, which
-    // is what an interface thunk dereferences), and, through that vtable, the
-    // slot an `int3`-landing tail call came from. A fault here is caught by the
-    // same dispatcher that is already reporting.
-    if first != 0 {
-        let words = unsafe { std::slice::from_raw_parts(first as *const u64, 4) };
-        text.push_str(&format!(
-            " [at rCX]={:#x},{:#x},{:#x},{:#x}",
-            words[0], words[1], words[2], words[3]
-        ));
-        // A target inside the image, reported as `rip-relative`, is what says
-        // whether an `int3` was *executed* or *jumped to*: a vtable slot
-        // pointing into the padding after a thunk is a different bug from one
-        // pointing at a real function that then asserts.
-        let vtable = words[0];
-        if vtable != 0 {
-            let slot = unsafe { *((vtable + 0xe0) as *const u64) };
-            text.push_str(&format!(" [vtable+0xe0]={slot:#x}"));
-        }
-
-    }
-    text
+    super::fault_dump::format_inline(context)
 }
 
 /// First chance for (record, context): vectored handlers, frame handlers,
@@ -611,7 +575,7 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
     // `trace::enter_report`.
     let was_tracing = crate::trace::enter_report();
     crate::thunks::write_trace();
-    if std::env::var_os("VICTORY_SEH_TRACE").is_some() {
+    if std::env::var_os("VICTORY_SEH_TRACE").is_some_and(|v| v != "0") {
         // Always on stderr, not through `tracing`: this runs on the faulting
         // thread with a title context, and the report is the whole point.
         // Eight frames, named cheaply: this runs on the alternate signal
@@ -625,11 +589,6 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
             .iter()
             .map(|&pc| crate::trace::plain_location(pc as usize))
             .collect();
-        // The arguments the faulting function was *given*, in the guest's own
-        // convention (rcx, rdx, r8, r9). A title's assert is usually "a field
-        // of my argument is wrong", and without these the report names the
-        // instruction and not the value: four words turn "it asserted" into
-        // "it asserted because this handle was 0".
         let arguments = formats_arguments(context);
         eprintln!(
             "VIctory: first chance {:#x} at {} ({:x?}) frames {:?}{arguments}",
@@ -638,6 +597,7 @@ pub(crate) fn dispatch(record: &mut ExceptionRecord, context: &mut Context) -> !
             record.parameters(),
             named
         );
+        super::fault_dump::print_details(context);
     }
     if tracing::enabled!(target: "victory_loader::seh", tracing::Level::DEBUG) {
         let mut frames = [0u64; 12];

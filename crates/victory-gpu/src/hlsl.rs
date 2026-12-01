@@ -254,7 +254,7 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
     };
     use windows::Win32::System::LibraryLoader::GetProcAddress;
     use windows::core::{Interface, PCWSTR, w};
-    type Create = unsafe extern "system" fn(
+    type Create = unsafe extern "win64" fn(
         *const windows::core::GUID,
         *const windows::core::GUID,
         *mut *mut std::ffi::c_void,

@@ -779,25 +779,54 @@ fn format(specifier: &[u16], arguments: &mut Arguments, sink: &mut Sink<'_>) -> 
                 precision = Some(value);
             }
         }
-        // Length, which only decides how wide an integer read is.
+        // Length modifier (Windows LLP64: int and long are 32-bit; ll/z/j/t/I64 are 64-bit).
         let mut wide_text = false;
-        let mut long = false;
+        let mut int_bits: u8 = 32;
         while index < specifier.len() {
             match specifier[index] as u8 {
-                b'h' => index += 1,
+                b'h' => {
+                    if specifier.get(index + 1).copied() == Some(u16::from(b'h')) {
+                        int_bits = 8;
+                        index += 2;
+                    } else {
+                        int_bits = 16;
+                        index += 1;
+                    }
+                }
                 b'l' => {
-                    long = true;
-                    wide_text = true;
-                    index += 1;
+                    if specifier.get(index + 1).copied() == Some(u16::from(b'l')) {
+                        int_bits = 64;
+                        index += 2;
+                    } else {
+                        wide_text = true;
+                        index += 1;
+                    }
                 }
                 b'w' => {
                     wide_text = true;
                     index += 1;
                 }
-                b'z' | b'j' | b't' | b'I' | b'L' => {
-                    long = true;
+                b'I' => {
+                    if specifier.get(index + 1).copied() == Some(u16::from(b'6'))
+                        && specifier.get(index + 2).copied() == Some(u16::from(b'4'))
+                    {
+                        int_bits = 64;
+                        index += 3;
+                    } else if specifier.get(index + 1).copied() == Some(u16::from(b'3'))
+                        && specifier.get(index + 2).copied() == Some(u16::from(b'2'))
+                    {
+                        int_bits = 32;
+                        index += 3;
+                    } else {
+                        int_bits = 64;
+                        index += 1;
+                    }
+                }
+                b'z' | b'j' | b't' => {
+                    int_bits = 64;
                     index += 1;
                 }
+                b'L' => index += 1,
                 _ => break,
             }
         }
@@ -805,7 +834,6 @@ fn format(specifier: &[u16], arguments: &mut Arguments, sink: &mut Sink<'_>) -> 
             break;
         };
         index += 1;
-        let _ = long;
         // The formatted body, before padding.
         let body: Vec<u16> = match conversion as u8 {
             b'%' => vec![u16::from(b'%')],
@@ -846,7 +874,13 @@ fn format(specifier: &[u16], arguments: &mut Arguments, sink: &mut Sink<'_>) -> 
                 out
             }
             b'd' | b'i' => {
-                let value = arguments.integer();
+                let raw = arguments.integer();
+                let value = match int_bits {
+                    8 => i64::from(raw as i8),
+                    16 => i64::from(raw as i16),
+                    32 => i64::from(raw as i32),
+                    _ => raw,
+                };
                 let negative = value < 0;
                 let magnitude = value.unsigned_abs();
                 let mut digits = digits(magnitude, 10, false);
@@ -870,7 +904,13 @@ fn format(specifier: &[u16], arguments: &mut Arguments, sink: &mut Sink<'_>) -> 
                 format!("{sign}{digits}").encode_utf16().collect()
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let value = arguments.word();
+                let raw = arguments.word();
+                let value = match int_bits {
+                    8 => u64::from(raw as u8),
+                    16 => u64::from(raw as u16),
+                    32 => u64::from(raw as u32),
+                    _ => raw,
+                };
                 let base = match conversion as u8 {
                     b'u' => 10,
                     b'o' => 8,
@@ -1182,14 +1222,7 @@ pub unsafe extern "win64" fn __stdio_common_vfwprintf(
 /// wrong configuration rather than a crash, so the whole of `scanf` is left
 /// unimplemented *on purpose*: it answers "no conversions", which every caller
 /// checks, instead of filling variables with numbers read from the wrong place.
-pub extern "win64" fn __stdio_common_vsscanf() -> i32 {
-    0
-}
-
-/// See [`__stdio_common_vsscanf`].
-pub extern "win64" fn __stdio_common_vswscanf() -> i32 {
-    0
-}
+pub use super::ucrt_scanf::{__stdio_common_vsscanf, __stdio_common_vswscanf};
 
 /// `_open`: a descriptor, which is what `fopen` builds on and what a title
 /// that wants unbuffered I/O uses directly.

@@ -29,6 +29,7 @@ pub mod ucrt_heap;
 pub mod ucrt_locale;
 pub mod ucrt_math;
 pub mod ucrt_runtime;
+pub mod ucrt_scanf;
 pub mod ucrt_stdio;
 pub mod ucrt_startup;
 pub mod ucrt_string;

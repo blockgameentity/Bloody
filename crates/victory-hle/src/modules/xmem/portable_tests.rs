@@ -74,16 +74,17 @@ mod tests {
         assert!(information.base_address.is_null(), "released");
     }
 
-    /// Physical pages are refused with the code every caller handles, and
-    /// answer a null, rather than being faked with ordinary memory.
+    /// Physical pages allocate sparse memfd-backed 64 KiB pages with 16-aligned frame numbers.
     #[test]
-    fn physical_pages_are_refused_honestly() {
-        let mut slot: usize = 1;
-        let out = (&raw mut slot).cast::<*mut c_void>();
-        assert_eq!(XMemAllocatePhysicalPages(4096, 0, out), 0);
-        // SAFETY: `out` is a live local.
-        assert!(unsafe { *out }.is_null(), "nothing was granted");
-        assert_eq!(XMemFreePhysicalPages(std::ptr::null_mut(), 0), 1);
+    fn physical_pages_allocate_and_free() {
+        let mut count: usize = 4;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 4);
+        for &p in &pages {
+            assert!(p != 0 && p % 16 == 0, "unexpected page number {p:#x}");
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
 

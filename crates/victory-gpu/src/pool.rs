@@ -722,7 +722,7 @@ unsafe impl Sync for Methods {}
 
 static RECLAIM: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
 
-unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     const E_NOINTERFACE: HRESULT = HRESULT(0x8000_4002_u32 as i32);
     // SAFETY: COM's arguments.
     unsafe {
@@ -753,7 +753,7 @@ unsafe fn ours(this: *mut c_void) -> bool {
     count < (1 << 24)
 }
 
-unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
     // SAFETY: the caller says this is one of ours; `ours` says whether it is.
     if !unsafe { ours(this) } {
         return 1;
@@ -762,7 +762,7 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     unsafe { (*this.cast::<Reclaim>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
-unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
     // SAFETY: the caller says this is one of ours; `ours` says whether it is.
     if !unsafe { ours(this) } {
         return 0;

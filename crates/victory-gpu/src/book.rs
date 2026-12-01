@@ -171,7 +171,7 @@ struct Methods([*const (); 3]);
 unsafe impl Sync for Methods {}
 static NOTICE: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
 
-unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: COM's arguments.
     unsafe {
         if out.is_null() {
@@ -209,7 +209,7 @@ unsafe fn ours(this: *mut c_void) -> bool {
 /// gets near it, and a foreign pointer's word is arbitrary.
 const PLAUSIBLE: u32 = 1 << 24;
 
-unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
     // SAFETY: the caller says this is one of ours; `ours` says whether it is.
     if !unsafe { ours(this) } {
         tracing::debug!(
@@ -222,7 +222,7 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     unsafe { (*this.cast::<Notice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
-unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
     // SAFETY: the caller says this is one of ours; `ours` says whether it is.
     if !unsafe { ours(this) } {
         return 0;

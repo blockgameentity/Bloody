@@ -271,7 +271,7 @@ static TOLD_SIZES: std::sync::LazyLock<Mutex<Told>> = std::sync::LazyLock::new(M
 /// desc. A size asked now uses the title's form only when it has been seen.
 static STREAMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-type Prebuild = extern "system" fn(*mut c_void, *const c_void, *const c_void, *mut u64);
+type Prebuild = extern "win64" fn(*mut c_void, *const c_void, *const c_void, *mut u64);
 
 /// The real builder methods, where the title's imports pointed.
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -280,7 +280,7 @@ const PREBUILD: usize = 1;
 
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`: the
 /// sizes the builder says a structure and its scratch memory need.
-extern "system" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *const c_void, info: *mut u64) {
+extern "win64" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *const c_void, info: *mut u64) {
     let real = REAL[PREBUILD].load(Ordering::Relaxed);
     if real == 0 {
         return;
@@ -422,7 +422,7 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
-extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
+extern "win64" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
     let answered = if answers() {
         answer_sizes(this, n, descs as u64)
     } else {
@@ -431,7 +431,7 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
     let real = REAL[BATCHED].load(Ordering::Relaxed);
     if real != 0 {
         // SAFETY: the method the title imported, with the title's arguments.
-        let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
+        let real: extern "win64" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
         real(this, list, n, descs);
     }
     // The builder may have recorded a size while it ran; the title needs
@@ -608,7 +608,7 @@ mod tests {
     }
 
     /// The builder's prebuild method in the test below: 0x1000 a geometry.
-    extern "system" fn told(_: *mut c_void, inputs: *const c_void, _: *const c_void, info: *mut u64) {
+    extern "win64" fn told(_: *mut c_void, inputs: *const c_void, _: *const c_void, info: *mut u64) {
         // SAFETY: the test's inputs and its three qwords.
         unsafe {
             let n = inputs.cast::<u32>().add(2).read_unaligned();

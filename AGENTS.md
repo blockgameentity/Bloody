@@ -53,6 +53,27 @@ nix develop --impure --command cargo build -p victory -p victory-harness
     --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
 ```
 
+- **Auto-diagnostics on crash & stall (default on):** `victory-soak` defaults
+  `VICTORY_SEH_TRACE=1`, captures full GPRs (`rAX..r15`) + fault-safe memory
+  and stack string previews, auto-disassembles the top 3 main-image fault frames
+  (or top 2 stalled guest frames; opt out with `--no-disasm`), prints the last
+  20 run-length-compressed HLE calls (with captured path/string args), filters
+  startup noise on stdout, and writes structured `probes`, `disasm`,
+  `calls_tail`, and `stall_kind` fields to `report.json`. Read `victory-soak`'s
+  output first before running separate `inspect --disasm` calls.
+- **Zero-rebuild CLI flags (prefer over env-var prefixes):**
+  - `--break <rva[:count[:[reg+off]]][,...]>` (`VICTORY_BREAK_RVA`): arms live
+    `int3` probes that log `rCX/rDX/r8/r9/rAX/rSI/rDI/r12..r15`, ASCII/UTF-16LE
+    previews, and optional `[reg+off]` memory reads, then single-steps and
+    re-arms up to `count` hits (default 5). **Use `--break` to inspect live
+    arguments/structs in a 0.2s soak run instead of statically reversing callers.**
+  - `--hle-ret <Symbol=hex[,...]>` (`VICTORY_HLE_RET`): overrides any import's
+    return value without recompiling.
+  - `--patch <rva:old:new[,...]>` (`VICTORY_TITLE_PATCH`): patches guest code
+    bytes at load.
+  - `--build`: rebuilds `victory` before running. Without `--build`,
+    `victory-soak` automatically warns if the binary is older than any `.rs`
+    file in `crates/` or `apps/`.
 - **Batch iteration:** `--repeat 8 --parallel 8 --baseline <prev-out>` runs
   eight boots in parallel, tallies each fault site, diffs `gone`/`new`/`still
   there` rates against the previous batch, and writes `repeat.json` + `faults.txt`.
@@ -61,15 +82,21 @@ nix develop --impure --command cargo build -p victory -p victory-harness
   the first crash or stall.
 - **Live memory watch:** `--watch +0xRVA` (or absolute `0xADDR`, comma-separated
   for multiple) samples mappings and distinct 64-bit values while the child runs.
-- **Stall diagnosis:** On stall, `victory-soak` captures thread stacks via
-  parent-side `ptrace` + `SIGUSR2` (`.pdata`/image-resolved in `victory-loader`)
-  before killing the process group.
+- **Stall diagnosis:** On stall, `victory-soak` samples a 150 ms CPU/disk delta
+  to classify `DEADLOCK (0% CPU)` vs `SPIN-LOOP` vs `BUSY`, flushes `calls-*.txt`
+  and dumps `.pdata`/image-resolved thread stacks on `SIGUSR2`, symbolizes
+  `victory+0x...` host frames via `addr2line`, deduplicates identical worker
+  stacks, and summarizes `/proc` wait channels on stdout before killing the
+  process group.
 - **Call trace (`VICTORY_TRACE_CALLS`):** **On by default** (set
   `VICTORY_TRACE_CALLS=0` when benchmarking untraced paths). Keeps a lock-free
-  ring of the last 4,096 HLE calls with **return values** (`dll!symbol -> 0x<ret>`),
-  written per run to `<out>/calls-*.txt` (`VICTORY_TRACE_FILE`). `victory-soak`
-  summarizes common and differential call tails automatically. Its sibling
-  `VICTORY_HLE_TRACE` is slow and changes timing — use only for targeted questions.
+  ring of the last 4,096 HLE calls with **return values and fault-safe
+  path/string argument previews** (`dll!symbol("G:\appdata0.rpf") -> 0x<ret>`,
+  including both sides of `strcmp`/`_strnicmp`), flushed on crash, exit, and
+  `SIGUSR2` stalls to `<out>/calls-*.txt` (`VICTORY_TRACE_FILE`). Repeating
+  1–4 call poll cycles (e.g. `QPC; Sleep`) are run-length compressed in the
+  report tail. Its sibling `VICTORY_HLE_TRACE` is slow and changes timing — use
+  only for targeted questions.
 - **CPU profiling:** `--no-cpu` is the default (`--cpu` opts in to `hotpath`).
 
 The only exception to running through `victory-soak` is a run that *must* be
@@ -78,17 +105,19 @@ interactive — a window, input, or a live frame time worth measuring.
 ## Bring-up & Perf Toolkit
 
 - **Annotated x86-64 disassembly & xrefs:**
-  - `victory inspect <title.exe> --disasm <rva[:len]>` decodes the `.pdata`
-    function with `-->` on the fault RVA, resolving RIP-relative IAT calls
-    (`; IAT dll!symbol`) and `.rdata` ASCII/UTF-16LE strings.
+  - `victory inspect <title.exe> --disasm <rva1[:len],rva2[:0xlen],...>` decodes
+    one or more comma-separated `.pdata` functions in a single invocation (both
+    decimal and `0x` hex lengths supported), with `-->` on each target RVA,
+    resolving RIP-relative IAT calls (`; IAT dll!symbol`) and `.rdata`
+    ASCII/UTF-16LE strings. Batch multiple RVAs into one `--disasm` call.
   - `victory inspect <title.exe> --find-string <text>` locates ASCII/UTF-16LE
     strings and their RVAs.
   - `victory inspect <title.exe> --xrefs <symbol|rva>` finds `.pdata` functions
     referencing an IAT import or RVA.
 - **Zero-rebuild hypothesis testing:**
-  - `VICTORY_HLE_RET=<Symbol>=<hex>[,<Dll!Symbol>=<hex>...]` overrides any
-    import's return value without recompiling.
-  - `VICTORY_TITLE_PATCH=<rva>:<old>:<new>` patches guest code bytes at load.
+  - Prefer `victory-soak --break`, `--hle-ret`, and `--patch` flags (or their
+    underlying env vars `VICTORY_BREAK_RVA`, `VICTORY_HLE_RET`,
+    `VICTORY_TITLE_PATCH`).
 - **`perf-loop` plugin tools:** `boot` (supports `repeat_count`, `parallel`,
   `watch`, `patch`, `hle_ret`, `stop_on`, `fail_fast`, `rebuild`, auto-baseline
   diff, auto-disasm, stale-binary check), `probe_ret` (parallel HLE return-value

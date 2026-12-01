@@ -126,28 +126,49 @@ fn break_into_debugger() {
 }
 
 
-// Return trampoline for traced HLE calls: saves `rax` + `xmm0`, records the
-// return value via `trace_leave`, restores `rax` + `xmm0`, and jumps to the
-// caller's original return address (in volatile `r11`).
+// Return trampoline for traced HLE calls: saves `rax`, `rdx`, Win64 callee-saved
+// `rdi`/`rsi` and `xmm0` + `xmm6..xmm15` (which SysV `trace_leave` may clobber),
+// keeps `%rsp` 16-byte aligned before `callq`, records the return value, restores
+// everything, and jumps to the caller's original return address (in volatile `r11`).
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 ::core::arch::global_asm!(
     concat!(
         ".text\n.p2align 4\n.globl victory_trace_ret\nvictory_trace_ret:\n",
-        "subq $0x38, %rsp\n",
+        "subq $0xd0, %rsp\n",
         "movq %rax, 0x00(%rsp)\n",
         "movq %rdx, 0x08(%rsp)\n",
-        "movdqu %xmm0, 0x10(%rsp)\n",
-        "movq %rdi, 0x20(%rsp)\n",
-        "movq %rsi, 0x28(%rsp)\n",
+        "movq %rdi, 0x10(%rsp)\n",
+        "movq %rsi, 0x18(%rsp)\n",
+        "movdqu %xmm0,  0x20(%rsp)\n",
+        "movdqu %xmm6,  0x30(%rsp)\n",
+        "movdqu %xmm7,  0x40(%rsp)\n",
+        "movdqu %xmm8,  0x50(%rsp)\n",
+        "movdqu %xmm9,  0x60(%rsp)\n",
+        "movdqu %xmm10, 0x70(%rsp)\n",
+        "movdqu %xmm11, 0x80(%rsp)\n",
+        "movdqu %xmm12, 0x90(%rsp)\n",
+        "movdqu %xmm13, 0xa0(%rsp)\n",
+        "movdqu %xmm14, 0xb0(%rsp)\n",
+        "movdqu %xmm15, 0xc0(%rsp)\n",
         "movq %rax, %rdi\n",
         "callq {trace_leave}\n",
         "movq %rax, %r11\n",
-        "movdqu 0x10(%rsp), %xmm0\n",
+        "movdqu 0x20(%rsp), %xmm0\n",
+        "movdqu 0x30(%rsp), %xmm6\n",
+        "movdqu 0x40(%rsp), %xmm7\n",
+        "movdqu 0x50(%rsp), %xmm8\n",
+        "movdqu 0x60(%rsp), %xmm9\n",
+        "movdqu 0x70(%rsp), %xmm10\n",
+        "movdqu 0x80(%rsp), %xmm11\n",
+        "movdqu 0x90(%rsp), %xmm12\n",
+        "movdqu 0xa0(%rsp), %xmm13\n",
+        "movdqu 0xb0(%rsp), %xmm14\n",
+        "movdqu 0xc0(%rsp), %xmm15\n",
         "movq 0x00(%rsp), %rax\n",
         "movq 0x08(%rsp), %rdx\n",
-        "movq 0x20(%rsp), %rdi\n",
-        "movq 0x28(%rsp), %rsi\n",
-        "addq $0x38, %rsp\n",
+        "movq 0x10(%rsp), %rdi\n",
+        "movq 0x18(%rsp), %rsi\n",
+        "addq $0xd0, %rsp\n",
         "jmpq *%r11\n",
     ),
     trace_leave = sym crate::trace::trace_leave,

@@ -116,7 +116,7 @@ type Entry = extern "win64" fn(*mut c_void) -> u32;
 /// concerned.
 pub unsafe extern "win64" fn CreateThread(
     _attributes: *mut c_void,
-    _stack_size: usize,
+    stack_size: usize,
     entry: *mut c_void,
     parameter: *mut c_void,
     flags: u32,
@@ -126,17 +126,7 @@ pub unsafe extern "win64" fn CreateThread(
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // `CREATE_SUSPENDED` is honoured, and it has to be: a title that makes a
-    // thread suspended sets that thread's context up before letting it run,
-    // and a host thread that started anyway would read half-written state.
-    // The gate is the `suspended` count below, opened by `ResumeThread`.
     let suspended = u32::from(flags & 0x4 != 0);
-    // Numbered and pushed under one lock. Reading `len()`, dropping that guard
-    // and re-locking to push let two `CreateThread` calls racing each other
-    // read the same length: both threads got the same handle and the same
-    // `guest-N` name, and the first one's table entry was overwritten. A title
-    // that then resumes or waits on the duplicate holds a handle for a thread
-    // it no longer owns -- and the thread it does own is never told to run.
     let (started, handle, record) = {
         let mut threads = THREADS.lock();
         let started = threads.len();
@@ -144,7 +134,6 @@ pub unsafe extern "win64" fn CreateThread(
         let record: &'static GuestThread = Box::leak(Box::new(GuestThread {
             handle,
             priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
-            // A live thread, until its entry point answers.
             exit_code: AtomicU32::new(STILL_ACTIVE),
             resumed: AtomicU32::new(0),
             suspended: AtomicU32::new(suspended),
@@ -160,43 +149,35 @@ pub unsafe extern "win64" fn CreateThread(
     // as the thread does, which is the API's contract.
     let start: Entry = unsafe { std::mem::transmute(entry) };
     let argument = parameter as usize;
+    let stack = if stack_size == 0 {
+        2 << 20
+    } else {
+        stack_size.max(256 << 10)
+    };
     let exit = std::thread::Builder::new()
         .name(format!("guest-{started}"))
+        .stack_size(stack)
         .spawn(move || {
-            // A thread the title made suspended does not run until it is
-            // resumed, which is the whole of `CREATE_SUSPENDED`'s contract —
-            // but only for as long as a caller could still be setting it up.
-            // Waiting without a bound is a title that never resumes hanging
-            // the whole boot, which is worse than a thread that started a
-            // little early.
-            // The contract is that a suspended thread does not run until it
-            // is resumed, and that is load-bearing here rather than a nicety:
-            // the title creates a worker suspended, installs what it needs,
-            // and only then resumes it. Running early made the worker read a
-            // half-initialised global and assert.
-            //
-            // It waits without a deadline, and the boot cannot hang on that:
-            // a `CREATE_SUSPENDED` thread nobody resumes is a thread the
-            // title deliberately parked, and the process exits with it still
-            // parked. The old 100 ms bound traded exactly that hang for this
-            // race.
-            while suspended != 0 && record.resumed.load(Ordering::SeqCst) < suspended {
-                std::thread::park_timeout(std::time::Duration::from_millis(1));
-            }
-            if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-                // The start address names *which* worker a fault is on: a
-                // report that says only a thread handle cannot be traced back
-                // to the title code the thread runs.
-                eprintln!(
-                    "VIctory: guest thread {handle:#x} running start={}",
-                    victory_loader::linux::seh::locate(start as usize)
-                );
-            }
-            let code = start(argument as *mut c_void);
+            let code = victory_loader::linux::thread::run_guest(
+                || {},
+                move || {
+                    while record.suspended.load(Ordering::Acquire) > 0 {
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
+                    }
+                    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+                        eprintln!(
+                            "VIctory: guest thread {handle:#x} running start={}",
+                            victory_loader::linux::seh::locate(start as usize)
+                        );
+                    }
+                    let code = start(argument as *mut c_void);
+                    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+                        eprintln!("VIctory: guest thread {handle:#x} answered {code}");
+                    }
+                    code
+                },
+            );
             record.exit_code.store(code, Ordering::SeqCst);
-            if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-                eprintln!("VIctory: guest thread {handle:#x} answered {code}");
-            }
             code
         });
     match exit {
@@ -213,17 +194,29 @@ fn thread(handle: usize) -> Option<&'static GuestThread> {
     THREADS.lock().iter().copied().find(|t| t.handle == handle)
 }
 
-/// `ResumeThread`: one level of the suspension the title asked for.
-///
-/// The answer is the count before the call, or `-1` for a thread that is not
-/// ours — which is what the API reports, and what a title checks.
+/// `ResumeThread`: decrements the suspend count and returns the previous count
+/// (or `u32::MAX` for an unknown handle).
 pub extern "win64" fn ResumeThread(handle: usize) -> u32 {
     let Some(found) = thread(handle) else {
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     };
-    let before = found.resumed.fetch_add(1, Ordering::SeqCst);
-    before
+    found.resumed.fetch_add(1, Ordering::Relaxed);
+    let mut cur = found.suspended.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match found.suspended.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(prev) => return prev,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// `SuspendThread`: the depth is counted, and the thread is *not* stopped.
