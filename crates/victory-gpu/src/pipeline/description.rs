@@ -1,0 +1,152 @@
+//! The console's own pipeline descriptions: what device methods `0x1c8`
+//! and `0x218` take.
+//!
+//! Both are called `(this, description, iid, out)` with `description` a table
+//! of 16 `u64` words: word 0 is not a pair, and from word 1 on each pair is
+//! `(pointer, length)`. A run reports the pairs it was given (`device.rs`,
+//! `a pipeline description points at a block`); the blocks a run has reported
+//! so far start with a 64-bit shader key (`0x4005cf00...`, the 16 hex digits a
+//! run names a shader by) or with GFX10 code (`0xd5808d2e`, `110101` = VOP3),
+//! not with `DXBC`.
+//!
+//! So this classifies every block by its own magic ([`Kind`]), and the one
+//! shape it can act on today is a DXBC container: it is parsed with the same
+//! [`victory_shader::Container`] every other path uses, its stage comes from
+//! the `DXIL` part's program header, and it goes out through the same
+//! [`super::hand_out`] as `create_compute`. Nothing here invents a second
+//! parser or a second pipeline. A block of any other shape is named in the log
+//! and the method keeps refusing, so a run shows what still has to be written
+//! instead of making a pipeline out of bytes nobody has read.
+
+use super::Bytecode;
+
+/// Words in a description.
+pub(super) const WORDS: usize = 16;
+
+/// The most one block may be. A shader container is far under this, and a
+/// title's stray word must not become an allocation.
+const MAX_BLOCK: usize = 8 << 20;
+
+/// What a block's first bytes say it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// `"DXBC"`: a shader container, the one shape this can build from.
+    Container,
+    /// `"XBCH"`: a zlib-packed native program (`victory_shader::native`).
+    Native,
+    /// A dword whose top bits are a GFX10 encoding (`gfx10::Encoding`).
+    Gfx10,
+    /// A 64-bit shader key and nothing else this module knows.
+    Key,
+    /// None of the above.
+    Other,
+}
+
+/// One `(pointer, length)` pair of the description, and its first bytes.
+#[derive(Debug)]
+pub(super) struct Block {
+    pub(super) at: usize,
+    pub(super) len: usize,
+    pub(super) head: [u8; 32],
+    pub(super) kind: Kind,
+}
+
+/// What `head` starts with.
+fn kind_of(head: &[u8]) -> Kind {
+    match &head[0..4] {
+        b"DXBC" => return Kind::Container,
+        b"XBCH" | b"FSSM" => return Kind::Native,
+        _ => {}
+    }
+    let word = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    // gfx10/mod.rs: the top bits name the encoding, and a program starts at
+    // its own offset 0.
+    let gfx10 = match word >> 26 {
+        0b110101 | 0b110011 | 0b110110 | 0b110111 | 0b111000 | 0b111010 | 0b111100
+        | 0b111101 | 0b111110 => true,
+        0b110010 | 0b110011 => true,
+        _ => false,
+    };
+    if gfx10 {
+        return Kind::Gfx10;
+    }
+    // A shader key: the 64-bit value a run names a shader by, whose low dword
+    // reads `0x4005xxxx` in the keys reported so far.
+    let key = u64::from_le_bytes(head[0..8].try_into().expect("8 bytes"));
+    if key >> 40 == 0x40 && key >> 32 & 0xff == 0x05 {
+        return Kind::Key;
+    }
+    Kind::Other
+}
+
+/// Every `(pointer, length)` pair of a description, in order.
+///
+/// `read` is the host's fault-free reader: neither pointer is known to be
+/// mapped, so a pair that cannot be read is skipped rather than faulted on.
+pub(super) fn blocks(words: &[u64; WORDS], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Vec<Block> {
+    let mut out = Vec::new();
+    for pair in words.get(1..).unwrap_or_default().chunks_exact(2) {
+        let (at, len) = (pair[0] as usize, pair[1] as usize);
+        if at == 0 || len == 0 || len > MAX_BLOCK {
+            continue;
+        }
+        let mut head = [0u8; 32];
+        let shown = len.min(head.len());
+        if !read(at, &mut head[..shown]) {
+            continue;
+        }
+        let kind = kind_of(&head);
+        out.push(Block { at, len, head, kind });
+    }
+    out
+}
+
+/// The stage a container's `DXIL` part names, or `None` where it names none
+/// this build has a stage for (`dxil.rs`, `ShaderKind::from_raw`).
+pub(super) fn stage(container: &[u8]) -> Option<&'static str> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    // 0x00 program version: kind << 16 | major << 4 | minor.
+    let version = u32::from_le_bytes(dxil.data.get(0..4)?.try_into().ok()?);
+    Some(match (version >> 16) as u16 {
+        1 => "vertex",
+        0 => "pixel",
+        4 => "domain",
+        3 => "hull",
+        2 => "geometry",
+        5 => "compute",
+        13 => "mesh",
+        14 => "amplification",
+        _ => return None,
+    })
+}
+
+/// The description's shader container, at the stage its own `DXIL` part names.
+///
+/// `None` when no block is such a container; the caller logs every block's
+/// [`Kind`] and keeps refusing, as the method did before.
+pub(super) fn container(
+    words: &[u64; WORDS],
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) -> Option<(&'static str, Bytecode)> {
+    for block in blocks(words, read) {
+        if block.kind != Kind::Container {
+            continue;
+        }
+        let mut bytes = vec![0u8; block.len];
+        if !read(block.at, &mut bytes) {
+            continue;
+        }
+        if let Some(stage) = stage(&bytes) {
+            return Some((
+                stage,
+                Bytecode {
+                    code: block.at as *const u8,
+                    size: block.len,
+                },
+            ));
+        }
+    }
+    None
+}

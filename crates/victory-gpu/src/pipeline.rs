@@ -21,7 +21,9 @@ use std::mem::offset_of;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{
+    self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid,
+};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -743,6 +745,59 @@ pub(crate) extern "win64" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// Device method 0x1c8 and 0x218: the console's own pipeline description.
+///
+/// The description is 16 words of `(pointer, length)` pairs
+/// ([`description`]); the shader container among them is the pipeline, and it
+/// goes out exactly as `create_compute`'s bytecode does. Where no block is a
+/// container this refuses, which is what it did before, and says what the
+/// blocks were instead.
+pub(crate) extern "win64" fn create_described(
+    _: This,
+    desc: *const u64,
+    iid: *const Iid,
+    out: *mut This,
+    read: fn(usize, &mut [u8]) -> bool,
+) -> HRESULT {
+    // SAFETY: the title passes sixteen words (null is tolerated).
+    let Some(words) = (unsafe { desc.cast::<[u64; description::WORDS]>().as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let read = &read;
+    let blocks = description::blocks(words, read);
+    match description::container(words, read) {
+        Some((stage, code)) => {
+            let shaders = copy(stage, unsafe { &*std::ptr::from_ref(&code) })
+                .into_iter()
+                .collect();
+            tracing::info!(stage, size = code.size, "console pipeline description");
+            hand_out(
+                shaders,
+                #[cfg(windows)]
+                None,
+                iid,
+                out,
+            )
+        }
+        None => {
+            for block in &blocks {
+                tracing::warn!(
+                    at = format_args!("{:x}", block.at),
+                    len = block.len,
+                    kind = ?block.kind,
+                    first_bytes = format_args!("{:x?}", &block.head[..block.len.min(32)]),
+                    "a console pipeline description's block"
+                );
+            }
+            tracing::warn!(
+                blocks = blocks.len(),
+                "no shader container in a console pipeline description; the title goes without this pipeline"
+            );
+            E_NOTIMPL
+        }
+    }
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -846,6 +901,8 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+pub(crate) mod description;
 
 #[cfg(windows)]
 pub(crate) mod host;

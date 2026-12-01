@@ -4,6 +4,17 @@ Notes for anyone — human or agent — working in this repository.
 
 # Do not use shell grep and find, they are slow, use rg and fd for shell. Renai does not follow this rule and does not care since it gets executed in luau functions anyway
 
+## Do not use `objdump` (or any other outside disassembler). Use `victory inspect`.
+
+`victory inspect <image> --disasm <rva[:len]>` already decodes with iced-x86 and
+annotates what a bare disassembler cannot: `-->` targets, `.pdata` function
+bounds, IAT symbols and `.rdata` string previews. `--xrefs` and `--find-string`
+answer the questions `objdump` cross-referencing was being retyped for. Spawning
+`objdump` re-derives the RVA-to-file-offset arithmetic by hand, which is how
+several hours of this project's bring-up were spent on addresses nobody meant.
+If the disassembly is missing something the question needs, extend
+`apps/victory/src/disasm.rs` -- do not reach for a second decoder.
+
 ## Max 500-600 line cap, prefer 400.
 Depends on complexity but split up every .rs file if they are above a line cap. Use `scripts/gate.sh` (if it is not there then create it) for checking line cap and `cargo check` as the final gate, do not use it excessively.
 

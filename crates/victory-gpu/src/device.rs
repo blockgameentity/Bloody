@@ -386,9 +386,9 @@ fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "win64" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
+    this: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -462,7 +462,7 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
-    E_NOTIMPL
+    crate::pipeline::create_described(this, desc.cast(), iid, out, read_without_faulting)
 }
 
 /// The host device's state: the console's device is removed when the host's is
