@@ -759,6 +759,13 @@ pub(crate) extern "win64" fn create_described(
     out: *mut This,
     read: fn(usize, &mut [u8]) -> bool,
 ) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// Every call of the two slots together, so the log stays short: a title
+    /// makes tens of thousands of these, and a block list per call was 200 KB
+    /// of one run's log with no two entries differing in shape.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+
     // SAFETY: the title passes sixteen words (null is tolerated).
     let Some(words) = (unsafe { desc.cast::<[u64; description::WORDS]>().as_ref() }) else {
         return E_INVALIDARG;
@@ -780,19 +787,28 @@ pub(crate) extern "win64" fn create_described(
             )
         }
         None => {
-            for block in &blocks {
+            if calls <= 4 || calls.is_power_of_two() {
+                let kinds: Vec<_> = blocks.iter().map(|b| b.kind).collect();
                 tracing::warn!(
-                    at = format_args!("{:x}", block.at),
-                    len = block.len,
-                    kind = ?block.kind,
-                    first_bytes = format_args!("{:x?}", &block.head[..block.len.min(32)]),
-                    "a console pipeline description's block"
+                    calls,
+                    blocks = blocks.len(),
+                    kinds = ?kinds,
+                    "no shader container in a console pipeline description; the title goes without this pipeline"
                 );
             }
-            tracing::warn!(
-                blocks = blocks.len(),
-                "no shader container in a console pipeline description; the title goes without this pipeline"
-            );
+            // The shapes themselves, once: what a later reader has to write a
+            // parser for is in the bytes, and one call of each shape is enough.
+            if calls <= 4 {
+                for block in &blocks {
+                    tracing::warn!(
+                        at = format_args!("{:x}", block.at),
+                        len = block.len,
+                        kind = ?block.kind,
+                        first_bytes = format_args!("{:x?}", &block.head[..block.len.min(32)]),
+                        "a console pipeline description's block"
+                    );
+                }
+            }
             E_NOTIMPL
         }
     }
