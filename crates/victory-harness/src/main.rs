@@ -14,6 +14,7 @@ mod report;
 mod report_extra;
 mod run;
 mod sample;
+mod screenshot;
 mod soak;
 mod soak_run;
 mod stall_fmt;
@@ -118,6 +119,7 @@ fn run() -> Result<()> {
             },
             skip_movie: options.skip_movie.clone(),
             speed: options.speed_setting(),
+            screenshot: options.screenshot.clone(),
         };
         let found = soak::search(&search)?;
         for line in found.lines() {

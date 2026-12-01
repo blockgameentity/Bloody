@@ -72,6 +72,13 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         )
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
         .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
+        .envs(options.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))
+        .envs(
+            options
+                .screenshot_dir
+                .as_ref()
+                .map(|v| ("VICTORY_SCREENSHOT_DIR", v)),
+        )
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)));
     // Said here as well as by the child: the harness is what decided it, and

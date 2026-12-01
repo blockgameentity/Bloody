@@ -94,6 +94,17 @@ pub struct Options {
     /// (`VICTORY_SPEED`): 2 reaches a title's later states in half the
     /// wall-clock time. `None` is 1, the title's real speed.
     pub speed: Option<f64>,
+    /// Which frames to write as PNGs (`--screenshot <N|all|every:N>`).
+    /// Passed to the child as `VICTORY_SCREENSHOT`.
+    ///
+    /// A report's numbers cannot tell a wrong picture from a missing one -- a
+    /// shader that compiles and draws nothing, a texture in the wrong format
+    /// (purple or pink), a vertex buffer at the wrong stride all present
+    /// frames. The image is the only answer, and for a *status* what matters
+    /// is the frame that shows what is blocking, not a pretty one.
+    pub screenshot: Option<String>,
+    /// Where those PNGs land (`--screenshot-dir`), or beside the report.
+    pub screenshot_dir: Option<String>,
 }
 
 impl Options {
@@ -142,6 +153,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         hle_ret: None,
         patch: None,
         build: false,
+        // No pictures unless asked: a screenshot costs a readback and a file,
+        // and a soak that is not being looked at should not pay for either.
+        screenshot: None,
+        screenshot_dir: None,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -203,6 +218,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--break" => options.break_rva = Some(value("--break")?),
             "--hle-ret" => options.hle_ret = Some(value("--hle-ret")?),
             "--patch" => options.patch = Some(value("--patch")?),
+            "--screenshot" => options.screenshot = Some(value("--screenshot")?),
+            "--screenshot-dir" => options.screenshot_dir = Some(value("--screenshot-dir")?),
             "--skip-movie" | "--skip-bink" => options.skip_movie = Some(value("--skip-movie")?),
             "--no-skip-movie" | "--no-skip-bink" => options.skip_movie = None,
             "--speed" => {

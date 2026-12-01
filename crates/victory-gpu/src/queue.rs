@@ -1132,12 +1132,28 @@ extern "win64" fn present(
         // dispatch one of those commands put in a command buffer.
         #[cfg(not(windows))]
         let (drawn, dispatched) = replayed_counts();
+        // Why nothing was drawn, when nothing was: a draw is refused unless a
+        // rendering pass is open and a graphics pipeline is bound, and the
+        // stream has a command for each. Neither is ever pushed on this
+        // target, so this says which half is missing instead of leaving the
+        // zero to be guessed at.
+        #[cfg(not(windows))]
+        let blocked = if drawn == 0 {
+            let (rendering, pipelines) = crate::list::take_state_counts();
+            Some(format!(
+                "{rendering} rendering passes opened, {pipelines} pipelines bound \
+                 (a draw needs one of each)"
+            ))
+        } else {
+            None
+        };
         tracing::info!(
             frame,
             draws,
             drawn,
             dispatches,
             dispatched,
+            blocked = blocked.as_deref().unwrap_or("nothing"),
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
         #[cfg(windows)]

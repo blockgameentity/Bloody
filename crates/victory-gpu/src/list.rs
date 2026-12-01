@@ -2074,6 +2074,24 @@ mod state {
 mod state {
     use super::{This, count_dispatch, count_draw, record_call};
 
+    /// `(rendering passes opened, graphics pipelines bound)` ever.
+    ///
+    /// These are the two gates `CommandBuffer::can_draw` closes, and the two
+    /// commands that would open them (`BeginRendering`, `BindPipeline`) are
+    /// exactly what this module never pushes. Kept as counters rather than a
+    /// comment beside `drawn=0`, because a comment cannot fail when it stops
+    /// being true and a counter that rises is a frame that started drawing.
+    static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The two counts. Nothing increments them yet: the console's
+    /// `OMSetRenderTargets`/`SetPipelineState` calls do not reach this module,
+    /// so a screenshot has nothing to read and a draw has nothing to draw into.
+    pub(super) fn pushed() -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (PASSES.load(Relaxed), PIPELINES.load(Relaxed))
+    }
+
     // `draw`, `draw_indexed` and `dispatch` are recorded with their own
     // arguments rather than mapped onto one stub: the Vulkan stream
     // ([`crate::record`]) is what a run on this target *has*, so the
@@ -2135,6 +2153,23 @@ mod state {
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(rendering passes opened, pipelines bound)` since the previous call.
+///
+/// Both counts exist because a frame can be refused a draw by either gate --
+/// `CommandBuffer::can_draw` wants a pass open *and* a pipeline bound -- and a
+/// report that named only one would send the next reader after the wrong half.
+/// Nothing on this target pushes either command yet, so both read zero; the
+/// pair is what turns `drawn=0` into a named cause.
+#[cfg(not(windows))]
+pub(crate) fn take_state_counts() -> (u64, u64) {
+    use std::sync::atomic::AtomicU64;
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    let since = |last: &AtomicU64, now: u64| now - last.swap(now, std::sync::atomic::Ordering::Relaxed);
+    let (passes, pipelines) = state::pushed();
+    (since(&PASSES, passes), since(&PIPELINES, pipelines))
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).

@@ -80,6 +80,9 @@ pub struct Search {
     pub skip_movie: Option<String>,
     /// `VICTORY_SPEED` for the child (see `cli::Options::speed_setting`).
     pub speed: Option<String>,
+    /// `VICTORY_SCREENSHOT` for the child (see `cli::Options::screenshot`):
+    /// a seed search that keeps a fault's frame is what a Status wants.
+    pub screenshot: Option<String>,
 }
 
 /// What a search found.
@@ -286,6 +289,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     cmd.args(&search.command[1..])
         .env("VICTORY_SCENARIO", &path)
         .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
+        .envs(search.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))
         .envs(search.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(search.speed.as_ref().map(|v| ("VICTORY_SPEED", v)))
         .env(
