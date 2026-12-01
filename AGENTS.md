@@ -172,6 +172,33 @@ it at once (`crates/victory-hle/src/modules/bink.rs`). Nothing about the title's
 decoder is bypassed, which is what keeps this from being a second, separate
 source of crashes.
 
+## Commit once a change is measurably better. Not at the end of the session.
+
+A soak report is the evidence, and it is worth nothing once it is lost under the
+next edit. The moment a fix moves a number the report already prints — the frame
+the boot reaches, the fault site gone, the stall reason changed, the RSS peak
+down — commit it. Small commits with a measured sentence are how this project is
+able to say *when* something started working, and a "big tidy-up" commit at the
+end cannot: by then the diff is five unrelated fixes and nobody knows which one
+paid.
+
+So the loop is: change one thing, prove it with a soak, **commit**, then look for
+the next thing. `perf-loop.record` refuses a claim that is not measured, and a
+commit is the same rule applied to the tree.
+
+```sh
+git commit -m "vulkan: enable timelineSemaphore, the lost device's first VUID
+
+VUID-VkSemaphoreTypeCreateInfo-timelineSemaphore-03252 is gone from a
+VK_LAYER_KHRONOS_validation run (8 VUIDs -> 7)."
+```
+
+Not this:
+
+```sh
+git commit -m "fix stuff"   # six changes, one number, nobody can read it back
+```
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system

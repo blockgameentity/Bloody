@@ -44,6 +44,16 @@
 --    exists to avoid: a session that has to fold its own history loses exactly
 --    the measurements the loop is made of.
 --
+-- 5. **Commit the moment a number moves.** A proven improvement is the only
+--    thing this loop produces, and a report is worth nothing once the next
+--    edit lands on top of it: the moment `record` accepts a win, commit it with
+--    the measurement in the message. So the turn is measure -> prove ->
+--    **commit** -> next candidate, never a tidy-up commit at the end (by then
+--    the diff is several unrelated fixes and nobody can say which one paid).
+--    `perf-loop.record` says so in the answer it gives a kept win, and so does
+--    `git status` when you look at it: paths under a `kept` entry that are
+--    still uncommitted are the loop's one outstanding debt.
+--
 -- The harness is `victory-soak` in this repository (crates/victory-harness):
 -- it runs a program with no window, samples hotspots with `hotpath`, watches
 -- RSS, refuses to start when the card is short of VRAM (`--vram`), and with

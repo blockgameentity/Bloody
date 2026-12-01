@@ -68,6 +68,12 @@
         ++ lib.optionals (has pkgs "shaderc") [ pkgs.shaderc ]
         ++ lib.optionals (has pkgs "glslang") [ pkgs.glslang ]
         ++ lib.optionals (has pkgs "vulkan-tools") [ pkgs.vulkan-tools ]
+        # The Khronos validation layer: it turns "the device has been lost"
+        # into the call that caused it. Opt in per run with
+        # `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`; the loader finds it
+        # through this package's `share/vulkan/explicit_layer.d` on
+        # `XDG_DATA_DIRS`, which the shell below sets.
+        ++ lib.optionals (has pkgs "vulkan-validation-layers") [ pkgs.vulkan-validation-layers ]
         ++ lib.optionals (has pkgs "dxvk") [ pkgs.dxvk ];
       # Build tooling: crates that link C. `mold` is the linker the dev shell
       # `mold` is the linker the dev shell selects (`-fuse-ld=mold`) and
@@ -214,7 +220,28 @@
 
         echo "VIctory dev shell - Rust $(rustc --version 2>/dev/null | cut -d' ' -f2), Linux runtime deps in LD_LIBRARY_PATH"
         echo "  window:          winit (dlopened: Wayland, X11)"
+        # The Khronos validation layer, when this nixpkgs packages it: the
+        # loader looks for explicit layers under `$XDG_DATA_DIRS/share/vulkan`,
+        # so pointing that at the layer's own derivation is all it takes.
+        ${
+          if has pkgs "vulkan-validation-layers" then
+            ''
+              export XDG_DATA_DIRS="${pkgs.vulkan-validation-layers}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+            ''
+          else
+            ""
+        }
         echo "  VK_ICD_FILENAMES / VK_LAYER_PATH: left for you to set"
+        ${
+          if has pkgs "vulkan-validation-layers" then
+            ''
+              echo "  validation:      VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation makes a lost device name its call"
+            ''
+          else
+            ''
+              echo "  validation:      not packaged in this nixpkgs; a lost device names no call"
+            ''
+        }
         echo "  (${nixpkgsHint pkgs})"
         echo "  build:           sccache (RUSTC_WRAPPER, cache in $SCCACHE_DIR), mold (-fuse-ld=mold)"
         echo "  shader tools:    spirv-val spirv-dis spirv-as glslangValidator vulkaninfo"
