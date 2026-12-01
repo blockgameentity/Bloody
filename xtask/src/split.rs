@@ -170,7 +170,7 @@ fn inline_module(block: &[&str]) -> Option<(String, Vec<String>, bool)> {
         return None;
     }
     let gated = block[..open].iter().any(|l| l.trim() == "#[cfg(test)]");
-            let body = block[open + 1..close]
+        let body = block[open + 1..close]
         .iter()
         .map(|l| (*l).to_owned())
         .collect();
