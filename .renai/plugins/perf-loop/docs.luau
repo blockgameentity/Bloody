@@ -210,8 +210,15 @@ no_action = 4
 plan_open = 4
 ```
 
-That file is now written on this machine and `perf-loop.nag` reports
-`Continuation: agent.auto_continue = 8`, so the loop carries itself. The nag reads
+Measured 2026-12-02 on this machine: the file that is actually read is
+`~/.renai/settings.toml` -- this build adopts `~/.renai` as its configuration
+root -- and it says `auto_continue = 255`, "no bound"
+(`bounded(..., 0, Some(255))` in `renai-config-schema`). The nag reported `8`
+for a whole session because its probe read `~/.config/renai/config.toml`,
+which nothing loads. A plugin that reports the lever must read the file the
+runtime reads, or it reports a loop that works when it does not.
+
+The nag reads
 it through a child (`cat`, then a match here) because a plugin sandbox has neither
 `os.getenv` nor a filesystem of its own, and `check.run` refuses both `grep` and
 `/bin/sh -c` -- the first version of this probe used those and reported
