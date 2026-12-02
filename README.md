@@ -188,10 +188,12 @@ nix develop --impure --command cargo xtask shaders --strict
 bash scripts/gate.sh          # line cap + cargo check --workspace
 ```
 
-The Windows path the fork came from is still here and still builds:
-`scripts\play-nvidia.ps1`, `Get-NVIDIA-DLSS.cmd`, the F1 menu, DLSS and frame
-generation through NVIDIA Streamline. It is not what this tree is being
-developed against.
+The Windows host code the fork came from (the F1 menu, DLSS and frame
+generation through NVIDIA Streamline) is still in the tree, but its launcher
+commands (`play`, `get-*`, `upscaler-check`, `replay`) and PowerShell scripts
+are gone: every command `victory` has runs on every host. That code does not
+currently build (`cargo xwin check`: ungated Linux calls in `victory-loader`
+and `victory-gpu`), and it is not what this tree is developed against.
 
 ### Reporting a problem
 

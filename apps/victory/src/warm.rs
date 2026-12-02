@@ -1,4 +1,4 @@
-//! `victory cache-pipelines`: host pipelines made ahead of a run (`known_pipelines`), in
+//! `victory precompile`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 //!
 //! This half is the *D3D12* one, and is Windows only because the host device it
@@ -220,7 +220,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
-            .args(["cache-pipelines", "--these", &list.join(",")])
+            .args(["precompile", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

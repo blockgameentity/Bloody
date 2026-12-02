@@ -1092,8 +1092,9 @@ fn create() -> anyhow::Result<Host> {
             sm => tracing::error!(
                 model = %sm.map_or("unknown".to_owned(), |sm| format!("{}.{}", sm.0, sm.1)),
                 "host shader model below 6.6: no translated shader can run here. On Windows 10, \
-                 `victory play` fetches Microsoft's newer Direct3D 12 runtime (D3D12\\D3D12Core.dll \
-                 beside victory.exe); otherwise update the graphics driver"
+                 place Microsoft's newer Direct3D 12 runtime (D3D12Core.dll from the \
+                 Microsoft.Direct3D.D3D12 package) in D3D12\\ beside victory.exe; otherwise update \
+                 the graphics driver"
             ),
         }
         let messages = debug

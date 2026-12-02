@@ -1,6 +1,6 @@
 //! Every pipeline the title has ever created, kept on disk
 //! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`victory cache-pipelines`), so that the driver's own cache on disk has them before
+//! (`victory precompile`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
 //! The title creates 84,000 pipelines while it loads and draws with some

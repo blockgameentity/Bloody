@@ -1,5 +1,9 @@
 # Recording a frame and running it again
 
+> **`victory replay` was removed** with the other Windows-only commands. The
+> recording and replay code (`victory-gpu/src/replay`, diagnostics builds) is
+> still in the tree, with no command in front of it.
+
 A diagnostics build can write down one frame's D3D12 work (what the host
 layer sends to the card, and the memory it reads) and run it again without
 the title, to see where the card's time goes and to try changes in seconds.

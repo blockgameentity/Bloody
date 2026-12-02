@@ -7,10 +7,6 @@ mod args;
 mod census;
 mod frames;
 mod inspect;
-#[cfg(windows)]
-mod play;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod replay;
 mod run;
 mod shader;
 mod shader_find;
@@ -300,58 +296,14 @@ enum Command {
         #[arg(long)]
         warm: Option<PathBuf>,
     },
-    /// Translate every shader container the title ships (as `translate`
-    /// finds them) into the shader cache, and index their native programs
-    /// by header for the console's pipeline descriptions, so that no run has
-    /// to: a few minutes, once per change of the translator. (Was `shaders`.)
-    #[command(name = "cache-shaders", alias = "shaders")]
-    Shaders {
-        paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<usize>,
-    },
-    /// Build the host pipeline of every pipeline a run recorded (runs with
-    /// `VICTORY_PIPELINE_BOOK=1` write them down) into the driver's pipeline
-    /// cache, so that no run compiles one mid-frame: once per change of the
-    /// translator or the driver. Goes on where it was stopped. (Was `warm`.)
-    #[command(name = "cache-pipelines", alias = "warm")]
-    Warm(args::Warm),
-    /// `cache-shaders` and then `cache-pipelines` over the title's folder,
-    /// and the pipelines a run makes while it loads stored in the pipeline
-    /// library the runs start with; what they say is shown as they go (the
-    /// F1 menu's "PRELOAD SHADERS" has the launcher do this before the title
-    /// starts). A while, maybe long on slower hardware; an update of the
-    /// translator or the driver needs it again. Stopped, it goes on where it
-    /// was the next time. (Was `preload`.)
-    #[command(name = "precompile", alias = "preload")]
-    Preload(args::Preload),
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
-    Play(args::Play),
-    /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
-    /// (about 70 MB) to where `play` looks for them.
-    GetDlss(HostOnlyArgs),
-    /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
-    /// 30 MB) to where `play` looks for them: frame generation on cards
-    /// without DLSS frame generation.
-    GetFsr(HostOnlyArgs),
-    /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about
-    /// 22 MB from nuget.org) into `D3D12` beside this program: Windows 10,
-    /// whose own Direct3D 12 does not run the translated shaders. `play`
-    /// does it by itself where it is needed.
-    GetD3d12(HostOnlyArgs),
-    /// Fetch MFG Unlocker (someone else's mod, github.com/dashdogy/MFG-Unlocker,
-    /// about 5 MB): DLSS frame generation on RTX 20 and 30 cards, which NVIDIA
-    /// does not support. `play` loads it with F1's MFG UNLOCKER on, and fetches
-    /// it by itself then.
-    GetMfg(HostOnlyArgs),
-    /// Print the highest shader model the default GPU runs here (`play`
-    /// asks it in a process of its own).
-    #[command(hide = true)]
-    ShaderModel(HostOnlyArgs),
+    /// Everything made ahead of a run, so that no run makes it mid-frame:
+    /// every shader container in the title's folder translated into the
+    /// shader cache, their native programs indexed for the console's
+    /// pipeline descriptions, then the host pipeline of every pipeline a run
+    /// recorded (`VICTORY_PIPELINE_BOOK=1`) built into the driver's cache.
+    /// Once per change of the translator or the driver; stopped, it goes on
+    /// where it was the next time.
+    Precompile(args::Precompile),
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -372,9 +324,6 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
-    Replay(HostOnlyArgs),
     /// Show the resolved configuration and check it.
     Config,
     /// Open a window and present frames into it for a while: the smallest
@@ -388,18 +337,7 @@ enum Command {
         #[arg(long, default_value = "0.1,0.2,0.3,1.0")]
         clear: String,
     },
-    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
-    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
-    /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
-    /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
-    UpscalerCheck(args::UpscalerCheck),
 }
-
-/// A command this host parses but cannot run: its real arguments are a
-/// Windows module's, so it takes whatever was typed and refuses afterwards.
-type HostOnlyArgs = args::HostOnly;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
@@ -455,33 +393,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
-    let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
-    // Play puts its settings into the environment and names its log file
-    // before anything else is set up.
-    #[cfg(windows)]
-    if let Command::Play(options) = &cli.command {
-        // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
-        let done = play::prepare(options).and_then(|ready| {
-            if preload {
-                play::preload(&ready.exe);
-            }
-            victory_core::logging::init("info");
-            // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
-            play::load_mfg();
-            let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
-        });
-        if let Err(e) = &done
-            && bare
-        {
-            eprintln!("Error: {e:#}");
-            play::hold_window();
-        }
-        return done;
-    }
+    let cli = Cli::parse();
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -531,65 +443,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
-        #[cfg(windows)]
-        Command::Warm(options) => warm::run(options.jobs, options.limit, options.again, options.used, options.these),
-        // Every other host warms the *Vulkan* cache: the recording is the
-        // same two files a Windows run writes, and the backend is the one
-        // this fork is for.
-        #[cfg(not(windows))]
-        Command::Warm(options) => {
-            // `--again` and `--used` are the D3D12 half's bookkeeping (it
-            // remembers what it made); the Vulkan cache is the driver's, so
-            // it decides what to skip.
-            let _ = (options.again, options.used, options.these);
-            warm_vulkan::run(None, options.limit)
-        }
-        // The two halves of a preload are portable: translating every shader
-        // needs no host GPU, and the pipeline warm that follows does.
-        Command::Preload(args::Preload { paths, jobs }) => {
-            // The launcher and the F1 menu's restart pass it as a switch.
-            let jobs = jobs
-                .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
-                .filter(|&n| n > 0);
-            if let Some(n) = jobs {
-                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
-            }
-            translate::precompile(paths, jobs)?;
-            #[cfg(windows)]
-            {
-                play::explain_preload();
-                warm::run(jobs, None, false, false, None)?;
-                warm::into_library(jobs)
-            }
-            #[cfg(not(windows))]
-            {
-                println!("Shaders translated. Making the host pipelines needs Windows.");
-                Ok(())
-            }
-        }
-        #[cfg(windows)]
-        Command::Play(_) => unreachable!("handled above"),
-        #[cfg(not(windows))]
-        Command::Play(_) => Err(args::host_only("play")),
-        Command::GetDlss(_) => Err(args::host_only("get-dlss")),
-        Command::GetFsr(_) => Err(args::host_only("get-fsr")),
-        Command::GetD3d12(_) => Err(args::host_only("get-d3d12")),
-        Command::GetMfg(_) => Err(args::host_only("get-mfg")),
-        #[cfg(windows)]
-        Command::ShaderModel(_) => {
-            let model = victory_hle::streamline::highest_shader_model();
-            if let Some(core) = victory_hle::streamline::d3d12_core_path() {
-                println!("runtime {}", core.display());
-            }
-            match model {
-                Some((major, minor)) => println!("{major}.{minor}"),
-                None => println!("none"),
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        Command::ShaderModel(_) => Err(args::host_only("shader-model")),
+        Command::Precompile(options) => precompile(options),
         Command::Run {
             exe,
             unimplemented,
@@ -601,19 +455,6 @@ fn main() -> Result<()> {
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
-        #[cfg(windows)]
-        Command::Replay(_) => {
-            #[cfg(feature = "diagnostics")]
-            {
-                Command::replay()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                Err(anyhow::anyhow!("`victory replay` needs a build with `--features diagnostics`"))
-            }
-        }
-        #[cfg(not(windows))]
-        Command::Replay(_) => Err(args::host_only("replay")),
         Command::Config => show_config(),
         Command::Frames {
             for_seconds,
@@ -650,27 +491,39 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::UpscalerCheck(args::UpscalerCheck { output, device, present }) => {
-            // The size is parsed here, on every host: a typo is a usage
-            // error and should be the same message everywhere.
-            let size: Option<[u32; 2]> = output
-                .split_once(['x', 'X'])
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]));
-            let size = size
-                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            #[cfg(windows)]
-            {
-                for line in victory_hle::streamline::check(size, device || present, present) {
-                    println!("{line}");
-                }
-                Ok(())
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (size, device, present);
-                Err(args::host_only("upscaler-check"))
-            }
-        }
+    }
+}
+
+/// `victory precompile`: the shader cache, the native-program index and the
+/// driver's pipeline cache, in that order (each step needs the one before).
+fn precompile(options: args::Precompile) -> Result<()> {
+    // The D3D12 pipeline step runs its batches in processes of their own,
+    // started as `precompile --these <numbers>`.
+    #[cfg(windows)]
+    if options.these.is_some() {
+        return warm::run(options.jobs, options.limit, options.again, options.used, options.these);
+    }
+    let jobs = options
+        .jobs
+        .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
+        .filter(|&n| n > 0);
+    if let Some(n) = jobs {
+        println!("Precompiling on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+    }
+    translate::precompile(options.paths, jobs)?;
+    #[cfg(windows)]
+    {
+        warm::run(jobs, options.limit, options.again, options.used, None)?;
+        warm::into_library(jobs)
+    }
+    // Every other host builds the *Vulkan* pipelines: the recording is the
+    // same two files a Windows run writes. `--again` and `--used` are the
+    // D3D12 step's bookkeeping; the Vulkan cache is the driver's, so it
+    // decides what to skip.
+    #[cfg(not(windows))]
+    {
+        let _ = (options.again, options.used, options.these);
+        warm_vulkan::run_recorded(options.limit)
     }
 }
 

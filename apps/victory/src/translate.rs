@@ -466,7 +466,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             let Some(bytes) = job.bytes() else { continue };
                             note_headers(job, &bytes, &headers);
                             let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
+                            // Only the D3D12 host keeps translations on disk; the
+                            // Vulkan path translates when a pipeline is made.
+                            if !cfg!(windows) || !lock(&seen).insert(hash) {
                                 continue;
                             }
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
@@ -498,6 +500,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     println!("{indexed} native programs indexed by header in {}", index_dir.display());
+    if !cfg!(windows) {
+        println!(
+            "no shader cache on this host: the Vulkan path translates each shader when a \
+             pipeline is made ({:.0} s)",
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",

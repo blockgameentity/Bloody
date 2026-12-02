@@ -1,5 +1,9 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
+> **The CLI entry points this page names (`victory play`, `victory upscaler-check`)
+> were removed** with the other Windows-only commands; the Streamline code they
+> drove is still in `victory-gpu`/`victory-hle`, behind the switches below.
+
 Two switches, both off by default:
 
 - `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling

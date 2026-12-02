@@ -47,7 +47,7 @@ pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
         .cache_subdir("pipelines/vulkan")
         .map_err(anyhow::Error::msg)?;
     let Some(device) =
-        victory_vulkan::device::create(c"victory cache-pipelines", &[]).map_err(anyhow::Error::msg)?
+        victory_vulkan::device::create(c"victory precompile", &[]).map_err(anyhow::Error::msg)?
     else {
         anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
     };
@@ -208,4 +208,19 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
             .flatten(),
         blend,
     }
+}
+
+/// [`run`] as `precompile`'s last step: a machine where no run recorded its
+/// pipelines yet has nothing to build, which is a line, not a failure.
+pub fn run_recorded(limit: Option<usize>) -> Result<()> {
+    let folder = recording_folder()?;
+    if Book::open(&folder).pipelines() == 0 {
+        println!(
+            "no pipelines recorded in {} yet: a run with VICTORY_PIPELINE_BOOK=1 writes them, \
+             and the next precompile builds them",
+            folder.display()
+        );
+        return Ok(());
+    }
+    run(None, limit)
 }
