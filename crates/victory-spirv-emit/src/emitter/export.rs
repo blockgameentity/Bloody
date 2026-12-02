@@ -35,12 +35,26 @@ impl<'a> Emitter<'a> {
                 what: "an export the tracer did not name",
             })?;
         // A `null` or unread target is a discard of the values, not a store:
-        // the console writes it where it has nothing to pass on.
+        // the console writes it where it has nothing to pass on. A
+        // *position* export that resolves to nothing is not a discard, though:
+        // it is a vertex with no clip position, which rasterises nothing at
+        // all. Said out loud rather than dropped, because the silence was a
+        // whole black frame.
         let Some(row) = self.interface.output(&export.target).cloned() else {
+            if matches!(
+                export.target,
+                victory_shader::io::Target::Position(_)
+            ) {
+                return Err(Error::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "a position export with no gl_Position to write",
+                });
+            }
             return Ok(());
         };
         let n = u32::try_from(row.components).unwrap_or(1).clamp(1, 4);
         let f32_ = self.types.f32_;
+
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
         for k in 0..n {
             let value = export.values[k as usize];

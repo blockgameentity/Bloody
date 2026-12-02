@@ -243,6 +243,22 @@ pub(super) extern "win64" fn targets(
         extent: handles::extent(extent.0.max(1), extent.1.max(1)),
         clear: [0.0, 0.0, 0.0, 1.0],
     });
+    // One line per run: the pass's area and how many attachments it has,
+    // because a viewport smaller than the target is a picture with everything
+    // outside it, which looks exactly like a black frame.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+            tracing::info!(
+                width = extent.0,
+                height = extent.1,
+                color = first_color.is_some() as u8,
+                depth = depth_pair.is_some(),
+                "a title pass opened"
+            );
+        }
+    }
     pushed_pass();
 }
 pub(super) use super::ignored_state as stencil_ref;
