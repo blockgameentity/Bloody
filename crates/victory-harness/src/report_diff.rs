@@ -68,9 +68,21 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         },
         Moved {
             what: "frames presented",
-            before: number(&text, "\"ran_s\":")
-                .map_or_else(|| "?".to_owned(), |_| "-".to_owned()),
-            after: report.frames.durations_ms.len().to_string(),
+            before: number(&text, "\"frames_presented\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report.presented().to_string(),
+        },
+        Moved {
+            what: "pipelines built",
+            before: number(&text, "\"pipelines_built\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report.pipelines_built().to_string(),
+        },
+        Moved {
+            what: "shader refusals",
+            before: number(&text, "\"shader_refusals\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report.shader_refusals().to_string(),
         },
         Moved {
             what: "picture blank",
@@ -155,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_number_that_moved_is_printed_with_both_sides() {
-        let text = r#"{"verdict":"stalled","device_lost":{"count":0},"picture":{"colours":1,"blank":true}}"#;
+        let text = r#"{"verdict":"stalled","frames_presented":2,"pipelines_built":2,"shader_refusals":6,"device_lost":{"count":0},"picture":{"colours":1,"blank":true}}"#;
         let dir = std::env::temp_dir().join(format!("victory-diff-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("before.json");
@@ -167,12 +179,16 @@ mod tests {
             height: 4,
             colours: 9,
             common: [1, 2, 3, 255],
+            top_colours: vec![([1, 2, 3, 255], 16)],
             black: 0,
             sampled: 16,
         });
         let lines = against(&path, &report);
         let joined = lines.join("\n");
         assert!(joined.contains("device lost            0 -> 0"), "{joined}");
+        assert!(joined.contains("frames presented       2 -> 0"), "{joined}");
+        assert!(joined.contains("pipelines built        2 -> 0"), "{joined}");
+        assert!(joined.contains("shader refusals        6 -> 0"), "{joined}");
         assert!(joined.contains("picture colours        1 -> 9"), "{joined}");
         assert!(joined.contains("numbers moved") || joined.contains("numbers"), "{joined}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -95,6 +95,11 @@ fn scan_newest_rs(dir: &Path, newest: &mut Option<(std::time::SystemTime, std::p
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
+            // `victory` does not depend on `victory-harness`, so harness edits
+            // should not flag the `victory` binary as stale.
+            if path.file_name().is_some_and(|n| n == "victory-harness") {
+                continue;
+            }
             scan_newest_rs(&path, newest);
         } else if path.extension().is_some_and(|e| e == "rs")
             && let Ok(meta) = entry.metadata()

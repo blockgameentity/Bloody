@@ -196,6 +196,16 @@ impl Report {
                 self.first_of("Validation Error", "", ""),
                 self.presented(),
             ));
+            let (pipelines, refusals, timeouts) = (
+                self.pipelines_built(),
+                self.shader_refusals(),
+                self.readback_timeouts(),
+            );
+            if pipelines > 0 || refusals > 0 || timeouts > 0 {
+                lines.push(format!(
+                    "shaders       {pipelines} pipelines built · {refusals} translation refusals · {timeouts} readback timeouts"
+                ));
+            }
         }
         if let Some(frames) = sample::frame_line(&self.frames) {
             lines.push(format!("frames        {frames}"));
@@ -401,7 +411,11 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            "\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            self.presented(),
+            self.pipelines_built(),
+            self.shader_refusals(),
+            self.readback_timeouts(),
             self.lost.count,
             self.lost
                 .from_frame
@@ -496,11 +510,61 @@ impl Report {
     }
 
     /// How many frames the run presented, from its own `frame presented`
-    /// lines: the count the frame line reports and the one a gate means.
+    /// lines: takes the highest `frame=<N>` reported (since the log line is
+    /// throttled to 1/s), falling back to the count of matching lines.
     pub fn presented(&self) -> u64 {
+        let mut max_frame = 0u64;
+        let mut lines = 0u64;
+        for raw in &self.tail {
+            let line = strip_ansi(raw);
+            if !line.contains("frame presented") {
+                continue;
+            }
+            lines += 1;
+            if let Some((_, rest)) = line.split_once("frame=") {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    max_frame = max_frame.max(n);
+                }
+            }
+        }
+        max_frame.max(lines)
+    }
+
+    /// Highest `pipelines=<N>` reported by `victory_gpu::pipeline::vulkan`.
+    pub fn pipelines_built(&self) -> u64 {
+        let mut max_p = 0u64;
+        for raw in &self.tail {
+            let line = strip_ansi(raw);
+            if !line.contains("a title pipeline is now a Vulkan pipeline") {
+                continue;
+            }
+            if let Some((_, rest)) = line.split_once("pipelines=") {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    max_p = max_p.max(n);
+                }
+            }
+        }
+        max_p
+    }
+
+    /// Count of shader translation refusals (`not translated:` or `no Vulkan pipeline`).
+    pub fn shader_refusals(&self) -> u64 {
         self.tail
             .iter()
-            .filter(|l| l.contains("frame presented"))
+            .filter(|raw| {
+                let line = strip_ansi(raw);
+                line.contains("not translated:") || line.contains("no Vulkan pipeline for a title")
+            })
+            .count() as u64
+    }
+
+    /// Count of GPU readback timeouts (`the readback's submission has not finished`).
+    pub fn readback_timeouts(&self) -> u64 {
+        self.tail
+            .iter()
+            .filter(|raw| strip_ansi(raw).contains("the readback's submission has not finished"))
             .count() as u64
     }
 
@@ -545,6 +609,13 @@ impl Report {
             out.push(
                 "hint          a read at address 0: the callee dereferenced a null it was \
                  handed. The trace's argument column names which one"
+                    .to_owned(),
+            );
+        }
+        if all.contains("the readback's submission has not finished") {
+            out.push(
+                "hint          readback timed out: the GPU queue hung on an earlier draw; \
+                 check for null PhysicalStorageBuffer dereferences or infinite shader loops"
                     .to_owned(),
             );
         }

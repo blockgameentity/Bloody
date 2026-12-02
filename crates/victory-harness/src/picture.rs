@@ -33,6 +33,8 @@ pub struct Picture {
     pub colours: usize,
     /// The most common pixel, as `RRGGBBAA`.
     pub common: [u8; 4],
+    /// Up to three most common pixels and their sampled counts, descending.
+    pub top_colours: Vec<([u8; 4], usize)>,
     /// How many of the sampled pixels are all-zero.
     pub black: usize,
     /// How many pixels were sampled.
@@ -54,23 +56,54 @@ impl Picture {
 
     /// The report line for this picture.
     pub fn line(&self) -> String {
-        let what = if self.fully_black() {
-            "blank (every sampled pixel is black)"
-        } else if self.blank() {
-            "blank (one flat colour)"
-        } else {
-            "drawn"
-        };
+        if self.fully_black() {
+            return format!(
+                "picture       {}x{} blank (every sampled pixel is black): {} of {} sampled pixels, common #{:02x}{:02x}{:02x}{:02x}",
+                self.width,
+                self.height,
+                self.colours,
+                self.sampled,
+                self.common[0],
+                self.common[1],
+                self.common[2],
+                self.common[3]
+            );
+        }
+        if self.blank() {
+            return format!(
+                "picture       {}x{} blank (one flat colour): {} of {} sampled pixels, common #{:02x}{:02x}{:02x}{:02x}",
+                self.width,
+                self.height,
+                self.colours,
+                self.sampled,
+                self.common[0],
+                self.common[1],
+                self.common[2],
+                self.common[3]
+            );
+        }
+        let breakdown: Vec<String> = self
+            .top_colours
+            .iter()
+            .map(|(px, n)| {
+                let pct = if self.sampled > 0 {
+                    (*n as f64 * 100.0) / self.sampled as f64
+                } else {
+                    0.0
+                };
+                format!(
+                    "#{:02x}{:02x}{:02x}{:02x} {pct:.0}%",
+                    px[0], px[1], px[2], px[3]
+                )
+            })
+            .collect();
         format!(
-            "picture       {}x{} {what}: {} of {} sampled pixels, common #{:02x}{:02x}{:02x}{:02x}",
+            "picture       {}x{} drawn: {} colours ({}) of {} sampled pixels",
             self.width,
             self.height,
             self.colours,
-            self.sampled,
-            self.common[0],
-            self.common[1],
-            self.common[2],
-            self.common[3]
+            breakdown.join(", "),
+            self.sampled
         )
     }
 }
@@ -114,17 +147,18 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
             sampled += 1;
         }
     }
-    let common = counts
-        .iter()
-        .max_by_key(|(_, n)| **n)
-        .map(|(px, _)| *px)
-        .unwrap_or([0; 4]);
+    let mut ranked: Vec<([u8; 4], usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let colours = ranked.len();
+    let common = ranked.first().map(|(px, _)| *px).unwrap_or([0; 4]);
+    ranked.truncate(3);
     Ok(Picture {
         path: path.to_path_buf(),
         width,
         height,
-        colours: counts.len(),
+        colours,
         common,
+        top_colours: ranked,
         black,
         sampled,
     })
