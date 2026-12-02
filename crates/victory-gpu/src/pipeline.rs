@@ -790,6 +790,19 @@ pub(crate) extern "win64" fn create_described(
     };
     let read = &read;
     let blocks = description::blocks(words, read);
+    // The vertex layout the title states: what every attribute of every draw
+    // from this pipeline is and where in a vertex it starts. Read here because
+    // this is the only place the title says it, and a pipeline built on a
+    // guessed layout turns every position into garbage.
+    let elements = description::elements(words, read);
+    if !elements.is_empty() {
+        crate::pipeline::vulkan::set_input_elements(
+            elements
+                .iter()
+                .map(|e| (e.format, e.offset, e.slot))
+                .collect(),
+        );
+    }
     match description::container(words, read) {
         Some((stage, code)) => {
             let shaders = copy(stage, unsafe { &*std::ptr::from_ref(&code) })

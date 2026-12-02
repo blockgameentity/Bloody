@@ -266,6 +266,32 @@ pub(crate) fn set_stride(bytes: u32) {
 
 static STRIDE: Mutex<Option<u32>> = Mutex::new(None);
 
+/// The input elements the title last described: `(DXGI_FORMAT, byte offset,
+/// input slot)` per attribute, in the order it listed them.
+///
+/// A pipeline's vertex input attribute descriptions need a *format* and an
+/// *offset* per location, and the only place the title states them is the
+/// `D3D12_INPUT_ELEMENT_DESC` array of its pipeline description. Reading them
+/// here is what turns the attribute layout from a guess into a reading.
+static ELEMENTS: Mutex<Option<Vec<(u32, u32, u32)>>> = Mutex::new(None);
+
+/// Records the title's input layout, from the description of a pipeline.
+pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
+    if elements.is_empty() {
+        return;
+    }
+    let mut all = ELEMENTS.lock();
+    match all.as_mut() {
+        Some(existing) if existing.len() >= elements.len() => {}
+        _ => *all = Some(elements),
+    }
+}
+
+/// The input layout in force, if the title has described one.
+pub(crate) fn input_elements() -> Vec<(u32, u32, u32)> {
+    ELEMENTS.lock().clone().unwrap_or_default()
+}
+
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
@@ -342,11 +368,41 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     // The stride the title stated for its vertex buffer. No stride, no vertex
     // input: a binding of zero stride reads every vertex from one address.
     let stride = STRIDE.lock().unwrap_or(0);
+    // The title's own layout, when it stated one: each element's format and
+    // byte offset for the location its row became. A location with no element
+    // keeps the `vec4` the emitter declared, which is what an interpolated
+    // attribute without a declared input would be.
+    let elements = input_elements();
+    // Said once per process: a vertex pipeline with no attributes at all is
+    // the shape that says the whole vertex input is a decoy, and it is worth
+    // one line rather than a guess.
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if attributes.is_empty() && !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                stride,
+                elements = elements.len(),
+                "a vertex pipeline declares no attributes: its positions come from \
+                 the root parameters, not from a vertex input"
+            );
+        }
+    }
+    let described: Vec<(u32, u8, i32, u32)> = attributes
+        .iter()
+        .map(|&(location, _)| {
+            let at = location as usize;
+            match elements.get(at) {
+                Some(&(format, offset, _)) => (location, 4, format as i32, offset),
+                None => (location, 4, 0, location * 16),
+            }
+        })
+        .collect();
     let vertex = if stride == 0 {
         Default::default()
     } else {
         victory_vulkan::pipeline::VertexInput {
-            attributes,
+            attributes: described,
             stride,
         }
     };

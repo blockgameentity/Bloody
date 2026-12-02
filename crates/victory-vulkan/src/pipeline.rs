@@ -714,8 +714,13 @@ pub struct Graphics {
 /// What a graphics pipeline needs to know about its vertex data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VertexInput {
-    /// `(location, components)` of each attribute, in the shader's order.
-    pub attributes: Vec<(u32, u8)>,
+    /// `(location, components, format bits, byte offset)` of each attribute, in
+    /// the shader's order.
+    ///
+    /// `format` is a `DXGI_FORMAT` from the title's input layout, or 0 for a
+    /// location it did not describe -- and then the attribute is a `vec4` at
+    /// `location * 16`, which is what the emitter declares.
+    pub attributes: Vec<(u32, u8, i32, u32)>,
     /// The bytes between two vertices in binding 0.
     pub stride: u32,
 }
@@ -871,12 +876,19 @@ impl Pipeline {
             .vertex
             .attributes
             .iter()
-            .map(|&(location, _)| {
+            .map(|&(location, _, format, offset)| {
+                // The title's format, translated; `R32G32B32A32_SFLOAT` where
+                // it described none, which is the `vec4` the emitter declares.
+                let format = if format == 0 {
+                    vk::Format::R32G32B32A32_SFLOAT
+                } else {
+                    crate::stream::handles::format(format)
+                };
                 vk::VertexInputAttributeDescription::default()
                     .location(location)
                     .binding(0)
-                    .format(vk::Format::R32G32B32A32_SFLOAT)
-                    .offset(location * 16)
+                    .format(format)
+                    .offset(offset)
             })
             .collect();
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

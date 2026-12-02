@@ -79,6 +79,69 @@ fn kind_of(head: &[u8]) -> Kind {
     Kind::Other
 }
 
+/// An `D3D12_INPUT_ELEMENT_DESC`: the console's per-attribute layout.
+///
+/// The struct is `(name, index, format, input_slot, aligned_byte_offset,
+/// classification, step_rate, step_rate_present)`: a pointer to the semantic
+/// name, two `u32`, then a byte offset, and four more words. It is the only
+/// place the title states how its vertices are laid out, so it is what turns
+/// "every location is four floats" from a guess into a reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Element {
+    /// `DXGI_FORMAT`, the console's numbering.
+    pub(super) format: u32,
+    /// Bytes from the start of the vertex.
+    pub(super) offset: u32,
+    /// Which of the title's vertex buffers it comes from.
+    pub(super) slot: u32,
+}
+
+const ELEMENT_WORDS: usize = 6;
+
+/// The elements of `words` that read as `D3D12_INPUT_ELEMENT_DESC`s.
+///
+/// A pair whose first word is a pointer into the title's own image, followed
+/// by a plausible `DXGI_FORMAT` (1..=189), a small slot, and an offset under
+/// 4 KiB, is an element. Everything else is a shader block or a stray word, so
+/// this refuses rather than inventing a layout: an empty answer means the
+/// caller keeps the layout it had.
+pub(super) fn elements(
+    words: &[u64; WORDS],
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) -> Vec<Element> {
+    let mut out = Vec::new();
+    for pair in words.get(1..).unwrap_or_default().chunks_exact(2) {
+        let (at, count) = (pair[0] as usize, pair[1]);
+        if at == 0 || count == 0 || count as usize > 64 {
+            continue;
+        }
+        let bytes = count as usize * ELEMENT_WORDS * size_of::<u32>();
+        if bytes > MAX_BLOCK {
+            continue;
+        }
+        let mut raw = vec![0u8; bytes];
+        if !read(at, &mut raw) {
+            continue;
+        }
+        for element in raw.chunks_exact(ELEMENT_WORDS * size_of::<u32>()) {
+            let word = |i: usize| {
+                u32::from_le_bytes(element[i * 4..i * 4 + 4].try_into().expect("4 bytes"))
+            };
+            let (name, format, slot) = (word(0), word(2), word(3));
+            let offset = word(4);
+            if name == 0 || !(1..=189).contains(&format) || slot > 3 || offset >= 4096 {
+                break;
+            }
+            out.push(Element {
+                format,
+                offset,
+                slot,
+            });
+        }
+    }
+    out
+}
+
 /// Every `(pointer, length)` pair of a description, in order.
 ///
 /// `read` is the host's fault-free reader: neither pointer is known to be
