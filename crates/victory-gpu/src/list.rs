@@ -1423,13 +1423,20 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // A compute pipeline binds at the compute point, with its own root
         // arguments' sets, and leaves the graphics bind in force alone.
         if crate::pipeline::compute::is_compute(&shaders) {
-            if let Some(command) = crate::pipeline::compute::bind_command(&shaders)
-                && let Some(mut list) = vulkan(this)
-            {
-                list.stream_mut().push(command);
-                let offset = roots::compute_offset();
-                if let Some(sets) = crate::pipeline::compute::sets_command(offset) {
-                    list.stream_mut().push(sets);
+            let command = crate::pipeline::compute::bind_command(&shaders);
+            if let Some(mut list) = vulkan(this) {
+                match command {
+                    Some(command) => {
+                        list.stream_mut().push(command);
+                        let offset = roots::compute_offset();
+                        if let Some(sets) = crate::pipeline::compute::sets_command(offset) {
+                            list.stream_mut().push(sets);
+                        }
+                    }
+                    // As for graphics: no dispatch through the one before.
+                    None => list.stream_mut().push(victory_vulkan::stream::Command::unbind(
+                        victory_vulkan::stream::handles::compute(),
+                    )),
                 }
             }
             state::saw_pipeline();
@@ -1448,6 +1455,20 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 }
             }
             state::pushed_pipeline();
+        } else {
+            // A pipeline this target could not make: none is bound from here,
+            // so the draws after it are refused rather than run through the
+            // pipeline before it. Measured: with the previous pipeline left
+            // bound, every draw of a refused pipeline (the title binds
+            // thousands it describes without a container) painted the target
+            // with the last blit's shaders.
+            let none = victory_vulkan::stream::Command::unbind(
+                victory_vulkan::stream::handles::graphics(),
+            );
+            crate::pipeline::vulkan::remember_bind(&shaders, none.clone());
+            if let Some(mut list) = vulkan(this) {
+                list.stream_mut().push(none);
+            }
         }
         state::saw_pipeline();
     }

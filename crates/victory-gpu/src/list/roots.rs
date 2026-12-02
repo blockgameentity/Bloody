@@ -113,6 +113,7 @@ fn stamp_table_slots(table_host: u64) {
     }
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..4u64).any(|i| crate::descriptor::view(table_host + i * 32).is_some());
+    dump_table(table_host);
     if !is_table {
         return;
     }
@@ -163,6 +164,55 @@ fn stamp_table_slots(table_host: u64) {
             ((slot_addr + 24) as *mut u32).write_unaligned(tex_slot);
         }
     }
+}
+
+/// One line per distinct table (the first 24): its first four slots, which
+/// are view records, and what each constant-buffer view holds -- the values
+/// a blit pass multiplies by, read when the root argument is set.
+fn dump_table(table_host: u64) {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock();
+        if seen.len() >= 24 || seen.contains(&table_host) {
+            return;
+        }
+        seen.push(table_host);
+    }
+    let mut bytes = [0u8; 128];
+    // SAFETY: the table is title memory `stamp_table_slots` reads and writes
+    // in place; on this target `host::read_into` is a stub that reads nothing.
+    unsafe { std::ptr::copy_nonoverlapping(table_host as *const u8, bytes.as_mut_ptr(), 128) };
+    let words: Vec<String> = bytes
+        .chunks_exact(4)
+        .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+        .collect();
+    let views: Vec<bool> = (0..4u64)
+        .map(|i| crate::descriptor::view(table_host + i * 32).is_some())
+        .collect();
+    // What each constant-buffer view points at: the values a shader's
+    // `s_buffer_load` reads, which is the colour a blit pass writes.
+    let constants: Vec<(u64, Vec<String>)> = (0..4u64)
+        .filter_map(|i| match crate::descriptor::view(table_host + i * 32) {
+            Some(crate::descriptor::View::Constant(buf, _)) if buf >= 0x10000 => {
+                let mut cb = [0u8; 64];
+                // SAFETY: a buffer a title CBV names, in title memory.
+                unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, cb.as_mut_ptr(), 64) };
+                let floats = cb
+                    .chunks_exact(4)
+                    .map(|w| format!("{}", f32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                    .collect();
+                Some((i, floats))
+            }
+            _ => None,
+        })
+        .collect();
+    tracing::warn!(
+        table = format_args!("{table_host:#x}"),
+        views = ?views,
+        constants = ?constants,
+        words = ?words,
+        "a root table's first four slots"
+    );
 }
 
 fn content_of(address: u64) -> u64 {

@@ -474,6 +474,17 @@ pub mod handles {
 }
 
 impl Command {
+    /// A bind of no pipeline at `point`: what a title's bind of a pipeline
+    /// this target could not make becomes. The draws after it are refused
+    /// (`can_draw`) instead of running with whichever pipeline came before.
+    pub fn unbind(point: vk::PipelineBindPoint) -> Command {
+        Command::BindPipeline {
+            point,
+            pipeline: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+        }
+    }
+
     /// The query commands this module records, by their own handles.
     ///
     /// A stream names a query pool by handle rather than by
