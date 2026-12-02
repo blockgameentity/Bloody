@@ -916,6 +916,34 @@ pub(crate) extern "win64" fn create_stream(
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
+        // A subobject that holds a pointer and a count is a candidate input
+        // layout: `D3D12_INPUT_LAYOUT_DESC` is exactly that, and it is where a
+        // title states each attribute's format and byte offset. Reported once
+        // per kind, because the description reader found no elements at all and
+        // this stream is the other place the title could be saying it.
+        if matches!(kind, 0 | 9 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22)
+            && let Some((_, None)) = subobject(kind)
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 6 {
+                // SAFETY: a 24-byte subobject lies at `at`.
+                let words = unsafe {
+                    std::slice::from_raw_parts(desc.stream.add(at).cast::<u64>(), 3)
+                };
+                // Measured on this title: none of these is a `(pointer,
+                // count)` pair -- kinds 0, 9, 12, 14, 17 and 21 hold small
+                // numbers and flags (`[0, 7ff26c265ee0, 1]`, `[c, 0, 0]`,
+                // `[15, 800000000, ff00000000]`). So the input layout is not in
+                // the stream description either, and the attribute formats stay
+                // what the stride and the vertex bytes say.
+                tracing::debug!(
+                    kind,
+                    words = format_args!("{words:x?}"),
+                    "a pipeline subobject that could be an input layout"
+                );
+            }
+        }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
