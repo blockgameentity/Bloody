@@ -132,12 +132,29 @@ impl CommandBuffer<'_> {
         if viewports.is_empty() {
             return;
         }
+        // What is in force, once: a viewport of zero area, or one the draw's
+        // clip positions all fall outside, is a picture that does not appear
+        // with every other number right.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(viewports = ?viewports, "a viewport is set");
+            }
+        }
         // SAFETY: recording is open; the slice borrows for the call.
         unsafe { self.device().cmd_set_viewport(self.raw(), 0, viewports) };
     }
 
     /// Sets scissor rectangles, from index 0.
     pub fn set_scissor(&self, scissors: &[vk::Rect2D]) {
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(scissors = ?scissors, "a scissor is set");
+            }
+        }
         if scissors.is_empty() {
             return;
         }
