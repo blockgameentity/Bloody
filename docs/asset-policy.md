@@ -12,12 +12,18 @@ In any form (files, string literals, fixtures, snapshots, docs):
 * the executable or any part of it: data sections, strings, tables,
   resources, code beyond the signatures below;
 * anything derived from those: converted assets, decompiled or
-  disassembled code, shader dumps, extracted tables, screenshots.
+  disassembled code, shader dumps, extracted tables (screenshots are the
+  one kind of derived file allowed, below).
 
 ## Allowed
 
 * our own code that understands formats;
-* build identities: BLAKE3 of an executable, CodeView GUID/age;
+* build identities: the XXH3-128 hash of an executable (`victory_core::hash`),
+  CodeView GUID/age;
+* screenshots of the title's frames, as PNGs under `docs/status/` (the
+  README's status picture), below the size limit -- by the project owner's
+  decision (2026-12-02). `xtask/src/policy.rs` checks they are PNGs and
+  where they belong; any other image, anywhere else, is still refused;
 * per-build offsets of functions we hook, under names we choose;
 * byte-pattern signatures that locate functions or data in the executable;
 * small interoperability constants (magic numbers, enum values) we write;

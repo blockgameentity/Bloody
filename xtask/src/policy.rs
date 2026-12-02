@@ -14,9 +14,15 @@ use anyhow::{Context, Result, bail};
 const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
+// `luau`: the Renai plugins; `nix`: the dev shell; `cpp`: the SEH probe fixture.
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "luau", "nix", "cpp",
 ];
+/// Screenshots of the title's frames: the README's status picture and its kin.
+/// Allowed by the owner's decision (2026-12-02, docs/asset-policy.md), as
+/// PNGs in this folder only, under the size limit.
+const SCREENSHOTS: &str = "docs/status/";
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
@@ -26,6 +32,9 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    // scripts/shell and scripts/perf-boot: run by name, so no extension.
+    "shell",
+    "perf-boot",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
@@ -148,6 +157,17 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    // A status screenshot: a PNG (by its signature, not only its name), and
+    // small. The text checks below do not apply to an image.
+    if path.starts_with(SCREENSHOTS) && ext.as_deref() == Some("png") {
+        if !content.starts_with(b"\x89PNG\r\n\x1a\n") {
+            problems.push("named .png but is not a PNG".to_owned());
+        }
+        if content.len() > MAX_FILE_SIZE {
+            problems.push(format!("{} bytes exceeds the {MAX_FILE_SIZE}-byte limit", content.len()));
+        }
+        return problems;
+    }
     let allowed = path == "bindings.ini"
         || ALLOWED_NAMES.contains(&name)
         || ext
@@ -230,6 +250,15 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn accepts_status_screenshots_only_where_they_belong() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        assert!(check("docs/status/first-run-settings.png", png).is_empty());
+        assert!(!check("docs/status/fake.png", b"MZ\0\0").is_empty(), "a PE named .png");
+        assert!(!check("crates/x/frame.png", png).is_empty(), "outside docs/status");
+        assert!(!check("docs/status/frame.jpg", b"\xff\xd8\xff").is_empty(), "PNG only");
     }
 
     #[test]
