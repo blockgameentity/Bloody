@@ -52,6 +52,11 @@ use victory_shader::resource::Resources;
 use victory_shader::structure::Structured;
 use victory_spirv::builder::{Builder, Function};
 use victory_spirv::enums::Decoration;
+
+/// How many sampled images set 1 declares: the number
+/// `victory_vulkan::pipeline::SAMPLED_COUNT` gives the layout, because an
+/// array shorter than the layout's would index past its own type.
+const SAMPLED_COUNT: u32 = 256;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
@@ -76,6 +81,10 @@ pub(crate) struct Types {
     /// dwords, explicitly laid out because the physical storage class
     /// requires it.
     pub u32_array: Id,
+    /// One sampled image: `texture2D` and its sampler (set 1's element).
+    pub sampled: Id,
+    /// Set 1's array variable, which `image_sample` indexes.
+    pub sampled_block: Id,
 }
 
 /// A shader's translation in progress.
@@ -185,6 +194,8 @@ impl<'a> Emitter<'a> {
                 f32_3: Id(0),
                 f32_4: Id(0),
                 u32_array: Id(0),
+                sampled: Id(0),
+                sampled_block: Id(0),
             },
             vars: HashMap::new(),
             regs,
@@ -243,6 +254,23 @@ impl<'a> Emitter<'a> {
         // block layout is off), and decorating the cached type at every
         // access is "decorated with ArrayStride multiple times".
         let u32_array = module.builder().runtime_array(u32_ty);
+        // Set 1: the sampled images a shader reads. Declared in every module,
+        // because an unused binding is legal and a module that samples needs
+        // it declared before the function is written.
+        let sampled_var = module.sampled_images(SAMPLED_COUNT).id;
+        // Two statements, not one expression: each `builder()` borrows the
+        // module mutably, so nesting them is a double borrow.
+        let f32_ = module.f32_ty;
+        let image = module.builder().image(victory_spirv::builder::ImageType {
+            sampled: f32_,
+            dim: victory_spirv::enums::Dim::TwoD,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 1,
+            format: 0,
+        });
+        let sampled_type = module.builder().sampled_image_type(image);
         module
             .builder()
             .decorate(u32_array, Decoration::ArrayStride, &[4]);
@@ -257,6 +285,8 @@ impl<'a> Emitter<'a> {
             f32_3: module.vec(module.f32_ty, 3),
             f32_4: module.vec(module.f32_ty, 4),
             u32_array,
+            sampled: sampled_type,
+            sampled_block: sampled_var,
         };
         self.interface = Interface::build(module, stage, self.io);
         // One block dword per root parameter: the value *is* the address of
