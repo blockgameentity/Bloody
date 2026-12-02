@@ -303,6 +303,22 @@ impl Interface {
                 }
             };
             let variable = module.output_at(location, v4);
+            // The pixel stage's `Flat` needs a matching `Flat` here.
+            //
+            // `declare_fragment_inputs` decorates every interpolated Input
+            // `Flat`, because this backend lets the *shader* interpolate: a
+            // console program runs `v_interp_p1`/`v_interp_p2` itself, so the
+            // hardware must hand it one vertex's value rather than a blend.
+            // Vulkan requires the two ends to agree -- a fragment Input
+            // decorated `Flat` with a vertex Output that is not is a
+            // mismatched pair, and the interpolant then reaches the fragment as
+            // zero: measured, a vertex stage exporting (1,0,1,1) at Location 1
+            // into a pixel stage reading Location 1 painted a black frame.
+            if stage == Stage::Vertex {
+                module
+                    .builder()
+                    .decorate(variable.id, Decoration::Flat, &[]);
+            }
             self.outputs.insert(
                 key,
                 Row {
