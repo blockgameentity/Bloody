@@ -243,6 +243,21 @@ impl<'a> Emitter<'a> {
             }
             _ => return Err(unsupported(inst)),
         };
+        // `s_cmp_*` writes SCC and no register: its destination is the SCC
+        // bit, which is why the trace's `writes` names `Reg::Scc` for it and
+        // no register at all. Storing the comparison into `dst` therefore put
+        // the value nowhere -- `dst` is a literal for these opcodes -- and left
+        // the SCC variable at `undef` for every later test.
+        //
+        // Measured on the vertex program whose draws paint this title's frame:
+        // the IR reports 13 SCC writes and 2 reads, the emitted module had no
+        // store to the SCC variable at all, and its loop selector was chosen
+        // twice from that uninitialised bit, so whether the fetch that fills
+        // the exported registers ran was the driver's choice.
+        if name.starts_with("s_cmp_") {
+            self.store_i32(b, Reg::Scc, result);
+            return Ok(());
+        }
         self.store_i32(b, dst, result);
         Ok(())
     }

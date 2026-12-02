@@ -302,10 +302,63 @@ impl<'a> Emitter<'a> {
         self.glsl_set = module.glsl();
     }
 
+    /// Names a module whose condition is read but never written.
+    ///
+    /// `Reg::Scc` is the emitter's only `bool` register, and a module that
+    /// reads it without ever storing it hands the driver `undef` at every
+    /// branch that tests it -- which is a loop that may or may not reach its
+    /// body. Measured: the vertex program whose draws paint this title's frame
+    /// tests `%50` twice (`%119 = %50 ? 2 : 1`, `%199 = %50 ? 4 : 3`) and no
+    /// instruction stores it, so whether the fetch case runs is the driver's
+    /// choice. Naming the programs it happens in is what turns a black frame
+    /// into a list of modules to fix.
+    fn say_unwritten_conditions(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut reads = 0usize;
+        let mut writes = 0usize;
+        for block in &self.ir.blocks {
+            for inst in &block.insts {
+                for (reg, _) in &inst.reads {
+                    if *reg == victory_shader::ir::Reg::Scc {
+                        reads += 1;
+                    }
+                }
+                for (reg, _) in &inst.writes {
+                    if *reg == victory_shader::ir::Reg::Scc {
+                        writes += 1;
+                    }
+                }
+            }
+        }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if reads > 0 && writes == 0 {
+            if at < 16 {
+                tracing::warn!(
+                    stage = ?self.program.stage,
+                    reads,
+                    blocks = self.ir.blocks.len(),
+                    "a program reads SCC and nothing writes it: every test on it is undef"
+                );
+            }
+            return;
+        }
+        if at <= 4 {
+            tracing::info!(
+                stage = ?self.program.stage,
+                reads,
+                writes,
+                blocks = self.ir.blocks.len(),
+                "SCC in a program"
+            );
+        }
+    }
+
     /// Writes the whole shader into `function`.
     pub(crate) fn run(&mut self, b: &mut Builder, function: Function) {
         self.block = function.entry.label;
         self.function_variables(b);
+        self.say_unwritten_conditions();
         // Later `OpVariable`s go here: after the ones just declared, before
         // any body. This is set *before* the vertex seed below, because a
         // register first named there (`v0`, and the registers an attribute is
