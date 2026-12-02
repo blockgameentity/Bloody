@@ -40,9 +40,11 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// One colour over the whole frame: a clear, or a draw that issued nothing.
+    /// One colour over the whole frame, or every pixel black: a clear, or a
+    /// draw that issued nothing. Two "colours" that are both black (opaque and
+    /// transparent) are still a frame with nothing in it.
     pub fn blank(&self) -> bool {
-        self.colours <= 1
+        self.colours <= 1 || self.fully_black()
     }
 
     /// Every sampled pixel is all-zero: the specific blank a missing draw is.

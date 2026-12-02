@@ -244,12 +244,16 @@ impl Report {
             lines.push("verdict       PASSED (reached --stop-on)".to_owned());
         } else if self.stalled {
             lines.push("verdict       STALLED".to_owned());
-        } else if let Some(reason) = self.stopped {
-            lines.push(format!("verdict       STOPPED ({reason})"));
         } else if self.lost.any() {
             // A device that is gone is a dead run whatever `--for` says: every
-            // frame after it is a submission that failed.
-            lines.push("verdict       BLIND (the device was lost)".to_owned());
+            // frame after it is a submission that failed, so `ran past --for`
+            // is the harness's reason and not the run's state.
+            lines.push(format!(
+                "verdict       BLIND (the device was lost {}x)",
+                self.lost.count
+            ));
+        } else if let Some(reason) = self.stopped {
+            lines.push(format!("verdict       STOPPED ({reason})"));
         } else {
             lines.push("verdict       ran".to_owned());
         }
