@@ -450,13 +450,18 @@ fn make(
             "pixel" => 1,
             _ => continue,
         };
-        let translation = match victory_spirv_emit::translate(shader.container()) {
-            Ok(translation) => translation,
-            Err(e) => {
-                refused(shaders, &format!("{} {} does not translate: {e}", shader.stage, shader.hash));
-                return None;
-            }
-        };
+        let (translation, cached) =
+            match victory_shaders::fast_cache::translate_or_cached(&shader.hash, shader.container())
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    refused(
+                        shaders,
+                        &format!("{} {} does not translate: {e}", shader.stage, shader.hash),
+                    );
+                    return None;
+                }
+            };
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -466,15 +471,11 @@ fn make(
                     tracing::info!(
                         vertex_shaders = n,
                         hash = %shader.hash,
+                        cached,
                         attributes = translation.vertex_inputs.len(),
                         locations = ?translation.vertex_inputs,
                         root_cbvs = ?translation.root_cbvs,
                         root_srvs = ?translation.root_srvs,
-                        user_data = ?translation
-                            .user_data
-                            .iter()
-                            .map(|u| (u.index, u.dword))
-                            .collect::<Vec<_>>(),
                         "what a vertex shader reads"
                     );
                 }

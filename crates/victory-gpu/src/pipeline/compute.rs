@@ -50,13 +50,17 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     let recorder = queue.lock();
     let device = recorder.device();
     let layout = super::vulkan::layout_with_sets(device, shaders)?;
-    let translation = match victory_spirv_emit::translate(shader.container()) {
-        Ok(translation) => translation,
-        Err(e) => {
-            super::vulkan::refused(shaders, &format!("compute {} does not translate: {e}", shader.hash));
-            return None;
-        }
-    };
+    let (translation, _cached) =
+        match victory_shaders::fast_cache::translate_or_cached(&shader.hash, shader.container()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                super::vulkan::refused(
+                    shaders,
+                    &format!("compute {} does not translate: {e}", shader.hash),
+                );
+                return None;
+            }
+        };
     if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);

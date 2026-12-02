@@ -1,6 +1,34 @@
-//! Zero-copy (`rkyv`) + `zstd` compressed cache codec for shader/pipeline caches.
+//! Zero-copy (`rkyv`) + `zstd` compressed cache codec and on-disk SPIR-V cache.
+//!
+//! Stores translated SPIR-V modules and their vertex-interface metadata in
+//! `<cache>/spirv-v1/<hash>.zst` using atomic temp-file renames, so every boot
+//! after the first loads translated shaders in microseconds with zero launch
+//! penalty. Automatically bypassed when any shader-altering probe env var is
+//! active (`VICTORY_FRAGMENT_TEST`, `VICTORY_VERTEX_TEST`, `VICTORY_SLICE_STAMP`,
+//! `VICTORY_SHADER_LOOP_LIMIT`, or `VICTORY_SPIRV_CACHE=0`).
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use rkyv::{Archive, Deserialize, Serialize};
+
+/// Probe env vars that alter emitted SPIR-V; cache is bypassed when any is set.
+const PROBE_VARS: &[&str] = &[
+    "VICTORY_FRAGMENT_TEST",
+    "VICTORY_VERTEX_TEST",
+    "VICTORY_SLICE_STAMP",
+    "VICTORY_SHADER_LOOP_LIMIT",
+];
+
+/// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CachedSpirv {
+    pub spirv: Vec<u8>,
+    pub vertex_inputs: Vec<(u32, u8)>,
+    pub vertex_outputs: Vec<u32>,
+    pub root_cbvs: Vec<u8>,
+    pub root_srvs: Vec<u8>,
+}
 
 /// Serializes `value` with `rkyv` and compresses with `zstd` (level 3).
 pub fn encode_zstd<T>(value: &T) -> Result<Vec<u8>, String>
@@ -33,24 +61,107 @@ where
         .map_err(|e| format!("rkyv deserialize: {e}"))
 }
 
+/// Resolves the on-disk SPIR-V cache directory, or `None` when disabled/probed.
+pub fn spirv_cache_dir() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        if PROBE_VARS
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            return None;
+        }
+        if let Some(custom) = std::env::var_os("VICTORY_SPIRV_CACHE_DIR")
+            && !custom.is_empty()
+        {
+            let dir = PathBuf::from(custom);
+            let _ = std::fs::create_dir_all(&dir);
+            return Some(dir);
+        }
+        let cfg = victory_core::Config::load().ok()?;
+        let dir = cfg.cache_subdir("spirv-v1").ok()?;
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    })
+    .clone()
+}
+
+fn entry_path(dir: &std::path::Path, hash: &str) -> PathBuf {
+    let prefix = hash.get(..2).unwrap_or("00");
+    dir.join(prefix).join(format!("{hash}.zst"))
+}
+
+/// Loads a cached SPIR-V entry by hex `hash`, if present and valid.
+pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
+    let dir = spirv_cache_dir()?;
+    let bytes = std::fs::read(entry_path(&dir, hash)).ok()?;
+    decode_zstd(&bytes).ok()
+}
+
+/// Saves a translated SPIR-V entry atomically (`tmp` + rename).
+pub fn save_spirv(hash: &str, entry: &CachedSpirv) {
+    let Some(dir) = spirv_cache_dir() else {
+        return;
+    };
+    let path = entry_path(&dir, hash);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(bytes) = encode_zstd(entry) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("zst.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` if
+/// present, otherwise translates via `victory_spirv_emit::translate` and saves.
+pub fn translate_or_cached(
+    hash: &str,
+    container: &[u8],
+) -> Result<(CachedSpirv, bool), victory_spirv_emit::Error> {
+    if let Some(hit) = load_spirv(hash) {
+        return Ok((hit, true));
+    }
+    let t = victory_spirv_emit::translate(container)?;
+    let entry = CachedSpirv {
+        spirv: t.spirv,
+        vertex_inputs: t.vertex_inputs,
+        vertex_outputs: t.vertex_outputs,
+        root_cbvs: t.root_cbvs,
+        root_srvs: t.root_srvs,
+    };
+    save_spirv(hash, &entry);
+    Ok((entry, false))
+}
+
+/// Precompiles one raw shader container into `fast_cache` (used by `victory precompile`).
+pub fn precompile_container(container: &[u8]) -> Result<bool, String> {
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let (_, hit) = translate_or_cached(&hash, container).map_err(|e| e.to_string())?;
+    Ok(hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Eq)]
-    struct Entry {
-        hash: u64,
-        words: Vec<u32>,
-    }
-
     #[test]
-    fn roundtrips_rkyv_zstd() {
-        let orig = Entry {
-            hash: 0xe370_f602_fa0d_b9b2,
-            words: vec![0x0723_0203, 0x0001_0300, 0, 42, 0],
+    fn roundtrips_cached_spirv_rkyv_zstd() {
+        let orig = CachedSpirv {
+            spirv: vec![0x03, 0x02, 0x23, 0x07, 0, 0, 1, 0],
+            vertex_inputs: vec![(0, 4), (1, 4), (2, 2)],
+            vertex_outputs: vec![0, 1, 2, 3],
+            root_cbvs: vec![0],
+            root_srvs: vec![],
         };
         let bytes = encode_zstd(&orig).expect("encode");
-        let got: Entry = decode_zstd(&bytes).expect("decode");
+        let got: CachedSpirv = decode_zstd(&bytes).expect("decode");
         assert_eq!(got, orig);
     }
 }
