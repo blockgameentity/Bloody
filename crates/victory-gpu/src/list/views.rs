@@ -105,7 +105,10 @@ pub(crate) extern "win64" fn vertex_buffers(
                         use std::sync::atomic::{AtomicBool, Ordering};
                         static SAID: AtomicBool = AtomicBool::new(false);
                         if !SAID.swap(true, Ordering::Relaxed) {
-                            match crate::resource::import_covers(view.address, u64::from(view.size)) {
+                            match crate::resource::import_covers(
+                                view.address,
+                                u64::from(view.size).max(u64::from(view.stride) * 3),
+                            ) {
                                 Some((into, left)) => tracing::error!(
                                     address = format_args!("{:#x}", view.address),
                                     size = view.size,
@@ -178,6 +181,12 @@ pub(crate) extern "win64" fn vertex_buffers(
         if !SAID.swap(true, Ordering::Relaxed) {
             let offsets: Vec<u64> = buffers.iter().map(|(_, at)| *at).collect();
             let first_address = views.first().map(|v| v.address).unwrap_or(0);
+            // The bytes the bind actually reads are the ones at the *view's*
+            // address (the bind's offset is into the import, and import base +
+            // that offset is the view), which `the first vertex buffer's bytes`
+            // above already prints. What this line adds is the offset itself: a
+            // bind far into its import is still legal, and knowing how far is
+            // what separates "reads the wrong place" from "reads past the end".
             tracing::warn!(
                 first = start,
                 address = format_args!("{first_address:#x}"),
