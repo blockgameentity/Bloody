@@ -263,6 +263,18 @@ Measured on this tree, so the next agent starts where this one stopped:
 | `VICTORY_HEAP_SYNC=0` | unchanged: the heap syncs are not the fault |
 | **`VICTORY_READBACK_TEST=skip`** | **`STALLED`, no device loss at all** |
 | no `--screenshot` | presents 2 frames, no loss reported at all |
+| `VICTORY_SKIP_PIPELINES=02c6cf86ca283ce1` | the frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
+| `VICTORY_VERTEX_TEST=triangle` | `#00000000`: the geometry is not what is missing |
+| `VICTORY_FRAGMENT_TEST=1,0,0,1` | `#ff0000ff` edge to edge: coverage and the fragment's write both work, so the black is what the pixel shader computes |
+
+Two things learned the hard way, both measured here:
+
+- **A validation-layer run is a different run.** It stalls at frame 170 where the
+  same build without it presents every frame the clock allows. Since `d9ecfb4`
+  the log says which one it was (`a validation layer is enabled` / `no
+  validation layer`), so a "no stall" result without that line proves nothing.
+- **`env VAR=... nix develop ...` works; a `job`-started run does not inherit it.**
+  A run started that way silently had no layer and presented 1733 frames.
 
 ### `VICTORY_CLEAR_TEST=r,g,b,a`: is the picture empty or unread?
 
