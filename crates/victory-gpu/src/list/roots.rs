@@ -167,6 +167,9 @@ fn stamp_table_slots(table_host: u64) {
         // check and the resolved address are the two things its indirection
         // depends on, and a stamp that loses its value (title memory copied
         // over, a second table at the same address) is invisible otherwise.
+        // Only a stamp that did *not* survive is a warning: a correct one is
+        // every slot of every frame, and 2000 of those lines pushed a run's
+        // real error out of `report.txt`'s `last output`.
         if dev_addr != 0 {
             use std::collections::HashSet;
             use std::sync::OnceLock;
@@ -182,14 +185,17 @@ fn stamp_table_slots(table_host: u64) {
                         ((slot_addr + 16) as *const u64).read_unaligned(),
                     )
                 };
-                tracing::warn!(
-                    slot = format_args!("{slot_addr:#x}"),
-                    tag = format_args!("{tag:#x}"),
-                    stamped = format_args!("{dev_addr:#x}"),
-                    read_back = format_args!("{read:#x}"),
-                    tagged = tag == 0x4549_5676,
-                    "a descriptor slot's stamped address"
-                );
+                let tagged = tag == 0x4549_5676;
+                if !tagged || read != dev_addr {
+                    tracing::warn!(
+                        slot = format_args!("{slot_addr:#x}"),
+                        tag = format_args!("{tag:#x}"),
+                        stamped = format_args!("{dev_addr:#x}"),
+                        read_back = format_args!("{read:#x}"),
+                        tagged,
+                        "a descriptor slot's stamped address did not survive"
+                    );
+                }
             }
         }
     }
