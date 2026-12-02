@@ -159,16 +159,11 @@ impl Interface {
             seen.push(key);
             let location = attribute_location(key.0);
             let variable = module.input_at(location, v4);
-            // The console interpolates in the shader (`v_interp_p1`/`p2`), not
-            // in fixed-function hardware, so the host hands the fragment stage
-            // the raw vertex value and the shader does the interpolation. A
-            // float or integer Input in a fragment entry point must say `Flat`
-            // ("VUID-StandaloneSpirv-Flat-04744: Fragment OpEntryPoint operand
-            // ... with Input interfaces with integer or float type must have a
-            // Flat decoration").
-            module
-                .builder()
-                .decorate(variable.id, Decoration::Flat, &[]);
+            // `interp.rs` collapses `v_interp_p1`/`v_interp_p2` to a plain load
+            // of this `vec4` input so Vulkan's rasteriser interpolates UVs and
+            // colours across the primitive. Only integer inputs require `Flat`
+            // (`VUID-StandaloneSpirv-Flat-04744`); decorating `vec4` floats as
+            // `Flat` kills UV interpolation and mismatches `rect_gs`'s outputs.
             self.pixel_inputs.insert(
                 key,
                 Row {
@@ -303,22 +298,9 @@ impl Interface {
                 }
             };
             let variable = module.output_at(location, v4);
-            // The pixel stage's `Flat` needs a matching `Flat` here.
-            //
-            // `declare_fragment_inputs` decorates every interpolated Input
-            // `Flat`, because this backend lets the *shader* interpolate: a
-            // console program runs `v_interp_p1`/`v_interp_p2` itself, so the
-            // hardware must hand it one vertex's value rather than a blend.
-            // Vulkan requires the two ends to agree -- a fragment Input
-            // decorated `Flat` with a vertex Output that is not is a
-            // mismatched pair, and the interpolant then reaches the fragment as
-            // zero: measured, a vertex stage exporting (1,0,1,1) at Location 1
-            // into a pixel stage reading Location 1 painted a black frame.
-            if stage == Stage::Vertex {
-                module
-                    .builder()
-                    .decorate(variable.id, Decoration::Flat, &[]);
-            }
+            // Smooth interpolation by default: matches `declare_fragment_inputs`
+            // and `rect_gs`'s `vec4` outputs without `Flat`.
+            let _ = stage;
             self.outputs.insert(
                 key,
                 Row {
