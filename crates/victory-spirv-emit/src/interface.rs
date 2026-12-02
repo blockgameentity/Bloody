@@ -121,6 +121,17 @@ impl Interface {
     }
 
     /// Pixel inputs: `gl_FragCoord` and each interpolated attribute.
+    ///
+    /// The location is the *attribute's* number, not the order it appears in
+    /// this shader: a vertex shader writes its interpolated outputs at the
+    /// same `Location`, and Vulkan requires the two to match exactly
+    /// (`VUID-RuntimeSpirv-OpEntryPoint-08743`: "Any user-defined variables
+    /// shared between the OpEntryPoint of two shader stages ... must have all
+    /// Location slots and Component words declared in the preceding shader
+    /// stage's OpEntryPoint with Output"). Numbering each stage's rows in its
+    /// own order made every pixel/vertex pair this title uses disagree the
+    /// moment the two shaders used their attributes in a different order,
+    /// which is nearly always.
     fn declare_fragment_inputs(&mut self, module: &mut Module, io: &Io) {
         let v4 = module.vec(module.f32_ty, 4);
         let row = module.builtin(BuiltIn::FragCoord, v4);
@@ -142,8 +153,7 @@ impl Interface {
                 continue;
             }
             seen.push(key);
-            let location = self.next;
-            self.next += 1;
+            let location = attribute_location(key.0, key.1);
             let variable = module.input_at(location, v4);
             // The console interpolates in the shader (`v_interp_p1`/`p2`), not
             // in fixed-function hardware, so the host hands the fragment stage
@@ -242,6 +252,10 @@ impl Interface {
             }
             let location = match key {
                 Key::Color(n) => u32::from(n),
+                // An interpolated attribute: the same slot the pixel shader's
+                // Input of that attribute declares (see
+                // `declare_fragment_inputs`), so the pair matches.
+                Key::Param { row } => attribute_location(row, 0),
                 _ => {
                     let l = self.next;
                     self.next += 1;
@@ -299,4 +313,19 @@ fn key_of(target: &Target) -> Option<Key> {
 /// Whether a stage writes colour.
 pub fn writes_color(stage: HwStage) -> bool {
     stage == HwStage::Ps
+}
+
+/// The `Location` an interpolated attribute takes, in both stages.
+///
+/// One function rather than two orderings: a vertex shader's `Output` and a
+/// pixel shader's `Input` must name the same slot for the same attribute
+/// (`VUID-RuntimeSpirv-OpEntryPoint-08743`), and the only way to guarantee
+/// that is for both to derive it from the attribute's console number instead
+/// of from the order each shader happens to use it in.
+///
+/// The console's interpolators are 16 pairs of `(row, channel)`, so the
+/// number is `row * channels + channel`; the two are 8 and 2 by the
+/// hardware's own layout.
+fn attribute_location(row: u8, channel: u8) -> u32 {
+    u32::from(row) * 2 + u32::from(channel.min(1))
 }
