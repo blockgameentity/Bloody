@@ -378,9 +378,19 @@ build — is prefixed. Only static subcommands (`victory inspect`, `victory
 config`, `victory census`) read a file and are fine either way.
 
 ```sh
-nix develop --impure --command ./target/debug/victory-soak --for 20 --stall 5 \
+scripts/shell ./target/debug/victory-soak --for 20 --stall 5 \
     --vram 1024 -- ./target/debug/victory run /path/to/title.exe --execute
 ```
+
+`scripts/shell <command>` **is** the dev shell: it sources the environment
+`nix print-dev-env --impure` printed (cached in `target/devshell`, keyed by the
+hash of the Nix files and `flake.lock`, pinned by a GC root) and `exec`s the
+command. Same variables as `nix develop --impure --command` -- the
+`LD_LIBRARY_PATH` is identical -- without evaluating the flake on every call:
+**1.8 s → 0.05 s** per command, which is a quarter of a 5.5 s boot. Use it for
+soaks, tests and builds; `nix develop --impure --command ...` stays correct
+and is what to fall back to if the cache is ever in doubt
+(`SHELL_REFRESH=1 scripts/shell true` rebuilds it).
 
 Not this:
 

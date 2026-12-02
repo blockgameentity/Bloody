@@ -17,7 +17,7 @@ Measured, not assumed: every number below comes from `victory-soak` and its `rep
 Command (`VICTORY_PAD` presses A at 4.5, 6 and 7.5 s, which is what walks the title past its title screen headlessly; the title takes input from about 4 s, and the later presses cover a slower boot under `--parallel`):
 
 ```sh
-VICTORY_PAD=4.5:A,6:A,7.5:A nix develop --impure --command ./target/debug/victory-soak \
+VICTORY_PAD=4.5:A,6:A,7.5:A scripts/shell ./target/debug/victory-soak \
     --for 20 --stall 10 --screenshot last --frame-dump \
     --fail-on-vuid --min-frames 5 --out target/loop/readme \
     -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
