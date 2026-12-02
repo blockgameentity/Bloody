@@ -51,6 +51,7 @@ use victory_shader::native::NativeProgram;
 use victory_shader::resource::Resources;
 use victory_shader::structure::Structured;
 use victory_spirv::builder::{Builder, Function};
+use victory_spirv::enums::Decoration;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
@@ -71,6 +72,10 @@ pub(crate) struct Types {
     pub f32_2: Id,
     pub f32_3: Id,
     pub f32_4: Id,
+    /// `u32[]`, the memory a buffer address points at: a runtime array of
+    /// dwords, explicitly laid out because the physical storage class
+    /// requires it.
+    pub u32_array: Id,
 }
 
 /// A shader's translation in progress.
@@ -179,6 +184,7 @@ impl<'a> Emitter<'a> {
                 f32_2: Id(0),
                 f32_3: Id(0),
                 f32_4: Id(0),
+                u32_array: Id(0),
             },
             vars: HashMap::new(),
             regs,
@@ -217,22 +223,42 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Writes the whole shader into `function`.
-    pub(crate) fn run(&mut self, b: &mut Builder, function: Function) {
+    /// Declares the emitter's types, interface and parameter block in
+    /// `module`, the one its function will be written into.
+    ///
+    /// This must be *the* module: declaring a second one gave the emitter a
+    /// second id space, and both start at 1 with the same type ids, so the
+    /// interface variables took the ids the written module then gave the
+    /// function, its entry label and its register variables. Two variables
+    /// shared one id -- `%33` was an output variable in the emitter's module
+    /// and a register dword in the written one -- which `spirv-val` reports
+    /// as an `OpStore` whose pointer's type is not its object's, and as an
+    /// `OpAccessChain` whose result and base storage classes differ.
+    pub(crate) fn declare(&mut self, module: &mut Module) {
         let stage = self.stage();
-        let mut module = Module::new(stage);
+        let u32_ty = module.u32_ty;
+        let pair = module.builder().struct_of(&[u32_ty, u32_ty]);
+        // The array a buffer pointer designates, made and laid out once: the
+        // physical storage class requires an explicit `ArrayStride` (scalar
+        // block layout is off), and decorating the cached type at every
+        // access is "decorated with ArrayStride multiple times".
+        let u32_array = module.builder().runtime_array(u32_ty);
+        module
+            .builder()
+            .decorate(u32_array, Decoration::ArrayStride, &[4]);
         self.types = Types {
             i32_: module.i32_ty,
             u32_: module.u32_ty,
             f32_: module.f32_ty,
             bool_: module.bool_ty,
             // `OpUMulExtended`'s result is a struct of the two halves.
-            u32_pair: b.struct_of(&[module.u32_ty, module.u32_ty]),
+            u32_pair: pair,
             f32_2: module.vec(module.f32_ty, 2),
             f32_3: module.vec(module.f32_ty, 3),
             f32_4: module.vec(module.f32_ty, 4),
+            u32_array,
         };
-        self.interface = Interface::build(&mut module, stage, self.io);
+        self.interface = Interface::build(module, stage, self.io);
         // One block dword per root parameter: the value *is* the address of
         // what the parameter describes, which is what makes a console
         // shader's root signature one host descriptor.
@@ -243,6 +269,10 @@ impl<'a> Emitter<'a> {
             }
         }
         self.glsl_set = module.glsl();
+    }
+
+    /// Writes the whole shader into `function`.
+    pub(crate) fn run(&mut self, b: &mut Builder, function: Function) {
         self.block = function.entry.label;
         self.function_variables(b);
         // Every block's id is needed before any body is written (a branch
@@ -305,18 +335,25 @@ impl<'a> Emitter<'a> {
             // of registers, which every block can do for itself.
             self.diagrams.clear();
             self.block_body(b, i);
+            // The header's own merge block, right after it: its only
+            // instruction branches to the join, and the join is later in the
+            // order, so everything this block dominates is written before it.
+            if !self.use_machine {
+                if let Some(join) = self.trampolines.get(&i).copied() {
+                    let label = self.trampoline_labels[&i];
+                    b.label(label);
+                    let target = b.at(self.labels[join]);
+                    b.branch(target);
+                }
+            }
         }
-        // A merge block of its own: empty but for a branch to the join, so
-        // the join is one header's merge only.
-        let mut pairs: Vec<(usize, usize)> =
-            self.trampolines.iter().map(|(h, j)| (*h, *j)).collect();
-        pairs.sort_unstable();
-        for (header, join) in pairs {
-            let label = self.trampoline_labels[&header];
-            b.label(label);
-            let target = b.at(self.labels[join]);
-            b.branch(target);
-        }
+        // The trampolines are written by the block loop above, right after
+        // the header each belongs to: a trampoline's one instruction branches
+        // to the join, so the join is reachable only through it, and writing
+        // them all after every block put a join before the block that
+        // dominates it ("Block '48' appears in the binary before its
+        // dominator '45'"). The state machine writes none: no block branches
+        // to another there, it stores a program counter.
         // The strided state machine's tail closes the loop and returns.
         if let Some(machine) = self.machine {
             self.machine_tail(b, machine);

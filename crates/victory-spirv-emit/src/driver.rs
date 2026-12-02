@@ -179,6 +179,9 @@ fn assemble<'a>(
     }
     let mut emitter = crate::emitter::Emitter::new(program, p, st, io, res);
     emitter.use_machine = use_machine;
+    // The emitter declares into this module and then writes its function
+    // into the same one: two id spaces shared nothing but their numbers.
+    emitter.declare(&mut module);
     let spirv = module.finish("main", |b, function| {
         emitter.run(b, function);
     });

@@ -18,7 +18,7 @@ use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg, Value};
 use victory_shader::resource::{Address, CODE, Site, Source};
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::StorageClass;
+use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::module::Id;
 
 use super::{Emitter, unsupported};
@@ -38,11 +38,17 @@ impl<'a> Emitter<'a> {
             Fields::Flat { .. } => self.flat(b, inst),
             Fields::Ds { .. } => self.ds(b, inst),
             // A descriptor-built buffer (MUBUF/MTBUF) names its resource by
-            // four dwords the program assembles; resolving which descriptor
-            // that is belongs to the tracer (`Resources::descriptors`), and
-            // until the emitter reads those it must refuse rather than
-            // guess an address.
-            Fields::Buffer { .. } | Fields::Image { .. } => Err(unsupported(inst)),
+            // four dwords the program assembles; which descriptor that is
+            // belongs to the tracer (`Resources::descriptors`), and
+            // [`Emitter::address`] already answers with the address of that
+            // descriptor's own root parameter. So a typed buffer access is a
+            // flat one over the traced address, which is what the console's
+            // unified memory makes it.
+            Fields::Buffer { .. } => self.buffer(b, inst),
+            // An image access needs a descriptor, a sampler and a format,
+            // none of which this emitter can state yet; refusing is the only
+            // honest answer.
+            Fields::Image { .. } => Err(unsupported(inst)),
             _ => Err(unsupported(inst)),
         }
     }
@@ -64,7 +70,7 @@ impl<'a> Emitter<'a> {
         let offset = self.byte_offset(b, address)?;
         for k in 0..n {
             let ptr = self.dword_pointer(b, base, offset, k);
-            let value = b.load(self.types.u32_, ptr);
+            let value = b.load_aligned(self.types.u32_, ptr, DWORD);
             let bits = b.bitcast(self.types.i32_, value);
             self.store_i32(b, Reg::S(code.wrapping_add(k)), bits);
         }
@@ -94,12 +100,54 @@ impl<'a> Emitter<'a> {
                     return Err(unsupported(inst));
                 };
                 let bits = b.bitcast(self.types.u32_, value);
-                b.store(ptr, bits);
+                b.store_aligned(ptr, bits, DWORD);
             } else {
                 let Some(Operand::Vector { reg, .. }) = *dst else {
                     return Err(unsupported(inst));
                 };
-                let value = b.load(self.types.u32_, ptr);
+                let value = b.load_aligned(self.types.u32_, ptr, DWORD);
+                let bits = b.bitcast(self.types.i32_, value);
+                self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
+            }
+        }
+        Ok(())
+    }
+
+    /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.
+    ///
+    /// The console's descriptors hold the base address of the memory they
+    /// describe, and the tracer resolves which root parameter that came
+    /// from, so the access is the same `OpLoad`/`OpStore` through a physical
+    /// pointer a flat access is. `buffer_load_dwordx3` reads three dwords
+    /// the way `global_load_dwordx3` does, which is why only the field
+    /// shape differs.
+    fn buffer(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Buffer { data, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let name = inst.name();
+        let storing = name.starts_with("buffer_store_");
+        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
+        let address = self.address(inst)?;
+        let base = self.base_pointer(b, address)?;
+        let offset = self.byte_offset(b, address)?;
+        for k in 0..n {
+            let ptr = self.dword_pointer(b, base, offset, k);
+            if storing {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err(unsupported(inst));
+                };
+                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
+                let Some(value) = value else {
+                    return Err(unsupported(inst));
+                };
+                let bits = b.bitcast(self.types.u32_, value);
+                b.store_aligned(ptr, bits, DWORD);
+            } else {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err(unsupported(inst));
+                };
+                let value = b.load_aligned(self.types.u32_, ptr, DWORD);
                 let bits = b.bitcast(self.types.i32_, value);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
             }
@@ -194,8 +242,15 @@ impl<'a> Emitter<'a> {
     }
 
     /// The physical pointer a root parameter's address starts at.
+    ///
+    /// The pointer designates a runtime array of dwords, not one dword: the
+    /// byte offset is an index into memory, so the chain has to walk into
+    /// something. Pointing at the element made every access "OpAccessChain
+    /// reached non-composite type while indexes still remain to be
+    /// traversed".
     fn base_pointer(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
+        let array = self.physical_array(b);
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         if address.param == CODE {
             return Err(Error::Unsupported {
                 offset: 0,
@@ -240,6 +295,14 @@ impl<'a> Emitter<'a> {
         let over = b.ugt(self.types.bool_, offset, ceiling);
         Ok(b.select(self.types.u32_, over, ceiling, offset))
     }
+    /// The physical memory of a buffer, as a runtime array of dwords: the
+    /// element type every `OpLoad`/`OpStore` here reads and writes. Made and
+    /// laid out once in `Emitter::declare`, because the physical storage
+    /// class requires an `ArrayStride` and decorating a cached type twice is
+    /// "decorated with ArrayStride multiple times".
+    fn physical_array(&self, _b: &mut Builder) -> Id {
+        self.types.u32_array
+    }
 
     /// The pointer to dword `k` of the buffer `base` at `offset`.
     fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
@@ -275,14 +338,17 @@ impl<'a> Emitter<'a> {
         // `block` is `struct { u32[] }`, so the chain is member 0, then the
         // element.
         let index = b.constant_u32(slot);
-        let u32_ = self.types.u32_;
-        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u32_);
-        let array = b.runtime_array(u32_);
+        // The block holds one 64-bit device address per root parameter, which
+        // is what `OpConvertUToPtr` takes under the physical addressing model
+        // this module declares.
+        let u64_ = b.int(64, false);
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
         let array_ty = b.pointer(StorageClass::StorageBuffer, array);
         let member = b.constant_u32(0);
         let array = b.access_chain(array_ty, block, &[member]);
         let at = b.access_chain(ptr_ty, array, &[index]);
-        Ok(b.load(self.types.u32_, at))
+        Ok(b.load(u64_, at))
     }
 
     /// The workgroup's shared memory, made once.

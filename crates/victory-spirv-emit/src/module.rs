@@ -74,6 +74,9 @@ pub struct Module {
     /// The compute workgroup size, once the emitter knows the console's
     /// thread group (see [`Module::set_local_size`]).
     local_size: Option<[u32; 3]>,
+    /// Whether `GroupNonUniform` has been declared (see
+    /// [`Module::require_subgroup`]).
+    subgroup: bool,
 }
 
 impl Module {
@@ -88,6 +91,10 @@ impl Module {
         // because it needs no descriptor set per resource; the host only
         // has to enable `VK_EXT_buffer_device_address`.
         builder.capability(Capability::PhysicalStorageBufferAddresses);
+        // A device address is 64 bits wide, so both the parameter block and
+        // every `OpConvertUToPtr` need `Int64` (SPIR-V: "Using a 64-bit
+        // integer type requires the Int64 capability").
+        builder.capability(Capability::Int64);
         // The addressing model is the physical one; the memory model stays
         // GLSL 450's, because `VulkanMemoryModel` needs SPIR-V 1.5 and
         // Vulkan 1.2 ("not allowed by Vulkan 1.1"). Physical addressing does
@@ -135,9 +142,20 @@ impl Module {
             bool_vecs,
             glsl,
             local_size: None,
+            subgroup: false,
             interface: Vec::new(),
             void,
         }
+    }
+
+    /// Declares `GroupNonUniform`, which every subgroup built-in and
+    /// operation needs, once.
+    pub fn require_subgroup(&mut self) {
+        if self.subgroup {
+            return;
+        }
+        self.subgroup = true;
+        self.builder.capability(Capability::GroupNonUniform);
     }
 
     /// The console's thread group: the workgroup a compute shader runs in.
@@ -240,8 +258,16 @@ impl Module {
     /// constant, and the title's layouts are larger; a runtime array has no
     /// such limit and the host binds it once per pipeline.
     pub fn parameters(&mut self, count: u32) -> Variable {
-        let array = self.builder.runtime_array(self.u32_ty);
-        self.builder.decorate(array, Decoration::ArrayStride, &[4]);
+        // 64-bit dwords: a console address is turned into a host *device*
+        // address, and a Vulkan device address is 64 bits wide. A block of
+        // `u32` made every `OpConvertUToPtr` illegal under
+        // `PhysicalStorageBuffer64` ("requires the input integer to have a
+        // 64-bit width for Vulkan environment"), which is how this was
+        // found: two of the first frames' vertex shaders were refused for
+        // nothing but their width.
+        let u64_ty = self.builder.int(64, false);
+        let array = self.builder.runtime_array(u64_ty);
+        self.builder.decorate(array, Decoration::ArrayStride, &[8]);
         let block = self.builder.struct_of(&[array]);
         self.builder.decorate(block, Decoration::Block, &[]);
         self.builder.decorate_offset(block, 0, 0);

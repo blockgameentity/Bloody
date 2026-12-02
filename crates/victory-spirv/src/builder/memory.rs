@@ -7,6 +7,10 @@ use crate::ops::Op;
 
 use super::Builder;
 
+/// The `MemoryAccess` mask's `Aligned` bit, with the alignment in the word
+/// after it.
+const ALIGNED: u32 = 0x2;
+
 impl Builder {
     /// A module-scope variable of `ty` in `space`, with an optional
     /// initializer (which a `UniformConstant` takes as an image or sampler).
@@ -45,6 +49,31 @@ impl Builder {
         let id = self.module.id();
         self.module.op(Op::Load, Some(ty), Some(id), &[pointer.0]);
         id
+    }
+
+    /// `OpLoad` from a pointer whose address the program computed, which
+    /// SPIR-V requires to say how aligned it is
+    /// (`VUID-StandaloneSpirv-PhysicalStorageBuffer64-04708`: "Memory
+    /// accesses with PhysicalStorageBuffer must use Aligned").
+    pub fn load_aligned(&mut self, ty: Id, pointer: Id, alignment: u32) -> Id {
+        let id = self.module.id();
+        self.module.op(
+            Op::Load,
+            Some(ty),
+            Some(id),
+            &[pointer.0, ALIGNED, alignment],
+        );
+        id
+    }
+
+    /// `OpStore` through such a pointer (see [`Builder::load_aligned`]).
+    pub fn store_aligned(&mut self, pointer: Id, value: Id, alignment: u32) {
+        self.module.op(
+            Op::Store,
+            None,
+            None,
+            &[pointer.0, value.0, ALIGNED, alignment],
+        );
     }
 
     /// `OpStore` of `value` at `pointer`.

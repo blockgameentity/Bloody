@@ -82,7 +82,12 @@ impl Interface {
     pub fn build(module: &mut Module, stage: Stage, io: &Io) -> Interface {
         let mut this = Interface::default();
         // Every console wave is one Vulkan subgroup, so a shader that needs
-        // its lane index reads the built-in.
+        // its lane index reads the built-in. `SubgroupLocalInvocationId` is
+        // a subgroup built-in, so the module declares the capability that
+        // owns it: without `GroupNonUniform`, `spirv-val` refuses the
+        // decoration ("Operand 3 of Decorate requires one of these
+        // capabilities: Kernel GroupNonUniform SubgroupBallotKHR").
+        module.require_subgroup();
         let lane = module.builtin(BuiltIn::SubgroupLocalInvocationId, module.u32_ty);
         this.subgroup_lane_id = Some(Row {
             location: None,
@@ -90,26 +95,10 @@ impl Interface {
             variable: lane,
             components: 1,
         });
-        // Every console wave is one Vulkan subgroup, so a shader that needs
-        // its lane index reads the built-in.
-        let lane = module.builtin(BuiltIn::SubgroupLocalInvocationId, module.u32_ty);
-        this.subgroup_lane_id = Some(Row {
-            location: None,
-            builtin: Some(BuiltIn::SubgroupLocalInvocationId),
-            variable: lane,
-            components: 1,
-        });
-        // Every console wave is one Vulkan subgroup, so a shader that needs
-        // its lane index reads the built-in once and every lane has its own.
-        let u32v = module.vec(module.u32_ty, 3);
-        let _ = u32v;
-        let lane = module.builtin(BuiltIn::SubgroupLocalInvocationId, module.u32_ty);
-        this.subgroup_lane_id = Some(Row {
-            location: None,
-            builtin: Some(BuiltIn::SubgroupLocalInvocationId),
-            variable: lane,
-            components: 1,
-        });
+        // Two further `OpVariable`s of the same built-in used to be declared
+        // here; they are gone because an entry point may name a built-in
+        // once ("OpEntryPoint contains duplicate input variables with
+        // SubgroupLocalInvocationId builtin").
         if stage == Stage::Pixel {
             this.declare_fragment_inputs(module, io);
         }

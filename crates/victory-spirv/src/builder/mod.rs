@@ -152,6 +152,15 @@ impl Builder {
         self.module.type_of(id)
     }
 
+    /// The type a pointer type points at, when `pointer_type` is one.
+    pub fn pointee_of(&self, pointer_type: Id) -> Option<Id> {
+        self.declared
+            .pointers
+            .iter()
+            .find(|(_, id)| **id == pointer_type)
+            .map(|((_, pointee), _)| Id(*pointee))
+    }
+
     /// The function body's length in words: an insertion point for the
     /// instructions that must come before everything else in it.
     pub fn function_len(&self) -> usize {

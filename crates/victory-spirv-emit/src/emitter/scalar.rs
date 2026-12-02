@@ -49,6 +49,9 @@ impl<'a> Emitter<'a> {
         let a_reg = src.first().copied().unwrap_or(dst_operand);
         let a = match src.first() {
             Some(operand) => self.scalar_operand(b, inst, *operand),
+            // `s_movk_i32` is a destination and a literal: it reads no
+            // source, so requiring one refused the whole shader for it.
+            None if name == "s_movk_i32" => b.constant_i32(0),
             None => return Err(unsupported(inst)),
         };
         let i32_ = self.types.i32_;
