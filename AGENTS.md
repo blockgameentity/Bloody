@@ -145,16 +145,41 @@ offset, a frame that is one flat clear colour because nothing after the clear
 was recorded. Say what the image showed in the commit that fixes it.
 
 **You do not have to look at the file to know whether it is blank.** The harness
-decodes the PNG it asked for and reports it:
+decodes the PNG it asked for, runs a 64x64 colour sample *and* a full-image
+RGBA scan (`picture stats`), and reports both:
 
 ```
-picture       3840x2160 blank (every sampled pixel is black): 1 of 4096 sampled pixels, common #000000ff
-capture       --screenshot all: 1 written, 1 refused; a capture waits for the device to be idle, ...
+picture       3840x2160 drawn: 5 colours (#2c2020ff 100%, #000000ff 0%, #f9f9f9ff 0%) of 4096 sampled pixels
+picture stats R[0..249] G[0..249] B[0..249] A[88..255] · 20243 non-bg pixels (0.24%) bbox (2461,2044)..(3761,2104)
+capture       --screenshot last: 11 written, 0 refused; a capture waits for the device to be idle, ...
 ```
 
-`report.json` carries the same object (`"picture": {"blank": true, ...}`), so a
-blank frame is a *number* in the report and not only a file to open. The
-`capture` line says what the capture cost the run.
+`report.json` carries both (`"picture"` and `"picture_stats"`), so even a tiny
+0.2% UI element in one corner is reported as exact non-background pixel count
+and bounding box rather than missed by coarse sampling. The `capture` line says
+what the capture cost the run.
+
+### `--frame-dump`, `--bisect-blank`, `overrides`, and deduplicated `last output`
+
+Four harness features exist specifically so an agent does not waste turns
+guessing which pass drew to the presented target or which probe was active:
+
+- **`--frame-dump`** (`VICTORY_FRAME_DUMP`): records every render pass, draw,
+  and compute dispatch of the presented frame (~1/s), writes `<out>/frame-dump.txt`,
+  prints a grouped table with the `[PRESENTED]` tag in `report.txt`, and dumps
+  `.spv` binaries for only the pipelines that touched the presented target into
+  `<out>/frame-shaders/` (ready for `spirv-dis`).
+- **`--bisect-blank`**: runs a 4-stage automated blank-screen ladder in one
+  invocation (`baseline` → `VICTORY_CLEAR_TEST=1,0,0,1` →
+  `VICTORY_FRAGMENT_TEST=1,0,0,1` → `VICTORY_VERTEX_TEST=colour`) and reports
+  the exact stage where rendering broke. Reach for this first whenever a frame
+  goes flat/blank.
+- **`overrides` banner**: printed at the top of `report.txt` and recorded in
+  `report.json` (`"overrides"`). Lists every active `VICTORY_*` probe, `VK_*`
+  layer, and non-default harness flag — or `none (plain run)` — so a probe or
+  validation run is never mistaken for a plain baseline.
+- **Deduplicated `last output`**: collapses repeated log shapes with `(xN)` so
+  a single chatty warning cannot bury the real error in the tail.
 
 ### `--assert-picture`, `--fail-on-vuid`, `--min-frames`: gates a run can fail
 
@@ -258,57 +283,37 @@ Measured on this tree, so the next agent starts where this one stopped:
 
 | experiment | result |
 |---|---|
-| `--screenshot all` | `BLIND`, 1059 failed submissions, picture blank |
-| `VICTORY_BARRIER_TEST=skip` | unchanged (761x): the barriers are not the fault |
-| `VICTORY_HEAP_SYNC=0` | unchanged: the heap syncs are not the fault |
-| **`VICTORY_READBACK_TEST=skip`** | **`STALLED`, no device loss at all** |
+| `--screenshot last --frame-dump --fail-on-vuid` (current `HEAD`) | **532 frames in 20 s, 0 VUIDs, 0 lost devices**; 4K loading UI rendered (`#2c2020ff` bg + bottom-right prompt, Xbox `(Y)` icon, white spinner, `20,243` non-bg pixels in `bbox (2461,2044)..(3761,2104)`) |
+| `VICTORY_DEPTH_TEST=off` (on current UI rendering) | unchanged (`20,243` non-bg pixels): depth rejection is not why most bottom-right glyphs fill black |
 | `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; the painting draw reads a slice published hundreds of writes back |
-| `queue.rs::refresh_offsets` (every recorded graphics bind's dynamic offset replaced by the current slice) | the frame stops being drawn at all (`#00000000`), so the recorded offset is not simply stale — reverted |
-| no `--screenshot` | presents 2 frames, no loss reported at all |
-| `VICTORY_SKIP_PIPELINES=02c6cf86ca283ce1` | the frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
-| `VICTORY_VERTEX_TEST=triangle` | `#00000000`: the geometry is not what is missing |
-| `VICTORY_FRAGMENT_TEST=1,0,0,1` | `#ff0000ff` edge to edge: coverage and the fragment's write both work, so the black is what the pixel shader computes |
+| `queue.rs::refresh_offsets` (replacing recorded dynamic offsets with current slice) | frame stops drawing (`#00000000`), so recorded offsets are not stale — reverted |
+| `VICTORY_SKIP_PIPELINES=02c6cf86ca283ce1` | validation-layer frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
+| `VICTORY_BARRIER_TEST=skip`, `VICTORY_HEAP_SYNC=0` | historical: ruled out barriers and heap syncs during earlier readback/blank bring-up |
+| `VICTORY_VERTEX_TEST=triangle`, `VICTORY_FRAGMENT_TEST=1,0,0,1` | historical: proved coverage & fragment writes worked before `d2fd01f`..`c6864c4` fixed smooth varyings, per-PSO input layouts, MUBUF `idxen` stride, BGRA8 vertex colour/alpha blend, and `R16_UINT` index buffers |
 
 Two things learned the hard way, both measured here:
 
-- **A validation-layer run is a different run.** It stalls at frame 170 where the
-  same build without it presents every frame the clock allows. Since `d9ecfb4`
-  the log says which one it was (`a validation layer is enabled` / `no
-  validation layer`), so a "no stall" result without that line proves nothing.
+- **A validation-layer run is a different run.** It can stall where the same
+  build without it presents every frame the clock allows. Check the `overrides`
+  banner at the top of `report.txt` (`VK_INSTANCE_LAYERS=...` vs `none (plain
+  run)`) and the log line (`a validation layer is enabled` / `no validation
+  layer`) before comparing two runs.
 - **`env VAR=... nix develop ...` works; a `job`-started run does not inherit it.**
   A run started that way silently had no layer and presented 1733 frames.
 
-### `VICTORY_CLEAR_TEST=r,g,b,a`: is the picture empty or unread?
+### `VICTORY_CLEAR_TEST=r,g,b,a` (and `--bisect-blank`): is the picture empty or unread?
 
-The one experiment that separates "nothing reaches the target" from "the target
-is read wrong": force every pass's colour clear to a colour nobody drew.
+Whenever a regression turns the picture flat or blank again, reach for
+`victory-soak --bisect-blank` first — it runs the 4-stage ladder automatically
+(`baseline` → `VICTORY_CLEAR_TEST=1,0,0,1` → `VICTORY_FRAGMENT_TEST=1,0,0,1` →
+`VICTORY_VERTEX_TEST=colour`) and names which stage stopped producing pixels.
 
-```sh
-VICTORY_CLEAR_TEST=1,0,0,1 victory-soak --screenshot all --for 15 -- ...
-# picture       3840x2160 blank (one flat colour): ... common #ff0000ff
-```
-
-`#ff0000ff` in `current.png` proves the pass opened, the attachments
-transitioned, the copy ran and the readback read the image it thinks it read.
-If it stays `#000000ff` instead, the readback is reading the wrong attachment.
-
-Measured on this tree: `#ff0000ff`. So the picture is empty because the draws
-paint nothing, not because the capture is wrong — and `first draw yes` in
-`milestones` is a draw *count*, which is not coverage.
-
-The last two rows are the answer: the device is lost in the **readback's own
-submission**, not in the title's draws. The title's three passes
-(`bind_pipeline` / `bind_descriptor_sets` / `bind_vertex_buffers` / `draw(3x1)`,
-three times) execute; what kills the card is the capture's
-transition → copy → transition-back on a title target. `VICTORY_READBACK_TEST=skip`
-hands back a blank frame of the right size without submitting anything, and the
-loss disappears — so the next work is the readback, not the draws.
-
-That last row is the one to remember: **the capture is part of what is being
-measured.** The readback submits a transition, a copy and a transition back on a
-title target, and that submission is where the device dies. A run without a
-capture never makes it, so it reports `STALLED` instead of `BLIND` and looks
-healthier than it is. Do not compare a capture run to a no-capture run and call
+The `VICTORY_CLEAR_TEST=1,0,0,1` stage specifically separates "nothing reaches
+the target" from "the target is read wrong": `#ff0000ff` in `current.png`
+proves the pass opened, the attachments transitioned, the copy ran, and
+readback read the right image. If it stays `#000000ff`, readback is reading
+the wrong attachment. And remember: **the capture is part of what is being
+measured** — do not compare a `--screenshot` run to a no-capture run and call
 the difference a fix.
 
 ### The screenshot is the *current* status, not a pretty frame
