@@ -1,4 +1,5 @@
 # Bloody: the title running on Linux, through Vulkan
+In case the repo gets taken down: https://git.desu.re/desu/Bloody
 
 **Bloody** is a fork of
 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — that is
