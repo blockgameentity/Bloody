@@ -238,6 +238,38 @@ tail=["list 0: end_rendering begin_target(0x7ff26c0bdb00/.../R32G32B32A32_SFLOAT
 That is the answer to "which command did the card fault in" for a fault the
 validation layers do not name.
 
+### When nothing names the fault: bisect with a switch, not a hypothesis
+
+A GPU fault that no layer message names (`BLIND`, `device lost`, no VUID) is
+not diagnosed by reading more code — it is bisected by turning one part of the
+submission off and seeing whether the loss survives. Two switches exist for
+that, and both are zero-rebuild:
+
+```sh
+# The barriers in the list: skipped, the dependency is still recorded
+VICTORY_BARRIER_TEST=skip victory-soak --for 25 --stall 15 ...
+# The uploads of title bytes into card memory
+VICTORY_HEAP_SYNC=0 victory-soak --for 25 --stall 15 ...
+# One draw's worth of the pipeline: a full-screen scissor, a pixel a draw
+VICTORY_SCISSOR_TEST=full victory-soak ...
+```
+
+Measured on this tree, so the next agent starts where this one stopped:
+
+| experiment | result |
+|---|---|
+| `--screenshot all` | `BLIND`, 1059 failed submissions, picture blank |
+| `VICTORY_BARRIER_TEST=skip` | unchanged: the barriers are not the fault |
+| `VICTORY_HEAP_SYNC=0` | unchanged |
+| no `--screenshot` | presents 2 frames, no loss reported at all |
+
+That last row is the one to remember: **the capture is part of what is being
+measured.** The readback submits a transition, a copy and a transition back on a
+title target, and that submission is where the device dies. A run without a
+capture never makes it, so it reports `STALLED` instead of `BLIND` and looks
+healthier than it is. Do not compare a capture run to a no-capture run and call
+the difference a fix.
+
 ### The screenshot is the *current* status, not a pretty frame
 
 A screenshot of frame 8 of a healthy run shows a black screen and tells you
@@ -272,6 +304,13 @@ A screenshot nobody captioned is a screenshot nobody can act on.
   - Prefer `victory-soak --break`, `--hle-ret`, and `--patch` flags (or their
     underlying env vars `VICTORY_BREAK_RVA`, `VICTORY_HLE_RET`,
     `VICTORY_TITLE_PATCH`).
+  - `VICTORY_BARRIER_TEST=skip`, `VICTORY_HEAP_SYNC=0`, `VICTORY_SCISSOR_TEST=full`,
+    `VICTORY_SKIP_MOVIE`, `VICTORY_SPEED=N`: the switches that bisect a fault no
+    layer message names. See [when nothing names the fault](#when-nothing-names-the-fault-bisect-with-a-switch-not-a-hypothesis)
+    for which of them have already been ruled out on this tree.
+  - `perf-loop.context` writes the handover brief and `perf-loop.checkpoint`
+    records the fault, what was ruled out and the next hypothesis — use both
+    when you stop, so the next session does not repeat a disproof.
 - **`perf-loop` plugin tools:** `boot` (supports `repeat_count`, `parallel`,
   `watch`, `patch`, `hle_ret`, `stop_on`, `fail_fast`, `rebuild`, auto-baseline
   diff, auto-disasm, stale-binary check), `probe_ret` (parallel HLE return-value
