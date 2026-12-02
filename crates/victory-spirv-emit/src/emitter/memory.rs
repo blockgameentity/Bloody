@@ -148,7 +148,15 @@ impl<'a> Emitter<'a> {
     /// the way `global_load_dwordx3` does, which is why only the field
     /// shape differs.
     fn buffer(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Buffer { data, .. } = &inst.fields else {
+        let Fields::Buffer {
+            data,
+            addr,
+            offset: constant,
+            offen,
+            idxen,
+            ..
+        } = &inst.fields
+        else {
             return Err(unsupported(inst));
         };
         let name = inst.name();
@@ -156,7 +164,29 @@ impl<'a> Emitter<'a> {
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let address = self.address(inst)?;
         let base = self.base_pointer(b, address)?;
-        let offset = self.byte_offset(b, address)?;
+        let mut offset = self.byte_offset(b, address)?;
+        // A MUBUF's byte offset is the descriptor's *plus* the instruction's
+        // own: its constant `offset` always, and the VGPR it names when
+        // `offen`/`idxen` is set. Dropping them made every vertex of a draw
+        // read the same dword -- measured on this title, the clip position's
+        // `buffer_load_dwordx4` was emitted with `offset=0x0 dynamic=false`
+        // while the program computed `v_mul_lo_u32` (vertex index × stride) into
+        // its address VGPR. A clip position that does not vary is a triangle of
+        // one point, and a pass that paints nothing.
+        if *constant != 0 {
+            let add = b.constant_u32(u32::from(*constant));
+            offset = b.iadd(self.types.u32_, offset, add);
+        }
+        if *offen || *idxen {
+            let Operand::Vector { reg, .. } = *addr else {
+                return Err(unsupported(inst));
+            };
+            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
+                return Err(unsupported(inst));
+            };
+            let bits = b.bitcast(self.types.u32_, value);
+            offset = b.iadd(self.types.u32_, offset, bits);
+        }
         for k in 0..n {
             let ptr = self.dword_pointer(b, base, offset, k);
             if storing {
