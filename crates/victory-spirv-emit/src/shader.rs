@@ -47,6 +47,9 @@ pub struct HostShader {
     /// resolved when the draw is bound rather than when the shader is
     /// translated.
     pub root_indexed_views: Vec<RootIndexedView>,
+    /// The vertex attribute locations the module declares, by row: what a
+    /// pipeline must describe as vertex inputs for it.
+    pub vertex_inputs: Vec<(u32, u8)>,
 }
 
 impl HostShader {
@@ -64,6 +67,7 @@ impl HostShader {
             samplers: self.samplers,
             root_cbvs: self.root_cbvs,
             root_srvs: self.root_srvs,
+            vertex_inputs: self.vertex_inputs,
         }
     }
 
@@ -93,6 +97,7 @@ impl From<Translation> for HostShader {
             root_srvs: t.root_srvs,
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            vertex_inputs: t.vertex_inputs,
         }
     }
 }
@@ -118,6 +123,7 @@ mod tests {
             root_srvs: vec![],
             root_uavs: vec![],
             root_indexed_views: vec![],
+            vertex_inputs: Vec::new(),
         }
     }
 

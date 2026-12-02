@@ -251,6 +251,21 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
         .clone()
 }
 
+/// The stride of the vertex buffer the title last bound, and how many
+/// distinct strides it has stated.
+///
+/// A pipeline's vertex input binding description carries the stride, so the
+/// pipeline cannot be made before the title has bound a vertex buffer -- which
+/// it does, before it draws (`IASetVertexBuffers` at `0x180`). `None` until
+/// then: a pipeline made without it would read every vertex from offset zero.
+pub(crate) fn set_stride(bytes: u32) {
+    if bytes != 0 {
+        *STRIDE.lock() = Some(bytes);
+    }
+}
+
+static STRIDE: Mutex<Option<u32>> = Mutex::new(None);
+
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
@@ -270,6 +285,7 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         return None;
     }
     let mut modules = Vec::new();
+    let mut attributes: Vec<(u32, u8)> = Vec::new();
     for shader in shaders {
         // The console's graphics stages that Vulkan takes as they are. A
         // domain, hull or geometry shader is not made here: its stage needs
@@ -301,6 +317,12 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
                 return None;
             }
         };
+        // The vertex attributes this stage declares, for the pipeline's
+        // input descriptions: the hardware does the console's fetch, so the
+        // pipeline must name exactly the locations the module declares.
+        if stage == 0 && translation.vertex_inputs.len() > attributes.len() {
+            attributes = translation.vertex_inputs.clone();
+        }
         modules.push((flags, module));
     }
     if modules.is_empty() {
@@ -317,6 +339,17 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     use victory_vulkan::stream::handles::format;
     let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
     let depth = depth.map(format);
+    // The stride the title stated for its vertex buffer. No stride, no vertex
+    // input: a binding of zero stride reads every vertex from one address.
+    let stride = STRIDE.lock().unwrap_or(0);
+    let vertex = if stride == 0 {
+        Default::default()
+    } else {
+        victory_vulkan::pipeline::VertexInput {
+            attributes,
+            stride,
+        }
+    };
     let began = std::time::Instant::now();
     match Pipeline::graphics(
         device,
@@ -324,7 +357,10 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         &stages,
         &color,
         depth,
-        Graphics::default(),
+        Graphics {
+            vertex,
+            ..Default::default()
+        },
         Default::default(),
     ) {
         Ok(pipeline) => {

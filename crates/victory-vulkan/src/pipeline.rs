@@ -685,7 +685,7 @@ impl Stage<'_> {
 /// rows rather than as Vulkan vertex inputs, so a pipeline declares no
 /// vertex bindings and the draw is a plain whole-vertex one; a title whose
 /// pipeline does want real buffers is a shape to add with it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graphics {
     /// The primitive the draw assembles, `None` for the console's default.
     pub topology: Option<vk::PrimitiveTopology>,
@@ -698,6 +698,26 @@ pub struct Graphics {
     /// Which faces the rasterizer drops, from the console's cull mode
     /// ([`crate::translate::cull`]).
     pub cull: Cull,
+    /// The vertex attributes the shader declares: `(location, components)`,
+    /// one per fetched row, and the stride of the vertex buffer they come
+    /// from.
+    ///
+    /// A console vertex shader fetches its attributes itself; on this target
+    /// the hardware does it, which means the pipeline has to describe exactly
+    /// the locations the module declares (`VUID-VkGraphicsPipelineCreateInfo-
+    /// Input-07904`) and the stride the title's `D3D12_VERTEX_BUFFER_VIEW`
+    /// stated. Empty for a pipeline with no vertex inputs, and for a draw
+    /// whose view the caller never saw.
+    pub vertex: VertexInput,
+}
+
+/// What a graphics pipeline needs to know about its vertex data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VertexInput {
+    /// `(location, components)` of each attribute, in the shader's order.
+    pub attributes: Vec<(u32, u8)>,
+    /// The bytes between two vertices in binding 0.
+    pub stride: u32,
 }
 
 /// The console's cull mode, in Vulkan's terms.
@@ -834,7 +854,34 @@ impl Pipeline {
         }
         let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> =
             stages.iter().map(Stage::info).collect();
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        // The console's fetch, done by the hardware: one binding whose
+        // stride is the title's vertex view, one attribute per declared
+        // location, all `R32G32B32A32_SFLOAT` at 16-byte steps because the
+        // emitter declares each row as a `vec4` (`Interface::attribute`).
+        let bindings: Vec<vk::VertexInputBindingDescription> =
+            if state.vertex.attributes.is_empty() || state.vertex.stride == 0 {
+                Vec::new()
+            } else {
+                vec![vk::VertexInputBindingDescription::default()
+                    .binding(0)
+                    .stride(state.vertex.stride)
+                    .input_rate(vk::VertexInputRate::VERTEX)]
+            };
+        let attributes: Vec<vk::VertexInputAttributeDescription> = state
+            .vertex
+            .attributes
+            .iter()
+            .map(|&(location, _)| {
+                vk::VertexInputAttributeDescription::default()
+                    .location(location)
+                    .binding(0)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .offset(location * 16)
+            })
+            .collect();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes);
         let input_assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(state.topology());
         // Viewport and scissor are dynamic: a title changes them per draw and

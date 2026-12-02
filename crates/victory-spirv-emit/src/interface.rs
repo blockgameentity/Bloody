@@ -60,6 +60,9 @@ pub struct Interface {
     pub frag_depth: Option<Row>,
     /// `gl_VertexIndex` and the other system values.
     builtins: HashMap<BuiltIn, Row>,
+    /// The vertex attributes by `(row, channel)`, each a `vec4` the pipeline
+    /// fills from the vertex buffer the title bound.
+    attributes: HashMap<(u8, u8), Row>,
     /// The next free location.
     next: u32,
 }
@@ -202,7 +205,43 @@ impl Interface {
     /// and a device buffer over the title's vertex bytes (`victory-gpu`'s
     /// `resource::Memory` is CPU memory only -- see its doc for the two
     /// designs that would change it).
-    fn declare_vertex_inputs(&mut self, module: &mut Module, _io: &Io) {
+    fn declare_vertex_inputs(&mut self, module: &mut Module, io: &Io) {
+        // The attributes the fetch reads, one `vec4` per *row* at
+        // `attribute_location(row)`: the console's fetch writes channel `c` of
+        // a row into its own VGPR, and a pipeline's attribute description is
+        // one location with a component per channel, so a row is one location.
+        //
+        // Declaring these is only honest when the pipeline says how to fill
+        // them, which it does: `Pipeline::graphics` takes the locations from
+        // [`Self::attribute_locations`] and the stride from the vertex view the
+        // title bound, so `VUID-VkGraphicsPipelineCreateInfo-Input-07904` (an
+        // input location nothing describes) cannot come back.
+        let v4 = module.vec(module.f32_ty, 4);
+        let mut seen: Vec<u8> = Vec::new();
+        for input in io.inputs.iter().map(|(_, input)| input) {
+            let victory_shader::io::Input::Attribute { row, channel } = *input else {
+                continue;
+            };
+            if seen.contains(&row) {
+                continue;
+            }
+            seen.push(row);
+            let location = attribute_location(row);
+            let variable = module.input_at(location, v4);
+            let declared = Row {
+                location: Some(location),
+                builtin: None,
+                variable,
+                components: 4,
+            };
+            // Every channel of the row resolves to the same `vec4`; the
+            // channel only picks which component the load reads, which is
+            // `emitter::registers`' business.
+            for c in 0..4u8 {
+                self.attributes.insert((row, c), declared);
+            }
+            let _ = channel;
+        }
         let index = module.builtin(BuiltIn::VertexIndex, module.u32_ty);
         self.builtins.insert(
             BuiltIn::VertexIndex,
@@ -272,6 +311,33 @@ impl Interface {
                 },
             );
         }
+    }
+
+    /// The vertex `Input` attribute `(row, channel)` arrives in, or `None`
+    /// for an attribute the shader does not fetch.
+    ///
+    /// A console vertex shader's attributes are fetched signature rows, so
+    /// this is the only place they can become a Vulkan vertex input. Keyed by
+    /// channel as well as row because the console's fetch writes channel `c`
+    /// of a row into its own VGPR, and the pipeline's attribute description
+    /// maps one location per `(row, channel)`. The load is a `vec4` per row
+    /// with the channel taken as a component, so a row costs one location and
+    /// its channels are the components of it.
+    pub fn attribute(&self, row: u8, channel: u8) -> Option<&Row> {
+        self.attributes.get(&(row, channel))
+    }
+
+    /// Every vertex attribute location this interface declared, for the
+    /// pipeline's `VkVertexInputAttributeDescription`s.
+    pub fn attribute_locations(&self) -> Vec<(u32, u8)> {
+        let mut all: Vec<(u32, u8)> = self
+            .attributes
+            .values()
+            .filter_map(|row| row.location.map(|at| (at, row.components)))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     /// The row an export of `target` writes.

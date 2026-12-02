@@ -792,6 +792,19 @@ fn submit_to_vulkan(lists: &[This]) {
                                 if let Some(sets) = crate::pipeline::vulkan::sets_command() {
                                     with.push(sets);
                                 }
+                                // A console title's vertex and index binds are
+                                // title-wide and Vulkan's are per command
+                                // buffer: without this the list that draws is
+                                // `VUID-vkCmdDraw-None-04007` ("vertex input
+                                // binding was not bound").
+                                if let Some((vertex, index)) =
+                                    crate::list::views::current_bind()
+                                {
+                                    with.push(vertex);
+                                    if let Some(index) = index {
+                                        with.push(index);
+                                    }
+                                }
                             }
                         }
                         stream = with;

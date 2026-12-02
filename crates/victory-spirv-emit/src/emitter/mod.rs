@@ -305,6 +305,16 @@ impl<'a> Emitter<'a> {
     pub(crate) fn run(&mut self, b: &mut Builder, function: Function) {
         self.block = function.entry.label;
         self.function_variables(b);
+        // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
+        // per row, and the console's fetch put channel `c` of a row in its own
+        // VGPR. Loading them here -- in the entry block, before any body -- is
+        // what makes them values at all: nothing else in this emitter reads
+        // `Input::Attribute`, so without this every attribute was an
+        // uninitialised register, which is a zero clip position and no
+        // rasterised fragment.
+        if self.stage() == Stage::Vertex {
+            self.load_attributes(b);
+        }
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
         // each label immediately followed by its own body. So the ids are
@@ -392,6 +402,32 @@ impl<'a> Emitter<'a> {
         // is unreachable but keeps a module valid when a block's exit was a
         // branch into a label that no block owns.
         b.end_function(function);
+    }
+
+    /// Loads every fetched vertex attribute into the register the IR gave it.
+    ///
+    /// One load per row (`vec4`), then the channel's component bitcast to a
+    /// dword and stored in the register the fetch wrote: the console's fetch
+    /// shader is not emulated, because the pipeline's vertex input is the same
+    /// fetch done by the hardware.
+    fn load_attributes(&mut self, b: &mut Builder) {
+        let inputs: Vec<(Value, victory_shader::io::Input)> = self.io.inputs.clone();
+        for (value, input) in inputs {
+            let victory_shader::io::Input::Attribute { row, channel } = input else {
+                continue;
+            };
+            let Some(reg) = self.reg_of(value) else {
+                continue;
+            };
+            let Some(row) = self.interface.attribute(row, channel).copied() else {
+                continue;
+            };
+            let whole = b.load(self.types.f32_4, row.variable.id);
+            let at = u32::from(channel.min(3));
+            let component = b.composite_extract(self.types.f32_, whole, at);
+            let bits = b.bitcast(self.types.i32_, component);
+            self.store_i32(b, reg, bits);
+        }
     }
 
     /// A function variable per register dword, made once.

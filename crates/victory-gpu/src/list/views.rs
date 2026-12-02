@@ -10,7 +10,45 @@
 //! over it. Every draw was accepted, reached the driver and rasterised
 //! nothing, so every frame was the pass's clear colour.
 
+use parking_lot::Mutex;
+
 use super::This;
+
+/// The vertex bind in force, and the index bind in force.
+///
+/// A console title's `IASetVertexBuffers` is title-wide; Vulkan's is per
+/// command buffer, and every list here becomes its own buffer. The lists that
+/// draw therefore need the bind re-inserted into them, exactly as
+/// `pipeline::vulkan::current_bind` is for the pipeline -- without it a draw
+/// is `VUID-vkCmdDraw-None-04007` ("vertex input binding was not bound") in
+/// every list but the one the title called it on.
+static LAST: Mutex<Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)>> =
+    Mutex::new(None);
+
+/// The vertex and index binds in force, for a list that draws.
+pub(crate) fn current_bind()
+-> Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)> {
+    LAST.lock().clone()
+}
+
+/// Remembers a vertex bind as the one in force.
+fn remember_vertex(command: victory_vulkan::stream::Command) {
+    let mut last = LAST.lock();
+    let index = last.as_ref().and_then(|(_, index)| index.clone());
+    *last = Some((command, index));
+}
+
+/// Remembers an index bind as the one in force.
+fn remember_index(command: victory_vulkan::stream::Command) {
+    let mut last = LAST.lock();
+    let vertex = last.as_ref().map(|(vertex, _)| vertex.clone());
+    match vertex {
+        Some(vertex) => *last = Some((vertex, Some(command))),
+        // An index bind with no vertex bind yet: kept on its own so the pair is
+        // still what a later list gets.
+        None => *last = Some((command.clone(), Some(command))),
+    }
+}
 
 /// A `D3D12_VERTEX_BUFFER_VIEW`: an address, a size and a stride.
 #[repr(C)]
@@ -67,14 +105,19 @@ pub(crate) extern "win64" fn vertex_buffers(
             },
         }
     }
+    // The stride is the pipeline's, not the command's: it becomes a vertex
+    // input binding description, so it is recorded here before the bind. A
+    // title states it once per view and the pipeline is made on first bind,
+    // which is why this is state rather than an argument.
+    if let Some(view) = views.first() {
+        crate::pipeline::vulkan::set_stride(view.stride);
+    }
+    let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers };
+    remember_vertex(command.clone());
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
-    list.stream_mut()
-        .push(victory_vulkan::stream::Command::BindVertexBuffers {
-            first: start,
-            buffers,
-        });
+    list.stream_mut().push(command);
 }
 
 /// `IASetIndexBuffer`, translated the same way.

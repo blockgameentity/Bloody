@@ -363,6 +363,7 @@ impl State {
     /// The description a `Pipeline::graphics` call takes.
     pub fn graphics(&self) -> crate::pipeline::Graphics {
         crate::pipeline::Graphics {
+            vertex: Default::default(),
             topology: self.topology,
             depth: self.depth,
             blend: self.blend,

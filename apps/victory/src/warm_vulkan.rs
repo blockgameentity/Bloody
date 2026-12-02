@@ -199,6 +199,7 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
         None
     };
     victory_vulkan::pipeline::Graphics {
+        vertex: Default::default(),
         topology: translate::topology(state.topology).ok(),
         cull: translate::cull(state.cull).unwrap_or_default(),
         depth: state

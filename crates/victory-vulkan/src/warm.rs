@@ -198,7 +198,7 @@ fn make_one(device: &Device, layout: &Layout, cache: vk::PipelineCache, job: &Jo
         &stages,
         &job.color,
         job.depth,
-        job.state,
+        job.state.clone(),
         cache,
     ) {
         Ok(pipeline) => {
