@@ -502,6 +502,12 @@ pub struct Bound {
 /// call, so there is nothing for a panic to poison.
 static PARAMETERS: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
+/// Whether the parameters block's memory is `HOST_COHERENT`. `Class::Upload`
+/// asks for it; the memory type the driver picks is the answer, and a host write
+/// reaches the GPU without a flush only when it is.
+static PARAMETERS_COHERENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 /// One draw's parameter slice: 64 `u64` root-argument slots = 512 bytes
 /// (a multiple of 256, satisfying every GPU's `minStorageBufferOffsetAlignment`).
 pub const PARAMETERS_SLICE_BYTES: u64 = 512;
@@ -631,6 +637,18 @@ impl Bound {
             &properties.memory_types,
             want,
         );
+        // What the allocator asked for, against what the driver returned: a
+        // non-coherent mapping needs a flush per write, and without one the
+        // shader reads the allocation's initial zeros.
+        let coherent = index.is_some_and(|i| {
+            properties.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        });
+        PARAMETERS_COHERENT.store(coherent, std::sync::atomic::Ordering::Relaxed);
+        if !coherent {
+            tracing::warn!("the parameters block is not in coherent memory: writes are flushed");
+        }
         let Some(index) = index else {
             // SAFETY: created above, unbound, and owned here.
             unsafe { raw.destroy_buffer(buffer, None) };
