@@ -220,6 +220,48 @@ pub(crate) fn sets_command() -> Option<Command> {
     sets_command_at(victory_vulkan::pipeline::last_parameters_offset())
 }
 
+/// Binds a real title texture (`resource`) into Descriptor Set 1 and returns
+/// its Set 1 slot index (`1..=255`), or `0` (stand-in white texture) if the
+/// resource cannot be bound.
+pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
+    if resource == 0 {
+        return 0;
+    }
+    static SLOTS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    {
+        let map = SLOTS.lock();
+        if let Some(slot) = map.as_ref().and_then(|m| m.get(&resource).copied()) {
+            return slot;
+        }
+    }
+    let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
+        return 0;
+    };
+    let Some(recorder) = crate::record::shared() else {
+        return 0;
+    };
+    let Some((view_raw, shader_read_only)) =
+        crate::target::sampled_view(recorder.lock().device(), resource as crate::object::This)
+    else {
+        return 0;
+    };
+    let raw_slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = 1 + ((raw_slot - 1) % (victory_vulkan::pipeline::SAMPLED_COUNT - 1));
+    bound.update_sampled_raw(slot, view_raw, shader_read_only);
+    SLOTS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(resource, slot);
+    tracing::info!(
+        resource = format_args!("{resource:#x}"),
+        slot,
+        shader_read_only,
+        "bound real title texture into Descriptor Set 1"
+    );
+    slot
+}
+
 /// Same as [`sets_command`], binding the parameters ring at `offset`.
 pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
     let bound = BOUND.get()?.as_ref()?;

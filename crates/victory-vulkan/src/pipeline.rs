@@ -102,13 +102,17 @@ impl Layout {
             if set_index == PARAMETERS_SET as usize && push_parameters {
                 set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR);
             }
-            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let flags = [
+                vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                    | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+            ];
             let mut partial = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
                 .binding_flags(&flags);
             if b.binding == SAMPLED_BINDING
                 && b.descriptor_count == SAMPLED_COUNT
                 && device.extensions.descriptor_indexing
             {
+                set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
                 partial.p_next = set_info.p_next;
                 set_info.p_next = std::ptr::from_mut(&mut partial).cast();
             }
@@ -255,9 +259,12 @@ impl Sets {
             })
             .collect();
         let pooled_layouts = &layout.sets()[skip..];
-        let info = vk::DescriptorPoolCreateInfo::default()
+        let mut info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(count.saturating_mul(pooled_layouts.len() as u32))
             .pool_sizes(&sizes);
+        if device.extensions.descriptor_indexing {
+            info = info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        }
         // SAFETY: no set is allocated outside this pool, and the create info
         // borrows `sizes`, a local that outlives the call.
         let pool = unsafe { device.device().create_descriptor_pool(&info, None) }
@@ -772,6 +779,18 @@ impl Bound {
         // SAFETY: `set` belongs to `self.sets` on `self.device`, `slot < SAMPLED_COUNT`,
         // and `image` is a live `VkImageView` whose layout matches `layout`.
         unsafe { self.device.update_descriptor_sets(&write, &[]) };
+    }
+
+    /// Raw-handle form of [`update_sampled`](Self::update_sampled) for callers
+    /// that do not depend on `ash` directly.
+    pub fn update_sampled_raw(&self, slot: u32, view_raw: u64, shader_read_only: bool) {
+        use ash::vk::Handle as _;
+        let layout = if shader_read_only {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::GENERAL
+        };
+        self.update_sampled(slot, vk::ImageView::from_raw(view_raw), layout);
     }
 
     /// The set the parameters block lives in, already written.

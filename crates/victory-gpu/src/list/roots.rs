@@ -139,10 +139,20 @@ fn stamp_table_slots(table_host: u64) {
             }
             _ => 0,
         };
+        let tex_slot = match view {
+            View::Shader(res, _) if res != 0 && target_host.is_none() => {
+                crate::pipeline::vulkan::bind_sampled_texture(res)
+            }
+            _ => 0,
+        };
         // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title
-        // memory (verified by `descriptor::view`), and bytes 16..24 are
-        // unused by our 12-byte CPU tag record.
-        unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
+        // memory (verified by `descriptor::view`): bytes 16..24 hold the
+        // resolved buffer device address and bytes 24..28 hold the Set 1
+        // texture slot index (`1..=255`, or `0` for stand-in).
+        unsafe {
+            ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
+            ((slot_addr + 24) as *mut u32).write_unaligned(tex_slot);
+        }
     }
 }
 

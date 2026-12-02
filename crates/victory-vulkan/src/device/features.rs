@@ -148,7 +148,8 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
             && twelve.descriptor_binding_partially_bound == vk::TRUE
-            && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE,
+            && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE
+            && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
         vulkan_1_4: api_1_4,
         push_descriptor: api_1_4 && fourteen.push_descriptor == vk::TRUE,
         host_image_copy: api_1_4 && fourteen.host_image_copy == vk::TRUE,

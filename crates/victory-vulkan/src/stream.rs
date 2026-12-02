@@ -586,13 +586,35 @@ impl Stream {
         // belongs to opens. The recorded stream is untouched: `commands()`
         // still says what the title did, and this is only how it is replayed.
         let mut held: Option<&Command> = None;
-        // The descriptor bind of the pipeline above, held with it: a pipeline
-        // bound and no set is `vkCmdDraw-None-08600`, so re-issuing one without
-        // the other only moves the problem.
         let mut held_sets: Option<&Command> = None;
+        let mut open_color: Vec<(vk::Image, vk::Format)> = Vec::new();
         for command in &self.commands {
             let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
+            if let Command::BeginTarget { color, .. } = command {
+                open_color.clear();
+                for (image, _, format) in color {
+                    open_color.push((*image, *format));
+                }
+            }
             command.record(commands)?;
+            if matches!(command, Command::EndRendering) && !open_color.is_empty() {
+                let barriers: Vec<Barrier> = open_color
+                    .drain(..)
+                    .map(|(image, format)| Barrier::Image {
+                        image,
+                        aspect: crate::format::aspect(format),
+                        from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        to: vk::ImageLayout::GENERAL,
+                        src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+                        src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ
+                            | vk::AccessFlags2::TRANSFER_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
+                    })
+                    .collect();
+                commands.barrier(&barriers);
+            }
             if opens {
                 if let Some(bind) = held.take() {
                     bind.record(commands)?;
@@ -630,6 +652,27 @@ impl Stream {
                 }
                 _ => {}
             }
+        }
+        if !open_color.is_empty() {
+            if commands.pass_is_open() {
+                commands.end_rendering();
+            }
+            let barriers: Vec<Barrier> = open_color
+                .drain(..)
+                .map(|(image, format)| Barrier::Image {
+                    image,
+                    aspect: crate::format::aspect(format),
+                    from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    to: vk::ImageLayout::GENERAL,
+                    src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::TRANSFER_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
+                })
+                .collect();
+            commands.barrier(&barriers);
         }
         Ok(())
     }

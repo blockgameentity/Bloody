@@ -138,14 +138,6 @@ pub(crate) fn set_last_color(resource: This) {
 /// picture of the first is a clear and nothing else.
 static PASSED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
-/// The layout a rendering pass over a title target leaves that target in.
-///
-/// `victory-vulkan` owns `ash`, so the number is asked for rather than named
-/// here (this crate keeps its distance from the Vulkan types).
-fn ash_layout() -> victory_vulkan::stream::handles::ImageLayout {
-    victory_vulkan::stream::handles::color_attachment()
-}
-
 /// Writes the frame the title last drew into `png`, if it drew into one.
 ///
 /// This is the title's own present: there is no swapchain in this path (the
@@ -226,12 +218,8 @@ pub(crate) fn write_png_of(
         );
         return Ok((extent.width, extent.height));
     }
-    let (width, height, rgba) = victory_vulkan::readback::read_image_rgba_in(
-        device,
-        &target.image,
-        ash_layout(),
-    )
-    .map_err(|why| format!("read back {key:#x}: {why}"))?;
+    let (width, height, rgba) = victory_vulkan::readback::read_image_rgba(device, &target.image)
+        .map_err(|why| format!("read back {key:#x}: {why}"))?;
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
@@ -252,6 +240,42 @@ pub(crate) fn last_pass_area() -> Option<(u32, u32)> {
     let target = targets.as_ref()?.get(&key)?;
     let extent = target.image.extent();
     Some((extent.width, extent.height))
+}
+
+/// Returns `(view_raw, shader_read_only)` for sampling `resource` in Set 1.
+///
+/// If `resource` is already a Vulkan render target, returns its view in
+/// `GENERAL` layout (`shader_read_only = false`). Otherwise, if `resource` is
+/// a CPU-backed texture (`resource::texture_memory`), creates its Vulkan image
+/// and uploads its mip-0 texels via Vulkan 1.4 `hostImageCopy` (`upload::upload`),
+/// returning its view in `SHADER_READ_ONLY_OPTIMAL` (`shader_read_only = true`).
+pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool)> {
+    let key = resource as usize;
+    if key == 0 {
+        return None;
+    }
+    if let Some(targets) = TARGETS.lock().as_ref()
+        && let Some(target) = targets.get(&key)
+    {
+        return Some((target.view.raw(), false));
+    }
+    let (ptr, desc) = crate::resource::texture_memory(resource)?;
+    if ptr.is_null() {
+        return None;
+    }
+    image(device, resource, &desc)?;
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&key)?;
+    let img_desc = target.image.description();
+    let needed = victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
+    // SAFETY: `ptr` is the title's live texture allocation and `needed` is its
+    // tightly-packed mip-0 byte size.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
+    if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
+        tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
+        return None;
+    }
+    Some((target.view.raw(), true))
 }
 
 /// The handles a rendering pass names for `resource`, with its format and
