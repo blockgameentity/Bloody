@@ -41,7 +41,9 @@ Measured, not assumed: every number below comes from `victory-soak` and its
 **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan
 1.4.357, the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it
 is not in the table. Run: `victory-soak --for 20 --stall 8 --screenshot last
---fail-on-vuid --min-frames 5` (`target/loop/readme`).
+--fail-on-vuid --min-frames 5` (`target/loop/readme`), and the same run once
+more with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`
+(`target/loop/readme-val`), because it is the validation run that still stalls.
 
 | | |
 |---|---|
@@ -50,31 +52,56 @@ is not in the table. Run: `victory-soak --for 20 --stall 8 --screenshot last
 | Vulkan 1.4 in use | `hostImageCopy` (texture upload, readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters); `geometryShader` for rectangle lists. Enabled but not yet used: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
 | Pipelines built | **8 graphics + 1 compute**, **0 translation refusals**, 0 readback timeouts |
 | Work issued | **630 draws and 30 dispatches** per frame line, every one executed (`drawn=630`, `dispatched=30`) |
-| Frames presented | **524 in a 20 s soak**, until `--for` ends it |
-| Render targets | 4K `R8G8B8A8_UNORM` as the title asks (DXGI 28), not the `R32G32B32A32_SFLOAT` the old format table made of it |
-| Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
-| Where it stops | nowhere: it runs until the soak's clock ends it, **2831 MiB peak RSS** |
-| Crashes | **none** in the current runs |
-| Picture | **one flat colour**: black `#00000000` until about frame 400, then `#ffff00` with alpha 0 on every pixel |
+| Frames presented | **532 in a 20 s soak**, until `--for` ends it (533 with validation on) |
+| Render targets | 4K `R8G8B8A8_UNORM` as the title asks (DXGI 28) |
+| Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`); under the layer, the frames stop at **171** |
+| Where it stops | plain run: nowhere, `--for` ends it, **3644 MiB peak RSS**. Validation run: a held timeline value (`wanted=348 at=347`), then the title faults at `game_scarlett_master.exe+0x2215c35` |
+| Crashes | plain run **none**; validation run one, after the GPU stops retiring work |
+| Picture | **one flat colour**: black `#000000ff` on every pixel |
 
 ### The status picture
 
-![Frame 508: the whole 3840x2160 target one flat yellow](docs/status/frame-508-flat-yellow.png)
+![Frame 532: the whole 3840x2160 target one flat black](docs/status/frame-532-flat-black.png)
 
-*Frame 508 of `target/loop/readme`, scaled to 960x540 with the alpha dropped as
-a display drops it: **solid yellow, every pixel exactly (255, 255, 0) with alpha
-0**. Earlier frames are solid `#00000000`. Geometry is not what is missing:
-`VICTORY_FRAGMENT_TEST=1,0,0,1` turns the same frames solid red edge to edge,
-so the passes rasterise the whole target — what the pixel shaders compute is
-the blocker.*
+*Frame 532 of `target/loop/readme`, the last frame that run presented: **solid
+black, every sampled pixel exactly `#000000ff`** while `drawn=630` says all 630
+draws of that frame reached the card. Geometry is not what is missing:
+`VICTORY_FRAGMENT_TEST=1,0,0,1` turns the same frames solid red edge to edge, so
+the passes rasterise the whole target — what the pixel shaders compute is the
+blocker.*
 
 ```
-milestones    first draw yes · first capture frame 24 · first VUID never · 524 presented
+milestones    first draw yes · first capture frame 16 · first VUID never · 532 presented
 shaders       8 pipelines built · 0 translation refusals · 0 readback timeouts
-picture       3840x2160 blank (one flat colour): 1 of 4096 sampled pixels, common #ffff0000
-rss           4 MiB at start, 2831 MiB at end, 2831 MiB peak
+picture       3840x2160 blank (every sampled pixel is black): 1 of 4096 sampled pixels, common #000000ff
+rss           4 MiB at start, 3644 MiB at end, 3644 MiB peak
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
 ```
+
+### The stall, and what it is stuck on
+
+A validation-layer run stops at about frame 170 with every drawing thread
+blocked. It is not a deadlock in our own locks: the queue's wait for a timeline
+value holds the queue, and the value it waits for was **submitted and never
+retired**. `d8083aa` made that wait name its number, `29ce549` made it name the
+submission:
+
+```
+WARN victory_gpu::record: still waiting for a timeline value (the queue is held across this wait)
+  wanted=348 at=347 waited_ms=2000 submission="lists=4 begin_target=3,
+  bind_index_buffer=2,bind_pipeline=12,bind_vertex_buffers=23,dispatch=1,draw=3,
+  draw_indexed=18,end_rendering=3,push_descriptor_buffer=35
+  tail=[bind_vertex_buffers end_rendering begin_target bind_pipeline
+  push_descriptor_buffer bind_vertex_buffers push_descriptor_buffer draw(3x1@0)]"
+```
+
+The counter stops dead at 347 and the last command of the submission it never
+finished is a three-vertex draw of a full-screen triangle after a descriptor
+push — so that draw is what the GPU is inside. Ruled out by measurement:
+`VICTORY_DISPATCH_TEST=skip` (still frame 170), the command-slot ordering bug
+(`4ca3643`; still frame 170, and no failed record or submit is logged), and
+`VICTORY_SHADER_LOOP_LIMIT=4096` (same value, same frame), so it is not a loop
+the translator can bound.
 
 ### What moved since the last Status
 
@@ -84,19 +111,20 @@ gate          --fail-on-vuid: PASSED (0 validation error line(s))
 2. **Viewport flip (`1985f67`)**: console `+y` is now the top of the target;
    the picture had been upside down.
 3. **Compute pipelines (`9693f8c`)**: a compute `SetPipelineState` was refused
-   by the graphics path, so `dispatched=0` every frame; now 30 of 30 run, after
-   `v_subrev_f32`, `v_fmaak_f32` and explicit-LOD `image_sample` in compute.
-4. **DXGI formats (`fc835e0`)**: the console format table was guesswork (28 as
-   RGBA32F, 61 as RGBA8); it now follows `dxgiformat.h`. Frames 307 -> 367 in
-   15 s, RSS peak 3004 -> 2897 MiB.
+   by the graphics path, so `dispatched=0` every frame; now 30 of 30 run.
+4. **DXGI formats (`fc835e0`)**: the console format table follows `dxgiformat.h`
+   now; frames 307 -> 367 in 15 s.
+5. **The stall names itself (`d8083aa`, `29ce549`)**: a held timeline wait prints
+   the value it wants, the value the card has reached, and the commands of the
+   submission that never finished — the difference between a slow GPU and one
+   that will never finish a command, which the report could not say before.
 
 What is next:
 
-- **what the pixel shaders read**: pass 1's vertex shader loads its colour
-  through a buffer descriptor in user SGPRs `s[0:3]` that its translation
-  reports as `user_data=[]`; the full-screen passes multiply by constants read
-  through root-parameter pointers. Either reading zero is a black frame, and a
-  constant read wrong is a flat colour like the one above.
+- **the frame-170 submission**: the full-screen `draw(3x1@0)` is the command the
+  counter stops inside, so the next measurement is whether the same frame
+  submits it without the descriptor push before it, and what its pipeline's
+  fragment stage reads.
 
 ### What this instrument now holds
 
