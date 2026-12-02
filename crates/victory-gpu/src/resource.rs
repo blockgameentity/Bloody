@@ -1202,6 +1202,29 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
     })
 }
 
+/// The *device* address a console address names.
+///
+/// A console root argument is a GPU address the title computed, and it is a
+/// CPU address here: the memory it points into is mapped host memory. A
+/// translated shader does not read it as a CPU address -- it does
+/// `OpConvertUToPtr`, which requires a *device* address -- so writing the title's
+/// pointer into the parameters block unchanged gives the shader a number the
+/// device has never heard of.
+///
+/// Falls back to `address` itself for an imported range, whose device memory is
+/// the title's own pages and whose address therefore is the title's.
+pub(crate) fn device_address_of(address: u64) -> u64 {
+    let all = MIRRORS.lock();
+    if let Some(all) = all.as_ref() {
+        for &(base, size, _, device) in all {
+            if address >= base && address - base < size {
+                return device + (address - base);
+            }
+        }
+    }
+    address
+}
+
 /// The buffer and offset `address` names in an imported range.
 fn imported_place(address: u64) -> Option<(u64, u64)> {
     let all = IMPORTS.lock();

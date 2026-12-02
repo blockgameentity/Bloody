@@ -32,7 +32,7 @@ pub(crate) enum Root {
 }
 
 /// The graphics and compute root arguments in force.
-static ROOTS: Mutex<([[Root; SLOTS]; 2])> = Mutex::new([[Root::None; SLOTS]; 2]);
+static ROOTS: Mutex<[[Root; SLOTS]; 2]> = Mutex::new([[Root::None; SLOTS]; 2]);
 
 /// Which array a call names.
 fn which(compute: bool) -> usize {
@@ -42,6 +42,13 @@ fn which(compute: bool) -> usize {
 /// Records `address` at `slot`, refusing a slot past the block rather than
 /// wrapping into its neighbour.
 pub(crate) fn set(compute: bool, slot: u32, address: u64) {
+    // The title states a CPU address; a shader needs the device address of the
+    // same bytes (`resource::device_address_of`).
+    let address = if address == 0 {
+        0
+    } else {
+        crate::resource::device_address_of(address)
+    };
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SET: AtomicU64 = AtomicU64::new(0);
