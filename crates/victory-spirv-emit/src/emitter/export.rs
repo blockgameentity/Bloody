@@ -127,6 +127,43 @@ impl<'a> Emitter<'a> {
         // by `VICTORY_FRAGMENT_TEST`, so this one is about the value on the
         // wire between the stages.
         let vertex_test = std::env::var("VICTORY_VERTEX_TEST").unwrap_or_default();
+        // `VICTORY_VERTEX_TEST=regs`: the parameter export's four values, each
+        // `min(|v|, 1)` -- so a register the program never filled reads black and
+        // one it did reads something. Types are never crossed: the value is read
+        // through `load_i32` and compared, not bitcast to a float.
+        if vertex_test == "regs"
+            && self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+            && n >= 3
+        {
+            let f32_ = self.types.f32_;
+            let zero = b.constant_i32(0);
+            let mut parts = Vec::with_capacity(n as usize);
+            for k in 0..n {
+                let present = export.values[k as usize]
+                    .and_then(|value| self.load_i32(b, value));
+                let id = match present {
+                    Some(bits) => {
+                        // `bits != 0` as 0.0 or 1.0: no float interpretation.
+                        let nonzero = b.inotequal(self.types.bool_, bits, zero);
+                        let one = b.constant_f32(1.0);
+                        let mut none = b.constant_f32(0.0);
+                        let _ = &mut none;
+                        b.select(f32_, nonzero, one, none)
+                    }
+                    None => b.constant_f32(0.0),
+                };
+                parts.push(id);
+            }
+            let vec = match n {
+                1 | 2 => self.types.f32_2,
+                3 => self.types.f32_3,
+                _ => self.types.f32_4,
+            };
+            let constructed = b.composite_construct(vec, &parts);
+            b.store(row.variable.id, constructed);
+            return Ok(());
+        }
         let as_colour: Option<[f32; 4]> = if self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
             && vertex_test == "colour"
