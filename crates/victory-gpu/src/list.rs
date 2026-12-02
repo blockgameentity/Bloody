@@ -1819,6 +1819,21 @@ mod record_call {
 
     /// `Draw(vertices, instances, first, first_instance)`.
     pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        // The area a draw lands in, once: a draw into a zero-area pass covers
+        // nothing and looks exactly like a draw whose shader writes nothing.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    vertices,
+                    instances,
+                    first,
+                    area = ?crate::target::last_pass_area(),
+                    "a draw is recorded"
+                );
+            }
+        }
         record(
             this,
             Command::Draw {

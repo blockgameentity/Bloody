@@ -241,6 +241,19 @@ pub(crate) fn write_png_of(
     Ok((width, height))
 }
 
+/// The area of the last pass a title target opened, `(width, height)`.
+///
+/// A draw into a zero-area pass covers nothing, and that looks exactly like a
+/// draw whose shader writes nothing -- so the number is worth a line at the
+/// draw.
+pub(crate) fn last_pass_area() -> Option<(u32, u32)> {
+    let key = (*LAST_COLOR.lock())?;
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&key)?;
+    let extent = target.image.extent();
+    Some((extent.width, extent.height))
+}
+
 /// The handles a rendering pass names for `resource`, with its format and
 /// size: `(image, view, format, width, height)`, all of them numbers so this
 /// crate keeps its distance from `ash`.
