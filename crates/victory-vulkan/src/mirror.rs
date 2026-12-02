@@ -234,14 +234,26 @@ pub fn import(
             .instance()
             .get_physical_device_memory_properties(device.physical())
     };
+    // A page range the title wrote is imported as *device-local* memory when the
+    // adapter has such a type that is also host-visible (NVIDIA's BAR window):
+    // that is the type a `PhysicalStorageBuffer` read belongs in, and it is the
+    // type `Mirror` gives a title heap. Falling back to plain host-visible
+    // memory keeps the import working on adapters with no such window.
+    let device_local = want | ash::vk::MemoryPropertyFlags::DEVICE_LOCAL;
     let Some(memory_type) =
-        crate::resource::memory_type(properties.memory_type_bits, &all.memory_types, want)
+        crate::resource::memory_type(properties.memory_type_bits, &all.memory_types, device_local)
+            .map(|t| (t, true))
+            .or_else(|| {
+                crate::resource::memory_type(properties.memory_type_bits, &all.memory_types, want)
+                    .map(|t| (t, false))
+            })
     else {
         return Err(format!(
             "no memory type of {:#x} is {want:?}",
             properties.memory_type_bits
         ));
     };
+    let (memory_type, device_local) = memory_type;
     // The buffer must say which external handles it may be bound from
     // (`VUID-vkBindBufferMemory-memory-02985`: an imported memory bound to a
     // buffer whose `handleTypes` is empty). `p_next` is written by hand for
@@ -313,6 +325,25 @@ pub fn import(
     let address_info = ash::vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: the buffer is bound and asks for `SHADER_DEVICE_ADDRESS`.
     let device_address = unsafe { device.device().get_buffer_device_address(&address_info) };
+    // The memory type an import landed in decides whether the GPU may read it
+    // through a physical pointer at all: a `PhysicalStorageBuffer` address is a
+    // device address, and a type without `DEVICE_LOCAL` is system memory the
+    // card reaches over the bus. Said once per import so a fault there is not
+    // read as a wrong offset.
+    let flags = all
+        .memory_types
+        .get(memory_type as usize)
+        .map(|t| t.property_flags)
+        .unwrap_or_default();
+    tracing::info!(
+        bytes,
+        memory_type,
+        device_local = flags.contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL),
+        wanted_device_local = device_local,
+        host_visible = flags.contains(ash::vk::MemoryPropertyFlags::HOST_VISIBLE),
+        device_address = format_args!("{device_address:#x}"),
+        "a title's own memory is imported"
+    );
     tracing::debug!(
         bytes,
         device_address = format_args!("{device_address:#x}"),
