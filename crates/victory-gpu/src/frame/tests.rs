@@ -16,7 +16,12 @@ use super::*;
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
         let null = std::ptr::null();
-        assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
+        // Default policy is uncapped (`Duration::ZERO`).
+        assert_eq!(set_interval(null, null, 33_333, 3, 0), S_OK);
+        assert_eq!(next_tick(0).1, Duration::ZERO);
+
+        // With an explicit finite interval, waits end on ticks.
+        set_clock_interval(Duration::from_micros(2_000));
         let mut first = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
         let before = Instant::now();
@@ -44,7 +49,7 @@ use super::*;
         const FLIP: u32 = 2;
         // (The ticks are far apart, and it may take a few tries: a busy PC
         // wakes a wait tens of milliseconds late at times.)
-        assert_eq!(set_interval(null, null, 60_000, 3, 0), S_OK);
+        set_clock_interval(Duration::from_micros(60_000));
         let mut token = 0;
         let mut four = || -> Vec<u64> {
             (0..4)

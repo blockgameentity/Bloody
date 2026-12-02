@@ -32,18 +32,42 @@ const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
-/// title's (zero: no wait). Read once.
-fn asked() -> Option<Duration> {
-    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+/// uncapped default (`0` / unset: no wait; `title`: honour the title's own
+/// `SetFrameIntervalX` interval; `<ms>` in `0..=1000`: fixed cap). Read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntervalPolicy {
+    /// Uncapped (`Duration::ZERO`) or explicit fixed cap.
+    Fixed(Duration),
+    /// Honour whatever interval the title asks for via `SetFrameIntervalX`.
+    Title,
+}
+
+fn asked() -> Option<IntervalPolicy> {
+    static ASKED: std::sync::OnceLock<Option<IntervalPolicy>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
+        if spec.trim().eq_ignore_ascii_case("title") {
+            tracing::info!("frame interval follows the title (VICTORY_FRAME_INTERVAL_MS=title)");
+            return Some(IntervalPolicy::Title);
+        }
         let ms = parse_ms(&spec);
         match ms {
             Some(d) => tracing::info!(interval = ?d, "frame interval of ours in place of the title's (VICTORY_FRAME_INTERVAL_MS)"),
-            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_MS: expected milliseconds from 0 to 1000; the title's interval kept"),
+            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_MS: expected milliseconds from 0 to 1000 (or 'title'); uncapped default kept"),
         }
-        ms
+        ms.map(IntervalPolicy::Fixed)
     })
+}
+
+/// Resolves the active frame interval for a title-requested duration.
+/// Uncapped (`Duration::ZERO`) by default so frame times are always measurable
+/// without an artificial cap; `VICTORY_FRAME_INTERVAL_MS` / `_US` can still cap.
+fn effective_interval(asked_by_title: Duration) -> Duration {
+    match asked() {
+        Some(IntervalPolicy::Fixed(d)) => d,
+        Some(IntervalPolicy::Title) => asked_by_title,
+        None => interval_override().unwrap_or(Duration::ZERO),
+    }
 }
 
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
@@ -100,11 +124,14 @@ pub(crate) extern "win64" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    // VICTORY_FRAME_INTERVAL_MS first, then VICTORY_FRAME_INTERVAL_US.
-    // The loader patches the title's own rate to the same interval, so its
-    // limiter does not keep a 33.3 ms tick under a 1 ms clock.
-    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    // Uncapped by default; VICTORY_FRAME_INTERVAL_MS (or _US) can still cap.
+    let interval = effective_interval(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    set_clock_interval(interval);
+    S_OK
+}
+
+fn set_clock_interval(interval: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -116,7 +143,6 @@ pub(crate) extern "win64" fn set_interval(
         interval,
         first,
     });
-    S_OK
 }
 
 /// Device method: events are scheduled at every tick.
@@ -156,7 +182,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
+        interval: effective_interval(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {

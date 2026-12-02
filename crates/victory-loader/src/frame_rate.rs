@@ -193,11 +193,8 @@ pub enum Patched {
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     sites
         .iter()
         .map(|site| {
@@ -213,22 +210,53 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
                 if victory_core::hash::hash(there).to_hex().as_str() != site.hash {
                     return Patched::Differs;
                 }
-                let mut old = 0;
-                // SAFETY: the load's bytes, made writable for this and put
-                // back; nothing runs them yet.
-                unsafe {
-                    if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                        return Patched::Failed("Windows would not make it writable");
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+                    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+                    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                    let mut old = 0;
+                    // SAFETY: the load's bytes, made writable for this and put
+                    // back; nothing runs them yet.
+                    unsafe {
+                        if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                            return Patched::Failed("Windows would not make it writable");
+                        }
+                        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
+                        VirtualProtect(at as *const _, len, old, &mut old);
+                        FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
                     }
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                    VirtualProtect(at as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let page_size = 4096usize;
+                    let page = at & !(page_size - 1);
+                    let end = (at + len).next_multiple_of(page_size);
+                    let span = end - page;
+                    // SAFETY: the load's bytes, made writable for this and put
+                    // back; nothing runs them yet.
+                    unsafe {
+                        if libc::mprotect(
+                            page as *mut libc::c_void,
+                            span,
+                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                        ) != 0
+                        {
+                            return Patched::Failed("mprotect would not make it writable");
+                        }
+                        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
+                        libc::mprotect(
+                            page as *mut libc::c_void,
+                            span,
+                            libc::PROT_READ | libc::PROT_EXEC,
+                        );
+                    }
                 }
                 Patched::Done
             })();
             let offset = format_args!("{:#x}", site.at);
             match done {
-                Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
+                Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched"),
                 Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
                 Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
             }

@@ -367,29 +367,7 @@ pub fn run(
     // of work.
     #[cfg(windows)]
     if execute {
-        use victory_loader::frame_rate::{
-            Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
-        };
-        let clock = asked_interval_ms()
-            .map(|ms| (ms, "VICTORY_FRAME_INTERVAL_MS"))
-            .or_else(|| asked_interval_us().map(|us| (us as f64 / 1000.0, "VICTORY_FRAME_INTERVAL_US")));
-        if let Some((ms, from)) = clock {
-            let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-            match title_rate(ms, asked.as_deref()) {
-                Some(rate) => {
-                    let size = image.info().size_of_image as usize;
-                    // SAFETY: the image stays mapped and nothing of it has run yet.
-                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                    println!(
-                        "frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                        SITES.len(),
-                        title_interval_us(rate, false)
-                    );
-                }
-                None => println!("frame rate: our clock {ms} ms ({from}); the title's own rate (30) left as it is"),
-            }
-        }
+        apply_frame_rate(image.base(), image.info().size_of_image as usize);
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -971,6 +949,9 @@ pub fn run(
         );
     }
     victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
+    if execute {
+        apply_frame_rate(image.base(), image.info().size_of_image as usize);
+    }
     drop(mapped);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
@@ -1198,6 +1179,42 @@ fn apply_title_patches(
         );
     }
     Ok(())
+}
+
+/// Patches the title's internal frame-rate setting reads so its own limiter
+/// matches our frame clock (uncapped by default; `VICTORY_FRAME_INTERVAL_MS=title`
+/// or `VICTORY_TITLE_FPS=off` leaves the title's 30 fps setting untouched).
+#[cfg(any(windows, target_os = "linux"))]
+fn apply_frame_rate(base: usize, size: usize) {
+    use victory_loader::frame_rate::{
+        Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
+    };
+    if std::env::var("VICTORY_FRAME_INTERVAL_MS")
+        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("title"))
+    {
+        println!("frame rate: following the title's own rate (VICTORY_FRAME_INTERVAL_MS=title)");
+        return;
+    }
+    let (ms, from) = asked_interval_ms()
+        .map(|ms| (ms, "VICTORY_FRAME_INTERVAL_MS"))
+        .or_else(|| asked_interval_us().map(|us| (us as f64 / 1000.0, "VICTORY_FRAME_INTERVAL_US")))
+        .unwrap_or((0.0, "default uncapped"));
+    let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+    match title_rate(ms, asked.as_deref()) {
+        Some(rate) => {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let done = unsafe { apply(base, size, rate, &SITES) };
+            let patched = done.iter().filter(|d| **d == Patched::Done).count();
+            println!(
+                "frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                SITES.len(),
+                title_interval_us(rate, false)
+            );
+        }
+        None => println!(
+            "frame rate: our clock {ms} ms ({from}); the title's own rate (30) left as it is"
+        ),
+    }
 }
 
 /// Bytes from hex digits.
