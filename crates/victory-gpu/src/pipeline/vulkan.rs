@@ -482,7 +482,10 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     // pipeline that described a synthesised attribute
     // (`VUID-VkVertexInputAttributeDescription-format-00623`).
     let width = |n: usize| match n {
-        1 => victory_vulkan::stream::handles::format(100), // R32_SFLOAT
+        // A 1-dword attribute in an undescribed 24-byte vertex (e.g.
+        // `pos: float3, color: rgba8, uv: float2`) is a packed RGBA8 color
+        // (`0xffffffff`), not a single float (`0xffffffff` as f32 is NaN).
+        1 => victory_vulkan::stream::handles::format(37),  // R8G8B8A8_UNORM
         2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
         3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT

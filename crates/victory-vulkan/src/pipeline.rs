@@ -359,10 +359,11 @@ impl Sets {
                 self.sets.len()
             ));
         };
-        let info = [vk::DescriptorImageInfo::default()
+        let one = vk::DescriptorImageInfo::default()
             .image_view(image)
             .sampler(sampler)
-            .image_layout(layout)];
+            .image_layout(layout);
+        let info = [one; SAMPLED_COUNT as usize];
         let write = [vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(SAMPLED_BINDING)

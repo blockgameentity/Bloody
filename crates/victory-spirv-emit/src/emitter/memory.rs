@@ -226,18 +226,31 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let data = data;
-        // The image: set 1's array, indexed by the instruction's resource.
-        let index = self.bits_of(b, inst, *rsrc);
+        // The image: set 1's 256-entry array, masked into 0..255 so a raw
+        // descriptor word never indexes out of bounds and reads zero.
+        let raw_index = self.bits_of(b, inst, *rsrc);
+        let mask = b.constant_i32(255);
+        let index = b.bitwise_and(self.types.i32_, raw_index, mask);
         let combined = self.types.sampled;
         let space = StorageClass::UniformConstant;
         let ptr = b.pointer(space, combined);
         let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
         let sampled = b.load(combined, at);
-        // The coordinate: one VGPR per component, `(u, v)` for a 2D texture.
+        // The coordinate: `(u, v)` for a 2D texture. GFX10 packs both into
+        // consecutive VGPRs starting at `addr[0]` when `addr.len() == 1`.
         let u = self.float_of(b, inst, addr[0], None, 0)?;
         let v = match addr.get(1) {
             Some(second) => self.float_of(b, inst, *second, None, 1)?,
-            None => b.constant_f32(0.0),
+            None => match addr[0] {
+                Operand::Vector { reg, dwords } if dwords >= 2 => {
+                    let second = Operand::Vector {
+                        reg: reg.wrapping_add(1),
+                        dwords: 1,
+                    };
+                    self.float_of(b, inst, second, None, 1)?
+                }
+                _ => b.constant_f32(0.0),
+            },
         };
         let coordinate = b.composite_construct(self.types.f32_2, &[u, v]);
         let texel = b.image_sample_implicit_lod(
