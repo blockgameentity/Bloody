@@ -1266,12 +1266,24 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
         all.iter()
             .any(|&(base, size, _, _)| host >= base && host - base < size)
     });
+    // The bytes at the host address: a console resource descriptor holds a
+    // base address in its first two dwords, so they say whether a shader that
+    // reads them gets the title's memory or something else entirely.
+    let words: Vec<String> = if host == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the address is one the title stated this frame and it lives
+        // as long as the title's own allocation does.
+        let raw = unsafe { std::slice::from_raw_parts(host as *const u32, 8) };
+        raw.iter().map(|w| format!("{w:08x}")).collect()
+    };
     tracing::warn!(
         slot,
         host = format_args!("{host:#x}"),
         device = format_args!("{:#x}", device_address_of(host)),
         imported = imported.is_some(),
         mirrored,
+        words = ?words,
         "a root argument is published"
     );
 }
