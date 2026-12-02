@@ -35,6 +35,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use parking_lot::lock_api::RawMutex as _;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use victory_loader::linux::teb;
 
@@ -656,48 +657,48 @@ pub unsafe extern "win64" fn ReleaseSRWLockShared(lock: *mut SrwLock) {
 struct Waiter {
     generation: parking_lot::Mutex<u64>,
     woken: parking_lot::Condvar,
+    /// The mutex the condition variable was last waited on with.
+    /// `parking_lot` panics ("attempted to use a condition variable with more
+    /// than one mutex") when one `Condvar` is waited on with two `Mutex`es at
+    /// once, and its message does not say which pair; this records it so the
+    /// failing wait can be named.
+    paired: std::sync::atomic::AtomicUsize,
 }
 
 /// A zero-initialised `CONDITION_VARIABLE` is valid on Windows, so a title's
 /// static one arrives as a null word and is made here on its first use.
 pub type ConditionVariable = *const Waiter;
 
-/// The `Waiter` a `CONDITION_VARIABLE` names, made if it is still zero.
+/// The `Waiter` a `CONDITION_VARIABLE` names, made on its first use.
+///
+/// Keyed by the variable's *address*, and deliberately not by writing a host
+/// pointer into the title's eight bytes. Writing one made a later wait read
+/// the title's own data as a pointer, and `waiter` panicked with "misaligned
+/// pointer dereference: address must be a multiple of 0x8 but is 0x656d614e6c"
+/// -- the bytes of the string "lName". The title owns those bytes, may reuse
+/// them, and never agreed to hold a number of ours; the table is ours to keep.
 fn waiter(cv: *mut ConditionVariable) -> Option<&'static Waiter> {
     use std::sync::OnceLock;
-    // `parking_lot`, not `std::sync::Mutex`: this repo forbids the standard
-    // one because a panic while holding it poisons it for the process, and
-    // here that would be worse than usual -- `std`'s `lock()` returns the
-    // guard *inside* a `Result`, so on poison `_making` below would bind an
-    // `Err` and hold no lock at all, letting two threads race the
-    // check-then-store that `waiter` exists to serialise.
-    static MAKING: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
     if cv.is_null() {
         return None;
     }
-    // SAFETY: the title passes its own pointer-sized structure.
-    let current = unsafe { cv.read() };
-    if !current.is_null() {
-        // SAFETY: only this file writes a non-null value there.
-        return Some(unsafe { &*current });
+    static MADE: OnceLock<parking_lot::Mutex<HashMap<usize, &'static Waiter>>> = OnceLock::new();
+    let key = cv as usize;
+    let mut table = MADE.get_or_init(Default::default).lock();
+    if let Some(w) = table.get(&key) {
+        return Some(w);
     }
-    let _making = MAKING.get_or_init(Default::default).lock();
-    // SAFETY: as above; the guard makes the check-then-store exclusive.
-    let current = unsafe { cv.read() };
-    if current.is_null() {
-        let made = Box::into_raw(Box::new(Waiter {
-            generation: parking_lot::Mutex::new(0),
-            woken: parking_lot::Condvar::new(),
-        })) as ConditionVariable;
-        // SAFETY: as above.
-        unsafe { cv.write(made) };
-        // SAFETY: the box was just made and is never freed.
-        return Some(unsafe { &*made });
-    }
-    // SAFETY: as above.
-    Some(unsafe { &*current })
+    // Leaked for the life of the process, like every other object a title
+    // makes here: a waiter can be inside a `wait` when the title discards
+    // the variable.
+    let w: &'static Waiter = Box::leak(Box::new(Waiter {
+        generation: parking_lot::Mutex::new(0),
+        woken: parking_lot::Condvar::new(),
+        paired: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    table.insert(key, w);
+    Some(w)
 }
-
 /// `ERROR_TIMEOUT`: what a wait that ran out of time reports.
 const ERROR_TIMEOUT: u32 = 1460;
 /// `INFINITE`: a wait with no deadline.
@@ -719,9 +720,27 @@ unsafe fn cs_leave_all(section: *mut CriticalSection) -> u32 {
     depth
 }
 
+/// Records, and complains about, a wait that brings a second mutex to one
+/// condition variable.
+fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, u64>) {
+    use std::sync::atomic::Ordering;
+    use parking_lot::lock_api::MutexGuard as _;
+    let mutex = parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<u64> as usize;
+    let first = w.paired.swap(mutex, Ordering::Relaxed);
+    if first != 0 && first != mutex {
+        tracing::warn!(
+            condvar = format!("{:#x}", w as *const Waiter as usize),
+            first = format!("{first:#x}"),
+            second = format!("{mutex:#x}"),
+            "one condition variable waited on with two mutexes"
+        );
+    }
+}
+
 /// Waits for `w` to be woken, and says whether it was (rather than timing out).
 fn wait_on(w: &Waiter, milliseconds: u32) -> bool {
     let mut generation = w.generation.lock();
+    pair(w, &generation);
     let seen = *generation;
     let until = (milliseconds != INFINITE)
         .then(|| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds)));
@@ -780,6 +799,7 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
     // The generation is read under its mutex and *before* the section is
     // released, so a wake cannot slip between the two.
     let mut generation = w.generation.lock();
+    pair(w, &generation);
     let seen = *generation;
     // SAFETY: the title's own structure, which this thread holds.
     let depth = unsafe { cs_leave_all(section) };
@@ -837,6 +857,7 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         return 0;
     };
     let mut generation = w.generation.lock();
+    pair(w, &generation);
     let seen = *generation;
     // SAFETY: this thread took the lock in `AcquireSRWLockExclusive`/`Shared`.
     unsafe { state.mutex.unlock() };

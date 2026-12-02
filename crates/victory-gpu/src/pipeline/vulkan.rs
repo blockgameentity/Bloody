@@ -31,25 +31,6 @@ use victory_vulkan::stream::Command;
 
 use super::Shader;
 
-/// `VICTORY_VULKAN_PIPELINES=1` turns it on; off by default.
-///
-/// Measured 2026-12-01, the run that made this the default: with it on, the
-/// boot aborts at 1.5 s with `parking_lot`'s "a condition variable with more
-/// than one mutex" out of `SleepConditionVariableCS`, on three of three runs;
-/// with it off, the same build runs its full 20 s (`ran past --for`). A
-/// pipeline made on a title thread is therefore not free and is not yet
-/// safe -- so it is a switch until the abort is understood, not a default.
-/// The translation is the other half: every pipeline the first frames bind
-/// was refused by the emitter (`v_mul_lo_u32` has no SPIR-V form, `spirv-val`
-/// OpStore type mismatch, a truncated `OpGroupAsyncCopy`), so no pipeline was
-/// made even with the switch on.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VULKAN_PIPELINES").is_ok_and(|v| v.trim() == "1")
-    })
-}
-
 /// Every pipeline made so far, by the stages and hashes it is built from.
 /// An entry with `None` is a pipeline that was asked for and refused, kept so
 /// that a title binding it every frame costs one lookup and no second warning.
@@ -82,12 +63,19 @@ fn refused(shaders: &[Arc<Shader>], why: &str) {
 /// The stream command that binds the pipeline standing for `shaders`, making
 /// it on first use, or `None` where this target cannot make one.
 ///
+/// Always on: a title pipeline that is not translated is a draw that never
+/// happens, so the translation is part of the bind rather than a switch. It
+/// was one while every pipeline the first frames bind was refused -- a
+/// `VICTORY_VULKAN_PIPELINES=0` comparison was the only way to boot at all --
+/// and now that the emitter gets through them the switch has nothing left to
+/// compare.
+///
 /// The pass is part of the pipeline: under dynamic rendering a pipeline's
 /// attachment formats are checked against the pass it is drawn in, so the
 /// formats the title's last `OMSetRenderTargets` named are what this builds
 /// it for, and two passes with different formats are two pipelines.
 pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
-    if !on() || shaders.is_empty() {
+    if shaders.is_empty() {
         return None;
     }
     // The window's format when the title has set no targets yet: a pipeline
