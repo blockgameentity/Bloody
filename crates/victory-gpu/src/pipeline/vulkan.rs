@@ -519,6 +519,21 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         depth,
         Graphics {
             vertex,
+            // `VICTORY_DEPTH_TEST=off` builds every pipeline with no depth
+            // test and no depth write. A pass over a depth target clears it to
+            // 1.0, so a fragment that fails the compare writes nothing -- and
+            // this is the switch that separates "the depth rejects every
+            // fragment" from "the draw covers no pixels", which are the last
+            // two candidates now that the clear paints and a forced fragment
+            // does not.
+            depth: if std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off") {
+                None
+            } else {
+                // The console's own default: 0 is LESS_OR_EQUAL, which a
+                // fragment inside the clip volume passes against a far-plane
+                // clear.
+                depth.map(|_| victory_vulkan::translate::compare(0).unwrap_or_default())
+            },
             ..Default::default()
         },
         Default::default(),
