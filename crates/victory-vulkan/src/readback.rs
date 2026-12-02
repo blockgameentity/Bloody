@@ -100,7 +100,12 @@ pub fn read_image_rgba_in(
     let size = byte_size(image.format(), width, height)
         .ok_or_else(|| format!("{:?} has no known byte size", image.format()))?;
 
-    let copied = if device.extensions.host_image_copy
+    // Vulkan 1.4 `hostImageCopy` avoids staging allocation + queue submit for
+    // small/medium images, while huge 4K HDR targets (132 MiB) are far faster
+    // via GPU DMA detiling (`staged_readback`: ~50 ms vs ~9 s CPU deswizzle).
+    const HOST_COPY_MAX_BYTES: u64 = 4 << 20;
+    let copied = if size <= HOST_COPY_MAX_BYTES
+        && device.extensions.host_image_copy
         && image
             .description()
             .usage
@@ -311,38 +316,37 @@ fn staged_readback(
 fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
     let wide = matches!(format, vk::Format::R32G32B32A32_SFLOAT);
     let per = if wide { 16 } else { 8 };
-    let texels = bytes.len() / per;
-    let channel = |at: usize| -> f32 {
-        if wide {
-            let base = at * 4;
-            let word = bytes
-                .get(base..base + 4)
-                .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-                .unwrap_or(0);
-            f32::from_bits(word)
+    let lut = srgb_lut();
+    let mut out = Vec::with_capacity((bytes.len() / per) * 4);
+    let encode_rgb = |v: f32| -> u8 {
+        if v.is_finite() {
+            lut[(v.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize]
         } else {
-            let base = at * 2;
-            let half = bytes
-                .get(base..base + 2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]))
-                .unwrap_or(0);
-            half_to_float(half)
+            0
         }
     };
-    let lut = srgb_lut();
-    let mut out = Vec::with_capacity(texels * 4);
-    for texel in 0..texels {
-        for c in 0..4 {
-            let value = channel(texel * 4 + c);
-            // A NaN (a shader's undefined value) becomes black rather than
-            // whatever the cast happens to do.
-            let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
-            let byte = if c == 3 {
-                (value * 255.0 + 0.5) as u8
-            } else {
-                lut[(value * 4095.0 + 0.5) as usize]
-            };
-            out.push(byte);
+    let encode_a = |v: f32| -> u8 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        } else {
+            0
+        }
+    };
+    if wide {
+        for px in bytes.chunks_exact(16) {
+            let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+            let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+            let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
+            out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
+        }
+    } else {
+        for px in bytes.chunks_exact(8) {
+            let r = half_to_float(u16::from_le_bytes([px[0], px[1]]));
+            let g = half_to_float(u16::from_le_bytes([px[2], px[3]]));
+            let b = half_to_float(u16::from_le_bytes([px[4], px[5]]));
+            let a = half_to_float(u16::from_le_bytes([px[6], px[7]]));
+            out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     }
     out
