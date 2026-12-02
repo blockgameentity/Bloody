@@ -468,6 +468,17 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
             }
         })
         .collect();
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !described.is_empty() && !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                stride,
+                described = ?described,
+                "the vertex input a pipeline is built with"
+            );
+        }
+    }
     let vertex = if stride == 0 {
         Default::default()
     } else {
