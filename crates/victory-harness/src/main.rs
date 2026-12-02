@@ -15,6 +15,7 @@ mod report_extra;
 mod run;
 mod sample;
 mod picture;
+mod report_diff;
 mod screenshot;
 mod soak;
 mod soak_run;
@@ -179,6 +180,21 @@ fn run() -> Result<()> {
     report::write_report(&options.out, &report, &disasm, &calls)?;
     for line in report_extra::terminal_lines(&options.command, &report, &disasm, &calls) {
         println!("{line}");
+    }
+    // The gates, last, so they are the lines a reader's eye lands on: a run
+    // that passed its gates says so, and one that did not fails the process.
+    let mut gated = true;
+    for line in report.gates(&options) {
+        gated &= line.contains("PASSED");
+        println!("{line}");
+    }
+    if let Some(before) = options.diff.as_deref() {
+        for line in report_diff::against(std::path::Path::new(before), &report) {
+            println!("{line}");
+        }
+    }
+    if !gated {
+        std::process::exit(EXIT_ERROR);
     }
     if !report.passed_early
         && (report.crashed || report.stalled || report.status.is_none_or(|s| !s.success()))

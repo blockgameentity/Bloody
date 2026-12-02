@@ -105,6 +105,18 @@ pub struct Options {
     pub screenshot: Option<String>,
     /// Where those PNGs land (`--screenshot-dir`), or beside the report.
     pub screenshot_dir: Option<String>,
+    /// A picture the run must produce (`--assert-picture drawn|not-blank`):
+    /// the bring-up goal as a gate rather than a line to read.
+    pub assert_picture: Option<String>,
+    /// Fail on any validation layer error (`--fail-on-vuid`): a tree that
+    /// reintroduces a VUID is a red run, not a footnote.
+    pub fail_on_vuid: bool,
+    /// How many frames a run must present to count (`--min-frames N`): a run
+    /// that presents fewer is `INCONCLUSIVE`, not a stall lookalike.
+    pub min_frames: Option<u64>,
+    /// A previous `report.json` to compare against (`--diff`), printed as the
+    /// numbers that moved.
+    pub diff: Option<String>,
 }
 
 impl Options {
@@ -157,6 +169,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         // and a soak that is not being looked at should not pay for either.
         screenshot: None,
         screenshot_dir: None,
+        assert_picture: None,
+        fail_on_vuid: false,
+        min_frames: None,
+        diff: None,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -220,6 +236,15 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--patch" => options.patch = Some(value("--patch")?),
             "--screenshot" => options.screenshot = Some(value("--screenshot")?),
             "--screenshot-dir" => options.screenshot_dir = Some(value("--screenshot-dir")?),
+            "--assert-picture" => options.assert_picture = Some(value("--assert-picture")?),
+            "--fail-on-vuid" => options.fail_on_vuid = true,
+            "--min-frames" => {
+                let n = value("--min-frames")?;
+                options.min_frames = Some(n.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--min-frames wants a whole frame count, not `{n}`")
+                })?);
+            }
+            "--diff" => options.diff = Some(value("--diff")?),
             "--skip-movie" | "--skip-bink" => options.skip_movie = Some(value("--skip-movie")?),
             "--no-skip-movie" | "--no-skip-bink" => options.skip_movie = None,
             "--speed" => {

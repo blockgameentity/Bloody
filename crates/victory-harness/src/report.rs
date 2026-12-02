@@ -105,6 +105,37 @@ pub struct Report {
 }
 
 impl Report {
+    /// An empty report, for tests that need one field.
+    #[cfg(test)]
+    pub fn empty_for_tests() -> Report {
+        Report {
+            ran: std::time::Duration::ZERO,
+            status: None,
+            crashed: false,
+            tail: std::collections::VecDeque::new(),
+            stalled: false,
+            stall_kind: String::new(),
+            waiting_in: String::new(),
+            waiting_threads: Vec::new(),
+            stall_stacks: Vec::new(),
+            stopped: None,
+            passed_early: false,
+            rss_start: 0,
+            rss_end: 0,
+            rss_peak: 0,
+            cost: crate::sample::Sample::default(),
+            frames: crate::sample::Frames::default(),
+            gpu: None,
+            signal: None,
+            watches: Vec::new(),
+            progress: Progress::default(),
+            trace_file: None,
+            lost: crate::picture::Losses::default(),
+            picture: None,
+            capture: (None, 0, 0),
+        }
+    }
+
     pub fn stop_reason(&self) -> &'static str {
         if let Some(reason) = self.stopped {
             return reason;
@@ -378,6 +409,81 @@ impl Report {
             self.capture.2,
             note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n))
         )
+    }
+
+    /// The gates `--assert-picture`, `--fail-on-vuid` and `--min-frames` put
+    /// on this run, and whether it passed them.
+    ///
+    /// A measurement a run cannot fail is a measurement nobody acts on: this is
+    /// the bring-up goal — a picture that is not one flat colour — as a verdict
+    /// rather than a line a reader has to interpret.
+    pub fn gates(&self, options: &crate::cli::Options) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(want) = options.assert_picture.as_deref() {
+            let (ok, what) = match (want.trim(), &self.picture) {
+                ("drawn", Some(p)) => (!p.blank(), format!("{} colours", p.colours)),
+                ("not-blank", Some(p)) => (!p.blank(), format!("{} colours", p.colours)),
+                (_, Some(p)) => (
+                    !p.blank(),
+                    format!("{want}: {p:?}"),
+                ),
+                (_, None) => (false, "no picture was captured".to_owned()),
+            };
+            out.push(format!(
+                "gate          --assert-picture {want}: {} ({what})",
+                if ok { "PASSED" } else { "FAILED" }
+            ));
+        }
+        if options.fail_on_vuid {
+            let vuids = self.validation_errors();
+            out.push(format!(
+                "gate          --fail-on-vuid: {} ({vuids} validation error line(s))",
+                if vuids == 0 { "PASSED" } else { "FAILED" }
+            ));
+        }
+        if let Some(min) = options.min_frames {
+            // The presented frames come from the run's own `frame presented`
+            // lines, not the timing timeline (which a run stopped by the stall
+            // timer never closes).
+            let presented = self.presented();
+            out.push(format!(
+                "gate          --min-frames {min}: {} ({presented} presented)",
+                if presented >= min { "PASSED" } else { "INCONCLUSIVE" }
+            ));
+        }
+        out
+    }
+
+    /// Whether every gate this run was given passed.
+    pub fn gates_passed(&self, options: &crate::cli::Options) -> bool {
+        self.gates(options)
+            .iter()
+            .all(|line| line.contains("PASSED"))
+    }
+
+    /// How many frames the run presented, from its own `frame presented`
+    /// lines: the count the frame line reports and the one a gate means.
+    pub fn presented(&self) -> u64 {
+        self.tail
+            .iter()
+            .filter(|l| l.contains("frame presented"))
+            .count() as u64
+    }
+
+    /// The validation layer's error lines in this run's output: one per VUID a
+    /// run reintroduced, which is what `--fail-on-vuid` is for.
+    ///
+    /// Only `Validation Error` counts. Every `VUID-` mention is a *reference* --
+    /// the driver's own "this adapter does not offer VK_EXT_buffer_device_address
+    /// ... every VUID-VkShaderModuleCreateInfo-pCode-08742 is expected" is a
+    /// warning about a known gap, and counting it made this gate fail on a run
+    /// with no validation error at all. Measured: `--fail-on-vuid` said
+    /// `FAILED (1 validation error line(s))` on a clean run before this.
+    pub fn validation_errors(&self) -> usize {
+        self.tail
+            .iter()
+            .filter(|l| strip_ansi(l).contains("Validation Error"))
+            .count()
     }
 
     pub fn diagnosis(&self) -> Vec<String> {

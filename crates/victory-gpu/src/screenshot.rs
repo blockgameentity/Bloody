@@ -39,8 +39,20 @@ fn policy() -> Option<(String, PathBuf)> {
 /// The wall-clock second `all` last wrote in.
 static LAST_SECOND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Whether frame `number` is one the run asked for, and whether it may be one.
+///
+/// `first-drawn` waits for the first frame that carried a draw: the interesting
+/// frame of a bring-up is not a number anybody knows in advance, and every
+/// earlier one is a clear.
+fn wants(which: &str, number: u64, drawn: bool, drawn_any: bool) -> bool {
+    if which.eq_ignore_ascii_case("first-drawn") {
+        return drawn && !drawn_any;
+    }
+    wants_frame(which, number)
+}
+
 /// Whether frame `number` is one the run asked for.
-fn wants(which: &str, number: u64) -> bool {
+fn wants_frame(which: &str, number: u64) -> bool {
     if which.eq_ignore_ascii_case("all") {
         // At most one a second.
         //
@@ -82,7 +94,11 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     let Some((which, path)) = policy() else {
         return;
     };
-    if !wants(&which, number) {
+    // `first-drawn` needs to know whether this frame carried a draw, and
+    // whether an earlier one did: a capture of a clear is not a picture of the
+    // run.
+    let (drawn, drawn_any) = victory_vulkan::command::issued::draws();
+    if !wants(&which, number, drawn > 0, drawn_any > 0) {
         return;
     }
     let Some(queue) = crate::record::shared() else {
