@@ -931,6 +931,18 @@ fn submit_to_vulkan(lists: &[This]) {
                                     });
                                     format!("begin_target({}{deep})", each.join(","))
                                 }
+                                // What a draw is asked to do, so a
+                                // submission that paints nothing says so:
+                                // a count of `draw(3x1)` says a draw happened,
+                                // not that it covered a pixel.
+                                victory_vulkan::stream::Command::Draw {
+                                    vertex_count,
+                                    instance_count,
+                                    first_vertex,
+                                    ..
+                                } => format!(
+                                    "draw({vertex_count}x{instance_count} first {first_vertex})"
+                                ),
                                 other => other.name().to_owned(),
                             })
                             .collect();
