@@ -75,6 +75,8 @@ pub(super) struct Offered {
     pub(super) shader_int64: bool,
     pub(super) fragment_stores: bool,
     pub(super) vertex_stores: bool,
+    /// `geometryShader`: the stage that completes a console rectangle list.
+    pub(super) geometry_shader: bool,
     pub(super) vulkan_1_4: bool,
     pub(super) push_descriptor: bool,
     pub(super) host_image_copy: bool,
@@ -91,6 +93,52 @@ pub(super) struct Offered {
 }
 
 impl Offered {
+    /// The core features (`VkDeviceCreateInfo::pEnabledFeatures`) the backend
+    /// enables on this adapter; `want_robust` asks for `robustBufferAccess`.
+    pub(super) fn core_features(&self, want_robust: bool) -> vk::PhysicalDeviceFeatures {
+        // `shaderInt64`, for the `u64` parameter block and every
+        // `OpConvertUToPtr` a translated shader makes. A *core* feature, so it
+        // goes in the `VkDeviceCreateInfo::pEnabledFeatures` struct rather than a
+        // `p_next` node, and the backend refuses the device without it: a
+        // translated shader cannot be created on one.
+        let mut core = vk::PhysicalDeviceFeatures::default();
+        if want_robust {
+            // `robustBufferAccess2` requires `robustBufferAccess`
+            // (`VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000`):
+            // the core bit is in `pEnabledFeatures`, the 2 bit in the chain.
+            core = core.robust_buffer_access(true);
+        }
+        if self.fragment_stores {
+            core = core.fragment_stores_and_atomics(true);
+        }
+        // `VUID-RuntimeSpirv-NonWritable-06341`: a vertex shader's store to the
+        // storage buffer at set 0 binding 0 needs `vertexPipelineStoresAndAtomics`,
+        // as the fragment case above needs its own bit.
+        if self.vertex_stores {
+            core = core.vertex_pipeline_stores_and_atomics(true);
+        } else {
+            tracing::warn!(
+                "this adapter has no vertexPipelineStoresAndAtomics, so a vertex shader's storage \
+                 buffer store is not enabled: every VUID-RuntimeSpirv-NonWritable-06341 is expected"
+            );
+        }
+        // `geometryShader`: a console rectangle list (topology 17) is three
+        // corners whose fourth the hardware completes; the host completes it in a
+        // geometry stage (`victory_spirv_emit::rect_gs`).
+        if self.geometry_shader {
+            core = core.geometry_shader(true);
+        }
+        if self.shader_int64 {
+            core = core.shader_int64(true);
+        } else {
+            tracing::warn!(
+                "this adapter has no shaderInt64 with bufferDeviceAddress, so no translated shader \\
+                 can run: a console address is a physical pointer, and the parameter block is u64"
+            );
+        }
+        core
+    }
+
     /// Builds a `VkPhysicalDeviceVulkan14Features` struct enabling every
     /// offered Vulkan 1.4 core feature.
     pub(super) fn vulkan_1_4_features(&self) -> vk::PhysicalDeviceVulkan14Features<'static> {
@@ -144,6 +192,7 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
+        geometry_shader: core.geometry_shader == vk::TRUE,
         descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE

@@ -449,40 +449,7 @@ fn open(
             .descriptor_binding_variable_descriptor_count(true)
             .descriptor_binding_sampled_image_update_after_bind(true);
     }
-    // `shaderInt64`, for the `u64` parameter block and every
-    // `OpConvertUToPtr` a translated shader makes. A *core* feature, so it
-    // goes in the `VkDeviceCreateInfo::pEnabledFeatures` struct rather than a
-    // `p_next` node, and the backend refuses the device without it: a
-    // translated shader cannot be created on one.
-    let mut core = vk::PhysicalDeviceFeatures::default();
-    if want_robust {
-        // `robustBufferAccess2` requires `robustBufferAccess`
-        // (`VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000`):
-        // the core bit is in `pEnabledFeatures`, the 2 bit in the chain.
-        core = core.robust_buffer_access(true);
-    }
-    if offered.fragment_stores {
-        core = core.fragment_stores_and_atomics(true);
-    }
-    // `VUID-RuntimeSpirv-NonWritable-06341`: a vertex shader's store to the
-    // storage buffer at set 0 binding 0 needs `vertexPipelineStoresAndAtomics`,
-    // as the fragment case above needs its own bit.
-    if offered.vertex_stores {
-        core = core.vertex_pipeline_stores_and_atomics(true);
-    } else {
-        tracing::warn!(
-            "this adapter has no vertexPipelineStoresAndAtomics, so a vertex shader's storage \
-             buffer store is not enabled: every VUID-RuntimeSpirv-NonWritable-06341 is expected"
-        );
-    }
-    if offered.shader_int64 {
-        core = core.shader_int64(true);
-    } else {
-        tracing::warn!(
-            "this adapter has no shaderInt64 with bufferDeviceAddress, so no translated shader \\
-             can run: a console address is a physical pointer, and the parameter block is u64"
-        );
-    }
+    let core = offered.core_features(want_robust);
     let mut vk14 = offered.vulkan_1_4_features();
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)

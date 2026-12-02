@@ -23,6 +23,7 @@ pub mod driver;
 pub mod emitter;
 pub mod interface;
 pub mod module;
+pub mod rect_gs;
 pub mod report;
 pub mod symbol;
 pub mod validate;

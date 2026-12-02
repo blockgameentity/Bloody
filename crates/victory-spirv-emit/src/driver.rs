@@ -31,6 +31,10 @@ pub struct Translation {
     /// The vertex attribute locations a vertex shader declares, by row: what
     /// the pipeline must describe as inputs, in this order.
     pub vertex_inputs: Vec<(u32, u8)>,
+    /// The `vec4` output locations a vertex shader writes besides its
+    /// position: what a geometry stage between it and the pixel shader passes
+    /// on (`crate::rect_gs`).
+    pub vertex_outputs: Vec<u32>,
 }
 
 impl Translation {
@@ -127,6 +131,7 @@ pub fn emit(
             root_cbvs: emitter.root_cbvs,
             root_srvs: emitter.root_srvs,
             vertex_inputs: emitter.interface.attribute_locations(),
+            vertex_outputs: emitter.interface.output_locations(),
         }),
         // The console's CFG is often not something SPIR-V can nest, and no
         // amount of merge analysis makes an irreducible graph legal. The
@@ -144,6 +149,7 @@ pub fn emit(
                     root_cbvs: emitter.root_cbvs,
                     root_srvs: emitter.root_srvs,
                     vertex_inputs: emitter.interface.attribute_locations(),
+            vertex_outputs: emitter.interface.output_locations(),
                 }),
                 // The reason reported is the state machine's: it is the
                 // shape that decided, so what it cannot express is what

@@ -322,16 +322,35 @@ pub(super) use super::ignored_state as stencil_ref;
 pub(super) use super::ignored_state as depth_bounds;
 /// `IASetPrimitiveTopology`: the console's topology.
 ///
-/// The Vulkan path discards it today, and a pipeline is created with
-/// `TRIANGLE_LIST` whatever the title stated. A strip drawn as a list is a
-/// triangle that covers nothing, so what the title asks for is worth a line
-/// until the pipeline carries it.
-pub(super) extern "win64" fn topology(_: This, topology: u32) {
+/// Title-wide state, kept in `crate::pipeline::topology`; a pipeline is built
+/// for the topology in force when it is bound. A title states it on either
+/// side of its `SetPipelineState`, so a change of class re-binds the pipeline
+/// in force here -- the one made for the new primitive (a rectangle list gets
+/// its completing geometry stage, a strip its strip).
+pub(super) extern "win64" fn topology(this: This, topology: u32) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
-        tracing::warn!(topology, "the title states a primitive topology");
+        tracing::info!(topology, "the title states a primitive topology");
+    }
+    if !crate::pipeline::topology::set(topology) {
+        return;
+    }
+    let Some((_, shaders)) = crate::pipeline::vulkan::current_bind() else {
+        return;
+    };
+    // Made before the list is locked, as `set_pipeline` does: making one
+    // takes the queue's lock.
+    let Some(command) = crate::pipeline::vulkan::bind_command(&shaders) else {
+        return;
+    };
+    crate::pipeline::vulkan::remember_bind(&shaders, command.clone());
+    if let Some(mut list) = super::vulkan(this) {
+        list.stream_mut().push(command);
+        if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+            list.stream_mut().push(sets);
+        }
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};

@@ -985,6 +985,9 @@ pub(crate) mod host;
 /// `CommandBuffer::can_draw` that a bind can supply without a rendering pass.
 #[cfg(not(windows))]
 pub(crate) mod vulkan;
+/// The title's topology, which the Vulkan pipelines are keyed and built on.
+#[cfg(not(windows))]
+pub(crate) mod topology;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run

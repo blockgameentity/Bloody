@@ -96,9 +96,14 @@ pub(crate) fn counts() -> (u64, u64) {
 /// is re-inserted into knows those formats; the remembered command does not.
 static LAST_BIND: Mutex<Option<(Command, Vec<Arc<Shader>>)>> = Mutex::new(None);
 
+/// The topology class [`LAST_BIND`] was made for, so a list it is re-inserted
+/// into gets the pipeline of the same primitive (`super::topology`).
+static LAST_TOPOLOGY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+
 /// Remembers `command` as the bind in force for later lists, and the shaders
 /// it was made from.
 pub(crate) fn remember_bind(shaders: &[Arc<Shader>], command: Command) {
+    LAST_TOPOLOGY.store(super::topology::current(), Ordering::Relaxed);
     *LAST_BIND.lock() = Some((command, shaders.to_vec()));
 }
 
@@ -166,7 +171,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    bind_for(shaders, &color, depth)
+    bind_for(shaders, &color, depth, super::topology::current())
 }
 
 /// The stream command that binds the pipeline standing for `shaders` **in a
@@ -179,14 +184,15 @@ pub(crate) fn bind_for(
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
+    topology: u32,
 ) -> Option<Command> {
     if shaders.is_empty() {
         return None;
     }
-    let key = key(shaders, color, depth);
+    let key = key(shaders, color, depth, topology);
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(key)
-        .or_insert_with(|| make(shaders, color, depth))
+        .or_insert_with(|| make(shaders, color, depth, topology))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
 }
@@ -205,7 +211,12 @@ pub(crate) fn bind_in(shaders: &[Arc<Shader>], command: &Command) -> Option<Comm
     // `as_raw` rather than the type's name: this crate has no `ash`, and a
     // format is a word here for the same reason it is one in `key`.
     let color: Vec<i32> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
-    bind_for(shaders, &color, depth.map(|(_, _, format)| format.as_raw()))
+    bind_for(
+        shaders,
+        &color,
+        depth.map(|(_, _, format)| format.as_raw()),
+        LAST_TOPOLOGY.load(Ordering::Relaxed),
+    )
 }
 
 /// The command that binds the descriptor sets every pipeline here uses, or
@@ -394,7 +405,12 @@ pub(crate) fn input_elements() -> Vec<(u32, u32, u32)> {
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.
-fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Arc<Pipeline>> {
+fn make(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
     let recorder = queue.lock();
     let device = recorder.device();
@@ -413,6 +429,8 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     }
     let mut modules = Vec::new();
     let mut attributes: Vec<(u32, u8)> = Vec::new();
+    let mut outputs: Option<Vec<u32>> = None;
+    let shape = super::topology::of(topology);
     for shader in shaders {
         // The console's graphics stages that Vulkan takes as they are. A
         // domain, hull or geometry shader is not made here: its stage needs
@@ -483,7 +501,27 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         if stage == 0 && translation.vertex_inputs.len() > attributes.len() {
             attributes = translation.vertex_inputs.clone();
         }
+        if stage == 0 {
+            outputs = Some(translation.vertex_outputs.clone());
+        }
         modules.push((flags, module));
+    }
+    // A rectangle list: the stage that completes each rectangle's fourth
+    // corner from the vertex shader's outputs (`super::topology`).
+    // With no vertex stage there is nothing to complete, and the pipeline is
+    // refused below for that.
+    if let (true, Some(outputs)) = (shape.rects, outputs) {
+        let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&outputs);
+        let made = device.shader_module(&spirv).and_then(|module| {
+            victory_vulkan::warm::stage_of(4).map(|flags| (flags, module))
+        });
+        match made {
+            Ok(stage) => modules.push(stage),
+            Err(e) => {
+                refused(shaders, &format!("the rectangle stage is not a module: {e}"));
+                return None;
+            }
+        }
     }
     if modules.is_empty() {
         refused(shaders, "no vertex or pixel stage to build a graphics pipeline from");
@@ -633,6 +671,10 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         depth,
         Graphics {
             vertex,
+            // The title's primitive: a strip drawn as a list is triangles that
+            // cover nothing, and a rectangle list is a triangle list into the
+            // stage above.
+            topology: victory_vulkan::translate::topology(shape.vulkan).ok(),
             // `VICTORY_DEPTH_TEST=off` builds every pipeline with no depth
             // test and no depth write. A pass over a depth target clears it to
             // 1.0, so a fragment that fails the compare writes nothing -- and
@@ -673,7 +715,7 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
 
 /// The stages and hashes a pipeline is built from, which is what makes two
 /// title pipelines the same pipeline here.
-fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> String {
+fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32) -> String {
     let mut key = String::with_capacity(shaders.len() * 24 + 8 * color.len() + 8);
     for shader in shaders {
         key.push_str(shader.stage);
@@ -693,6 +735,7 @@ fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> String {
         key.push('/');
         key.push_str(&format!("{bits:08x}"));
     }
+    key.push_str(&format!("#{topology}"));
     key
 }
 
@@ -704,8 +747,9 @@ mod tests {
     fn a_key_names_the_stages_hashes_and_the_pass() {
         // No shaders is still a pass: the formats are what make two pipelines
         // of the same shaders different host pipelines.
-        assert_eq!(key(&[], &[], None), "|");
-        assert_eq!(key(&[], &[0x25], Some(0x7e)), "|00000025,/0000007e");
+        assert_eq!(key(&[], &[], None, 4), "|#4");
+        assert_eq!(key(&[], &[0x25], Some(0x7e), 4), "|00000025,/0000007e#4");
+        assert_ne!(key(&[], &[0x25], None, 4), key(&[], &[0x25], None, 17));
     }
 
     #[test]

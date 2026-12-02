@@ -340,6 +340,14 @@ impl Interface {
         all
     }
 
+    /// Every `Location` an output row of this interface declares, sorted.
+    pub fn output_locations(&self) -> Vec<u32> {
+        let mut all: Vec<u32> = self.outputs.values().filter_map(|row| row.location).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// The row an export of `target` writes.
     pub fn output(&self, target: &Target) -> Option<&Row> {
         let key = key_of(target)?;

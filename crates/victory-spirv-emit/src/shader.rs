@@ -68,6 +68,8 @@ impl HostShader {
             root_cbvs: self.root_cbvs,
             root_srvs: self.root_srvs,
             vertex_inputs: self.vertex_inputs,
+            // Not kept by a host shader: a pipeline that needs them translates.
+            vertex_outputs: Vec::new(),
         }
     }
 
