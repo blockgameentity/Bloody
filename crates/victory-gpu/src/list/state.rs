@@ -154,6 +154,7 @@ pub(super) extern "win64" fn targets(
     // order, and which of them is the depth one.
     let mut color: Vec<(u64, u64)> = Vec::new();
     let mut depth_pair: Option<(u64, u64)> = None;
+    let mut first_color: Option<crate::object::This> = None;
     let mut color_formats: Vec<i32> = Vec::new();
     let mut depth_format: Option<i32> = None;
     let mut extent = (0u32, 0u32);
@@ -194,6 +195,9 @@ pub(super) extern "win64" fn targets(
             depth_pair = Some((image, handle));
             depth_format = Some(format);
         } else {
+            if first_color.is_none() {
+                first_color = Some(record.resource);
+            }
             color.push((image, handle));
             color_formats.push(format);
         }
@@ -207,6 +211,11 @@ pub(super) extern "win64" fn targets(
         return;
     }
     crate::target::set_formats(color_formats, depth_format);
+    // The frame's colour target, which is what a `Present` shows: the first of
+    // the pass's colour attachments is the one a screenshot reads back.
+    if let Some(resource) = first_color {
+        crate::target::set_last_color(resource);
+    }
     let Some(mut list) = super::vulkan(this) else {
         return;
     };

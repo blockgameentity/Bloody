@@ -1124,6 +1124,16 @@ extern "win64" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The picture this present shows, when the run asked for one.
+    //
+    // `VICTORY_SCREENSHOT` is the harness's `--screenshot` and
+    // `VICTORY_SCREENSHOT_DIR` its `--screenshot-dir`; without a folder the
+    // file is `current.png` in the working directory, because the picture a
+    // status is read from is the current one. Every frame asked for replaces
+    // the same file: a run that wants frame 900 has it, and a run that wants
+    // `all` has the last frame of the run.
+    crate::screenshot::capture_frame(frame);
+
     // One line a second, whatever the frame rate.
     //
     // Logging only power-of-two frames is a log every 8.5 s at 30 fps and

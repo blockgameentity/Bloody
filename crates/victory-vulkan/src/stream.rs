@@ -344,7 +344,13 @@ pub mod handles {
     pub type DeviceSize = u64;
 
     pub use ash::vk::Image;
+    pub use ash::vk::ImageLayout;
     pub use ash::vk::ImageView;
+
+    /// The layout a rendering pass leaves its attachment in.
+    pub fn color_attachment() -> ImageLayout {
+        ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    }
 
     /// A buffer handle from the address a title holds, or the null handle
     /// for the zero address the console uses for "none".

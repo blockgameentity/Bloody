@@ -112,6 +112,69 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     Some(())
 }
 
+/// The colour target the title last opened a pass on: what a `Present`
+/// shows.
+static LAST_COLOR: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Remembers `resource` as the frame's colour target, called when a pass
+/// opens on it.
+pub(crate) fn set_last_color(resource: This) {
+    let key = resource as usize;
+    if key != 0 {
+        *LAST_COLOR.lock() = Some(key);
+    }
+}
+
+/// The layout a rendering pass over a title target leaves that target in.
+///
+/// `victory-vulkan` owns `ash`, so the number is asked for rather than named
+/// here (this crate keeps its distance from the Vulkan types).
+fn ash_layout() -> victory_vulkan::stream::handles::ImageLayout {
+    victory_vulkan::stream::handles::color_attachment()
+}
+
+/// Writes the frame the title last drew into `png`, if it drew into one.
+///
+/// This is the title's own present: there is no swapchain in this path (the
+/// console's `Present` is a queue method and the images are the title's), so
+/// the picture is the last colour target a pass opened on, read back from the
+/// device. `png` is a path, not a folder -- a later frame of the same name
+/// replaces it, which is what `current.png` means.
+///
+/// The form is `RGBA8`, which is what `write_png` takes; a target in any
+/// other format is refused by name rather than decoded as if it were pixels.
+pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, u32), String> {
+    let key = LAST_COLOR
+        .lock()
+        .ok_or_else(|| "no pass has opened on a title target, so there is nothing to screenshot".to_owned())?;
+    let targets = TARGETS.lock();
+    let target = targets
+        .as_ref()
+        .and_then(|all| all.get(&key))
+        .ok_or_else(|| "the last colour target has no image".to_owned())?;
+    let _description = target.image.description();
+    // The layout the pass left it in. `read_image_rgba` assumes `GENERAL`,
+    // and a barrier that claims the wrong source layout is undefined
+    // behaviour, not an error -- the device is simply lost, which is what the
+    // first screenshot attempt did.
+    // The whole read (a pool, a command buffer, a host-visible heap) is a
+    // second device's worth of state, and there is one device here: it is
+    // taken from the target's own image rather than made again.
+    let (width, height, rgba) = victory_vulkan::readback::read_image_rgba_in(
+        device,
+        &target.image,
+        ash_layout(),
+    )
+    .map_err(|why| format!("read back {:#x}: {why}", key))?;
+    if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
+    }
+    std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
+        .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
+    Ok((width, height))
+}
+
 /// The handles a rendering pass names for `resource`, with its format and
 /// size: `(image, view, format, width, height)`, all of them numbers so this
 /// crate keeps its distance from `ash`.

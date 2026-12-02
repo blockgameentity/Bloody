@@ -77,12 +77,23 @@ pub fn read_image_rgba_in(
     // One channel order per format, decided once: a `B8G8R8A8` texel is the
     // same four bytes with red and blue the other way round, and every other
     // 8-bit format is not a picture this can name.
-    let swizzle = match image.format() {
+    let format = image.format();
+    // The console's HDR intermediate is four floats a texel, so it takes the
+    // float decode below rather than the byte-for-byte path: a linear buffer
+    // written out as eight-bit channels is either black (anything under
+    // 1/255) or white (anything over one), which is exactly the flat colour a
+    // screenshot exists to rule out.
+    let floats = matches!(
+        format,
+        vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16B16A16_SFLOAT
+    );
+    let swizzle = match format {
         vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => true,
+        _ if floats => false,
         other => {
             return Err(format!(
-                "read_image_rgba: {other:?} is not an 8-bit RGBA format, so its bytes are not pixels"
+                "read_image_rgba: {other:?} is not an RGBA format, so its bytes are not pixels"
             ));
         }
     };
@@ -173,7 +184,8 @@ pub fn read_image_rgba_in(
     // SAFETY: the device is the one the heap was allocated on, the GPU work
     // is finished (the fence above), and nothing else uses the memory.
     unsafe { staging.destroy(device.device()) };
-    let mut rgba = result?;
+    let copied = result?;
+    let mut rgba = if floats { float_rgba(format, &copied) } else { copied };
     if swizzle {
         for texel in rgba.chunks_exact_mut(4) {
             texel.swap(0, 2);
@@ -182,6 +194,85 @@ pub fn read_image_rgba_in(
     Ok((width, height, rgba))
 }
 
+/// The eight-bit RGBA a float image's bytes are, tone-mapped.
+///
+/// The console renders into `R32G32B32A32_SFLOAT`/`R16G16B16A16_SFLOAT` at
+/// the front of its pipeline, and a screenshot of a linear float buffer shown
+/// without this is either black (values under 1/255) or white (anything over
+/// one) -- which is exactly the "one flat clear colour" a screenshot exists to
+/// rule out. The transform is the plain one: clamp to `[0, 1]`, then encode
+/// with the sRGB transfer function, which is what a PNG viewer assumes.
+fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
+    let wide = matches!(format, vk::Format::R32G32B32A32_SFLOAT);
+    let per = if wide { 16 } else { 8 };
+    let texels = bytes.len() / per;
+    let channel = |at: usize| -> f32 {
+        if wide {
+            let base = at * 4;
+            let word = bytes
+                .get(base..base + 4)
+                .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                .unwrap_or(0);
+            f32::from_bits(word)
+        } else {
+            let base = at * 2;
+            let half = bytes
+                .get(base..base + 2)
+                .map(|s| u16::from_le_bytes([s[0], s[1]]))
+                .unwrap_or(0);
+            half_to_float(half)
+        }
+    };
+    let mut out = Vec::with_capacity(texels * 4);
+    for texel in 0..texels {
+        for c in 0..4 {
+            let value = channel(texel * 4 + c);
+            // A NaN (a shader's undefined value) becomes black rather than
+            // whatever the cast happens to do.
+            let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+            let encoded = if c == 3 { value } else { srgb_encode(value) };
+            out.push((encoded * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// The sRGB transfer function, for one linear channel in `[0, 1]`.
+fn srgb_encode(value: f32) -> f32 {
+    if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// An IEEE half, as a float: every value a render target can hold, subnormals
+/// and infinities included.
+fn half_to_float(half: u16) -> f32 {
+    let sign = u32::from(half >> 15) << 31;
+    let exponent = (half >> 10) & 0x1f;
+    let mantissa = u32::from(half & 0x3ff);
+    let bits = match exponent {
+        0 => {
+            if mantissa == 0 {
+                sign
+            } else {
+                // A subnormal: renormalise it into a float's exponent, moving
+                // the leading one left until it is where a normal half's is.
+                let mut mantissa = mantissa;
+                let mut exponent: i32 = 127 - 15 + 1;
+                while mantissa & 0x400 == 0 {
+                    mantissa <<= 1;
+                    exponent -= 1;
+                }
+                sign | ((exponent as u32) << 23) | ((mantissa & 0x3ff) << 13)
+            }
+        }
+        0x1f => sign | (0xff << 23) | (mantissa << 13),
+        _ => sign | (u32::from(exponent + 127 - 15) << 23) | (mantissa << 13),
+    };
+    f32::from_bits(bits)
+}
 /// A host-visible heap of `size` bytes for the copy to land in.
 ///
 /// [`Class::Readback`] is what this is: host-visible and *cached*, because

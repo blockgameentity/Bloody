@@ -131,6 +131,7 @@ pub mod root;
 // A title texture on this target's Vulkan device: the image a native
 // rendering pass will name. Not gated: it is `victory_vulkan`'s device and
 // `victory_shader`'s translation, neither of which is host D3D12.
+pub mod screenshot;
 pub mod target;
 mod root_portable;
 #[cfg(windows)]
