@@ -297,7 +297,16 @@ impl Interface {
     /// resolved, and every other one refused the whole shader with "an
     /// interpolation of an input the signature lacks".
     pub fn interpolated(&self, row: u8, _channel: u8) -> Option<&Row> {
-        self.pixel_inputs.get(&(row, 0))
+        // By row alone. The declaration keeps one variable per row, and
+        // `pixel_inputs` is keyed by the `(row, channel)` of each
+        // interpolation the tracer named -- so a row whose *first* named
+        // channel was `1` stored `(row, 1)` and a lookup of `(row, 0)` found
+        // nothing, refusing the whole shader with "an interpolation of an
+        // input the signature lacks".
+        self.pixel_inputs
+            .iter()
+            .find(|((at, _), _)| *at == row)
+            .map(|(_, found)| found)
     }
 
     /// A built-in by which one.

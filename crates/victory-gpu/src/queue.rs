@@ -1170,7 +1170,23 @@ extern "win64" fn present(
     // status is read from is the current one. Every frame asked for replaces
     // the same file: a run that wants frame 900 has it, and a run that wants
     // `all` has the last frame of the run.
-    crate::screenshot::capture_frame(frame);
+    // Which resource this present shows: the plane's own, so a screenshot
+    // reads the frame the title handed over rather than guessing at the last
+    // pass that opened. On Windows the host device shows it and this is
+    // unused; here it is the only statement of what the frame is.
+    let shown_resource: Option<usize> = {
+        let named = if planes > 0 && !plane_parameters.is_null() {
+            // SAFETY: the title passes `planes` plane descriptions.
+            unsafe { plane_parameters.as_ref() }
+        } else {
+            None
+        };
+        named
+            .filter(|plane| plane.count > 0 && !plane.resources.is_null())
+            // SAFETY: the plane lists `count` resources.
+            .map(|plane| unsafe { *plane.resources } as usize)
+    };
+    crate::screenshot::capture_frame(frame, shown_resource);
 
     // One line a second, whatever the frame rate.
     //

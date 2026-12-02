@@ -70,7 +70,7 @@ fn wants(which: &str, number: u64) -> bool {
 /// write that fails is logged rather than propagated: a screenshot is a
 /// diagnostic, and a run whose picture could not be written still has its
 /// numbers.
-pub(crate) fn capture_frame(number: u64) {
+pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     let Some((which, path)) = policy() else {
         return;
     };
@@ -82,7 +82,7 @@ pub(crate) fn capture_frame(number: u64) {
     };
     let result = {
         let recorder = queue.lock();
-        crate::target::write_png(recorder.device(), &path)
+        crate::target::write_png_of(recorder.device(), &path, shown)
     };
     match result {
         Ok((width, height)) => tracing::info!(

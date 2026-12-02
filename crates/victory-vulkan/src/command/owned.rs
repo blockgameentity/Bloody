@@ -110,6 +110,16 @@ impl Ring {
         let mut buffer = CommandBuffer::adopt(&self.device, handle);
         buffer.begin()?;
         record(&mut buffer)?;
+        // A recording never ends inside a rendering pass.
+        //
+        // The title opens a pass and its list ends after the pass's last
+        // draw: `list/state.rs` closes a pass only when the title sets its
+        // targets again, so the last pass of a list is still open here. That
+        // is `VUID-vkEndCommandBuffer-commandBuffer-00060`, and on a driver
+        // without validation it is a command buffer submitted mid-pass.
+        // `end_rendering` is idempotent -- it does nothing when no pass is
+        // open -- so this costs a check per recording.
+        buffer.end_rendering();
         buffer.end()
     }
 

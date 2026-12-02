@@ -122,8 +122,21 @@ pub(crate) fn set_last_color(resource: This) {
     let key = resource as usize;
     if key != 0 {
         *LAST_COLOR.lock() = Some(key);
+        PASSED
+            .lock()
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(key);
     }
 }
+
+/// Every resource a rendering pass has opened on.
+///
+/// A screenshot asks one question a run cannot answer from a frame count:
+/// was the texture the title presented one a pass ever drew into? The
+/// presented resource and the last colour target are different resources in
+/// a title that composites into one texture and presents another, and a
+/// picture of the first is a clear and nothing else.
+static PASSED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
 /// The layout a rendering pass over a title target leaves that target in.
 ///
@@ -144,9 +157,38 @@ fn ash_layout() -> victory_vulkan::stream::handles::ImageLayout {
 /// The form is `RGBA8`, which is what `write_png` takes; a target in any
 /// other format is refused by name rather than decoded as if it were pixels.
 pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, u32), String> {
-    let key = LAST_COLOR
-        .lock()
+    write_png_of(device, png, None)
+}
+
+/// [`write_png`], for a caller that knows which title resource the frame is.
+///
+/// `shown` is the resource the title's `Present` named. The last colour
+/// target a pass opened on is only a guess at it -- a title that composites
+/// into one texture and presents another shows the second, and the first is
+/// what the guess reads, which is a black picture of a pass that cleared and
+/// nothing else. A resource the present names but no pass ever opened on has
+/// no image, and then the guess is what is left.
+pub(crate) fn write_png_of(
+    device: &Device,
+    png: &std::path::Path,
+    shown: Option<usize>,
+) -> Result<(u32, u32), String> {
+    // A presented resource only stands in for the frame when a pass drew into
+    // it *and* it has an image here: the title presents a resource our
+    // runtime never saw a pass on for its first frames, and reading that name
+    // is reading nothing.
+    let presented = shown.filter(|key| {
+        PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
+    });
+    let key = presented
+        .or_else(|| *LAST_COLOR.lock())
         .ok_or_else(|| "no pass has opened on a title target, so there is nothing to screenshot".to_owned())?;
+    tracing::info!(
+        shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
+        read = format_args!("{key:#x}"),
+        presented = presented.is_some(),
+        "a screenshot reads the frame"
+    );
     let targets = TARGETS.lock();
     let target = targets
         .as_ref()

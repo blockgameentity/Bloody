@@ -84,13 +84,32 @@ impl Layout {
     /// storage buffer because Vulkan only guarantees 128 bytes of push
     /// constant and a title's layouts are larger.
     pub fn new(device: &Device) -> Result<Layout, String> {
+        // One *set per binding group*, not one set carrying both: the
+        // parameter block is set 0 and the sampled images are set 1 (the
+        // emitter declares them at `module::SAMPLED_SET`), and a single set
+        // layout holding both put two bindings at binding 0
+        // (`VUID-VkDescriptorSetLayoutCreateInfo-binding-00279`) while
+        // offering the shader no set 1 at all, so every draw sampled a set
+        // nobody had declared.
         let wanted = bindings();
-        let set_info = [vk::DescriptorSetLayoutCreateInfo::default().bindings(&wanted)];
-        // SAFETY: the create info borrows `wanted`, which lives for the
-        // call, and the device outlives every set made here.
-        let set = unsafe { device.device().create_descriptor_set_layout(&set_info[0], None) }
-            .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
-        let sets = vec![set];
+        let mut sets = Vec::with_capacity(wanted.len());
+        for binding in &wanted {
+            let one = [*binding];
+            let set_info = [vk::DescriptorSetLayoutCreateInfo::default().bindings(&one)];
+            // SAFETY: the create info borrows `one`, which lives for the
+            // call, and the device outlives every set made here.
+            let set = match unsafe { device.device().create_descriptor_set_layout(&set_info[0], None) } {
+                Ok(set) => set,
+                Err(e) => {
+                    for set in sets {
+                        // SAFETY: created above and owned here.
+                        unsafe { device.device().destroy_descriptor_set_layout(set, None) };
+                    }
+                    return Err(format!("vkCreateDescriptorSetLayout: {e}"));
+                }
+            };
+            sets.push(set);
+        }
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         // SAFETY: both set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
