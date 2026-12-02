@@ -330,16 +330,25 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
             }
         };
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if stage == 0 && !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    attributes = translation.vertex_inputs.len(),
-                    root_cbvs = ?translation.root_cbvs,
-                    root_srvs = ?translation.root_srvs,
-                    user_data = translation.user_data.len(),
-                    "what a vertex shader reads"
-                );
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if stage == 0 {
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 6 || n.is_power_of_two() {
+                    tracing::info!(
+                        vertex_shaders = n,
+                        hash = %shader.hash,
+                        attributes = translation.vertex_inputs.len(),
+                        root_cbvs = ?translation.root_cbvs,
+                        root_srvs = ?translation.root_srvs,
+                        user_data = ?translation
+                            .user_data
+                            .iter()
+                            .map(|u| (u.index, u.dword))
+                            .collect::<Vec<_>>(),
+                        "what a vertex shader reads"
+                    );
+                }
             }
         }
         let module = match device.shader_module(&translation.spirv) {
@@ -401,14 +410,27 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
             );
         }
     }
+    // A location the title did not describe: its attributes share the stride
+    // evenly, so each one is `stride / count` bytes and starts where the last
+    // one ended. The old fallback of `location * 16` assumed four floats a
+    // channel, and with this title's 24-byte stride and three attributes it
+    // read location 2 from offset 32 -- past the end of the vertex, so every
+    // position came from the next vertex's bytes.
+    let count = attributes.len().max(1) as u32;
+    let each = stride / count;
+    let components = (each / 4).clamp(1, 4) as u8;
+    let width = match components {
+        1 => victory_vulkan::stream::handles::format(61), // R32_FLOAT
+        2 => victory_vulkan::stream::handles::format(16), // R32G32_FLOAT
+        3 => victory_vulkan::stream::handles::format(6),  // R32G32B32_FLOAT
+        _ => victory_vulkan::stream::handles::format(2),  // R32G32B32A32_FLOAT
+    };
     let described: Vec<(u32, u8, i32, u32)> = attributes
         .iter()
-        .map(|&(location, _)| {
-            let at = location as usize;
-            match elements.get(at) {
-                Some(&(format, offset, _)) => (location, 4, format as i32, offset),
-                None => (location, 4, 0, location * 16),
-            }
+        .enumerate()
+        .map(|(at, &(location, _))| match elements.get(at) {
+            Some(&(format, offset, _)) => (location, 4, format as i32, offset),
+            None => (location, components, width.as_raw(), at as u32 * each),
         })
         .collect();
     let vertex = if stride == 0 {
