@@ -1287,6 +1287,74 @@ impl Memory {
         Memory::new(AllocationInfo { size, alignment })
     }
 
+    /// A heap whose bytes are the device's: mapped, device-local and
+    /// addressable, so the CPU pointer a title holds and the `VkBuffer` a
+    /// command binds are one allocation (`victory_vulkan::mirror`).
+    ///
+    /// `None` when this device cannot give one (no
+    /// `VK_KHR_buffer_device_address`, or no memory type that is both
+    /// host-visible and device-local), and then the caller allocates plain
+    /// CPU memory as before.
+    fn try_mirrored(info: AllocationInfo) -> Option<Memory> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MIRRORED: AtomicU64 = AtomicU64::new(0);
+        match Memory::mirrored(info) {
+            Ok(memory) => {
+                let n = MIRRORED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    let placement = memory.device()?;
+                    tracing::info!(
+                        size = info.size,
+                        mirrored = n,
+                        buffer = format_args!("{:#x}", placement.buffer),
+                        device_address = format_args!("{:#x}", placement.device_address),
+                        "a title allocation is device memory"
+                    );
+                }
+                Some(memory)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn mirrored(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        let Some(queue) = crate::record::shared() else {
+            return Err(E_OUTOFMEMORY);
+        };
+        let recorder = queue.lock();
+        let mirror = victory_vulkan::mirror::Mirror::new(recorder.device(), info.size)
+            .map_err(|why| {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+                    tracing::warn!(size = info.size, why, "a title heap could not be mirrored");
+                }
+                E_OUTOFMEMORY
+            })?;
+        let placement = mirror.placement();
+        // The mirror's own mapping is the title's memory; the heap owns it and
+        // this `Memory` must not free it, which is what `attributes` being
+        // `None` *and* the mirror being present says in `Drop`.
+        let ptr = std::ptr::NonNull::new(placement.pointer as *mut u8).ok_or(E_OUTOFMEMORY)?;
+        let layout = Layout::from_size_align(placement.size as usize, 4096)
+            .map_err(|_| E_INVALIDARG)?;
+        let memory = Memory {
+            ptr,
+            layout,
+            attributes: None,
+            mirror: Some(mirror),
+        };
+        let base = ptr.as_ptr() as u64;
+        let mut all = MIRRORS.lock();
+        all.get_or_insert_with(Vec::new).push((
+            base,
+            placement.size,
+            placement.buffer,
+            placement.device_address,
+        ));
+        Ok(memory)
+    }
+
     pub(crate) fn address(&self) -> u64 {
         self.ptr.as_ptr() as u64
     }
@@ -1302,6 +1370,14 @@ impl Memory {
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        // A heap the title places geometry in is the mirror's memory and
+        // nothing else: the pointer it writes through *is* the buffer a shader
+        // reads, which is only true if both are one allocation. A second
+        // CPU allocation beside a device one would leave the title's bytes
+        // invisible to every draw -- which is exactly the bug this replaces.
+        if let Some(memory) = Memory::try_mirrored(info) {
+            return Ok(memory);
+        }
         let layout = usize::try_from(info.size)
             .ok()
             .zip(usize::try_from(info.alignment).ok())
@@ -1364,6 +1440,12 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // A mirrored heap's bytes belong to its `Mirror`, which frees them
+        // with the `VkDeviceMemory` they came from; freeing the pointer here
+        // would be a second free of memory the driver owns.
+        if self.mirror.is_some() {
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
