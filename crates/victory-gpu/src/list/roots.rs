@@ -199,13 +199,30 @@ fn stamp_table_slots(table_host: u64) {
 /// are view records, and what each constant-buffer view holds -- the values
 /// a blit pass multiplies by, read when the root argument is set.
 fn dump_table(table_host: u64) {
-    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    {
+    // How often each table has been published, not just whether it has: a CBV
+    // that reads as zeros the first frame may be filled on the next, and one
+    // dump per address cannot tell a buffer that is late from one that is
+    // never written. The first three publishes of a table and every sixtieth
+    // after that are worth a line; the rest are the same fact again.
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let times = {
         let mut seen = SEEN.lock();
-        if seen.len() >= 24 || seen.contains(&table_host) {
+        if seen.len() >= 24 && !seen.iter().any(|(at, _)| *at == table_host) {
             return;
         }
-        seen.push(table_host);
+        match seen.iter_mut().find(|(at, _)| *at == table_host) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                seen.push((table_host, 1));
+                1
+            }
+        }
+    };
+    if times > 3 && !times.is_multiple_of(60) {
+        return;
     }
     let mut bytes = [0u8; 128];
     // SAFETY: the table is title memory `stamp_table_slots` reads and writes
@@ -241,6 +258,7 @@ fn dump_table(table_host: u64) {
         .collect();
     tracing::warn!(
         table = format_args!("{table_host:#x}"),
+        times,
         views = ?views,
         constants = ?constants,
         words = ?words,
