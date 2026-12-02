@@ -91,6 +91,45 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
 /// Called after every root-argument call and once per pass: a draw between two
 /// binds sees the second, and a pass whose targets came after its binds still
 /// gets the block it needs.
+/// The device address a root argument's *content* deserves.
+///
+/// The bytes a root argument points at are not always the thing a shader
+/// reads. For a slot the title set with a descriptor table, the argument is the
+/// address of a **descriptor slot**, not of a buffer, and the descriptor in it
+/// names the buffer. Writing the slot's own address hands the shader a
+/// descriptor's bytes as if they were vertices, which reads as garbage and
+/// rasterises nothing.
+///
+/// So a slot whose bytes are one of our view records is replaced by the address
+/// of the resource it describes. That is the one shape this backend has ever
+/// written into a descriptor (`descriptor::create_srv`), and a slot holding
+/// anything else is written as it stands.
+fn content_of(address: u64) -> u64 {
+    use crate::descriptor::View;
+    // A descriptor slot the title wrote (`create_srv`, `create_cbv`, ...):
+    // `View::Constant` already carries the address its bytes start at, which is
+    // what a shader dereferences through the block.
+    if let Some(View::Constant(at, _)) = crate::descriptor::view(address) {
+        return crate::resource::device_address_of(at);
+    }
+    // A render target or depth view: the resource's bytes rather than the
+    // record's.
+    if let Some(record) = crate::descriptor::rtv_record(address)
+        .or_else(|| crate::descriptor::dsv_record(address))
+    {
+        if let Some(at) = crate::resource::buffer_address(record.resource) {
+            return crate::resource::device_address_of(at);
+        }
+    }
+    // Anything else -- a table base, a placed range -- is the title's own
+    // address, already in device terms where it needs to be.
+    address
+}
+
 pub(crate) fn publish() {
-    victory_vulkan::pipeline::write_parameters(&parameters(false));
+    let words: Vec<(u32, u64)> = parameters(false)
+        .into_iter()
+        .map(|(slot, address)| (slot, content_of(address)))
+        .collect();
+    victory_vulkan::pipeline::write_parameters(&words);
 }
