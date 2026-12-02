@@ -127,7 +127,18 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         flags |= libc::MAP_FIXED_NOREPLACE;
     }
     let _ = reserves;
-    let protection_bits = if writable {
+    // A reservation is mapped read-write too, not `PROT_NONE`. The title
+    // places GPU-only resources straight into reserved ranges (24 GiB at
+    // protection 0x801, attributes 0x3: render targets, buffers its
+    // descriptors name) and never commits them from the CPU, as the console
+    // lets it. As `PROT_NONE` those pages had nothing a Vulkan import could
+    // pin: imports failed, the GPU read memory with nothing behind it, and
+    // the queue hung (Xid 109). `MAP_NORESERVE` (set above) keeps an
+    // untouched page free, and `XMemVirtualQuery` still answers from the
+    // protection the title asked for. `VICTORY_RESERVE_NONE=1` restores the
+    // old mapping for comparison.
+    let reserve_rw = !commits && std::env::var_os("VICTORY_RESERVE_NONE").is_none();
+    let protection_bits = if writable || reserve_rw {
         libc::PROT_READ | libc::PROT_WRITE
     } else if commits {
         libc::PROT_READ
@@ -175,6 +186,16 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: mmap failed"
         );
         return std::ptr::null_mut();
+    }
+    if !commits && size >= (1 << 30) {
+        tracing::info!(
+            at = format_args!("{mapped:p}"),
+            size,
+            protection = format_args!("{protection:#x}"),
+            attributes = format_args!("{attributes:#x}"),
+            reserve_rw,
+            "XMemVirtualAlloc: a large reservation"
+        );
     }
     record(mapped, size, protection)
 }

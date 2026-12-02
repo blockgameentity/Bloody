@@ -169,6 +169,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         let t = table().read();
         numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
     };
+    note_map("XMemMapPhysicalPages", address as usize, numbers, &slices);
     #[cfg(target_os = "linux")]
     map_contiguous_runs(address as usize, &slices);
     #[cfg(not(target_os = "linux"))]
@@ -209,6 +210,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         let t = table().read();
         numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
     };
+    note_map("XMemMapPhysicalPagesScatter", addrs.first().map_or(0, |a| *a as usize), numbers, &slices);
     #[cfg(target_os = "linux")]
     for (&addr, slice) in addrs.iter().zip(&slices) {
         if addr.is_null() {
@@ -328,4 +330,25 @@ fn write_page(slice: &PageSlice, within: usize, bytes: &[u8]) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn write_page(_: &PageSlice, _: usize, _: &[u8]) -> bool {
     false
+}
+
+/// Says (the first 24 calls, then at powers of two) where a title maps
+/// physical pages and how many of its page numbers this table knows: a page
+/// number it does not know is mapped as nothing, silently.
+fn note_map(what: &'static str, address: usize, numbers: &[usize], slices: &[Option<PageSlice>]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let unknown = slices.iter().filter(|s| s.is_none()).count();
+    if n <= 24 || n.is_power_of_two() || unknown > 0 && n <= 200 {
+        tracing::info!(
+            what,
+            calls = n,
+            address = format_args!("{address:#x}"),
+            pages = numbers.len(),
+            unknown,
+            first = format_args!("{:#x?}", &numbers[..numbers.len().min(3)]),
+            "physical pages mapped"
+        );
+    }
 }
