@@ -232,6 +232,43 @@ fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((info.width, info.height, out))
 }
 
+/// `victory-soak picture <png>`: a thumbnail and the frame's stats.
+pub fn show(path: &str) -> anyhow::Result<()> {
+    let path = std::path::Path::new(path);
+    let bytes = std::fs::read(path)?;
+    let (w, h, rgba) = decode_rgba(&bytes).map_err(|e| anyhow::anyhow!(e))?;
+    let gw = 80usize;
+    let gh = 22usize;
+    let chars: &[u8] = b" .:-=+*#%@";
+    println!("size {}x{}  {} bytes", w, h, bytes.len());
+    for gy in 0..gh {
+        let y0 = gy * (h as usize) / gh;
+        let y1 = ((gy + 1) * (h as usize) / gh).max(y0 + 1);
+        let mut row = String::new();
+        for gx in 0..gw {
+            let x0 = gx * (w as usize) / gw;
+            let x1 = ((gx + 1) * (w as usize) / gw).max(x0 + 1);
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y * w as usize + x) * 4;
+                    let l = rgba[at] as u64 * 299 + rgba[at + 1] as u64 * 587 + rgba[at + 2] as u64 * 114;
+                    sum += l / 1000;
+                    n += 1;
+                }
+            }
+            let avg = sum / n.max(1);
+            row.push(chars[(avg as usize * (chars.len() - 1) / 255).min(chars.len() - 1)] as char);
+        }
+        println!("{}", row);
+    }
+    let shot = picture(path).map_err(|e| anyhow::anyhow!(e))?;
+    println!("{}", shot.line());
+    println!("{}", shot.stats.line());
+    Ok(())
+}
+
 /// The device losses a run reported, and the first frame one was seen at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Losses {
@@ -510,6 +547,41 @@ mod tests {
         assert_eq!(classes[1].count, 1, "{classes:?}");
     }
 
+    #[test]
+    fn dump_inspect1_thumbnail() {
+        let p = std::path::Path::new("target/loop/inspect1/current.png");
+        if !p.exists() { return; }
+        let shot = picture(p).unwrap();
+        println!("size {}x{} colours={}", shot.width, shot.height, shot.colours);
+        let bytes = std::fs::read(p).unwrap();
+        let (w, h, rgba) = decode_rgba(&bytes).unwrap();
+        let gw = 80usize;
+        let gh = 22usize;
+        let chars: &[u8] = b" .:-=+*#%@";
+        let mut grid = String::new();
+        for gy in 0..gh {
+            let y0 = gy * (h as usize) / gh;
+            let y1 = ((gy+1) * (h as usize) / gh).max(y0+1);
+            for gx in 0..gw {
+                let x0 = gx * (w as usize) / gw;
+                let x1 = ((gx+1) * (w as usize) / gw).max(x0+1);
+                let mut sum = 0u64;
+                let mut n = 0u64;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let at = (y * w as usize + x) * 4;
+                        let l = rgba[at] as u64 * 299 + rgba[at+1] as u64 * 587 + rgba[at+2] as u64 * 114;
+                        sum += l / 1000;
+                        n += 1;
+                    }
+                }
+                let avg = sum / n;
+                grid.push(chars[(avg as usize * (chars.len()-1) / 255).min(chars.len()-1)] as char);
+            }
+            grid.push('\n');
+        }
+        println!("\n{}", grid);
+    }
     #[test]
     fn a_capture_says_what_it_did_to_the_run() {
         assert_eq!(capture_note(None, 0, 0), None);

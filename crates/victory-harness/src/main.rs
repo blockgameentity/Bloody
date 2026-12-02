@@ -61,6 +61,12 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // `victory-soak picture <png>` prints a thumbnail and stats of a frame
+    // already written by --screenshot, without running anything.
+    if std::env::args().nth(1).as_deref() == Some("picture") {
+        let path = std::env::args().nth(2).context("picture <png>")?;
+        return picture::show(&path);
+    }
     let options = cli::parse(std::env::args_os().skip(1))?;
     if options.build {
         let t0 = std::time::Instant::now();
