@@ -77,6 +77,21 @@ pub(super) extern "win64" fn draw(
     first: u32,
     first_instance: u32,
 ) {
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 6 || n.is_power_of_two() {
+            tracing::info!(
+                vertices,
+                instances,
+                first,
+                first_instance,
+                draws = n,
+                "a console draw"
+            );
+        }
+    }
     // Counted here as the host path counts it: this is the draw the
     // console sent, and it is in the stream. Counting it only where a
     // host draws it made `draws=0` on this target read as "the title
