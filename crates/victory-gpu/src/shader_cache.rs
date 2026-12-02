@@ -48,6 +48,21 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
+/// The probe switches that rewrite an emitted module.
+///
+/// `VICTORY_FRAGMENT_TEST`, `VICTORY_VERTEX_TEST` and their kin change what
+/// `victory-spirv-emit` writes for a *shader*, not for the host. Leaving them
+/// out of the key is what made one run in four read `head=[00,00,00,ff]` where
+/// three read `[40, 7f, bf, ff]`: the forced colour was asked for, and the
+/// cache answered with the module translated before the switch was set. A
+/// diagnostic that is served a stale module measures the previous run.
+const PROBES: [&str; 4] = [
+    "VICTORY_FRAGMENT_TEST",
+    "VICTORY_VERTEX_TEST",
+    "VICTORY_SCOPE_TEST",
+    "VICTORY_EMIT_DUMP",
+];
+
 const KEYED: [&str; 33] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -107,6 +122,17 @@ fn build() -> [u8; 32] {
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a translation ([`KEYED`]).
         for name in KEYED {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'=');
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(value.as_encoded_bytes());
+            }
+            bytes.push(0);
+        }
+        // And the probe switches, which rewrite a module's *exports*
+        // ([`PROBES`]): a forced colour cached under the same key as the
+        // unforced module is a diagnostic reading the previous run's shader.
+        for name in PROBES {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
