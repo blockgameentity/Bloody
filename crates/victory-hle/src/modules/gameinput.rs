@@ -809,6 +809,66 @@ fn host() -> Box<dyn Source> {
 
 #[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
+    if let Some(recorded) = Recorded::from_environment() {
+        return Box::new(recorded);
+    }
+    if let Some(raw) = std::env::var("VICTORY_PAD").ok().filter(|s| !s.is_empty()) {
+        let mut events: Vec<(Duration, Duration, u32)> = Vec::new();
+        for entry in raw.split(',') {
+            let Some((at, btn)) = entry.trim().split_once(':') else { continue };
+            let bit = match btn.trim().to_ascii_uppercase().as_str() {
+                "A" => A,
+                "B" => B,
+                "X" => X,
+                "Y" => Y,
+                "MENU" | "START" => MENU,
+                "VIEW" | "BACK" => VIEW,
+                "UP" => UP,
+                "DOWN" => DOWN,
+                "LEFT" => LEFT,
+                "RIGHT" => RIGHT,
+                _ => continue,
+            };
+            let parse_t = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
+            let Some((from, to)) = (match at.split_once('-') {
+                Some((a, b)) => parse_t(a).zip(parse_t(b)),
+                None => parse_t(at).map(|t| (t, t + Duration::from_millis(250))),
+            }) else {
+                continue;
+            };
+            events.push((from, to, bit));
+        }
+        if !events.is_empty() {
+            tracing::info!(count = events.len(), raw, "scripted gamepad active (VICTORY_PAD)");
+            struct ScriptedPad {
+                start: Instant,
+                events: Vec<(Duration, Duration, u32)>,
+            }
+            impl Source for ScriptedPad {
+                fn pad(&mut self, slot: usize) -> Option<PadState> {
+                    if slot != 0 {
+                        return None;
+                    }
+                    let now = self.start.elapsed();
+                    let mut buttons = 0u32;
+                    for &(from, to, bit) in &self.events {
+                        if (from..to).contains(&now) {
+                            buttons |= bit;
+                        }
+                    }
+                    Some(PadState { buttons, ..Default::default() })
+                }
+                fn keys(&mut self) -> Vec<KeyState> {
+                    Vec::new()
+                }
+                fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+            }
+            return Box::new(ScriptedPad {
+                start: Instant::now(),
+                events,
+            });
+        }
+    }
     struct Nothing;
     impl Source for Nothing {
         fn pad(&mut self, _: usize) -> Option<PadState> {
