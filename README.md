@@ -57,13 +57,17 @@ in the table.
 
 ![the title's last presented frame, read back from its own render target](./current.png)
 
-**`current.png` is frame 160 of a 12 s soak, and it is black.** That is the
-honest status, not a rendering bug in the capture: the readback path works
-(the file is a correct PNG of the title's own colour target), but that frame
-carries **no issued draw** -- `drawn=0` -- so the target holds its clear
-colour. The reason is the refusal below: the pixel shaders that would paint
-that frame sample a texture, and the emitter refuses `image_sample`, so their
-pipelines are never made and the draws are gated out.
+**`current.png` is a presented frame of a 12 s soak, and it is black.** The
+readback is not at fault -- measured, a single capture completes with the
+device healthy before and after, and writes a correct PNG of the title's own
+colour target. The frame is black because it carries **no issued draw**
+(`drawn=0`): the pixel shaders that would paint it sample a texture, the
+emitter refuses `image_sample`, so their pipelines are never made and
+`can_draw` gates the draws away.
+
+Measured A/B on the same soak: with `--screenshot` the title presents 160
+frames, without it 2. Capturing is not what breaks the run; it is what gives
+the title enough wall time to keep presenting.
 
 What the frame line does show working: **90 rendering passes opened** on the
 title's own targets and **60 title pipelines bound**, over 160 presented
