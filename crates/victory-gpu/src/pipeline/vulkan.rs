@@ -329,6 +329,19 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
                 return None;
             }
         };
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if stage == 0 && !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    attributes = translation.vertex_inputs.len(),
+                    root_cbvs = ?translation.root_cbvs,
+                    root_srvs = ?translation.root_srvs,
+                    user_data = translation.user_data.len(),
+                    "what a vertex shader reads"
+                );
+            }
+        }
         let module = match device.shader_module(&translation.spirv) {
             Ok(module) => module,
             Err(e) => {
