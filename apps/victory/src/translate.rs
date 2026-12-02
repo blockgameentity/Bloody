@@ -440,6 +440,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // The native-program index a run reads (`pipeline::native_index`): every
+    // container is unpacked here anyway, so its programs' headers are noted
+    // with where it is, one index per archive.
+    let index_dir = cfg.cache_subdir("native-index")?;
+    let mut indexed = 0usize;
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file()
@@ -453,11 +458,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let headers = Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else { continue };
+                            note_headers(job, &bytes, &headers);
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
@@ -478,8 +485,19 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     });
                 }
             });
+            let headers = headers.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let (false, Some(name), Some(stamp)) = (
+                headers.is_empty(),
+                entry.path().file_name(),
+                victory_gpu::pipeline::native_index::stamp(entry.path()),
+            ) {
+                indexed += headers.len();
+                let file = index_dir.join(format!("{}.bin", name.to_string_lossy()));
+                victory_gpu::pipeline::native_index::save(&file, stamp, &headers);
+            }
         }
     }
+    println!("{indexed} native programs indexed by header in {}", index_dir.display());
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -491,6 +509,24 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
+}
+
+/// Notes the native-program headers of `bytes` (the container `job` holds)
+/// with where the container is in its file.
+fn note_headers(
+    job: &Source,
+    bytes: &[u8],
+    into: &Mutex<Vec<([u8; 24], victory_gpu::pipeline::native_index::Place)>>,
+) {
+    use victory_gpu::pipeline::native_index::{Place, headers};
+    let place = match job {
+        Source::Raw { offset, data } => Place::Raw { offset: *offset as u64, size: data.len() as u32 },
+        Source::Packed(record) => Place::Packed { offset: record.offset as u64 },
+    };
+    let found = headers(bytes);
+    if !found.is_empty() {
+        lock(into).extend(found.into_iter().map(|h| (h, place)));
+    }
 }
 
 fn translate(

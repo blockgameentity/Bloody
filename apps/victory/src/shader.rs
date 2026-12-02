@@ -105,6 +105,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
         .ok()
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
     let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
+    // `VICTORY_FIND_CODE=<file or folder>`: report every native program whose
+    // code starts as each file does (its 24-byte hash header): a console
+    // pipeline description hands over bare code, and this finds its container.
+    let needles = crate::shader_find::needles();
+    let mut found = vec![false; needles.len()];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -152,6 +157,14 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         t.with_native += 1;
                         let mut list = Vec::new();
                         for n in &programs {
+                            crate::shader_find::check(&needles, &mut found, n, || {
+                                format!(
+                                    "{}{} hash {}",
+                                    path.display(),
+                                    source.label(),
+                                    &blake3::hash(&bytes).to_hex()[..16]
+                                )
+                            });
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
@@ -223,6 +236,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             t.files_with_shaders += usize::from(found_here > 0);
         }
     }
+    crate::shader_find::report(&needles, &found);
     println!(
         "containers found       {} (in {} files)",
         t.containers, t.files_with_shaders

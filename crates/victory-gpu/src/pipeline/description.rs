@@ -227,3 +227,62 @@ pub(super) fn container(
     }
     None
 }
+
+/// `VICTORY_DESCRIPTION_DUMP=<dir>`: the first 64 descriptions' blocks as
+/// files, `<call>-<block>-<kind>.bin`, and the first 64 words as `<call>-desc.bin`. The
+/// bytes a parser for this shape has to be written against.
+pub(super) fn dump(
+    call: u32,
+    desc: usize,
+    blocks: &[Block],
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) {
+    if call > 64 {
+        return;
+    }
+    let Some(dir) = std::env::var_os("VICTORY_DESCRIPTION_DUMP") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut raw = [0u8; 64 * 8];
+    if read(desc, &mut raw) {
+        let _ = std::fs::write(dir.join(format!("{call:03}-desc.bin")), raw);
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let mut bytes = vec![0u8; block.len];
+        if read(block.at, &mut bytes) {
+            let name = format!("{call:03}-{i}-{:?}.bin", block.kind);
+            let _ = std::fs::write(dir.join(name), bytes);
+        }
+    }
+}
+
+/// The containers of the native programs a description's blocks hold, by
+/// stage, from the title's shader archive ([`super::native_index`]): what a
+/// description with no container of its own is built from. Each block long
+/// enough to be code is looked up by its program header; a stage found twice
+/// keeps the first.
+#[cfg(not(windows))]
+pub(super) fn archived(
+    blocks: &[Block],
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) -> Vec<(&'static str, &'static [u8])> {
+    let mut out: Vec<(&'static str, &'static [u8])> = Vec::new();
+    for block in blocks.iter().filter(|b| b.len >= 64) {
+        let mut head = [0u8; super::native_index::HEADER];
+        if !read(block.at, &mut head) {
+            continue;
+        }
+        let Some(container) = super::native_index::container_for(&head) else {
+            continue;
+        };
+        let Some(stage) = stage(container) else {
+            continue;
+        };
+        if !out.iter().any(|(s, _)| *s == stage) {
+            out.push((stage, container));
+        }
+    }
+    out
+}

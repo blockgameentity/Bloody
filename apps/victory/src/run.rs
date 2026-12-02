@@ -934,6 +934,15 @@ pub fn run(
     let cfg = victory_core::Config::load()?;
     let found = title_executable(exe)?;
     let exe = found.as_path();
+    // The title's own shader archive, indexed by native program on a thread of
+    // its own: a console pipeline description hands over bare code, and this
+    // is where that code's container is (`pipeline::native_index`).
+    if let Some(folder) = exe.parent() {
+        victory_gpu::pipeline::use_shader_archive(
+            folder.join("shaders.rpf"),
+            cfg.cache_subdir("native-index").ok().map(|d| d.join("shaders.rpf.bin")),
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

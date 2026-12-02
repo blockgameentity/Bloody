@@ -13,6 +13,7 @@ mod play;
 mod replay;
 mod run;
 mod shader;
+mod shader_find;
 mod translate;
 // The Vulkan half of the warm needs no Windows; only the D3D12 half does.
 mod warm_vulkan;

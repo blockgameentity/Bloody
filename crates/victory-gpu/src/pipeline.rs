@@ -818,6 +818,25 @@ pub(crate) extern "win64" fn create_described(
             )
         }
         None => {
+            // Bare native code: the containers it came from, by program
+            // header, out of the title's shader archive.
+            #[cfg(not(windows))]
+            {
+                let found = description::archived(&blocks, read);
+                if !found.is_empty() {
+                    let shaders: Vec<Arc<Shader>> = found
+                        .iter()
+                        .filter_map(|(stage, bytes)| {
+                            copy(stage, &Bytecode { code: bytes.as_ptr(), size: bytes.len() })
+                        })
+                        .collect();
+                    if calls <= 8 || calls.is_power_of_two() {
+                        let stages: Vec<_> = found.iter().map(|(s, _)| *s).collect();
+                        tracing::info!(calls, ?stages, "a console pipeline description built from the shader archive");
+                    }
+                    return hand_out(shaders, iid, out);
+                }
+            }
             if calls <= 4 || calls.is_power_of_two() {
                 let kinds: Vec<_> = blocks.iter().map(|b| b.kind).collect();
                 tracing::warn!(
@@ -840,6 +859,7 @@ pub(crate) extern "win64" fn create_described(
                     );
                 }
             }
+            description::dump(calls, desc as usize, &blocks, read);
             E_NOTIMPL
         }
     }
@@ -991,6 +1011,10 @@ pub(crate) mod topology;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]
 pub(crate) mod compute;
+/// Bare GFX10 code back to the container it came from, by its program header;
+/// the precompiler writes the index a run reads.
+pub mod native_index;
+pub use native_index::use_shader_archive;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run
