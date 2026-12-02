@@ -142,6 +142,24 @@ pub(crate) extern "win64" fn vertex_buffers(
             }
         }
     }
+    // The offsets the bind actually uses, against the addresses the views
+    // name: a fetch reads from `address - offset`, so a mismatch here reads the
+    // wrong vertex even with the right layout.
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            let offsets: Vec<u64> = buffers.iter().map(|(_, at)| *at).collect();
+            let first_address = views.first().map(|v| v.address).unwrap_or(0);
+            tracing::warn!(
+                first = start,
+                address = format_args!("{first_address:#x}"),
+                mapped = crate::resource::device_place(first_address).is_some(),
+                offsets = ?offsets,
+                "the vertex bind's offsets"
+            );
+        }
+    }
     let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers };
     remember_vertex(command.clone());
     let Some(mut list) = super::vulkan(this) else {

@@ -412,6 +412,25 @@ impl<'a> Emitter<'a> {
     /// fetch done by the hardware.
     fn load_attributes(&mut self, b: &mut Builder) {
         let inputs: Vec<(Value, victory_shader::io::Input)> = self.io.inputs.clone();
+        {
+            // Per shader, not once per process: the first vertex shader a run
+            // translates has no attributes at all, and logging only it was how
+            // the earlier conclusion went wrong.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                let rows: Vec<_> = inputs
+                    .iter()
+                    .filter_map(|(v, i)| match i {
+                        victory_shader::io::Input::Attribute { row, channel } => {
+                            Some((*row, *channel, self.reg_of(*v)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                tracing::warn!(rows = ?rows, "the attribute rows a vertex shader fetches");
+            }
+        }
         for (value, input) in inputs {
             let victory_shader::io::Input::Attribute { row, channel } = input else {
                 continue;
