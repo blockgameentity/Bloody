@@ -76,44 +76,39 @@ pub struct Layout {
     device: ash::Device,
     layout: vk::PipelineLayout,
     sets: Vec<vk::DescriptorSetLayout>,
+    push_parameters: bool,
 }
 
 impl Layout {
     /// The layout every emitted module matches.
     ///
-    /// The push-constant range is empty on purpose: the parameter block is a
-    /// storage buffer because Vulkan only guarantees 128 bytes of push
-    /// constant and a title's layouts are larger.
+    /// On Vulkan 1.4 (`pushDescriptor`), set 0 (the root-parameter block) uses
+    /// `DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` with a plain
+    /// `STORAGE_BUFFER` binding so each draw pushes its slice directly via
+    /// `vkCmdPushDescriptorSet` without a pooled descriptor set.
     pub fn new(device: &Device) -> Result<Layout, String> {
-        // One *set per binding group*, not one set carrying both: the
-        // parameter block is set 0 and the sampled images are set 1 (the
-        // emitter declares them at `module::SAMPLED_SET`), and a single set
-        // layout holding both put two bindings at binding 0
-        // (`VUID-VkDescriptorSetLayoutCreateInfo-binding-00279`) while
-        // offering the shader no set 1 at all, so every draw sampled a set
-        // nobody had declared.
+        let push_parameters = device.extensions.push_descriptor;
         let wanted = bindings();
         let mut sets = Vec::with_capacity(wanted.len());
-        for binding in &wanted {
-            let one = [*binding];
+        for (set_index, binding) in wanted.iter().enumerate() {
+            let mut b = *binding;
+            if set_index == PARAMETERS_SET as usize && push_parameters {
+                // `VUID-VkDescriptorSetLayoutCreateInfo-flags-00280`: push
+                // descriptor sets cannot use `_DYNAMIC` buffer types.
+                b.descriptor_type = vk::DescriptorType::STORAGE_BUFFER;
+            }
+            let one = [b];
             let mut set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&one);
-            // The sampled array offers `SAMPLED_COUNT` images and only one of
-            // them is written (`Sets::set_sampled_placeholder`), so the rest
-            // are unwritten on purpose: without `PARTIALLY_BOUND` every index
-            // nobody wrote is `VUID-vkCmdDraw-None-08114`. The flag is its own
-            // *feature* (`descriptorBindingPartiallyBound`, enabled in
-            // `device::create` only when the adapter offers descriptor
-            // indexing), so it is stated only when the device has it.
+            if set_index == PARAMETERS_SET as usize && push_parameters {
+                set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR);
+            }
             let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
             let mut partial = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
                 .binding_flags(&flags);
-            if binding.binding == SAMPLED_BINDING
-                && binding.descriptor_count == SAMPLED_COUNT
+            if b.binding == SAMPLED_BINDING
+                && b.descriptor_count == SAMPLED_COUNT
                 && device.extensions.descriptor_indexing
             {
-                // The chain is built by hand, as `device::create` builds its
-                // own: this `ash` writes `p_next` rather than offering a
-                // typed `push_next`.
                 partial.p_next = set_info.p_next;
                 set_info.p_next = std::ptr::from_mut(&mut partial).cast();
             }
@@ -148,6 +143,7 @@ impl Layout {
             device: device.device().clone(),
             layout,
             sets,
+            push_parameters,
         })
     }
 
@@ -201,6 +197,7 @@ impl Layout {
             device: device.device().clone(),
             layout,
             sets,
+            push_parameters: false,
         })
     }
 
@@ -212,6 +209,11 @@ impl Layout {
     /// The descriptor set layouts, in set order.
     pub fn sets(&self) -> &[vk::DescriptorSetLayout] {
         &self.sets
+    }
+
+    /// Whether set 0 (the parameters block) uses Vulkan 1.4 `pushDescriptor`.
+    pub fn uses_push_descriptor(&self) -> bool {
+        self.push_parameters
     }
 }
 
@@ -242,30 +244,26 @@ impl Sets {
             return Err("a descriptor pool needs at least one set".to_owned());
         }
         let wanted = bindings();
+        let skip = usize::from(layout.uses_push_descriptor());
         let sizes: Vec<vk::DescriptorPoolSize> = wanted
             .iter()
+            .skip(skip)
             .map(|b| {
                 vk::DescriptorPoolSize::default()
                     .ty(b.descriptor_type)
                     .descriptor_count(b.descriptor_count * count)
             })
             .collect();
-        // `count` is how many *pipelines* the pool serves and a pipeline layout
-        // has one set per descriptor group, so a pool of `count` sets could not
-        // hand out the second set of even the first pipeline.
+        let pooled_layouts = &layout.sets()[skip..];
         let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(count.saturating_mul(layout.sets().len() as u32))
+            .max_sets(count.saturating_mul(pooled_layouts.len() as u32))
             .pool_sizes(&sizes);
         // SAFETY: no set is allocated outside this pool, and the create info
         // borrows `sizes`, a local that outlives the call.
         let pool = unsafe { device.device().create_descriptor_pool(&info, None) }
             .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
-        // A freeable pool, so the sets are reusable: the frames of a run
-        // reuse them rather than growing a pool per frame.
-        // The *set* layouts, once per set: `Layout::handle` is the pipeline
-        // layout, which is not what `vkAllocateDescriptorSets` takes.
         let layouts: Vec<vk::DescriptorSetLayout> = (0..count)
-            .flat_map(|_| layout.sets().iter().copied())
+            .flat_map(|_| pooled_layouts.iter().copied())
             .collect();
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
@@ -480,6 +478,8 @@ pub struct Bound {
     memory: vk::DeviceMemory,
     /// Set 1's only written descriptor names this, so it outlives the sets.
     _stand_in: StandIn,
+    /// Whether set 0 uses Vulkan 1.4 `pushDescriptor` (not allocated in `sets`).
+    push_parameters: bool,
 }
 
 /// Where the parameters block is mapped, once [`Bound`] has made one.
@@ -659,24 +659,22 @@ impl Bound {
                 return Err(e);
             }
         };
-        if let Err(e) = sets.set_parameters(PARAMETERS_SET as usize, buffer, PARAMETERS_SLICE_BYTES) {
-            // SAFETY: the pool is dropped by `sets` first, then the buffer it
-            // named, and the memory under it.
-            drop(sets);
-            unsafe {
-                raw.free_memory(memory, None);
-                raw.destroy_buffer(buffer, None);
+        let push_parameters = layout.uses_push_descriptor();
+        if !push_parameters {
+            if let Err(e) =
+                sets.set_parameters(PARAMETERS_SET as usize, buffer, PARAMETERS_SLICE_BYTES)
+            {
+                drop(sets);
+                unsafe {
+                    raw.free_memory(memory, None);
+                    raw.destroy_buffer(buffer, None);
+                }
+                return Err(e);
             }
-            return Err(e);
         }
-        // Set 1 declares `SAMPLED_COUNT` images and a draw may sample any of
-        // them, so a set nobody wrote is `VUID-vkCmdDraw-None-08114` at the
-        // first draw. One entry is written — a stand-in, not a null view — and
-        // the layout says `PARTIALLY_BOUND`, so the rest may stay unwritten.
         let stand_in = match StandIn::new(device) {
             Ok(stand_in) => stand_in,
             Err(e) => {
-                // SAFETY: as above, and the stand-in was never made.
                 drop(sets);
                 unsafe {
                     raw.free_memory(memory, None);
@@ -685,13 +683,17 @@ impl Bound {
                 return Err(e);
             }
         };
+        let sampled_index = if push_parameters {
+            0
+        } else {
+            SAMPLED_SET as usize
+        };
         if let Err(e) = sets.set_sampled_placeholder(
-            SAMPLED_SET as usize,
+            sampled_index,
             stand_in.view(),
             stand_in.sampler(),
             StandIn::layout(),
         ) {
-            // SAFETY: as above; the sets go before the stand-in they name.
             drop(sets);
             unsafe {
                 raw.free_memory(memory, None);
@@ -705,6 +707,7 @@ impl Bound {
             buffer,
             memory,
             _stand_in: stand_in,
+            push_parameters,
         })
     }
 
@@ -718,8 +721,64 @@ impl Bound {
         PARAMETERS_SET
     }
 
+    /// Whether set 0 uses Vulkan 1.4 `pushDescriptor`.
+    pub fn uses_push_descriptor(&self) -> bool {
+        self.push_parameters
+    }
+
+    /// The parameters ring `VkBuffer` handle (for `vkCmdPushDescriptorSet`).
+    pub fn parameters_buffer(&self) -> vk::Buffer {
+        self.buffer
+    }
+
+    /// Set 1 (the sampled-image descriptor set).
+    pub fn sampled_set(&self) -> Option<vk::DescriptorSet> {
+        let index = if self.push_parameters {
+            0
+        } else {
+            SAMPLED_SET as usize
+        };
+        self.sets.as_ref().and_then(|sets| sets.get(index))
+    }
+
+    /// The stand-in sampler, usable for binding real title textures into Set 1.
+    pub fn stand_in_sampler(&self) -> vk::Sampler {
+        self._stand_in.sampler()
+    }
+
+    /// Writes a real title texture into slot `slot` (`0..SAMPLED_COUNT`) of Set 1.
+    pub fn update_sampled(
+        &self,
+        slot: u32,
+        image: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
+        let Some(set) = self.sampled_set() else {
+            return;
+        };
+        if slot >= SAMPLED_COUNT {
+            return;
+        }
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(image)
+            .sampler(self._stand_in.sampler())
+            .image_layout(layout)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(SAMPLED_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info)];
+        // SAFETY: `set` belongs to `self.sets` on `self.device`, `slot < SAMPLED_COUNT`,
+        // and `image` is a live `VkImageView` whose layout matches `layout`.
+        unsafe { self.device.update_descriptor_sets(&write, &[]) };
+    }
+
     /// The set the parameters block lives in, already written.
     pub fn parameters(&self) -> Option<vk::DescriptorSet> {
+        if self.push_parameters {
+            return None;
+        }
         self.sets.as_ref().and_then(|sets| sets.get(PARAMETERS_SET as usize))
     }
 }

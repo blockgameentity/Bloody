@@ -508,4 +508,43 @@ impl CommandBuffer<'_> {
             );
         }
     }
+
+    /// Pushes a single storage-buffer descriptor directly into the command
+    /// buffer using Vulkan 1.4 `pushDescriptor` (`vkCmdPushDescriptorSet`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_descriptor_buffer(
+        &self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set: u32,
+        binding: u32,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        range: vk::DeviceSize,
+    ) {
+        if layout == vk::PipelineLayout::null() {
+            tracing::warn!(?bind_point, "push descriptor for a null layout was dropped");
+            return;
+        }
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(offset)
+            .range(range)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_binding(binding)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info)];
+        // SAFETY: recording is open, `pushDescriptor` is enabled on this
+        // device, `layout` declares `set` with `PUSH_DESCRIPTOR`, and `info`
+        // outlives the call.
+        unsafe {
+            self.device.device().cmd_push_descriptor_set(
+                self.buffer,
+                bind_point,
+                layout,
+                set,
+                &writes,
+            );
+        }
+    }
 }

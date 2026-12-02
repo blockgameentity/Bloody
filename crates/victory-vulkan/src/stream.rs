@@ -123,6 +123,26 @@ pub enum Command {
         /// Dynamic storage-buffer offsets for the bound sets.
         dynamic_offsets: Vec<u32>,
     },
+    /// Vulkan 1.4 `pushDescriptor`: pushes a storage-buffer slice directly into
+    /// `set` / `binding` via `vkCmdPushDescriptorSet` and optionally binds Set 1.
+    PushDescriptorBuffer {
+        /// Graphics or compute.
+        point: vk::PipelineBindPoint,
+        /// The pipeline layout declaring `set` with `PUSH_DESCRIPTOR`.
+        layout: vk::PipelineLayout,
+        /// The push descriptor set index (set 0).
+        set: u32,
+        /// The binding within `set` (binding 0).
+        binding: u32,
+        /// The buffer holding the slice.
+        buffer: vk::Buffer,
+        /// Byte offset into `buffer`.
+        offset: vk::DeviceSize,
+        /// Byte range of the slice.
+        range: vk::DeviceSize,
+        /// Optional Set 1 (`SAMPLED_SET`) to bind alongside the push.
+        sampled_set: Option<vk::DescriptorSet>,
+    },
     /// Sets viewports, from index 0.
     SetViewport(Vec<vk::Viewport>),
     /// Sets scissor rectangles, from index 0.
@@ -599,6 +619,10 @@ impl Stream {
                 Command::BindDescriptorSets {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..
+                }
+                | Command::PushDescriptorBuffer {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
                 } => {
                     if held.is_some() && !commands.pass_is_open() {
                         held_sets = Some(command);
@@ -752,6 +776,29 @@ impl Command {
                 sets,
                 dynamic_offsets,
             } => commands.bind_descriptor_sets(*point, *layout, *first_set, sets, dynamic_offsets),
+            Command::PushDescriptorBuffer {
+                point,
+                layout,
+                set,
+                binding,
+                buffer,
+                offset,
+                range,
+                sampled_set,
+            } => {
+                commands.push_descriptor_buffer(
+                    *point, *layout, *set, *binding, *buffer, *offset, *range,
+                );
+                if let Some(sampled) = sampled_set {
+                    commands.bind_descriptor_sets(
+                        *point,
+                        *layout,
+                        crate::pipeline::SAMPLED_SET,
+                        &[*sampled],
+                        &[],
+                    );
+                }
+            }
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
             Command::BindVertexBuffers { first, buffers } => {
@@ -915,6 +962,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::PushConstants { .. } => "push_constants",
         Command::SetDescriptorOffsets { .. } => "set_descriptor_offsets",
         Command::BindDescriptorSets { .. } => "bind_descriptor_sets",
+        Command::PushDescriptorBuffer { .. } => "push_descriptor_buffer",
         Command::SetViewport(_) => "set_viewport",
         Command::SetScissor(_) => "set_scissor",
         Command::BindVertexBuffers { .. } => "bind_vertex_buffers",

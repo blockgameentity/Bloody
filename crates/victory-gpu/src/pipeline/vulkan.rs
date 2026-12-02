@@ -224,13 +224,26 @@ pub(crate) fn sets_command() -> Option<Command> {
 pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
     let bound = BOUND.get()?.as_ref()?;
     let layout = LAYOUT.get()?.as_ref()?;
-    Some(Command::BindDescriptorSets {
-        point: victory_vulkan::stream::handles::graphics(),
-        layout: layout.handle(),
-        first_set: bound.first_set(),
-        sets: bound.all().to_vec(),
-        dynamic_offsets: vec![offset],
-    })
+    if bound.uses_push_descriptor() {
+        Some(Command::PushDescriptorBuffer {
+            point: victory_vulkan::stream::handles::graphics(),
+            layout: layout.handle(),
+            set: victory_vulkan::pipeline::PARAMETERS_SET,
+            binding: victory_vulkan::pipeline::PARAMETERS_BINDING,
+            buffer: bound.parameters_buffer(),
+            offset: u64::from(offset),
+            range: victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES,
+            sampled_set: bound.sampled_set(),
+        })
+    } else {
+        Some(Command::BindDescriptorSets {
+            point: victory_vulkan::stream::handles::graphics(),
+            layout: layout.handle(),
+            first_set: bound.first_set(),
+            sets: bound.all().to_vec(),
+            dynamic_offsets: vec![offset],
+        })
+    }
 }
 
 /// The sets every pipeline binds, made on first use against `layout`.
