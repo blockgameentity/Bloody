@@ -187,6 +187,22 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         }
     };
 
+    // Whether a validation layer is in force, said out loud.
+    //
+    // The layer changes the run more than it is credited for: a run under
+    // `VK_LAYER_KHRONOS_validation` stalls at frame 170 where the same build
+    // without it presents every frame the clock allows. So "no stall" means
+    // nothing unless the report says which of the two it was, and the only
+    // place that can say it is here, where the instance exists.
+    let validation = layer_in_force();
+    if validation {
+        tracing::warn!(
+            "a validation layer is enabled: this run is slower and stops where a plain one does not"
+        );
+    } else {
+        tracing::info!("no validation layer: this run cannot see a VUID, and cannot reproduce one");
+    }
+
     let (logical, queue, extensions) = match open(&instance, &chosen) {
         Ok(opened) => opened,
         Err(e) => {
@@ -203,6 +219,22 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         queue_family: chosen.family,
         queue,
     }))
+}
+
+/// Whether the environment asked the loader for a validation layer.
+///
+/// The layer is not enabled by any call of ours -- `vkCreateInstance` names
+/// none -- so it can only arrive through the loader's own variables, which is
+/// exactly what a `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` prefix sets.
+fn layer_in_force() -> bool {
+    const ASKED: [&str; 3] = [
+        "VK_INSTANCE_LAYERS",
+        "VK_LOADER_LAYERS_ENABLE",
+        "VK_LOADER_LAYERS_FORCE_ENABLE",
+    ];
+    ASKED.iter().any(|name| {
+        std::env::var(name).is_ok_and(|v| v.to_uppercase().contains("VALIDATION"))
+    })
 }
 
 /// Closes an instance no device was created from.
