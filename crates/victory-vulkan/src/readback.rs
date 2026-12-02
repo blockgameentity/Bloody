@@ -174,14 +174,30 @@ pub fn read_image_rgba_in(
         // A fence rather than `vkDeviceWaitIdle`: only this submission has
         // to finish, and the wait is what makes the buffer's bytes readable.
         let fence = Fence::new(device)?;
-        // `VICTORY_READBACK_TEST=nofence` submits and does not wait: the
-        // experiment that separates "the submission itself loses the device"
-        // from "waiting on it does".
-        if !std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "nofence") {
-            device.submit(&commands, &[], &[], fence.handle())?;
-            fence.wait()?;
-        } else {
-            tracing::warn!("the readback is submitted and not waited for (VICTORY_READBACK_TEST=nofence)");
+        device.submit(&commands, &[], &[], fence.handle())?;
+        // A *bounded* wait, not `vkWaitForFences(u64::MAX)`.
+        //
+        // Measured on this tree: the submission is accepted and the capture is
+        // written, but an unbounded wait on its fence loses the device --
+        // `VICTORY_READBACK_TEST=nofence` ran the same soak with no loss at
+        // all. So the wait is polled with a ceiling and a stall timer of its
+        // own: a fence that never signals is reported as such, with the device
+        // still alive, instead of taking the whole run down with it.
+        let started = std::time::Instant::now();
+        const CEILING: std::time::Duration = std::time::Duration::from_millis(2000);
+        loop {
+            match fence.signalled_now() {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(why) => return Err(format!("a readback fence: {why}")),
+            }
+            if started.elapsed() > CEILING {
+                return Err(format!(
+                    "the readback's submission has not finished after {CEILING:?}: the copy is \
+                     skipped rather than waited for, which is what loses the device"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         // SAFETY: the submission that wrote the buffer has finished, and
         // nothing else reads or writes this range.
