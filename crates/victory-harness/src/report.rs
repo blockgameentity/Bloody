@@ -81,6 +81,8 @@ pub struct Report {
     pub waiting_in: String,
     pub waiting_threads: Vec<String>,
     pub stall_stacks: Vec<String>,
+    /// `--stacks-at`: the dumps and which title threads did not move.
+    pub stacks_at: Vec<String>,
     pub stopped: Option<&'static str>,
     pub passed_early: bool,
     pub rss_start: u64,
@@ -118,6 +120,7 @@ impl Report {
             waiting_in: String::new(),
             waiting_threads: Vec::new(),
             stall_stacks: Vec::new(),
+            stacks_at: Vec::new(),
             stopped: None,
             passed_early: false,
             rss_start: 0,
@@ -256,6 +259,9 @@ impl Report {
                     lines.push(format!("  {}", strip_ansi(s)));
                 }
             }
+        }
+        if !self.stacks_at.is_empty() {
+            lines.extend(self.stacks_at.iter().map(|s| strip_ansi(s)));
         }
         if let Some(reason) = self.stopped {
             lines.push(format!("stopped       {reason}"));

@@ -117,6 +117,10 @@ pub struct Options {
     /// A previous `report.json` to compare against (`--diff`), printed as the
     /// numbers that moved.
     pub diff: Option<String>,
+    /// When to dump every thread's stack mid-run (`--stacks-at 25,30`), from the
+    /// start: two or more say which threads did not move between them, which is
+    /// what a title that runs but never advances is stuck on.
+    pub stacks_at: Vec<Duration>,
 }
 
 impl Options {
@@ -173,6 +177,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         fail_on_vuid: false,
         min_frames: None,
         diff: None,
+        stacks_at: Vec::new(),
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -245,6 +250,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 })?);
             }
             "--diff" => options.diff = Some(value("--diff")?),
+            "--stacks-at" => {
+                for part in value("--stacks-at")?.split(',').filter(|p| !p.trim().is_empty()) {
+                    options.stacks_at.push(duration_of("--stacks-at", part.trim())?);
+                }
+                options.stacks_at.sort();
+            }
             "--skip-movie" | "--skip-bink" => options.skip_movie = Some(value("--skip-movie")?),
             "--no-skip-movie" | "--no-skip-bink" => options.skip_movie = None,
             "--speed" => {

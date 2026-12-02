@@ -19,6 +19,7 @@ mod report_diff;
 mod screenshot;
 mod soak;
 mod soak_run;
+mod stacks_at;
 mod stall_fmt;
 mod vram;
 

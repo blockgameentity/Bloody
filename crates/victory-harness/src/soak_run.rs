@@ -165,6 +165,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     let mut waiting_in = String::new();
     let mut waiting_threads: Vec<String> = Vec::new();
     let mut stall_stacks: Vec<String> = Vec::new();
+    let mut snapshots: Vec<crate::stacks_at::Snapshot> = Vec::new();
     let mut stopped = None;
     let mut passed_early = false;
     let mut empty_since: Option<Instant> = None;
@@ -234,6 +235,11 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
             }
         } else {
             empty_since = None;
+        }
+        if let Some(&at) = options.stacks_at.get(snapshots.len())
+            && began.elapsed() >= at
+        {
+            snapshots.push(crate::stacks_at::take(child.id(), began.elapsed(), &tail));
         }
         if began.elapsed() > options.for_duration {
             end(&mut child);
@@ -361,6 +367,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         waiting_in,
         waiting_threads,
         stall_stacks,
+        stacks_at: crate::stacks_at::report(&options.command, &snapshots),
         rss_start,
         rss_end,
         rss_peak,
