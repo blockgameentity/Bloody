@@ -62,7 +62,13 @@ fn title_frame() -> String {
     let words = unsafe { std::slice::from_raw_parts(here as *const usize, 512) };
     for word in words {
         let found = victory_loader::linux::seh::locate(*word);
-        if found.starts_with("game_scarlett") {
+        // A `.pdata` function, and not merely an address inside the image:
+        // the first version accepted any word the image owned and answered
+        // `+0x71bfd00` and `+0x9c3be30`, which `victory inspect` then said
+        // were `.data`, unbacked in the file -- pointers in a stack structure,
+        // not return addresses. `locate` prints the function only when the
+        // exception directory bounds the address, so that phrase is the test.
+        if found.starts_with("game_scarlett") && found.contains("(function ") {
             return found;
         }
     }
