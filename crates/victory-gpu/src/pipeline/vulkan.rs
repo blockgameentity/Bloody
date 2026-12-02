@@ -43,6 +43,16 @@ static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
 /// leaving a pipeline that never appeared to be guessed at.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Pipelines asked for before any pass existed: not failures, but not
+/// pipelines either. A report distinguishes the two.
+static WITHOUT_FORMATS: AtomicU64 = AtomicU64::new(0);
+
+/// How many binds arrived before a pass existed, so a report can say the
+/// difference between "refused" and "not yet".
+pub(crate) fn waiting() -> u64 {
+    WITHOUT_FORMATS.load(Ordering::Relaxed)
+}
+
 /// `(made, refused)`.
 pub(crate) fn counts() -> (u64, u64) {
     (
@@ -92,11 +102,22 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     // A title that binds before it has set any target has no pass to build
     // for, and a pipeline built against a guess is worse than none: the draw
     // is refused by name here rather than by the driver later.
+    // No target formats yet: refused for now, and made for real when a pass
+    // opens.
+    //
+    // The title binds its pipelines before its first `OMSetRenderTargets`, so
+    // at that moment there is no pass to build for -- and a pipeline built for
+    // the window's format instead is `vkCmdDraw-None-08600`, which is what the
+    // first version did. The answer is neither: refuse *now* and let the next
+    // bind that arrives after a pass opens build it, which is what `MADE`'s
+    // "refused" entry has to stop being.
     let Some((color, depth)) = crate::target::formats() else {
-        refused(
-            shaders,
-            "no target formats yet: a pipeline cannot be built for a pass that does not exist",
-        );
+        // Not remembered as a refusal: this one is expected, and the same
+        // pipeline is made on the next bind once a pass exists.
+        if std::env::var_os("VICTORY_PIPELINE_WAIT").is_some() {
+            tracing::info!(shaders = ?shaders, "a pipeline waits for its first pass");
+        }
+        WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
     let key = key(shaders, &color, depth);
