@@ -127,6 +127,25 @@ impl<'a> Emitter<'a> {
         // by `VICTORY_FRAGMENT_TEST`, so this one is about the value on the
         // wire between the stages.
         let vertex_test = std::env::var("VICTORY_VERTEX_TEST").unwrap_or_default();
+        // `VICTORY_VERTEX_TEST=gate`: block[0] != 0 as a colour, so the fetch's
+        // own gate is the measurement rather than a reading of the registers it
+        // would fill.
+        if vertex_test == "gate"
+            && self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+        {
+            if let Some(word) = self.block_word(b, 0) {
+                let u64_ = b.int(64, false);
+                let zero64 = b.constant_u64(0);
+                let open = b.inotequal(self.types.bool_, word, zero64);
+                let one = b.constant_f32(1.0);
+                let none = b.constant_f32(0.0);
+                let v = b.select(self.types.f32_, open, one, none);
+                let vec = b.composite_construct(self.types.f32_4, &[v, v, v, one]);
+                b.store(row.variable.id, vec);
+                return Ok(());
+            }
+        }
         // `VICTORY_VERTEX_TEST=regs`: the parameter export's four values, each
         // `min(|v|, 1)` -- so a register the program never filled reads black and
         // one it did reads something. Types are never crossed: the value is read
