@@ -315,12 +315,7 @@ impl<'a> Emitter<'a> {
         match operand {
             victory_shader::gfx10::Operand::Literal(value) => b.constant_i32(value as i32),
             victory_shader::gfx10::Operand::Const(code) => {
-                let value = match code {
-                    128..=192 => i32::from(code - 128),
-                    193..=208 => -i32::from(code - 192),
-                    _ => 0,
-                };
-                b.constant_i32(value)
+                b.constant_i32(super::vector::const_value(code))
             }
             other => {
                 let reg = super::vector::register_of(other);

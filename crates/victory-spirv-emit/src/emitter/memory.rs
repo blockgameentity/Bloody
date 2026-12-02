@@ -71,15 +71,8 @@ impl<'a> Emitter<'a> {
         };
         let n = dwords(inst.name()).ok_or_else(|| unsupported(inst))?;
         let address = self.address(inst)?;
-        let base = self.base_pointer(b, address)?;
         let offset = self.byte_offset(b, address)?;
-        for k in 0..n {
-            let ptr = self.dword_pointer(b, base, offset, k);
-            let value = b.load_aligned(self.types.u32_, ptr, DWORD);
-            let bits = b.bitcast(self.types.i32_, value);
-            self.store_i32(b, Reg::S(code.wrapping_add(k)), bits);
-        }
-        Ok(())
+        self.guarded_load(b, address, offset, n, |k| Reg::S(code.wrapping_add(k)))
     }
 
     /// A global (FLAT/GLOBAL) load or store, each lane at its own address:
@@ -92,12 +85,6 @@ impl<'a> Emitter<'a> {
         let storing = name.starts_with("global_store_") || name.starts_with("flat_store_");
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let address = self.address(inst)?;
-        // What the access will read, once per shape: the root parameter whose
-        // device address is the base, and the byte offset from it. A base that
-        // is a descriptor slot rather than a resource reads the title's memory
-        // as if it were the buffer, and past the import it faults the GPU with
-        // no validation message at all -- so the numbers that say which is
-        // which are worth one line.
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -113,30 +100,26 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
-        let base = self.base_pointer(b, address)?;
         let offset = self.byte_offset(b, address)?;
-        for k in 0..n {
-            let ptr = self.dword_pointer(b, base, offset, k);
-            if storing {
-                let Some(Operand::Vector { reg, .. }) = *data else {
-                    return Err(unsupported(inst));
-                };
+        if storing {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err(unsupported(inst));
+            };
+            let mut vals = Vec::with_capacity(usize::from(n));
+            for k in 0..n {
                 let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
                 let Some(value) = value else {
                     return Err(unsupported(inst));
                 };
-                let bits = b.bitcast(self.types.u32_, value);
-                b.store_aligned(ptr, bits, DWORD);
-            } else {
-                let Some(Operand::Vector { reg, .. }) = *dst else {
-                    return Err(unsupported(inst));
-                };
-                let value = b.load_aligned(self.types.u32_, ptr, DWORD);
-                let bits = b.bitcast(self.types.i32_, value);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
+                vals.push(b.bitcast(self.types.u32_, value));
             }
+            self.guarded_store(b, address, offset, &vals)
+        } else {
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err(unsupported(inst));
+            };
+            self.guarded_load(b, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
-        Ok(())
     }
 
     /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.
@@ -183,16 +166,10 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
-        let base = self.base_pointer(b, address)?;
         let mut offset = self.byte_offset(b, address)?;
         // A MUBUF's byte offset is the descriptor's *plus* the instruction's
         // own: its constant `offset` always, and the VGPR it names when
-        // `offen`/`idxen` is set. Dropping them made every vertex of a draw
-        // read the same dword -- measured on this title, the clip position's
-        // `buffer_load_dwordx4` was emitted with `offset=0x0 dynamic=false`
-        // while the program computed `v_mul_lo_u32` (vertex index × stride) into
-        // its address VGPR. A clip position that does not vary is a triangle of
-        // one point, and a pass that paints nothing.
+        // `offen`/`idxen` is set.
         if *constant != 0 {
             let add = b.constant_u32(u32::from(*constant));
             offset = b.iadd(self.types.u32_, offset, add);
@@ -207,28 +184,22 @@ impl<'a> Emitter<'a> {
             let bits = b.bitcast(self.types.u32_, value);
             offset = b.iadd(self.types.u32_, offset, bits);
         }
-        for k in 0..n {
-            let ptr = self.dword_pointer(b, base, offset, k);
-            if storing {
-                let Some(Operand::Vector { reg, .. }) = *data else {
-                    return Err(unsupported(inst));
-                };
+        let Some(Operand::Vector { reg, .. }) = *data else {
+            return Err(unsupported(inst));
+        };
+        if storing {
+            let mut vals = Vec::with_capacity(usize::from(n));
+            for k in 0..n {
                 let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
                 let Some(value) = value else {
                     return Err(unsupported(inst));
                 };
-                let bits = b.bitcast(self.types.u32_, value);
-                b.store_aligned(ptr, bits, DWORD);
-            } else {
-                let Some(Operand::Vector { reg, .. }) = *data else {
-                    return Err(unsupported(inst));
-                };
-                let value = b.load_aligned(self.types.u32_, ptr, DWORD);
-                let bits = b.bitcast(self.types.i32_, value);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
+                vals.push(b.bitcast(self.types.u32_, value));
             }
+            self.guarded_store(b, address, offset, &vals)
+        } else {
+            self.guarded_load(b, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
-        Ok(())
     }
 
 
@@ -374,20 +345,13 @@ impl<'a> Emitter<'a> {
     /// something. Pointing at the element made every access "OpAccessChain
     /// reached non-composite type while indexes still remain to be
     /// traversed".
-    fn base_pointer(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
-        // The base a dereference starts at, once per shape: a root parameter's
-        // device address plus a byte offset. A base that names a descriptor
-        // slot rather than the resource reads title memory as the buffer, and
-        // past the import it faults the GPU with no validation message -- the
-        // numbers that tell the two apart are worth one line each.
+    /// The 64-bit device address of `address`'s root parameter, before
+    /// converting to a physical pointer.
+    pub(crate) fn base_address(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
             let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            // A *dynamic* base is the interesting one: a vertex's clip position
-            // is `base + index * stride`, so a base with no dynamic term is the
-            // same address for every vertex and no triangle can come out of it.
-            // Both shapes are worth a line, but the dynamic ones first.
             let dynamic = address.dynamic.is_some();
             if (dynamic && at <= 16) || (!dynamic && at <= 4) {
                 tracing::warn!(
@@ -400,16 +364,13 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
-        let array = self.physical_array(b);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         if address.param == CODE {
             return Err(Error::Unsupported {
                 offset: 0,
                 what: "the program's own constant table",
             });
         }
-        let slot = self.parameter_value(b, address.param)?;
-        Ok(b.convert_u_to_ptr(ptr_ty, slot))
+        self.parameter_value(b, address.param)
     }
 
     /// The byte offset of `address` within its parameter, as a `u32`.
@@ -464,12 +425,12 @@ impl<'a> Emitter<'a> {
     /// laid out once in `Emitter::declare`, because the physical storage
     /// class requires an `ArrayStride` and decorating a cached type twice is
     /// "decorated with ArrayStride multiple times".
-    fn physical_array(&self, _b: &mut Builder) -> Id {
+    pub(crate) fn physical_array(&self, _b: &mut Builder) -> Id {
         self.types.u32_array
     }
 
     /// The pointer to dword `k` of the buffer `base` at `offset`.
-    fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
+    pub(crate) fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
         let at = if k == 0 {
             offset

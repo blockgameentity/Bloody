@@ -495,11 +495,22 @@ pub(crate) fn register_of(operand: Operand) -> Reg {
     }
 }
 
-/// An inline-constant operand's value.
-fn const_value(code: u8) -> i32 {
+/// An inline-constant operand's 32-bit value (integers 0..=64, -1..=-16,
+/// and the GFX10 inline float constants 0.5, -0.5, 1.0, -1.0, 2.0, -2.0,
+/// 4.0, -4.0, 1/(2*pi)).
+pub(crate) fn const_value(code: u8) -> i32 {
     match code {
         128..=192 => i32::from(code - 128),
         193..=208 => -i32::from(code - 192),
+        240 => 0.5f32.to_bits() as i32,
+        241 => (-0.5f32).to_bits() as i32,
+        242 => 1.0f32.to_bits() as i32,
+        243 => (-1.0f32).to_bits() as i32,
+        244 => 2.0f32.to_bits() as i32,
+        245 => (-2.0f32).to_bits() as i32,
+        246 => 4.0f32.to_bits() as i32,
+        247 => (-4.0f32).to_bits() as i32,
+        248 => 0x3E22_F983_u32 as i32,
         _ => 0,
     }
 }

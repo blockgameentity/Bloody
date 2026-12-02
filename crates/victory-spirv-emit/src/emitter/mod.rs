@@ -28,6 +28,7 @@ mod interp;
 mod lanes;
 mod machine;
 mod memory;
+mod memory_guard;
 mod registers;
 mod scalar;
 pub(crate) mod structure;
