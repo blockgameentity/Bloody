@@ -108,6 +108,10 @@ impl List {
 /// created at boot and lives as long as the queue does; the ring inside it
 /// holds the command buffers a frame's lists record into, and the timeline is
 /// the fence value.
+/// How long one sample of a timeline wait runs before the counter is looked
+/// at again.
+const SAMPLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct Recorder {
     /// Declared before `ring` on purpose: fields drop in declaration order,
     /// and the ring owns the `Device`. A timeline dropped after it would
@@ -203,6 +207,15 @@ impl Recorder {
         self.timeline.value()
     }
     /// Blocks until the GPU reaches `value`: `SetEventOnCompletion`'s wait.
+    ///
+    /// The wait is sampled rather than handed to `vkWaitSemaphores` in one
+    /// unbounded call, because this is the wait that holds the queue: a slot
+    /// is only recorded into again once its last submission has been reached,
+    /// and that happens with `record::shared()`'s lock held. A wait that never
+    /// returns is therefore every drawing thread blocked behind one value, and
+    /// a report that says only "stalled" cannot tell a value the GPU is still
+    /// working towards from one it will never reach. The counter is printed
+    /// while the wait runs, and it is the answer either way.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         // `next` is the last value *issued*, not the last one reached: it is
         // not evidence that the work has run, and answering from it would make
@@ -211,7 +224,31 @@ impl Recorder {
         if self.lost {
             return Ok(());
         }
-        self.timeline.wait(value)
+        let started = std::time::Instant::now();
+        loop {
+            let wait = self.timeline.wait_up_to(value, SAMPLE);
+            let reached = match wait {
+                Ok(reached) => reached,
+                Err(e) => return Err(e),
+            };
+            if reached {
+                let waited = started.elapsed();
+                if waited > SAMPLE {
+                    tracing::warn!(
+                        wanted = value,
+                        after_ms = waited.as_millis() as u64,
+                        "the queue reached the value it was waiting for"
+                    );
+                }
+                return Ok(());
+            }
+            tracing::warn!(
+                wanted = value,
+                at = self.timeline.value().unwrap_or(u64::MAX),
+                waited_ms = started.elapsed().as_millis() as u64,
+                "still waiting for a timeline value (the queue is held across this wait)"
+            );
+        }
     }
 
 

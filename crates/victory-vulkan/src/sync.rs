@@ -165,6 +165,28 @@ impl Timeline {
             .map_err(|e| format!("vkWaitSemaphores: {e}"))
     }
 
+    /// Blocks until the timeline reaches `value`, or `timeout` passes.
+    ///
+    /// `false` is a wait that ran out of time, not a device that is gone: a
+    /// long wait sampled this way reports whether the counter is moving at
+    /// all, which is the whole difference between "the GPU is slow" and "the
+    /// GPU will never reach this value".
+    pub fn wait_up_to(&self, value: u64, timeout: std::time::Duration) -> Result<bool, String> {
+        if self.value()? >= value {
+            return Ok(true);
+        }
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&self.semaphore))
+            .values(std::slice::from_ref(&value));
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the wait info borrows two locals that outlive the call.
+        match unsafe { self.device.wait_semaphores(&info, nanos) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(format!("vkWaitSemaphores: {e}")),
+        }
+    }
+
     /// Signals the next value on the device's own queue, with nothing
     /// submitted.
     ///
