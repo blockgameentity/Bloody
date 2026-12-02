@@ -169,11 +169,26 @@ impl<'a> Emitter<'a> {
             let add = b.constant_u32(u32::from(*constant));
             offset = b.iadd(self.types.u32_, offset, add);
         }
-        if *offen || *idxen {
+        if *idxen {
             let Operand::Vector { reg, .. } = *addr else {
                 return Err(unsupported(inst));
             };
             let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
+                return Err(unsupported(inst));
+            };
+            let idx = b.bitcast(self.types.u32_, value);
+            // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, not a
+            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`).
+            let stride = b.constant_u32(u32::from(n) * DWORD);
+            let scaled = b.imul(self.types.u32_, idx, stride);
+            offset = b.iadd(self.types.u32_, offset, scaled);
+        }
+        if *offen {
+            let Operand::Vector { reg, .. } = *addr else {
+                return Err(unsupported(inst));
+            };
+            let off_reg = if *idxen { reg.wrapping_add(1) } else { reg };
+            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(off_reg))) else {
                 return Err(unsupported(inst));
             };
             let bits = b.bitcast(self.types.u32_, value);

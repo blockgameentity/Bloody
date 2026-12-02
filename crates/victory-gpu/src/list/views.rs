@@ -156,12 +156,19 @@ pub(crate) extern "win64" fn vertex_buffers(
                 }
             }
         }
-        // What the title's vertex bytes actually hold, once: a position that
-        // is zeros, NaN or noise says the fault is upstream of the shader.
+        // What the title's vertex bytes actually hold, once per distinct stride.
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
+            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let first_for_stride = {
+                let mut seen = SEEN.lock();
+                if seen.contains(&view.stride) {
+                    false
+                } else {
+                    seen.push(view.stride);
+                    true
+                }
+            };
+            if first_for_stride {
                 // SAFETY: the view names `size` bytes of title memory, which
                 // outlives the read; 64 is well inside a vertex buffer.
                 let words: Vec<u32> = if view.address != 0 {
