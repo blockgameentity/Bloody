@@ -626,8 +626,9 @@ fn make(
         }
     }
     let width = |n: usize| match n {
-        // A 1-dword attribute in a packed vertex is `R8G8B8A8_UNORM` (color/factor).
-        1 => victory_vulkan::stream::handles::format(37),  // R8G8B8A8_UNORM
+        // A 1-dword attribute in a packed D3D/Scaleform vertex is `B8G8R8A8_UNORM`
+        // (D3DCOLOR): byte 0 is `.z` (blue / Scaleform batch index), byte 3 is `.w` (alpha).
+        1 => victory_vulkan::stream::handles::format(44),  // B8G8R8A8_UNORM
         2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
         3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
@@ -700,6 +701,15 @@ fn make(
                 // fragment inside the clip volume passes against a far-plane
                 // clear.
                 depth.map(|_| victory_vulkan::translate::compare(0).unwrap_or_default())
+            },
+            blend: if stride == 16 {
+                Some(victory_vulkan::pipeline::Blend {
+                    src: victory_vulkan::translate::blend_factor(5).unwrap(),
+                    dst: victory_vulkan::translate::blend_factor(6).unwrap(),
+                    op: victory_vulkan::translate::blend_op(1).unwrap(),
+                })
+            } else {
+                None
             },
             ..Default::default()
         },
