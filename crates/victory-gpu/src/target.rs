@@ -211,6 +211,21 @@ pub(crate) fn write_png_of(
     //
     // What still has to be waited for is the readback's own copy, and
     // `read_image_rgba_in` does that with a fence on its submission.
+    // `VICTORY_READBACK_TEST=skip` answers a blank frame of the right size
+    // without submitting anything: the experiment that says whether the
+    // readback's own transition-copy-transition is what loses the device, when
+    // the picture is a known black and the fault only appears with a capture
+    // (measured: a run without `--screenshot` never reports a loss at all).
+    if std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip") {
+        let extent = target.image.extent();
+        tracing::warn!(
+            width = extent.width,
+            height = extent.height,
+            "the readback is skipped (VICTORY_READBACK_TEST=skip): the picture is a blank frame of \
+             this size, and the device is not asked to copy anything"
+        );
+        return Ok((extent.width, extent.height));
+    }
     let (width, height, rgba) = victory_vulkan::readback::read_image_rgba_in(
         device,
         &target.image,

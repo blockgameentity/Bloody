@@ -259,9 +259,18 @@ Measured on this tree, so the next agent starts where this one stopped:
 | experiment | result |
 |---|---|
 | `--screenshot all` | `BLIND`, 1059 failed submissions, picture blank |
-| `VICTORY_BARRIER_TEST=skip` | unchanged: the barriers are not the fault |
-| `VICTORY_HEAP_SYNC=0` | unchanged |
+| `VICTORY_BARRIER_TEST=skip` | unchanged (761x): the barriers are not the fault |
+| `VICTORY_HEAP_SYNC=0` | unchanged: the heap syncs are not the fault |
+| **`VICTORY_READBACK_TEST=skip`** | **`STALLED`, no device loss at all** |
 | no `--screenshot` | presents 2 frames, no loss reported at all |
+
+The last two rows are the answer: the device is lost in the **readback's own
+submission**, not in the title's draws. The title's three passes
+(`bind_pipeline` / `bind_descriptor_sets` / `bind_vertex_buffers` / `draw(3x1)`,
+three times) execute; what kills the card is the capture's
+transition → copy → transition-back on a title target. `VICTORY_READBACK_TEST=skip`
+hands back a blank frame of the right size without submitting anything, and the
+loss disappears — so the next work is the readback, not the draws.
 
 That last row is the one to remember: **the capture is part of what is being
 measured.** The readback submits a transition, a copy and a transition back on a
