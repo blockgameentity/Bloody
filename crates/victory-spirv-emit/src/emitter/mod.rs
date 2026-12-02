@@ -313,6 +313,7 @@ impl<'a> Emitter<'a> {
         // uninitialised register, which is a zero clip position and no
         // rasterised fragment.
         if self.stage() == Stage::Vertex {
+            self.dump_position_program();
             self.load_attributes(b);
         }
         // Every block's id is needed before any body is written (a branch
@@ -402,6 +403,42 @@ impl<'a> Emitter<'a> {
         // is unreachable but keeps a module valid when a block's exit was a
         // branch into a label that no block owns.
         b.end_function(function);
+    }
+
+    /// Dumps every instruction that reads or writes registers `v0..v7`, for
+    /// the first vertex program of a run.
+    ///
+    /// A vertex shader's clip position comes out of `v0..v7`, and a black frame
+    /// with a sound pipeline can only be that arithmetic. The IR has each
+    /// instruction's name, registers, writes and machine offset, so this is a
+    /// read of what the title's own code does between the fetch and `exp pos`
+    /// rather than a guess at it.
+    fn dump_position_program(&self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if self.stage() != Stage::Vertex || SAID.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        for (at, block) in self.ir.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                let touches = |reg: &victory_shader::ir::Reg| match reg {
+                    victory_shader::ir::Reg::V(n) => *n < 8,
+                    _ => false,
+                };
+                let writes = inst.writes.iter().any(|(reg, _)| touches(reg));
+                let reads = inst.reads.iter().any(|(reg, _)| touches(reg));
+                if writes || reads {
+                    tracing::info!(
+                        block = at,
+                        at = format_args!("{:#x}", inst.machine.offset),
+                        name = inst.name(),
+                        writes = ?inst.writes.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+                        reads = ?inst.reads.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+                        "position program"
+                    );
+                }
+            }
+        }
     }
 
     /// Loads every fetched vertex attribute into the register the IR gave it.
