@@ -30,6 +30,7 @@ pub mod heap;
 pub mod image;
 pub mod instance;
 pub mod loader;
+pub mod mirror;
 pub mod pipeline;
 pub mod present;
 pub mod png;
