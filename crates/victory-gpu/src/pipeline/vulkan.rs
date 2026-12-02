@@ -438,11 +438,28 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     // and one, which Vulkan supplies for an unspecified component -- so a
     // location that only has two dwords of its own is not read out of the next
     // vertex.
+    // A vertex's dwords go to the locations in declaration order, but the
+    // *first* one is a clip position and takes four: the title's vertex
+    // `(-1, 1, 0, ffffffff, 0, 0)` is `x, y, z` then a packed word, and a
+    // position read as two components has `z = 0` and `w = 0` -- a point at
+    // infinity, discarded, and a black frame with no validation error to say
+    // why. The rest share what is left, in whole dwords, capped at four.
     let count = attributes.len().max(1);
     let floats = (stride / 4) as usize;
     let mut sizes: Vec<usize> = Vec::with_capacity(count);
-    let mut left = floats.max(count);
-    for at in 0..count {
+    // Three components, not four: Vulkan fills a missing component with zero
+    // and a missing *fourth* with one, so `R32G32B32` gives a shader `(x, y, z,
+    // 1)` -- the clip position this title's vertex is. Reading four dwords would
+    // take the packed word that follows the position as `w`, and `0xffffffff` as
+    // a float is a NaN: a vertex that discards itself.
+    let first = if count > 1 {
+        floats.saturating_sub(count - 1).min(3).max(1)
+    } else {
+        floats.clamp(1, 4)
+    };
+    sizes.push(first);
+    let mut left = floats.saturating_sub(first).max(count - 1);
+    for at in 1..count {
         let remaining = count - at;
         let take = (left / remaining).clamp(1, 4);
         sizes.push(take);
