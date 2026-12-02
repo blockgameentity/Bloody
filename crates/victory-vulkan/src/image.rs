@@ -119,6 +119,24 @@ fn clamp_mips(mips: u32, extent: u32) -> u32 {
     mips.clamp(1, levels)
 }
 
+/// Whether `format` supports Vulkan 1.4 `HOST_TRANSFER` on optimal-tiling
+/// images on this adapter.
+fn supports_host_transfer(device: &Device, format: vk::Format) -> bool {
+    let mut props3 = vk::FormatProperties3::default();
+    let mut props2 = vk::FormatProperties2::default();
+    props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
+    // SAFETY: `device.physical()` belongs to `device.instance()` and both
+    // output structs live for the duration of the call.
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_format_properties2(device.physical(), format, &mut props2);
+    }
+    props3
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER)
+}
+
 /// What a sampled texture is used for, and what an upload needs.
 pub fn default_usage() -> vk::ImageUsageFlags {
     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
@@ -139,8 +157,11 @@ impl Image {
     /// by the requirement bits rather than by a guess: a depth target and a
     /// sampled colour texture ask for different things, and the driver is
     /// the authority on which index has them.
-    pub fn new(device: &Device, description: Description) -> Result<Image, String> {
+    pub fn new(device: &Device, mut description: Description) -> Result<Image, String> {
         description.validate()?;
+        if device.extensions.host_image_copy && supports_host_transfer(device, description.format) {
+            description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
+        }
         let info = description.create_info();
         // SAFETY: the create info borrows nothing that does not outlive the
         // call, and the device is live.

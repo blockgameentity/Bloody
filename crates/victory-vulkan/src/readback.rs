@@ -100,7 +100,95 @@ pub fn read_image_rgba_in(
     let size = byte_size(image.format(), width, height)
         .ok_or_else(|| format!("{:?} has no known byte size", image.format()))?;
 
-    // The staging memory is a heap of its own and is destroyed before this
+    let copied = if device.extensions.host_image_copy
+        && image
+            .description()
+            .usage
+            .contains(vk::ImageUsageFlags::HOST_TRANSFER)
+    {
+        host_readback(device, image, current, size as usize)?
+    } else {
+        staged_readback(device, image, current, width, height, size)?
+    };
+    let mut rgba = if floats { float_rgba(format, &copied) } else { copied };
+    if swizzle {
+        for texel in rgba.chunks_exact_mut(4) {
+            texel.swap(0, 2);
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Vulkan 1.4 `hostImageCopy` readback: waits for the queue, transitions the
+/// image to `GENERAL` on the host if needed, and copies directly into CPU
+/// memory with no staging heap or readback command submission.
+fn host_readback(
+    device: &Device,
+    image: &Image,
+    current: vk::ImageLayout,
+    size: usize,
+) -> Result<Vec<u8>, String> {
+    // Wait for prior GPU writes on the queue before the host reads the image.
+    // SAFETY: `device.queue()` belongs to `device.device()`.
+    unsafe { device.device().queue_wait_idle(device.queue()) }
+        .map_err(|e| format!("vkQueueWaitIdle before host readback: {e}"))?;
+    if current != vk::ImageLayout::GENERAL {
+        let transition = [vk::HostImageLayoutTransitionInfo::default()
+            .image(image.handle())
+            .old_layout(current)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .subresource_range(image.whole())];
+        // SAFETY: `host_image_copy` is enabled, the image carries
+        // `HOST_TRANSFER`, and the queue is idle.
+        unsafe { device.device().transition_image_layout(&transition) }
+            .map_err(|e| format!("vkTransitionImageLayout (readback): {e}"))?;
+    }
+    let extent = image.extent();
+    let mut out = vec![0u8; size];
+    let region = [vk::ImageToMemoryCopy::default()
+        .host_pointer(out.as_mut_ptr().cast())
+        .memory_row_length(0)
+        .memory_image_height(0)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(image.aspects())
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+        .image_extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })];
+    let info = vk::CopyImageToMemoryInfo::default()
+        .src_image(image.handle())
+        .src_image_layout(vk::ImageLayout::GENERAL)
+        .regions(&region);
+    // SAFETY: `out` is sized for the tightly-packed image extent and outlives
+    // the synchronous host copy; the image is in `GENERAL` and idle.
+    unsafe { device.device().copy_image_to_memory(&info) }
+        .map_err(|e| format!("vkCopyImageToMemory: {e}"))?;
+    tracing::debug!(
+        width = extent.width,
+        height = extent.height,
+        bytes = size,
+        "read back image via Vulkan 1.4 hostImageCopy"
+    );
+    Ok(out)
+}
+
+/// Fallback readback via a temporary host-visible staging buffer and queue
+/// submission for devices without Vulkan 1.4 `hostImageCopy`.
+fn staged_readback(
+    device: &Device,
+    image: &Image,
+    current: vk::ImageLayout,
+    width: u32,
+    height: u32,
+    size: u64,
+) -> Result<Vec<u8>, String> {
     // function returns; `Heap` has no `Drop` that frees, which is why the
     // `destroy` below is not optional.
     // One heap alignment on top of the pixels: `Heap` starts its cursor one
@@ -209,14 +297,7 @@ pub fn read_image_rgba_in(
     // SAFETY: the device is the one the heap was allocated on, the GPU work
     // is finished (the fence above), and nothing else uses the memory.
     unsafe { staging.destroy(device.device()) };
-    let copied = result?;
-    let mut rgba = if floats { float_rgba(format, &copied) } else { copied };
-    if swizzle {
-        for texel in rgba.chunks_exact_mut(4) {
-            texel.swap(0, 2);
-        }
-    }
-    Ok((width, height, rgba))
+    result
 }
 
 /// The eight-bit RGBA a float image's bytes are, tone-mapped.

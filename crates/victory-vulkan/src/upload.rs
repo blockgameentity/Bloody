@@ -170,6 +170,11 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
             bytes.len()
         ));
     }
+    if device.extensions.host_image_copy
+        && description.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER)
+    {
+        return host_upload(device, image, &bytes[..needed as usize]);
+    }
     // SAFETY: the device is live, and the heap is freed before this function
     // returns, so it cannot outlive the device.
     let staging = unsafe { device.heap(Class::Upload, needed)? };
@@ -203,6 +208,54 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
     unsafe { device.device().device_wait_idle() }
         .map_err(|e| format!("vkDeviceWaitIdle after upload: {e}"))?;
     drop(staging);
+    Ok(())
+}
+
+/// Vulkan 1.4 `hostImageCopy` fast path: transitions the image on the host and
+/// copies directly from CPU memory without a staging buffer or queue submit.
+fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
+    let description = image.description();
+    let transition = [vk::HostImageLayoutTransitionInfo::default()
+        .image(image.handle())
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .subresource_range(image.whole())];
+    // SAFETY: `host_image_copy` is enabled on `device`, the image carries
+    // `HOST_TRANSFER`, and `transition` borrows for the call.
+    unsafe { device.device().transition_image_layout(&transition) }
+        .map_err(|e| format!("vkTransitionImageLayout (upload): {e}"))?;
+
+    let region = [vk::MemoryToImageCopy::default()
+        .host_pointer(bytes.as_ptr().cast())
+        .memory_row_length(0)
+        .memory_image_height(0)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(crate::format::aspect(description.format))
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+        .image_extent(vk::Extent3D {
+            width: description.width,
+            height: description.height,
+            depth: 1,
+        })];
+    let info = vk::CopyMemoryToImageInfo::default()
+        .dst_image(image.handle())
+        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .regions(&region);
+    // SAFETY: `bytes` covers the tightly-packed image extent and outlives the
+    // synchronous host copy; the image is in `SHADER_READ_ONLY_OPTIMAL`.
+    unsafe { device.device().copy_memory_to_image(&info) }
+        .map_err(|e| format!("vkCopyMemoryToImage: {e}"))?;
+    tracing::debug!(
+        width = description.width,
+        height = description.height,
+        bytes = bytes.len(),
+        "uploaded image via Vulkan 1.4 hostImageCopy"
+    );
     Ok(())
 }
 
