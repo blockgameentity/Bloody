@@ -1435,8 +1435,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         let shaders = crate::pipeline::shaders_of(pipeline);
         // A compute pipeline binds at the compute point, with its own root
         // arguments' sets, and leaves the graphics bind in force alone.
+        // `VICTORY_SKIP_PIPELINES`: a skipped pipeline binds as one that could
+        // not be made, so its draws and dispatches are dropped. The host
+        // path checks it in `draw.rs`; without this the switch did nothing
+        // on a Vulkan target, and a bisect with it measured nothing.
+        let skipped = crate::pipeline::is_skipped(pipeline);
         if crate::pipeline::compute::is_compute(&shaders) {
-            let command = crate::pipeline::compute::bind_command(&shaders);
+            let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             if let Some(mut list) = vulkan(this) {
                 match command {
                     Some(command) => {
@@ -1456,7 +1461,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             return;
         }
         crate::pipeline::vulkan::set_input_elements(crate::pipeline::input_elements_of(pipeline));
-        let command = crate::pipeline::vulkan::bind_command(&shaders);
+        let command = crate::pipeline::vulkan::bind_command(&shaders).filter(|_| !skipped);
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.
             crate::pipeline::vulkan::remember_bind(&crate::pipeline::shaders_of(pipeline), command.clone());
@@ -1935,16 +1940,52 @@ mod record_call {
         size: u64,
     ) {
         use victory_vulkan::stream::handles::buffer;
+        // The stream names Vulkan buffers, and `src`/`dst` are the title's
+        // host addresses: handed over as handles, the driver read them as
+        // buffer objects and the copy engine faulted on a made-up device
+        // address (Xid 31, CE0, FAULT_PDE) with no device loss reported, so
+        // the queue's timeline never moved again. Each side is resolved to the
+        // buffer it lies in, the way a vertex bind is, and a copy that one
+        // side cannot hold is left out rather than sent.
+        let (Some(from), Some(to)) = (
+            src.checked_add(src_offset).and_then(crate::resource::device_span),
+            dst.checked_add(dst_offset).and_then(crate::resource::device_span),
+        ) else {
+            refused_copy("a side is in no mirrored heap or importable range", src, dst, size);
+            return;
+        };
+        if from.2 < size || to.2 < size {
+            refused_copy("a side's buffer ends before the copy does", src, dst, size);
+            return;
+        }
         record(
             this,
             Command::CopyBuffer {
-                src: buffer(src),
-                src_offset,
-                dst: buffer(dst),
-                dst_offset,
+                src: buffer(from.0),
+                src_offset: from.1,
+                dst: buffer(to.0),
+                dst_offset: to.1,
                 size,
             },
         );
+    }
+
+    /// Says (the first 8, then at powers of two) that a `CopyBufferRegion`
+    /// was not sent to the GPU, and why.
+    fn refused_copy(why: &'static str, src: u64, dst: u64, size: u64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                refused = n,
+                src = format_args!("{src:#x}"),
+                dst = format_args!("{dst:#x}"),
+                size,
+                why,
+                "a buffer copy left out of the stream"
+            );
+        }
     }
 }
 

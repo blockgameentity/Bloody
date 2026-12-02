@@ -1461,6 +1461,20 @@ pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
         .or_else(|| imported_place(address))
 }
 
+/// [`device_place`] with the room left: the buffer a console address is in,
+/// the offset into it, and how many bytes the buffer still has from there.
+/// Title memory is imported on first use, as a vertex bind does. `None` when
+/// the address is in neither a mirrored heap nor an importable range.
+pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
+    if let Some((range, &(buffer, _))) = MIRRORS.lock().get_key_value(&address) {
+        return Some((buffer, address - range.start, range.end - address));
+    }
+    import_at(address)?;
+    let all = IMPORTS.lock();
+    let (range, &(buffer, _)) = all.get_key_value(&address)?;
+    Some((buffer, address - range.start, range.end - address))
+}
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
