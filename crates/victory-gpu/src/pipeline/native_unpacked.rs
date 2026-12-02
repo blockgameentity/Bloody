@@ -22,7 +22,7 @@
 //! count, then per entry u64 record offset, u64 start, u32 length (the start
 //! counted from the end of the table), then the bytes.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,13 +35,13 @@ const VERSION: u32 = 1;
 const HEAD: usize = 28;
 const ENTRY: usize = 8 + 8 + 4;
 /// How long unpacking has to be quiet before what it found is written.
-const QUIET: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_secs(5);
 
 struct Store {
     path: PathBuf,
     stamp: (u64, u64),
     /// The file as the run began, and where each container is in it.
-    kept: Option<(memmap2::Mmap, HashMap<u64, (usize, usize)>)>,
+    kept: Option<(memmap2::Mmap, FxHashMap<u64, (usize, usize)>)>,
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -118,7 +118,7 @@ fn writer(store: &'static Store) {
 }
 
 /// The file at `path`, mapped, if it was written for an archive of `stamp`.
-fn map(path: &Path, stamp: (u64, u64)) -> Option<(memmap2::Mmap, HashMap<u64, (usize, usize)>)> {
+fn map(path: &Path, stamp: (u64, u64)) -> Option<(memmap2::Mmap, FxHashMap<u64, (usize, usize)>)> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: a cache file of ours, replaced only by rename; a mapping keeps
     // the old inode alive, so a writer never changes the bytes under it.
@@ -128,7 +128,7 @@ fn map(path: &Path, stamp: (u64, u64)) -> Option<(memmap2::Mmap, HashMap<u64, (u
 }
 
 /// Where each container is in `bytes`, if it is a store for `stamp`.
-fn parse(bytes: &[u8], stamp: (u64, u64)) -> Option<HashMap<u64, (usize, usize)>> {
+fn parse(bytes: &[u8], stamp: (u64, u64)) -> Option<FxHashMap<u64, (usize, usize)>> {
     let u32_at = |o: usize| Some(u32::from_le_bytes(bytes.get(o..o + 4)?.try_into().ok()?));
     let u64_at = |o: usize| Some(u64::from_le_bytes(bytes.get(o..o + 8)?.try_into().ok()?));
     if bytes.get(..4)? != MAGIC || u32_at(4)? != VERSION || (u64_at(8)?, u64_at(16)?) != stamp {
@@ -136,7 +136,7 @@ fn parse(bytes: &[u8], stamp: (u64, u64)) -> Option<HashMap<u64, (usize, usize)>
     }
     let count = u32_at(24)? as usize;
     let body = HEAD + count.checked_mul(ENTRY)?;
-    let mut by = HashMap::with_capacity(count);
+    let mut by = FxHashMap::with_capacity_and_hasher(count, Default::default());
     for i in 0..count {
         let at = HEAD + i * ENTRY;
         let (offset, start, len) = (u64_at(at)?, u64_at(at + 8)? as usize, u32_at(at + 16)? as usize);

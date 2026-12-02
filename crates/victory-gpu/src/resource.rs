@@ -1231,6 +1231,11 @@ static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (
 static IMPORT_HELD: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<u64, victory_vulkan::mirror::Held>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Lock-free bounding box of all ranges currently in [`IMPORTS`]: lets the
+/// 65,536+ `XMemMapPhysicalPages` remaps at boot skip the mutex when outside.
+static IMPORT_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static IMPORT_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Forgets every import overlapping `start..end` (its pages are other pages
 /// now) and hands what it was made of to `crate::remap`, to be freed once the
 /// GPU is past it. The next view of those bytes imports them again. Answers
@@ -1239,9 +1244,17 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     if end <= start {
         return 0;
     }
+    if end <= IMPORT_MIN.load(std::sync::atomic::Ordering::Acquire)
+        || start >= IMPORT_MAX.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return 0;
+    }
     let ranges: Vec<std::ops::Range<u64>> = {
         let mut all = IMPORTS.lock();
         let ranges: Vec<_> = all.overlapping(&(start..end)).map(|(r, _)| r.clone()).collect();
+        if ranges.is_empty() {
+            return 0;
+        }
         for r in &ranges {
             all.remove(r.clone());
         }
@@ -1262,9 +1275,10 @@ fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
     if bytes == 0 {
         return;
     }
-    IMPORTS
-        .lock()
-        .insert(base..base.saturating_add(bytes), (buffer, device));
+    let end = base.saturating_add(bytes);
+    IMPORTS.lock().insert(base..end, (buffer, device));
+    IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
+    IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
 
 /// The base of the imported range `address` sits in, for its offset.

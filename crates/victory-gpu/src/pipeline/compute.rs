@@ -33,7 +33,7 @@ pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
 pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     let shader = shaders.iter().find(|s| s.stage == "compute")?;
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    made.entry(shader.hash.to_string())
+    made.entry(shader.hash().to_string())
         .or_insert_with(|| make(shaders, shader))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
@@ -50,13 +50,14 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     let recorder = queue.lock();
     let device = recorder.device();
     let layout = super::vulkan::layout_with_sets(device, shaders)?;
+    let hash = shader.hash();
     let (translation, _cached) =
-        match victory_shaders::fast_cache::translate_or_cached(&shader.hash, shader.container()) {
+        match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
             Ok(pair) => pair,
             Err(e) => {
                 super::vulkan::refused(
                     shaders,
-                    &format!("compute {} does not translate: {e}", shader.hash),
+                    &format!("compute {hash} does not translate: {e}"),
                 );
                 return None;
             }
@@ -64,20 +65,24 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("compute-{}.spv", shader.hash)), &translation.spirv);
+        let _ = std::fs::write(dir.join(format!("compute-{hash}.spv")), &translation.spirv);
     }
     let module = match device.shader_module(&translation.spirv) {
         Ok(module) => module,
         Err(e) => {
-            super::vulkan::refused(shaders, &format!("compute {} is not a module: {e}", shader.hash));
+            super::vulkan::refused(shaders, &format!("compute {hash} is not a module: {e}"));
             return None;
         }
     };
     let began = std::time::Instant::now();
     match Pipeline::compute(device, layout, &module, Default::default()) {
         Ok(pipeline) => {
+            crate::frame_dump::label_pipeline(
+                victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+                format!("compute:{hash}"),
+            );
             tracing::info!(
-                hash = %shader.hash,
+                hash = %hash,
                 ms = began.elapsed().as_secs_f64() * 1e3,
                 "a title compute pipeline is now a Vulkan pipeline"
             );
@@ -100,7 +105,7 @@ pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
     let dir = std::path::PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
     for shader in shaders {
-        let path = dir.join(format!("{}-{}.dxbc", shader.stage, shader.hash));
+        let path = dir.join(format!("{}-{}.dxbc", shader.stage, shader.hash()));
         let _ = std::fs::write(path, shader.container());
     }
 }

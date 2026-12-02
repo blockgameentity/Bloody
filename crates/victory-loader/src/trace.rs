@@ -22,6 +22,18 @@ pub struct TraceSite {
     pub name: &'static str,
     /// Where the export really is.
     pub target: usize,
+    /// Precomputed argument-preview strategy so `trace_enter` does no string matching.
+    pub preview: crate::trace_args::PreviewKind,
+}
+
+impl TraceSite {
+    pub fn new(name: &'static str, target: usize) -> Self {
+        Self {
+            name,
+            target,
+            preview: crate::trace_args::kind_of(name),
+        }
+    }
 }
 
 /// The calls made so far, as a fixed ring: written out at exit.
@@ -141,7 +153,7 @@ impl RetStack {
 }
 
 thread_local! {
-    static RET_STACK: std::cell::Cell<RetStack> = const { std::cell::Cell::new(RetStack::new()) };
+    static RET_STACK: std::cell::UnsafeCell<RetStack> = const { std::cell::UnsafeCell::new(RetStack::new()) };
 }
 
 /// Records one traced call and optionally returns the address of `victory_trace_ret`
@@ -165,15 +177,15 @@ pub extern "C" fn trace_enter(
     for (i, word) in [a, b, c, d].into_iter().enumerate() {
         ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
     }
-    crate::trace_args::capture(at, site.name, a, b, c, d);
+    crate::trace_args::capture(at, site.preview, a, b, c);
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     {
         let pushed = RET_STACK.with(|cell| {
-            let mut st = cell.get();
+            // SAFETY: thread-local, accessed only inside non-reentrant `trace_enter`/`trace_leave`.
+            let st = unsafe { &mut *cell.get() };
             if st.depth < st.entries.len() {
                 st.entries[st.depth] = (orig_ret, at);
                 st.depth += 1;
-                cell.set(st);
                 true
             } else {
                 false
@@ -190,13 +202,13 @@ pub extern "C" fn trace_enter(
 /// into the ring slot and returns the caller's original return address.
 pub extern "C" fn trace_leave(ret: u64) -> u64 {
     RET_STACK.with(|cell| {
-        let mut st = cell.get();
+        // SAFETY: thread-local, accessed only inside non-reentrant `trace_enter`/`trace_leave`.
+        let st = unsafe { &mut *cell.get() };
         if st.depth == 0 {
             return 0;
         }
         st.depth -= 1;
         let (orig_ret, at) = st.entries[st.depth];
-        cell.set(st);
         RETVALS[at].store(ret, std::sync::atomic::Ordering::Relaxed);
         HAS_RET[at].store(true, std::sync::atomic::Ordering::Relaxed);
         orig_ret

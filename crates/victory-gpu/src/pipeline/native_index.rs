@@ -18,7 +18,7 @@
 //! what it finds ([`save`]); a run loads that file, and builds the index itself
 //! on a thread of its own when there is none or the archive changed.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -38,14 +38,14 @@ pub enum Place {
 
 struct Index {
     map: memmap2::Mmap,
-    by_header: HashMap<[u8; HEADER], Place>,
+    by_header: FxHashMap<[u8; HEADER], Place>,
 }
 
 static ARCHIVE: Mutex<Option<(PathBuf, Option<PathBuf>)>> = Mutex::new(None);
 static INDEX: OnceLock<Option<Index>> = OnceLock::new();
 /// Containers unpacked so far, by record offset: a pipeline built twice
 /// inflates once, and the bytes live as long as the run (a few KiB each).
-static UNPACKED: Mutex<Option<HashMap<u64, &'static [u8]>>> = Mutex::new(None);
+static UNPACKED: Mutex<Option<FxHashMap<u64, &'static [u8]>>> = Mutex::new(None);
 
 /// Indexes the containers in `archive` (the title's `shaders.rpf`) on a thread
 /// of its own, from `saved` (the precompiler's file) when it is current.
@@ -90,7 +90,7 @@ fn open(path: &Path, saved: Option<&Path>) -> Option<Index> {
             (entries, "a scan of the archive")
         }
     };
-    let by_header: HashMap<_, _> = entries.into_iter().collect();
+    let by_header: FxHashMap<_, _> = entries.into_iter().collect();
     tracing::info!(
         archive = %path.display(),
         programs = by_header.len(),
@@ -170,12 +170,12 @@ pub(crate) fn container_for(code: &[u8]) -> Option<&'static [u8]> {
             if let Some(bytes) = super::native_unpacked::get(offset) {
                 return Some(bytes);
             }
-            if let Some(bytes) = UNPACKED.lock().get_or_insert_with(HashMap::new).get(&offset) {
+            if let Some(bytes) = UNPACKED.lock().get_or_insert_with(Default::default).get(&offset) {
                 return Some(bytes);
             }
             let record = victory_game::sgd5::record_at(&index.map, offset as usize)?;
             let bytes: &'static [u8] = Box::leak(record.unpack()?.into_boxed_slice());
-            UNPACKED.lock().get_or_insert_with(HashMap::new).insert(offset, bytes);
+            UNPACKED.lock().get_or_insert_with(Default::default).insert(offset, bytes);
             super::native_unpacked::note(offset, bytes);
             Some(bytes)
         }

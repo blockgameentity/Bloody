@@ -64,8 +64,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// Its name: the first 8 bytes of its XXH3-128 (`victory_core::hash`), in
     /// hex, as logged and as VICTORY_SKIP_PIPELINES and the workarounds name it.
-    pub(crate) hash: String,
-    container: Arc<[u8]>,
+    /// Computed lazily so archived containers that are never bound cost zero hashing.
+    hash: OnceLock<String>,
+    container: std::borrow::Cow<'static, [u8]>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -84,11 +85,18 @@ impl Shader {
     pub(crate) fn container(&self) -> &[u8] {
         &self.container
     }
+
+    /// The first 16 hex digits of this container's XXH3-128 hash.
+    pub(crate) fn hash(&self) -> &str {
+        self.hash
+            .get_or_init(|| victory_core::hash::hash(&self.container).to_hex()[..16].to_owned())
+            .as_str()
+    }
 }
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.stage, self.hash)
+        write!(f, "{} {}", self.stage, self.hash())
     }
 }
 
@@ -128,11 +136,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let container: Arc<[u8]> = Arc::from(bytes);
+            let hash = OnceLock::new();
+            let _ = hash.set(identity.to_hex()[..16].to_owned());
             Arc::new(Shader {
                 stage,
-                hash: identity.to_hex()[..16].to_owned(),
-                container,
+                hash,
+                container: std::borrow::Cow::Owned(bytes.to_vec()),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -148,20 +157,25 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// The shader for a container out of the title's shader archive. Those
 /// containers are `'static` and never change, so where they are names them:
-/// [`shader`]'s hash of the whole container is paid once per container
-/// instead of once per pipeline description (16k-32k of them at boot, ~0.5
-/// CPU-s of hashing on the title's threads in a perf profile).
+/// they are borrowed directly (zero copy, zero 186 MiB heap allocation) and
+/// hashed lazily only if the pipeline is actually bound.
 #[cfg(not(windows))]
 fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
     type Key = (usize, usize, &'static str);
-    static BY_ADDRESS: Mutex<Option<HashMap<Key, Arc<Shader>>>> = Mutex::new(None);
+    static BY_ADDRESS: Mutex<Option<rustc_hash::FxHashMap<Key, Arc<Shader>>>> = Mutex::new(None);
     let key = (bytes.as_ptr() as usize, bytes.len(), stage);
-    if let Some(found) = BY_ADDRESS.lock().as_ref().and_then(|m| m.get(&key)) {
-        return Arc::clone(found);
-    }
-    let made = shader(stage, bytes);
-    BY_ADDRESS.lock().get_or_insert_with(HashMap::new).insert(key, Arc::clone(&made));
-    made
+    let mut map = BY_ADDRESS.lock();
+    map.get_or_insert_with(Default::default)
+        .entry(key)
+        .or_insert_with(|| {
+            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(Shader {
+                stage,
+                hash: OnceLock::new(),
+                container: std::borrow::Cow::Borrowed(bytes),
+            })
+        })
+        .clone()
 }
 
 /// A translated shader and the console resources its code reads.
@@ -197,8 +211,8 @@ impl Shader {
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let stem = format!("{}.{}", self.hash(), self.stage);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.spv")), &t.host.spirv);
                     }
@@ -210,14 +224,14 @@ impl Shader {
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
-                        hash = %self.hash,
+                        hash = self.hash(),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
-                        hash = %self.hash,
+                        hash = self.hash(),
                         error = %e,
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
@@ -236,9 +250,11 @@ impl Shader {
     pub(crate) fn masked(&self) -> Arc<Shader> {
         self.masked_twin
             .get_or_init(|| {
+                let hash = OnceLock::new();
+                let _ = hash.set(format!("{}-mask", self.hash()));
                 Arc::new(Shader {
                     stage: self.stage,
-                    hash: format!("{}-mask", self.hash),
+                    hash,
                     container: self.container.clone(),
                     ambient: None,
                     translated: OnceLock::new(),
@@ -530,7 +546,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash(), "first bind");
     }
 }
 
@@ -652,8 +668,8 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     }
     p.shaders
         .iter()
-        .find(|shader| hashes.iter().any(|h| *h == *shader.hash))
-        .map(|shader| shader.hash.as_str())
+        .find(|shader| hashes.iter().any(|h| *h == shader.hash()))
+        .map(|shader| shader.hash())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -846,8 +862,7 @@ pub(crate) extern "win64" fn create_described(
     let read = &read;
     let blocks = description::blocks(words, read);
     description::dump(calls, desc as usize, &blocks, read);
-    let _elements = description::elements(words, read);
-    match description::container(words, read) {
+    match description::container(&blocks, read) {
         Some((stage, code)) => {
             let shaders = copy(stage, unsafe { &*std::ptr::from_ref(&code) })
                 .into_iter()
@@ -866,14 +881,14 @@ pub(crate) extern "win64" fn create_described(
             // header, out of the title's shader archive.
             #[cfg(not(windows))]
             {
-                let found = description::archived(&blocks, read);
+                let found = description::archived(&blocks);
                 if !found.is_empty() {
                     let shaders: Vec<Arc<Shader>> = found
                         .iter()
                         .filter(|(_, bytes)| !bytes.is_empty())
                         .map(|&(stage, bytes)| archived_shader(stage, bytes))
                         .collect();
-                    if std::env::var_os("VICTORY_DESCRIPTION_DUMP").is_some() {
+                    if description::dumping() {
                         tracing::info!(calls, shaders = ?shaders, "a dumped description's shaders");
                     }
                     if calls <= 8 || calls.is_power_of_two() {

@@ -160,9 +160,28 @@ pub fn load_prepared(prepared: &crate::PreparedImage, path: &Path) -> Result<Loa
     load_with(&prepared.bytes, prepared.info.clone(), path)
 }
 
+/// Maps a file read-only so large executables are not copied into a `Vec` first.
+pub fn map_file(path: &Path) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: read-only mapping of a title executable that nothing modifies while running.
+    unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))
+}
+
 /// [`load`] with the info given rather than parsed, which is what
 /// [`load_prepared`] needs.
 pub fn load_with(original: &[u8], info: ImageInfo, path: &Path) -> Result<LoadedImage> {
+    load_with_patches(original, info, path, &[])
+}
+
+/// Maps `original` directly into memory and applies `patches` (`(rva, expect, write)`)
+/// in-place before setting final section protections, avoiding the extra full-image
+/// copy and Windows-only PE header rewrites of [`crate::prepare`].
+pub fn load_with_patches(
+    original: &[u8],
+    info: ImageInfo,
+    path: &Path,
+    patches: &[(u32, Vec<u8>, Vec<u8>)],
+) -> Result<LoadedImage> {
     let size = (info.size_of_image as usize).next_multiple_of(page_size());
     let opt = layout::optional_header_offset(original).context("no optional header")?;
     let headers = layout::read_u32(original, opt + 60).context("no SizeOfHeaders")? as usize;
@@ -211,6 +230,21 @@ pub fn load_with(original: &[u8], info: ImageInfo, path: &Path) -> Result<Loaded
         }
         if base != preferred {
             relocate(image, original, base.wrapping_sub(preferred) as u64)?;
+        }
+        for (rva, old, new) in patches {
+            ensure!(
+                old.len() == new.len() && !new.is_empty(),
+                "a title patch's old and new bytes differ in length"
+            );
+            let at = *rva as usize;
+            ensure!(
+                image.get(at..at + old.len()) == Some(old.as_slice()),
+                "a title patch's expected bytes are not there (another build?)"
+            );
+        }
+        for (rva, _, new) in patches {
+            let at = *rva as usize;
+            image[at..at + new.len()].copy_from_slice(new);
         }
         Ok(())
     })();
@@ -601,7 +635,7 @@ impl LoadedImage {
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),
                                 );
                                 let site: &'static TraceSite =
-                                    Box::leak(Box::new(TraceSite { name, target: address }));
+                                    Box::leak(Box::new(TraceSite::new(name, address)));
                                 block.emit_trace(site)?
                             }
                             _ => address,

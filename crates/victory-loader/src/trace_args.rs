@@ -15,12 +15,25 @@ static PREVIEW_LEN: [AtomicU8; TRACE_DEPTH] = [const { AtomicU8::new(0) }; TRACE
 static PREVIEW_BUF: [[AtomicU8; PREVIEW_CAP]; TRACE_DEPTH] =
     [const { [const { AtomicU8::new(0) }; PREVIEW_CAP] }; TRACE_DEPTH];
 
-/// Clears and optionally populates the argument preview for `slot` at call entry.
-pub fn capture(slot: usize, name: &str, a: u64, b: u64, c: u64, _d: u64) {
-    PREVIEW_LEN[slot].store(0, Ordering::Relaxed);
+/// Precomputed at import binding time so `trace_enter` never string-matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    None,
+    Utf16A,
+    AsciiA,
+    AsciiB,
+    AsciiC,
+    Utf16C,
+}
+
+/// Classifies an HLE import (`dll!symbol`) for argument string preview capture.
+///
+/// Captures OS/file/DLL/debug APIs while skipping hot CRT string routines
+/// (`strlen`, `strcmp`, `atoi`, etc.) that execute hundreds of thousands of times
+/// during boot.
+pub fn kind_of(name: &str) -> PreviewKind {
     let sym = name.rsplit_once('!').map_or(name, |(_, s)| s);
-    let mut out = [0u8; PREVIEW_CAP];
-    let len = match sym {
+    match sym {
         "GetFileAttributesW"
         | "GetFileAttributesExW"
         | "CreateFileW"
@@ -38,8 +51,7 @@ pub fn capture(slot: usize, name: &str, a: u64, b: u64, c: u64, _d: u64) {
         | "MoveFileExW"
         | "GetFullPathNameW"
         | "OpenFileMappingW"
-        | "wcslen"
-        | "_wfopen" => read_utf16(a, &mut out),
+        | "_wfopen" => PreviewKind::Utf16A,
 
         "GetFileAttributesA"
         | "CreateFileA"
@@ -50,26 +62,30 @@ pub fn capture(slot: usize, name: &str, a: u64, b: u64, c: u64, _d: u64) {
         | "LoadLibraryExA"
         | "GetModuleHandleA"
         | "OutputDebugStringA"
-        | "strlen"
         | "fopen"
-        | "getenv"
-        | "strchr"
-        | "strstr"
-        | "atoi"
-        | "atol"
-        | "atoll"
-        | "strtol"
-        | "strtoll"
-        | "strtoul"
-        | "strtoull" => read_ascii(a, &mut out),
+        | "getenv" => PreviewKind::AsciiA,
 
-        "GetProcAddress" => read_ascii(b, &mut out),
-        "MultiByteToWideChar" => read_ascii(c, &mut out),
-        "WideCharToMultiByte" => read_utf16(c, &mut out),
+        "GetProcAddress" => PreviewKind::AsciiB,
+        "MultiByteToWideChar" => PreviewKind::AsciiC,
+        "WideCharToMultiByte" => PreviewKind::Utf16C,
+        _ => PreviewKind::None,
+    }
+}
 
-        "strcmp" | "strncmp" | "_stricmp" | "_strnicmp" => read_pair(a, b, false, &mut out),
-        "wcscmp" | "wcsncmp" | "_wcsicmp" | "_wcsnicmp" => read_pair(a, b, true, &mut out),
-        _ => 0,
+/// Clears and optionally populates the argument preview for `slot` at call entry.
+pub fn capture(slot: usize, kind: PreviewKind, a: u64, b: u64, c: u64) {
+    PREVIEW_LEN[slot].store(0, Ordering::Relaxed);
+    if kind == PreviewKind::None {
+        return;
+    }
+    let mut out = [0u8; PREVIEW_CAP];
+    let len = match kind {
+        PreviewKind::None => 0,
+        PreviewKind::Utf16A => read_utf16(a, &mut out),
+        PreviewKind::AsciiA => read_ascii(a, &mut out),
+        PreviewKind::AsciiB => read_ascii(b, &mut out),
+        PreviewKind::AsciiC => read_ascii(c, &mut out),
+        PreviewKind::Utf16C => read_utf16(c, &mut out),
     };
     if len == 0 {
         return;

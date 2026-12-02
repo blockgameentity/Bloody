@@ -380,14 +380,15 @@ fn make(
             "pixel" => 1,
             _ => continue,
         };
+        let hash = shader.hash();
         let (translation, cached) =
-            match victory_shaders::fast_cache::translate_or_cached(&shader.hash, shader.container())
+            match victory_shaders::fast_cache::translate_or_cached(hash, shader.container())
             {
                 Ok(pair) => pair,
                 Err(e) => {
                     refused(
                         shaders,
-                        &format!("{} {} does not translate: {e}", shader.stage, shader.hash),
+                        &format!("{} {hash} does not translate: {e}", shader.stage),
                     );
                     return None;
                 }
@@ -400,7 +401,7 @@ fn make(
                 if n <= 6 || n.is_power_of_two() {
                     tracing::info!(
                         vertex_shaders = n,
-                        hash = %shader.hash,
+                        hash = %hash,
                         cached,
                         attributes = translation.vertex_inputs.len(),
                         locations = ?translation.vertex_inputs,
@@ -418,13 +419,13 @@ fn make(
         if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!("{}-{}.spv", shader.stage, shader.hash));
+            let path = dir.join(format!("{}-{hash}.spv", shader.stage));
             let _ = std::fs::write(&path, &translation.spirv);
         }
         let module = match device.shader_module(&translation.spirv) {
             Ok(module) => module,
             Err(e) => {
-                refused(shaders, &format!("{} {} is not a module: {e}", shader.stage, shader.hash));
+                refused(shaders, &format!("{} {hash} is not a module: {e}", shader.stage));
                 return None;
             }
         };
@@ -446,7 +447,7 @@ fn make(
         }
         dump_stages.push((
             shader.stage.to_owned(),
-            shader.hash.to_string(),
+            hash.to_string(),
             translation.spirv,
         ));
         modules.push((flags, module));
@@ -702,7 +703,7 @@ fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32
     for shader in shaders {
         key.push_str(shader.stage);
         key.push(':');
-        key.push_str(&shader.hash);
+        key.push_str(shader.hash());
         key.push(';');
     }
     // The pass's formats, which a pipeline is fixed to: two draws of one

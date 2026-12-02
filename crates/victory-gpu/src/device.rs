@@ -363,7 +363,8 @@ fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
 #[cfg(not(windows))]
 fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
     use std::os::unix::fs::FileExt;
-    let Ok(mem) = std::fs::File::open("/proc/self/mem") else {
+    static MEM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    let Some(mem) = MEM.get_or_init(|| std::fs::File::open("/proc/self/mem").ok()) else {
         return false;
     };
     match mem.read_exact_at(out, at as u64) {

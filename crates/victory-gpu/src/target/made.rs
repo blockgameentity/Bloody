@@ -50,6 +50,9 @@ static DIRTY: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None)
 
 /// Whether [`DIRTY`] may hold anything: the bind path asks every time.
 static ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Lock-free bounding box of all ranges in [`MADE_FROM`].
+static MADE_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Notes that the image for `key` was just filled from `start..start + len`.
 pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
@@ -61,11 +64,13 @@ pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
         return;
     }
     keep_shadow(key, start, len);
-    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    let end = start.saturating_add(len);
     MADE_FROM
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(key, (start, start.saturating_add(len)));
+        .insert(key, (start, end));
+    MADE_MIN.fetch_min(start, std::sync::atomic::Ordering::Release);
+    MADE_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
 
 /// The bytes a texture's image is read from: its whole layout when it is
@@ -77,6 +82,11 @@ pub(super) fn span(desc: &ResourceDesc, needed: u64) -> u64 {
 /// Marks every image made from memory overlapping `start..end`, so its next
 /// bind makes it again; answers how many were marked.
 pub(crate) fn memory_changed(start: u64, end: u64) -> u64 {
+    if end <= MADE_MIN.load(std::sync::atomic::Ordering::Acquire)
+        || start >= MADE_MAX.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return 0;
+    }
     let hit: Vec<usize> = {
         let made = MADE_FROM.lock();
         let Some(made) = made.as_ref() else {

@@ -943,26 +943,35 @@ pub fn run(
             cfg.cache_subdir("native-index").ok().map(|d| d.join("shaders.rpf.bin")),
         );
     }
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = victory_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    // Start Vulkan instance + device creation in the background so its ~200 ms
+    // cost overlaps with PE mapping, DLL loading, and import binding.
+    if execute {
+        let _ = std::thread::Builder::new()
+            .name("vulkan-init".into())
+            .spawn(|| {
+                let _ = victory_gpu::record::shared();
+            });
+    }
+    let images = cfg.cache_subdir("images")?;
+    let mapped = victory_loader::linux::image::map_file(exe)?;
+    let hash = cached_exe_hash(exe, &mapped, &images).to_hex();
+    let build = victory_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
-    // The known build's patches, and any `VICTORY_TITLE_PATCH` entries: the
-    // same code as on Windows, because it touches only the prepared bytes.
-    apply_title_patches(&mut prepared, victory_game::identify(&hash), true)?;
-    let images = cfg.cache_subdir("images")?;
-    // The patched bytes, with the *original's* info: `prepare` zeroes the
-    // entry point (that is what makes the copy a DLL Windows will map), so
-    // parsing the info from the patched bytes loses the entry point.
-    // The *title's* path names the image in a crash report; the cache
-    // directory is where the mapping lives, not what it is.
-    let image = victory_loader::linux::image::load_prepared(&prepared, exe)?;
+    let (patches, patch_names) = collect_title_patches(build, true)?;
+    let info = victory_pe::ImageInfo::parse(&mapped)?;
+    let image = victory_loader::linux::image::load_with_patches(&mapped, info, exe, &patches)?;
+    for ((rva, old, new), name) in patches.iter().zip(patch_names) {
+        println!(
+            "title patch    +{rva:#x} {name}: {} -> {}",
+            hex_str(old),
+            hex_str(new)
+        );
+    }
     victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
-    let image_name = prepared.file_name();
-    drop(original);
+    drop(mapped);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(
@@ -1094,8 +1103,40 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
-    let _ = image_name;
     Ok(())
+}
+
+/// XXH3-128 of `exe`, cached in `images/exe-hash.bin` by `(len, mtime_secs, mtime_nanos)`
+/// so repeat boots avoid hashing ~120 MiB on every launch.
+#[cfg(not(windows))]
+fn cached_exe_hash(exe: &Path, bytes: &[u8], images: &Path) -> victory_core::hash::Hash {
+    let stamp = std::fs::metadata(exe).ok().and_then(|m| {
+        let dur = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((m.len(), dur.as_secs(), dur.subsec_nanos()))
+    });
+    let cache = images.join("exe-hash.bin");
+    if let Some((len, secs, nanos)) = stamp
+        && let Ok(raw) = std::fs::read(&cache)
+        && raw.len() == 36
+    {
+        let c_len = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let c_secs = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let c_nanos = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        if (c_len, c_secs, c_nanos) == (len, secs, nanos) {
+            let hash_bytes: [u8; 16] = raw[20..36].try_into().unwrap();
+            return victory_core::hash::Hash::from_bytes(hash_bytes);
+        }
+    }
+    let hash = victory_core::hash::hash(bytes);
+    if let Some((len, secs, nanos)) = stamp {
+        let mut out = [0u8; 36];
+        out[0..8].copy_from_slice(&len.to_le_bytes());
+        out[8..16].copy_from_slice(&secs.to_le_bytes());
+        out[16..20].copy_from_slice(&nanos.to_le_bytes());
+        out[20..36].copy_from_slice(hash.as_bytes());
+        let _ = std::fs::write(&cache, out);
+    }
+    hash
 }
 
 /// Bytes as lower-case hex.
@@ -1103,18 +1144,10 @@ fn hex_str(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The known build's code patches (`VICTORY_TITLE_PATCHES=0`: none; none
-/// either unless `own_upscaler`: they make the title keep its own upscaler,
-/// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), then
-/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
-/// bytes must be there (another build of the title is refused), and the
-/// patched copy has a file name of its own.
-fn apply_title_patches(
-    prepared: &mut victory_loader::PreparedImage,
+fn collect_title_patches(
     build: Option<&victory_game::KnownBuild>,
     own_upscaler: bool,
-) -> Result<()> {
+) -> Result<(Vec<(u32, Vec<u8>, Vec<u8>)>, Vec<String>)> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
     if !own_upscaler && build.is_some_and(|b| !b.patches.is_empty()) {
@@ -1136,6 +1169,23 @@ fn apply_title_patches(
         patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
         names.push("VICTORY_TITLE_PATCH".to_owned());
     }
+    Ok((patches, names))
+}
+
+/// The known build's code patches (`VICTORY_TITLE_PATCHES=0`: none; none
+/// either unless `own_upscaler`: they make the title keep its own upscaler,
+/// and the FidelityFX path of DLSS and frame generation needs the title's
+/// choice left alone), then
+/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
+/// bytes must be there (another build of the title is refused), and the
+/// patched copy has a file name of its own.
+#[cfg(windows)]
+fn apply_title_patches(
+    prepared: &mut victory_loader::PreparedImage,
+    build: Option<&victory_game::KnownBuild>,
+    own_upscaler: bool,
+) -> Result<()> {
+    let (patches, names) = collect_title_patches(build, own_upscaler)?;
     if patches.is_empty() {
         return Ok(());
     }

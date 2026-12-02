@@ -204,10 +204,10 @@ pub(super) fn stage(container: &[u8]) -> Option<&'static str> {
 /// `None` when no block is such a container; the caller logs every block's
 /// [`Kind`] and keeps refusing, as the method did before.
 pub(super) fn container(
-    words: &[u64; WORDS],
+    blocks: &[Block],
     read: &dyn Fn(usize, &mut [u8]) -> bool,
 ) -> Option<(&'static str, Bytecode)> {
-    for block in blocks(words, read) {
+    for block in blocks {
         if block.kind != Kind::Container {
             continue;
         }
@@ -228,6 +228,23 @@ pub(super) fn container(
     None
 }
 
+fn dump_config() -> Option<&'static (std::path::PathBuf, u32)> {
+    static CFG: std::sync::OnceLock<Option<(std::path::PathBuf, u32)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let dir = std::env::var_os("VICTORY_DESCRIPTION_DUMP")?;
+        let most: u32 = std::env::var("VICTORY_DESCRIPTION_DUMP_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        Some((std::path::PathBuf::from(dir), most))
+    })
+    .as_ref()
+}
+
+pub(super) fn dumping() -> bool {
+    dump_config().is_some()
+}
+
 /// `VICTORY_DESCRIPTION_DUMP=<dir>`: the first 64 descriptions' blocks (every
 /// description, the archive-built ones too) as
 /// files, `<call>-<block>-<kind>.bin`, and the first 64 words as `<call>-desc.bin`. The
@@ -238,19 +255,13 @@ pub(super) fn dump(
     blocks: &[Block],
     read: &dyn Fn(usize, &mut [u8]) -> bool,
 ) {
-    let Some(dir) = std::env::var_os("VICTORY_DESCRIPTION_DUMP") else {
+    let Some((dir, most)) = dump_config() else {
         return;
     };
-    // `VICTORY_DESCRIPTION_DUMP_MAX=<n>` dumps more than the first 64.
-    let most: u32 = std::env::var("VICTORY_DESCRIPTION_DUMP_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    if call > most {
+    if call > *most {
         return;
     }
-    let dir = std::path::PathBuf::from(dir);
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir);
     let mut raw = [0u8; 64 * 8];
     if read(desc, &mut raw) {
         let _ = std::fs::write(dir.join(format!("{call:03}-desc.bin")), raw);
@@ -270,20 +281,27 @@ pub(super) fn dump(
 /// enough to be code is looked up by its program header; a stage found twice
 /// keeps the first.
 #[cfg(not(windows))]
-pub(super) fn archived(
-    blocks: &[Block],
-    read: &dyn Fn(usize, &mut [u8]) -> bool,
-) -> Vec<(&'static str, &'static [u8])> {
+pub(super) fn archived(blocks: &[Block]) -> Vec<(&'static str, &'static [u8])> {
+    static STAGE_BY_PTR: std::sync::OnceLock<
+        parking_lot::Mutex<rustc_hash::FxHashMap<usize, Option<&'static str>>>,
+    > = std::sync::OnceLock::new();
     let mut out: Vec<(&'static str, &'static [u8])> = Vec::new();
     for block in blocks.iter().filter(|b| b.len >= 64) {
-        let mut head = [0u8; super::native_index::HEADER];
-        if !read(block.at, &mut head) {
-            continue;
-        }
-        let Some(container) = super::native_index::container_for(&head) else {
+        let Some(container) =
+            super::native_index::container_for(&block.head[..super::native_index::HEADER])
+        else {
             continue;
         };
-        let Some(stage) = stage(container) else {
+        let ptr = container.as_ptr() as usize;
+        let map = STAGE_BY_PTR.get_or_init(|| parking_lot::Mutex::new(Default::default()));
+        let found_stage = if let Some(&cached) = map.lock().get(&ptr) {
+            cached
+        } else {
+            let computed = stage(container);
+            map.lock().insert(ptr, computed);
+            computed
+        };
+        let Some(stage) = found_stage else {
             continue;
         };
         if !out.iter().any(|(s, _)| *s == stage) {

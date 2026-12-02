@@ -480,10 +480,10 @@ mod tests {
         extern "win64" fn target(a: u64, b: u64, c: u64, d: u64) -> u64 {
             a.wrapping_add(b).wrapping_add(c).wrapping_add(d)
         }
-        let site: &'static TraceSite = Box::leak(Box::new(TraceSite {
-            name: "probe!Sum",
-            target: target as *const () as usize,
-        }));
+        let site: &'static TraceSite = Box::leak(Box::new(TraceSite::new(
+            "probe!Sum",
+            target as *const () as usize,
+        )));
         let mut block = ThunkBlock::new(1).expect("a page for one stub");
         let at = block.emit_trace(site).expect("a stub");
         block.seal().expect("executable");
@@ -497,10 +497,10 @@ mod tests {
         extern "win64" fn sum6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
             a + b + c + d + e + f
         }
-        let site6: &'static TraceSite = Box::leak(Box::new(TraceSite {
-            name: "probe!Sum6",
-            target: sum6 as *const () as usize,
-        }));
+        let site6: &'static TraceSite = Box::leak(Box::new(TraceSite::new(
+            "probe!Sum6",
+            sum6 as *const () as usize,
+        )));
         let mut block6 = ThunkBlock::new_for_trace(1).expect("trace block");
         let at6 = block6.emit_trace(site6).expect("stub6");
         block6.seal().expect("seal6");
