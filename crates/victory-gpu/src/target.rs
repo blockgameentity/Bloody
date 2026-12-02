@@ -234,7 +234,12 @@ pub(crate) fn write_png_of(
         let pixels = rgba.chunks_exact(4).step_by(64);
         let mut sampled = 0u32;
         for px in pixels {
-            let at = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            // Keyed in RGBA order, which is how the harness prints a picture
+            // (`#rrggbbaa`). `u32::from_le_bytes` would key the same bytes as
+            // `#aabbggrr`, and one run reading its own log that way is enough
+            // to invert red and black -- measured: a probe exporting black was
+            // read as red, and a correct finding was withdrawn because of it.
+            let at = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
             *seen.entry(at).or_insert(0) += 1;
             sampled += 1;
         }
@@ -245,6 +250,11 @@ pub(crate) fn write_png_of(
             .take(3)
             .map(|(at, n)| format!("#{at:08x}x{n}"))
             .collect();
+        // The first bytes as they are, not only the arithmetic that summarises
+        // them: a channel order or an alpha the reader dropped is invisible in
+        // "colours=1", and every conclusion drawn from a picture depends on
+        // this being the target's own bytes.
+        let head: Vec<String> = rgba.chunks_exact(4).take(4).map(|p| format!("{p:02x?}")).collect();
         tracing::info!(
             key = format_args!("{key:#x}"),
             width,
@@ -252,6 +262,7 @@ pub(crate) fn write_png_of(
             colours = counts.len(),
             sampled,
             top = ?top,
+            head = ?head,
             "the frame read back"
         );
     }
