@@ -1250,6 +1250,32 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     address
 }
 
+/// Says, once per slot, whether the address a shader is about to dereference
+/// is one this process can back: a mirrored heap, an imported range, or
+/// neither. A slot in neither is the shape that loses the device, so the line
+/// names it rather than leaving the fault to a later frame.
+pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+    static SAID: OnceLock<parking_lot::Mutex<HashSet<u32>>> = OnceLock::new();
+    let seen = SAID.get_or_init(|| parking_lot::Mutex::new(HashSet::new()));
+    if !seen.lock().insert(slot) {
+        return;
+    }
+    let mirrored = MIRRORS.lock().as_ref().is_some_and(|all| {
+        all.iter()
+            .any(|&(base, size, _, _)| host >= base && host - base < size)
+    });
+    tracing::warn!(
+        slot,
+        host = format_args!("{host:#x}"),
+        device = format_args!("{:#x}", device_address_of(host)),
+        imported = imported.is_some(),
+        mirrored,
+        "a root argument is published"
+    );
+}
+
 /// The buffer and offset `address` names in an imported range.
 fn imported_place(address: u64) -> Option<(u64, u64)> {
     let all = IMPORTS.lock();

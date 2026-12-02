@@ -162,7 +162,8 @@ pub(crate) fn publish() {
         // `list::views` imports a vertex buffer's, and the shader gets the
         // address the driver gave those pages.
         .map(|(slot, at)| {
-            crate::resource::import_at(at);
+            let imported = crate::resource::import_at(at);
+            crate::resource::note_published(slot, at, imported);
             (slot, crate::resource::device_address_of(at))
         })
         .collect();

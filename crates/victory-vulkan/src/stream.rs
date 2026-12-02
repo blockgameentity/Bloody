@@ -618,9 +618,19 @@ impl Command {
  aspect: crate::format::aspect(*format),
                         from: vk::ImageLayout::UNDEFINED,
                         to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        src: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        // The target may have been written by the pass
+                        // before this one, whose store is a
+                        // `COLOR_ATTACHMENT_WRITE` at `END_OF_RENDERING`.
+                        // Naming neither side was
+                        // SYNC-HAZARD-WRITE-AFTER-WRITE: the layout
+                        // transition is itself a write, and nothing ordered
+                        // it after the storeOp. The contents are still
+                        // discarded (`UNDEFINED`), which is what allows the
+                        // transition to be cheap; it is the *ordering* that
+                        // was missing.
+                        src: vk::PipelineStageFlags2::ALL_COMMANDS,
                         dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        src_access: vk::AccessFlags2::empty(),
+                        src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                         dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     });
                     views.push(*view);
@@ -640,9 +650,9 @@ impl Command {
                         // cover the format). Only the combined layout
                         // satisfies both.
                         to: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        src: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        src: vk::PipelineStageFlags2::ALL_COMMANDS,
                         dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
-                        src_access: vk::AccessFlags2::empty(),
+                        src_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                         dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     });
                     depth_view = Some(*view);
