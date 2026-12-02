@@ -94,9 +94,12 @@ pub(crate) extern "win64" fn vertex_buffers(
             // first use, so a shader reads the bytes the title wrote there.
             None => match crate::resource::import_at(view.address) {
                 Some(buffer) => {
-                    let base = crate::resource::imported_base(view.address);
-                    let offset = view.address - base.unwrap_or(view.address);
-                    buffers.push((victory_vulkan::stream::handles::buffer(buffer), offset));
+                    let base = crate::resource::imported_base(view.address)
+                        .unwrap_or(view.address);
+                    buffers.push((
+                        victory_vulkan::stream::handles::buffer(buffer),
+                        view.address - base,
+                    ));
                 }
                 None => {
                     crate::resource::unmirrored(view.address);
@@ -131,8 +134,6 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             crate::resource::unmirrored(view.address);
             return;
         };
-        let base = crate::resource::imported_base(view.address).unwrap_or(view.address);
-        let offset = view.address - base;
         let index_type = if view.format == 1 {
             victory_vulkan::stream::handles::index16()
         } else {
@@ -142,7 +143,9 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             list.stream_mut()
                 .push(victory_vulkan::stream::Command::BindIndexBuffer {
                     buffer: victory_vulkan::stream::handles::buffer(buffer),
-                    offset,
+                    offset: view.address
+                        - crate::resource::imported_base(view.address)
+                            .unwrap_or(view.address),
                     index_type,
                 });
         }

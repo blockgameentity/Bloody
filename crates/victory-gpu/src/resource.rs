@@ -1220,19 +1220,30 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
-    const SPAN: u64 = 2 << 20;
     if let Some((buffer, _)) = imported_place(address) {
         return Some(buffer);
     }
-    // The range must start at a page boundary the driver gave the title, which
-    // is what `base_of` recovers from an address inside it.
-    let base = base_of(address);
+    // The import starts at the address the view names, not at a rounded-down
+    // guess at the allocation's base: the driver accepts any pointer that
+    // meets `minImportedHostPointerAlignment`, and `base_of`'s 64 KiB was a
+    // guess that could disagree with the title's own allocation -- in which
+    // case the buffer covers *different* pages and every vertex read is
+    // garbage. Starting at the address also makes the offset zero, so there is
+    // no arithmetic left to get wrong.
+    // `minImportedHostPointerAlignment` is at least a page on every driver
+    // (the spec requires a power of two no smaller than 4096), and an import
+    // whose pointer is not aligned to it is `vkAllocateMemory` returning
+    // `ERROR_OUT_OF_DEVICE_MEMORY` with no other explanation -- which is
+    // exactly what the first version of this did, one 2 MiB request at a time.
+    const ALIGN: u64 = 4096;
+    let base = address & !(ALIGN - 1);
+    let span = 2 << 20;
     let queue = crate::record::shared()?;
     let recorder = queue.lock();
     let (import, memory, buffer) = match victory_vulkan::mirror::import(
         recorder.device(),
         base as usize,
-        SPAN,
+        span,
     ) {
         Ok(imported) => imported,
         Err(why) => {
@@ -1252,7 +1263,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // The memory and the `VkBuffer` are kept for the run: a view over these
     // pages can be named by any later list, and a buffer destroyed between
     // frames is a use-after-free the driver is entitled to report.
-    hold_import(base, SPAN, import.buffer);
+    hold_import(base, span, import.buffer);
     // Leaked on purpose, and named: the run keeps title memory as long as the
     // title does, exactly as the console's allocator does.
     std::mem::forget((device, memory, buffer));
@@ -1262,16 +1273,6 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         "a title page range is imported"
     );
     Some(import.buffer)
-}
-
-/// The start of the allocation `address` sits in.
-///
-/// The title's allocator hands out 64 KiB-aligned ranges, so rounding down to
-/// that boundary is the allocation's base for every allocation it made. It is
-/// a guess for an address a title computed, which is why an import that fails
-/// is reported rather than retried elsewhere.
-fn base_of(address: u64) -> u64 {
-    address & !((64 << 10) - 1)
 }
 
 /// The buffer and offset a console address names, or `None` when the address
