@@ -234,29 +234,31 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             crate::resource::unmirrored(view.address);
             return;
         };
-        let index_type = if view.format == 1 {
+        // `DXGI_FORMAT_R16_UINT` is 57 (and 1 is the old shorthand); `R32_UINT` is 42.
+        let index_type = if view.format == 57 || view.format == 1 {
             victory_vulkan::stream::handles::index16()
         } else {
             victory_vulkan::stream::handles::index32()
         };
+        let command = victory_vulkan::stream::Command::BindIndexBuffer {
+            buffer: victory_vulkan::stream::handles::buffer(buffer),
+            offset: view.address
+                - crate::resource::imported_base(view.address)
+                    .unwrap_or(view.address),
+            index_type,
+            size: u64::from(view.size),
+        };
+        remember_index(command.clone());
         if let Some(mut list) = super::vulkan(this) {
-            list.stream_mut()
-                .push(victory_vulkan::stream::Command::BindIndexBuffer {
-                    buffer: victory_vulkan::stream::handles::buffer(buffer),
-                    offset: view.address
-                        - crate::resource::imported_base(view.address)
-                            .unwrap_or(view.address),
-                    index_type,
-                    size: u64::from(view.size),
-                });
+            list.stream_mut().push(command);
         }
         return;
     };
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
-    // The console's `DXGI_FORMAT`: 1 is `R16_UINT` and 2 `R32_UINT`.
-    let index_type = if view.format == 1 {
+    // `DXGI_FORMAT_R16_UINT` is 57 (and 1 is the old shorthand); `R32_UINT` is 42.
+    let index_type = if view.format == 57 || view.format == 1 {
         victory_vulkan::stream::handles::index16()
     } else {
         victory_vulkan::stream::handles::index32()
