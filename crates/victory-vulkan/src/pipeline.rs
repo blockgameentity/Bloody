@@ -547,6 +547,12 @@ pub const SLICE_STAMP_SLOT: u32 = 63;
 /// difference is how many writes stale.
 pub const SLICE_INDEX_SLOT: u32 = 62;
 
+/// The slot that carries the *serial* of the publish that wrote the slice: one
+/// per [`write_parameters`] call, so a shader can say which publish its draw
+/// read while the host's log says which publish was last. The two numbers are
+/// the staleness in publishes, not an inference about a sampled log line.
+pub const SLICE_SERIAL_SLOT: u32 = 61;
+
 static SLICE_STAMPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static SLICE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_STAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -588,6 +594,7 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_multiple_of(256) {
             tracing::info!(
+                serial = PUBLISH_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
                 offset = off,
                 slice = off / PARAMETERS_SLICE_BYTES as u32,
                 stamp = last_stamp(),
@@ -600,7 +607,12 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     off
 }
 
+/// The number of publishes [`write_parameters`] has made: the serial a slice
+/// carries in [`SLICE_SERIAL_SLOT`].
+static PUBLISH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_slice(words: &[(u32, u64)]) -> u32 {
+    let serial = PUBLISH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let Some(base) = *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -639,6 +651,15 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
             u64_ptr
                 .add(SLICE_INDEX_SLOT as usize)
                 .write_unaligned(seq_index);
+        }
+        if stamping()
+            && !words
+                .iter()
+                .any(|(slot, _)| *slot == SLICE_SERIAL_SLOT)
+        {
+            u64_ptr
+                .add(SLICE_SERIAL_SLOT as usize)
+                .write_unaligned(serial);
         }
     }
     byte_offset as u32

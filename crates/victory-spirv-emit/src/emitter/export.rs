@@ -166,12 +166,10 @@ impl<'a> Emitter<'a> {
         // green = this program declares the root-argument block and slot 0 of
         //         the slice the draw read is non-zero, which is the address the
         //         host publishes there;
-        // blue  = the low byte of the slice's own stamp
-        //         (`VICTORY_SLICE_STAMP=1` writes it at slot 63, the host's
-        //         log names the one it last wrote). Blue with a number is a
-        //         draw reading a *different* slice than the host's last; blue
-        //         at zero with red on is a block bound to a slice nobody ever
-        //         wrote, which is what a stale dynamic offset looks like.
+        // blue+alpha = the serial of the publish that wrote the slice this draw
+        //         read, 16 bits low-then-high (`VICTORY_SLICE_STAMP=1`). The
+        //         host logs every publish's serial, so the pixel decodes to one
+        //         of its numbers and the distance to the last is the staleness.
         if vertex_test == "slice"
             && self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
@@ -192,24 +190,25 @@ impl<'a> Emitter<'a> {
                 // Slot 63 is `victory_vulkan::pipeline::SLICE_STAMP_SLOT`; the
                 // emit crate does not depend on the back end, so the number is
                 // written here and asserted there.
-                let low_byte = self.types.u32_;
-                let mask = b.constant_u32(255);
-                let scale = b.constant_f32(1.0 / 255.0);
-                if let Some(stamp) = self.block_word(b, 63) {
-                    let low = b.uconvert(low_byte, stamp);
-                    let bits = b.bitwise_and(low_byte, low, mask);
-                    let as_float = b.convert_u_to_f(self.types.f32_, bits);
-                    blue = b.fmul(self.types.f32_, as_float, scale);
-                }
-                // alpha: the *index* of the slice this draw read, low byte. The
-                // host logs the index it last wrote, so equal means the binding
-                // reached the shader and different means a stale slice, by the
-                // distance between the two numbers.
-                if let Some(index) = self.block_word(b, 62) {
-                    let low = b.uconvert(low_byte, index);
-                    let bits = b.bitwise_and(low_byte, low, mask);
-                    let as_float = b.convert_u_to_f(self.types.f32_, bits);
-                    alpha = b.fmul(self.types.f32_, as_float, scale);
+                // Blue and alpha carry the *serial* of the publish that wrote
+                // this slice, 16 bits over two channels: the host logs the
+                // serial of every publish it makes, so the pixel decodes to
+                // one of those numbers and the distance to the last is how far
+                // behind the draw's binding is, with nothing sampled or
+                // inferred.
+                if let Some(serial) = self.block_word(b, 61) {
+                    let u32_ = self.types.u32_;
+                    let mask = b.constant_u32(255);
+                    let eight = b.constant_u32(8);
+                    let scale = b.constant_f32(1.0 / 255.0);
+                    let low = b.uconvert(u32_, serial);
+                    let lo_bits = b.bitwise_and(u32_, low, mask);
+                    let shifted = b.shift_right_logical(u32_, low, eight);
+                    let hi_bits = b.bitwise_and(u32_, shifted, mask);
+                    let lo_f = b.convert_u_to_f(self.types.f32_, lo_bits);
+                    let hi_f = b.convert_u_to_f(self.types.f32_, hi_bits);
+                    blue = b.fmul(self.types.f32_, lo_f, scale);
+                    alpha = b.fmul(self.types.f32_, hi_f, scale);
                 }
             }
             let red = one;
