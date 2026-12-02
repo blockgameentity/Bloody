@@ -1226,6 +1226,22 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
             }
         }
     }
+    // An imported range is the title's own pages behind a `VkBuffer` the driver
+    // gave an address of its own -- `mirror::import` asks for
+    // `SHADER_DEVICE_ADDRESS` precisely so it can -- and that address is not
+    // the pointer: writing the pointer into the parameters block hands the
+    // shader a host address, which `OpConvertUToPtr` dereferences as device
+    // memory. A run that does it loses the device on frame 3.
+    {
+        let all = IMPORTS.lock();
+        if let Some(all) = all.as_ref() {
+            for &(base, size, _, device) in all {
+                if address >= base && address - base < size {
+                    return device + (address - base);
+                }
+            }
+        }
+    }
     // Not one of our heaps, so the title's own pointer stands. Importing the
     // range here would give a device address, but doing it from this call site
     // crashed the title at 1.6 s (the import allocates, and the caller may be

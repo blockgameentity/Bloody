@@ -465,11 +465,17 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
         sizes.push(take);
         left -= take;
     }
+    // `handles::format` takes a *Vulkan* number (`vk::Format::from_raw`), not the
+    // console's: writing a console number here asked the driver for
+    // `R5G5B5A1_UNORM_PACK16` as a vertex format, which has no
+    // `VERTEX_BUFFER_BIT` and made `vkCreateGraphicsPipelines` refuse every
+    // pipeline that described a synthesised attribute
+    // (`VUID-VkVertexInputAttributeDescription-format-00623`).
     let width = |n: usize| match n {
-        1 => victory_vulkan::stream::handles::format(61), // R32_FLOAT
-        2 => victory_vulkan::stream::handles::format(16), // R32G32_FLOAT
-        3 => victory_vulkan::stream::handles::format(6),  // R32G32B32_FLOAT
-        _ => victory_vulkan::stream::handles::format(2),  // R32G32B32A32_FLOAT
+        1 => victory_vulkan::stream::handles::format(100), // R32_SFLOAT
+        2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
+        3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
+        _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
     };
     let mut offset = 0u32;
     let described: Vec<(u32, u8, i32, u32)> = attributes

@@ -42,13 +42,11 @@ fn which(compute: bool) -> usize {
 /// Records `address` at `slot`, refusing a slot past the block rather than
 /// wrapping into its neighbour.
 pub(crate) fn set(compute: bool, slot: u32, address: u64) {
-    // The title states a CPU address; a shader needs the device address of the
-    // same bytes (`resource::device_address_of`).
-    let address = if address == 0 {
-        0
-    } else {
-        crate::resource::device_address_of(address)
-    };
+    // The title states a CPU address, and it stays one here: `content_of`
+    // resolves a descriptor slot by *reading* it, which needs the pointer. The
+    // conversion to the device address a shader dereferences happens once, in
+    // `publish`.
+    let address = address;
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SET: AtomicU64 = AtomicU64::new(0);
@@ -110,7 +108,7 @@ fn content_of(address: u64) -> u64 {
     // `View::Constant` already carries the address its bytes start at, which is
     // what a shader dereferences through the block.
     if let Some(View::Constant(at, _)) = crate::descriptor::view(address) {
-        return crate::resource::device_address_of(at);
+        return at;
     }
     // A render target or depth view: the resource's bytes rather than the
     // record's.
@@ -118,7 +116,7 @@ fn content_of(address: u64) -> u64 {
         .or_else(|| crate::descriptor::dsv_record(address))
     {
         if let Some(at) = crate::resource::buffer_address(record.resource) {
-            return crate::resource::device_address_of(at);
+            return at;
         }
     }
     // Anything else -- a table base, a placed range -- is the title's own
@@ -155,6 +153,7 @@ pub(crate) fn publish() {
     let words: Vec<(u32, u64)> = parameters(false)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
+        .map(|(slot, at)| (slot, crate::resource::device_address_of(at)))
         .collect();
     victory_vulkan::pipeline::write_parameters(&words);
 }
