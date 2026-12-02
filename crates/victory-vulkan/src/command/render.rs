@@ -301,12 +301,14 @@ impl CommandBuffer<'_> {
 }
 
 /// The whole of `extent`, as a viewport.
+/// Flipped like `crate::stream::handles::viewport`: a console title's `+y` is
+/// the top of its target.
 fn viewport_of(extent: vk::Extent2D) -> vk::Viewport {
     vk::Viewport {
         x: 0.0,
-        y: 0.0,
+        y: extent.height as f32,
         width: extent.width as f32,
-        height: extent.height as f32,
+        height: -(extent.height as f32),
         min_depth: 0.0,
         max_depth: 1.0,
     }

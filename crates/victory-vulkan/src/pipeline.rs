@@ -1082,7 +1082,10 @@ impl Pipeline {
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(state.cull.to_vulkan())
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            // Clockwise: the console's default front face, which the flipped
+            // viewport (`crate::stream::handles::viewport`) keeps clockwise
+            // on the target.
+            .front_face(vk::FrontFace::CLOCKWISE)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);

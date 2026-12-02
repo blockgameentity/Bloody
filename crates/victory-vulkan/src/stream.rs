@@ -438,9 +438,13 @@ pub mod handles {
     pub fn viewport(rect: [f32; 6]) -> ash::vk::Viewport {
         ash::vk::Viewport {
             x: rect[0],
-            y: rect[1],
+            // Flipped: the console's clip space has `+y` at the top of the
+            // target and Vulkan's at the bottom, so a viewport of negative
+            // height starting at the bottom edge is the console's own picture
+            // the right way up (`VK_KHR_maintenance1`, core since 1.1).
+            y: rect[1] + rect[3],
             width: rect[2],
-            height: rect[3],
+            height: -rect[3],
             min_depth: rect[4],
             max_depth: rect[5],
         }
