@@ -371,15 +371,19 @@ pub(crate) fn sampled_placed_view(
     }
     let vk_desc = desc.vulkan_image().ok()?;
     let needed = victory_vulkan::upload::byte_size(vk_desc.format, vk_desc.width, vk_desc.height)?;
-    // Ensure the address lies inside a live mapped range of sufficient size.
-    let (_start, end) = crate::resource::mapped_range(addr)?;
+    // The driver reads `addr..addr+needed` on the host. A mapping that merely
+    // *contains* the range is not enough: a `PROT_NONE` reservation (memory
+    // the title has reserved and not yet backed with pages) faulted the copy
+    // inside libnvidia-glcore. Unreadable memory is not turned into an image
+    // yet, so a later bind, after the title has mapped its pages, uploads it.
+    let end = crate::resource::readable_end(addr)?;
     if addr.saturating_add(needed) > end {
         return None;
     }
     image(device, key as This, desc)?;
     let targets = TARGETS.lock();
     let target = targets.as_ref()?.get(&key)?;
-    // SAFETY: `addr..addr+needed` is verified to lie inside a live host mapping.
+    // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
     let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
     if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");

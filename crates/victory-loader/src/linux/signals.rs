@@ -325,9 +325,9 @@ extern "C" fn fault_entry(record: *mut ExceptionRecord, context: *mut Context) -
 }
 
 /// Writes to stderr without allocating.
-struct Line {
-    bytes: [u8; 256],
-    len: usize,
+pub(super) struct Line {
+    pub(super) bytes: [u8; 256],
+    pub(super) len: usize,
 }
 
 impl std::fmt::Write for Line {
@@ -341,7 +341,7 @@ impl std::fmt::Write for Line {
 
 /// Where `rip` is in this binary as an ELF virtual address (ready for `addr2line`),
 /// or `None` if it is not in our executable.
-fn own_code_offset(rip: u64) -> Option<u64> {
+pub(super) fn own_code_offset(rip: u64) -> Option<u64> {
     struct Match {
         rip: usize,
         vaddr: Option<u64>,
@@ -408,30 +408,9 @@ unsafe fn host_fault(
         // SAFETY: write(2) of our buffer.
         unsafe { libc::write(2, where_at.bytes.as_ptr().cast(), where_at.len) };
     } else {
-        // Not our executable: a shared object (the Vulkan driver, libc). Name
-        // it and the offset in it, so a fault in a driver call is not silent.
-        // SAFETY: dladdr reads the loader's link map; the process is dying.
-        let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
-        if unsafe { libc::dladdr(rip as *const libc::c_void, &mut dl) } != 0
-            && !dl.dli_fname.is_null()
-        {
-            let name = unsafe { std::ffi::CStr::from_ptr(dl.dli_fname) };
-            let symbol = if dl.dli_sname.is_null() {
-                c"?"
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(dl.dli_sname) }
-            };
-            let offset = rip.wrapping_sub(dl.dli_fbase as u64);
-            let _ = writeln!(
-                where_at,
-                "VIctory: in {} at +{offset:#x} (nearest symbol {})",
-                name.to_string_lossy(),
-                symbol.to_string_lossy()
-            );
-            // SAFETY: write(2) of our buffer.
-            unsafe { libc::write(2, where_at.bytes.as_ptr().cast(), where_at.len) };
-        }
+        super::fault_frames::name_shared_object(rip);
     }
+    super::fault_frames::host_backtrace();
     let index = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
     // SAFETY: PREVIOUS was written before our handler was installed.
     let previous = unsafe { PREVIOUS[index].assume_init() };

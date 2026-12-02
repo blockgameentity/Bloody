@@ -18,6 +18,7 @@ pub(crate) mod fault_dump;
 pub mod image;
 pub mod probes;
 pub mod seh;
+mod fault_frames;
 pub mod signals;
 pub mod stacks;
 pub mod teb;
