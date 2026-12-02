@@ -932,7 +932,12 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    if count > 0 && !barriers.is_null() {
+    // `VICTORY_BARRIER_TEST=skip` records the dependency without recording
+    // the barrier: the experiment that says whether a submission's barriers are
+    // what the GPU faults on, when nothing in the validation layers names the
+    // command.
+    let skip = std::env::var_os("VICTORY_BARRIER_TEST").is_some_and(|v| v == "skip");
+    if count > 0 && !barriers.is_null() && !skip {
         // SAFETY: the title passes `count` barriers.
         let title = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         record_barriers(this, title);
