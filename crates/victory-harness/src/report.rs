@@ -442,11 +442,28 @@ impl Report {
         let mut out = Vec::new();
         if let Some(want) = options.assert_picture.as_deref() {
             let (ok, what) = match (want.trim(), &self.picture) {
-                ("drawn", Some(p)) => (!p.blank(), format!("{} colours", p.colours)),
+                ("drawn", Some(p)) => (
+                    p.drawn(),
+                    format!(
+                        "{} colours{}",
+                        p.colours,
+                        if p.two_colour() {
+                            " — excluded: 2-colour placeholder, need >= 3"
+                        } else {
+                            ""
+                        }
+                    ),
+                ),
                 ("not-blank", Some(p)) => (!p.blank(), format!("{} colours", p.colours)),
+                (spec, Some(p)) if spec.starts_with("min:") => {
+                    match spec["min:".len()..].parse::<usize>() {
+                        Ok(min) => (p.colours >= min, format!("{} colours (need >= {min})", p.colours)),
+                        Err(_) => (false, format!("invalid --assert-picture spec {spec:?}")),
+                    }
+                }
                 (_, Some(p)) => (
-                    !p.blank(),
-                    format!("{want}: {p:?}"),
+                    p.drawn(),
+                    format!("{want}: {} colours", p.colours),
                 ),
                 (_, None) => (false, "no picture was captured".to_owned()),
             };

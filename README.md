@@ -49,16 +49,14 @@ is not in the table.
 | Pipelines built | **6–8 Vulkan pipelines built** (0 readback timeouts) |
 | Draws issued | **~441–504 draws/s** (`drawn=462` on frame 264, `blocked="nothing"`) |
 | Frames presented | **264 in a 15 s soak** (404 in a 20 s soak), until `--for` ends it |
-| Screenshot | **`current.png`**, 3840×2160, **`drawn: 2 colours (#ffffffff 51%, #000000ff 49%)`**, `--assert-picture not-blank: PASSED` |
+| Screenshot | excluded — frame 257 is only a 2-colour white-vs-black triangle (`#ffffffff 51%, #000000ff 49%`, stand-in white texture over black clear; not a real scene) |
 | Validation | **0 VUIDs, 0 lost devices** under `VK_LAYER_KHRONOS_validation` (`--fail-on-vuid: PASSED`) |
 | Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), ~3.0 GB RSS |
 | Crashes | **none** in the current runs |
 
 ### The status picture
 
-![the title's presented frame 257, read back from its own 3840x2160 render target: white upper-left triangle over black background](./current.png)
-
-**`current.png` is frame 257 of a 15 s soak (`target/loop/dyn-ring-tag-last`), with zero test overrides, and the title's own vertex + pixel shaders now draw a real 3840×2160 white triangle over black** — both `--assert-picture not-blank` and `--fail-on-vuid` pass:
+*(Excluded: frame 257 currently draws only a 2-colour white-vs-black triangle from the stand-in texture in Descriptor Set 1, which is not a real scene. A status screenshot will be added once real multi-colour textures/UI render.)*
 
 ```
 milestones    first draw yes · first capture frame 21 · first VUID never · 264 presented

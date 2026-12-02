@@ -54,6 +54,18 @@ impl Picture {
         self.sampled > 0 && self.black == self.sampled
     }
 
+    /// Only two distinct colours across the sampled frame (e.g. a white
+    /// stand-in triangle over a black clear): excluded as a real screenshot.
+    pub fn two_colour(&self) -> bool {
+        self.colours == 2
+    }
+
+    /// A frame with real multi-colour content: neither blank nor a two-tone
+    /// placeholder.
+    pub fn drawn(&self) -> bool {
+        !self.blank() && !self.two_colour()
+    }
+
     /// The report line for this picture.
     pub fn line(&self) -> String {
         if self.fully_black() {
@@ -97,6 +109,14 @@ impl Picture {
                 )
             })
             .collect();
+        if self.two_colour() {
+            return format!(
+                "picture       {}x{} excluded (only 2 colours: {}): two-tone placeholder, not a real scene",
+                self.width,
+                self.height,
+                breakdown.join(", ")
+            );
+        }
         format!(
             "picture       {}x{} drawn: {} colours ({}) of {} sampled pixels",
             self.width,
@@ -468,13 +488,29 @@ mod tests {
             assert_eq!(shot.fully_black(), fully, "{name}: {shot:?}");
             assert_eq!(shot.colours, 1, "{name}: {shot:?}");
         }
-        // A frame with two colours is not blank, however few pixels there are.
-        let mix = victory_vulkan::png::rgba_png(2, 1, &[0, 0, 0, 255, 9, 9, 9, 255]);
+        // A frame with two colours is not blank, but is excluded as a real
+        // drawn scene (two-tone placeholder); three or more counts as drawn.
+        let mix = victory_vulkan::png::rgba_png(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]);
         let path = dir.join("mix.png");
         std::fs::write(&path, mix).unwrap();
         let shot = picture(&path).unwrap();
         assert!(!shot.blank(), "{shot:?}");
+        assert!(shot.two_colour(), "{shot:?}");
+        assert!(!shot.drawn(), "{shot:?}");
+        assert!(shot.line().contains("excluded"), "{}", shot.line());
         assert_eq!(shot.colours, 2, "{shot:?}");
+
+        let rich = victory_vulkan::png::rgba_png(
+            3,
+            1,
+            &[0, 0, 0, 255, 255, 255, 255, 255, 64, 128, 192, 255],
+        );
+        let path = dir.join("rich.png");
+        std::fs::write(&path, rich).unwrap();
+        let shot = picture(&path).unwrap();
+        assert!(shot.drawn(), "{shot:?}");
+        assert!(shot.line().contains("drawn:"), "{}", shot.line());
+        assert_eq!(shot.colours, 3, "{shot:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
