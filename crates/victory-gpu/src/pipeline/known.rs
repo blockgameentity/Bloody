@@ -1,6 +1,6 @@
 //! Every pipeline the title has ever created, kept on disk
 //! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`victory warm`), so that the driver's own cache on disk has them before
+//! (`victory cache-pipelines`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
 //! The title creates 84,000 pipelines while it loads and draws with some
@@ -220,7 +220,7 @@ pub fn use_translations(dir: PathBuf) {
 
 /// The translations and the host pipeline library of a run are in the cache
 /// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
-/// that library (`victory preload`), which the runs load at their start.
+/// that library (`victory precompile`), which the runs load at their start.
 pub fn use_library(shaders: PathBuf) {
     super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(shaders);

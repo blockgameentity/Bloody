@@ -300,29 +300,31 @@ enum Command {
         #[arg(long)]
         warm: Option<PathBuf>,
     },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
+    /// Translate every shader container the title ships (as `translate`
+    /// finds them) into the shader cache, and index their native programs
+    /// by header for the console's pipeline descriptions, so that no run has
+    /// to: a few minutes, once per change of the translator. (Was `shaders`.)
+    #[command(name = "cache-shaders", alias = "shaders")]
     Shaders {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
-    ///
-    /// Parsed on every host; run only where the D3D12 host exists, so that
-    /// asking for it on another answers *why* rather than "no such command".
+    /// Build the host pipeline of every pipeline a run recorded (runs with
+    /// `VICTORY_PIPELINE_BOOK=1` write them down) into the driver's pipeline
+    /// cache, so that no run compiles one mid-frame: once per change of the
+    /// translator or the driver. Goes on where it was stopped. (Was `warm`.)
+    #[command(name = "cache-pipelines", alias = "warm")]
     Warm(args::Warm),
-    /// Preload: `shaders` and then `warm` over the title's folder, and the
-    /// pipelines a run makes while it loads stored in the pipeline library
-    /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
-    /// launcher do this before the title starts). A while, maybe long on
-    /// slower hardware; an update of the translator or the driver needs it
-    /// again. Stopped, it goes on where it was the next time.
+    /// `cache-shaders` and then `cache-pipelines` over the title's folder,
+    /// and the pipelines a run makes while it loads stored in the pipeline
+    /// library the runs start with; what they say is shown as they go (the
+    /// F1 menu's "PRELOAD SHADERS" has the launcher do this before the title
+    /// starts). A while, maybe long on slower hardware; an update of the
+    /// translator or the driver needs it again. Stopped, it goes on where it
+    /// was the next time. (Was `preload`.)
+    #[command(name = "precompile", alias = "preload")]
     Preload(args::Preload),
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the

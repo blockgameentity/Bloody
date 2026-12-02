@@ -1,4 +1,4 @@
-//! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
+//! `victory cache-pipelines`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 //!
 //! This half is the *D3D12* one, and is Windows only because the host device it
@@ -155,7 +155,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     Ok(())
 }
 
-/// `victory preload`'s last step: the pipelines a run makes while it loads
+/// `victory precompile`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
 /// start. `run` made them in processes of their own first, so the driver has
@@ -220,7 +220,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
+            .args(["cache-pipelines", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

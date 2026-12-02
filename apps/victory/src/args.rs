@@ -77,7 +77,7 @@ pub struct Play {
 /// so a user gets the refusal rather than "unexpected argument".
 pub type WarmLike = HostOnly;
 
-/// `victory warm`: make the host pipelines of every pipeline the title ever
+/// `victory cache-pipelines`: make the host pipelines of every pipeline the title ever
 /// created, so the driver's cache on disk already has them.
 #[derive(Args, Clone, Debug)]
 pub struct Warm {
@@ -98,7 +98,7 @@ pub struct Warm {
     pub these: Option<String>,
 }
 
-/// `victory preload`: `shaders` and then `warm` over the title's folder.
+/// `victory precompile`: `cache-shaders` and then `cache-pipelines` over the title's folder.
 #[derive(Args, Clone, Debug)]
 pub struct Preload {
     /// The title's folder (default: the configured game folder).
@@ -142,7 +142,7 @@ pub fn host_only(command: &str) -> anyhow::Error {
          in the fork's D3D12 half (`victory-windows`, and `victory-gpu`'s host \
          modules), not in the Vulkan backend. It still parses here so that this \
          is the answer rather than \"no such command\". `victory run` (and \
-         `victory translate` / `victory shaders`) work on every host."
+         `victory translate` / `victory cache-shaders`) work on every host."
     )
 }
 

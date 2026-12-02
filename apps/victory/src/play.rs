@@ -116,7 +116,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
-    // Pipelines the title makes are written down, for `victory warm`
+    // Pipelines the title makes are written down, for `victory cache-pipelines`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
@@ -179,14 +179,14 @@ pub(crate) fn explain_preload() {
     println!();
 }
 
-/// Runs `victory preload` over the title's folder with this start's settings
+/// Runs `victory precompile` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
 pub(crate) fn preload(exe: &Path) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
         std::process::Command::new(program)
-            .arg("preload")
+            .arg("precompile")
             .arg(&folder)
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")

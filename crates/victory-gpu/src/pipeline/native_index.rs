@@ -14,7 +14,7 @@
 //!
 //! `shaders.rpf` is an SGD5 archive (`victory_game::sgd5`): every container is
 //! deflate-packed, so finding the headers means unpacking all of them. The
-//! precompiler (`victory shaders`, `victory preload`) already does, and saves
+//! precompiler (`victory cache-shaders`, `victory precompile`) already does, and saves
 //! what it finds ([`save`]); a run loads that file, and builds the index itself
 //! on a thread of its own when there is none or the archive changed.
 

@@ -47,7 +47,7 @@ pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
         .cache_subdir("pipelines/vulkan")
         .map_err(anyhow::Error::msg)?;
     let Some(device) =
-        victory_vulkan::device::create(c"victory warm", &[]).map_err(anyhow::Error::msg)?
+        victory_vulkan::device::create(c"victory cache-pipelines", &[]).map_err(anyhow::Error::msg)?
     else {
         anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
     };

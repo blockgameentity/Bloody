@@ -780,7 +780,7 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // Through `used`: a process that asked for none yet (`victory cache-shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     store_waiting(library);
@@ -891,7 +891,7 @@ fn rebuild(
 /// whole. The early list still names the title's other pipelines, so the
 /// next run starts them at their creation, as before; those no longer in
 /// the library are compiled then, which the driver's own cache on disk
-/// makes quick where it holds them (`victory warm` fills it).
+/// makes quick where it holds them (`victory cache-pipelines` fills it).
 fn compact() {
     let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
         return;
@@ -943,7 +943,7 @@ fn compact() {
 }
 
 /// At the end of a title's run: [`compact`], then [`save`] what is left.
-/// (Not for the tools that fill the library, `victory preload`: their few
+/// (Not for the tools that fill the library, `victory precompile`: their few
 /// pipelines would take the place of the whole.)
 pub(crate) fn finish() {
     compact();

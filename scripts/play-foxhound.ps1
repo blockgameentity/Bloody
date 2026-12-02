@@ -45,7 +45,7 @@ param(
     # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
     # ran fast. -FixedStep: our clock alone (VICTORY_FRAME_INTERVAL_US), as before.
     [switch]$FixedStep,
-    # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
+    # Every shader and the loading pipelines made first (`victory precompile`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
     [hashtable]$More = @{}
@@ -102,7 +102,7 @@ $settings = @{
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down, so `victory warm` can make them ahead
+    # Pipelines the title makes are written down, so `victory cache-pipelines` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
     # Pipelines the library cannot hold are made again every start: 12 makers at normal priority and no slow limit
     # finish them before the world (38-46 s, not 170 s). Intro cutscene 18.5 -> 26-27 FPS, no half-second stalls.
@@ -212,7 +212,7 @@ try {
         Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
         $began = Get-Date
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        & $victory precompile ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
         $how = if ($LASTEXITCODE -eq 0) { 'done' } else { "ended with code $LASTEXITCODE" }
         $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
         $writer.WriteLine("# $said"); Write-Host $said

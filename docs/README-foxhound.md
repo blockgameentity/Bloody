@@ -87,7 +87,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
    ```powershell
    $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
-   target\release\victory.exe shaders
+   target\release\victory.exe cache-shaders
    ```
 
 ## Run
@@ -118,7 +118,7 @@ makes (`VICTORY_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all
 
 ```powershell
 $env:VICTORY_HOST_WAVE = '32'
-target\release\victory.exe warm
+target\release\victory.exe cache-pipelines
 ```
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
