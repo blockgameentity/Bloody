@@ -77,9 +77,20 @@ pub fn find_xrefs(data: &[u8], info: &ImageInfo, query: &str) -> Result<()> {
 
     let funcs = pdata_functions(data, info);
     let hits: Vec<(u32, u32, u32, String)> = if !funcs.is_empty() {
+        // Leaf routines need no unwind data, so `.pdata` does not list them:
+        // the title's `jmp [IAT]` and table-lookup thunks live in the gaps
+        // between listed functions, and a scan of `.pdata` alone missed every
+        // reference they make. The gaps are decoded too, and their hits are
+        // printed without a function.
+        let gaps = pdata_gaps(info, &funcs);
         funcs
             .par_iter()
             .flat_map_iter(|&(begin, end)| scan_range(data, info, begin, end, &target_vas))
+            .chain(gaps.par_iter().flat_map_iter(|&(begin, end)| {
+                scan_range(data, info, begin, end, &target_vas)
+                    .into_iter()
+                    .map(|(at, _, _, text)| (at, 0, 0, text))
+            }))
             .collect()
     } else {
         // Fallback: scan executable sections directly when `.pdata` is absent.
@@ -213,6 +224,30 @@ fn pdata_functions(data: &[u8], info: &ImageInfo) -> Vec<(u32, u32)> {
         }
     }
     out
+}
+
+/// The stretches of executable sections that no `.pdata` function covers.
+/// Each starts where a listed function ends, so decoding from its start is
+/// on an instruction boundary (or `int3` padding, which decodes one byte at a
+/// time and re-syncs).
+fn pdata_gaps(info: &ImageInfo, funcs: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut sorted = funcs.to_vec();
+    sorted.sort_unstable();
+    let mut gaps = Vec::new();
+    for s in info.sections.iter().filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 && s.file_size > 0) {
+        let (start, end) = (s.rva, s.rva + s.file_size);
+        let mut at = start;
+        for &(b, e) in sorted.iter().filter(|(b, e)| *e > start && *b < end) {
+            if b > at {
+                gaps.push((at, b));
+            }
+            at = at.max(e);
+        }
+        if end > at {
+            gaps.push((at, end));
+        }
+    }
+    gaps
 }
 
 fn slice_rva<'a>(data: &'a [u8], info: &ImageInfo, rva: u32, len: usize) -> Option<&'a [u8]> {

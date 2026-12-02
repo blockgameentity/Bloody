@@ -58,12 +58,34 @@ impl PendingSlot {
 static PROBE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROBES: [ProbeSlot; MAX_PROBES] = [const { ProbeSlot::empty() }; MAX_PROBES];
 static PENDING: [PendingSlot; MAX_PENDING] = [const { PendingSlot::empty() }; MAX_PENDING];
+/// Where every hit is also written, whole: `<VICTORY_LOG_FILE>.probes`
+/// (`run-*.log.probes` under a soak), or `-1`. stderr reaches a soak's
+/// report only as its last few dozen lines, so a probe that fired 300 times
+/// left 20 of them to read, none with a time or a thread.
+static HITS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn open_hits_file() {
+    let Some(log) = std::env::var_os("VICTORY_LOG_FILE") else {
+        return;
+    };
+    let mut path = log;
+    path.push(".probes");
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    use std::os::fd::IntoRawFd as _;
+    HITS_FD.store(file.into_raw_fd(), Ordering::Release);
+    eprintln!("VIctory: probe hits are written to {}", std::path::Path::new(&path).display());
+}
 
 /// Installs any probes requested by `VICTORY_BREAK_RVA` into the main image at `base`.
 pub fn install(base: usize, image_size: usize) {
     let Ok(spec) = std::env::var("VICTORY_BREAK_RVA") else {
         return;
     };
+    if HITS_FD.load(Ordering::Acquire) < 0 {
+        open_hits_file();
+    }
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
     let mut installed = PROBE_COUNT.load(Ordering::Relaxed);
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -266,6 +288,32 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
     let _ = writeln!(line);
     // SAFETY: async-signal-safe write to stderr.
     unsafe { libc::write(2, line.data.as_ptr().cast(), line.len) };
+    let fd = HITS_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        // The same line, after the wall-clock time (the log's own clock, so
+        // the two read side by side) and the thread. `clock_gettime`,
+        // `gettid` and `write` are async-signal-safe.
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: writes the timespec on our stack.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
+        let mut head = Buf { data: [0; 768], len: 0 };
+        let secs_of_day = now.tv_sec.rem_euclid(86_400);
+        let _ = write!(
+            head,
+            "{:02}:{:02}:{:02}.{:06} tid={} ",
+            secs_of_day / 3600,
+            secs_of_day / 60 % 60,
+            secs_of_day % 60,
+            now.tv_nsec / 1000,
+            current_tid()
+        );
+        let body = line.data[..line.len].strip_prefix(b"VIctory: ").unwrap_or(&line.data[..line.len]);
+        // SAFETY: async-signal-safe writes to a file this module opened.
+        unsafe {
+            libc::write(fd, head.data.as_ptr().cast(), head.len);
+            libc::write(fd, body.as_ptr().cast(), body.len());
+        }
+    }
 }
 
 fn append_preview(out: &mut Buf, name: &str, addr: u64) {
