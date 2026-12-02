@@ -428,10 +428,21 @@ impl<'a> Emitter<'a> {
                 let writes = inst.writes.iter().any(|(reg, _)| touches(reg));
                 let reads = inst.reads.iter().any(|(reg, _)| touches(reg));
                 if writes || reads {
+                    // The words too, so a line can be decoded by hand when
+                    // the reader's summary is what is in doubt: `v_mov_b32
+                    // v0, v0` cannot be a real instruction, and its two dwords
+                    // are what settles what it is.
+                    let words: Vec<String> = inst
+                        .machine
+                        .words
+                        .iter()
+                        .map(|w| format!("{w:08x}"))
+                        .collect();
                     tracing::info!(
                         block = at,
                         at = format_args!("{:#x}", inst.machine.offset),
                         name = inst.name(),
+                        words = ?words,
                         writes = ?inst.writes.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
                         reads = ?inst.reads.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
                         "position program"
