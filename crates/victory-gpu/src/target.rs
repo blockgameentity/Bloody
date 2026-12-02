@@ -224,6 +224,37 @@ pub(crate) fn write_png_of(
         std::fs::create_dir_all(parent)
             .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
     }
+    // What the frame holds, counted: a picture of one flat colour and a picture
+    // of a scene are both "written", and only the colours say which. Every
+    // 64th pixel is sampled (an image the size of the target is not walked),
+    // and the count of distinct colours plus the two most common are enough to
+    // tell a clear from content.
+    {
+        let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let pixels = rgba.chunks_exact(4).step_by(64);
+        let mut sampled = 0u32;
+        for px in pixels {
+            let at = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            *seen.entry(at).or_insert(0) += 1;
+            sampled += 1;
+        }
+        let mut counts: Vec<(u32, u32)> = seen.into_iter().collect();
+        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let top: Vec<String> = counts
+            .iter()
+            .take(3)
+            .map(|(at, n)| format!("#{at:08x}x{n}"))
+            .collect();
+        tracing::info!(
+            key = format_args!("{key:#x}"),
+            width,
+            height,
+            colours = counts.len(),
+            sampled,
+            top = ?top,
+            "the frame read back"
+        );
+    }
     std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
         .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
     Ok((width, height))
