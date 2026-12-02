@@ -1152,6 +1152,43 @@ fn place<'a>(
     total
 }
 
+/// Every mirrored heap, by its console range: `(base, size, buffer,
+/// device address)`.
+///
+/// A title names memory the way the console does -- by the pointer it holds --
+/// and a command needs the `VkBuffer` those bytes live in. This is the one
+/// table that answers the second from the first.
+static MIRRORS: parking_lot::Mutex<Option<Vec<(u64, u64, u64, u64)>>> =
+    parking_lot::Mutex::new(None);
+
+/// Counts a view whose address is in no mirrored heap, and names the first
+/// few: a bind dropped here is a draw that reads nothing, so the address is
+/// the whole diagnosis.
+pub(crate) fn unmirrored(address: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            seen = n,
+            "a buffer view names memory no mirrored heap covers"
+        );
+    }
+}
+
+/// The buffer and offset a console address names, or `None` when the address
+/// is not in a mirrored heap.
+pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
+    let all = MIRRORS.lock();
+    let all = all.as_ref()?;
+    all.iter().find_map(|&(base, size, buffer, _)| {
+        // A range check, not a subtraction: an address below the base would
+        // wrap and land inside some other heap's bytes.
+        (address >= base && address - base < size).then(|| (buffer, address - base))
+    })
+}
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
@@ -1159,6 +1196,11 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// The device-side half, for a title heap: a
+    /// [`victory_vulkan::mirror::Mirror`] over the same bytes, so a shader
+    /// reads what the CPU wrote. `None` for the smaller allocations
+    /// (descriptor heaps, staging), which no shader addresses.
+    mirror: Option<victory_vulkan::mirror::Mirror>,
 }
 
 pub type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
@@ -1236,6 +1278,7 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            mirror: None,
         })
     }
 
@@ -1246,6 +1289,16 @@ impl Memory {
 
     pub(crate) fn address(&self) -> u64 {
         self.ptr.as_ptr() as u64
+    }
+
+    /// The device side of this memory, when it has one: the `VkBuffer` a
+    /// command can bind and the bytes it spans.
+    pub(crate) fn device(&self) -> Option<victory_vulkan::mirror::Placement> {
+        self.mirror.as_ref().map(|mirror| mirror.placement())
+    }
+
+    fn len(&self) -> u64 {
+        self.layout.size() as u64
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
@@ -1263,11 +1316,49 @@ impl Memory {
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
-        Ok(Memory {
+        // Every allocation this makes is a heap a title places resources in
+        // or a block it addresses, so it is mirrored: a heap is exactly the
+        // memory a vertex view names. The floor keeps the small bookkeeping
+        // blocks (a descriptor heap of a few pages) from spending a
+        // `VkDeviceMemory` each for a reader that does not exist.
+        let mirror = if info.size >= 1 << 20 {
+            // A heap of the title's own memory, mirrored to the device so a
+            // shader reads the bytes the CPU wrote. The cheap allocations
+            // (descriptor heaps, staging) stay CPU-only: nothing addresses
+            // them, and a `VkDeviceMemory` each would defeat the point of
+            // the suballocator.
+            crate::record::shared().and_then(|queue| {
+                let recorder = queue.lock();
+                victory_vulkan::mirror::Mirror::new(recorder.device(), info.size)
+                    .map_err(|why| {
+                        tracing::warn!(size = info.size, why, "a title heap is not mirrored to the device");
+                        why
+                    })
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let memory = Memory {
             ptr,
             layout,
             attributes: None,
-        })
+            mirror,
+        };
+        if let Some(device) = memory.device() {
+            // Every mirrored heap is registered by its *console* range -- the
+            // CPU pointer a title holds and does arithmetic on -- because that
+            // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
+            let mut all = MIRRORS.lock();
+            let all = all.get_or_insert_with(Vec::new);
+            all.push((
+                ptr.as_ptr() as u64,
+                info.size,
+                device.buffer,
+                device.device_address,
+            ));
+        }
+        Ok(memory)
     }
 }
 

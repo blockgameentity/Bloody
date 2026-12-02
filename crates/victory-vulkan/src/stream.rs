@@ -397,6 +397,16 @@ pub mod handles {
         ash::vk::Extent2D { width, height }
     }
 
+    /// Sixteen-bit indices.
+    pub fn index16() -> ash::vk::IndexType {
+        ash::vk::IndexType::UINT16
+    }
+
+    /// Thirty-two-bit indices.
+    pub fn index32() -> ash::vk::IndexType {
+        ash::vk::IndexType::UINT32
+    }
+
     /// A format from the number `Image::format_bits` answers.
     pub fn format(bits: i32) -> ash::vk::Format {
         use ash::vk::Handle as _;
@@ -738,6 +748,16 @@ impl Command {
                 instance_count,
                 vertex_offset,
             } => commands.draw_indexed_multi(draws, *instance_count, *vertex_offset)?,
+            Command::BindVertexBuffers { first, buffers } => {
+                commands.bind_vertex_buffers(*first, buffers);
+            }
+            Command::BindIndexBuffer {
+                buffer,
+                offset,
+                index_type,
+            } => {
+                commands.bind_index_buffer(*buffer, *offset, *index_type);
+            }
             Command::Dispatch { x, y, z } => commands.dispatch(*x, *y, *z),
             Command::DispatchIndirect { buffer, offset } => {
                 commands.dispatch_indirect(*buffer, *offset);

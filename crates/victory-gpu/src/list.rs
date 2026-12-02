@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod views;
+
 #[cfg(windows)]
 pub(crate) mod thin;
 
@@ -1188,6 +1190,7 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
 
 mod copies;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
+pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};
 
 #[repr(C)]
 pub(crate) struct Rect {

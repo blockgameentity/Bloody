@@ -114,7 +114,6 @@ pub(super) use super::ignored_state as graphics_constants;
 pub(super) use super::ignored_state as graphics_table;
 pub(super) use super::ignored_state as graphics_view;
 pub(super) use super::ignored_state as heaps;
-pub(super) use super::ignored_state as index_buffer;
 pub(super) use super::ignored_state as scissors;
 /// `OMSetRenderTargets`: counted, and each target names a title resource
 /// whose Vulkan image is made here if it is not there yet.
@@ -249,5 +248,5 @@ pub(super) extern "win64" fn targets(
 pub(super) use super::ignored_state as stencil_ref;
 pub(super) use super::ignored_state as depth_bounds;
 pub(super) use super::ignored_state as topology;
-pub(super) use super::ignored_state as vertex_buffers;
+pub(super) use super::views::{index_buffer, vertex_buffers};
 pub(super) use super::ignored_state as viewports;
