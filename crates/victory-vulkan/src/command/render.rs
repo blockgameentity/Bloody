@@ -95,6 +95,16 @@ impl CommandBuffer<'_> {
         // device was created with dynamic rendering enabled.
         unsafe { device.cmd_begin_rendering(self.raw(), &info) };
         self.pass_open.set(true);
+        // The pass's whole area, as viewport 0 and scissor 0.
+        //
+        // Both are *dynamic* state here -- `crate::pipeline` creates every
+        // pipeline with them dynamic, because a title's viewport is not known
+        // when its pipeline is -- so a draw without them is
+        // `VUID-vkCmdDraw-None-07831` (no viewport) and `-07832` (no scissor).
+        // A pass is what fixes the area, so setting them here means no caller
+        // can open a pass and then draw with neither.
+        self.set_viewport(&[viewport_of(extent)]);
+        self.set_scissor(&[scissor_of(extent)]);
     }
 
     /// Closes the rendering pass `begin_rendering` opened.
@@ -241,5 +251,25 @@ impl CommandBuffer<'_> {
                 std::mem::size_of::<vk::DrawIndirectCommand>() as u32,
             )
         };
+    }
+}
+
+/// The whole of `extent`, as a viewport.
+fn viewport_of(extent: vk::Extent2D) -> vk::Viewport {
+    vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: extent.width as f32,
+        height: extent.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }
+}
+
+/// The whole of `extent`, as a scissor rectangle.
+fn scissor_of(extent: vk::Extent2D) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
     }
 }
