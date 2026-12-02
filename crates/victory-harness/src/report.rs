@@ -189,6 +189,13 @@ impl Report {
                 "progress      {} imports bound, {} tls callbacks, {} traced calls",
                 self.progress.imports_bound, self.progress.tls_callbacks, self.progress.hle_calls
             ));
+            lines.push(format!(
+                "milestones    first draw {} · first capture {} · first VUID {} · {} presented",
+                self.first_of("frame", "drawn=", "drawn=0"),
+                self.first_of("a screenshot was written", "", ""),
+                self.first_of("Validation Error", "", ""),
+                self.presented(),
+            ));
         }
         if let Some(frames) = sample::frame_line(&self.frames) {
             lines.push(format!("frames        {frames}"));
@@ -459,6 +466,33 @@ impl Report {
         self.gates(options)
             .iter()
             .all(|line| line.contains("PASSED"))
+    }
+
+    /// The first line of the run that contains `needle`, not `without`, and not
+    /// `and_not`, as the frame it names or `yes`/`never`.
+    ///
+    /// The three numbers a bring-up is argued with -- when the first draw
+    /// issued, when a picture first landed, when a VUID first appeared -- are
+    /// all "the first line matching this", and a reader counting them out of a
+    /// 4000-line tail is the person this line exists for.
+    pub fn first_of(&self, needle: &str, without: &str, and_not: &str) -> String {
+        for line in &self.tail {
+            let line = strip_ansi(line);
+            if !line.contains(needle)
+                || (!without.is_empty() && line.contains(without))
+                || (!and_not.is_empty() && line.contains(and_not))
+            {
+                continue;
+            }
+            if let Some(at) = line.find("frame=") {
+                let digits: String = line[at + 6..].chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() {
+                    return format!("frame {digits}");
+                }
+            }
+            return "yes".to_owned();
+        }
+        "never".to_owned()
     }
 
     /// How many frames the run presented, from its own `frame presented`

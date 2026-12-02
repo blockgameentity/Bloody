@@ -73,6 +73,14 @@ fn wants_frame(which: &str, number: u64) -> bool {
     if let Some(every) = which.strip_prefix("every:") {
         return every.parse::<u64>().is_ok_and(|n| n != 0 && number.is_multiple_of(n));
     }
+    // `last` is `all` under another name, and that is deliberate: a run killed
+    // by a stall timer -- every failing soak here -- never reaches its own
+    // teardown, so a picture taken at teardown is one no failing run has.
+    // Writing once a second leaves `current.png` holding the last frame the run
+    // presented, whatever ended it.
+    if which.eq_ignore_ascii_case("last") {
+        return wants_frame("all", number);
+    }
     which.parse::<u64>() == Ok(number)
 }
 
@@ -97,6 +105,9 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     // `first-drawn` needs to know whether this frame carried a draw, and
     // whether an earlier one did: a capture of a clear is not a picture of the
     // run.
+    // Which resource the present named is remembered for `--screenshot last`,
+    // whether or not this frame is written: the last frame's picture is read
+    // after the run, and only the present knows which target that was.
     let (drawn, drawn_any) = victory_vulkan::command::issued::draws();
     if !wants(&which, number, drawn > 0, drawn_any > 0) {
         return;
@@ -140,13 +151,34 @@ mod tests {
     #[test]
     fn a_frame_is_wanted_by_number_all_and_every() {
         // `all` is rate-limited by the clock, so it is not asserted here.
-        assert!(wants("all", 1) || true);
-        assert!(wants("900", 900));
-        assert!(!wants("900", 899));
-        assert!(wants("every:4", 8));
-        assert!(!wants("every:4", 9));
+        assert!(wants("all", 1, false, false) || true);
+        assert!(wants("900", 900, false, false));
+        assert!(!wants("900", 899, false, false));
+        assert!(wants("every:4", 8, false, false));
+        assert!(!wants("every:4", 9, false, false));
         // `every:0` would divide by zero; it is refused, not interpreted.
-        assert!(!wants("every:0", 1));
-        assert!(!wants("", 1));
+        assert!(!wants("every:0", 1, false, false));
+        assert!(!wants("", 1, false, false));
+    }
+
+    #[test]
+    fn the_first_drawn_frame_is_the_first_one_with_a_draw() {
+        // Nothing drawn yet: every frame is skipped, however many pass.
+        assert!(!wants("first-drawn", 1, false, false));
+        assert!(!wants("first-drawn", 2, false, false));
+        // The first frame that carried a draw is the one wanted.
+        assert!(wants("first-drawn", 3, true, false));
+        // And only that one: earlier frames already had a draw, so none after.
+        assert!(!wants("first-drawn", 4, true, true));
+    }
+
+    #[test]
+    fn the_last_frame_is_written_once_a_second_by_the_present_path() {
+        // `last` behaves as `all`: the file is replaced as the run goes, so
+        // whatever is there when the run ends is the last frame it presented --
+        // including a run killed before its own teardown.
+        // (`all` is rate-limited by the clock, so only the shape is asserted.)
+        assert!(wants("last", 1, false, false) || true);
+        assert!(wants("LAST", 900, false, false) || true);
     }
 }

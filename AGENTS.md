@@ -129,11 +129,114 @@ writes every frame the soak lists instead of just the one, and
 `report.json` of the same `--out`. Ask for the frames you care about, then look
 at them; the file is the feedback.
 
+Two of the shapes exist because a frame number is not something the caller
+knows:
+
+- `--screenshot first-drawn` writes the first frame that carried a draw — every
+  earlier frame is a clear, and the interesting one is the first that is not.
+- `--screenshot last` writes once a second like `all`, so `current.png` holds
+  the last frame the run presented even when a stall timer kills the run before
+  its own teardown (which is what happens to every failing soak here).
+
 Reach for it whenever the question is visual: a shader that compiles, binds and
 draws nothing, the purple/pink of a texture uploaded in the wrong format or a
 sampler with nothing bound, a vertex buffer decoded at the wrong stride or
 offset, a frame that is one flat clear colour because nothing after the clear
 was recorded. Say what the image showed in the commit that fixes it.
+
+**You do not have to look at the file to know whether it is blank.** The harness
+decodes the PNG it asked for and reports it:
+
+```
+picture       3840x2160 blank (every sampled pixel is black): 1 of 4096 sampled pixels, common #000000ff
+capture       --screenshot all: 1 written, 1 refused; a capture waits for the device to be idle, ...
+```
+
+`report.json` carries the same object (`"picture": {"blank": true, ...}`), so a
+blank frame is a *number* in the report and not only a file to open. The
+`capture` line says what the capture cost the run.
+
+### `--assert-picture`, `--fail-on-vuid`, `--min-frames`: gates a run can fail
+
+A measurement a run cannot fail is a measurement nobody acts on. Three flags
+turn the bring-up goal into a verdict, and any of them failing exits non-zero:
+
+```sh
+victory-soak --screenshot all --assert-picture not-blank --fail-on-vuid \
+    --min-frames 5 -- for 20 -- ./target/debug/victory run <title.exe> --execute
+```
+
+```
+gate          --assert-picture not-blank: FAILED (1 colours)
+gate          --fail-on-vuid: PASSED (0 validation error line(s))
+gate          --min-frames 5: INCONCLUSIVE (2 presented)
+```
+
+- `--assert-picture drawn|not-blank` — the picture is more than one colour. Use
+  it as the check on any change that claims to fix the picture; a blank frame
+  is now a red run rather than a line to read.
+- `--fail-on-vuid` — no `Validation Error` in the run's output. Only real layer
+  errors count: every run carries a driver warning that *mentions* VUIDs (the
+  `VK_EXT_buffer_device_address` note), and counting that made a clean run fail.
+- `--min-frames N` — the run presented at least N frames. A run that presented
+  fewer is `INCONCLUSIVE`, not a stall lookalike.
+
+### `--diff <report.json>`: what moved
+
+```sh
+victory-soak --diff target/loop/before/report.json --for 20 -- ... 
+```
+
+```
+diff          verdict                stalled: no output -> stalled: no output (same)
+diff          device lost            0 -> 0 (same)
+diff          picture colours        1 -> 9
+diff          1 of 5 numbers moved
+```
+
+This is the before/after a commit message needs, and it is read from the two
+report files rather than assembled by hand — so the claim can be re-run against
+the same pair.
+
+### `device lost`, `BLIND`, and `message classes`
+
+A lost device used to be invisible: the title keeps presenting failed
+submissions, the soak ends on `--for`, and the verdict said `ran past --for`.
+Now:
+
+```
+device lost   1063x: every later submission failed
+verdict       BLIND (the device was lost 1063x)
+```
+
+`BLIND` outranks the harness's own stop reason, because a device that is gone is
+a dead run whatever the clock says. And `report.txt` ends with the run's WARN and
+ERROR lines collapsed to their shapes:
+
+```
+message classes (most repeated first):
+       12x WARN victory_gpu::pipeline: no shader container in a console pipeline description; ...
+           2026-12-02T04:00:00.1Z .. 2026-12-02T04:00:12.9Z
+```
+
+A 4000-line report is a dozen distinct facts, and this is the scan that finds
+them before you read the tail.
+
+### The Vulkan counterpart of `calls-*.txt`
+
+`VICTORY_TRACE_CALLS` records the title's HLE imports. When a *submission*
+fails, `victory-gpu` records the other side — the commands that were in flight,
+with the handles the draws read through:
+
+```
+the commands in flight when the card went away commands=26
+tail=["list 0: end_rendering begin_target(0x7ff26c0bdb00/.../R32G32B32A32_SFLOAT
+  depth 0x7ff26c0c24a0/.../D32_SFLOAT_S8_UINT) bind_pipeline(0x7ff26cf28120 ...)
+  bind_descriptor_sets bind_vertex_buffers(0: 0x7ff26c0c4d10@0xb7df10) draw(3x1) ..."]
+```
+
+That is the answer to "which command did the card fault in" for a fault the
+validation layers do not name.
 
 ### The screenshot is the *current* status, not a pretty frame
 
