@@ -129,6 +129,20 @@ pub(super) fn elements(
             };
             let (name, format, slot) = (word(0), word(2), word(3));
             let offset = word(4);
+            // Reported before the pair is rejected, so a run can say what the
+            // title's input layout actually looks like rather than only that it
+            // did not parse. Measured on this title: the first pair's words are
+            // `name=0x4005cf00 format=0 slot=524296 offset=1`, which is a 64-bit
+            // shader key and its length, not an element -- see the note on
+            // [`elements`].
+            tracing::debug!(
+                name = format_args!("{name:#x}"),
+                format,
+                slot,
+                offset,
+                ok = name != 0 && (1..=189).contains(&format) && slot <= 3 && offset < 4096,
+                "a candidate input element"
+            );
             if name == 0 || !(1..=189).contains(&format) || slot > 3 || offset >= 4096 {
                 break;
             }
