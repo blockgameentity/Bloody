@@ -127,6 +127,15 @@ fn content_of(address: u64) -> u64 {
 }
 
 pub(crate) fn publish() {
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            let all = parameters(false);
+            tracing::info!(publishes = n, words = ?all, "the block a frame reads");
+        }
+    }
     let words: Vec<(u32, u64)> = parameters(false)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
