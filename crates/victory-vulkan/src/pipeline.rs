@@ -481,6 +481,56 @@ pub struct Bound {
     _stand_in: StandIn,
 }
 
+/// Where the parameters block is mapped, once [`Bound`] has made one.
+///
+/// A title's root arguments are GPU addresses, and the block the emitters read
+/// them from is a runtime array of them. Writing through this is how a console
+/// `SetGraphicsRootDescriptorTable`/`SRV`/`CBV` reaches a shader: without it
+/// every address a shader converts from the block is zero, which is a vertex
+/// with no position and no fragment at all.
+///
+/// A `std::sync::Mutex` here because this crate has no `parking_lot`
+/// dependency; the lock is taken for one u64 write and never held across a
+/// call, so there is nothing for a panic to poison.
+static PARAMETERS: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// Writes the root argument at each slot into the parameters block.
+///
+/// A slot past the block is dropped rather than truncated into its neighbour.
+pub fn write_parameters(words: &[(u32, u64)]) {
+    let Some(base) = *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) else {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+            tracing::warn!(words = words.len(), "root arguments written before the block exists");
+        }
+        return;
+    };
+    trace_words(words);
+    for &(slot, value) in words {
+        let at = slot as usize * 8;
+        if at + 8 > PARAMETERS_BYTES as usize {
+            continue;
+        }
+        // SAFETY: the block is mapped for the process's life and this offset
+        // was checked against its size; the write is one aligned u64.
+        unsafe { (base as *mut u64).add(slot as usize).write_unaligned(value) };
+    }
+}
+
+/// One line each for the first few writes, so a run can say whether the block
+/// a shader reads is being filled at all.
+fn trace_words(words: &[(u32, u64)]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(
+            words = ?words.iter().take(4).collect::<Vec<_>>(),
+            "root arguments written into the block"
+        );
+    }
+}
+
 /// How many bytes the placeholder parameters buffer holds: the emitter
 /// declares the block as a runtime-sized array of addresses, so its size is
 /// this crate's to choose, and one page covers the binds this change makes.
@@ -553,14 +603,17 @@ impl Bound {
             }
             return Err(format!("vkBindBufferMemory(parameters): {e}"));
         }
-        // Zeroed through the mapping it keeps: until the title's parameters are
-        // written into this block, a shader reads zeros from it.
+        // Zeroed through the mapping it keeps, and published so a title's root
+        // arguments can be written into it (`write_parameters`).
         // SAFETY: the memory is host visible, is not mapped elsewhere, and
         // `needs.size` is the size it was allocated with.
         match unsafe { raw.map_memory(memory, 0, needs.size, vk::MemoryMapFlags::empty()) } {
             // SAFETY: the mapping covers `needs.size` bytes and nothing else
             // reads or writes them.
-            Ok(pointer) => unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) },
+            Ok(pointer) => {
+                unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) };
+                *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(pointer as usize);
+            }
             Err(e) => {
                 // SAFETY: as above, in the reverse order of creation.
                 unsafe {

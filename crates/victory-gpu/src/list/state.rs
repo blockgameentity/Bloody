@@ -114,6 +114,58 @@ pub(super) use super::ignored_state as graphics_constants;
 pub(super) use super::ignored_state as graphics_table;
 pub(super) use super::ignored_state as graphics_view;
 pub(super) use super::ignored_state as heaps;
+
+/// One root argument, recorded and published: `(slot, address)` becomes part
+/// of the block a translated shader reads its addresses from.
+///
+/// A console `SetGraphicsRoot*` states a *GPU address*, and the emitted module
+/// converts each one out of a runtime array of `u64`s in descriptor set 0. That
+/// block is code's to write, and this title needs it written: its vertex
+/// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
+/// so its positions come out of the root arguments rather than a vertex buffer.
+fn root(compute: bool, slot: u32, address: u64) {
+    super::roots::set(compute, slot, address);
+    super::roots::publish();
+}
+
+/// `SetGraphicsRootDescriptorTable`.
+pub(super) extern "win64" fn root_table(_: This, slot: u32, handle: u64) {
+    root(false, slot, handle);
+}
+
+/// `SetGraphicsRootShaderResourceView`.
+pub(super) extern "win64" fn root_srv(_: This, slot: u32, address: u64) {
+    root(false, slot, address);
+}
+
+/// `SetGraphicsRootConstantBufferView`.
+pub(super) extern "win64" fn root_cbv(_: This, slot: u32, address: u64) {
+    root(false, slot, address);
+}
+
+/// `SetGraphicsRootUnorderedAccessView`.
+pub(super) extern "win64" fn root_uav(_: This, slot: u32, address: u64) {
+    root(false, slot, address);
+}
+
+/// The same four for a compute list: one block, and a dispatch reads the same
+/// slots.
+pub(super) extern "win64" fn root_table_c(_: This, slot: u32, handle: u64) {
+    root(true, slot, handle);
+}
+
+pub(super) extern "win64" fn root_srv_c(_: This, slot: u32, address: u64) {
+    root(true, slot, address);
+}
+
+pub(super) extern "win64" fn root_cbv_c(_: This, slot: u32, address: u64) {
+    root(true, slot, address);
+}
+
+pub(super) extern "win64" fn root_uav_c(_: This, slot: u32, address: u64) {
+    root(true, slot, address);
+}
+
 pub(super) use super::ignored_state as scissors;
 /// `OMSetRenderTargets`: counted, and each target names a title resource
 /// whose Vulkan image is made here if it is not there yet.

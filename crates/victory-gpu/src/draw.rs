@@ -1703,6 +1703,30 @@ impl State {
         }
     }
 
+    /// The root arguments in force, as `(slot, value)` pairs: what the
+    /// parameters block a shader reads must hold.
+    ///
+    /// A console root argument *is* a GPU address, and the emitted module reads
+    /// them from a runtime array of `u64`s in set 0. Every entry point that
+    /// sets one (`SetGraphicsRoot*`) lands in `roots`, so this is the one place
+    /// the whole block can be read out of.
+    pub(crate) fn parameters(&self, compute: bool) -> Vec<(u32, u64)> {
+        let roots = if compute { &self.compute } else { &self.graphics };
+        roots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, root)| match root {
+                Root::None => None,
+                Root::Table(address) | Root::View(address) => Some((slot as u32, *address)),
+                // Inline constants are not addresses: a console shader that
+                // reads them through the block would need the block to hold
+                // the *words*, which is a different shape this backend does
+                // not emit yet. Dropped rather than written as an address.
+                Root::Constants(_) => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);

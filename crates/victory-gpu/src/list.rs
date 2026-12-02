@@ -18,6 +18,7 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod roots;
 pub(crate) mod views;
 
 #[cfg(windows)]
@@ -173,6 +174,8 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     with_state_on(host_list_held(this), this, |_, s| f(s));
 }
+
+
 
 /// As [`with_state`], for a call that sets state straight onto the host
 /// list and records no work (viewports, scissors, targets, the topology): a
@@ -2442,18 +2445,18 @@ const METHODS: [(usize, *const ()); 52] = [
     (32, state::heaps as *const ()),              // 0x100
     (33, ignored_state as *const ()),             // 0x108 compute root signature
     (34, ignored_state as *const ()),             // 0x110 graphics root signature
-    (35, state::compute_table as *const ()),      // 0x118
-    (36, state::graphics_table as *const ()),     // 0x120
+    (35, state::root_table_c as *const ()),       // 0x118 compute table
+    (36, state::root_table as *const ()),         // 0x120 graphics table
     (37, state::compute_constant as *const ()),   // 0x128
     (38, state::graphics_constant as *const ()),  // 0x130
     (39, state::compute_constants as *const ()),  // 0x138
     (40, state::graphics_constants as *const ()), // 0x140
-    (41, state::compute_view as *const ()),       // 0x148 CBV
-    (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
-    (45, state::compute_view as *const ()),       // 0x168 UAV
-    (46, state::graphics_view as *const ()),      // 0x170 UAV
+    (41, state::root_cbv_c as *const ()),         // 0x148 CBV (compute)
+    (42, state::root_cbv as *const ()),           // 0x150 CBV
+    (43, state::root_srv_c as *const ()),         // 0x158 SRV (compute)
+    (44, state::root_srv as *const ()),           // 0x160 SRV
+    (45, state::root_uav_c as *const ()),         // 0x168 UAV (compute)
+    (46, state::root_uav as *const ()),           // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
     (48, state::vertex_buffers as *const ()),     // 0x180
     (50, state::targets as *const ()),            // 0x190
