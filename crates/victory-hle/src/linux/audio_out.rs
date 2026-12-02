@@ -26,11 +26,10 @@
 //! `VICTORY_MUTE=1` turns the writes into discards without reopening, which is
 //! what a CI run wants.
 
-use std::collections::VecDeque;
-
 use cpal::traits::StreamTrait;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 /// How many frames may be waiting for the device.
@@ -77,48 +76,54 @@ fn muted() -> bool {
     std::env::var_os("VICTORY_MUTE").is_some_and(|v| v == "1")
 }
 
-/// The queue the engine writes and the device's callback drains.
-struct Queue {
-    frames: Mutex<VecDeque<f32>>,
-    /// Signalled by the callback after it drains, so `write` can wake up.
-    drained: Condvar,
-    /// Set when the device's callback has failed: `write` then stops waiting
-    /// on a stream that will never ask again.
-    dead: AtomicBool,
+/// Lock-free SPSC audio queue: the engine thread pushes and the real-time
+/// `cpal` callback drains with zero mutex locks.
+struct AudioProd {
+    prod: ringbuf::HeapProd<f32>,
+    dead: Arc<AtomicBool>,
 }
 
-impl Queue {
-    fn new() -> Arc<Queue> {
-        Arc::new(Queue {
-            frames: Mutex::new(VecDeque::new()),
-            drained: Condvar::new(),
-            dead: AtomicBool::new(false),
-        })
-    }
+struct AudioCons {
+    cons: ringbuf::HeapCons<f32>,
+}
 
-    /// Pushes `frames` and waits until at most [`QUEUED`] frames are queued.
-    fn write(self: &Arc<Self>, frames: &[f32], channels: usize) {
+fn audio_ring(channels: usize) -> (AudioProd, AudioCons, Arc<AtomicBool>) {
+    // 4x `QUEUED` gives plenty of headroom for bursts while `write` paces at `QUEUED`.
+    let cap = (QUEUED * channels.max(1) * 4).max(1024);
+    let (prod, cons) = ringbuf::HeapRb::<f32>::new(cap).split();
+    let dead = Arc::new(AtomicBool::new(false));
+    (
+        AudioProd {
+            prod,
+            dead: Arc::clone(&dead),
+        },
+        AudioCons { cons },
+        dead,
+    )
+}
+
+impl AudioProd {
+    /// Pushes `frames` lock-free and paces until at most [`QUEUED`] frames wait.
+    fn write(&mut self, frames: &[f32], channels: usize) {
         let limit = QUEUED * channels.max(1);
-        let mut queued = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-        queued.extend(frames.iter().copied());
-        // A device that never drains (none opened, or a stream that failed)
-        // must not hang the engine: the wait is bounded and the write gives
-        // up rather than stalling the frame.
         let deadline = Instant::now() + Duration::from_millis(500);
-        while queued.len() > limit && !self.dead.load(Ordering::Relaxed) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                // Far behind: drop the oldest, which is what a real engine
-                // does with a device that cannot keep up.
-                let excess = queued.len() - limit;
-                queued.drain(..excess);
+        let mut offset = 0usize;
+        while offset < frames.len() {
+            let pushed = self.prod.push_slice(&frames[offset..]);
+            offset += pushed;
+            if offset >= frames.len() || self.dead.load(Ordering::Relaxed) {
                 break;
             }
-            let (next, _) = self
-                .drained
-                .wait_timeout(queued, left)
-                .unwrap_or_else(|e| e.into_inner());
-            queued = next;
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while self.prod.occupied_len() > limit && !self.dead.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -128,7 +133,7 @@ struct Device {
     /// Dropping the stream stops the device; it is the sink's whole reason to
     /// exist, so it is held here and nowhere else.
     _stream: cpal::Stream,
-    queue: Arc<Queue>,
+    prod: AudioProd,
     channels: usize,
     rate: u32,
 }
@@ -165,45 +170,34 @@ impl Device {
             );
             config = default.into();
         }
-        let queue = Queue::new();
-        let fill = {
-            let queue = Arc::clone(&queue);
-            let channels = usize::from(config.channels);
-            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let mut queued = queue.frames.lock().unwrap_or_else(|e| e.into_inner());
-                for slot in out.iter_mut() {
-                    *slot = queued.pop_front().unwrap_or(0.0);
-                }
-                let _ = channels;
-                drop(queued);
-                queue.drained.notify_all();
-            }
-        };
+        let ch = usize::from(config.channels);
+        let (prod, mut consumer, dead) = audio_ring(ch);
         let fail = {
-            let queue = Arc::clone(&queue);
+            let dead = Arc::clone(&dead);
             move |why| {
                 tracing::warn!(%why, "the sound stream stopped");
-                queue.dead.store(true, Ordering::Relaxed);
-                queue.drained.notify_all();
+                dead.store(true, Ordering::Relaxed);
             }
         };
         let stream = match format {
-            cpal::SampleFormat::F32 => device.build_output_stream(&config, fill, fail, None),
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config,
+                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let read = consumer.cons.pop_slice(out);
+                    out[read..].fill(0.0);
+                },
+                fail,
+                None,
+            ),
             // A device that does not take `f32` gets the same samples as
             // `i16`, which every host has: the conversion is a multiply, and
             // doing it in the callback is what keeps this module to one path.
             _ => device.build_output_stream(
                 &config,
-                {
-                    let queue = Arc::clone(&queue);
-                    move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        let mut queued = queue.frames.lock().unwrap_or_else(|e| e.into_inner());
-                        for slot in out.iter_mut() {
-                            let sample = queued.pop_front().unwrap_or(0.0);
-                            *slot = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                        }
-                        drop(queued);
-                        queue.drained.notify_all();
+                move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    for slot in out.iter_mut() {
+                        let sample = consumer.cons.try_pop().unwrap_or(0.0);
+                        *slot = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
                     }
                 },
                 fail,
@@ -223,8 +217,8 @@ impl Device {
         );
         Ok(Device {
             _stream: stream,
-            queue,
-            channels: usize::from(config.channels),
+            prod,
+            channels: ch,
             rate: config.sample_rate.0,
         })
     }
@@ -247,7 +241,7 @@ impl Sink for Device {
     fn write(&mut self, frames: &[f32]) {
         // The engine mixes at its own rate; a stream opened at another has the
         // device convert it. What it must not do is assume the two agree.
-        self.queue.write(frames, self.channels);
+        self.prod.write(frames, self.channels);
         let _ = self.rate;
     }
 }
@@ -328,41 +322,39 @@ mod tests {
         assert!(took.as_millis() < 200, "{took:?}");
     }
 
-    /// The queue caps what waits for the device: a write that would go past
-    /// the limit waits, and the drain wakes it. (The stream machine is not
-    /// needed: the callback's effect is a drain, which this does directly.)
+    /// The lock-free ring caps what waits for the device: a write past the
+    /// limit paces until the consumer drains.
     #[test]
     fn the_queue_bounds_what_waits_for_the_device() {
-        let queue = Queue::new();
         let channels = 2;
-        // Exactly the limit: no wait at all.
+        let (mut prod, mut cons, _dead) = audio_ring(channels);
         let limit = vec![0.0f32; QUEUED * channels];
-        queue.write(&limit, channels);
+        prod.write(&limit, channels);
         assert_eq!(
-            queue.frames.lock().unwrap().len(),
+            cons.cons.occupied_len(),
             QUEUED * channels,
             "the limit is what may wait"
         );
-        // Draining (what the callback does) lets the next write through.
-        let writer = {
-            let queue = Arc::clone(&queue);
-            std::thread::spawn(move || queue.write(&vec![0.0f32; QUEUED * channels], channels))
-        };
+        let writer = std::thread::spawn(move || {
+            prod.write(&vec![0.0f32; QUEUED * channels], channels);
+            prod
+        });
         std::thread::sleep(Duration::from_millis(20));
-        queue.frames.lock().unwrap().clear();
-        queue.drained.notify_all();
-        writer.join().expect("the writer finishes once drained");
-        assert!(queue.frames.lock().unwrap().len() <= QUEUED * channels);
+        let mut drain = vec![0.0f32; QUEUED * channels];
+        let drained = cons.cons.pop_slice(&mut drain);
+        assert_eq!(drained, QUEUED * channels);
+        let _prod = writer.join().expect("the writer finishes once drained");
+        assert!(cons.cons.occupied_len() <= QUEUED * channels);
     }
 
     /// A dead stream does not hang the engine: the wait ends.
     #[test]
     fn a_dead_stream_ends_the_wait() {
-        let queue = Queue::new();
-        queue.frames.lock().unwrap().extend(vec![0.0f32; QUEUED * 4]);
-        queue.dead.store(true, Ordering::Relaxed);
+        let (mut prod, _cons, dead) = audio_ring(2);
+        let _ = prod.prod.push_slice(&vec![0.0f32; QUEUED * 4]);
+        dead.store(true, Ordering::Relaxed);
         let began = Instant::now();
-        queue.write(&vec![0.0f32; QUEUED * 2], 2);
+        prod.write(&vec![0.0f32; QUEUED * 2], 2);
         assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
     }
 
