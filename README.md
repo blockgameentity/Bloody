@@ -87,9 +87,16 @@ Three switches bracket the remaining fault, and each is a run:
 nothing in the pass's state, nothing in the shaders' text. The vertex module
 declared `gl_VertexIndex` and never loaded it, so every vertex of a draw
 computed one address; it is now seeded into `v0` (the console's own vertex
-index), and the frame is still blank — so at least one more defect sits between
-the vertex fetch and the target, and the report's `picture`/`milestones`/`words`
-lines are what will show it.
+index). That seed then broke six vertex modules outright — the registers it
+first named were declared *after* the seed's own stores, which is
+`spirv-val`'s "all `OpVariable` instructions in a function must be the first
+instructions in the first block", so six pipelines in every run were refused
+and only two were ever made. The declaration point now precedes the seed:
+a 20 s soak reports no translation refusal at all and
+`a title pipeline is now a Vulkan pipeline pipelines=4` where it read
+`pipelines=2` and six refusals (`target/loop/fix1`). The frame is still blank,
+so at least one more defect sits between the vertex fetch and the target, and
+the report's `picture`/`milestones`/`words` lines are what will show it.
 
 What does not, yet:
 

@@ -305,6 +305,14 @@ impl<'a> Emitter<'a> {
     pub(crate) fn run(&mut self, b: &mut Builder, function: Function) {
         self.block = function.entry.label;
         self.function_variables(b);
+        // Later `OpVariable`s go here: after the ones just declared, before
+        // any body. This is set *before* the vertex seed below, because a
+        // register first named there (`v0`, and the registers an attribute is
+        // fetched into) is declared at this point too -- setting it after the
+        // seed appended those variables after the seed's own instructions,
+        // which `spirv-val` refuses and which is why six vertex modules in a
+        // run never became pipelines.
+        self.decls_at = Some(b.function_len());
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is
@@ -335,9 +343,6 @@ impl<'a> Emitter<'a> {
         self.labels = (0..self.ir.blocks.len())
             .map(|_| b.reserve_label().label)
             .collect();
-        // Later `OpVariable`s go here: after the ones just declared, before
-        // the branch out of the entry block.
-        self.decls_at = Some(b.function_len());
         if self.use_machine {
             // The machine's head: the entry block branches into the loop and
             // the shader's blocks are dispatched from it.
