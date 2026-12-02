@@ -330,4 +330,18 @@ pub(super) extern "win64" fn topology(_: This, topology: u32) {
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};
-pub(super) use super::ignored_state as viewports;
+/// `RSSetViewports`: the console's viewport rectangles.
+///
+/// Discarded on this path today -- the rendering pass sets its own -- and a
+/// title that states a zero-area or off-target viewport is therefore ignored
+/// rather than honoured, which is harmless. Logged because an empty picture
+/// with everything else sound is exactly what a wrong viewport looks like.
+pub(super) extern "win64" fn viewports(_: This, count: u32, views: *const [f32; 6]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 && !views.is_null() && count > 0 {
+        // SAFETY: the title passes `count` viewports.
+        let all = unsafe { std::slice::from_raw_parts(views, count as usize) };
+        tracing::warn!(count, views = ?all, "the title states a viewport");
+    }
+}
