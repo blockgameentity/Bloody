@@ -190,6 +190,18 @@ impl Interface {
     /// here is one nothing fills: Vulkan refuses the mismatch with
     /// `VUID-VkGraphicsPipelineCreateInfo-Input-07904`. Declaring none is the
     /// honest interface.
+    ///
+    /// **What is missing, and it is the whole of why a frame is blank**: a
+    /// vertex shader's attributes are `Input::Attribute { row, channel }` in
+    /// `victory_shader::io::Io`, and the emitter already holds the register
+    /// each one arrives in (`Emitter::regs`, filled from the IR's inputs) --
+    /// but no arm *loads* it from a declared `Input`, so every attribute reads
+    /// as an uninitialised function variable, which is a zero clip position
+    /// and no rasterised fragment. The load needs two pieces that do not exist
+    /// yet: `VkVertexInputAttributeDescription`s (the pipeline carries none)
+    /// and a device buffer over the title's vertex bytes (`victory-gpu`'s
+    /// `resource::Memory` is CPU memory only -- see its doc for the two
+    /// designs that would change it).
     fn declare_vertex_inputs(&mut self, module: &mut Module, _io: &Io) {
         let index = module.builtin(BuiltIn::VertexIndex, module.u32_ty);
         self.builtins.insert(
