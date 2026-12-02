@@ -40,46 +40,63 @@ Measured, not assumed: every number below comes from `victory-soak` and its
 `report.json` on this machine — **Intel Core i7-14700K** (20 cores, 28 threads),
 **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan
 1.4.357, the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it
-is not in the table.
+is not in the table. Run: `victory-soak --for 20 --stall 8 --screenshot last
+--fail-on-vuid --min-frames 5` (`target/loop/readme`).
 
 | | |
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
 | Console services up | `xgameruntime`, GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
-| Vulkan 1.4 backend | `hostImageCopy` (zero-staging texture upload & readback), `maintenance5` (inline shader modules), `maintenance6` (null index buffer binding), `pushDescriptor`, `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness` |
-| Pipelines built | **7 Vulkan pipelines built** (0 readback timeouts) |
-| Draws issued | **630 draws/s** (`drawn=630` on frame 497, `blocked="nothing"`) |
-| Frames presented | **497 in a 20 s soak** (`target/loop/readme-vk14`), until `--for` ends it |
-| Screenshot | excluded — frame 3 currently draws only a 2-colour white-vs-black triangle (`#ffffffff 51%, #000000ff 49%`, stand-in white texture over black clear; excluded by `--assert-picture drawn` until real multi-colour textures/UI render) |
-| Validation | **0 VUIDs, 0 lost devices** under `VK_LAYER_KHRONOS_validation` (`--fail-on-vuid: PASSED`) |
-| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), **2699 MiB peak RSS** |
+| Vulkan 1.4 in use | `hostImageCopy` (texture upload, readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters); `geometryShader` for rectangle lists. Enabled but not yet used: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
+| Pipelines built | **8 graphics + 1 compute**, **0 translation refusals**, 0 readback timeouts |
+| Work issued | **630 draws and 30 dispatches** per frame line, every one executed (`drawn=630`, `dispatched=30`) |
+| Frames presented | **524 in a 20 s soak**, until `--for` ends it |
+| Render targets | 4K `R8G8B8A8_UNORM` as the title asks (DXGI 28), not the `R32G32B32A32_SFLOAT` the old format table made of it |
+| Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
+| Where it stops | nowhere: it runs until the soak's clock ends it, **2831 MiB peak RSS** |
 | Crashes | **none** in the current runs |
+| Picture | **one flat colour**: black `#00000000` until about frame 400, then `#ffff00` with alpha 0 on every pixel |
 
 ### The status picture
 
-*(Excluded: the current frame draws only a 2-colour white-vs-black triangle from the stand-in texture in Descriptor Set 1, which is not a real scene. A status screenshot will be added once real multi-colour textures/UI render.)*
+![Frame 508: the whole 3840x2160 target one flat yellow](docs/status/frame-508-flat-yellow.png)
+
+*Frame 508 of `target/loop/readme`, scaled to 960x540 with the alpha dropped as
+a display drops it: **solid yellow, every pixel exactly (255, 255, 0) with alpha
+0**. Earlier frames are solid `#00000000`. Geometry is not what is missing:
+`VICTORY_FRAGMENT_TEST=1,0,0,1` turns the same frames solid red edge to edge,
+so the passes rasterise the whole target — what the pixel shaders compute is
+the blocker.*
 
 ```
-milestones    first draw yes · first capture never · first VUID never · 497 presented
-shaders       7 pipelines built · 1 translation refusals · 0 readback timeouts
-rss           3 MiB at start, 2699 MiB at end, 2699 MiB peak
+milestones    first draw yes · first capture frame 24 · first VUID never · 524 presented
+shaders       8 pipelines built · 0 translation refusals · 0 readback timeouts
+picture       3840x2160 blank (one flat colour): 1 of 4096 sampled pixels, common #ffff0000
+rss           4 MiB at start, 2831 MiB at end, 2831 MiB peak
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
 ```
 
-### What moved the frame from black to drawn
+### What moved since the last Status
 
-Five fixes in the shader emitter, GPU layer, and Vulkan backend brought real pixels to the render target:
-
-1. **GFX10 inline float constants (`4b55148`)**: `const_value()` and `scalar_operand()` returned `0` for inline float codes `240..=248` (`0.5`..`1/(2*pi)`), turning every `v_mov_b32 w, 1.0` into `gl_Position.w = 0.0` (clipping every vertex).
-2. **Null-guarded `PhysicalStorageBuffer` loads/stores (`4b55148`)**: guarding physical accesses on `addr != 0` eliminated the GPU MMU hang on unset root parameters (2 frames stalled -> 264–404 frames running cleanly).
-3. **`root_layout` slot mapping & table-loaded CBV indirection (`f38edfb`)**: mapped `Address.param` through `program.layout[param].slot` (e.g. `param=22 -> slot=0`), stamped each 32-byte descriptor slot's resolved Vulkan device address at `+16`, indirected `Source::Loaded` descriptors through `+16`, and honoured `Fields::Smem { offset, soffset }` on `s_buffer_load_*`.
-4. **RGBA8 vertex colour, set-1 stand-in array, and 2D `image_sample` UV (`fb93f3d`)**: mapped 1-dword undescribed vertex attributes (`0xffffffff` packed colour) to `VK_FORMAT_R8G8B8A8_UNORM` instead of `R32_SFLOAT` (`NaN`), populated all 256 set-1 descriptors with the white stand-in, and extracted the 2D `v` coordinate from `reg + 1`.
-5. **Per-draw dynamic parameters ring & `"vVIE"` tag guard (`8316ce6`)**: replaced the single racy parameters buffer with a 4096×512B `STORAGE_BUFFER_DYNAMIC` ring bound per publish, and checked the `"vVIE"` tag at `+0` before dereferencing `+16`.
+1. **Rectangle lists (`0c8c80c`)**: topology 17 was drawn as a triangle list, so
+   every full-screen pass covered half the target. A generated geometry stage
+   completes the fourth corner; the forced-red frame went from 51 % to 100 %.
+2. **Viewport flip (`1985f67`)**: console `+y` is now the top of the target;
+   the picture had been upside down.
+3. **Compute pipelines (`9693f8c`)**: a compute `SetPipelineState` was refused
+   by the graphics path, so `dispatched=0` every frame; now 30 of 30 run, after
+   `v_subrev_f32`, `v_fmaak_f32` and explicit-LOD `image_sample` in compute.
+4. **DXGI formats (`fc835e0`)**: the console format table was guesswork (28 as
+   RGBA32F, 61 as RGBA8); it now follows `dxgiformat.h`. Frames 307 -> 367 in
+   15 s, RSS peak 3004 -> 2897 MiB.
 
 What is next:
 
-- **real texture binding into Descriptor Set 1**: `image_sample` currently samples the opaque white stand-in (producing the white triangle); binding the title's actual `View::Shader` / `View::Placed` textures into Set 1 will bring the real textured content to screen;
-- **full quad / index-buffer & later-frame rendering**: the first triangle covers the upper-left half of the screen (`#ffffffff 51% / #000000ff 49%`), and later frames past ~400 transition to a black loading screen.
+- **what the pixel shaders read**: pass 1's vertex shader loads its colour
+  through a buffer descriptor in user SGPRs `s[0:3]` that its translation
+  reports as `user_data=[]`; the full-screen passes multiply by constants read
+  through root-parameter pointers. Either reading zero is a black frame, and a
+  constant read wrong is a flat colour like the one above.
 
 ### What this instrument now holds
 
