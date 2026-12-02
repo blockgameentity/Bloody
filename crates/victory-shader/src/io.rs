@@ -206,12 +206,18 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             (loaded, &inputs[..], &[][..])
         }
         (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
-            let mut loaded = vec![
-                (Reg::V(0), Input::VertexId),
-                (Reg::V(2), Input::PrimitiveId),
-                (Reg::V(3), Input::InstanceId),
-            ];
-            for i in inputs {
+            // The console's vertex system values (vertex, primitive and
+            // instance index) live in SGPRs, not in the attribute VGPRs: a
+            // fetched attribute's dword is `vgpr + channel`, so pre-loading
+            // `v0..v3` as system values overwrote four attribute channels with
+            // indices -- which is a position made of vertex indices, and a
+            // triangle that collapses. Measured: the position export reads
+            // `V(1), V(2), V(3), V(0)`, exactly the registers this used to
+            // claim for system values, while the shader's own fetches put the
+            // vertex's bytes there.
+            let mut loaded: Vec<(Reg, Input)> = Vec::new();
+            for (at, i) in inputs.iter().enumerate() {
+                let _ = at;
                 for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
                     let input = Input::Attribute {
                         row: i.row,
