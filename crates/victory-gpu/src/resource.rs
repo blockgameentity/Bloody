@@ -1352,12 +1352,16 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // the slot leaves a lower address outside every import, `device_address_of`
     // answers the title's own pointer, and the shader's first read of it faults
     // the GPU. The mapping is the unit the host actually has.
+    const CHUNK: u64 = 16 << 20;
     let (map_start, map_end) = mapped_range(address).unwrap_or((address & !(ALIGN - 1), 0));
-    let base = map_start & !(ALIGN - 1);
-    // A mapping can be enormous; 64 MiB of it is what a title's resource can
-    // plausibly name, and an import the driver refuses is no import at all.
-    let span = (map_end.saturating_sub(base)).min(64 << 20);
-    if span < ALIGN {
+    // A title VirtualAlloc arena can be gigabytes wide; capping `span` while
+    // always starting at `map_start` left addresses above `map_start + span`
+    // uncovered and re-imported the same first slice until OOM. Slice the
+    // mapping into `CHUNK`-sized windows containing `address`.
+    let rel = address.saturating_sub(map_start);
+    let base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
+    let span = (map_end.saturating_sub(base)).min(CHUNK);
+    if span < ALIGN || address < base || address >= base.saturating_add(span) {
         return None;
     }
     let queue = crate::record::shared()?;
