@@ -658,9 +658,31 @@ impl Command {
                     depth_view = Some(*view);
                 }
                 commands.barrier(&barriers);
-                let clears = vec![vk::ClearValue {
-                    color: vk::ClearColorValue { float32: *clear },
-                }];
+                // One clear per attachment. A depth attachment takes the
+                // last one, and its `clear_value` is read as a depth/stencil
+                // struct, not as `float32` -- so the depth target is cleared
+                // to its own depth (1.0, the far plane) and not to the colour
+                // `float32[0]`, which for this title's clear is 0.0: a depth
+                // buffer cleared to zero rejects every fragment.
+                //
+                // A `D32_SFLOAT_S8_UINT` target needs a stencil clear too;
+                // leaving it `UNDEFINED` clears the depth and leaves the
+                // stencil undefined, which is not a validation error and is a
+                // draw that may pass or fail per driver.
+                let mut clears: Vec<vk::ClearValue> = color
+                    .iter()
+                    .map(|_| vk::ClearValue {
+                        color: vk::ClearColorValue { float32: *clear },
+                    })
+                    .collect();
+                if depth.is_some() {
+                    clears.push(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    });
+                }
                 commands.begin_rendering(&views, depth_view, *extent, &clears);
             }
             Command::BindPipeline {
