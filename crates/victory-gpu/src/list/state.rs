@@ -315,6 +315,19 @@ pub(super) extern "win64" fn targets(
 }
 pub(super) use super::ignored_state as stencil_ref;
 pub(super) use super::ignored_state as depth_bounds;
-pub(super) use super::ignored_state as topology;
+/// `IASetPrimitiveTopology`: the console's topology.
+///
+/// The Vulkan path discards it today, and a pipeline is created with
+/// `TRIANGLE_LIST` whatever the title stated. A strip drawn as a list is a
+/// triangle that covers nothing, so what the title asks for is worth a line
+/// until the pipeline carries it.
+pub(super) extern "win64" fn topology(_: This, topology: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(topology, "the title states a primitive topology");
+    }
+}
 pub(super) use super::views::{index_buffer, vertex_buffers};
 pub(super) use super::ignored_state as viewports;
