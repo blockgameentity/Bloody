@@ -146,7 +146,16 @@ local function auto_continue_value()
         home = (out_tail(env) or ""):gsub("%s+", "")
     end
     local lever = nil
-    for _, file in ipairs({ home .. "/.config/renai/config.toml", "/etc/renai/config.toml" }) do
+    -- The file this build actually reads first. It adopts `~/.renai` as its
+    -- configuration root (`renai-config/src/dirs.rs`), so probing only
+    -- `~/.config/renai/config.toml` read a file nothing loads -- and a loop
+    -- that reports the wrong lever reports a loop that works when it does not.
+    for _, file in ipairs({
+        home .. "/.renai/settings.toml",
+        home .. "/.config/renai/config.toml",
+        "/etc/renai/settings.toml",
+        "/etc/renai/config.toml",
+    }) do
         if home ~= "" or file:sub(1, 1) == "/" then
             local result = run_child("cat", { file }, 5000)
             if result ~= nil then
