@@ -19,6 +19,8 @@ use crate::{HleModule, hle_export};
 mod queue;
 #[path = "portable_reads.rs"]
 mod portable_reads;
+#[path = "portable_exec.rs"]
+mod exec;
 
 use queue::{DStorageFile, Instance, QueueState, StatusArray};
 

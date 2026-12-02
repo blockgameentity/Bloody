@@ -1,8 +1,9 @@
-//! Portable DirectStorage file, status array, and synchronous queue execution.
+//! Portable DirectStorage file, status array, and queue.
 //!
 //! Matches the Xbox Series console ABI (`IDStorageFileX`, `IDStorageStatusArrayX`,
-//! `IDStorageQueueX`) and executes submitted requests synchronously using `pread`
-//! (on Unix) / `seek+read` (fallback), `zlib-rs`, and `victory_formats::bcpack`.
+//! `IDStorageQueueX`). A `Submit` completes before it returns: its reads run on
+//! the read pool in [`super::exec`], one span between two status entries at a
+//! time, and its statuses and fence signals are written in queue order after.
 
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -12,20 +13,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
-use victory_formats::bcpack::{self, Tables};
 
+use super::exec::{MEMORY_SOURCE, execute_all};
 use super::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_PENDING, E_POINTER, S_OK};
-
-const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
-const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
-
-const ZLIB: u64 = 1;
-const BCPACK: u64 = 0xf << 1;
-const PAGE_DESTINATION: u64 = 1 << 21;
-const MEMORY_SOURCE: u64 = 1 << 22;
-/// The largest single transfer a request may describe. A title's own reads are
-/// tens of KiB; anything near this is a request read through the wrong offsets.
-const MAX_TRANSFER: usize = 64 << 20;
 
 /// Generic ref-counted COM instance with vtable first.
 #[repr(C)]
@@ -142,9 +132,13 @@ type StatusRef = *mut Instance<StatusArray>;
 
 extern "win64" fn status_result(this: StatusRef, index: u32) -> i32 {
     let entries = &unsafe { &*this }.state.entries;
-    entries
+    let result = entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING {
+        super::portable_reads::polled_pending(this as usize, index);
+    }
+    result
 }
 
 extern "win64" fn status_is_complete(this: StatusRef, index: u32) -> bool {
@@ -189,6 +183,9 @@ pub struct Request {
 
 // SAFETY: pointers in Request belong to guest memory valid until completion.
 unsafe impl Send for Request {}
+// SAFETY: a `Request` is a plain record the read pool only reads; what its
+// pointers name is written by the one read that owns it.
+unsafe impl Sync for Request {}
 
 #[repr(C)]
 pub struct QueueInfo {
@@ -240,6 +237,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     if req.options & MEMORY_SOURCE == 0 && plausible_object(req.source) {
         add_ref_instance(req.source.cast::<Instance<DStorageFile>>());
     }
+    super::portable_reads::unsubmitted(1);
     unsafe { &*this }.state.pending.lock().push(Command::Read(req));
 }
 
@@ -248,7 +246,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
 /// so they are untrusted; the check is what keeps a bad one a no-op instead of
 /// a fault inside this module, where the report would name our frame and not
 /// the title's.
-fn plausible_object(pointer: *const c_void) -> bool {
+pub(super) fn plausible_object(pointer: *const c_void) -> bool {
     !pointer.is_null() && (pointer as usize) % 8 == 0
 }
 
@@ -261,6 +259,7 @@ extern "win64" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
         slot.store(E_PENDING, Ordering::Release);
     }
     add_ref_instance(array);
+    super::portable_reads::unsubmitted(1);
     unsafe { &*this }.state.pending.lock().push(Command::Status {
         array: array as usize,
         index,
@@ -284,6 +283,7 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
     }
     let f = fence as usize;
     unsafe { com::<extern "win64" fn(usize) -> u32>(f, 0x08)(f) };
+    super::portable_reads::unsubmitted(1);
     unsafe { &*this }.state.pending.lock().push(Command::Signal {
         fence: f,
         value,
@@ -291,27 +291,17 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
 }
 
 extern "win64" fn submit(this: QueueRef) {
+    let started = std::time::Instant::now();
     let q = &unsafe { &*this }.state;
     let cmds = std::mem::take(&mut *q.pending.lock());
+    super::portable_reads::unsubmitted(-(cmds.len() as i64));
     let mut batch_err = S_OK;
+    let mut reads: Vec<Request> = Vec::new();
     for cmd in cmds {
         match cmd {
-            Command::Read(req) => {
-                let res = execute_read(&req);
-                super::portable_reads::note_read(u64::from(req.options), u64::from(req.source_size), u64::from(req.destination_size), res);
-                if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
-                    release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
-                }
-                if let Err(hr) = res {
-                    if batch_err == S_OK {
-                        batch_err = hr;
-                    }
-                    if q.errors.fetch_add(1, Ordering::Relaxed) == 0 {
-                        q.first_error.store(hr, Ordering::Release);
-                    }
-                }
-            }
+            Command::Read(req) => reads.push(req),
             Command::Status { array, index } => {
+                batch_err = run_reads(q, &mut reads, batch_err);
                 let ptr = array as StatusRef;
                 let entries = &unsafe { &*ptr }.state.entries;
                 if let Some(slot) = entries.get(index as usize) {
@@ -321,12 +311,41 @@ extern "win64" fn submit(this: QueueRef) {
                 batch_err = S_OK;
             }
             Command::Signal { fence, value } => {
+                batch_err = run_reads(q, &mut reads, batch_err);
                 // ID3D12Fence::Signal is at vtable offset 0x48 (slot 9).
                 let _ = unsafe { com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x48)(fence, value) };
                 let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
             }
         }
     }
+    run_reads(q, &mut reads, batch_err);
+    super::portable_reads::submitted(started);
+}
+
+/// Runs the reads gathered since the last status or signal -- together, on the
+/// read pool -- and returns the span's first failure in queue order (or
+/// `batch_err`, if one came before them). Each read's file reference is let go
+/// once it is done; a failure also goes to the queue's error record.
+fn run_reads(q: &QueueState, reads: &mut Vec<Request>, mut batch_err: i32) -> i32 {
+    if reads.is_empty() {
+        return batch_err;
+    }
+    let results = execute_all(reads);
+    for (req, res) in reads.drain(..).zip(results) {
+        super::portable_reads::note_read(req.options, u64::from(req.source_size), u64::from(req.destination_size), res);
+        if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
+            release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
+        }
+        if let Err(hr) = res {
+            if batch_err == S_OK {
+                batch_err = hr;
+            }
+            if q.errors.fetch_add(1, Ordering::Relaxed) == 0 {
+                q.first_error.store(hr, Ordering::Release);
+            }
+        }
+    }
+    batch_err
 }
 
 extern "win64" fn queue_close(this: QueueRef) {
@@ -409,151 +428,6 @@ pub fn queue_vtable() -> &'static [usize] {
             .into_boxed_slice(),
         )
     })
-}
-
-
-fn execute_read(req: &Request) -> Result<(), i32> {
-    if req.destination.is_null() {
-        return Err(E_INVALIDARG);
-    }
-    let src_len = req.source_size as usize;
-    let dst_len = req.destination_size as usize;
-    // A request's sizes come from the title, so they are bounded before they
-    // become an allocation: `vec![0u8; source_size]` with a word read off the
-    // wrong offset is a 4 GiB ask.
-    if src_len > MAX_TRANSFER || dst_len > MAX_TRANSFER {
-        return Err(E_INVALIDARG);
-    }
-    let mut src = vec![0u8; src_len];
-    read_source(req, &mut src)?;
-
-    // Bit 0 is set on every one of this title's reads (`options == 1`), each
-    // with a destination of 64 KiB and a source of ~18 KiB: a compressed chunk
-    // with the uncompressed size in the destination. `UncompressedSize` itself
-    // stays zero, so it cannot be used to tell a compressed request from a
-    // plain one -- copying these through raw instead feeds the title its own
-    // compressed bytes, which it consumes as data and dies on (`+0x248febc`,
-    // inside its `unordered_map`).
-    let use_zlib = req.options & ZLIB != 0;
-    let bc_fmt = ((req.options & BCPACK) >> 1) as u8;
-
-    let payload = if use_zlib && bc_fmt != 0 {
-        let mut mid = vec![0u8; req.intermediate_size.max(req.destination_size) as usize];
-        let n = inflate_zlib(&src, &mut mid)?;
-        mid.truncate(n);
-        unpack_bcpack(&mid, bc_fmt, dst_len)?
-    } else if use_zlib {
-        let mut out = vec![0u8; dst_len];
-        let n = inflate_zlib(&src, &mut out)?;
-        out.truncate(n);
-        out
-    } else if bc_fmt != 0 {
-        unpack_bcpack(&src, bc_fmt, dst_len)?
-    } else {
-        src
-    };
-
-    let write_len = payload.len().min(dst_len);
-    if req.options & PAGE_DESTINATION != 0 {
-        return write_pages(req, &payload[..write_len]);
-    }
-    // SAFETY: guest destination buffer holds at least `destination_size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(payload.as_ptr(), req.destination.cast::<u8>(), write_len);
-    }
-    Ok(())
-}
-
-/// A `PAGE_DESTINATION` read: `destination` is an array of 64 KiB physical
-/// page numbers (as `XMemAllocatePhysicalPages` gave them out), and the low
-/// 16 bits of `page_offset` are where in the first page the bytes start. The
-/// pages need not be mapped anywhere; whoever maps them later sees the bytes.
-fn write_pages(req: &Request, bytes: &[u8]) -> Result<(), i32> {
-    const PAGE: usize = 64 * 1024;
-    let offset = (req.page_offset & 0xffff) as usize;
-    let count = (offset + bytes.len()).div_ceil(PAGE);
-    // SAFETY: the title's page list for this request, `count` entries long
-    // for the bytes it asked for.
-    let pages = unsafe { std::slice::from_raw_parts(req.destination.cast::<usize>(), count) };
-    if crate::modules::xmem::write_physical(pages, offset, bytes) {
-        Ok(())
-    } else {
-        tracing::warn!(
-            pages = format_args!("{pages:#x?}"),
-            offset,
-            len = bytes.len(),
-            "dstorage(portable): a page destination names a page we never handed out"
-        );
-        Err(E_INVALIDARG)
-    }
-}
-
-fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
-    if req.options & MEMORY_SOURCE != 0 {
-        if req.source.is_null() {
-            return Err(E_INVALIDARG);
-        }
-        unsafe {
-            out.copy_from_slice(std::slice::from_raw_parts(req.source.cast::<u8>(), out.len()));
-        }
-        return Ok(());
-    }
-    if !plausible_object(req.source) {
-        return Err(E_INVALIDARG);
-    }
-    let file = &unsafe { &*req.source.cast::<Instance<DStorageFile>>() }.state;
-    let mut done = 0usize;
-    while done < out.len() {
-        match file.read_at(&mut out[done..], req.offset + done as u64) {
-            Ok(0) => return Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(_) => return Err(E_INVALIDARG),
-        }
-    }
-    Ok(())
-}
-
-fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let out_len = out.len();
-    let mut scratch = [0u8; 1];
-    let dest = if out_len == 0 { &mut scratch[..] } else { out };
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    let status = loop {
-        match state.decompress(
-            &source[in_pos..],
-            &mut dest[out_pos..],
-            zlib_rs::InflateFlush::NoFlush,
-        ) {
-            Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-            Ok(zlib_rs::Status::Ok) => {
-                let next_in = state.total_in() as usize;
-                let next_out = state.total_out() as usize;
-                if next_in == in_pos && next_out == out_pos {
-                    break Ok(zlib_rs::Status::BufError);
-                }
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            other => break other,
-        }
-    };
-    let written = state.total_out() as usize;
-    match status {
-        Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-        _ => Err(INVALID_DATA),
-    }
-}
-
-fn unpack_bcpack(source: &[u8], fmt: u8, dst_len: usize) -> Result<Vec<u8>, i32> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    let tables = TABLES
-        .get_or_init(|| Tables::builtin().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|_| E_NOTIMPL)?;
-    let mut out = vec![0u8; dst_len];
-    bcpack::decode(fmt, source, &mut out, tables).map_err(|_| INVALID_DATA)?;
-    Ok(out)
 }
 
 /// Slot `slot` of `object`'s vtable, read the way a caller would read it.
