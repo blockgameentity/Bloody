@@ -440,6 +440,11 @@ impl<'a> Emitter<'a> {
         // shape of garbage and not a crash -- exactly the kind of wrong that
         // survives to a black frame. Printed once per (param, slot), because
         // the fix is at the layout, not per instruction.
+        //
+        // The value is *right* when `resolve_table_address` finds the view tag
+        // in the slot it names (`s[code] == VIEW_TAG`), which is why this is a
+        // warning and not a refusal: the emitter's own null-and-tag guarded
+        // indirection is what makes a table a legitimate base here.
         if let Some(entry) = layout_entry
             && entry.root == victory_shader::RootType::Table
         {
@@ -457,8 +462,9 @@ impl<'a> Emitter<'a> {
                     param,
                     slot,
                     table_offset_dwords = entry.table_offset_dwords,
-                    "a descriptor table is used as a buffer base: block[slot] is the \
-                     table's address, not the descriptor it holds"
+                    "a descriptor table is a buffer base here: the slot's stamped \
+                     device address is used when it carries the view tag, and the \
+                     table's own bytes otherwise"
                 );
             }
         }
