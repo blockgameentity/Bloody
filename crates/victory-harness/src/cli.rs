@@ -127,6 +127,12 @@ pub struct Options {
     pub frame_dump: bool,
     /// Run the automated 4-stage blank-screen bisect ladder (`--bisect-blank`).
     pub bisect_blank: bool,
+    /// Stop cleanly as soon as the title presents frame N (`--until-frame N`).
+    pub until_frame: Option<u64>,
+    /// Cap draws per render pass (`--draw-limit N`, child `VICTORY_DRAW_LIMIT=N`).
+    pub draw_limit: Option<usize>,
+    /// Also dump offscreen pass targets alongside `current.png` (`--dump-passes`).
+    pub dump_passes: bool,
 }
 
 impl Options {
@@ -186,6 +192,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         stacks_at: Vec::new(),
         frame_dump: false,
         bisect_blank: false,
+        until_frame: None,
+        draw_limit: None,
+        dump_passes: false,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -260,6 +269,19 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
             "--bisect-blank" => options.bisect_blank = true,
+            "--until-frame" => {
+                let n = value("--until-frame")?;
+                options.until_frame = Some(n.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--until-frame wants a whole frame count, not `{n}`")
+                })?);
+            }
+            "--draw-limit" => {
+                let n = value("--draw-limit")?;
+                options.draw_limit = Some(n.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--draw-limit wants a whole draw count, not `{n}`")
+                })?);
+            }
+            "--dump-passes" => options.dump_passes = true,
             "--stacks-at" => {
                 for part in value("--stacks-at")?.split(',').filter(|p| !p.trim().is_empty()) {
                     options.stacks_at.push(duration_of("--stacks-at", part.trim())?);

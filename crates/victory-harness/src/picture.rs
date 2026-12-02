@@ -177,7 +177,8 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
     let colours = ranked.len();
     let common = ranked.first().map(|(px, _)| *px).unwrap_or([0; 4]);
     ranked.truncate(3);
-    let stats = crate::picture_stats::PixelStats::scan(width, height, &rgba, common);
+    let mut stats = crate::picture_stats::PixelStats::scan(width, height, &rgba, common);
+    stats.write_crop(path, width, height, &rgba);
     Ok(Picture {
         path: path.to_path_buf(),
         width,

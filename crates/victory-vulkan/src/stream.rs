@@ -622,8 +622,32 @@ impl Stream {
         let mut held: Option<&Command> = None;
         let mut held_sets: Option<&Command> = None;
         let mut open_color: Vec<(vk::Image, vk::Format)> = Vec::new();
+        let draw_limit: Option<usize> = {
+            static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            *LIMIT.get_or_init(|| {
+                std::env::var("VICTORY_DRAW_LIMIT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+        };
+        let mut draws_in_pass: usize = 0;
         for command in &self.commands {
             let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
+            if opens {
+                draws_in_pass = 0;
+            }
+            if matches!(
+                command,
+                Command::Draw { .. }
+                    | Command::DrawIndexed { .. }
+                    | Command::DrawIndirect { .. }
+                    | Command::DrawIndexedIndirect { .. }
+            ) {
+                if draw_limit.is_some_and(|lim| draws_in_pass >= lim) {
+                    continue;
+                }
+                draws_in_pass += 1;
+            }
             if let Command::BeginTarget { color, .. } = command {
                 open_color.clear();
                 for (image, _, format) in color {

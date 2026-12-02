@@ -25,6 +25,11 @@ use super::This;
 static LAST: Mutex<Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)>> =
     Mutex::new(None);
 
+/// Host addresses and stride of the most recent VB/IB binds (for `--frame-dump`).
+pub(crate) static LAST_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LAST_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LAST_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The vertex and index binds in force, for a list that draws.
 pub(crate) fn current_bind()
 -> Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)> {
@@ -143,6 +148,8 @@ pub(crate) extern "win64" fn vertex_buffers(
     // title states it once per view and the pipeline is made on first bind,
     // which is why this is state rather than an argument.
     if let Some(view) = views.first() {
+        LAST_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+        LAST_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
         let stride_changed = crate::pipeline::vulkan::set_stride(view.stride);
         if stride_changed
             && let Some((_, shaders)) = crate::pipeline::vulkan::current_bind()
@@ -229,6 +236,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
+    LAST_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
     let Some((buffer, offset)) = crate::resource::device_place(view.address) else {
         let Some(buffer) = crate::resource::import_at(view.address) else {
             crate::resource::unmirrored(view.address);

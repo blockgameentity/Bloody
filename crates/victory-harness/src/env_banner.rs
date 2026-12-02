@@ -68,9 +68,28 @@ pub fn collect_from(
     if let Some(brk) = options.break_rva.as_deref() {
         out.push(format!("--break={brk}"));
     }
+    if let Some(n) = options.until_frame {
+        out.push(format!("--until-frame={n}"));
+    }
+    if let Some(n) = options.draw_limit {
+        out.push(format!("--draw-limit={n}"));
+    }
+    if options.dump_passes {
+        out.push("--dump-passes".to_owned());
+    }
     out.sort();
     out.dedup();
     out
+}
+
+/// Extracts `frame=<N>` from a `frame presented` or `a screenshot was written` line.
+pub fn parse_frame_number(line: &str) -> Option<u64> {
+    if !line.contains("frame presented") && !line.contains("a screenshot was written") {
+        return None;
+    }
+    let after = line.split("frame=").nth(1)?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Formats the `overrides` header line for `report.txt` / terminal output.
@@ -79,6 +98,29 @@ pub fn line(overrides: &[String]) -> String {
         "overrides     none (plain run)".to_owned()
     } else {
         format!("overrides     {}", overrides.join(" · "))
+    }
+}
+
+/// Optional `hotpath` profiler guard for `victory-soak --cpu`.
+pub(crate) struct Hotspots {
+    guard: Option<hotpath::HotpathGuard>,
+    out: std::path::PathBuf,
+}
+
+impl Hotspots {
+    pub(crate) fn start(options: &Options) -> Self {
+        Self {
+            guard: Some(hotpath::HotpathGuardBuilder::new("victory-soak").build()),
+            out: options.out.join("hotspots"),
+        }
+    }
+
+    pub(crate) fn stop(self) {
+        let _guard = self.guard;
+        tracing::info!(
+            dir = %self.out.display(),
+            "hotspot report written (hotpath names its files)"
+        );
     }
 }
 
@@ -111,5 +153,18 @@ mod tests {
         );
         assert!(line(&got).contains("VICTORY_FRAGMENT_TEST=1,0,0,1"));
         assert_eq!(line(&[]), "overrides     none (plain run)");
+    }
+
+    #[test]
+    fn parses_frame_numbers_from_present_and_screenshot_lines() {
+        assert_eq!(
+            parse_frame_number("INFO victory_gpu::queue: frame presented frame=204 draws=630"),
+            Some(204)
+        );
+        assert_eq!(
+            parse_frame_number("INFO victory_gpu::screenshot: a screenshot was written frame=201 path=x"),
+            Some(201)
+        );
+        assert_eq!(parse_frame_number("unrelated frame=999"), None);
     }
 }

@@ -7,7 +7,7 @@
 //! differs from the dominant background colour.
 
 /// Exact per-channel bounds and non-background coverage over every pixel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelStats {
     pub total_pixels: usize,
     pub channel_min: [u8; 4],
@@ -15,6 +15,8 @@ pub struct PixelStats {
     pub non_common_pixels: usize,
     /// `[min_x, min_y, max_x, max_y]` inclusive, when `non_common_pixels > 0`.
     pub non_common_bbox: Option<[u32; 4]>,
+    /// Auto-written cropped PNG path when non-background pixels occupy `< 25%` of the frame.
+    pub crop_path: Option<String>,
 }
 
 impl Default for PixelStats {
@@ -25,6 +27,7 @@ impl Default for PixelStats {
             channel_max: [0; 4],
             non_common_pixels: 0,
             non_common_bbox: None,
+            crop_path: None,
         }
     }
 }
@@ -84,6 +87,57 @@ impl PixelStats {
             channel_max: cmax,
             non_common_pixels: non_common,
             non_common_bbox: (non_common > 0).then_some([min_x, min_y, max_x, max_y]),
+            crop_path: None,
+        }
+    }
+
+    /// Writes a 32-px-padded crop PNG (`<stem>-crop.png`) around `non_common_bbox`
+    /// when non-background pixels cover a small region (`0% < pct < 25%`) of a
+    /// real frame (`>= 64x64`), so UI elements in a 4K screenshot are legible 1:1.
+    pub fn write_crop(
+        &mut self,
+        source: &std::path::Path,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let Some([x0, y0, x1, y1]) = self.non_common_bbox else {
+            return;
+        };
+        if width < 64 || height < 64 || self.total_pixels == 0 {
+            return;
+        }
+        let pct = (self.non_common_pixels as f64 * 100.0) / self.total_pixels as f64;
+        if pct <= 0.0 || pct >= 25.0 {
+            return;
+        }
+        let pad = 32u32;
+        let cx0 = x0.saturating_sub(pad);
+        let cy0 = y0.saturating_sub(pad);
+        let cx1 = (x1 + pad).min(width - 1);
+        let cy1 = (y1 + pad).min(height - 1);
+        let cw = cx1 - cx0 + 1;
+        let ch = cy1 - cy0 + 1;
+        let mut buf = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+        let stride = (width as usize) * 4;
+        for y in cy0..=cy1 {
+            let start = (y as usize) * stride + (cx0 as usize) * 4;
+            let end = start + (cw as usize) * 4;
+            if end <= rgba.len() {
+                buf.extend_from_slice(&rgba[start..end]);
+            }
+        }
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("current");
+        let crop_path = source
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!("{stem}-crop.png"));
+        let png = victory_vulkan::png::rgba_png(cw, ch, &buf);
+        if std::fs::write(&crop_path, png).is_ok() {
+            self.crop_path = Some(crop_path.display().to_string());
         }
     }
 
@@ -107,10 +161,14 @@ impl PixelStats {
                 } else {
                     0.0
                 };
-                format!(
+                let mut line = format!(
                     "picture stats {channels} · {} non-bg pixels ({pct:.2}%) bbox ({x0},{y0})..({x1},{y1})",
                     self.non_common_pixels
-                )
+                );
+                if let Some(crop) = self.crop_path.as_deref() {
+                    line.push_str(&format!(" · crop {crop}"));
+                }
+                line
             }
             None => format!("picture stats {channels} · 0 non-bg pixels"),
         }
@@ -122,8 +180,12 @@ impl PixelStats {
             Some([x0, y0, x1, y1]) => format!("[{x0},{y0},{x1},{y1}]"),
             None => "null".to_owned(),
         };
+        let crop = match self.crop_path.as_deref() {
+            Some(p) => format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")),
+            None => "null".to_owned(),
+        };
         format!(
-            "\"channel_min\":[{},{},{},{}],\"channel_max\":[{},{},{},{}],\"non_common_pixels\":{},\"non_common_bbox\":{bbox}",
+            "\"channel_min\":[{},{},{},{}],\"channel_max\":[{},{},{},{}],\"non_common_pixels\":{},\"non_common_bbox\":{bbox},\"crop_path\":{crop}",
             self.channel_min[0],
             self.channel_min[1],
             self.channel_min[2],

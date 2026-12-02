@@ -70,6 +70,78 @@ pub(crate) fn register_pipeline(
     );
 }
 
+/// Whether `VICTORY_PASS_TARGETS=1` is set (dump offscreen pass targets).
+fn pass_targets_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Unique render-target keys from the most recent frame, for `VICTORY_PASS_TARGETS`.
+pub(crate) fn last_pass_targets() -> Vec<usize> {
+    state().lock().last_pass_targets.clone()
+}
+
+/// Captures a compact VB/CBV input preview for one `DrawIndexed` call when
+/// `VICTORY_FRAME_DUMP` is active (at most 24 draws per frame).
+pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
+    if dump_path().is_none() {
+        return;
+    }
+    let mut st = state().lock();
+    if st.draw_inputs.len() >= 24 {
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    let vb = crate::list::views::LAST_HOST_VB.load(Ordering::Relaxed);
+    let ib = crate::list::views::LAST_HOST_IB.load(Ordering::Relaxed);
+    let stride = crate::list::views::LAST_STRIDE.load(Ordering::Relaxed);
+    let root0 = crate::list::roots::parameters(false)
+        .into_iter()
+        .find(|(s, _)| *s == 0)
+        .map(|(_, a)| a)
+        .unwrap_or(0);
+    let cb_host = match crate::descriptor::view(root0) {
+        Some(crate::descriptor::View::Constant(buf, _)) => buf,
+        _ => 0,
+    };
+    let idx0 = if ib >= 0x10000 {
+        // SAFETY: `ib` is the title's bound index buffer memory.
+        unsafe { *((ib + u64::from(first) * 2) as *const u16) }
+    } else {
+        0
+    };
+    let v_idx = (i64::from(base) + i64::from(idx0)).max(0) as u64;
+    let stride_u64 = u64::from(stride.max(16));
+    let v_words = if vb >= 0x10000 {
+        // SAFETY: `vb` is the title's bound vertex buffer memory.
+        unsafe { std::slice::from_raw_parts((vb + v_idx * stride_u64) as *const u32, 4) }
+    } else {
+        &[0, 0, 0, 0]
+    };
+    let batch = (v_words[1] & 0xff) as u64;
+    let mut summary = format!(
+        "stride={stride} idx0={idx0} v0=[{:08x} {:08x} ({:.1},{:.1})]",
+        v_words[0],
+        v_words[1],
+        f32::from_bits(v_words[2]),
+        f32::from_bits(v_words[3]),
+    );
+    if cb_host >= 0x10000 {
+        let mut cb = [0.0f32; 16];
+        // SAFETY: `cb_host` is the title's bound constant buffer memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping((cb_host + batch * 64) as *const f32, cb.as_mut_ptr(), 16);
+        }
+        summary.push_str(&format!(
+            " cb[b={batch} add=({:.2},{:.2},{:.2},{:.2}) mul=({:.2},{:.2},{:.2},{:.2}) tx={:.3} ty={:.3}]",
+            cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7], cb[11], cb[15],
+        ));
+    }
+    st.draw_inputs.insert((indices, first, base), summary);
+}
+
 #[derive(Clone, Debug)]
 struct PassRecord {
     target_key: Option<usize>,
@@ -87,6 +159,8 @@ struct DrawKey {
     kind: &'static str,
     count: u32,
     instances: u32,
+    first_index: u32,
+    vertex_offset: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +174,8 @@ struct FrameState {
     dispatches: usize,
     last_written: Option<Instant>,
     written_shaders: BTreeSet<String>,
+    draw_inputs: HashMap<(u32, u32, i32), String>,
+    last_pass_targets: Vec<usize>,
 }
 
 impl FrameState {
@@ -109,6 +185,8 @@ impl FrameState {
             dispatches: 0,
             last_written: None,
             written_shaders: BTreeSet::new(),
+            draw_inputs: HashMap::new(),
+            last_pass_targets: Vec::new(),
         }
     }
 }
@@ -121,7 +199,7 @@ fn state() -> &'static Mutex<FrameState> {
 
 /// Records all passes and draws in `streams` into the current frame buffer.
 pub(crate) fn record_submission(streams: &[Stream]) {
-    if dump_path().is_none() {
+    if dump_path().is_none() && !pass_targets_enabled() {
         return;
     }
     let mut st = state().lock();
@@ -180,6 +258,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                 Command::Draw {
                     vertex_count,
                     instance_count,
+                    first_vertex,
                     ..
                 } => {
                     if let Some(pass) = st.passes.last_mut() {
@@ -189,6 +268,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 kind: "draw",
                                 count: *vertex_count,
                                 instances: *instance_count,
+                                first_index: *first_vertex,
+                                vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
                         });
@@ -197,6 +278,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                 Command::DrawIndexed {
                     index_count,
                     instance_count,
+                    first_index,
+                    vertex_offset,
                     ..
                 } => {
                     if let Some(pass) = st.passes.last_mut() {
@@ -206,6 +289,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 kind: "draw_indexed",
                                 count: *index_count,
                                 instances: *instance_count,
+                                first_index: *first_index,
+                                vertex_offset: *vertex_offset,
                             },
                             param_offset: active_param_offset,
                         });
@@ -219,6 +304,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 kind: "draw_indirect",
                                 count: *count,
                                 instances: 1,
+                                first_index: 0,
+                                vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
                         });
@@ -236,12 +323,28 @@ pub(crate) fn record_submission(streams: &[Stream]) {
 /// Flushes the completed frame's pass/draw summary on present, throttled to
 /// ~1/s so `frame-dump.txt` tracks the latest presented frame with low overhead.
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
-    let Some(path) = dump_path() else {
+    let dump = dump_path();
+    if dump.is_none() && !pass_targets_enabled() {
         return;
-    };
+    }
     let mut st = state().lock();
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
+    let draw_inputs = std::mem::take(&mut st.draw_inputs);
+    if !passes.is_empty() {
+        let mut unique_targets = Vec::new();
+        for p in &passes {
+            if let Some(k) = p.target_key
+                && !unique_targets.contains(&k)
+            {
+                unique_targets.push(k);
+            }
+        }
+        st.last_pass_targets = unique_targets;
+    }
+    let Some(path) = dump else {
+        return;
+    };
     let total_draws: usize = passes.iter().map(|p| p.draws.len()).sum();
     if passes.is_empty() && dispatches == 0 {
         return;
@@ -266,7 +369,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("frame-shaders");
-    let mut presented_pipes: BTreeSet<u64> = BTreeSet::new();
+    let mut frame_pipes: BTreeSet<u64> = BTreeSet::new();
 
     for (idx, pass) in passes.iter().enumerate() {
         let is_presented = shown.is_some() && pass.target_key == shown;
@@ -289,11 +392,10 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             pass.draws.len(),
         ));
 
-        // Collapse identical (pipeline, draw_kind, count, instances) inside the pass.
         let mut grouped: BTreeMap<DrawKey, (usize, Option<u64>)> = BTreeMap::new();
         for d in &pass.draws {
-            if is_presented && d.key.pipeline_raw != 0 {
-                presented_pipes.insert(d.key.pipeline_raw);
+            if d.key.pipeline_raw != 0 {
+                frame_pipes.insert(d.key.pipeline_raw);
             }
             let entry = grouped.entry(d.key.clone()).or_insert((0, d.param_offset));
             entry.0 += 1;
@@ -305,18 +407,30 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 .map(|m| format!("{} topo={}", m.label, m.topology))
                 .unwrap_or_else(|| format!("pipe:{:#x}", k.pipeline_raw));
             let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
+            let range = if k.kind == "draw_indexed" {
+                format!(" first={} base={}", k.first_index, k.vertex_offset)
+            } else if k.first_index != 0 {
+                format!(" first={}", k.first_index)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {}x {}({}x{}) param={off_str} {pipe_str}\n",
+                "  {}x {}({}x{}{range}) param={off_str} {pipe_str}\n",
                 times, k.kind, k.count, k.instances
             ));
+            if k.kind == "draw_indexed"
+                && let Some(preview) = draw_inputs.get(&(k.count, k.first_index, k.vertex_offset))
+            {
+                out.push_str(&format!("    inputs: {preview}\n"));
+            }
         }
     }
 
-    // Write SPIR-V binaries for only the pipelines that drew to the presented target.
-    if !presented_pipes.is_empty() {
+    // Write SPIR-V binaries for every pipeline used in the dumped frame.
+    if !frame_pipes.is_empty() {
         let _ = std::fs::create_dir_all(&shader_dir);
         let mut dumped = Vec::new();
-        for pipe_raw in presented_pipes {
+        for pipe_raw in frame_pipes {
             if let Some(meta) = pipes.get(&pipe_raw) {
                 for (stage, hash, spv) in &meta.stages {
                     let fname = format!("{stage}-{hash}.spv");
@@ -331,7 +445,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             dumped.sort();
             dumped.dedup();
             out.push_str(&format!(
-                "presented shaders ({}): {}\n",
+                "frame shaders ({}): {}\n",
                 shader_dir.display(),
                 dumped.join(", ")
             ));

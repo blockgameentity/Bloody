@@ -93,6 +93,7 @@ pub(super) extern "win64" fn draw_indexed(
     first_instance: u32,
 ) {
     count_draw();
+    crate::frame_dump::record_draw_inputs(indices, first, base);
     record_call::draw_indexed(this, indices, instances, first, base, first_instance);
 }
 pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {

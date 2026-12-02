@@ -114,6 +114,12 @@ pub fn soak_with_env(
         )
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
+        .envs(
+            options
+                .draw_limit
+                .map(|n| ("VICTORY_DRAW_LIMIT", n.to_string())),
+        )
+        .envs(options.dump_passes.then_some(("VICTORY_PASS_TARGETS", "1")))
         .envs(extra_env.iter().copied());
     // Said here as well as by the child: the harness is what decided it, and
     // a run whose report keeps only the child's last lines would otherwise
@@ -165,6 +171,8 @@ pub fn soak_with_env(
     let active_readers = Arc::new(AtomicUsize::new(0));
     let stop_matched = Arc::new(AtomicBool::new(false));
     let stop_on: Arc<Option<String>> = Arc::new(options.stop_on.clone());
+    let until_frame = options.until_frame;
+    let wait_shot = options.screenshot.is_some();
 
     let watch_specs: Arc<Vec<WatchSpec>> = Arc::new(options.watches.clone());
     let seen_mappings: Arc<Mutex<Vec<Option<String>>>> =
@@ -179,12 +187,14 @@ pub fn soak_with_env(
         Arc::clone(&image_base),
         Arc::clone(&active_readers),
         Arc::clone(&stop_on),
+        until_frame,
+        wait_shot,
         Arc::clone(&stop_matched),
         Arc::clone(&watch_specs),
         Arc::clone(&seen_mappings),
     );
 
-    let profiled = options.cpu.then(|| Hotspots::start(options));
+    let profiled = options.cpu.then(|| crate::env_banner::Hotspots::start(options));
     let cost_start = sample::Sample::take(child.id()).unwrap_or_default();
     let mut cost_last = cost_start;
     let mut cost_sampled = Instant::now();
@@ -206,7 +216,11 @@ pub fn soak_with_env(
         }
         if stop_matched.load(Ordering::Acquire) {
             passed_early = true;
-            stopped = Some("reached --stop-on");
+            stopped = Some(if until_frame.is_some() {
+                "reached --until-frame"
+            } else {
+                "reached --stop-on"
+            });
             end(&mut child);
             break crate::run::reap(&mut child);
         }
@@ -450,11 +464,14 @@ fn spawn_collector(
     image_base: Arc<AtomicU64>,
     active_readers: Arc<AtomicUsize>,
     stop_on: Arc<Option<String>>,
+    until_frame: Option<u64>,
+    wait_shot: bool,
     stop_matched: Arc<AtomicBool>,
     watch_specs: Arc<Vec<WatchSpec>>,
     seen_mappings: Arc<Mutex<Vec<Option<String>>>>,
 ) -> std::thread::JoinHandle<()> {
     let pid = child.id();
+    let frame_reached = Arc::new(AtomicBool::new(false));
     let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
     if let Some(out) = child.stdout.take() {
         sinks.push(Box::new(out));
@@ -474,6 +491,7 @@ fn spawn_collector(
                 let active_readers = Arc::clone(&active_readers);
                 let stop_on = Arc::clone(&stop_on);
                 let stop_matched = Arc::clone(&stop_matched);
+                let frame_reached = Arc::clone(&frame_reached);
                 let watch_specs = Arc::clone(&watch_specs);
                 let seen_mappings = Arc::clone(&seen_mappings);
                 std::thread::spawn(move || {
@@ -484,6 +502,22 @@ fn spawn_collector(
                             && line.contains(needle)
                         {
                             stop_matched.store(true, Ordering::Release);
+                        }
+                        if let Some(target) = until_frame {
+                            let clean = strip_ansi(&line);
+                            if let Some(f) = crate::env_banner::parse_frame_number(&clean)
+                                && f >= target
+                            {
+                                frame_reached.store(true, Ordering::Release);
+                                if !wait_shot || clean.contains("a screenshot was written") {
+                                    stop_matched.store(true, Ordering::Release);
+                                }
+                            } else if wait_shot
+                                && frame_reached.load(Ordering::Acquire)
+                                && clean.contains("a screenshot was written")
+                            {
+                                stop_matched.store(true, Ordering::Release);
+                            }
                         }
                         if last_sample.elapsed() >= RSS_SAMPLE {
                             peak.fetch_max(procfs::resident_of(pid), Ordering::Relaxed);
@@ -539,28 +573,6 @@ fn resident() -> u64 {
     memory_stats::memory_stats()
         .map(|stats| stats.physical_mem as u64)
         .unwrap_or(0)
-}
-
-struct Hotspots {
-    guard: Option<hotpath::HotpathGuard>,
-    out: PathBuf,
-}
-
-impl Hotspots {
-    fn start(options: &Options) -> Hotspots {
-        Hotspots {
-            guard: Some(hotpath::HotpathGuardBuilder::new("victory-soak").build()),
-            out: options.out.join("hotspots"),
-        }
-    }
-
-    fn stop(self) {
-        let _guard = self.guard;
-        tracing::info!(
-            dir = %self.out.display(),
-            "hotspot report written (hotpath names its files)"
-        );
-    }
 }
 
 #[cfg(test)]
