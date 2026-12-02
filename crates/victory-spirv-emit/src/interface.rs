@@ -194,17 +194,19 @@ impl Interface {
     /// `VUID-VkGraphicsPipelineCreateInfo-Input-07904`. Declaring none is the
     /// honest interface.
     ///
-    /// **What is missing, and it is the whole of why a frame is blank**: a
-    /// vertex shader's attributes are `Input::Attribute { row, channel }` in
-    /// `victory_shader::io::Io`, and the emitter already holds the register
-    /// each one arrives in (`Emitter::regs`, filled from the IR's inputs) --
-    /// but no arm *loads* it from a declared `Input`, so every attribute reads
-    /// as an uninitialised function variable, which is a zero clip position
-    /// and no rasterised fragment. The load needs two pieces that do not exist
-    /// yet: `VkVertexInputAttributeDescription`s (the pipeline carries none)
-    /// and a device buffer over the title's vertex bytes (`victory-gpu`'s
-    /// `resource::Memory` is CPU memory only -- see its doc for the two
-    /// designs that would change it).
+    /// This used to say a vertex shader's attributes were never loaded from a
+    /// declared `Input`, and that the two pieces it needed -- a pipeline that
+    /// describes them and a device buffer over the title's vertex bytes -- did
+    /// not exist. Both do now: `Pipeline::graphics` takes the locations from
+    /// [`Self::attribute_locations`] with the stride of the vertex view the
+    /// title bound, and `victory-gpu::list::views` binds that view. Measured
+    /// after that, a vertex program reports `attributes=3
+    /// locations=[(0,4),(1,4),(2,4)]` and the pipeline is built with
+    /// `stride=24 described=[(0,3,106,0),(1,1,37,12),(2,2,103,16)]`.
+    ///
+    /// What is left is not here: it is the *other* vertex program this title
+    /// binds (`attributes=0`, `in{} out{1}`), whose draws still say "its
+    /// positions come from the root parameters".
     fn declare_vertex_inputs(&mut self, module: &mut Module, io: &Io) {
         // The attributes the fetch reads, one `vec4` per *row* at
         // `attribute_location(row)`: the console's fetch writes channel `c` of
