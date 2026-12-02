@@ -149,11 +149,14 @@ impl Interface {
                 }
             };
             let key = (attribute.row, attribute.channel);
-            if seen.contains(&key) {
+            // One variable per *row*: the second channel of a row is the
+            // other half of the same `vec4`, so it does not get a slot of its
+            // own (see `attribute_location`).
+            if seen.iter().any(|&(row, _)| row == key.0) {
                 continue;
             }
             seen.push(key);
-            let location = attribute_location(key.0, key.1);
+            let location = attribute_location(key.0);
             let variable = module.input_at(location, v4);
             // The console interpolates in the shader (`v_interp_p1`/`p2`), not
             // in fixed-function hardware, so the host hands the fragment stage
@@ -255,7 +258,7 @@ impl Interface {
                 // An interpolated attribute: the same slot the pixel shader's
                 // Input of that attribute declares (see
                 // `declare_fragment_inputs`), so the pair matches.
-                Key::Param { row } => attribute_location(row, 0),
+                Key::Param { row } => attribute_location(row),
                 _ => {
                     let l = self.next;
                     self.next += 1;
@@ -323,9 +326,11 @@ pub fn writes_color(stage: HwStage) -> bool {
 /// that is for both to derive it from the attribute's console number instead
 /// of from the order each shader happens to use it in.
 ///
-/// The console's interpolators are 16 pairs of `(row, channel)`, so the
-/// number is `row * channels + channel`; the two are 8 and 2 by the
-/// hardware's own layout.
-fn attribute_location(row: u8, channel: u8) -> u32 {
-    u32::from(row) * 2 + u32::from(channel.min(1))
+/// A *row* is the unit, not a channel: a console interpolator is a `vec4`
+/// and its two channels are two components of it, so numbering `(row,
+/// channel)` separately gave the two channels of one row the same slot and
+/// `spirv-val` refused the module ("Entry-point has conflicting input
+/// location assignment at location 3, component 0"). A row is one location.
+fn attribute_location(row: u8) -> u32 {
+    u32::from(row)
 }
