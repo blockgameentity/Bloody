@@ -21,6 +21,7 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::device::ShaderModule;
+use crate::image::{Image, ImageView, Sampler};
 
 /// The one descriptor set every emitted module declares.
 ///
@@ -95,10 +96,30 @@ impl Layout {
         let mut sets = Vec::with_capacity(wanted.len());
         for binding in &wanted {
             let one = [*binding];
-            let set_info = [vk::DescriptorSetLayoutCreateInfo::default().bindings(&one)];
-            // SAFETY: the create info borrows `one`, which lives for the
-            // call, and the device outlives every set made here.
-            let set = match unsafe { device.device().create_descriptor_set_layout(&set_info[0], None) } {
+            let mut set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&one);
+            // The sampled array offers `SAMPLED_COUNT` images and only one of
+            // them is written (`Sets::set_sampled_placeholder`), so the rest
+            // are unwritten on purpose: without `PARTIALLY_BOUND` every index
+            // nobody wrote is `VUID-vkCmdDraw-None-08114`. The flag is its own
+            // *feature* (`descriptorBindingPartiallyBound`, enabled in
+            // `device::create` only when the adapter offers descriptor
+            // indexing), so it is stated only when the device has it.
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let mut partial = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+                .binding_flags(&flags);
+            if binding.binding == SAMPLED_BINDING
+                && binding.descriptor_count == SAMPLED_COUNT
+                && device.extensions.descriptor_indexing
+            {
+                // The chain is built by hand, as `device::create` builds its
+                // own: this `ash` writes `p_next` rather than offering a
+                // typed `push_next`.
+                partial.p_next = set_info.p_next;
+                set_info.p_next = std::ptr::from_mut(&mut partial).cast();
+            }
+            // SAFETY: the create info borrows `one` and `flags`, which live
+            // for the call, and the device outlives every set made here.
+            let set = match unsafe { device.device().create_descriptor_set_layout(&set_info, None) } {
                 Ok(set) => set,
                 Err(e) => {
                     for set in sets {
@@ -229,8 +250,11 @@ impl Sets {
                     .descriptor_count(b.descriptor_count * count)
             })
             .collect();
+        // `count` is how many *pipelines* the pool serves and a pipeline layout
+        // has one set per descriptor group, so a pool of `count` sets could not
+        // hand out the second set of even the first pipeline.
         let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(count)
+            .max_sets(count.saturating_mul(layout.sets().len() as u32))
             .pool_sizes(&sizes);
         // SAFETY: no set is allocated outside this pool, and the create info
         // borrows `sizes`, a local that outlives the call.
@@ -311,6 +335,46 @@ impl Sets {
         unsafe { self.device.update_descriptor_sets(&write, &[]) };
         Ok(())
     }
+
+    /// Points `index`'s sampled-image array at `image`: one descriptor, the
+    /// rest of `SAMPLED_COUNT` deliberately unwritten.
+    ///
+    /// A draw samples whatever index its shader names, so a set whose array
+    /// nobody wrote is `VUID-vkCmdDraw-None-08114` at the first draw. Writing
+    /// entry zero to a real image and sampler makes the bind legal; the
+    /// remaining entries are legal unwritten because the set-1 layout states
+    /// `PARTIALLY_BOUND` (`Layout::new`). A null image view is not the same
+    /// thing: it needs `nullDescriptor`, which this device has but which says
+    /// the read is zero rather than that the descriptor exists.
+    pub fn set_sampled_placeholder(
+        &self,
+        index: usize,
+        image: vk::ImageView,
+        sampler: vk::Sampler,
+        layout: vk::ImageLayout,
+    ) -> Result<(), String> {
+        let Some(set) = self.get(index) else {
+            return Err(format!(
+                "no descriptor set at {index}: the pool holds {}",
+                self.sets.len()
+            ));
+        };
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(image)
+            .sampler(sampler)
+            .image_layout(layout)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(SAMPLED_BINDING)
+            .dst_array_element(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info)];
+        // SAFETY: the write names a set this pool owns, a binding the layout
+        // declares, and an image-info array that outlives the call; the view
+        // and sampler belong to the caller and outlive the set.
+        unsafe { self.device.update_descriptor_sets(&write, &[]) };
+        Ok(())
+    }
 }
 
 impl Drop for Sets {
@@ -331,6 +395,270 @@ impl Drop for Layout {
             for set in &self.sets {
                 self.device.destroy_descriptor_set_layout(*set, None);
             }
+        }
+    }
+}
+
+/// The image set 1's array points at until a title binds a texture: one
+/// opaque white texel, sampled linearly and clamped.
+///
+/// A descriptor must name a real image: a `VK_NULL_HANDLE` view is only legal
+/// with `nullDescriptor` and reads zero rather than proving the descriptor was
+/// written, which is the whole of `VUID-vkCmdDraw-None-08114`.
+pub struct StandIn {
+    /// Taken before the image it views, which is why it is declared first.
+    view: ImageView,
+    sampler: Sampler,
+    /// Dropped after the view: a `VkImageView` over freed memory is the
+    /// use-after-free validation reports.
+    _image: Image,
+}
+
+impl StandIn {
+    /// A `1x1` `R8G8B8A8_UNORM` image filled white, its view, and a clamped
+    /// sampler — the layout the upload leaves it in.
+    fn new(device: &Device) -> Result<StandIn, String> {
+        let description =
+            crate::image::Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 1, 1);
+        let image = Image::new(device, description)?;
+        // `upload` submits and waits, so the texel is there before the
+        // descriptor can name it and the layout is `SHADER_READ_ONLY_OPTIMAL`.
+        crate::upload::upload(device, &image, &[0xff, 0xff, 0xff, 0xff])?;
+        let view = ImageView::new(device, &image, vk::ImageAspectFlags::COLOR)?;
+        let sampler = Sampler::new(
+            device,
+            crate::image::SamplerDescription {
+                filter: vk::Filter::LINEAR,
+                address: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                mipmap_mode: Some(vk::SamplerMipmapMode::LINEAR),
+            },
+        )?;
+        Ok(StandIn {
+            view,
+            sampler,
+            _image: image,
+        })
+    }
+
+    /// The view a descriptor names.
+    fn view(&self) -> vk::ImageView {
+        self.view.handle()
+    }
+
+    /// The sampler that descriptor carries.
+    fn sampler(&self) -> vk::Sampler {
+        self.sampler.handle()
+    }
+
+    /// The layout `upload` left the image in.
+    fn layout() -> vk::ImageLayout {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    }
+}
+
+/// The descriptor sets a pipeline binds, and the buffer its parameters read.
+///
+/// [`Layout`] says what the sets look like and [`Sets`] is a set of them; this
+/// owns both together with the memory set 0 points at, because a set that
+/// names a buffer nobody owns is a descriptor the shader dereferences into
+/// nothing.
+///
+/// **The parameters buffer is a zeroed placeholder and nothing writes it.** A
+/// draw with a pipeline bound and no descriptor set is
+/// `VUID-vkCmdDraw-None-08600`; a set is a set whatever it points at, so
+/// binding one is what lets the draw reach the driver at all. What a shader
+/// reads through it is therefore zeros rather than the title's root
+/// parameters: this change makes the draw *run*, not run correctly. Filling
+/// the block from the title's root arguments is the next change, and it writes
+/// into this same buffer.
+pub struct Bound {
+    /// Taken in `Drop` before the memory the sets name goes away.
+    sets: Option<Sets>,
+    device: ash::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// Set 1's only written descriptor names this, so it outlives the sets.
+    _stand_in: StandIn,
+}
+
+/// How many bytes the placeholder parameters buffer holds: the emitter
+/// declares the block as a runtime-sized array of addresses, so its size is
+/// this crate's to choose, and one page covers the binds this change makes.
+pub const PARAMETERS_BYTES: u64 = 4096;
+
+impl Bound {
+    /// The sets `layout` declares, with set 0 pointing at a fresh zeroed
+    /// parameters buffer.
+    ///
+    /// `layout` must be the one the pipelines bound with these sets were made
+    /// against: Vulkan compares the two at the bind, and a mismatch is no bind
+    /// at all.
+    pub fn new(device: &Device, layout: &Layout) -> Result<Bound, String> {
+        let raw = device.device();
+        let info = vk::BufferCreateInfo::default()
+            .size(PARAMETERS_BYTES)
+            // No `SHADER_DEVICE_ADDRESS`: a storage-buffer descriptor names
+            // this buffer, and a buffer created with the address usage needs
+            // memory allocated with `DEVICE_ADDRESS` -- which this block does
+            // not do, and which is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`
+            // followed by `VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324`.
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `info` describes one buffer on this device and outlives the
+        // call; nothing else owns either handle yet.
+        let buffer = match unsafe { raw.create_buffer(&info, None) } {
+            Ok(buffer) => buffer,
+            Err(e) => return Err(format!("vkCreateBuffer(parameters): {e}")),
+        };
+        // SAFETY: the buffer was created just above and is unbound.
+        let needs = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        // SAFETY: the adapter belongs to this instance, and this returns the
+        // table for it.
+        let properties = unsafe {
+            device
+                .instance()
+                .get_physical_device_memory_properties(device.physical())
+        };
+        let want = crate::resource::Class::Upload.properties();
+        let index = crate::resource::memory_type(
+            needs.memory_type_bits,
+            &properties.memory_types,
+            want,
+        );
+        let Some(index) = index else {
+            // SAFETY: created above, unbound, and owned here.
+            unsafe { raw.destroy_buffer(buffer, None) };
+            return Err("no host-visible memory type for the parameters buffer".to_owned());
+        };
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(needs.size)
+            .memory_type_index(index);
+        // SAFETY: the type index is one of this adapter's and the size is the
+        // driver's own requirement.
+        let memory = match unsafe { raw.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: as above.
+                unsafe { raw.destroy_buffer(buffer, None) };
+                return Err(format!("vkAllocateMemory(parameters): {e}"));
+            }
+        };
+        // SAFETY: `memory` is this object's and `buffer` was created for it, at
+        // offset zero of a block sized for exactly that.
+        if let Err(e) = unsafe { raw.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: both were created above, in the reverse order.
+            unsafe {
+                raw.free_memory(memory, None);
+                raw.destroy_buffer(buffer, None);
+            }
+            return Err(format!("vkBindBufferMemory(parameters): {e}"));
+        }
+        // Zeroed through the mapping it keeps: until the title's parameters are
+        // written into this block, a shader reads zeros from it.
+        // SAFETY: the memory is host visible, is not mapped elsewhere, and
+        // `needs.size` is the size it was allocated with.
+        match unsafe { raw.map_memory(memory, 0, needs.size, vk::MemoryMapFlags::empty()) } {
+            // SAFETY: the mapping covers `needs.size` bytes and nothing else
+            // reads or writes them.
+            Ok(pointer) => unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) },
+            Err(e) => {
+                // SAFETY: as above, in the reverse order of creation.
+                unsafe {
+                    raw.free_memory(memory, None);
+                    raw.destroy_buffer(buffer, None);
+                }
+                return Err(format!("vkMapMemory(parameters): {e}"));
+            }
+        }
+        // One set per descriptor group `layout` declares, which is what
+        // `Sets::new` hands out: set 0 is the parameters, set 1 the sampled
+        // images, and the pipeline layout has both.
+        let sets = match Sets::new(device, layout, 1) {
+            Ok(sets) => sets,
+            Err(e) => {
+                // SAFETY: both were created above, in the reverse order.
+                unsafe {
+                    raw.free_memory(memory, None);
+                    raw.destroy_buffer(buffer, None);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = sets.set_parameters(PARAMETERS_SET as usize, buffer, needs.size) {
+            // SAFETY: the pool is dropped by `sets` first, then the buffer it
+            // named, and the memory under it.
+            drop(sets);
+            unsafe {
+                raw.free_memory(memory, None);
+                raw.destroy_buffer(buffer, None);
+            }
+            return Err(e);
+        }
+        // Set 1 declares `SAMPLED_COUNT` images and a draw may sample any of
+        // them, so a set nobody wrote is `VUID-vkCmdDraw-None-08114` at the
+        // first draw. One entry is written — a stand-in, not a null view — and
+        // the layout says `PARTIALLY_BOUND`, so the rest may stay unwritten.
+        let stand_in = match StandIn::new(device) {
+            Ok(stand_in) => stand_in,
+            Err(e) => {
+                // SAFETY: as above, and the stand-in was never made.
+                drop(sets);
+                unsafe {
+                    raw.free_memory(memory, None);
+                    raw.destroy_buffer(buffer, None);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = sets.set_sampled_placeholder(
+            SAMPLED_SET as usize,
+            stand_in.view(),
+            stand_in.sampler(),
+            StandIn::layout(),
+        ) {
+            // SAFETY: as above; the sets go before the stand-in they name.
+            drop(sets);
+            unsafe {
+                raw.free_memory(memory, None);
+                raw.destroy_buffer(buffer, None);
+            }
+            return Err(e);
+        }
+        Ok(Bound {
+            sets: Some(sets),
+            device: raw.clone(),
+            buffer,
+            memory,
+            _stand_in: stand_in,
+        })
+    }
+
+    /// The sets, in set order, which is what a bind takes.
+    pub fn all(&self) -> &[vk::DescriptorSet] {
+        self.sets.as_ref().map_or(&[], Sets::all)
+    }
+
+    /// The set index the bind starts at: set 0, the parameters.
+    pub fn first_set(&self) -> u32 {
+        PARAMETERS_SET
+    }
+
+    /// The set the parameters block lives in, already written.
+    pub fn parameters(&self) -> Option<vk::DescriptorSet> {
+        self.sets.as_ref().and_then(|sets| sets.get(PARAMETERS_SET as usize))
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        // The sets go first: a descriptor set naming a destroyed buffer is the
+        // use-after-free validation reports.
+        drop(self.sets.take());
+        // SAFETY: this object created both on this device, and holds the clone
+        // that keeps it alive until after this call.
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
         }
     }
 }

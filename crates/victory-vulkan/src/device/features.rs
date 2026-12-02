@@ -44,16 +44,31 @@ pub(super) struct Offered {
     /// marked with NonWritable". The alternative is to declare every one of
     /// them `NonWritable`, which is a lie about what the shader does.
     pub(super) fragment_stores: bool,
+    /// `VK_EXT_buffer_device_address` is available *and* offers
+    /// `bufferDeviceAddress`.
+    ///
+    /// `VkPhysicalDeviceVulkan12Features::bufferDeviceAddress` is a different
+    /// bit: it satisfies the *KHR* feature, but a module that declares
+    /// `SPV_EXT_physical_storage_buffer` is checked against the extension's
+    /// own feature struct, which is
+    /// `VUID-VkShaderModuleCreateInfo-pCode-08742`.
+    pub(super) buffer_device_address_ext: bool,
+    /// `vertexPipelineStoresAndAtomics`: a *vertex* shader writes a storage
+    /// buffer or image. The emitter translates a console vertex shader's UAV
+    /// writes as-is, and without this bit `vkCreateGraphicsPipelines` is
+    /// `VUID-RuntimeSpirv-NonWritable-06341`.
+    pub(super) vertex_stores: bool,
 }
 
 pub(super) fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
     let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
     let mut twelve = vk::PhysicalDeviceVulkan12Features::default();
     let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut ext_bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     // `ash` master has no `push_next`: the chain is a raw `p_next`, built
     // from the tail forward so every node's link is written once.
-    robust.p_next = std::ptr::null_mut();
+    robust.p_next = std::ptr::from_mut(&mut ext_bda).cast::<std::ffi::c_void>();
     twelve.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
     thirteen.p_next = std::ptr::from_mut(&mut twelve).cast::<std::ffi::c_void>();
     query.p_next = std::ptr::from_mut(&mut thirteen).cast::<std::ffi::c_void>();
@@ -77,6 +92,13 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
+        vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
+        // The extension's feature bit is only meaningful when the extension
+        // itself is there to be enabled, so both are asked for together.
+        buffer_device_address_ext: ext_bda.buffer_device_address == vk::TRUE
+            && available_extensions(instance, physical)
+                .iter()
+                .any(|name| name == "VK_EXT_buffer_device_address"),
         descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE

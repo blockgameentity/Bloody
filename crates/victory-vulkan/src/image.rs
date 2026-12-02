@@ -92,7 +92,10 @@ impl Description {
                 height: self.height,
                 depth: 1,
             })
-            .mip_levels(self.mip_levels())
+            // A mip chain cannot be longer than the extent allows: level N is
+            // at most one texel wide, so a 4096x64 image has 13 levels and
+            // asking for 14 is `VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251`.
+            .mip_levels(clamp_mips(self.mip_levels(), self.width.max(self.height)))
             .array_layers(self.array_layers())
             .samples(vk::SampleCountFlags::TYPE_1)
             // `OPTIMAL` is the only tiling a sampled texture may use; a
@@ -103,6 +106,17 @@ impl Description {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
     }
+}
+
+/// `mips`, cut to the levels an `extent` allows.
+///
+/// A chain of `n + 1` levels ends at one texel when the largest dimension is
+/// `2^n`, so a texture's level count is bounded by its own size. A title that
+/// states more is refused by `vkCreateImage` rather than silently corrected,
+/// so the correction happens here, once, and is named.
+fn clamp_mips(mips: u32, extent: u32) -> u32 {
+    let levels = 32 - extent.max(1).leading_zeros();
+    mips.clamp(1, levels)
 }
 
 /// What a sampled texture is used for, and what an upload needs.

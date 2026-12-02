@@ -9,7 +9,7 @@ use std::ffi::CStr;
 
 use ash::vk;
 
-use super::features::{Offered, available_extensions, available_features};
+use super::features::{available_extensions, available_features};
 use super::queue;
 
 /// Which optional device extensions the backend got, so a caller can tell a
@@ -379,6 +379,7 @@ fn open(
     let wanted = [
         vk::KHR_SWAPCHAIN_NAME,
         vk::KHR_BUFFER_DEVICE_ADDRESS_NAME,
+        vk::EXT_BUFFER_DEVICE_ADDRESS_NAME,
         vk::EXT_DESCRIPTOR_BUFFER_NAME,
         vk::EXT_MULTI_DRAW_NAME,
         vk::EXT_CONDITIONAL_RENDERING_NAME,
@@ -393,9 +394,15 @@ fn open(
     ];
     // Kept as `&'static CStr` so the pointers below live as long as the
     // create info that borrows them.
+    // The two buffer-device-address extensions say the same thing and may not
+    // both be enabled (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`).
+    // The KHR one is kept: the emitter declares the promoted
+    // `SPV_KHR_physical_storage_buffer`, whose requirement is the 1.2
+    // `bufferDeviceAddress` bit rather than the EXT feature.
     let enabled: Vec<&'static CStr> = wanted
         .into_iter()
         .filter(|name| available.iter().any(|a| name.to_string_lossy() == *a))
+        .filter(|name| *name != vk::EXT_BUFFER_DEVICE_ADDRESS_NAME)
         .collect();
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
@@ -427,6 +434,9 @@ fn open(
     let want_robust = offered.robustness2 && enabled.contains(&ROBUSTNESS_2_NAME);
     let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     if want_robust {
+        // `robustBufferAccess2` implies `robustBufferAccess`
+        // (`VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000`),
+        // and the core bit is in `pEnabledFeatures` rather than this chain.
         robust = robust
             .null_descriptor(true)
             .robust_buffer_access2(true);
@@ -449,9 +459,33 @@ fn open(
     // `VkPhysicalDeviceVulkan12Features` is in the chain, the promoted
     // `VkPhysicalDeviceBufferDeviceAddressFeatures` must not be -- the same
     // bit lives in the 1.2 struct. It was in both, and the loader said so.
+    // `VK_KHR_buffer_device_address` and `VK_EXT_buffer_device_address` may
+    // not both be enabled (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`),
+    // and with the EXT one present the 1.2 struct must not also say
+    // `bufferDeviceAddress` (`VUID-VkDeviceCreateInfo-pNext-04748`). The EXT
+    // form is the one that matters here, so it wins when the adapter has it.
     let want_bda = enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME);
     if want_bda {
         indexing = indexing.buffer_device_address(true);
+    }
+    // The EXT feature and extension are not asked for: with the KHR form
+    // enabled, both together are `VUID-VkDeviceCreateInfo-pNext-04748` and
+    // `-ppEnabledExtensionNames-03328`, and the promoted SPIR-V extension does
+    // not need them.
+    let want_ext_bda = false;
+    // `VUID-VkShaderModuleCreateInfo-pCode-08742`: the emitter's
+    // `PhysicalStorageBuffer64` module declares `SPV_EXT_physical_storage_buffer`,
+    // which requires `VK_EXT_buffer_device_address`'s own `bufferDeviceAddress`;
+    // the KHR bit in the 1.2 struct above does not satisfy it.
+    let mut ext_bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
+    if want_ext_bda {
+        ext_bda = ext_bda.buffer_device_address(true);
+    } else {
+        tracing::warn!(
+            "this adapter does not offer VK_EXT_buffer_device_address bufferDeviceAddress, so \
+             SPV_EXT_physical_storage_buffer is not enabled: every \
+             VUID-VkShaderModuleCreateInfo-pCode-08742 is expected"
+        );
     }
     if offered.descriptor_indexing {
         indexing = indexing
@@ -467,8 +501,25 @@ fn open(
     // `p_next` node, and the backend refuses the device without it: a
     // translated shader cannot be created on one.
     let mut core = vk::PhysicalDeviceFeatures::default();
+    if want_robust {
+        // `robustBufferAccess2` requires `robustBufferAccess`
+        // (`VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000`):
+        // the core bit is in `pEnabledFeatures`, the 2 bit in the chain.
+        core = core.robust_buffer_access(true);
+    }
     if offered.fragment_stores {
         core = core.fragment_stores_and_atomics(true);
+    }
+    // `VUID-RuntimeSpirv-NonWritable-06341`: a vertex shader's store to the
+    // storage buffer at set 0 binding 0 needs `vertexPipelineStoresAndAtomics`,
+    // as the fragment case above needs its own bit.
+    if offered.vertex_stores {
+        core = core.vertex_pipeline_stores_and_atomics(true);
+    } else {
+        tracing::warn!(
+            "this adapter has no vertexPipelineStoresAndAtomics, so a vertex shader's storage \
+             buffer store is not enabled: every VUID-RuntimeSpirv-NonWritable-06341 is expected"
+        );
     }
     if offered.shader_int64 {
         core = core.shader_int64(true);
@@ -489,6 +540,10 @@ fn open(
     if offered.descriptor_indexing {
         indexing.p_next = chain;
         chain = std::ptr::from_mut(&mut indexing).cast::<std::ffi::c_void>();
+    }
+    if want_ext_bda {
+        ext_bda.p_next = chain;
+        chain = std::ptr::from_mut(&mut ext_bda).cast::<std::ffi::c_void>();
     }
     if want_robust {
         robust.p_next = chain;
@@ -511,7 +566,10 @@ fn open(
     let device = unsafe { instance.create_device(chosen.physical, &create_info, None) }
         .map_err(|e| format!("vkCreateDevice failed: {e}"))?;
     let extensions = Extensions {
-        buffer_device_address: want_bda,
+        // Either spelling of the feature lets a heap hand out an address, and
+        // a heap that asks for none while its buffers carry
+        // `SHADER_DEVICE_ADDRESS` is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`.
+        buffer_device_address: want_bda || want_ext_bda,
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
         multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
         conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),

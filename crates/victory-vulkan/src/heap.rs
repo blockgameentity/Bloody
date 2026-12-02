@@ -117,7 +117,7 @@ impl Heap {
         };
 
         let (buffer, base_address) = if class.needs_address() && addressable {
-            match create_address_buffer(device, size) {
+            match create_address_buffer(device, memory, size) {
                 Ok((buffer, base)) => (Some(buffer), base),
                 Err(e) => {
                     // Undo what was made, so a failure here leaves nothing
@@ -291,14 +291,39 @@ impl Heap {
 }
 
 /// A buffer spanning `size` bytes, and the device address it reports.
-fn create_address_buffer(device: &ash::Device, size: u64) -> Result<(vk::Buffer, u64), String> {
+fn create_address_buffer(device: &ash::Device, memory: vk::DeviceMemory, size: u64) -> Result<(vk::Buffer, u64), String> {
+    // The address buffer stands for every suballocation of the heap, and a
+    // suballocation is whatever the console asked for: a copy's source or
+    // destination (`VUID-vkCmdCopyBufferToImage-srcBuffer-00174`) as often as
+    // a shader's storage buffer. A buffer whose usage is only
+    // `SHADER_DEVICE_ADDRESS` cannot be any of them.
     let info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        .usage(
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER,
+        )
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     // SAFETY: `info` describes one buffer and outlives the call.
     let buffer = unsafe { device.create_buffer(&info, None) }
         .map_err(|e| format!("vkCreateBuffer({size} bytes) failed: {e}"))?;
+    // The buffer spans the heap's own memory from offset zero, and it must be
+    // *bound* before it has an address or is a copy's source: an unbound
+    // buffer is `VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324` and
+    // `VUID-vkCmdCopyBufferToImage-srcBuffer-00176`.
+    // SAFETY: `memory` is this heap's, allocated for at least `size` bytes,
+    // and nothing else is bound at offset zero of it.
+    if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        // SAFETY: created just above and unbound.
+        unsafe { device.destroy_buffer(buffer, None) };
+        return Err(format!("vkBindBufferMemory(address): {e}"));
+    }
     let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: `buffer` was just created on this device.
     let address = unsafe { device.get_buffer_device_address(&address_info) };

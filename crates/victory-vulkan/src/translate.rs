@@ -199,7 +199,16 @@ fn image_usage(format: vk::Format) -> vk::ImageUsageFlags {
     } else {
         usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
     }
-    usage | vk::ImageUsageFlags::STORAGE
+    // A *depth* image is not a storage image on any driver: no depth format
+    // has `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`, so asking for it makes every
+    // view of the title's depth target `VUID-VkImageViewCreateInfo-usage-02275`
+    // and leaves the image in a usage the driver cannot honour. Colour images
+    // keep it -- a title's compute pass writes into one.
+    if crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
+        usage
+    } else {
+        usage | vk::ImageUsageFlags::STORAGE
+    }
 }
 
 /// A console primitive topology, as Vulkan's.

@@ -1414,6 +1414,11 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             crate::pipeline::vulkan::remember_bind(command.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
+                // The sets its shaders read, right after the bind: a draw with
+                // a pipeline and no descriptor set is `-08600`.
+                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                    list.stream_mut().push(sets);
+                }
             }
             state::pushed_pipeline();
         }

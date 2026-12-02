@@ -26,7 +26,8 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
-use victory_vulkan::pipeline::{Graphics, Layout, Pipeline, Stage};
+use victory_vulkan::device::Device;
+use victory_vulkan::pipeline::{Bound, Graphics, Layout, Pipeline, Stage};
 use victory_vulkan::stream::Command;
 
 use super::Shader;
@@ -38,6 +39,17 @@ static MADE: OnceLock<Mutex<HashMap<String, Option<Arc<Pipeline>>>>> = OnceLock:
 
 /// The layout every emitted module is written against.
 static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// The descriptor sets every pipeline binds, and the parameters block they
+/// point at: one per process, alongside [`MADE`], so a set outlives every
+/// stream still in flight that names it.
+///
+/// It is one `Bound` for all pipelines because they share one `Layout`, and a
+/// descriptor set is compatible with exactly the layout it was allocated from.
+/// The parameters block inside it is zeroed and nothing writes it yet, which
+/// is the whole of what this change claims: the draw is no longer refused for
+/// having no set bound.
+static BOUND: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
 
 /// Pipelines made, and refused, since the start: what a report says instead of
 /// leaving a pipeline that never appeared to be guessed at.
@@ -156,6 +168,49 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         .map(|pipeline| pipeline.bind_command())
 }
 
+/// The command that binds the descriptor sets every pipeline here uses, or
+/// `None` where they could not be made.
+///
+/// It follows [`bind_command`]'s pipeline bind and goes nowhere without it: a
+/// draw with a pipeline bound and none of its sets is
+/// `VUID-vkCmdDraw-None-08600`, which is what every draw recorded before this
+/// was. The layout is the same one for every pipeline ([`LAYOUT`]) and so are
+/// the sets ([`BOUND`]), which is why this takes no arguments.
+pub(crate) fn sets_command() -> Option<Command> {
+    let bound = BOUND.get()?.as_ref()?;
+    let layout = LAYOUT.get()?.as_ref()?;
+    Some(Command::BindDescriptorSets {
+        point: victory_vulkan::stream::handles::graphics(),
+        layout: layout.handle(),
+        first_set: bound.first_set(),
+        sets: bound.all().to_vec(),
+    })
+}
+
+/// The sets every pipeline binds, made on first use against `layout`.
+///
+/// Made once, beside [`MADE`], because a set names its layout and there is one
+/// layout: two would be two pools and two parameter blocks for the same
+/// shaders. A refusal is remembered the same way a refused pipeline is.
+fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
+    BOUND
+        .get_or_init(|| match Bound::new(device, layout) {
+            Ok(bound) => {
+                tracing::info!(
+                    sets = bound.all().len(),
+                    first_set = bound.first_set(),
+                    "the descriptor sets a title pipeline binds"
+                );
+                Some(Arc::new(bound))
+            }
+            Err(why) => {
+                tracing::warn!(why, "no descriptor sets for any title pipeline");
+                None
+            }
+        })
+        .clone()
+}
+
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
@@ -168,6 +223,12 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
             return None;
         }
     };
+    // The sets its shaders read, made once for the process against this layout:
+    // a bind of the pipeline without them is a draw the validator refuses.
+    if bound(device, layout).is_none() {
+        refused(shaders, "no descriptor sets, so a draw would have none bound");
+        return None;
+    }
     let mut modules = Vec::new();
     for shader in shaders {
         // The console's graphics stages that Vulkan takes as they are. A

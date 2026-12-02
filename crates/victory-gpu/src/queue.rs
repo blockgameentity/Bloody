@@ -777,6 +777,12 @@ fn submit_to_vulkan(lists: &[This]) {
                             with.push(command.clone());
                             if command.name() == "begin_target" || command.name() == "begin_rendering" {
                                 with.push(bind.clone());
+                                // And the descriptor sets that bind belongs with:
+                                // a pipeline without them is `-08600` here as
+                                // much as in the list that recorded the bind.
+                                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                                    with.push(sets);
+                                }
                             }
                         }
                         stream = with;
