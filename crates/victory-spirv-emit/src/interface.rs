@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use victory_shader::io::{Interp, Io, Target};
 use victory_shader::native::HwStage;
-use victory_spirv::enums::BuiltIn;
+use victory_spirv::enums::{BuiltIn, Decoration};
 
 use victory_spirv::module::Id;
 
@@ -89,6 +89,17 @@ impl Interface {
         // capabilities: Kernel GroupNonUniform SubgroupBallotKHR").
         module.require_subgroup();
         let lane = module.builtin(BuiltIn::SubgroupLocalInvocationId, module.u32_ty);
+        // A `uint` Input needs `Flat` in a *fragment* entry point even when it
+        // is a built-in ("... with Input interfaces with integer or float type
+        // must have a Flat decoration"), and must NOT have it in a vertex one
+        // ("Flat decorated variable must not be used in vertex execution model
+        // as an Input"). The two rules are exact opposites, so the decoration
+        // is stage-conditional rather than unconditional.
+        if stage == Stage::Pixel {
+            module
+                .builder()
+                .decorate(lane.id, Decoration::Flat, &[]);
+        }
         this.subgroup_lane_id = Some(Row {
             location: None,
             builtin: Some(BuiltIn::SubgroupLocalInvocationId),
@@ -134,6 +145,16 @@ impl Interface {
             let location = self.next;
             self.next += 1;
             let variable = module.input_at(location, v4);
+            // The console interpolates in the shader (`v_interp_p1`/`p2`), not
+            // in fixed-function hardware, so the host hands the fragment stage
+            // the raw vertex value and the shader does the interpolation. A
+            // float or integer Input in a fragment entry point must say `Flat`
+            // ("VUID-StandaloneSpirv-Flat-04744: Fragment OpEntryPoint operand
+            // ... with Input interfaces with integer or float type must have a
+            // Flat decoration").
+            module
+                .builder()
+                .decorate(variable.id, Decoration::Flat, &[]);
             self.pixel_inputs.insert(
                 key,
                 Row {
