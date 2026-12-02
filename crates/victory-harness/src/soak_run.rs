@@ -501,8 +501,12 @@ fn spawn_collector(
                     let mut last_sample = Instant::now() - RSS_SAMPLE;
                     for line in BufReader::new(sink).lines() {
                         let Ok(line) = line else { break };
+                        // Matched on the line as it reads, not as it is coloured:
+                        // the child's log puts ANSI codes around every
+                        // `field=value`, so `reads=16384` was never in the raw line.
                         if let Some(needle) = stop_on.as_deref()
-                            && line.contains(needle)
+                            && (line.contains(needle)
+                                || (line.contains('\x1b') && strip_ansi(&line).contains(needle)))
                         {
                             stop_matched.store(true, Ordering::Release);
                         }
