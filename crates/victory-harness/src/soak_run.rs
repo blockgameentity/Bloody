@@ -323,6 +323,27 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     let trace_opt = trace_file.exists().then_some(trace_file);
     let progress = Progress::from_output(&tail, trace_opt.as_deref(), ran, crashed);
     let gpu = GpuSummary::from_output(&tail);
+    // A lost device and a blank picture are the two facts a run's frames and
+    // exit code cannot state, and both are read from what the run left behind.
+    let lost = crate::picture::losses(tail.iter());
+    let capture = (
+        options.screenshot.clone(),
+        tail.iter().filter(|l| l.contains("a screenshot was written")).count(),
+        tail.iter()
+            .filter(|l| l.contains("a screenshot could not be written"))
+            .count(),
+    );
+    let picture = options
+        .screenshot
+        .as_ref()
+        .and_then(|_| screenshot_file(options))
+        .and_then(|path| match crate::picture::picture(&path) {
+            Ok(picture) => Some(picture),
+            Err(why) => {
+                tracing::debug!(%why, "the captured frame could not be read back");
+                None
+            }
+        });
 
     Ok(Report {
         ran,
@@ -346,7 +367,24 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         watches,
         progress,
         trace_file: trace_opt,
+        lost,
+        picture,
+        capture,
     })
+}
+
+/// The file a `--screenshot` wrote, from the flag and the directory it was
+/// given: the child names it `current.png`, in `--screenshot-dir` or beside the
+/// report (`VICTORY_SCREENSHOT_DIR` default).
+fn screenshot_file(options: &Options) -> Option<PathBuf> {
+    options.screenshot.as_ref()?;
+    let dir = options
+        .screenshot_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| options.out.clone());
+    let path = dir.join("current.png");
+    path.exists().then_some(path)
 }
 
 #[allow(clippy::too_many_arguments)]

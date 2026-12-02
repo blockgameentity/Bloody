@@ -858,6 +858,48 @@ fn submit_to_vulkan(lists: &[This]) {
             // not the work, and the counts are what a reader needs to find the
             // kernel that faulted (`draw`/`dispatch` and their sizes).
             let commands: usize = streams.iter().map(|s| s.len()).sum();
+            // What the card was asked to run, in order, for the lists of this
+            // submission: the stream's own words, so the compile-time trace the
+            // console's imports get has a Vulkan counterpart. The error names
+            // the call that failed, never the command that made the GPU fault,
+            // and a lost device then hides every later submission -- so this
+            // tail is the only record of which work was in flight.
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    let mut tail: Vec<String> = Vec::new();
+                    for (list, stream) in streams.iter().enumerate() {
+                        let mut words: Vec<String> = stream
+                            .commands()
+                            .iter()
+                            .map(|c| match c {
+                                victory_vulkan::stream::Command::Draw {
+                                    vertex_count,
+                                    instance_count,
+                                    ..
+                                } => format!("draw({vertex_count}x{instance_count})"),
+                                victory_vulkan::stream::Command::DrawIndexed {
+                                    index_count,
+                                    instance_count,
+                                    ..
+                                } => format!("draw_indexed({index_count}x{instance_count})"),
+                                victory_vulkan::stream::Command::Dispatch { x, y, z } => {
+                                    format!("dispatch({x}x{y}x{z})")
+                                }
+                                other => other.name().to_owned(),
+                            })
+                            .collect();
+                        // The end of the list is where a fault is: the last 24
+                        // commands of each list, in order.
+                        if words.len() > 24 {
+                            words.drain(..words.len() - 24);
+                        }
+                        tail.push(format!("list {list}: {}", words.join(" ")));
+                    }
+                    tracing::warn!(commands, tail = ?tail, "the commands in flight when the card went away");
+                }
+            }
             tracing::warn!(
                 %e,
                 lists = lists.len(),

@@ -14,6 +14,7 @@ mod report;
 mod report_extra;
 mod run;
 mod sample;
+mod picture;
 mod screenshot;
 mod soak;
 mod soak_run;

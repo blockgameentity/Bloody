@@ -96,6 +96,12 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
     let mut all_traces: Vec<PathBuf> = Vec::new();
     let mut faulted_traces: Vec<PathBuf> = Vec::new();
     let mut stalled_traces: Vec<PathBuf> = Vec::new();
+    // The picture across the batch: a fix that makes the frame non-blank is a
+    // win the fault tallies cannot state, so it is counted the same way.
+    let mut blank_runs = 0u64;
+    let mut black_runs = 0u64;
+    let mut pictured = 0u64;
+    let mut losses = 0u64;
 
     for (attempt, report) in batch(options, budget, times, options.parallel)? {
         slowest = slowest.max(report.ran);
@@ -128,6 +134,18 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
             "run {attempt}/{times}  {reason}  {:.3}s",
             report.ran.as_secs_f64()
         );
+        if let Some(picture) = &report.picture {
+            pictured += 1;
+            if picture.blank() {
+                blank_runs += 1;
+            }
+            if picture.fully_black() {
+                black_runs += 1;
+            }
+        }
+        if report.lost.any() {
+            losses += 1;
+        }
         if let Some(site) = report.fault_site() {
             println!("           VIctory: {site}");
             tally_owned(&mut sites, &site);
@@ -172,6 +190,17 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         for s in &stall_stacks {
             lines.push(format!("  {}", strip_ansi(s)));
         }
+    }
+    if pictured > 0 {
+        lines.push(format!(
+            "picture       {pictured} of {times} runs captured one; {blank_runs} of {pictured} were \
+             one flat colour, {black_runs} entirely black"
+        ));
+    }
+    if losses > 0 {
+        lines.push(format!(
+            "device lost   {losses} of {times} runs reported a lost device"
+        ));
     }
     if max_imports > 0 || max_tls > 0 || max_hle > 0 {
         lines.push(format!(

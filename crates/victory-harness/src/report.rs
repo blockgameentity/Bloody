@@ -93,6 +93,15 @@ pub struct Report {
     pub watches: Vec<WatchReport>,
     pub progress: Progress,
     pub trace_file: Option<PathBuf>,
+    /// The device losses the run reported, with the frame the first began at:
+    /// a lost device is the one failure every other number here hides.
+    pub lost: crate::picture::Losses,
+    /// The picture a `--screenshot` wrote, read back and described. `None` when
+    /// the run asked for none, or when none could be written.
+    pub picture: Option<crate::picture::Picture>,
+    /// What the capture itself cost the run: the `--screenshot` flag as given,
+    /// how many frames were written and how many refused.
+    pub capture: (Option<String>, usize, usize),
 }
 
 impl Report {
@@ -155,6 +164,17 @@ impl Report {
         }
         if let Some(gpu) = &self.gpu {
             lines.push(format!("gpu           {}", gpu.line()));
+        }
+        if let Some(lost) = self.lost.line() {
+            lines.push(lost);
+        }
+        if let Some(picture) = &self.picture {
+            lines.push(picture.line());
+        }
+        if let Some(note) =
+            crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2)
+        {
+            lines.push(note);
         }
         if self.stalled {
             if self.stall_kind.is_empty() {
@@ -226,6 +246,10 @@ impl Report {
             lines.push("verdict       STALLED".to_owned());
         } else if let Some(reason) = self.stopped {
             lines.push(format!("verdict       STOPPED ({reason})"));
+        } else if self.lost.any() {
+            // A device that is gone is a dead run whatever `--for` says: every
+            // frame after it is a submission that failed.
+            lines.push("verdict       BLIND (the device was lost)".to_owned());
         } else {
             lines.push("verdict       ran".to_owned());
         }
@@ -270,7 +294,7 @@ impl Report {
             "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"probes\":{},\"disasm\":{},\"calls_tail\":{},\"stall_kind\":{},\"stall_stacks\":{},\
              \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
              \"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
-             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3}}}",
+             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3},{}}}",
             json_quoted(self.stop_reason()),
             json_quoted(self.stopped.unwrap_or("")),
             self.passed_early,
@@ -303,6 +327,52 @@ impl Report {
             self.rss_end,
             self.rss_peak,
             self.cost.cpu_ticks as f64 / 100.0,
+            self.extra_json(),
+        )
+    }
+
+    /// The facts this report learned last: a lost device, the picture a capture
+    /// made, and what the capture itself cost the run.
+    ///
+    /// Kept out of the format string above so the additions read as one object:
+    /// `device_lost` is `{count, from_frame, first}`, `picture` is `null` or
+    /// `{width, height, colours, sampled, black, blank, fully_black, common}`,
+    /// and `capture` is `{asked, wrote, refused, note}`.
+    fn extra_json(&self) -> String {
+        let picture = match &self.picture {
+            Some(p) => format!(
+                "{{\"width\":{},\"height\":{},\"colours\":{},\"sampled\":{},\"black\":{},\"blank\":{},\"fully_black\":{},\"common\":\"#{:02x}{:02x}{:02x}{:02x}\"}}",
+                p.width,
+                p.height,
+                p.colours,
+                p.sampled,
+                p.black,
+                p.blank(),
+                p.fully_black(),
+                p.common[0],
+                p.common[1],
+                p.common[2],
+                p.common[3]
+            ),
+            None => "null".to_owned(),
+        };
+        let note =
+            crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
+        format!(
+            "\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            self.lost.count,
+            self.lost
+                .from_frame
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            json_quoted(&self.lost.first),
+            self.capture
+                .0
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quoted),
+            self.capture.1,
+            self.capture.2,
+            note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n))
         )
     }
 
@@ -397,6 +467,26 @@ pub fn write_report(
         writeln!(text, "last {} traced calls:", calls.len())?;
         for call in calls {
             writeln!(text, "  {call}")?;
+        }
+    }
+    // The same warning tens of thousands of times is one fact; collapsing the
+    // tail into shapes is what makes a 4000-line report readable.
+    let classes = crate::picture::classes(lines.iter().chain(report.tail.iter()));
+    if !classes.is_empty() {
+        writeln!(text, "message classes (most repeated first):")?;
+        for class in classes.iter().take(24) {
+            let count = class.count;
+            writeln!(text, "  {count:>7}x {}", class.shape)?;
+            let span = match (class.first.is_empty(), class.last.is_empty()) {
+                (false, false) if class.first != class.last => {
+                    format!("{} .. {}", class.first, class.last)
+                }
+                (false, _) => class.first.clone(),
+                _ => String::new(),
+            };
+            if !span.is_empty() {
+                writeln!(text, "           {span}")?;
+            }
         }
     }
     text.flush()?;
