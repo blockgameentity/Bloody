@@ -14,11 +14,11 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 Measured, not assumed: every number below comes from `victory-soak` and its `report.json` on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.357, Xbox Series build v1.0.2.1.
 
-Command (`VICTORY_PAD` presses A at 8, 11 and 14 s, which is what walks the title past its title screen headlessly):
+Command (`VICTORY_PAD` presses A at 4.5, 6 and 7.5 s, which is what walks the title past its title screen headlessly; the title takes input from about 4 s, and the later presses cover a slower boot under `--parallel`):
 
 ```sh
-VICTORY_PAD=8:A,11:A,14:A nix develop --impure --command ./target/debug/victory-soak \
-    --for 40 --stall 10 --screenshot last --frame-dump \
+VICTORY_PAD=4.5:A,6:A,7.5:A nix develop --impure --command ./target/debug/victory-soak \
+    --for 20 --stall 10 --screenshot last --frame-dump \
     --fail-on-vuid --min-frames 5 --out target/loop/readme \
     -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
 ```
@@ -29,40 +29,42 @@ VICTORY_PAD=8:A,11:A,14:A nix develop --impure --command ./target/debug/victory-
 | Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`), XUser (offline local user), DirectStorage (`.rpf` streaming, **`PAGE_DESTINATION` reads into physical pages**), display (SDR), audio (XAPU/DSP) |
 | Vulkan 1.4 in use | `hostImageCopy` (texture upload & readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters), `geometryShader` (rectangle lists). Enabled for later use: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
 | Frame graph (`--frame-dump`) | **3 render passes, 22 draws, 1 compute dispatch** per frame: offscreen 4K `R8G8B8A8_UNORM` + `D32_SFLOAT_S8_UINT` (`pass #0`: 1 full-screen draw; `pass #1`: 20 draws, 19 of them `draw_indexed` UI batches) composited onto the swapchain target (`pass #2 [PRESENTED]`: 1 full-screen draw) |
-| How far the title gets | **Past the title screen** to the first-run **NAVIGATION EXPERIENCE** settings screen (`CONTINUE (A)`). Without `VICTORY_PAD` it waits on the loading UI as before (403 frames / 20 s, `46,440` non-bg pixels). With additional A presses after RIGHT, the title progresses further into the game (sparse white-on-black UI with 39 draws per frame). |
-| Frames presented | **1,008 in 40 s** (`--min-frames 5: PASSED`), 9/9 screenshots written, 0 refused |
-| Memory & stability | **4,144 MiB peak RSS**, 0 crashes, 0 GPU hangs (no `Xid` in the kernel log), runs until `--for` ends it |
+| How far the title gets | **Past the title screen** to the first-run settings carousel (**SUBTITLES**, page 1 of 4, `CONTINUE (A)` / `BACK (B)`), reached **5.2 s after the pad starts** in a single soak (8.2–8.75 s for each of 4 under `--parallel 4`). Without `VICTORY_PAD` it waits on the loading UI's press-to-continue prompt (`46,440` non-bg pixels). |
+| Load time | DirectStorage boot batch (~4,100 reads, 130 MiB in, 262 MiB out) in **59 ms** (785 ms when serial, `VICTORY_DSTORAGE_SERIAL=1`); longest single `Submit` **55 ms**. The 450-frame 4K intro movie is skipped on Linux too (`VICTORY_SKIP_MOVIE`), so the settings screen arrives at +5.2 s instead of +24.9 s |
+| Frames presented | **498 in 20 s** (`--min-frames 5: PASSED`), 19 screenshots written, 1 refused |
+| Memory & stability | **4,460 MiB peak RSS**, **322 MiB peak VRAM** (this process, `nvidia-smi` per-process, peak at 6.2 s, 19 of 20 samples), 0 crashes, 0 lost devices, runs until `--for` ends it |
 | Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
-| Picture | **NAVIGATION EXPERIENCE screen**: title, option carousel, page dots, help line and `CONTINUE (A)` prompt on `#20202cff` (`7,785,107` non-background pixels, 119 colours, `bbox (0,0)..(3839,2159)`) |
+| Picture | **SUBTITLES settings page**: diagonal purple gradient, heading, carousel arrows, page dots, help line, `CONTINUE (A)` / `BACK (B)` (`7,785,107` non-background pixels, 110 colours, `bbox (0,0)..(3839,2159)`) |
 
 ### The status picture
 
-![NAVIGATION EXPERIENCE screen: heading and CONTINUE (A) render, about half the glyphs are white boxes, and the minimap preview is a white rectangle](docs/status/navigation-experience.png)
+![SUBTITLES settings page: heading, arrows, page dots and CONTINUE (A) / BACK (B) render; the option value between the parentheses is empty and the help line drops letters](docs/status/first-run-settings.png)
 
-*The last frame of `target/loop/readme` (bottom 3763x1253 of the 4K frame, scaled): the title has left its title screen for the first-run navigation settings screen. The `NAVIGATION EXPERIENCE` heading, the page dots and `CONTINUE (A)` render cleanly. The screen is fully drawn: diagonal purple gradient, title text, menu list, bottom-right prompt.*
+*The last frame of `target/loop/readme` (the 4K frame scaled to 1280x720). What blocks now is **missing text**: the carousel's option value between `(` and `)` is empty, and the help line reads "More options a ailable in the Settings men ." -- the `v` and the `u` are not drawn. The heading, the arrows, the page dots and both button prompts render cleanly, so the font atlas is bound and most glyphs sample; some glyph quads, and the whole value string, do not reach the target.*
 
 ```text
-overrides     VICTORY_PAD=8:A,11:A,14:A
-ran           40.231s
-rss           8 MiB at start, 4144 MiB at end, 4144 MiB peak
-milestones    first draw yes · first capture frame 790 · first VUID never · 993 presented
-picture       3840x2160 drawn: 20 colours (#20202cff 95%, #00000000 3%, #e6e6e6ff 1%) of 4096 sampled pixels
-picture stats R[0..249] G[0..255] B[0..249] A[0..255] · 405463 non-bg pixels (4.89%) bbox (64,916)..(3762,2104)
-capture       --screenshot last: 9 written, 0 refused
-frame dump    frame=1012 shown=0x20003881000 passes=3 draws=22 dispatches=1
+overrides     VICTORY_PAD=4.5:A,6:A,7.5:A
+ran           20.173s
+rss           8 MiB at start, 4460 MiB at end, 4460 MiB peak
+vram          322 MiB at end, 322 MiB peak (at 6.2s) · this process tree, 19 of 20 samples on the card
+milestones    first draw yes · first capture frame 20 · first VUID never · 498 presented
+picture       3840x2160 drawn: 110 colours (#915187ff 7%, #432b4fff 3%, #503359ff 2%) of 4096 sampled pixels
+picture stats R[0..255] G[0..255] B[0..255] A[255..255] · 7785107 non-bg pixels (93.86%) bbox (0,0)..(3839,2159)
+capture       --screenshot last: 19 written, 1 refused
+frame dump    frame=498 shown=0x200038a1000 passes=3 draws=22 dispatches=1
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
-gate          --min-frames 5: PASSED (993 presented)
+gate          --min-frames 5: PASSED (498 presented)
 ```
 
 ### What moved since the last Status
 
-1. **Scripted gamepad (`4e1d971`)**: `VICTORY_PAD=<t>:<button>,...` presses pad buttons on a schedule, so a soak walks past screens that wait for input.
-2. **GPU-only textures at unreadable addresses (`80b80a6`, `ba41e49`)**: the first A press crashed the run with `SIGSEGV` inside `libnvidia-glcore` because `hostImageCopy` was handed title textures whose memory was not readable. Both upload paths now check `/proc/self/maps` readability first. The host fault handler names the shared object and prints a `victory+0x…`/`lib+0x…` backtrace.
-3. **DirectStorage `PAGE_DESTINATION` (`0ccba58`)**: the destination is a list of 64 KiB physical page numbers. Reads are written into the pages' `memfd` (`627` failed reads → `0` of 16,384).
-4. **`CopyBufferRegion` named host addresses as `VkBuffer`s (`73f4cac`)**: the copy engine faulted (kernel `Xid 31`, CE0, `FAULT_PDE`) with no device loss reported, so the queue's timeline never moved and every title thread parked behind it (the "single-threaded" CPU picture). Both sides now resolve to real buffers. `VICTORY_SKIP_PIPELINES` now works on the Vulkan path (it was a silent no-op there).
-5. **GPU-only memory in reserved ranges (`af02af3`)**: the title places render targets and buffers straight into a 24 GiB `XMemVirtualAlloc` reservation (protection `0x801`) it never commits from the CPU. As `PROT_NONE` it could not be imported, and the GPU hung (`Xid 109`, CTX SWITCH TIMEOUT). Reservations are now mapped read-write with `MAP_NORESERVE` (`671` → `1,034` frames in 40 s, 0 hangs, blank → this screen).
+1. **DirectStorage reads run on a pool (`63bc5ce`)**: a `Submit`'s reads between two status entries run in parallel on 16 workers and decode straight into the destination; statuses and the first failure stay in queue order. Boot batch 785 ms → 59 ms, longest `Submit` 765 ms → 55 ms, 0 failed reads. `VICTORY_DSTORAGE_SERIAL=1` switches back.
+2. **Movies are skipped on Linux (`2593ea9`)**: the Linux run path never bound Bink imports through the movie skipper, so `--skip-movie` (the soak default) did nothing there and every soak sat through the 450-frame 4K intro after the first A press. Settings screen at +24.9 s → +8.75 s (same pad), then +5.2 s with the earlier pad.
+3. **Per-process VRAM in every report (`352138a`)**: `victory-soak` samples the run's own card memory once a second; a `vram` line beside `rss`, `"vram"` in `report.json`, and a `vram peak MiB` row in `--diff`.
+4. **Earlier pad (`VICTORY_PAD=4.5:A,6:A,7.5:A`)**: with the movie gone, the 8/11/14 s schedule only waited; 4 of 4 parallel runs reach the same screen with the new one, so `--for 20` now covers what took `--for 40`.
 
 ### What is next
+- **Missing text on the settings screen**: the option value string and some glyphs of the help line (`v`, `u`) never reach the target while the rest of the line does -- the first thing the status picture shows wrong. `--frame-dump` lists the 19 `draw_indexed` UI batches of `pass #1` to start from.
 - **Intermittent GPU timeline freeze under load**: a run under `--parallel 8` with no VRAM bound can freeze on submission 82 (a `draw(3x1)` fullscreen blit) whose timeline value never signals; the title's own watchdog then aborts (`0xc0000005` at `+0x2215c35`). Reproduced 1 of 8; 0 of 8 with `--vram 2048`. The harness now warns on over-subscription and names the freeze.
 - **Untranslated shaders**: `v_bfi_b32`, `v_cmpx_gt_u32` and `v_cmpx_lt_f32` have no SPIR-V form yet, which drops two compute and two pixel pipelines on this screen.
 - **Queue lock across GPU waits**: `record::shared()` is held while a timeline value is awaited, so one slow submission stalls every submitting thread.
