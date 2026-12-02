@@ -220,9 +220,9 @@ fn dump_table(table_host: u64) {
         .collect();
     // What each constant-buffer view points at: the values a shader's
     // `s_buffer_load` reads, which is the colour a blit pass writes.
-    let constants: Vec<(u64, Vec<String>)> = (0..4u64)
+    let constants: Vec<(u64, u64, u64, Vec<String>)> = (0..4u64)
         .filter_map(|i| match crate::descriptor::view(table_host + i * 32) {
-            Some(crate::descriptor::View::Constant(buf, _)) if buf >= 0x10000 => {
+            Some(crate::descriptor::View::Constant(buf, size)) if buf >= 0x10000 => {
                 let mut cb = [0u8; 64];
                 // SAFETY: a buffer a title CBV names, in title memory.
                 unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, cb.as_mut_ptr(), 64) };
@@ -230,7 +230,11 @@ fn dump_table(table_host: u64) {
                     .chunks_exact(4)
                     .map(|w| format!("{}", f32::from_le_bytes([w[0], w[1], w[2], w[3]])))
                     .collect();
-                Some((i, floats))
+                // The address matters as much as the values: a CBV that reads
+                // as zeros is either a buffer the title has not filled yet or
+                // one whose bytes are not where the shader looks, and only the
+                // address tells those apart.
+                Some((i, buf, u64::from(size), floats))
             }
             _ => None,
         })
