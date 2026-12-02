@@ -161,7 +161,7 @@ fn content_of(address: u64) -> u64 {
     address
 }
 
-pub(crate) fn publish() {
+pub(crate) fn publish() -> u32 {
     {
         use std::sync::atomic::{AtomicU64, Ordering as O};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -194,5 +194,5 @@ pub(crate) fn publish() {
             (slot, crate::resource::device_address_of(at))
         })
         .collect();
-    victory_vulkan::pipeline::write_parameters(&words);
+    victory_vulkan::pipeline::write_parameters(&words)
 }

@@ -478,6 +478,7 @@ impl CommandBuffer<'_> {
         layout: vk::PipelineLayout,
         first_set: u32,
         sets: &[vk::DescriptorSet],
+        dynamic_offsets: &[u32],
     ) {
         // As above: a null layout here is a null dereference inside the
         // driver's validation-free path, and it is how the device is lost.
@@ -498,7 +499,7 @@ impl CommandBuffer<'_> {
                 layout,
                 first_set,
                 sets,
-                &[],
+                dynamic_offsets,
             );
         }
     }

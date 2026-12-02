@@ -59,7 +59,7 @@ pub fn bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
     vec![
         vk::DescriptorSetLayoutBinding::default()
             .binding(PARAMETERS_BINDING)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::ALL),
         vk::DescriptorSetLayoutBinding::default()
@@ -328,7 +328,7 @@ impl Sets {
         let write = [vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(PARAMETERS_BINDING)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
             .buffer_info(&info)];
         // SAFETY: the write names a set this pool owns, a binding the layout
         // declares, and a buffer-info array that outlives the call.
@@ -495,32 +495,58 @@ pub struct Bound {
 /// call, so there is nothing for a panic to poison.
 static PARAMETERS: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
-/// Writes the root argument at each slot into the parameters block.
-///
-/// A slot past the block is dropped rather than truncated into its neighbour.
-pub fn write_parameters(words: &[(u32, u64)]) {
+/// One draw's parameter slice: 64 `u64` root-argument slots = 512 bytes
+/// (a multiple of 256, satisfying every GPU's `minStorageBufferOffsetAlignment`).
+pub const PARAMETERS_SLICE_BYTES: u64 = 512;
+
+/// Ring capacity: 4096 per-draw parameter slices = 2 MiB, eliminating races
+/// between draws in a frame and between consecutive frames.
+pub const PARAMETERS_SLICES: u64 = 4096;
+
+/// Total size of the parameters ring buffer.
+pub const PARAMETERS_BYTES: u64 = PARAMETERS_SLICE_BYTES * PARAMETERS_SLICES;
+
+static PARAMETERS_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_PARAM_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the dynamic byte offset of the most recently published parameter slice.
+pub fn last_parameters_offset() -> u32 {
+    LAST_PARAM_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Writes the root argument at each slot into a fresh 512-byte slice of the
+/// parameters ring buffer and returns its dynamic byte offset.
+pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     let Some(base) = *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
             tracing::warn!(words = words.len(), "root arguments written before the block exists");
         }
-        return;
+        return 0;
     };
     trace_words(words);
-    for &(slot, value) in words {
-        let at = slot as usize * 8;
-        if at + 8 > PARAMETERS_BYTES as usize {
-            continue;
+    let idx = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PARAMETERS_SLICES;
+    let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
+    // SAFETY: the ring buffer is mapped for the process's life with size
+    // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
+    unsafe {
+        let slice_ptr = (base as *mut u8).add(byte_offset);
+        std::ptr::write_bytes(slice_ptr, 0, PARAMETERS_SLICE_BYTES as usize);
+        let u64_ptr = slice_ptr.cast::<u64>();
+        for &(slot, value) in words {
+            let at = slot as usize * 8;
+            if at + 8 > PARAMETERS_SLICE_BYTES as usize {
+                continue;
+            }
+            u64_ptr.add(slot as usize).write_unaligned(value);
         }
-        // SAFETY: the block is mapped for the process's life and this offset
-        // was checked against its size; the write is one aligned u64.
-        unsafe { (base as *mut u64).add(slot as usize).write_unaligned(value) };
     }
+    let off = byte_offset as u32;
+    LAST_PARAM_OFFSET.store(off, std::sync::atomic::Ordering::Relaxed);
+    off
 }
 
-/// One line each for the first few writes, so a run can say whether the block
-/// a shader reads is being filled at all.
 fn trace_words(words: &[(u32, u64)]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -531,11 +557,6 @@ fn trace_words(words: &[(u32, u64)]) {
         );
     }
 }
-
-/// How many bytes the placeholder parameters buffer holds: the emitter
-/// declares the block as a runtime-sized array of addresses, so its size is
-/// this crate's to choose, and one page covers the binds this change makes.
-pub const PARAMETERS_BYTES: u64 = 4096;
 
 impl Bound {
     /// The sets `layout` declares, with set 0 pointing at a fresh zeroed
@@ -638,7 +659,7 @@ impl Bound {
                 return Err(e);
             }
         };
-        if let Err(e) = sets.set_parameters(PARAMETERS_SET as usize, buffer, needs.size) {
+        if let Err(e) = sets.set_parameters(PARAMETERS_SET as usize, buffer, PARAMETERS_SLICE_BYTES) {
             // SAFETY: the pool is dropped by `sets` first, then the buffer it
             // named, and the memory under it.
             drop(sets);
@@ -1129,8 +1150,8 @@ mod tests {
         assert_eq!(binding.binding, PARAMETERS_BINDING);
         assert_eq!(
             binding.descriptor_type,
-            vk::DescriptorType::STORAGE_BUFFER,
-            "root parameters are addresses in a dword array"
+            vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+            "root parameters are addresses in a dynamic dword array"
         );
         assert_eq!(binding.descriptor_count, 1);
         assert_eq!(binding.stage_flags, vk::ShaderStageFlags::ALL);

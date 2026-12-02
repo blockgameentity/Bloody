@@ -123,47 +123,52 @@ pub(super) use super::ignored_state as heaps;
 /// block is code's to write, and this title needs it written: its vertex
 /// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
 /// so its positions come out of the root arguments rather than a vertex buffer.
-fn root(compute: bool, slot: u32, address: u64) {
+fn root(this: This, compute: bool, slot: u32, address: u64) {
     super::roots::set(compute, slot, address);
-    super::roots::publish();
+    let offset = super::roots::publish();
+    if !compute
+        && let Some(bind) = crate::pipeline::vulkan::sets_command_at(offset)
+    {
+        super::record(this, bind);
+    }
 }
 
 /// `SetGraphicsRootDescriptorTable`.
-pub(super) extern "win64" fn root_table(_: This, slot: u32, handle: u64) {
-    root(false, slot, handle);
+pub(super) extern "win64" fn root_table(this: This, slot: u32, handle: u64) {
+    root(this, false, slot, handle);
 }
 
 /// `SetGraphicsRootShaderResourceView`.
-pub(super) extern "win64" fn root_srv(_: This, slot: u32, address: u64) {
-    root(false, slot, address);
+pub(super) extern "win64" fn root_srv(this: This, slot: u32, address: u64) {
+    root(this, false, slot, address);
 }
 
 /// `SetGraphicsRootConstantBufferView`.
-pub(super) extern "win64" fn root_cbv(_: This, slot: u32, address: u64) {
-    root(false, slot, address);
+pub(super) extern "win64" fn root_cbv(this: This, slot: u32, address: u64) {
+    root(this, false, slot, address);
 }
 
 /// `SetGraphicsRootUnorderedAccessView`.
-pub(super) extern "win64" fn root_uav(_: This, slot: u32, address: u64) {
-    root(false, slot, address);
+pub(super) extern "win64" fn root_uav(this: This, slot: u32, address: u64) {
+    root(this, false, slot, address);
 }
 
 /// The same four for a compute list: one block, and a dispatch reads the same
 /// slots.
-pub(super) extern "win64" fn root_table_c(_: This, slot: u32, handle: u64) {
-    root(true, slot, handle);
+pub(super) extern "win64" fn root_table_c(this: This, slot: u32, handle: u64) {
+    root(this, true, slot, handle);
 }
 
-pub(super) extern "win64" fn root_srv_c(_: This, slot: u32, address: u64) {
-    root(true, slot, address);
+pub(super) extern "win64" fn root_srv_c(this: This, slot: u32, address: u64) {
+    root(this, true, slot, address);
 }
 
-pub(super) extern "win64" fn root_cbv_c(_: This, slot: u32, address: u64) {
-    root(true, slot, address);
+pub(super) extern "win64" fn root_cbv_c(this: This, slot: u32, address: u64) {
+    root(this, true, slot, address);
 }
 
-pub(super) extern "win64" fn root_uav_c(_: This, slot: u32, address: u64) {
-    root(true, slot, address);
+pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
+    root(this, true, slot, address);
 }
 
 pub(super) use super::ignored_state as scissors;

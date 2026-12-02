@@ -120,6 +120,8 @@ pub enum Command {
         first_set: u32,
         /// The sets, in set order from `first_set`.
         sets: Vec<vk::DescriptorSet>,
+        /// Dynamic storage-buffer offsets for the bound sets.
+        dynamic_offsets: Vec<u32>,
     },
     /// Sets viewports, from index 0.
     SetViewport(Vec<vk::Viewport>),
@@ -748,7 +750,8 @@ impl Command {
                 layout,
                 first_set,
                 sets,
-            } => commands.bind_descriptor_sets(*point, *layout, *first_set, sets),
+                dynamic_offsets,
+            } => commands.bind_descriptor_sets(*point, *layout, *first_set, sets, dynamic_offsets),
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
             Command::BindVertexBuffers { first, buffers } => {

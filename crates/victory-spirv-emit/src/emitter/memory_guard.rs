@@ -33,6 +33,11 @@ const IMPORT_SPAN: u32 = 64 * 1024 * 1024;
 /// the resolved 64-bit Vulkan device address of the view's underlying buffer.
 const SLOT_DEV_ADDR_OFFSET: u32 = 16;
 
+/// Magic tag (`"vVIE"`, `0x4549_5676`) written at byte `+0` of every 32-byte
+/// descriptor slot. Checking this before reading `+16` prevents non-table root
+/// buffers from having their payload bytes dereferenced as 64-bit pointers.
+const VIEW_TAG: u32 = 0x4549_5676;
+
 impl<'a> Emitter<'a> {
     /// Adds an SMEM `s_buffer_load_*` immediate + `soffset` to `offset`,
     /// clamped to `IMPORT_SPAN`.
@@ -87,6 +92,10 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = b.convert_u_to_ptr(ptr_ty, table_u64);
+        let tag_ptr = self.dword_pointer(b, base, table_off, 0);
+        let tag = b.load_aligned(self.types.u32_, tag_ptr, DWORD);
+        let want_tag = b.constant_u32(VIEW_TAG);
+        let is_view = b.iequal(self.types.bool_, tag, want_tag);
         let off16 = b.constant_u32(SLOT_DEV_ADDR_OFFSET);
         let at = b.iadd(self.types.u32_, table_off, off16);
         let lo_ptr = self.dword_pointer(b, base, at, 0);
@@ -98,7 +107,8 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
-        b.store(out_var, dev_addr);
+        let chosen = b.select(u64_, is_view, dev_addr, table_u64);
+        b.store(out_var, chosen);
         b.branch(merge_block);
 
         b.label(merge_label);

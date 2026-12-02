@@ -217,6 +217,11 @@ pub(crate) fn bind_in(shaders: &[Arc<Shader>], command: &Command) -> Option<Comm
 /// was. The layout is the same one for every pipeline ([`LAYOUT`]) and so are
 /// the sets ([`BOUND`]), which is why this takes no arguments.
 pub(crate) fn sets_command() -> Option<Command> {
+    sets_command_at(victory_vulkan::pipeline::last_parameters_offset())
+}
+
+/// Same as [`sets_command`], binding the parameters ring at `offset`.
+pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
     let bound = BOUND.get()?.as_ref()?;
     let layout = LAYOUT.get()?.as_ref()?;
     Some(Command::BindDescriptorSets {
@@ -224,6 +229,7 @@ pub(crate) fn sets_command() -> Option<Command> {
         layout: layout.handle(),
         first_set: bound.first_set(),
         sets: bound.all().to_vec(),
+        dynamic_offsets: vec![offset],
     })
 }
 
