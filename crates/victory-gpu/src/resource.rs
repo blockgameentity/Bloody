@@ -1185,19 +1185,21 @@ pub(crate) fn unmirrored(address: u64) {
 /// by [`MIRRORS`]. Importing the range as device memory
 /// (`victory_vulkan::mirror::import`) gives a buffer over those same pages, and
 /// this is where a view's address finds it again.
-static IMPORTS: parking_lot::Mutex<Option<Vec<(u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+/// `(base, size, buffer, device address)` per imported range.
+static IMPORTS: parking_lot::Mutex<Option<Vec<(u64, u64, u64, u64)>>> =
+    parking_lot::Mutex::new(None);
 
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
-fn hold_import(base: u64, bytes: u64, buffer: u64) {
+fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
     let mut all = IMPORTS.lock();
-    all.get_or_insert_with(Vec::new).push((base, bytes, buffer));
+    all.get_or_insert_with(Vec::new).push((base, bytes, buffer, device));
 }
 
 /// The base of the imported range `address` sits in, for its offset.
 pub(crate) fn imported_base(address: u64) -> Option<u64> {
     let all = IMPORTS.lock();
-    all.as_ref()?.iter().find_map(|&(base, size, _)| {
+    all.as_ref()?.iter().find_map(|&(base, size, _, _)| {
         (address >= base && address - base < size).then_some(base)
     })
 }
@@ -1214,14 +1216,21 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
 /// Falls back to `address` itself for an imported range, whose device memory is
 /// the title's own pages and whose address therefore is the title's.
 pub(crate) fn device_address_of(address: u64) -> u64 {
-    let all = MIRRORS.lock();
-    if let Some(all) = all.as_ref() {
-        for &(base, size, _, device) in all {
-            if address >= base && address - base < size {
-                return device + (address - base);
+    {
+        let all = MIRRORS.lock();
+        if let Some(all) = all.as_ref() {
+            for &(base, size, _, device) in all {
+                if address >= base && address - base < size {
+                    return device + (address - base);
+                }
             }
         }
     }
+    // Not one of our heaps, so the title's own pointer stands. Importing the
+    // range here would give a device address, but doing it from this call site
+    // crashed the title at 1.6 s (the import allocates, and the caller may be
+    // the title's own thread mid-call), so the import stays where it already
+    // happens: `list::views`, when a vertex buffer names the range.
     address
 }
 
@@ -1229,7 +1238,7 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
 fn imported_place(address: u64) -> Option<(u64, u64)> {
     let all = IMPORTS.lock();
     let all = all.as_ref()?;
-    all.iter().find_map(|&(base, size, buffer)| {
+    all.iter().find_map(|&(base, size, buffer, _)| {
         (address >= base && address - base < size).then(|| (buffer, address - base))
     })
 }
@@ -1286,7 +1295,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // The memory and the `VkBuffer` are kept for the run: a view over these
     // pages can be named by any later list, and a buffer destroyed between
     // frames is a use-after-free the driver is entitled to report.
-    hold_import(base, span, import.buffer);
+    hold_import(base, span, import.buffer, import.device_address);
     // Leaked on purpose, and named: the run keeps title memory as long as the
     // title does, exactly as the console's allocator does.
     std::mem::forget((device, memory, buffer));

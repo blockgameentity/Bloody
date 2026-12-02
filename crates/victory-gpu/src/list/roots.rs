@@ -128,6 +128,22 @@ fn content_of(address: u64) -> u64 {
 
 pub(crate) fn publish() {
     {
+        // What slot 0 resolves to, once per run: the vertex shader's clip
+        // position is a buffer read through it, so a descriptor that is not the
+        // title's data is a black frame with no validation error.
+        use std::sync::atomic::{AtomicU64, Ordering as O};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, O::Relaxed) + 1;
+        if n <= 3 || n == 8 || n == 32 {
+            let all = parameters(false);
+            let resolved: Vec<(u32, String)> = all
+                .iter()
+                .map(|(slot, at)| (*slot, format!("{:#x} -> {:#x}", at, content_of(*at))))
+                .collect();
+            tracing::warn!(publish = n, resolved = ?resolved, "root parameters at publish");
+        }
+    }
+    {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;

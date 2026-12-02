@@ -256,6 +256,11 @@ pub fn import(
     // `ERROR_INITIALIZATION_FAILED` for it.
     import.handle_type = external_type();
     import.p_host_pointer = handle;
+    // `DEVICE_ADDRESS` on imported memory, and the import info chained after
+    // it: both are `p_next` entries, so the two are linked by hand.
+    let mut flags = ash::vk::MemoryAllocateFlagsInfo::default()
+        .flags(ash::vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    import.p_next = std::ptr::from_mut(&mut flags).cast();
     let mut allocate = ash::vk::MemoryAllocateInfo::default()
         .allocation_size(bytes)
         .memory_type_index(memory_type);
@@ -266,14 +271,17 @@ pub fn import(
         Ok(memory) => memory,
         Err(e) => return Err(format!("vkAllocateMemory(import {bytes} bytes at {pointer:#x}): {e}")),
     };
-    // No `SHADER_DEVICE_ADDRESS` on an import: the memory is the title's own
-    // and was not allocated with `DEVICE_ADDRESS`, so asking a buffer over it
-    // for an address is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`.
-    // Nothing needs one -- a vertex bind names the buffer, not an address.
+    // The import needs a *device* address, not the host pointer: a shader
+    // reaches this memory by `OpConvertUToPtr` on a device address, and a host
+    // pointer converted that way is dereferenced as device memory -- clamped by
+    // robustness to zero, which is a vertex at the origin and a black frame.
+    // `VUID-vkBindBufferMemory-bufferDeviceAddress-03339` requires the memory to
+    // carry `DEVICE_ADDRESS` too, which the allocation above now asks for.
     let buffer_info = ash::vk::BufferCreateInfo::default()
         .size(bytes)
         .usage(
-            ash::vk::BufferUsageFlags::TRANSFER_SRC
+            ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | ash::vk::BufferUsageFlags::TRANSFER_SRC
                 | ash::vk::BufferUsageFlags::TRANSFER_DST
                 | ash::vk::BufferUsageFlags::STORAGE_BUFFER
                 | ash::vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -302,10 +310,9 @@ pub fn import(
         }
         return Err(format!("vkBindBufferMemory(import): {e}"));
     }
-    // The address the memory reported, not a buffer address: the buffer has
-    // none (see its creation above) and the title's pointer is what a view
-    // names.
-    let device_address = pointer as u64;
+    let address_info = ash::vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    // SAFETY: the buffer is bound and asks for `SHADER_DEVICE_ADDRESS`.
+    let device_address = unsafe { device.device().get_buffer_device_address(&address_info) };
     tracing::debug!(
         bytes,
         device_address = format_args!("{device_address:#x}"),
