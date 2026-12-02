@@ -130,11 +130,13 @@ pub(crate) extern "win64" fn vertex_buffers(
                     Vec::new()
                 };
                 let floats: Vec<f32> = words.iter().map(|w| f32::from_bits(*w)).collect();
+                let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
                 tracing::warn!(
                     address = format_args!("{:#x}", view.address),
                     size = view.size,
                     stride = view.stride,
                     first_floats = ?&floats[..floats.len().min(12)],
+                    first_words = ?&hex[..hex.len().min(12)],
                     "the first vertex buffer's bytes"
                 );
             }

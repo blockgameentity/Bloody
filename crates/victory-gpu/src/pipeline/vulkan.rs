@@ -416,21 +416,49 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     // channel, and with this title's 24-byte stride and three attributes it
     // read location 2 from offset 32 -- past the end of the vertex, so every
     // position came from the next vertex's bytes.
-    let count = attributes.len().max(1) as u32;
-    let each = stride / count;
-    let components = (each / 4).clamp(1, 4) as u8;
-    let width = match components {
+    // The layout of a vertex nobody described, read off the bytes themselves.
+    //
+    // This title's bring-up vertex is 24 bytes -- six dwords -- that read as
+    // `(-1, 1, 0, ffffffff, 0, 0)` and `(-1, -1, 0, ffffffff, 0, 1)`: a
+    // clip-space position in the first three floats, one packed dword, then two
+    // floats. Splitting 24 evenly over three attributes gave `R32G32` at 0, 8
+    // and 16, so the reading position was `(x, y, NaN)` -- `0xffffffff` read as
+    // a float is a NaN -- and a triangle with a NaN in it covers nothing, which
+    // is the black frame.
+    //
+    // So the first attribute takes a position's three floats (or fewer, when the
+    // vertex is small), and the rest share what is left in whole floats with the
+    // remainder on the last. That describes this vertex as
+    // `R32G32B32@0, R32@12, R32G32@16` -- the bytes as they are.
+    let count = attributes.len().max(1);
+    let floats = (stride / 4) as usize;
+    let first = 3.min(floats.saturating_sub(count - 1)).max(1);
+    let mut left = floats - first;
+    let mut sizes: Vec<usize> = vec![first];
+    for at in 1..count {
+        let remaining = count - at;
+        let take = if remaining == 1 { left } else { (left / remaining).max(1) };
+        sizes.push(take);
+        left -= take;
+    }
+    let width = |n: usize| match n {
         1 => victory_vulkan::stream::handles::format(61), // R32_FLOAT
         2 => victory_vulkan::stream::handles::format(16), // R32G32_FLOAT
         3 => victory_vulkan::stream::handles::format(6),  // R32G32B32_FLOAT
         _ => victory_vulkan::stream::handles::format(2),  // R32G32B32A32_FLOAT
     };
+    let mut offset = 0u32;
     let described: Vec<(u32, u8, i32, u32)> = attributes
         .iter()
         .enumerate()
         .map(|(at, &(location, _))| match elements.get(at) {
-            Some(&(format, offset, _)) => (location, 4, format as i32, offset),
-            None => (location, components, width.as_raw(), at as u32 * each),
+            Some(&(format, describe_offset, _)) => (location, 4, format as i32, describe_offset),
+            None => {
+                let n = sizes.get(at).copied().unwrap_or(1).clamp(1, 4);
+                let at_offset = offset;
+                offset += (n as u32) * 4;
+                (location, n as u8, width(n).as_raw(), at_offset)
+            }
         })
         .collect();
     let vertex = if stride == 0 {
