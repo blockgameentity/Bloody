@@ -336,6 +336,17 @@ A screenshot nobody captioned is a screenshot nobody can act on.
 
 ## Bring-up & Perf Toolkit
 
+- **Where a boot's CPU goes: `scripts/perf-boot <secs> <title.exe>`.** `perf`
+  records the title *inside* `victory-soak` (stopped by SIGINT so its data is
+  written before the soak's group kill), then prints samples per 250 ms by
+  title code / our zlib (DirectStorage vs title threads) / blake3 / other, and
+  busy guest threads. `victory-soak --cpu` profiles the harness, not the
+  title. No call graphs at `perf_event_paranoid=2`; attribute by symbol and
+  thread, and time a suspect path in code. Boot to the prompt is measured as
+  first log line → `first bind ... hash=02c6cf86ca283ce1` (with
+  `--stop-on "hash=02c6cf86ca283ce1"`), from log timestamps: `ran` is
+  quantized to the soak's 250 ms poll.
+
 - **Annotated x86-64 disassembly & xrefs:**
   - `victory inspect <title.exe> --disasm <rva1[:len],rva2[:0xlen],...>` decodes
     one or more comma-separated `.pdata` functions in a single invocation (both
