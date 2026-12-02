@@ -479,6 +479,21 @@ impl<'a> Emitter<'a> {
                 tracing::warn!(rows = ?rows, "the attribute rows a vertex shader fetches");
             }
         }
+        // `v0` is the vertex index on the console, and no instruction in the
+        // program writes it: the shader reads it as a free input, computes
+        // `stride * v0 + base`, and fetches its vertex with that address.
+        //
+        // The emitted module declared `gl_VertexIndex` and never loaded it, so
+        // every vertex of a draw computed the *same* address, read the same
+        // dword, and the three vertices of a triangle were one point: a pass
+        // that paints nothing, with every other number in the report right.
+        if self.stage() == Stage::Vertex
+            && let Some(row) = self.interface.builtin(victory_spirv::enums::BuiltIn::VertexIndex).copied()
+        {
+            let index = b.load(self.types.u32_, row.variable.id);
+            let bits = b.bitcast(self.types.i32_, index);
+            self.store_i32(b, Reg::V(0), bits);
+        }
         for (value, input) in inputs {
             let victory_shader::io::Input::Attribute { row, channel } = input else {
                 continue;
