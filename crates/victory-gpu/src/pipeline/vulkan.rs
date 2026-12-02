@@ -339,6 +339,7 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
                         vertex_shaders = n,
                         hash = %shader.hash,
                         attributes = translation.vertex_inputs.len(),
+                        locations = ?translation.vertex_inputs,
                         root_cbvs = ?translation.root_cbvs,
                         root_srvs = ?translation.root_srvs,
                         user_data = ?translation
