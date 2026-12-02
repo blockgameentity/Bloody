@@ -85,6 +85,14 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
             after: report.shader_refusals().to_string(),
         },
         Moved {
+            what: "vram peak MiB",
+            before: number(&text, "\"peak_mib\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report
+                .vram
+                .map_or_else(|| "not measured".to_owned(), |v| v.peak.to_string()),
+        },
+        Moved {
             what: "picture blank",
             before: boolean(&text, "\"blank\":")
                 .map_or_else(|| "?".to_owned(), |b| b.to_string()),

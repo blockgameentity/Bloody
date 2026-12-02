@@ -200,6 +200,7 @@ pub fn soak_with_env(
     let mut cost_sampled = Instant::now();
     let mut mem_reader = MemReader::new(child.id());
     let mut rss_peak = rss_start.max(cost_start.rss);
+    let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut stalled = false;
     let mut stall_kind = String::new();
     let mut waiting_in = String::new();
@@ -315,6 +316,7 @@ pub fn soak_with_env(
     };
 
     let ran = began.elapsed();
+    let vram = vram_sampler.finish();
     // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
     // Bounded grace prevents a leaked grandchild fd from hanging the harness.
     let drain_deadline = Instant::now() + Duration::from_millis(1000);
@@ -421,6 +423,7 @@ pub fn soak_with_env(
         rss_start,
         rss_end,
         rss_peak,
+        vram,
         cost,
         frames,
         gpu,

@@ -28,6 +28,7 @@ mod soak_run;
 mod stacks_at;
 mod stall_fmt;
 mod vram;
+mod vram_proc;
 
 use run::{EXIT_ERROR, EXIT_OK, Watchdog};
 

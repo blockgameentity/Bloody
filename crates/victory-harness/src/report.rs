@@ -88,6 +88,8 @@ pub struct Report {
     pub rss_start: u64,
     pub rss_end: u64,
     pub rss_peak: u64,
+    /// The run's own VRAM, sampled from `nvidia-smi` (`None`: not measured).
+    pub vram: Option<crate::vram_proc::ProcessVram>,
     pub cost: sample::Sample,
     pub frames: sample::Frames,
     pub gpu: Option<GpuSummary>,
@@ -130,6 +132,7 @@ impl Report {
             rss_start: 0,
             rss_end: 0,
             rss_peak: 0,
+            vram: None,
             cost: crate::sample::Sample::default(),
             frames: crate::sample::Frames::default(),
             gpu: None,
@@ -189,6 +192,7 @@ impl Report {
                 self.rss_end >> 20,
                 self.rss_peak >> 20
             ),
+            crate::vram_proc::ProcessVram::line(self.vram.as_ref()),
         ];
         lines.extend(self.cost.report_lines());
         if self.progress.imports_bound > 0
@@ -434,7 +438,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -453,7 +457,8 @@ impl Report {
                 .map_or_else(|| "null".to_owned(), json_quoted),
             self.capture.1,
             self.capture.2,
-            note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n))
+            note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n)),
+            crate::vram_proc::ProcessVram::json(self.vram.as_ref()),
         )
     }
 
