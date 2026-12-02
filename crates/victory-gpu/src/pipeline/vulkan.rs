@@ -431,14 +431,20 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
     // vertex is small), and the rest share what is left in whole floats with the
     // remainder on the last. That describes this vertex as
     // `R32G32B32@0, R32@12, R32G32@16` -- the bytes as they are.
+    // Every declared attribute is a `vec4` (that is what the emitter declares),
+    // and a vertex is `stride` bytes: give each location in turn as many dwords
+    // as are left, never fewer than one and never more than four. A location
+    // whose four components are not all present reads the missing ones as zero
+    // and one, which Vulkan supplies for an unspecified component -- so a
+    // location that only has two dwords of its own is not read out of the next
+    // vertex.
     let count = attributes.len().max(1);
     let floats = (stride / 4) as usize;
-    let first = 3.min(floats.saturating_sub(count - 1)).max(1);
-    let mut left = floats - first;
-    let mut sizes: Vec<usize> = vec![first];
-    for at in 1..count {
+    let mut sizes: Vec<usize> = Vec::with_capacity(count);
+    let mut left = floats.max(count);
+    for at in 0..count {
         let remaining = count - at;
-        let take = if remaining == 1 { left } else { (left / remaining).max(1) };
+        let take = (left / remaining).clamp(1, 4);
         sizes.push(take);
         left -= take;
     }
