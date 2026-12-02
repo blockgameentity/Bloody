@@ -20,6 +20,7 @@
 //! stored for the same container. The value is every module the file produced,
 //! length-prefixed, so one file is one entry.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -66,8 +67,18 @@ pub trait Translator: Send + Sync {
     /// `Ok(empty)` means "this file holds no shader". `Err` means "it looks like
     /// it does and I cannot read it" — a claim a reader cannot follow is a
     /// refusal, not an empty answer.
-    fn split<'a>(&self, bytes: &'a [u8]) -> std::result::Result<Vec<&'a [u8]>, String> {
-        Ok(if bytes.is_empty() { Vec::new() } else { vec![bytes] })
+    fn split<'a>(&self, bytes: &'a [u8]) -> std::result::Result<Vec<Cow<'a, [u8]>>, String> {
+        Ok(if bytes.is_empty() { Vec::new() } else { vec![Cow::Borrowed(bytes)] })
+    }
+
+    /// Optional direct cache path: when `Some`, translates and caches into the
+    /// translator's own store (e.g. `fast_cache`), bypassing `victory_pipeline::Cache`.
+    fn cache_container(
+        &self,
+        _path: &Path,
+        _container: &[u8],
+    ) -> Option<std::result::Result<(usize, Option<PathBuf>), String>> {
+        None
     }
 
     /// Translates one container.
@@ -159,6 +170,8 @@ impl Precompile {
             translated: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             read_bytes: AtomicU64::new(0),
+            containers: AtomicUsize::new(0),
+            refused_containers: AtomicUsize::new(0),
             failures: Mutex::new(Vec::new()),
             fail_fast: self.fail_fast,
         });
@@ -261,6 +274,8 @@ impl Precompile {
             cached: state.cached.load(Ordering::Relaxed),
             refused: state.refused.load(Ordering::Relaxed),
             read_bytes: state.read_bytes.load(Ordering::Relaxed),
+            containers: state.containers.load(Ordering::Relaxed),
+            refused_containers: state.refused_containers.load(Ordering::Relaxed),
             entries: manifest.files.values().map(|e| e.entries.len()).sum(),
         })
     }
@@ -310,11 +325,18 @@ impl Precompile {
             if !entry.file_type.is_file() && !entry.file_type.is_symlink() {
                 continue;
             }
+            let path = entry.path();
+            if !crate::sources::may_hold_shaders(&path) {
+                continue;
+            }
             let identity = entry.metadata.as_ref().and_then(|metadata| {
                 let metadata = metadata.as_ref().ok()?;
                 Identity::from_metadata(metadata.len(), metadata.modified().ok()?)
             });
-            out.push((entry.path(), identity));
+            if identity.is_some_and(|id| id.len > crate::sources::MAX_FILE) {
+                continue;
+            }
+            out.push((path, identity));
         }
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
@@ -332,6 +354,8 @@ struct State {
     translated: AtomicUsize,
     refused: AtomicUsize,
     read_bytes: AtomicU64,
+    containers: AtomicUsize,
+    refused_containers: AtomicUsize,
     failures: Mutex<Vec<(PathBuf, String)>>,
     fail_fast: bool,
 }
@@ -452,20 +476,46 @@ impl State {
         let mut hasher = victory_core::hash::Hasher::new();
         let mut modules = 0u32;
         let mut entries = Vec::with_capacity(containers.len());
-        for container in &containers {
+        // Every container is tried, and each refusal counted: an archive is one
+        // file holding tens of thousands, and stopping at its first refusal
+        // left the rest untranslated and unstored and counted as one.
+        //
+        // And they are translated in parallel, on the pool the files run on:
+        // the walk spreads *files* over the workers, and this title keeps all
+        // ~26,000 of its containers in one file (`shaders.rpf`), so one worker
+        // translated them all while the rest of the machine idled (one thread
+        // at 99.5%, the process at 182%, ten minutes in). Results come back in
+        // container order, so the file's hash and entries do not depend on
+        // which worker finished first.
+        let results: Vec<_> = {
+            use rayon::prelude::*;
+            containers.par_iter().map(|container| self.container(path, container)).collect()
+        };
+        let (mut refusals, mut first) = (0usize, None);
+        for (container, result) in containers.iter().zip(results) {
             hasher.update(container);
-            match self.container(path, container) {
+            match result {
                 Ok((produced, entry)) => {
                     modules += produced as u32;
                     if let Some(entry) = entry {
                         entries.push(entry);
                     }
                 }
-                // One bad container in a file is that container's refusal, and
-                // the file's record names it: a run must never pass because a
-                // failure was averaged away with a success.
-                Err(reason) => return refused(reason),
+                Err(reason) => {
+                    refusals += 1;
+                    first.get_or_insert(reason);
+                }
             }
+        }
+        self.containers.fetch_add(containers.len(), Ordering::Relaxed);
+        self.refused_containers.fetch_add(refusals, Ordering::Relaxed);
+        // One bad container in a file is that file's refusal, and the record
+        // names it: a run must never pass because a failure was averaged away
+        // with a success. What did translate is kept.
+        if let Some(reason) = first {
+            let mut entry = refused(format!("{refusals} of {} container(s) refused; the first: {reason}", containers.len()));
+            entry.entries = entries;
+            return entry;
         }
         if modules == 0 {
             return Entry {
@@ -491,6 +541,9 @@ impl State {
         path: &Path,
         container: &[u8],
     ) -> std::result::Result<(usize, Option<PathBuf>), String> {
+        if let Some(direct) = self.translator.cache_container(path, container) {
+            return direct;
+        }
         // A container already in the store is a hit even when the file is new:
         // the same shader reached through two containers is one entry.
         if let Some(stored) = self.cache.read(&CacheKey::new(&Converter0(&self.translator), container))
@@ -656,13 +709,13 @@ mod tests {
             Ok(vec![bytes.to_ascii_uppercase()])
         }
 
-        fn split<'a>(&self, bytes: &'a [u8]) -> std::result::Result<Vec<&'a [u8]>, String> {
+        fn split<'a>(&self, bytes: &'a [u8]) -> std::result::Result<Vec<Cow<'a, [u8]>>, String> {
             // One container per file, which is the shape a test wants: the
             // per-container loop is exercised by the emitter's own split.
             Ok(if bytes.is_empty() {
                 Vec::new()
             } else {
-                vec![bytes]
+                vec![Cow::Borrowed(bytes)]
             })
         }
     }

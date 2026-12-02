@@ -108,6 +108,10 @@ pub struct Stats {
     pub read_bytes: u64,
     /// Cache entries the manifest now refers to.
     pub entries: usize,
+    /// Shader containers found in the files read this run.
+    pub containers: usize,
+    /// Of those, the ones the translator refused.
+    pub refused_containers: usize,
 }
 
 impl Stats {
@@ -407,6 +411,7 @@ impl Manifest {
             refused: self.files.values().filter(|e| e.outcome.is_refused()).count(),
             read_bytes,
             entries: self.files.values().map(|e| e.entries.len()).sum(),
+            ..Stats::default()
         }
     }
 }

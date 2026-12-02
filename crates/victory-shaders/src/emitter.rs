@@ -131,6 +131,8 @@ pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<
     hasher.update(b"victory-shaders emitter");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(&[0]);
+    hasher.update(env!("VICTORY_TRANSLATOR_HASH").as_bytes());
+    hasher.update(&[0]);
     for name in KEYED {
         // Name and value both: an unset switch and a switch set to 0 are
         // different translations, and only naming one of them loses that.
@@ -227,8 +229,57 @@ impl Translator for Emitter {
         self.key
     }
 
-    fn split<'a>(&self, bytes: &'a [u8]) -> Result<Vec<&'a [u8]>, String> {
-        split(bytes)
+    fn split<'a>(&self, bytes: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8]>>, String> {
+        // A file that starts with a container is a concatenation of them (a
+        // loose `.cso` or a package of them): walked as one, so a cut-off
+        // header is an error. Anything else is searched the way `victory
+        // precompile` searches it -- SGD5 records unpacked, containers stored
+        // as is found by their magic -- or the gate sees none of a title that
+        // packs its shaders (this one: all of them, in `shaders.rpf`).
+        if bytes.starts_with(b"DXBC") {
+            return split(bytes).map(|all| all.into_iter().map(std::borrow::Cow::Borrowed).collect());
+        }
+        // Unpacked in parallel: an archive's records are independent deflate
+        // streams, ~26,000 of them in this title's `shaders.rpf`.
+        use rayon::prelude::*;
+        crate::sources::sources(bytes)
+            .par_iter()
+            .map(|source| {
+                source
+                    .bytes()
+                    .ok_or_else(|| format!("a packed shader record {} does not unpack", source.label()))
+            })
+            .collect()
+    }
+
+    fn cache_container(
+        &self,
+        _path: &Path,
+        container: &[u8],
+    ) -> Option<Result<(usize, Option<std::path::PathBuf>), String>> {
+        // Non-containers and PC-layout containers (no native console program)
+        // are empty rather than refusals.
+        if !container.starts_with(b"DXBC") {
+            return Some(Ok((0, None)));
+        }
+        let parsed = match Container::parse(container) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(format!("malformed container: {e}"))),
+        };
+        let Some(part) = parsed.parts.iter().find(|p| p.fourcc == FourCC::DXIL) else {
+            return Some(Err("a container with no DXIL part".to_owned()));
+        };
+        let programs = match native_programs(part.data) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(format!("native programs: {e}"))),
+        };
+        if programs.is_empty() {
+            return Some(Ok((0, None)));
+        }
+        Some(
+            crate::fast_cache::precompile_container_entry(container)
+                .map(|(entry_path, _hit)| (1, entry_path)),
+        )
     }
 
     fn translate(&self, path: &Path, container: &[u8]) -> Result<Vec<Vec<u8>>, String> {

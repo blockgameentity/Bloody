@@ -27,6 +27,7 @@
 
 pub mod emitter;
 pub mod fast_cache;
+pub mod sources;
 mod manifest;
 pub mod store;
 pub mod vulkan;

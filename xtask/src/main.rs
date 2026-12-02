@@ -133,13 +133,19 @@ fn main() -> Result<()> {
                 stats.considered, stats.cached, stats.translated, stats.refused
             );
             println!(
+                "  {} shader containers in the files read, {} refused",
+                stats.containers, stats.refused_containers
+            );
+            println!(
                 "  {} cache entries, {} bytes read, {:.2}% of files needed no work, {:.2}s",
                 stats.entries,
                 stats.read_bytes,
                 stats.hit_rate(),
                 started.elapsed().as_secs_f64()
             );
-            println!("  cache: {}", cache_dir.display());
+            let shown_cache = victory_shaders::fast_cache::spirv_cache_dir()
+                .unwrap_or_else(|| cache_dir.clone());
+            println!("  cache: {}", shown_cache.display());
             if let Some(path) = report {
                 let manifest = victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
                 let refused: Vec<_> = manifest
@@ -158,6 +164,8 @@ fn main() -> Result<()> {
                     "cached": stats.cached,
                     "translated": stats.translated,
                     "refused": stats.refused,
+                    "containers": stats.containers,
+                    "refused_containers": stats.refused_containers,
                     "read_bytes": stats.read_bytes,
                     "hit_rate": stats.hit_rate(),
                     "refusals": refused,
@@ -171,8 +179,17 @@ fn main() -> Result<()> {
             // runs and a single refusal fails the job with its reason in the log.
             anyhow::ensure!(
                 !strict || stats.refused == 0,
-                "{} shader container(s) refused; see the warnings above (or --report)",
+                "{} shader container(s) refused in {} file(s); see the warnings above (or --report)",
+                stats.refused_containers,
                 stats.refused
+            );
+            // And a gate that found nothing to check has not passed: the walk
+            // once accepted only files starting with a container, found none in
+            // a title that packs every shader into an archive, and passed.
+            anyhow::ensure!(
+                !strict || stats.translated == 0 || stats.containers > 0,
+                "{} file(s) read and no shader container found in them: the gate checked nothing",
+                stats.translated
             );
             Ok(())
         }

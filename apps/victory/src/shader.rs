@@ -9,72 +9,7 @@ use victory_game::sgd5;
 use victory_shader::gfx10::{self, Instruction};
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
-/// Files above this size are skipped (read whole into memory for now).
-pub(crate) const MAX_FILE: u64 = 2 << 30;
-
-/// A shader container in a file: as is, or packed in an SGD5 record.
-pub(crate) enum Source<'a> {
-    Raw { offset: usize, data: &'a [u8] },
-    Packed(sgd5::Record<'a>),
-}
-
-impl Source<'_> {
-    /// The container bytes; `None` if a packed record is corrupt.
-    pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
-        match self {
-            Source::Raw { data, .. } => Some(Cow::Borrowed(data)),
-            Source::Packed(r) => r.unpack().map(Cow::Owned),
-        }
-    }
-
-    pub(crate) fn label(&self) -> String {
-        match self {
-            Source::Raw { offset, .. } => format!("@{offset:#x}"),
-            Source::Packed(r) => format!("@{:#x} {}", r.offset, r.name.unwrap_or("?")),
-        }
-    }
-}
-
-/// The packed records of SGD5 data, and every container stored as is (the
-/// executable keeps some records uncompressed), found by its magic.
-pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
-    let mut out: Vec<Source<'_>> = Vec::new();
-    if sgd5::is_sgd5(data) {
-        out.extend(sgd5::records(data).map(Source::Packed));
-    }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter_map(|offset| {
-            let tail = &data[offset..];
-            // DXBC total size, validated below. Hash the container, not the
-            // rest of its carrier, so offline warming uses the runtime key.
-            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
-            let data = tail.get(..size)?;
-            Container::parse(data).ok()?;
-            Some(Source::Raw { offset, data })
-        });
-    out.extend(raw);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::sources;
-
-    #[test]
-    fn embedded_containers_keep_runtime_hashes() {
-        // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
-        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
-        let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
-        let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
-        let runtime_hash = victory_core::hash::hash(shader);
-        for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
-            let entries = sources(carrier);
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].label(), label);
-            assert_eq!(victory_core::hash::hash(&entries[0].bytes().unwrap()), runtime_hash);
-        }
-    }
-}
+pub(crate) use victory_shaders::sources::{MAX_FILE, Source, sources};
 
 #[derive(Default)]
 struct Totals {

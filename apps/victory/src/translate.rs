@@ -406,28 +406,7 @@ pub fn run(
     Ok(())
 }
 
-/// Skip known texture, media, and metadata packs that cannot contain shader containers.
-fn may_hold_shaders(path: &std::path::Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        None => true,
-        Some(ext) => !matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "ttpf"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "dds"
-                | "bik"
-                | "bk2"
-                | "wem"
-                | "bnk"
-                | "xml"
-                | "pri"
-                | "config"
-                | "alignmentchunk"
-        ),
-    }
-}
+use victory_shaders::sources::may_hold_shaders;
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {

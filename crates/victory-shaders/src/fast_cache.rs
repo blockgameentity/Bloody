@@ -145,9 +145,19 @@ pub fn translate_or_cached(
 
 /// Precompiles one raw shader container into `fast_cache` (used by `victory precompile`).
 pub fn precompile_container(container: &[u8]) -> Result<bool, String> {
+    let (_, hit) = precompile_container_entry(container)?;
+    Ok(hit)
+}
+
+/// Precompiles one raw shader container into `fast_cache`, returning `(entry_path, cache_hit)`.
+///
+/// Used by both `victory precompile` and `cargo xtask shaders` so both warm the
+/// exact `<cache>/spirv-<translator>/<prefix>/<hash>.zst` store the runtime reads.
+pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, bool), String> {
     let hash = victory_core::hash::hash(container).to_hex()[..16].to_owned();
     let (_, hit) = translate_or_cached(&hash, container).map_err(|e| e.to_string())?;
-    Ok(hit)
+    let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
+    Ok((path, hit))
 }
 
 #[cfg(test)]
