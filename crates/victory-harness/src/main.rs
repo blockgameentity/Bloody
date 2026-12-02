@@ -1,5 +1,8 @@
 //! `victory-soak`: run something, headless, and report what went wrong.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::time::Duration;
 
 use anyhow::{Context, Result};
