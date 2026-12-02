@@ -163,6 +163,35 @@ fn stamp_table_slots(table_host: u64) {
             ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
             ((slot_addr + 24) as *mut u32).write_unaligned(tex_slot);
         }
+        // What the shader will *read* back, once, per stamped slot: the tag
+        // check and the resolved address are the two things its indirection
+        // depends on, and a stamp that loses its value (title memory copied
+        // over, a second table at the same address) is invisible otherwise.
+        if dev_addr != 0 {
+            use std::collections::HashSet;
+            use std::sync::OnceLock;
+            static SAID: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+            let seen = SAID.get_or_init(|| Mutex::new(HashSet::new()));
+            let first = seen.lock().insert((slot_addr, dev_addr));
+            if first {
+                // SAFETY: the slot is the 32-byte descriptor slot just
+                // written, in title memory.
+                let (tag, read) = unsafe {
+                    (
+                        (slot_addr as *const u32).read_unaligned(),
+                        ((slot_addr + 16) as *const u64).read_unaligned(),
+                    )
+                };
+                tracing::warn!(
+                    slot = format_args!("{slot_addr:#x}"),
+                    tag = format_args!("{tag:#x}"),
+                    stamped = format_args!("{dev_addr:#x}"),
+                    read_back = format_args!("{read:#x}"),
+                    tagged = tag == 0x4549_5676,
+                    "a descriptor slot's stamped address"
+                );
+            }
+        }
     }
 }
 
