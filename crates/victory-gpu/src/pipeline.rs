@@ -101,7 +101,8 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by its XXH3-128.
-static SHADERS: Mutex<Option<HashMap<victory_core::hash::Hash, Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<rustc_hash::FxHashMap<victory_core::hash::Hash, Arc<Shader>>>> =
+    Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -131,7 +132,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let identity = victory_core::hash::hash(bytes);
     let mut shaders = SHADERS.lock();
     shaders
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(Default::default)
         .entry(identity)
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

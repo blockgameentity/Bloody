@@ -126,10 +126,10 @@ pub fn known() -> Known {
         }
         let leaf1 = std::arch::x86_64::__cpuid(1);
         let (family, model) = decode_family_model(leaf1.eax);
-        // Leaf 0x1A, "hybrid information": a non-zero core type in the low byte
-        // means P-cores and E-cores are both present.
+        // Leaf 0x1A, "hybrid information": bits 31:24 are the core type
+        // (0x40 = Core/P, 0x20 = Atom/E); non-zero means hybrid.
         let hybrid = if max_leaf >= 0x1A {
-            std::arch::x86_64::__cpuid(0x1A).eax & 0xFF != 0
+            (std::arch::x86_64::__cpuid(0x1A).eax >> 24) != 0
         } else {
             false
         };
@@ -155,15 +155,49 @@ pub struct Core {
     pub kind: CoreKind,
 }
 
+/// Parses a Linux sysfs CPU list like `"0-15"` or `"0-3,8,10-11"`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_list(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                out.extend(start..=end);
+            }
+        } else if let Ok(n) = part.parse::<u32>() {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// The cores of this machine, when the host reports which are which.
 ///
-/// Linux publishes Intel's hybrid split at
-/// `/sys/devices/system/cpu/cpuN/topology/core_type`: `1` is a Core (P), `2` is
-/// an Atom (E). The file does not exist on a non-hybrid part, and then this
-/// answers `None` — which is what keeps a P-core preference off every machine
-/// that has only one kind of core.
+/// Mainline Linux publishes Intel's hybrid split at `/sys/devices/cpu_core/cpus`
+/// (P-cores) and `/sys/devices/cpu_atom/cpus` (E-cores). Some kernels also
+/// expose `/sys/devices/system/cpu/cpuN/topology/core_type` (`1` = Core/P,
+/// `2` = Atom/E). Neither exists on a non-hybrid part, and then this answers
+/// `None` — keeping P-core pinning off every machine with only one kind of core.
 #[cfg(target_os = "linux")]
 pub fn cores() -> Option<Vec<Core>> {
+    if let (Ok(p_text), Ok(e_text)) = (
+        std::fs::read_to_string("/sys/devices/cpu_core/cpus"),
+        std::fs::read_to_string("/sys/devices/cpu_atom/cpus"),
+    ) {
+        let p_cpus = parse_cpu_list(&p_text);
+        let e_cpus = parse_cpu_list(&e_text);
+        if !p_cpus.is_empty() && !e_cpus.is_empty() {
+            let mut cores = Vec::with_capacity(p_cpus.len() + e_cpus.len());
+            cores.extend(p_cpus.into_iter().map(|cpu| Core { cpu, kind: CoreKind::Performance }));
+            cores.extend(e_cpus.into_iter().map(|cpu| Core { cpu, kind: CoreKind::Efficiency }));
+            cores.sort_by_key(|core| core.cpu);
+            return Some(cores);
+        }
+    }
     let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
     let mut cores = Vec::new();
     let mut saw_kind = false;

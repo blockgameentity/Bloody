@@ -82,6 +82,83 @@ fn is_stack_sensitive(symbol: &victory_pe::ImportSymbol) -> bool {
     )
 }
 
+/// Ultra-hot CRT, lock, and TLS imports that fire millions of times during boot
+/// and drown the 4096-entry call trace ring while bouncing the global `NEXT`
+/// counter across all guest cores. Left untraced unless `VICTORY_TRACE_CALLS=all`.
+fn is_hot_noise(symbol: &victory_pe::ImportSymbol) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("VICTORY_TRACE_CALLS").is_ok_and(|v| v == "all")) {
+        return false;
+    }
+    let victory_pe::ImportSymbol::Name { name, .. } = symbol else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "EnterCriticalSection"
+            | "LeaveCriticalSection"
+            | "TryEnterCriticalSection"
+            | "AcquireSRWLockExclusive"
+            | "AcquireSRWLockShared"
+            | "ReleaseSRWLockExclusive"
+            | "ReleaseSRWLockShared"
+            | "TlsGetValue"
+            | "TlsSetValue"
+            | "FlsGetValue"
+            | "FlsSetValue"
+            | "GetCurrentThreadId"
+            | "GetCurrentProcessorNumber"
+            | "GetLastError"
+            | "SetLastError"
+            | "malloc"
+            | "free"
+            | "calloc"
+            | "realloc"
+            | "_msize"
+            | "_aligned_malloc"
+            | "_aligned_free"
+            | "HeapAlloc"
+            | "HeapFree"
+            | "HeapReAlloc"
+            | "HeapSize"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "memchr"
+            | "strlen"
+            | "strnlen"
+            | "wcslen"
+            | "wcsnlen"
+            | "strcmp"
+            | "strncmp"
+            | "_stricmp"
+            | "_strnicmp"
+            | "wcscmp"
+            | "wcsncmp"
+            | "strchr"
+            | "strrchr"
+            | "strstr"
+            | "atoi"
+            | "atol"
+            | "atoll"
+            | "strtol"
+            | "strtoll"
+            | "strtoul"
+            | "strtoull"
+            | "strtod"
+            | "strtof"
+            | "qsort"
+            | "bsearch"
+            | "tolower"
+            | "toupper"
+            | "isspace"
+            | "isdigit"
+            | "isalpha"
+            | "isalnum"
+    )
+}
+
 fn page_size() -> usize {
     // `rustix::param::page_size` is a cached read of the same value
     // `sysconf(_SC_PAGESIZE)` reports, without the call or the `unsafe`.
@@ -629,7 +706,8 @@ impl LoadedImage {
                         let address = match trace_block.as_mut() {
                             Some(block)
                                 if provenance == Provenance::Hle
-                                    && !is_stack_sensitive(&entry.symbol) =>
+                                    && !is_stack_sensitive(&entry.symbol)
+                                    && !is_hot_noise(&entry.symbol) =>
                             {
                                 let name: &'static str = Box::leak(
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),

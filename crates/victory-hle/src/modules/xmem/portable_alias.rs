@@ -14,10 +14,11 @@
 //! for a DirectStorage write into a page), kept by every map
 //! and unmap in `portable_pages.rs` and by [`map_alias`] itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use super::pages::{PAGE, PageSlice};
@@ -35,7 +36,7 @@ struct Books {
     views: BTreeMap<usize, Run>,
     /// Every address a page is shown at, by `(backing, index)`: what a
     /// DirectStorage write into a page asks ([`shown_at`]).
-    shown: HashMap<(usize, usize), Vec<usize>>,
+    shown: AHashMap<(usize, usize), Vec<usize>>,
 }
 
 /// The books, behind one lock.
@@ -63,6 +64,12 @@ impl Books {
     /// side; only the pages cut leave [`Books::shown`].
     fn forget(&mut self, start: usize, len: usize) {
         let end = start + len;
+        // Fast path: when nothing overlaps `[start, end)` (the common case for
+        // fresh mappings), skip allocating `hit`.
+        match self.views.range(..end).next_back() {
+            Some((&s, run)) if s + run.pages * PAGE > start => {}
+            _ => return,
+        }
         let hit: Vec<usize> = self
             .views
             .range(..end)
@@ -120,6 +127,29 @@ pub(super) fn record(start: usize, first: &PageSlice, pages: usize) {
         books.insert(start, first, pages);
     }
     victory_gpu::remap::memory_remapped(start as u64, (pages * PAGE) as u64);
+}
+
+/// Batched version of [`record`] for `XMemMapPhysicalPagesScatter`: takes the
+/// books lock once across all scattered pages.
+#[cfg(target_os = "linux")]
+pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>]) {
+    {
+        let mut books = books();
+        for (&addr, slice) in addrs.iter().zip(slices) {
+            if !addr.is_null()
+                && let Some(s) = slice
+            {
+                let start = addr as usize;
+                books.forget(start, PAGE);
+                books.insert(start, s, 1);
+            }
+        }
+    }
+    for (&addr, slice) in addrs.iter().zip(slices) {
+        if !addr.is_null() && slice.is_some() {
+            victory_gpu::remap::memory_remapped(addr as u64, PAGE as u64);
+        }
+    }
 }
 
 /// Notes that nothing physical is shown at `[start, start + len)` any more.

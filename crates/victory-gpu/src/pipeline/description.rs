@@ -180,12 +180,29 @@ pub(super) fn blocks(words: &[u64; WORDS], read: &dyn Fn(usize, &mut [u8]) -> bo
 
 /// The stage a container's `DXIL` part names, or `None` where it names none
 /// this build has a stage for (`dxil.rs`, `ShaderKind::from_raw`).
+///
+/// Zero-allocation scan of the DXBC part table: avoids `Container::parse`'s
+/// `Vec<Part>` allocation across ~18,664 archived containers at boot.
 pub(super) fn stage(container: &[u8]) -> Option<&'static str> {
-    use victory_shader::{Container, FourCC};
-    let c = Container::parse(container).ok()?;
-    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    if container.get(0..4)? != b"DXBC" {
+        return None;
+    }
+    let u32_at = |o: usize| Some(u32::from_le_bytes(container.get(o..o + 4)?.try_into().ok()?));
+    let count = u32_at(0x1c)? as usize;
+    let mut accc_version = None;
+    let mut dxil_version = None;
+    for i in 0..count {
+        let off = u32_at(0x20 + i.checked_mul(4)?)? as usize;
+        let fourcc = container.get(off..off + 4)?;
+        if fourcc == b"DXIL" {
+            dxil_version = u32_at(off + 8);
+            break;
+        } else if fourcc == b"ACCC" && accc_version.is_none() {
+            accc_version = u32_at(off + 8);
+        }
+    }
+    let version = dxil_version.or(accc_version)?;
     // 0x00 program version: kind << 16 | major << 4 | minor.
-    let version = u32::from_le_bytes(dxil.data.get(0..4)?.try_into().ok()?);
     Some(match (version >> 16) as u16 {
         1 => "vertex",
         0 => "pixel",

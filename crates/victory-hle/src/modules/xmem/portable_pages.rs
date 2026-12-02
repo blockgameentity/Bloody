@@ -8,7 +8,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
@@ -45,7 +44,8 @@ pub(super) struct PageSlice {
 
 struct PageTable {
     next_number: usize,
-    pages: HashMap<usize, PageSlice>,
+    /// Dense table indexed by `page_number >> 4` (slot 0 is unused/reserved).
+    pages: Vec<Option<PageSlice>>,
 }
 
 impl PageTable {
@@ -53,8 +53,24 @@ impl PageTable {
         Self {
             // Start at 16 (page 0 is reserved as invalid/unmapped by the title).
             next_number: FRAMES,
-            pages: HashMap::new(),
+            pages: vec![None],
         }
+    }
+
+    #[inline]
+    fn get(&self, num: usize) -> Option<&PageSlice> {
+        if num == 0 || (num & (FRAMES - 1)) != 0 {
+            return None;
+        }
+        self.pages.get(num >> 4).and_then(|s| s.as_ref())
+    }
+
+    #[inline]
+    fn remove(&mut self, num: usize) -> Option<PageSlice> {
+        if num == 0 || (num & (FRAMES - 1)) != 0 {
+            return None;
+        }
+        self.pages.get_mut(num >> 4).and_then(Option::take)
     }
 }
 
@@ -109,14 +125,12 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
         return 0;
     };
     t.next_number = next;
+    t.pages.reserve(n);
     for index in 0..n {
-        t.pages.insert(
-            first + index * FRAMES,
-            PageSlice {
-                backing: Arc::clone(&backing),
-                index,
-            },
-        );
+        t.pages.push(Some(PageSlice {
+            backing: Arc::clone(&backing),
+            index,
+        }));
     }
     drop(t);
     tracing::debug!(n, flags = format_args!("{flags:#x}"), first, "XMemAllocatePhysicalPages");
@@ -134,7 +148,7 @@ pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i3
     }
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
     let mut t = table().write();
-    let gone: Vec<PageSlice> = numbers.iter().filter_map(|num| t.pages.remove(num)).collect();
+    let gone: Vec<PageSlice> = numbers.iter().filter_map(|&num| t.remove(num)).collect();
     drop(t);
     drop(gone);
     1
@@ -166,9 +180,17 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         return address;
     }
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    // Fast path for the common single-page map (65k+ calls at boot): zero heap allocation.
+    if n == 1 {
+        let single = [table().read().get(numbers[0]).cloned()];
+        note_map("XMemMapPhysicalPages", address as usize, numbers, &single);
+        #[cfg(target_os = "linux")]
+        map_contiguous_runs(address as usize, &single);
+        return address;
+    }
     let slices: Vec<Option<PageSlice>> = {
         let t = table().read();
-        numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
+        numbers.iter().map(|&num| t.get(num).cloned()).collect()
     };
     note_map("XMemMapPhysicalPages", address as usize, numbers, &slices);
     #[cfg(target_os = "linux")]
@@ -210,27 +232,29 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
     let slices: Vec<Option<PageSlice>> = {
         let t = table().read();
-        numbers.iter().map(|num| t.pages.get(num).cloned()).collect()
+        numbers.iter().map(|&num| t.get(num).cloned()).collect()
     };
     note_map("XMemMapPhysicalPagesScatter", addrs.first().map_or(0, |a| *a as usize), numbers, &slices);
     #[cfg(target_os = "linux")]
-    for (&addr, slice) in addrs.iter().zip(&slices) {
-        if addr.is_null() {
-            continue;
-        }
-        if let Some(s) = slice {
-            unsafe {
-                libc::mmap(
-                    addr,
-                    PAGE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    s.backing.fd,
-                    (s.index * PAGE) as libc::off_t,
-                );
+    {
+        for (&addr, slice) in addrs.iter().zip(&slices) {
+            if addr.is_null() {
+                continue;
             }
-            super::alias::record(addr as usize, s, 1);
+            if let Some(s) = slice {
+                unsafe {
+                    libc::mmap(
+                        addr,
+                        PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        s.backing.fd,
+                        (s.index * PAGE) as libc::off_t,
+                    );
+                }
+            }
         }
+        super::alias::record_scatter(addrs, &slices);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = slices;
@@ -299,7 +323,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     };
     let slices: Option<Vec<PageSlice>> = {
         let t = table().read();
-        numbers.iter().map(|n| t.pages.get(n).cloned()).collect()
+        numbers.iter().map(|&n| t.get(n).cloned()).collect()
     };
     let Some(slices) = slices else {
         return false;

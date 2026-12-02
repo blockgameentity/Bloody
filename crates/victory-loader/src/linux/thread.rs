@@ -72,11 +72,38 @@ pub(crate) fn builder(stack_size: usize) -> std::thread::Builder {
     std::thread::Builder::new().stack_size(stack)
 }
 
+/// Pins the current guest thread to the performance cores on hybrid CPUs
+/// (detected once via `victory_core::tune::preferred_cpus()`), keeping title
+/// threads off efficiency cores without affecting non-hybrid hardware.
+fn pin_preferred_cpus() {
+    static MASK: std::sync::OnceLock<Option<libc::cpu_set_t>> = std::sync::OnceLock::new();
+    let mask = MASK.get_or_init(|| {
+        let cpus = victory_core::tune::preferred_cpus()?;
+        if cpus.is_empty() {
+            return None;
+        }
+        // SAFETY: `cpu_set_t` is plain old data; `CPU_ZERO`/`CPU_SET` initialize it.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_ZERO(&mut set) };
+        for cpu in cpus {
+            if (cpu as usize) < libc::CPU_SETSIZE as usize {
+                unsafe { libc::CPU_SET(cpu as usize, &mut set) };
+            }
+        }
+        Some(set)
+    });
+    if let Some(set) = mask {
+        // SAFETY: `0` names the calling thread; `set` is a valid initialized `cpu_set_t`.
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set) };
+    }
+}
+
 /// On a thread of our own making: attaches it, calls `ready` (the TEB
 /// exists), delivers `DLL_THREAD_ATTACH`, runs `body` in a guest frame,
 /// then delivers `DLL_THREAD_DETACH` and detaches. Returns `body`'s result,
 /// or the code given to `ExitThread`.
 pub fn run_guest(ready: impl FnOnce(), body: impl FnOnce() -> u32) -> u32 {
+    pin_preferred_cpus();
     windows_fpu();
     let teb = attach_block();
     ready();

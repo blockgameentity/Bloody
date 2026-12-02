@@ -24,39 +24,157 @@ use crate::{HleModule, hle_export};
 /// `errno` for a conversion that could not happen: `ERANGE`.
 use crate::linux::ucrt_runtime::EILSEQ;
 
-/// Reads a narrow string.
-fn narrow(text: *const u8) -> Vec<u8> {
-    let mut out = Vec::new();
-    if text.is_null() {
-        return out;
-    }
+/// Zero-allocation C integer grammar over a NUL-terminated byte source.
+/// Stops at the first non-digit byte instead of scanning to the end of the string.
+#[inline]
+fn parse_int(byte_at: impl Fn(usize) -> u8, base: i32) -> Parsed {
     let mut at = 0;
     loop {
-        // SAFETY: the title's own NUL-terminated string.
-        let byte = unsafe { *text.add(at) };
-        if byte == 0 {
-            return out;
+        let b = byte_at(at);
+        if b == b' ' || (0x09..=0x0d).contains(&b) {
+            at += 1;
+        } else {
+            break;
         }
-        out.push(byte);
+    }
+    let mut negative = false;
+    let b = byte_at(at);
+    if b == b'+' || b == b'-' {
+        negative = b == b'-';
         at += 1;
+    }
+    let mut base = base;
+    if (base == 0 || base == 16) && byte_at(at) == b'0' {
+        let next = byte_at(at + 1);
+        if next != 0 && (next | 0x20) == b'x' {
+            at += 2;
+            base = 16;
+        } else if base == 0 {
+            base = 8;
+        }
+    } else if base == 0 {
+        base = 10;
+    }
+    let start = at;
+    let mut value: u128 = 0;
+    loop {
+        let b = byte_at(at);
+        if b == 0 {
+            break;
+        }
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'z' => u32::from(b - b'a') + 10,
+            b'A'..=b'Z' => u32::from(b - b'A') + 10,
+            _ => break,
+        };
+        if digit >= base as u32 {
+            break;
+        }
+        value = value.saturating_mul(base as u128).saturating_add(u128::from(digit));
+        at += 1;
+    }
+    Parsed {
+        value,
+        negative,
+        at: if at == start { start } else { at },
+        empty: at == start,
     }
 }
 
-/// Reads a wide string.
-fn wide(text: *const u16) -> Vec<u16> {
-    let mut out = Vec::new();
+#[inline]
+unsafe fn parse_narrow(text: *const u8, base: i32) -> Parsed {
     if text.is_null() {
-        return out;
+        return Parsed { value: 0, negative: false, at: 0, empty: true };
     }
+    parse_int(|i| unsafe { *text.add(i) }, base)
+}
+
+#[inline]
+unsafe fn parse_wide(text: *const u16, base: i32) -> Parsed {
+    if text.is_null() {
+        return Parsed { value: 0, negative: false, at: 0, empty: true };
+    }
+    parse_int(
+        |i| {
+            let u = unsafe { text.add(i).read_unaligned() };
+            if u == 0 { 0 } else { u8::try_from(u).unwrap_or(b'?') }
+        },
+        base,
+    )
+}
+
+/// Zero-allocation C floating-point grammar directly over a NUL-terminated byte pointer.
+unsafe fn parse_double_narrow(text: *const u8) -> (f64, usize) {
+    if text.is_null() {
+        return (0.0, 0);
+    }
+    let byte_at = |i: usize| -> u8 { unsafe { *text.add(i) } };
     let mut at = 0;
     loop {
-        // SAFETY: the title's own NUL-terminated string.
-        let unit = unsafe { text.add(at).read_unaligned() };
-        if unit == 0 {
-            return out;
+        let b = byte_at(at);
+        if b == b' ' || (0x09..=0x0d).contains(&b) {
+            at += 1;
+        } else {
+            break;
         }
-        out.push(unit);
+    }
+    let start = at;
+    let mut seen_digit = false;
+    let sign = byte_at(at);
+    if sign == b'+' || sign == b'-' {
         at += 1;
+    }
+    // `inf` and `nan`, which C accepts in either case.
+    for (word, value) in [
+        (&b"infinity"[..], f64::INFINITY),
+        (&b"inf"[..], f64::INFINITY),
+        (&b"nan"[..], f64::NAN),
+    ] {
+        if word.iter().enumerate().all(|(i, &w)| {
+            let b = byte_at(at + i);
+            b != 0 && b.eq_ignore_ascii_case(&w)
+        }) {
+            let negative = at > start && sign == b'-';
+            return (if negative { -value } else { value }, at + word.len());
+        }
+    }
+    while byte_at(at).is_ascii_digit() {
+        seen_digit = true;
+        at += 1;
+    }
+    if byte_at(at) == b'.' {
+        at += 1;
+        while byte_at(at).is_ascii_digit() {
+            seen_digit = true;
+            at += 1;
+        }
+    }
+    if !seen_digit {
+        return (0.0, start);
+    }
+    // An exponent only counts when it has digits.
+    let mut exponent_end = at;
+    let eb = byte_at(at);
+    if eb != 0 && (eb | 0x20) == b'e' {
+        let mut scan = at + 1;
+        let sb = byte_at(scan);
+        if sb == b'+' || sb == b'-' {
+            scan += 1;
+        }
+        let digits = scan;
+        while byte_at(scan).is_ascii_digit() {
+            scan += 1;
+        }
+        if scan > digits {
+            exponent_end = scan;
+        }
+    }
+    // SAFETY: `start..exponent_end` is all ASCII bytes before NUL inside `text`.
+    let slice = unsafe { std::slice::from_raw_parts(text.add(start), exponent_end - start) };
+    match std::str::from_utf8(slice).ok().and_then(|s| s.parse::<f64>().ok()) {
+        Some(value) => (value, exponent_end),
+        None => (0.0, start),
     }
 }
 
@@ -83,49 +201,10 @@ struct Parsed {
     empty: bool,
 }
 
-/// The C integer grammar: whitespace, sign, base prefix, digits.
+/// The C integer grammar: whitespace, sign, base prefix, digits (used by tests).
+#[cfg(test)]
 fn parse(text: &[u8], base: i32) -> Parsed {
-    let mut at = 0;
-    while at < text.len() && (text[at] == b' ' || (0x09..=0x0d).contains(&text[at])) {
-        at += 1;
-    }
-    let mut negative = false;
-    if at < text.len() && (text[at] == b'+' || text[at] == b'-') {
-        negative = text[at] == b'-';
-        at += 1;
-    }
-    let mut base = base;
-    if (base == 0 || base == 16) && text.len() > at + 1 && text[at] == b'0' {
-        if text[at + 1] | 0x20 == b'x' {
-            at += 2;
-            base = 16;
-        } else if base == 0 {
-            base = 8;
-        }
-    } else if base == 0 {
-        base = 10;
-    }
-    let start = at;
-    let mut value: u128 = 0;
-    while at < text.len() {
-        let digit = match text[at] {
-            b'0'..=b'9' => u32::from(text[at] - b'0'),
-            b'a'..=b'z' => u32::from(text[at] - b'a') + 10,
-            b'A'..=b'Z' => u32::from(text[at] - b'A') + 10,
-            _ => break,
-        };
-        if digit >= base as u32 {
-            break;
-        }
-        value = value.saturating_mul(base as u128).saturating_add(u128::from(digit));
-        at += 1;
-    }
-    Parsed {
-        value,
-        negative,
-        at: if at == start { start } else { at },
-        empty: at == start,
-    }
+    parse_int(|i| text.get(i).copied().unwrap_or(0), base)
 }
 
 /// Narrows a parsed value to `bits`, reporting `ERANGE` when it did not fit.
@@ -161,37 +240,40 @@ fn narrow_to(parsed: &Parsed, bits: u32, signed: bool) -> i64 {
 
 /// `strtol`.
 pub unsafe extern "win64" fn strtol(text: *const c_char, end: *mut *mut c_char, base: i32) -> i64 {
-    let bytes = narrow(text.cast());
-    let parsed = parse(&bytes, base);
-    if !parsed.empty || !bytes.is_empty() {
-        end_narrow(text.cast(), parsed.at, end);
+    let ptr = text.cast::<u8>();
+    // SAFETY: the title's own NUL-terminated string.
+    let parsed = unsafe { parse_narrow(ptr, base) };
+    let non_empty = !ptr.is_null() && unsafe { *ptr != 0 };
+    if !parsed.empty || non_empty {
+        end_narrow(ptr, parsed.at, end);
     }
     narrow_to(&parsed, 32, true)
 }
 
 /// `strtoul`: unsigned, but a leading minus still negates, as C says.
 pub unsafe extern "win64" fn strtoul(text: *const c_char, end: *mut *mut c_char, base: i32) -> u32 {
-    let bytes = narrow(text.cast());
-    let parsed = parse(&bytes, base);
-    end_narrow(text.cast(), parsed.at, end);
+    let ptr = text.cast::<u8>();
+    // SAFETY: the title's own NUL-terminated string.
+    let parsed = unsafe { parse_narrow(ptr, base) };
+    end_narrow(ptr, parsed.at, end);
     narrow_to(&parsed, 32, false) as u32
 }
 
 /// `strtoll`.
 pub unsafe extern "win64" fn strtoll(text: *const c_char, end: *mut *mut c_char, base: i32) -> i64 {
-    // SAFETY: forwarded; the 32-bit parse then narrowed to 64 is the same
-    // grammar with a wider result.
-    let bytes = narrow(text.cast());
-    let parsed = parse(&bytes, base);
-    end_narrow(text.cast(), parsed.at, end);
+    let ptr = text.cast::<u8>();
+    // SAFETY: the title's own NUL-terminated string.
+    let parsed = unsafe { parse_narrow(ptr, base) };
+    end_narrow(ptr, parsed.at, end);
     narrow_to(&parsed, 64, true)
 }
 
 /// `strtoull`.
 pub unsafe extern "win64" fn strtoull(text: *const c_char, end: *mut *mut c_char, base: i32) -> u64 {
-    let bytes = narrow(text.cast());
-    let parsed = parse(&bytes, base);
-    end_narrow(text.cast(), parsed.at, end);
+    let ptr = text.cast::<u8>();
+    // SAFETY: the title's own NUL-terminated string.
+    let parsed = unsafe { parse_narrow(ptr, base) };
+    end_narrow(ptr, parsed.at, end);
     narrow_to(&parsed, 63, false) as u64
 }
 
@@ -213,12 +295,8 @@ pub unsafe extern "win64" fn _strtoui64(
 
 /// `_wcstoui64`.
 pub unsafe extern "win64" fn _wcstoui64(text: *const u16, end: *mut *mut u16, base: i32) -> u64 {
-    let units = wide(text);
-    let bytes: Vec<u8> = units
-        .iter()
-        .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
-        .collect();
-    let parsed = parse(&bytes, base);
+    // SAFETY: the title's own NUL-terminated wide string.
+    let parsed = unsafe { parse_wide(text, base) };
     end_wide(text, parsed.at, end);
     narrow_to(&parsed, 63, false) as u64
 }
@@ -249,19 +327,16 @@ pub unsafe extern "win64" fn atoll(text: *const c_char) -> i64 {
 
 /// `_wtoi`.
 pub unsafe extern "win64" fn _wtoi(text: *const u16) -> i32 {
-    let units = wide(text);
-    let bytes: Vec<u8> = units
-        .iter()
-        .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
-        .collect();
-    parse(&bytes, 10).value as i32
+    // SAFETY: the title's own NUL-terminated wide string.
+    unsafe { parse_wide(text, 10).value as i32 }
 }
 
 /// `strtod`: the C floating grammar, with the host's own rounding.
 pub unsafe extern "win64" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f64 {
-    let bytes = narrow(text.cast());
-    let (value, at) = parse_double(&bytes);
-    end_narrow(text.cast(), at, end);
+    let ptr = text.cast::<u8>();
+    // SAFETY: the title's own NUL-terminated string.
+    let (value, at) = unsafe { parse_double_narrow(ptr) };
+    end_narrow(ptr, at, end);
     value
 }
 
@@ -277,67 +352,14 @@ pub unsafe extern "win64" fn atof(text: *const c_char) -> f64 {
     unsafe { strtod(text, std::ptr::null_mut()) }
 }
 
-/// A double and where its text ended: the C grammar, which `f64::from_str`
-/// covers once the text is cut to the longest prefix it would accept.
+/// Used by unit tests to exercise the double grammar on a byte slice.
+#[cfg(test)]
 fn parse_double(text: &[u8]) -> (f64, usize) {
-    let mut at = 0;
-    while at < text.len() && (text[at] == b' ' || (0x09..=0x0d).contains(&text[at])) {
-        at += 1;
-    }
-    let start = at;
-    let mut seen_digit = false;
-    if at < text.len() && (text[at] == b'+' || text[at] == b'-') {
-        at += 1;
-    }
-    // `inf` and `nan`, which C accepts in either case.
-    let rest = &text[at..];
-    for (word, value) in [
-        (&b"infinity"[..], f64::INFINITY),
-        (&b"inf"[..], f64::INFINITY),
-        (&b"nan"[..], f64::NAN),
-    ] {
-        if rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word) {
-            let negative = at > start && text[start] == b'-';
-            return (
-                if negative { -value } else { value },
-                at + word.len(),
-            );
-        }
-    }
-    while at < text.len() && text[at].is_ascii_digit() {
-        seen_digit = true;
-        at += 1;
-    }
-    if at < text.len() && text[at] == b'.' {
-        at += 1;
-        while at < text.len() && text[at].is_ascii_digit() {
-            seen_digit = true;
-            at += 1;
-        }
-    }
-    if !seen_digit {
-        return (0.0, start);
-    }
-    // An exponent only counts when it has digits.
-    let mut exponent_end = at;
-    if at < text.len() && (text[at] | 0x20) == b'e' {
-        let mut scan = at + 1;
-        if scan < text.len() && (text[scan] == b'+' || text[scan] == b'-') {
-            scan += 1;
-        }
-        let digits = scan;
-        while scan < text.len() && text[scan].is_ascii_digit() {
-            scan += 1;
-        }
-        if scan > digits {
-            exponent_end = scan;
-        }
-    }
-    let slice = &text[start..exponent_end];
-    match std::str::from_utf8(slice).ok().and_then(|s| s.parse::<f64>().ok()) {
-        Some(value) => (value, exponent_end),
-        None => (0.0, start),
-    }
+    let mut buf = Vec::with_capacity(text.len() + 1);
+    buf.extend_from_slice(text);
+    buf.push(0);
+    // SAFETY: `buf` is NUL-terminated.
+    unsafe { parse_double_narrow(buf.as_ptr()) }
 }
 
 /// `_itoa` and `_itoa_s`: an integer as text in `radix`.
@@ -347,18 +369,21 @@ unsafe fn itoa(value: i32, buffer: *mut c_char, size: usize, radix: i32) -> *mut
     }
     let negative = value < 0;
     let magnitude = u32::try_from(value.unsigned_abs()).unwrap_or(0);
-    let mut digits = Vec::new();
+    let mut digits = [0u8; 32];
+    let mut len = 0usize;
     let mut left = magnitude;
     if left == 0 {
-        digits.push(b'0');
+        digits[0] = b'0';
+        len = 1;
     }
     while left > 0 {
         let digit = (left % radix as u32) as u8;
-        digits.push(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });
+        digits[len] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+        len += 1;
         left /= radix as u32;
     }
-    digits.reverse();
-    let total = digits.len() + usize::from(negative) + 1;
+    digits[..len].reverse();
+    let total = len + usize::from(negative) + 1;
     if size != 0 && total > size {
         if size > 0 {
             // SAFETY: the caller's own buffer of `size` bytes.
@@ -372,7 +397,7 @@ unsafe fn itoa(value: i32, buffer: *mut c_char, size: usize, radix: i32) -> *mut
         unsafe { buffer.add(at).write(b'-' as c_char) };
         at += 1;
     }
-    for digit in digits {
+    for &digit in &digits[..len] {
         // SAFETY: as above.
         unsafe { buffer.add(at).write(digit as c_char) };
         at += 1;
@@ -416,22 +441,29 @@ pub extern "win64" fn btowc(byte: i32) -> u16 {
 
 /// `wcstombs`: units to bytes, one at a time, up to `count`, NUL-terminated.
 pub unsafe extern "win64" fn wcstombs(buffer: *mut c_char, text: *const u16, count: usize) -> usize {
-    let units = wide(text);
+    if text.is_null() {
+        return 0;
+    }
     let mut written = 0;
-    for unit in units {
-        if written >= count {
-            break;
+    while written < count {
+        // SAFETY: the title's own NUL-terminated wide string.
+        let unit = unsafe { text.add(written).read_unaligned() };
+        if unit == 0 {
+            if !buffer.is_null() {
+                // SAFETY: the caller offers `count` bytes.
+                unsafe { buffer.add(written).write(0) };
+            }
+            return written;
         }
-        let Some(byte) = u8::try_from(unit).ok() else {
+        let Ok(byte) = u8::try_from(unit) else {
             fail(EILSEQ);
             return usize::MAX;
         };
-        // SAFETY: the caller offers `count` bytes.
-        unsafe { buffer.add(written).write(byte as c_char) };
-        written += 1;
-        if byte == 0 {
-            return written - 1;
+        if !buffer.is_null() {
+            // SAFETY: the caller offers `count` bytes.
+            unsafe { buffer.add(written).write(byte as c_char) };
         }
+        written += 1;
     }
     written
 }
@@ -445,20 +477,25 @@ pub unsafe extern "win64" fn wcstombs_s(
     text: *const u16,
     limit: usize,
 ) -> i32 {
-    let units = wide(text);
     let room = count.min(limit.max(1) + 1);
     let mut written = 0;
-    for unit in units {
-        if written + 1 >= room {
-            break;
+    if !text.is_null() {
+        while written + 1 < room {
+            // SAFETY: the title's own NUL-terminated wide string.
+            let unit = unsafe { text.add(written).read_unaligned() };
+            if unit == 0 {
+                break;
+            }
+            let Ok(byte) = u8::try_from(unit) else {
+                fail(EILSEQ);
+                return EILSEQ;
+            };
+            if !buffer.is_null() {
+                // SAFETY: the caller offers `count` bytes.
+                unsafe { buffer.add(written).write(byte as c_char) };
+            }
+            written += 1;
         }
-        let Some(byte) = u8::try_from(unit).ok() else {
-            fail(EILSEQ);
-            return EILSEQ;
-        };
-        // SAFETY: the caller offers `count` bytes.
-        unsafe { buffer.add(written).write(byte as c_char) };
-        written += 1;
     }
     if !buffer.is_null() && room > 0 {
         // SAFETY: the terminator is inside the caller's buffer.
