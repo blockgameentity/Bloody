@@ -352,6 +352,16 @@ fn make(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>) -> Option<Ar
                 }
             }
         }
+        // `VICTORY_SPIRV_DUMP=dir` writes every emitted module there: the
+        // remaining question -- a picture that never appears with every state
+        // and every number correct -- is a question about the module, and
+        // `spirv-dis`/`spirv-val` are what answer it.
+        if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{}-{}.spv", shader.stage, shader.hash));
+            let _ = std::fs::write(&path, &translation.spirv);
+        }
         let module = match device.shader_module(&translation.spirv) {
             Ok(module) => module,
             Err(e) => {
