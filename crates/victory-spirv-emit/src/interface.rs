@@ -289,8 +289,15 @@ impl Interface {
     }
 
     /// The interpolated input of a pixel shader.
-    pub fn interpolated(&self, row: u8, channel: u8) -> Option<&Row> {
-        self.pixel_inputs.get(&(row, channel))
+    ///
+    /// Looked up by *row*: a row's two channels are two components of one
+    /// `vec4` input, and the declaration keeps one variable per row (see
+    /// `declare_fragment_inputs`). Keying the lookup by `(row, channel)` too
+    /// meant only the channel that happened to appear first in the signature
+    /// resolved, and every other one refused the whole shader with "an
+    /// interpolation of an input the signature lacks".
+    pub fn interpolated(&self, row: u8, _channel: u8) -> Option<&Row> {
+        self.pixel_inputs.get(&(row, 0))
     }
 
     /// A built-in by which one.
