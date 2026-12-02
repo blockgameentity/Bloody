@@ -201,17 +201,18 @@ impl CommandBuffer<'_> {
         // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
         // Same story as a draw -- the title's pipeline may be one the device
         // could not make -- and the same answer: no pipeline, no dispatch.
-        crate::command::issued::note(
-            self.graphics_pipeline.get() && self.compute_pipeline.get(),
-            true,
-        );
-        if !self.compute_pipeline.get() {
-            return;
-        }
-        // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
-        // Same story as a draw -- the title's pipeline may be one the device
-        // could not make -- and the same answer: no pipeline, no dispatch.
-        if !self.graphics_pipeline.get() || !self.compute_pipeline.get() {
+        // A dispatch needs the *compute* pipeline, and nothing else.
+        //
+        // This asked for both flags (`graphics_pipeline.get() &&
+        // compute_pipeline.get()`), so no dispatch could ever run unless a
+        // graphics pipeline also happened to be bound in the same command
+        // buffer -- measured: `dispatched=0` in every run, through every bind,
+        // compute or not. On this console the fetch shader that loads a
+        // title's vertex attributes is a compute pass, so nothing ever had
+        // vertices to draw either.
+        let bound = self.compute_pipeline.get();
+        crate::command::issued::note(bound, true);
+        if !bound {
             return;
         }
         // SAFETY: recording is open with a compute pipeline bound; a zero
