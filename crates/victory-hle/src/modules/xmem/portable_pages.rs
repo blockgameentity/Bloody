@@ -276,3 +276,56 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
         i += run;
     }
 }
+
+/// Copies `data` into physical pages `pages` (64 KiB page numbers, as
+/// `XMemAllocatePhysicalPages` hands them out), from `offset` bytes into the
+/// first, whether or not they are mapped anywhere: a DirectStorage
+/// `PAGE_DESTINATION` read. The bytes go into the pages' `memfd`, so every
+/// `MAP_SHARED` view of them, now or later, sees them. False if a page is
+/// unknown, the list is too short, or a write fails.
+pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let Some(end) = offset.checked_add(data.len()) else {
+        return false;
+    };
+    let Some(numbers) = pages.get(offset / PAGE..end.div_ceil(PAGE)) else {
+        return false;
+    };
+    let slices: Option<Vec<PageSlice>> = {
+        let t = table().read();
+        numbers.iter().map(|n| t.pages.get(n).cloned()).collect()
+    };
+    let Some(slices) = slices else {
+        return false;
+    };
+    let (mut within, mut done) = (offset % PAGE, 0usize);
+    for slice in &slices {
+        let k = (PAGE - within).min(data.len() - done);
+        if !write_page(slice, within, &data[done..done + k]) {
+            return false;
+        }
+        (within, done) = (0, done + k);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn write_page(slice: &PageSlice, within: usize, bytes: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let position = (slice.index * PAGE + within + at) as libc::off_t;
+        // SAFETY: an owned memfd, and a buffer that lives across the call.
+        let n = unsafe {
+            libc::pwrite(slice.backing.fd, bytes[at..].as_ptr().cast(), bytes.len() - at, position)
+        };
+        if n <= 0 {
+            return false;
+        }
+        at += n as usize;
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_page(_: &PageSlice, _: usize, _: &[u8]) -> bool {
+    false
+}

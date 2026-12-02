@@ -416,10 +416,6 @@ fn execute_read(req: &Request) -> Result<(), i32> {
     if req.destination.is_null() {
         return Err(E_INVALIDARG);
     }
-    if req.options & PAGE_DESTINATION != 0 {
-        tracing::warn!("dstorage(portable): PAGE_DESTINATION not yet supported");
-        return Err(E_NOTIMPL);
-    }
     let src_len = req.source_size as usize;
     let dst_len = req.destination_size as usize;
     // A request's sizes come from the title, so they are bounded before they
@@ -458,11 +454,38 @@ fn execute_read(req: &Request) -> Result<(), i32> {
     };
 
     let write_len = payload.len().min(dst_len);
+    if req.options & PAGE_DESTINATION != 0 {
+        return write_pages(req, &payload[..write_len]);
+    }
     // SAFETY: guest destination buffer holds at least `destination_size` bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(payload.as_ptr(), req.destination.cast::<u8>(), write_len);
     }
     Ok(())
+}
+
+/// A `PAGE_DESTINATION` read: `destination` is an array of 64 KiB physical
+/// page numbers (as `XMemAllocatePhysicalPages` gave them out), and the low
+/// 16 bits of `page_offset` are where in the first page the bytes start. The
+/// pages need not be mapped anywhere; whoever maps them later sees the bytes.
+fn write_pages(req: &Request, bytes: &[u8]) -> Result<(), i32> {
+    const PAGE: usize = 64 * 1024;
+    let offset = (req.page_offset & 0xffff) as usize;
+    let count = (offset + bytes.len()).div_ceil(PAGE);
+    // SAFETY: the title's page list for this request, `count` entries long
+    // for the bytes it asked for.
+    let pages = unsafe { std::slice::from_raw_parts(req.destination.cast::<usize>(), count) };
+    if crate::modules::xmem::write_physical(pages, offset, bytes) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            pages = format_args!("{pages:#x?}"),
+            offset,
+            len = bytes.len(),
+            "dstorage(portable): a page destination names a page we never handed out"
+        );
+        Err(E_INVALIDARG)
+    }
 }
 
 fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {

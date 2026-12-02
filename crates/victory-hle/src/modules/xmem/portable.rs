@@ -46,6 +46,7 @@ use crate::{HleModule, hle_export};
 #[path = "portable_pages.rs"]
 mod pages;
 
+pub(crate) use pages::write_physical;
 pub use pages::{
     XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages,
     XMemMapPhysicalPagesScatter,

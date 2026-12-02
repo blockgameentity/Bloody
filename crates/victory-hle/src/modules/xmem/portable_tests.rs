@@ -88,6 +88,42 @@ mod tests {
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
 
+    /// A DirectStorage page-destination write lands in the pages themselves:
+    /// a mapping made afterwards sees it, across a page boundary, and a page
+    /// number nobody handed out is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn physical_writes_reach_a_later_mapping() {
+        const PAGE: usize = 64 * 1024;
+        let mut count: usize = 2;
+        let mut pages = [0usize; 2];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        let offset = PAGE - 400;
+        assert!(super::write_physical(&pages, offset, &data));
+        assert!(!super::write_physical(&[0x7fff_fff0], 0, &data), "a page never handed out");
+        // SAFETY: a fresh anonymous reservation, replaced by the mapping.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: the reservation above, two pages long.
+        let at = unsafe { XMemMapPhysicalPages(base, 2, pages.as_ptr()) };
+        // SAFETY: both pages are mapped read-write at `at`.
+        let seen = unsafe { std::slice::from_raw_parts(at.cast::<u8>().add(offset), data.len()) };
+        assert_eq!(seen, &data[..]);
+        // SAFETY: our own mapping.
+        unsafe { libc::munmap(base, 2 * PAGE) };
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
     /// Freeing returns the block and tolerates null.
     ///
     /// The header word is what makes this exact: `XMemFree` recovers the
