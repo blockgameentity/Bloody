@@ -376,9 +376,17 @@ impl<'a> Emitter<'a> {
                 b.iadd(self.types.u32_, base, bits)
             }
         };
-        if victory_shader::emit::robust_buffer_access() {
-            return Ok(offset);
-        }
+        // Always clamped, and the exemption `robustBufferAccess2` used to give
+        // is gone. That feature clamps to the *physical device's* address
+        // space, not to a buffer's range, so a shader's computed address that
+        // lands outside every one of our imports -- a descriptor slot, a
+        // register the tracer could not follow, an index past the buffer -- is
+        // still dereferenced as device memory, and the GPU faults and loses the
+        // device with no validation message. Measured: this title's frame-3
+        // draws, with 0 VUIDs and a device lost four seconds later on
+        // `device_wait_idle`. Keeping the console's own rule (an access past a
+        // buffer reads zero) inside the shader is the only version of it that
+        // holds for a *physical* pointer.
         let ceiling = b.constant_u32(victory_shader::emit::RAW_OFFSET_MAX);
         // `offset > RAW_OFFSET_MAX ? RAW_OFFSET_MAX : offset`: `OpSelect`
         // needs a scalar condition, which `UGreaterThan` is.
