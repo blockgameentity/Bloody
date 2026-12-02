@@ -43,6 +43,31 @@ const INFINITE: u32 = u32::MAX;
 /// How long an `INFINITE` wait sleeps between re-checks. Small enough that a
 /// stall is noticed and reported, large enough not to spin.
 const WAIT_SLICE: Duration = Duration::from_millis(250);
+
+/// The innermost *title* frame on this thread's stack: which of the title's
+/// routines is waiting.
+///
+/// Neither unwinder can answer it. The guest walker reads the title's
+/// `.pdata` and stops at the first frame in our code; the host walker carries
+/// DWARF and stops at the title's. So the stack between here and the title's
+/// frame is scanned for a word that names the title's image -- the same shape
+/// as the `_exit` capture stub's scan, narrowed to words `locate` can name.
+#[inline(never)]
+fn title_frame() -> String {
+    let mut here = 0usize;
+    // SAFETY: reads this thread's own stack pointer; nothing is written.
+    unsafe { std::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, preserves_flags)) };
+    // SAFETY: the words above `here` are this thread's own stack, and the
+    // scan does not dereference what it finds -- `locate` only maps it.
+    let words = unsafe { std::slice::from_raw_parts(here as *const usize, 512) };
+    for word in words {
+        let found = victory_loader::linux::seh::locate(*word);
+        if found.starts_with("game_scarlett") {
+            return found;
+        }
+    }
+    "a title frame this scan could not name".to_owned()
+}
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_ALREADY_EXISTS`: what a named object creation reports.
@@ -273,9 +298,10 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
                 let thread = std::thread::current();
                 let thread = thread.name().unwrap_or("unnamed");
                 eprintln!(
-                    "VIctory: {thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}",
+                    "VIctory: {thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}, in {}",
                     Waitable::describe(&state),
-                    began.elapsed()
+                    began.elapsed(),
+                    title_frame()
                 );
             }
         }
