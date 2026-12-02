@@ -807,12 +807,34 @@ fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
+/// What a Linux run presses when `VICTORY_PAD` is unset: A every 1.2 s from
+/// 2.8 s to 14.8 s, from the moment the title creates its input object
+/// (~0.1 s into a run). The press-to-continue prompt is up at ~2.4 s; the
+/// presses walk the first-run flow -- the SUBTITLES settings carousel,
+/// BRIGHTNESS, FINISH SETUP? -- to the legal screen in ~8.8 s, which takes
+/// only B and so ignores the presses after it. Later presses cover a
+/// slower boot (`--parallel`, a cold cache): an A that lands early is
+/// dropped, and the next one does the step. There is no host gamepad on
+/// Linux, so a run without a script could not leave the prompt at all.
+pub const DEFAULT_PAD: &str =
+    "2.8:A,4:A,5.2:A,6.4:A,7.6:A,8.8:A,10:A,11.2:A,12.4:A,13.6:A,14.8:A";
+
+/// The script `VICTORY_PAD` (`value`) asks for: unset is [`DEFAULT_PAD`];
+/// empty, `0`, `off` or `none` is no pad at all.
+fn pad_script(value: Option<&str>) -> Option<String> {
+    match value.map(str::trim) {
+        None => Some(DEFAULT_PAD.to_owned()),
+        Some("" | "0" | "off" | "none") => None,
+        Some(script) => Some(script.to_owned()),
+    }
+}
+
 #[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
     if let Some(recorded) = Recorded::from_environment() {
         return Box::new(recorded);
     }
-    if let Some(raw) = std::env::var("VICTORY_PAD").ok().filter(|s| !s.is_empty()) {
+    if let Some(raw) = pad_script(std::env::var("VICTORY_PAD").ok().as_deref()) {
         let mut events: Vec<(Duration, Duration, u32)> = Vec::new();
         for entry in raw.split(',') {
             let Some((at, btn)) = entry.trim().split_once(':') else { continue };
@@ -839,7 +861,7 @@ fn host() -> Box<dyn Source> {
             events.push((from, to, bit));
         }
         if !events.is_empty() {
-            tracing::info!(count = events.len(), raw, "scripted gamepad active (VICTORY_PAD)");
+            tracing::info!(count = events.len(), raw = %raw, "scripted gamepad active (VICTORY_PAD)");
             struct ScriptedPad {
                 start: Instant,
                 events: Vec<(Duration, Duration, u32)>,
@@ -1882,6 +1904,15 @@ mod tests {
     use super::*;
     use crate::HleResolver;
     use crate::HostPolicy;
+
+    #[test]
+    fn the_pad_script_defaults_and_turns_off() {
+        assert_eq!(pad_script(None).as_deref(), Some(DEFAULT_PAD));
+        assert_eq!(pad_script(Some("4.5:A")).as_deref(), Some("4.5:A"));
+        for off in ["", "0", "off", " none "] {
+            assert_eq!(pad_script(Some(off)), None, "{off:?}");
+        }
+    }
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
 
