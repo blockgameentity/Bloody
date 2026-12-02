@@ -264,7 +264,17 @@ impl Interface {
 
     /// The row an export of `target` writes.
     pub fn output(&self, target: &Target) -> Option<&Row> {
-        self.outputs.get(&key_of(target)?)
+        let key = key_of(target)?;
+        // `gl_Position` is declared once for the vertex stage and is not one
+        // of the numbered outputs, so it is not in `outputs` -- and an export
+        // that resolved to nothing was dropped by `Emitter::export`, which
+        // left every vertex shader writing no position at all. A primitive
+        // whose vertices have no clip position rasterises nothing, and the
+        // frame is the clear colour.
+        if matches!(key, Key::Position(_)) {
+            return self.position.as_ref();
+        }
+        self.outputs.get(&key)
     }
 
     /// The interpolated input of a pixel shader.
