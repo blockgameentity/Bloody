@@ -431,6 +431,37 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+        // A *table* read as a buffer base is a mismatch worth naming.
+        //
+        // `block[slot]` holds the table's base address; the descriptor a
+        // buffer load wants is at `table + offset`, inside it. So a program
+        // that says `root=Table` here and then does a `buffer_load` off the
+        // value reads the table's own bytes as data, which is a plausible
+        // shape of garbage and not a crash -- exactly the kind of wrong that
+        // survives to a black frame. Printed once per (param, slot), because
+        // the fix is at the layout, not per instruction.
+        if let Some(entry) = layout_entry
+            && entry.root == victory_shader::RootType::Table
+        {
+            use std::collections::HashSet;
+            use std::sync::OnceLock;
+            static SAID: OnceLock<std::sync::Mutex<HashSet<(usize, u32)>>> =
+                OnceLock::new();
+            let seen = SAID.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+            let first = seen
+                .lock()
+                .map(|mut seen| seen.insert((param, slot)))
+                .unwrap_or(false);
+            if first {
+                tracing::warn!(
+                    param,
+                    slot,
+                    table_offset_dwords = entry.table_offset_dwords,
+                    "a descriptor table is used as a buffer base: block[slot] is the \
+                     table's address, not the descriptor it holds"
+                );
+            }
+        }
         // `block` is `struct { u64[] }`, so the chain is member 0, then the
         // element.
         let index = b.constant_u32(slot);
