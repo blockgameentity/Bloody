@@ -23,6 +23,14 @@ extern "win64" fn create_device(
         victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
         victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     }
+    // The same mapper on Linux (`xmem/portable_alias.rs`): without one the
+    // queue's `CopyPageMappingsBatchX` refused every call, and the textures
+    // the title streams into its tiled heap stayed zero.
+    #[cfg(target_os = "linux")]
+    {
+        victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+        victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    }
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)

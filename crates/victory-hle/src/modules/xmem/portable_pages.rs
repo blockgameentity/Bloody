@@ -20,8 +20,8 @@ pub const PAGE: usize = 64 * 1024;
 const FRAMES: usize = PAGE >> 12;
 
 #[cfg(target_os = "linux")]
-struct Backing {
-    fd: i32,
+pub(super) struct Backing {
+    pub(super) fd: i32,
 }
 
 #[cfg(target_os = "linux")]
@@ -35,12 +35,12 @@ impl Drop for Backing {
 }
 
 #[cfg(not(target_os = "linux"))]
-struct Backing;
+pub(super) struct Backing;
 
 #[derive(Clone)]
-struct PageSlice {
-    backing: Arc<Backing>,
-    index: usize,
+pub(super) struct PageSlice {
+    pub(super) backing: Arc<Backing>,
+    pub(super) index: usize,
 }
 
 struct PageTable {
@@ -150,6 +150,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     }
     if pages.is_null() {
+        super::alias::forget(address as usize, n * PAGE);
         // Unmap back to reserved PROT_NONE pages so the reservation stays intact.
         #[cfg(target_os = "linux")]
         unsafe {
@@ -191,6 +192,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         #[cfg(target_os = "linux")]
         for &addr in addrs {
             if !addr.is_null() {
+                super::alias::forget(addr as usize, PAGE);
                 unsafe {
                     libc::mmap(
                         addr,
@@ -227,6 +229,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                     (s.index * PAGE) as libc::off_t,
                 );
             }
+            super::alias::record(addr as usize, s, 1);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -240,6 +243,7 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
     while i < slices.len() {
         let Some(first) = &slices[i] else {
             let addr = (base + i * PAGE) as *mut c_void;
+            super::alias::forget(addr as usize, PAGE);
             unsafe {
                 libc::mmap(
                     addr,
@@ -275,6 +279,7 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
                 (first.index * PAGE) as libc::off_t,
             );
         }
+        super::alias::record(addr as usize, first, run);
         i += run;
     }
 }
@@ -351,4 +356,10 @@ fn note_map(what: &'static str, address: usize, numbers: &[usize], slices: &[Opt
             "physical pages mapped"
         );
     }
+}
+
+/// A backing for tests of the page books.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn test_backing() -> Arc<Backing> {
+    create_backing(PAGE * 16).expect("a memfd")
 }

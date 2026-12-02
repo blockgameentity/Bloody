@@ -45,6 +45,11 @@ use crate::{HleModule, hle_export};
 
 #[path = "portable_pages.rs"]
 mod pages;
+#[cfg(target_os = "linux")]
+#[path = "portable_alias.rs"]
+mod alias;
+#[cfg(target_os = "linux")]
+pub use alias::{map_alias, map_aliases};
 
 pub(crate) use pages::write_physical;
 pub use pages::{

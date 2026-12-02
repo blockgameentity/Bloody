@@ -333,6 +333,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     let end = crate::resource::readable_end(ptr as u64);
     let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
     let zeros;
+    let detiled = readable.then(|| linear_mip0(ptr, &desc, needed)).flatten();
     let bytes = if readable {
         // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
         // mappings, and `needed` is the tightly-packed mip-0 byte size.
@@ -351,6 +352,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         zeros = vec![0u8; needed as usize];
         &zeros[..]
     };
+    let bytes = detiled.as_deref().unwrap_or(bytes);
     if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
         return None;
@@ -392,6 +394,8 @@ pub(crate) fn sampled_placed_view(
     let target = targets.as_ref()?.get(&key)?;
     // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
     let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
+    let detiled = linear_mip0(addr as *const u8, desc, needed);
+    let bytes = detiled.as_deref().unwrap_or(bytes);
     if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");
         return None;
@@ -549,4 +553,35 @@ pub(crate) fn probe_dump(resource: usize) {
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
+}
+
+/// Mip 0 of a texture in title memory at `ptr`, as packed rows: the
+/// description's swizzle detiled ([`crate::resource::texture_layout`]), or
+/// `None` when the memory is already linear (or the layout is one this
+/// cannot walk), in which case the bytes are uploaded as they are.
+///
+/// A texture the title streams into its tiled heap is in the console's
+/// swizzle (`SW_4KB_S` unless the description says otherwise); uploaded as
+/// linear rows its icons were streaks of every fourth texel.
+fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> Option<Vec<u8>> {
+    let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let layout = &texture.planes[0].layout;
+    if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR {
+        return None;
+    }
+    let end = crate::resource::readable_end(ptr as u64)?;
+    if (ptr as u64).saturating_add(texture.size) > end {
+        return None;
+    }
+    let mip = layout.mips.first()?;
+    let row = mip.width as usize * layout.desc.element_bytes as usize;
+    let rows = mip.height as usize;
+    if (row * rows) as u64 != needed {
+        return None;
+    }
+    // SAFETY: the texture's whole layout lies in readable memory (checked).
+    let tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
+    let mut linear = vec![0u8; row * rows];
+    layout.detile(tiled, 0, 0, &mut linear, row, row * rows).ok()?;
+    Some(linear)
 }
