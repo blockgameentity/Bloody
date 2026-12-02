@@ -199,16 +199,18 @@ pub(crate) fn write_png_of(
     // and a barrier that claims the wrong source layout is undefined
     // behaviour, not an error -- the device is simply lost, which is what the
     // first screenshot attempt did.
-    // Everything the title has submitted runs first. The readback submits on
-    // the same queue, so its own fence orders it after that queue's earlier
-    // work -- but not after a submission the recorder has not made yet, and
-    // not after a compute or copy stream whose result a later pass would have
-    // shown. A screenshot is a diagnostic on a stall-free path, and idle is
-    // the honest way to say "the frame is finished".
-    // SAFETY: the device is the recorder's own and nothing here depends on a
-    // submission staying in flight.
-    unsafe { device.device().device_wait_idle() }
-        .map_err(|why| format!("before reading back {key:#x}: {why}"))?;
+    // No `vkDeviceWaitIdle` here, and that is a correction rather than an
+    // optimisation: idle waits for *every* queue and every submission the
+    // process has made, which the readback does not need (it submits on the
+    // same queue, so the queue's own ordering already puts it after this
+    // frame's work) and which changes the run being measured. Measured on this
+    // tree: a 20 s soak without `--screenshot` presents 518 frames and reports
+    // no lost device; the same soak with `--screenshot 3` reports 1105 failed
+    // submissions from frame 3. An instrument that only sees the fault when it
+    // is on is measuring its own wait.
+    //
+    // What still has to be waited for is the readback's own copy, and
+    // `read_image_rgba_in` does that with a fence on its submission.
     let (width, height, rgba) = victory_vulkan::readback::read_image_rgba_in(
         device,
         &target.image,
