@@ -437,26 +437,24 @@ fn word(command: &victory_vulkan::stream::Command) -> String {
 fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
     let mut kinds: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
-    let mut tail: Vec<String> = Vec::new();
-    for stream in streams {
+    let mut lists: Vec<String> = Vec::new();
+    for (at, stream) in streams.iter().enumerate() {
         for (kind, n) in stream.counts() {
             *kinds.entry(kind).or_insert(0) += n;
         }
-        for command in stream.commands() {
-            tail.push(word(command));
-        }
+        // A submission's lists run one after another, and the GPU is inside
+        // exactly one of them: a single tail over all of them names the end of
+        // the last list, which is the wrong list whenever the hung draw is in
+        // the first.
+        let commands: Vec<String> = stream.commands().iter().map(word).collect();
+        let from = commands.len().saturating_sub(4);
+        lists.push(format!("list{at}=[{}]", commands[from..].join(" ")));
     }
     let kinds: Vec<String> = kinds
         .into_iter()
         .map(|(kind, n)| format!("{kind}={n}"))
         .collect();
-    let from = tail.len().saturating_sub(8);
-    format!(
-        "lists={} {} tail=[{}]",
-        streams.len(),
-        kinds.join(","),
-        tail[from..].join(" ")
-    )
+    format!("{} {}", kinds.join(","), lists.join(" "))
 }
 
 /// A queue handed a recorded stream by another thread.
