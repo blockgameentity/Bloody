@@ -171,17 +171,25 @@ impl<'a> Emitter<'a> {
                 let g_bits = b.bitwise_and(self.types.u32_, g_shifted, two_fifty_five);
                 let b_shifted = b.shift_right_logical(self.types.u32_, lo, sixteen);
                 let b_bits = b.bitwise_and(self.types.u32_, b_shifted, two_fifty_five);
+                // All four bytes of the *low* dword go out: red bits 0-7, green
+                // 8-15, blue 16-23, and alpha 24-31 -- the whole 32 bits in one
+                // pixel, so a value can be recognised exactly rather than
+                // guessed from three bytes.
+                let twenty_four = b.constant_u32(24);
+                let a_shifted = b.shift_right_logical(self.types.u32_, lo, twenty_four);
+                let a_bits = b.bitwise_and(self.types.u32_, a_shifted, two_fifty_five);
                 let _ = hi;
                 let scale = b.constant_f32(1.0 / 255.0);
                 let f32_ = self.types.f32_;
                 let r_f = b.convert_u_to_f(f32_, r_bits);
                 let g_f = b.convert_u_to_f(f32_, g_bits);
                 let b_f = b.convert_u_to_f(f32_, b_bits);
+                let a_f = b.convert_u_to_f(f32_, a_bits);
                 let r = b.fmul(f32_, r_f, scale);
                 let g = b.fmul(f32_, g_f, scale);
                 let blue = b.fmul(f32_, b_f, scale);
-                let one = b.constant_f32(1.0);
-                let vec = b.composite_construct(self.types.f32_4, &[r, g, blue, one]);
+                let alpha = b.fmul(f32_, a_f, scale);
+                let vec = b.composite_construct(self.types.f32_4, &[r, g, blue, alpha]);
                 b.store(row.variable.id, vec);
                 return Ok(());
             }
