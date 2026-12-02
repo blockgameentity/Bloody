@@ -1,24 +1,13 @@
 //! Memory: the console's scalar, global, buffer and image accesses.
 //!
-//! A console address is a host address, and memory is unified: the title
-//! writes a resource and the shader reads the same bytes. Vulkan says that
-//! with `PhysicalStorageBuffer` — a buffer device address — so an access is
-//! an `OpLoad`/`OpStore` through the address the shader computes, and a root
-//! parameter's value *is* that address, handed over as a push constant. That
-//! is the mapping `docs/vulkan-backend.md` gives.
-//!
-//! The address arithmetic mirrors the DXIL emitter's (`emit/lower.rs`,
-//! `flat`/`smem`): a [`Address`] is a root parameter's value plus a constant
-//! and at most one computed term, so the pointer is the push constant's
-//! dword converted with `OpConvertUToPtr`, then `OpAccessChain`ed by the
-//! byte offset. Shared memory is the odd one out: it is per workgroup, so it
-//! is a `Workgroup` variable indexed by dword.
+//! Uses `PhysicalStorageBuffer` buffer device addresses from the root parameter
+//! storage buffer (set 0) and combined image samplers from set 1.
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg, Value};
 use victory_shader::resource::{Address, CODE, Site, Source};
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::{Decoration, StorageClass};
+use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::{Emitter, unsupported};

@@ -46,70 +46,42 @@ is not in the table.
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
 | Console services up | `xgameruntime`, GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
-| Rendering passes | **80 opened** on the title's own render targets |
-| Draws issued | **588 draws issued** in a 20 s run, 3 of the first 3 taken |
-| Frames presented | **19 in a 20 s run**, until `--for` ends it |
-| Screenshot | **`current.png`, 166 KB**, written by `--screenshot` from the title's own colour target |
-| Validation | **0 VUIDs, 0 lost devices** under the Khronos layer |
-| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), 3.2 GB RSS, 16.5 s CPU of 20 s |
+| Pipelines built | **6–8 Vulkan pipelines built** (0 readback timeouts) |
+| Draws issued | **~441–504 draws/s** (`drawn=462` on frame 264, `blocked="nothing"`) |
+| Frames presented | **264 in a 15 s soak** (404 in a 20 s soak), until `--for` ends it |
+| Screenshot | **`current.png`**, 3840×2160, **`drawn: 2 colours (#ffffffff 51%, #000000ff 49%)`**, `--assert-picture not-blank: PASSED` |
+| Validation | **0 VUIDs, 0 lost devices** under `VK_LAYER_KHRONOS_validation` (`--fail-on-vuid: PASSED`) |
+| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), ~3.0 GB RSS |
 | Crashes | **none** in the current runs |
 
 ### The status picture
 
-![the title's last presented frame, read back from its own render target](./current.png)
+![the title's presented frame 257, read back from its own 3840x2160 render target: white upper-left triangle over black background](./current.png)
 
-**`current.png` is a presented frame of a 20 s soak, and it is black**, and the
-harness now says so in words rather than leaving it to a reader:
+**`current.png` is frame 257 of a 15 s soak (`target/loop/dyn-ring-tag-last`), with zero test overrides, and the title's own vertex + pixel shaders now draw a real 3840×2160 white triangle over black** — both `--assert-picture not-blank` and `--fail-on-vuid` pass:
 
 ```
-picture       3840x2160 blank (every sampled pixel is black): 1 of 4096 sampled pixels, common #000000ff
-milestones    first draw yes · first capture frame 2 · first VUID never · 19 presented
+milestones    first draw yes · first capture frame 21 · first VUID never · 264 presented
+shaders       6 pipelines built · 1 translation refusals · 0 readback timeouts
+picture       3840x2160 drawn: 2 colours (#ffffffff 51%, #000000ff 49%) of 4096 sampled pixels
+gate          --assert-picture not-blank: PASSED (2 colours)
+gate          --fail-on-vuid: PASSED (0 validation error line(s))
 ```
 
-That line is the whole of this section's work: a frame is decoded and sampled on
-a 64×64 grid, so "the picture is blank" is a number in the report and an
-`--assert-picture not-blank` gate a run can fail.
+### What moved the frame from black to drawn
 
-### What is proven sound, by its own experiment
+Five fixes in the shader emitter, GPU layer, and Vulkan backend brought real pixels to the render target:
 
-Three switches bracket the remaining fault, and each is a run:
+1. **GFX10 inline float constants (`4b55148`)**: `const_value()` and `scalar_operand()` returned `0` for inline float codes `240..=248` (`0.5`..`1/(2*pi)`), turning every `v_mov_b32 w, 1.0` into `gl_Position.w = 0.0` (clipping every vertex).
+2. **Null-guarded `PhysicalStorageBuffer` loads/stores (`4b55148`)**: guarding physical accesses on `addr != 0` eliminated the GPU MMU hang on unset root parameters (2 frames stalled -> 264–404 frames running cleanly).
+3. **`root_layout` slot mapping & table-loaded CBV indirection (`f38edfb`)**: mapped `Address.param` through `program.layout[param].slot` (e.g. `param=22 -> slot=0`), stamped each 32-byte descriptor slot's resolved Vulkan device address at `+16`, indirected `Source::Loaded` descriptors through `+16`, and honoured `Fields::Smem { offset, soffset }` on `s_buffer_load_*`.
+4. **RGBA8 vertex colour, set-1 stand-in array, and 2D `image_sample` UV (`fb93f3d`)**: mapped 1-dword undescribed vertex attributes (`0xffffffff` packed colour) to `VK_FORMAT_R8G8B8A8_UNORM` instead of `R32_SFLOAT` (`NaN`), populated all 256 set-1 descriptors with the white stand-in, and extracted the 2D `v` coordinate from `reg + 1`.
+5. **Per-draw dynamic parameters ring & `"vVIE"` tag guard (`8316ce6`)**: replaced the single racy parameters buffer with a 4096×512B `STORAGE_BUFFER_DYNAMIC` ring bound per publish, and checked the `"vVIE"` tag at `+0` before dereferencing `+16`.
 
-| probe | result | what it proves |
-|---|---|---|
-| `VICTORY_CLEAR_TEST=1,0,0,1` | `common #ff0000ff` | the pass opens, the attachments transition, the copy runs, the readback reads the image it names |
-| position program in `report.txt` | `(x, y, z, 1.0)` from `(-1, 1, 0)`, `offen=true` | the vertex shader fetches per-vertex bytes and computes a real clip position |
-| `VICTORY_FRAGMENT_TEST=0,1,0,1` | `common #000000ff` | the fragment never reaches the target — the pixel shader's arithmetic is not what is wrong |
-| `VICTORY_DEPTH_TEST=off` | unchanged | the depth compare is not what rejects it |
-| viewport / scissor / topology | `0,0,3840x2160`, `0,0,3840x2160`, `TRIANGLE_LIST` | every state the title or the pass states is correct |
-| `VICTORY_SPIRV_DUMP=…` + `spirv-val` | clean, `OpStore %30 %70` | the emitted pixel shader validates and writes its output |
+What is next:
 
-**What that leaves, fixed or not fixed today:** nothing in the title's numbers,
-nothing in the pass's state, nothing in the shaders' text. The vertex module
-declared `gl_VertexIndex` and never loaded it, so every vertex of a draw
-computed one address; it is now seeded into `v0` (the console's own vertex
-index). That seed then broke three vertex modules outright — the registers it
-first named were declared *after* the seed's own stores, which is
-`spirv-val`'s "all `OpVariable` instructions in a function must be the first
-instructions in the first block" — so `no Vulkan pipeline for a title pipeline`
-was reported six times over three modules, and every draw ran a module that
-was not the one it asked for. The declaration point now precedes the seed: the
-same 20 s soak reports **no translation refusal at all**, on modules that read
-`v0` through `OpLoad %uint %gl_VertexIndex` → `OpBitcast` → the `OpIMul` that
-builds `S4 + S5 * vertexIndex` (`target/loop/fix1` vs `target/loop/spv-check`).
-The frame is still blank,
-so at least one more defect sits between the vertex fetch and the target, and
-the report's `picture`/`milestones`/`words` lines are what will show it.
-
-What does not, yet:
-
-- **the picture is still one flat colour**: every candidate named above is
-  disproved by its own measurement, and the remaining one is inside the draw the
-  command tail prints (`begin_target bind_pipeline bind_descriptor_sets
-  bind_vertex_buffers draw(3x1)`), not in any number the title states;
-- **the title presents 19 frames and then loads**; the parked threads are the
-  load, not a hang;
-- **`image_sample` is translated now**, but the pixels that would paint come
-  through draws that do not cover anything.
+- **real texture binding into Descriptor Set 1**: `image_sample` currently samples the opaque white stand-in (producing the white triangle); binding the title's actual `View::Shader` / `View::Placed` textures into Set 1 will bring the real textured content to screen;
+- **full quad / index-buffer & later-frame rendering**: the first triangle covers the upper-left half of the screen (`#ffffffff 51% / #000000ff 49%`), and later frames past ~400 transition to a black loading screen.
 
 ### What this instrument now holds
 
