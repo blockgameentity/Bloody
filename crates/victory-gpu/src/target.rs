@@ -319,9 +319,32 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     let target = targets.as_ref()?.get(&key)?;
     let img_desc = target.image.description();
     let needed = victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
-    // SAFETY: `ptr` is the title's live texture allocation and `needed` is its
-    // tightly-packed mip-0 byte size.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
+    // The driver reads `needed` bytes from `ptr` on the host, so a texture
+    // whose memory is not readable that far faults inside the driver
+    // (libnvidia-glcore), where our handler cannot name it. Such a texture is
+    // one the title never touches from the CPU (a GPU-only target): it gets
+    // a zeroed image, so its view still exists for the draws that sample it.
+    let end = crate::resource::readable_end(ptr as u64);
+    let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
+    let zeros;
+    let bytes = if readable {
+        // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
+        // mappings, and `needed` is the tightly-packed mip-0 byte size.
+        unsafe { std::slice::from_raw_parts(ptr, needed as usize) }
+    } else {
+        tracing::info!(
+            resource = format_args!("{key:#x}"),
+            at = format_args!("{:#x}", ptr as u64),
+            needed,
+            readable = end.map(|e| e.saturating_sub(ptr as u64)),
+            format = ?img_desc.format,
+            width = img_desc.width,
+            height = img_desc.height,
+            "a texture's memory is not readable for its mip 0: uploading zeros"
+        );
+        zeros = vec![0u8; needed as usize];
+        &zeros[..]
+    };
     if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
         return None;

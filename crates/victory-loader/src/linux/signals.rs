@@ -407,6 +407,30 @@ unsafe fn host_fault(
         let _ = writeln!(where_at, "VIctory: in our own code at +{offset:#x}\n");
         // SAFETY: write(2) of our buffer.
         unsafe { libc::write(2, where_at.bytes.as_ptr().cast(), where_at.len) };
+    } else {
+        // Not our executable: a shared object (the Vulkan driver, libc). Name
+        // it and the offset in it, so a fault in a driver call is not silent.
+        // SAFETY: dladdr reads the loader's link map; the process is dying.
+        let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(rip as *const libc::c_void, &mut dl) } != 0
+            && !dl.dli_fname.is_null()
+        {
+            let name = unsafe { std::ffi::CStr::from_ptr(dl.dli_fname) };
+            let symbol = if dl.dli_sname.is_null() {
+                c"?"
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(dl.dli_sname) }
+            };
+            let offset = rip.wrapping_sub(dl.dli_fbase as u64);
+            let _ = writeln!(
+                where_at,
+                "VIctory: in {} at +{offset:#x} (nearest symbol {})",
+                name.to_string_lossy(),
+                symbol.to_string_lossy()
+            );
+            // SAFETY: write(2) of our buffer.
+            unsafe { libc::write(2, where_at.bytes.as_ptr().cast(), where_at.len) };
+        }
     }
     let index = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
     // SAFETY: PREVIOUS was written before our handler was installed.
