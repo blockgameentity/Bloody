@@ -52,10 +52,19 @@ pub(crate) extern "win64" fn vertex_buffers(
             Some((buffer, offset)) => {
                 buffers.push((victory_vulkan::stream::handles::buffer(buffer), offset));
             }
-            None => {
-                crate::resource::unmirrored(view.address);
-                return;
-            }
+            // The title's own allocator memory: imported as device memory on
+            // first use, so a shader reads the bytes the title wrote there.
+            None => match crate::resource::import_at(view.address) {
+                Some(buffer) => {
+                    let base = crate::resource::imported_base(view.address);
+                    let offset = view.address - base.unwrap_or(view.address);
+                    buffers.push((victory_vulkan::stream::handles::buffer(buffer), offset));
+                }
+                None => {
+                    crate::resource::unmirrored(view.address);
+                    return;
+                }
+            },
         }
     }
     let Some(mut list) = super::vulkan(this) else {
@@ -75,7 +84,25 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
         return;
     };
     let Some((buffer, offset)) = crate::resource::device_place(view.address) else {
-        crate::resource::unmirrored(view.address);
+        let Some(buffer) = crate::resource::import_at(view.address) else {
+            crate::resource::unmirrored(view.address);
+            return;
+        };
+        let base = crate::resource::imported_base(view.address).unwrap_or(view.address);
+        let offset = view.address - base;
+        let index_type = if view.format == 1 {
+            victory_vulkan::stream::handles::index16()
+        } else {
+            victory_vulkan::stream::handles::index32()
+        };
+        if let Some(mut list) = super::vulkan(this) {
+            list.stream_mut()
+                .push(victory_vulkan::stream::Command::BindIndexBuffer {
+                    buffer: victory_vulkan::stream::handles::buffer(buffer),
+                    offset,
+                    index_type,
+                });
+        }
         return;
     };
     let Some(mut list) = super::vulkan(this) else {

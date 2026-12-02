@@ -1177,6 +1177,103 @@ pub(crate) fn unmirrored(address: u64) {
     }
 }
 
+/// Every page range the title allocated and we imported, by its host range:
+/// `(base, size, buffer)`.
+///
+/// A title's `VirtualAlloc` memory is not one of our allocations at all -- the
+/// bytes are inside the host's address space already -- so it cannot be found
+/// by [`MIRRORS`]. Importing the range as device memory
+/// (`victory_vulkan::mirror::import`) gives a buffer over those same pages, and
+/// this is where a view's address finds it again.
+static IMPORTS: parking_lot::Mutex<Option<Vec<(u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// Registers `bytes` at `base` as a range a shader can read, and keeps the
+/// `VkDeviceMemory` and buffer alive for the run.
+fn hold_import(base: u64, bytes: u64, buffer: u64) {
+    let mut all = IMPORTS.lock();
+    all.get_or_insert_with(Vec::new).push((base, bytes, buffer));
+}
+
+/// The base of the imported range `address` sits in, for its offset.
+pub(crate) fn imported_base(address: u64) -> Option<u64> {
+    let all = IMPORTS.lock();
+    all.as_ref()?.iter().find_map(|&(base, size, _)| {
+        (address >= base && address - base < size).then_some(base)
+    })
+}
+
+/// The buffer and offset `address` names in an imported range.
+fn imported_place(address: u64) -> Option<(u64, u64)> {
+    let all = IMPORTS.lock();
+    let all = all.as_ref()?;
+    all.iter().find_map(|&(base, size, buffer)| {
+        (address >= base && address - base < size).then(|| (buffer, address - base))
+    })
+}
+
+/// Imports the page range starting at `address` -- the title's own memory --
+/// and answers the buffer a bind can name.
+///
+/// The import is done for a generous span (2 MiB, the largest a page range can
+/// grow by without another call) and remembered, so a view into the middle of
+/// the same allocation costs nothing. `None` when the device cannot import
+/// host memory at all, which is the state every frame was in before this
+/// existed.
+pub(crate) fn import_at(address: u64) -> Option<u64> {
+    const SPAN: u64 = 2 << 20;
+    if let Some((buffer, _)) = imported_place(address) {
+        return Some(buffer);
+    }
+    // The range must start at a page boundary the driver gave the title, which
+    // is what `base_of` recovers from an address inside it.
+    let base = base_of(address);
+    let queue = crate::record::shared()?;
+    let recorder = queue.lock();
+    let (import, memory, buffer) = match victory_vulkan::mirror::import(
+        recorder.device(),
+        base as usize,
+        SPAN,
+    ) {
+        Ok(imported) => imported,
+        Err(why) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+                tracing::warn!(
+                    base = format_args!("{base:#x}"),
+                    why,
+                    "a title range could not be imported"
+                );
+            }
+            return None;
+        }
+    };
+    let device = recorder.device().clone();
+    // The memory and the `VkBuffer` are kept for the run: a view over these
+    // pages can be named by any later list, and a buffer destroyed between
+    // frames is a use-after-free the driver is entitled to report.
+    hold_import(base, SPAN, import.buffer);
+    // Leaked on purpose, and named: the run keeps title memory as long as the
+    // title does, exactly as the console's allocator does.
+    std::mem::forget((device, memory, buffer));
+    tracing::debug!(
+        base = format_args!("{base:#x}"),
+        buffer = format_args!("{:#x}", import.buffer),
+        "a title page range is imported"
+    );
+    Some(import.buffer)
+}
+
+/// The start of the allocation `address` sits in.
+///
+/// The title's allocator hands out 64 KiB-aligned ranges, so rounding down to
+/// that boundary is the allocation's base for every allocation it made. It is
+/// a guess for an address a title computed, which is why an import that fails
+/// is reported rather than retried elsewhere.
+fn base_of(address: u64) -> u64 {
+    address & !((64 << 10) - 1)
+}
+
 /// The buffer and offset a console address names, or `None` when the address
 /// is not in a mirrored heap.
 pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
@@ -1187,6 +1284,9 @@ pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
         // wrap and land inside some other heap's bytes.
         (address >= base && address - base < size).then(|| (buffer, address - base))
     })
+    // A title's own pages, imported on first use: the memory its allocator
+    // gave it is not one of our heaps, so it is found by its own table.
+    .or_else(|| imported_place(address))
 }
 
 /// Zeroed host memory standing in for GPU memory.

@@ -58,6 +58,14 @@ pub struct Extensions {
     /// heap can be exported to and imported from a DMA-BUF. Always false off
     /// Linux, where there is no such fd.
     pub dma_buf: bool,
+    /// `VK_EXT_external_memory_host`: a page of the title's own memory can be
+    /// imported as a `VkDeviceMemory`, so a shader reads the bytes the title
+    /// wrote through the pointer its allocator gave it.
+    ///
+    /// This is what a console title's `VirtualAlloc` memory needs. Without it
+    /// a title's geometry lives in pages Vulkan has never heard of, and the
+    /// vertex buffer it binds names no buffer at all.
+    pub external_memory_host: bool,
     /// `VkPhysicalDeviceVulkan12Features::dynamicRendering`.
     ///
     /// `vkCmdBeginRendering` is a 1.3 entry point: it resolves on every
@@ -387,6 +395,10 @@ fn open(
         // The kernel's shared GPU memory: what a console heap becomes when
         // the host's compositor, a decoder or another process wants it. On
         // Linux only, because `VK_EXT_external_memory_dma_buf` is.
+        // The title's own memory as device memory: a console title allocates
+        // its geometry through `VirtualAlloc`, and these pages are inside the
+        // host's address space with no `VkDeviceMemory` behind them.
+        vk::EXT_EXTERNAL_MEMORY_HOST_NAME,
         #[cfg(target_os = "linux")]
         vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
         #[cfg(target_os = "linux")]
@@ -586,6 +598,7 @@ fn open(
                 false
             }
         },
+        external_memory_host: enabled.contains(&vk::EXT_EXTERNAL_MEMORY_HOST_NAME),
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
         dynamic_rendering: offered.dynamic_rendering,

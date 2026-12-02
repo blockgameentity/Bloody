@@ -20,7 +20,7 @@
 
 use std::ptr::NonNull;
 
-use ash::vk;
+use ash::vk::Handle as _;
 
 use crate::device::Device;
 use crate::heap::Heap;
@@ -162,6 +162,141 @@ impl Mirror {
         // ordering is guaranteed by `Drop` running once).
         unsafe { self.heap.destroy(&self.device) };
     }
+}
+
+
+/// A `VkBuffer` over a page range the *title* allocated, imported as device
+/// memory.
+///
+/// A console title allocates its geometry through `VirtualAlloc`, and those
+/// pages are ordinary host memory with no `VkDeviceMemory` behind them. Vulkan
+/// can take such a pointer as memory anyway -- `VK_EXT_external_memory_host` --
+/// and then a shader reading the buffer reads the title's own bytes, with no
+/// copy and no second allocation to keep in step.
+#[derive(Debug)]
+pub struct Import {
+    /// The `VkBuffer` over the imported range.
+    pub buffer: u64,
+    /// Its device address, which is the number a title's pointer maps to.
+    pub device_address: u64,
+}
+
+/// Imports `bytes` at `pointer` as device memory and puts one buffer over it.
+///
+/// `None` when the device has no `VK_EXT_external_memory_host`, when the
+/// pointer's properties cannot be asked for, or when the driver refuses the
+/// import: a title's memory that cannot be imported is exactly the state this
+/// backend was in before, so the caller falls back to it rather than failing.
+pub fn import(
+    device: &Device,
+    pointer: usize,
+    bytes: u64,
+) -> Result<(Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
+    if !device.extensions.external_memory_host {
+        return Err("the device has no VK_EXT_external_memory_host".to_owned());
+    }
+    let host = ash::ext::external_memory_host::Device::load(device.instance(), device.device());
+    let handle = pointer as *mut std::ffi::c_void;
+    // SAFETY: `handle` is the title's allocation, which outlives this call and
+    // the buffer made from it (the caller registers both together).
+    // The raw entry point: this fork's `ash` generates the extension struct
+    // but not its friendly methods.
+    let mut properties = ash::vk::MemoryHostPointerPropertiesEXT::default();
+    let code = unsafe {
+        (host.fp().get_memory_host_pointer_properties_ext)(
+            device.device().handle(),
+            ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80),
+            handle,
+            &mut properties,
+        )
+    };
+    if code != ash::vk::Result::SUCCESS {
+        return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {code:?}"));
+    }
+    // Not `Class::Upload.properties()`: an imported host allocation can only
+    // ever be in a memory type that is host-visible, never `DEVICE_LOCAL`
+    // (the pages are the title's own). The driver's list for this pointer is
+    // the authority on which of its types can hold it.
+    let want = ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+        | ash::vk::MemoryPropertyFlags::HOST_COHERENT;
+    // SAFETY: the adapter belongs to this device's instance.
+    let all = unsafe {
+        device
+            .instance()
+            .get_physical_device_memory_properties(device.physical())
+    };
+    let Some(memory_type) =
+        crate::resource::memory_type(properties.memory_type_bits, &all.memory_types, want)
+    else {
+        return Err(format!(
+            "no memory type of {:#x} is {want:?}",
+            properties.memory_type_bits
+        ));
+    };
+    let mut import = ash::vk::ImportMemoryHostPointerInfoEXT::default();
+    // `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT` is 0x80: the
+    // handle type `VK_EXT_external_memory_host` imports. 0x40000000 is not a
+    // handle type at all, and the driver answers
+    // `ERROR_INITIALIZATION_FAILED` for it.
+    import.handle_type = ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80);
+    import.p_host_pointer = handle;
+    let mut allocate = ash::vk::MemoryAllocateInfo::default()
+        .allocation_size(bytes)
+        .memory_type_index(memory_type);
+    allocate.p_next = std::ptr::from_mut(&mut import).cast();
+    // SAFETY: the create info names a live host range of `bytes` from a
+    // memory type the driver said can have it, and `import` outlives the call.
+    let memory = match unsafe { device.device().allocate_memory(&allocate, None) } {
+        Ok(memory) => memory,
+        Err(e) => return Err(format!("vkAllocateMemory(import {bytes} bytes at {pointer:#x}): {e}")),
+    };
+    let buffer_info = ash::vk::BufferCreateInfo::default()
+        .size(bytes)
+        .usage(
+            ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | ash::vk::BufferUsageFlags::TRANSFER_SRC
+                | ash::vk::BufferUsageFlags::TRANSFER_DST
+                | ash::vk::BufferUsageFlags::STORAGE_BUFFER
+                | ash::vk::BufferUsageFlags::UNIFORM_BUFFER
+                | ash::vk::BufferUsageFlags::VERTEX_BUFFER
+                | ash::vk::BufferUsageFlags::INDEX_BUFFER
+                | ash::vk::BufferUsageFlags::INDIRECT_BUFFER,
+        )
+        .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
+    // SAFETY: a plain buffer creation on this device.
+    let buffer = match unsafe { device.device().create_buffer(&buffer_info, None) } {
+        Ok(buffer) => buffer,
+        Err(e) => {
+            // SAFETY: allocated just above and unused.
+            unsafe { device.device().free_memory(memory, None) };
+            return Err(format!("vkCreateBuffer({bytes}): {e}"));
+        }
+    };
+    // SAFETY: `memory` is the imported range and `buffer` was made for it.
+    if let Err(e) = unsafe { device.device().bind_buffer_memory(buffer, memory, 0) } {
+        // SAFETY: both were created above.
+        unsafe {
+            device.device().destroy_buffer(buffer, None);
+            device.device().free_memory(memory, None);
+        }
+        return Err(format!("vkBindBufferMemory(import): {e}"));
+    }
+    let address_info = ash::vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    // SAFETY: the buffer is bound and asked for `SHADER_DEVICE_ADDRESS`.
+    let device_address = unsafe { device.device().get_buffer_device_address(&address_info) };
+    tracing::debug!(
+        bytes,
+        device_address = format_args!("{device_address:#x}"),
+        "a title's own memory is imported"
+    );
+    Ok((
+        Import {
+            buffer: ash::vk::Handle::as_raw(buffer),
+            device_address,
+        },
+        memory,
+        buffer,
+    ))
 }
 
 impl Drop for Mirror {
