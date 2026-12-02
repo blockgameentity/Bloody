@@ -89,15 +89,21 @@ pub(crate) fn counts() -> (u64, u64) {
 /// Keyed by nothing on purpose: an earlier version keyed it by the title
 /// pipeline's address and never matched (`have_command=false`), because an
 /// interface query can hand back a different pointer for the same object.
-static LAST_BIND: Mutex<Option<Command>> = Mutex::new(None);
+/// The shaders travel with it, not just the command: a pipeline is fixed to the
+/// attachment formats of the pass it was made for under dynamic rendering, and
+/// a pass with a depth attachment will not take one made without it
+/// (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`). The list a bind
+/// is re-inserted into knows those formats; the remembered command does not.
+static LAST_BIND: Mutex<Option<(Command, Vec<Arc<Shader>>)>> = Mutex::new(None);
 
-/// Remembers `command` as the bind in force for later lists.
-pub(crate) fn remember_bind(command: Command) {
-    *LAST_BIND.lock() = Some(command);
+/// Remembers `command` as the bind in force for later lists, and the shaders
+/// it was made from.
+pub(crate) fn remember_bind(shaders: &[Arc<Shader>], command: Command) {
+    *LAST_BIND.lock() = Some((command, shaders.to_vec()));
 }
 
-/// The bind in force, if a title pipeline has been made one.
-pub(crate) fn current_bind() -> Option<Command> {
+/// The bind in force and its shaders, if a title pipeline has been made one.
+pub(crate) fn current_bind() -> Option<(Command, Vec<Arc<Shader>>)> {
     LAST_BIND.lock().clone()
 }
 
@@ -160,12 +166,46 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let key = key(shaders, &color, depth);
+    bind_for(shaders, &color, depth)
+}
+
+/// The stream command that binds the pipeline standing for `shaders` **in a
+/// pass with these attachment formats**, making it on first use.
+///
+/// Separate from [`bind_command`] because the formats are the pass's, and a
+/// caller that is inserting a bind into a list knows which pass it is inserting
+/// into. Two passes of one title pipeline are two host pipelines.
+pub(crate) fn bind_for(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+) -> Option<Command> {
+    if shaders.is_empty() {
+        return None;
+    }
+    let key = key(shaders, color, depth);
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(key)
-        .or_insert_with(|| make(shaders, &color, depth))
+        .or_insert_with(|| make(shaders, color, depth))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
+}
+
+/// The bind for the pass `command` opens, when `command` says what its
+/// attachment formats are, or `None` when it does not.
+///
+/// `BeginTarget` names the images and their formats; `BeginRendering` names
+/// views only. A caller inserting a bind into a list has the opening command in
+/// hand and this is the whole of what it can say about which pipeline is legal
+/// there.
+pub(crate) fn bind_in(shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
+    let Command::BeginTarget { color, depth, .. } = command else {
+        return None;
+    };
+    // `as_raw` rather than the type's name: this crate has no `ash`, and a
+    // format is a word here for the same reason it is one in `key`.
+    let color: Vec<i32> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
+    bind_for(shaders, &color, depth.map(|(_, _, format)| format.as_raw()))
 }
 
 /// The command that binds the descriptor sets every pipeline here uses, or

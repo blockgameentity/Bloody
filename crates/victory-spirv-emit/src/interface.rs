@@ -46,8 +46,6 @@ pub enum Key {
 /// Every interface row of a shader, by what produces and consumes it.
 #[derive(Default)]
 pub struct Interface {
-    /// Vertex attributes by signature row and channel.
-    attributes: HashMap<(u8, u8), Row>,
     /// Pixel: interpolated inputs by signature row and channel.
     pixel_inputs: HashMap<(u8, u8), Row>,
     /// Outputs by export target.
@@ -180,9 +178,19 @@ impl Interface {
         }
     }
 
-    /// Vertex inputs: `gl_VertexIndex` and each attribute the fetch shader
-    /// loads, which the pipeline supplies as vertex buffers.
-    fn declare_vertex_inputs(&mut self, module: &mut Module, io: &Io) {
+    /// Vertex inputs: `gl_VertexIndex`, and nothing else.
+    ///
+    /// The console fetches vertex attributes through the signature rows
+    /// (`Input::Attribute { row, channel }`, read by the fetch path in
+    /// `emitter`), which the emitter serves from the shader's own instructions
+    /// -- never from a vertex `Input` location. Nothing here reads
+    /// `Interface::attribute`, and the host pipeline carries no
+    /// `VkVertexInputAttributeDescription` at all (`victory-vulkan`
+    /// `Pipeline::graphics` passes a bare default), so a location declared
+    /// here is one nothing fills: Vulkan refuses the mismatch with
+    /// `VUID-VkGraphicsPipelineCreateInfo-Input-07904`. Declaring none is the
+    /// honest interface.
+    fn declare_vertex_inputs(&mut self, module: &mut Module, _io: &Io) {
         let index = module.builtin(BuiltIn::VertexIndex, module.u32_ty);
         self.builtins.insert(
             BuiltIn::VertexIndex,
@@ -193,30 +201,6 @@ impl Interface {
                 components: 1,
             },
         );
-        let mut seen: Vec<(u8, u8)> = Vec::new();
-        for (_, input) in &io.inputs {
-            let victory_shader::io::Input::Attribute { row, channel } = input else {
-                continue;
-            };
-            let key = (*row, *channel);
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            let location = self.next;
-            self.next += 1;
-            let v4 = module.vec(module.f32_ty, 4);
-            let variable = module.input_at(location, v4);
-            self.attributes.insert(
-                key,
-                Row {
-                    location: Some(location),
-                    builtin: None,
-                    variable,
-                    components: 4,
-                },
-            );
-        }
     }
 
     /// Outputs: the position, the depth, colour targets and parameters.
@@ -281,11 +265,6 @@ impl Interface {
     /// The row an export of `target` writes.
     pub fn output(&self, target: &Target) -> Option<&Row> {
         self.outputs.get(&key_of(target)?)
-    }
-
-    /// The input a vertex attribute is fetched into.
-    pub fn attribute(&self, row: u8, channel: u8) -> Option<&Row> {
-        self.attributes.get(&(row, channel))
     }
 
     /// The interpolated input of a pixel shader.

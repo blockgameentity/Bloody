@@ -761,7 +761,7 @@ fn submit_to_vulkan(lists: &[This]) {
     let streams: Vec<victory_vulkan::stream::Stream> =
         match crate::pipeline::vulkan::current_bind() {
             None => streams,
-            Some(bind) => streams
+            Some((bind, shaders)) => streams
                 .into_iter()
                 .map(|stream| {
                     let mut stream = stream;
@@ -776,7 +776,16 @@ fn submit_to_vulkan(lists: &[This]) {
                         for command in stream.commands() {
                             with.push(command.clone());
                             if command.name() == "begin_target" || command.name() == "begin_rendering" {
-                                with.push(bind.clone());
+                                // The pipeline is fixed to the attachment
+                                // formats of the pass it was made for, so the
+                                // bind this list needs is the one for *this*
+                                // pass -- the remembered command is right only
+                                // when the formats agree
+                                // (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`).
+                                with.push(
+                                    crate::pipeline::vulkan::bind_in(&shaders, command)
+                                        .unwrap_or_else(|| bind.clone()),
+                                );
                                 // And the descriptor sets that bind belongs with:
                                 // a pipeline without them is `-08600` here as
                                 // much as in the list that recorded the bind.

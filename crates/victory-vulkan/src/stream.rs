@@ -106,6 +106,21 @@ pub enum Command {
         /// Where in that buffer each set starts.
         offsets: Vec<u64>,
     },
+    /// Binds descriptor sets, starting at `first_set`.
+    ///
+    /// The set a pipeline's shaders read, which `vkCmdBindPipeline` does not
+    /// bind: a draw with a pipeline bound and no set is
+    /// `VUID-vkCmdDraw-None-08600`, refused before the driver runs it.
+    BindDescriptorSets {
+        /// Graphics or compute.
+        point: vk::PipelineBindPoint,
+        /// The layout the sets belong to.
+        layout: vk::PipelineLayout,
+        /// The set index the first of them is.
+        first_set: u32,
+        /// The sets, in set order from `first_set`.
+        sets: Vec<vk::DescriptorSet>,
+    },
     /// Sets viewports, from index 0.
     SetViewport(Vec<vk::Viewport>),
     /// Sets scissor rectangles, from index 0.
@@ -349,6 +364,11 @@ pub mod handles {
     pub use ash::vk::ImageLayout;
     pub use ash::vk::ImageView;
 
+    /// The graphics bind point, for a caller that has no `ash` to name it.
+    pub fn graphics() -> ash::vk::PipelineBindPoint {
+        ash::vk::PipelineBindPoint::GRAPHICS
+    }
+
     /// The layout a rendering pass leaves its attachment in.
     pub fn color_attachment() -> ImageLayout {
         ImageLayout::COLOR_ATTACHMENT_OPTIMAL
@@ -517,6 +537,10 @@ impl Stream {
         // belongs to opens. The recorded stream is untouched: `commands()`
         // still says what the title did, and this is only how it is replayed.
         let mut held: Option<&Command> = None;
+        // The descriptor bind of the pipeline above, held with it: a pipeline
+        // bound and no set is `vkCmdDraw-None-08600`, so re-issuing one without
+        // the other only moves the problem.
+        let mut held_sets: Option<&Command> = None;
         for command in &self.commands {
             let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
             command.record(commands)?;
@@ -524,19 +548,34 @@ impl Stream {
                 if let Some(bind) = held.take() {
                     bind.record(commands)?;
                 }
-            }
-            if let Command::BindPipeline {
-                point: vk::PipelineBindPoint::GRAPHICS,
-                ..
-            } = command
-            {
-                // If the pass was already open the bind above took effect and
-                // there is nothing to hold; outside one it did not.
-                if commands.pass_is_open() {
-                    commands.bind_graphics(true);
-                } else {
-                    held = Some(command);
+                if let Some(sets) = held_sets.take() {
+                    sets.record(commands)?;
                 }
+            }
+            match command {
+                Command::BindPipeline {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
+                } => {
+                    // If the pass was already open the bind above took effect
+                    // and there is nothing to hold; outside one it did not.
+                    if commands.pass_is_open() {
+                        commands.bind_graphics(true);
+                    } else {
+                        held = Some(command);
+                    }
+                }
+                // A set belongs to the pipeline bound before it, so it is held
+                // exactly when that bind was.
+                Command::BindDescriptorSets {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
+                } => {
+                    if held.is_some() && !commands.pass_is_open() {
+                        held_sets = Some(command);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -624,6 +663,12 @@ impl Command {
             } => {
                 commands.set_descriptor_offsets(*point, *layout, *first_set, slots, offsets)?;
             }
+            Command::BindDescriptorSets {
+                point,
+                layout,
+                first_set,
+                sets,
+            } => commands.bind_descriptor_sets(*point, *layout, *first_set, sets),
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
             Command::BindVertexBuffers { first, buffers } => {
@@ -786,6 +831,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::BindPipeline { .. } => "bind_pipeline",
         Command::PushConstants { .. } => "push_constants",
         Command::SetDescriptorOffsets { .. } => "set_descriptor_offsets",
+        Command::BindDescriptorSets { .. } => "bind_descriptor_sets",
         Command::SetViewport(_) => "set_viewport",
         Command::SetScissor(_) => "set_scissor",
         Command::BindVertexBuffers { .. } => "bind_vertex_buffers",
@@ -935,6 +981,7 @@ mod tests {
             "bind_pipeline",
             "push_constants",
             "set_descriptor_offsets",
+            "bind_descriptor_sets",
             "set_viewport",
             "set_scissor",
             "bind_vertex_buffers",

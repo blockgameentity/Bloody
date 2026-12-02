@@ -1411,7 +1411,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         let command = crate::pipeline::vulkan::bind_command(&crate::pipeline::shaders_of(pipeline));
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.
-            crate::pipeline::vulkan::remember_bind(command.clone());
+            crate::pipeline::vulkan::remember_bind(&crate::pipeline::shaders_of(pipeline), command.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
