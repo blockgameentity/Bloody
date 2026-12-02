@@ -218,7 +218,7 @@ mod tests {
     /// has none to state.
     #[test]
     fn the_byte_count_follows_the_description() {
-        let texture = crate::translate::Content::texture(61, 8, 8);
+        let texture = crate::translate::Content::texture(28, 8, 8);
         assert_eq!(texture.image_bytes(), Some(8 * 8 * 4));
         assert_eq!(crate::translate::Content::texture(71, 8, 8).image_bytes(), None);
     }

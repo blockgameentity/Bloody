@@ -119,9 +119,29 @@ fn clamp_mips(mips: u32, extent: u32) -> u32 {
     mips.clamp(1, levels)
 }
 
-/// Whether `format` supports Vulkan 1.4 `HOST_TRANSFER` on optimal-tiling
-/// images on this adapter.
-fn supports_host_transfer(device: &Device, format: vk::Format) -> bool {
+/// `usage` without the attachment and storage bits `features` does not
+/// carry: a title texture is asked for as a possible target and a compute
+/// output, and a block-compressed, 5:6:5, 4:4:4:4 or `A8_UNORM` texture is
+/// neither on most adapters -- `vkCreateImage` refuses the image outright
+/// (`VUID-VkImageCreateInfo-usage-00964`-family) rather than dropping the bit.
+fn supported_usage(usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags2) -> vk::ImageUsageFlags {
+    use vk::{FormatFeatureFlags2 as F, ImageUsageFlags as U};
+    let mut usage = usage;
+    for (bit, needs) in [
+        (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
+        (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
+        (U::STORAGE, F::STORAGE_IMAGE),
+    ] {
+        if !features.contains(needs) {
+            usage &= !bit;
+        }
+    }
+    usage
+}
+
+/// The optimal-tiling features of `format` on this adapter
+/// (`VkFormatProperties3`, core since 1.3).
+fn optimal_features(device: &Device, format: vk::Format) -> vk::FormatFeatureFlags2 {
     let mut props3 = vk::FormatProperties3::default();
     let mut props2 = vk::FormatProperties2::default();
     props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
@@ -132,9 +152,7 @@ fn supports_host_transfer(device: &Device, format: vk::Format) -> bool {
             .instance()
             .get_physical_device_format_properties2(device.physical(), format, &mut props2);
     }
-    props3
-        .optimal_tiling_features
-        .contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER)
+    props3.optimal_tiling_features
 }
 
 /// What a sampled texture is used for, and what an upload needs.
@@ -159,9 +177,13 @@ impl Image {
     /// the authority on which index has them.
     pub fn new(device: &Device, mut description: Description) -> Result<Image, String> {
         description.validate()?;
-        if device.extensions.host_image_copy && supports_host_transfer(device, description.format) {
+        let features = optimal_features(device, description.format);
+        if device.extensions.host_image_copy
+            && features.contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER)
+        {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
+        description.usage = supported_usage(description.usage, features);
         let info = description.create_info();
         // SAFETY: the create info borrows nothing that does not outlive the
         // call, and the device is live.

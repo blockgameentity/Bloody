@@ -8,13 +8,11 @@
 //! not a call into a graphics library. The mapping below is the whole
 //! interface; nothing here names a host API's types.
 //!
-//! The numbering rule of the table is positional: `u32`/`f32` channel pairs
-//! sit at 2–14 (the width grows as the number does), the packed 10:10:10:2
-//! and 16-bit halves interleave through 24–28, the depth formats occupy
-//! 40–55 gate on the 0x40 boundary, and the block-compressed and
-//! `B8G8R8A8` families start at 71. Enumeration values with no Vulkan
-//! equivalent this backend can use — or that it does not need yet — answer
-//! `None` rather than being guessed at.
+//! The numbering is DXGI's, entry for entry: the Windows path hands the
+//! same numbers to D3D12 unchanged. An earlier table here was positional
+//! guesswork (28 as `R32G32B32A32_SFLOAT`, 61 as `R8G8B8A8_UNORM`), which made
+//! the title's 4K `R8G8B8A8` targets four times too wide. Values with no
+//! Vulkan form this backend uses answer `None` rather than a guess.
 
 use ash::vk;
 
@@ -26,45 +24,86 @@ use ash::vk;
 /// Vulkan equivalent at all), or it is simply one not listed here yet.
 pub fn from_console(value: u32) -> Option<vk::Format> {
     use vk::Format as F;
+    // DXGI's own numbering, entry for entry: the Windows path hands these
+    // numbers to D3D12 unchanged (`host::swap_format` reads 27..=32 as
+    // `R8G8B8A8`). A `_TYPELESS` entry is the typed view a title nearly always
+    // makes of it; the typeless depth families (19, 44) are depth targets.
     let format = match value {
-        // Typed, uncompressed channels.
-        2 => F::R32G32B32_SFLOAT,
-        6 => F::R32G32_SFLOAT,
-        10 => F::R16G16B16A16_SFLOAT,
+        1 | 2 => F::R32G32B32A32_SFLOAT,
+        3 => F::R32G32B32A32_UINT,
+        4 => F::R32G32B32A32_SINT,
+        5 | 6 => F::R32G32B32_SFLOAT,
+        7 => F::R32G32B32_UINT,
+        8 => F::R32G32B32_SINT,
+        9 | 10 => F::R16G16B16A16_SFLOAT,
         11 => F::R16G16B16A16_UNORM,
-        13 => F::R32_SFLOAT,
-        16 => F::R16G16_SFLOAT,
-        18 => F::R16G16_UNORM,
-        26 => F::A2B10G10R10_UNORM_PACK32,
-        28 => F::R32G32B32A32_SFLOAT,
-        41 => F::R8G8_UNORM,
-        49 => F::R8_UNORM,
-        54 => F::R16_SFLOAT,
-        56 => F::R16_UNORM,
-        61 => F::R8G8B8A8_UNORM,
-        62 => F::R8G8B8A8_SRGB,
-        72 => F::B8G8R8A8_UNORM,
-        87 => F::B8G8R8A8_UNORM,
-        88 => F::B8G8R8A8_SRGB,
-        91 => F::B8G8R8A8_SRGB,
-        111 => F::R16G16B16A16_SNORM,
-        115 => F::R32_UINT,
-        // Depth, and the combined depth-stencil layouts. A title's depth
-        // target is 19 (`D32_FLOAT_S8X24_UINT`, the console's own depth
-        // format) as often as it is 40, and a run asked for it first.
-        19 => F::D32_SFLOAT_S8_UINT,
+        12 => F::R16G16B16A16_UINT,
+        13 => F::R16G16B16A16_SNORM,
+        14 => F::R16G16B16A16_SINT,
+        15 | 16 => F::R32G32_SFLOAT,
+        17 => F::R32G32_UINT,
+        18 => F::R32G32_SINT,
+        19 | 20 => F::D32_SFLOAT_S8_UINT,
+        23 | 24 => F::A2B10G10R10_UNORM_PACK32,
+        25 => F::A2B10G10R10_UINT_PACK32,
+        26 => F::B10G11R11_UFLOAT_PACK32,
+        27 | 28 => F::R8G8B8A8_UNORM,
+        29 => F::R8G8B8A8_SRGB,
+        30 => F::R8G8B8A8_UINT,
+        31 => F::R8G8B8A8_SNORM,
+        32 => F::R8G8B8A8_SINT,
+        33 | 34 => F::R16G16_SFLOAT,
+        35 => F::R16G16_UNORM,
+        36 => F::R16G16_UINT,
+        37 => F::R16G16_SNORM,
+        38 => F::R16G16_SINT,
         40 => F::D32_SFLOAT,
-        45 => F::D24_UNORM_S8_UINT,
+        41 => F::R32_SFLOAT,
+        42 => F::R32_UINT,
+        43 => F::R32_SINT,
+        44 | 45 => F::D24_UNORM_S8_UINT,
+        48 | 49 => F::R8G8_UNORM,
+        50 => F::R8G8_UINT,
+        51 => F::R8G8_SNORM,
+        52 => F::R8G8_SINT,
+        54 => F::R16_SFLOAT,
         55 => F::D16_UNORM,
-        // Block-compressed colour.
-        71 => F::BC1_RGBA_UNORM_BLOCK,
-        75 => F::BC2_UNORM_BLOCK,
-        78 => F::BC3_UNORM_BLOCK,
-        80 => F::BC4_UNORM_BLOCK,
-        83 => F::BC5_UNORM_BLOCK,
-        95 => F::BC6H_UFLOAT_BLOCK,
-        98 => F::BC7_UNORM_BLOCK,
-        // 0 is UNKNOWN, and 24 is the XR-bias layout Vulkan cannot express.
+        56 => F::R16_UNORM,
+        57 => F::R16_UINT,
+        58 => F::R16_SNORM,
+        59 => F::R16_SINT,
+        60 | 61 => F::R8_UNORM,
+        62 => F::R8_UINT,
+        63 => F::R8_SNORM,
+        64 => F::R8_SINT,
+        // Vulkan 1.4 (`maintenance5`): an alpha-only format of its own, so a
+        // font atlas samples as `(0, 0, 0, a)` with no swizzle to get wrong.
+        65 => F::A8_UNORM,
+        67 => F::E5B9G9R9_UFLOAT_PACK32,
+        70 | 71 => F::BC1_RGBA_UNORM_BLOCK,
+        72 => F::BC1_RGBA_SRGB_BLOCK,
+        73 | 74 => F::BC2_UNORM_BLOCK,
+        75 => F::BC2_SRGB_BLOCK,
+        76 | 77 => F::BC3_UNORM_BLOCK,
+        78 => F::BC3_SRGB_BLOCK,
+        79 | 80 => F::BC4_UNORM_BLOCK,
+        81 => F::BC4_SNORM_BLOCK,
+        82 | 83 => F::BC5_UNORM_BLOCK,
+        84 => F::BC5_SNORM_BLOCK,
+        // DXGI names its packed 16-bit layouts from the low bit up and Vulkan
+        // from the high bit down: the same bits, the names reversed.
+        85 => F::R5G6B5_UNORM_PACK16,
+        86 => F::A1R5G5B5_UNORM_PACK16,
+        87 | 88 | 90 | 92 => F::B8G8R8A8_UNORM,
+        91 | 93 => F::B8G8R8A8_SRGB,
+        94 | 95 => F::BC6H_UFLOAT_BLOCK,
+        96 => F::BC6H_SFLOAT_BLOCK,
+        97 | 98 => F::BC7_UNORM_BLOCK,
+        99 => F::BC7_SRGB_BLOCK,
+        115 => F::A4R4G4B4_UNORM_PACK16,
+        // 0 is UNKNOWN; 89 is the XR-bias layout Vulkan cannot express; the
+        // rest (video, palettized, the typeless 32-bit depth views) are not
+        // ones this backend makes an image of.
         _ => return None,
     };
     Some(format)
@@ -77,39 +116,13 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
 /// upload that copies the wrong bytes, and a block-compressed format's size is
 /// a property of its blocks rather than of its texels.
 pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
-    use vk::Format as F;
-    let per_texel: u64 = match format {
-        // Four bytes a texel: four channels of one byte, two of two, one of
-        // four, or the packed ten-bit layout, whose texel is one 32-bit word.
-        F::R32G32B32A32_SFLOAT
-        | F::R32_UINT
-        | F::R32G32_SFLOAT
-        | F::R32_SFLOAT
-        | F::R16G16B16A16_UNORM
-        | F::R16G16B16A16_SNORM
-        | F::R16G16B16A16_SFLOAT
-        | F::R16G16_SFLOAT
-        | F::R16G16_UNORM
-        | F::A2B10G10R10_UNORM_PACK32
-        | F::R8G8B8A8_UNORM
-        | F::R8G8B8A8_SRGB
-        | F::B8G8R8A8_UNORM
-        | F::B8G8R8A8_SRGB
-        | F::D32_SFLOAT
-        | F::D24_UNORM_S8_UINT => 4,
-        // Two bytes a texel.
-        F::R8G8_UNORM | F::R16_UNORM | F::R16_SFLOAT | F::D16_UNORM => 2,
-        // Eight: four of depth and four of stencil, one image of two aspects.
-        F::D32_SFLOAT_S8_UINT => 8,
-        // One byte a texel.
-        F::R8_UNORM => 1,
-        // A block-compressed layout's size is a property of its blocks, and
-        // a guess here is an upload of the wrong bytes.
-        _ => return None,
-    };
-    u64::from(width)
-        .checked_mul(u64::from(height))?
-        .checked_mul(per_texel)
+    // One table, `crate::footprint::block_size`: this was a second copy that
+    // counted `R32G32B32A32_SFLOAT` and `R16G16B16A16_*` at four bytes a texel.
+    let (block_x, block_y, _) = crate::footprint::block_size(format)?;
+    if (block_x, block_y) != (1, 1) {
+        return None;
+    }
+    crate::upload::byte_size(format, width, height)
 }
 
 /// Which aspect of an image in `format` a view and a copy address.
@@ -136,57 +149,83 @@ mod tests {
     #[test]
     fn unknown_and_unusable_values_are_none() {
         assert_eq!(from_console(0), None, "UNKNOWN");
-        assert_eq!(from_console(24), None, "XR-bias 10:10:10:2 has no Vulkan form");
-        assert_eq!(from_console(1), None, "R32G32B32A32_UINT is not needed");
+        assert_eq!(from_console(89), None, "XR-bias 10:10:10:2 has no Vulkan form");
+        assert_eq!(from_console(39), None, "R32_TYPELESS: depth or colour, not guessed");
         assert_eq!(from_console(u32::MAX), None);
     }
 
+    /// DXGI's numbers, from `dxgiformat.h`: the table is checked against the
+    /// header's values rather than against itself.
     #[test]
-    fn the_console_numbering_maps_to_the_expected_vulkan_formats() {
+    fn the_console_numbering_is_dxgi() {
         let cases = [
-            (28, vk::Format::R32G32B32A32_SFLOAT),
-            (2, vk::Format::R32G32B32_SFLOAT),
-            (6, vk::Format::R32G32_SFLOAT),
+            (2, vk::Format::R32G32B32A32_SFLOAT),
+            (6, vk::Format::R32G32B32_SFLOAT),
             (10, vk::Format::R16G16B16A16_SFLOAT),
             (11, vk::Format::R16G16B16A16_UNORM),
-            (13, vk::Format::R32_SFLOAT),
-            (16, vk::Format::R16G16_SFLOAT),
-            (18, vk::Format::R16G16_UNORM),
-            (26, vk::Format::A2B10G10R10_UNORM_PACK32),
-            (41, vk::Format::R8G8_UNORM),
-            (49, vk::Format::R8_UNORM),
-            (54, vk::Format::R16_SFLOAT),
-            (56, vk::Format::R16_UNORM),
-            (61, vk::Format::R8G8B8A8_UNORM),
-            (62, vk::Format::R8G8B8A8_SRGB),
-            (72, vk::Format::B8G8R8A8_UNORM),
-            (87, vk::Format::B8G8R8A8_UNORM),
-            (88, vk::Format::B8G8R8A8_SRGB),
-            (91, vk::Format::B8G8R8A8_SRGB),
-            (111, vk::Format::R16G16B16A16_SNORM),
-            (115, vk::Format::R32_UINT),
+            (13, vk::Format::R16G16B16A16_SNORM),
+            (16, vk::Format::R32G32_SFLOAT),
             (19, vk::Format::D32_SFLOAT_S8_UINT),
+            (24, vk::Format::A2B10G10R10_UNORM_PACK32),
+            (26, vk::Format::B10G11R11_UFLOAT_PACK32),
+            (28, vk::Format::R8G8B8A8_UNORM),
+            (29, vk::Format::R8G8B8A8_SRGB),
+            (34, vk::Format::R16G16_SFLOAT),
+            (35, vk::Format::R16G16_UNORM),
             (40, vk::Format::D32_SFLOAT),
+            (41, vk::Format::R32_SFLOAT),
+            (42, vk::Format::R32_UINT),
             (45, vk::Format::D24_UNORM_S8_UINT),
+            (49, vk::Format::R8G8_UNORM),
+            (54, vk::Format::R16_SFLOAT),
             (55, vk::Format::D16_UNORM),
+            (56, vk::Format::R16_UNORM),
+            (61, vk::Format::R8_UNORM),
+            (65, vk::Format::A8_UNORM),
             (71, vk::Format::BC1_RGBA_UNORM_BLOCK),
-            (75, vk::Format::BC2_UNORM_BLOCK),
-            (78, vk::Format::BC3_UNORM_BLOCK),
+            (72, vk::Format::BC1_RGBA_SRGB_BLOCK),
+            (74, vk::Format::BC2_UNORM_BLOCK),
+            (77, vk::Format::BC3_UNORM_BLOCK),
             (80, vk::Format::BC4_UNORM_BLOCK),
             (83, vk::Format::BC5_UNORM_BLOCK),
+            (85, vk::Format::R5G6B5_UNORM_PACK16),
+            (86, vk::Format::A1R5G5B5_UNORM_PACK16),
+            (87, vk::Format::B8G8R8A8_UNORM),
+            (91, vk::Format::B8G8R8A8_SRGB),
             (95, vk::Format::BC6H_UFLOAT_BLOCK),
             (98, vk::Format::BC7_UNORM_BLOCK),
+            (99, vk::Format::BC7_SRGB_BLOCK),
+            (115, vk::Format::A4R4G4B4_UNORM_PACK16),
         ];
         for (value, want) in cases {
             assert_eq!(from_console(value), Some(want), "format {value}");
         }
     }
 
+    /// Every uncompressed format the table answers has a texel size, so an
+    /// upload of it copies the right number of bytes.
     #[test]
-    fn every_listed_value_is_distinct_and_known() {
-        let values: Vec<u32> = (0..=200).filter(|v| from_console(*v).is_some()).collect();
-        assert_eq!(values.len(), 32, "one mapping per listed value: {values:?}");
-        for value in values {
+    fn every_uncompressed_format_has_its_true_size() {
+        for value in 0..=200 {
+            let Some(format) = from_console(value) else { continue };
+            if aspect(format) != vk::ImageAspectFlags::COLOR {
+                continue;
+            }
+            let compressed = crate::footprint::block_size(format).is_some_and(|b| b.0 != 1);
+            assert!(
+                compressed || byte_size(format, 1, 1).is_some(),
+                "format {value} ({format:?}) has no size"
+            );
+        }
+        assert_eq!(byte_size(vk::Format::R32G32B32A32_SFLOAT, 1, 1), Some(16));
+        assert_eq!(byte_size(vk::Format::R16G16B16A16_SFLOAT, 1, 1), Some(8));
+        assert_eq!(byte_size(vk::Format::R32G32B32_SFLOAT, 1, 1), Some(12));
+        assert_eq!(byte_size(vk::Format::BC1_RGBA_UNORM_BLOCK, 4, 4), None);
+    }
+
+    #[test]
+    fn every_listed_value_is_known() {
+        for value in (0..=200).filter(|v| from_console(*v).is_some()) {
             assert_ne!(from_console(value), Some(vk::Format::UNDEFINED));
         }
     }

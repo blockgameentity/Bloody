@@ -116,18 +116,58 @@ pub fn block_size(format: vk::Format) -> Option<(u32, u32, u64)> {
         | vk::Format::BC6H_SFLOAT_BLOCK
         | vk::Format::BC7_UNORM_BLOCK
         | vk::Format::BC7_SRGB_BLOCK => (4, 4, 16),
-        vk::Format::R8_UNORM | vk::Format::R8_SRGB => (1, 1, 1),
-        vk::Format::R8G8_UNORM | vk::Format::R8G8_SRGB => (1, 1, 2),
+        vk::Format::R8_UNORM
+        | vk::Format::R8_SRGB
+        | vk::Format::R8_UINT
+        | vk::Format::R8_SNORM
+        | vk::Format::R8_SINT
+        | vk::Format::A8_UNORM => (1, 1, 1),
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SRGB
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_SINT
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_SINT
+        | vk::Format::R5G6B5_UNORM_PACK16
+        | vk::Format::A1R5G5B5_UNORM_PACK16
+        | vk::Format::A4R4G4B4_UNORM_PACK16 => (1, 1, 2),
         vk::Format::R8G8B8A8_UNORM
         | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_SINT
         | vk::Format::B8G8R8A8_UNORM
         | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_SINT
         | vk::Format::R32_SFLOAT
-        | vk::Format::A2B10G10R10_UNORM_PACK32 => (1, 1, 4),
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2B10G10R10_UINT_PACK32
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => (1, 1, 4),
         vk::Format::R16G16B16A16_SFLOAT
         | vk::Format::R16G16B16A16_UNORM
-        | vk::Format::R32G32_SFLOAT => (1, 1, 8),
-        vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_UINT => (1, 1, 16),
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT => (1, 1, 8),
+        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => {
+            (1, 1, 12)
+        }
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => (1, 1, 16),
         vk::Format::D16_UNORM => (1, 1, 2),
         vk::Format::D32_SFLOAT => (1, 1, 4),
         _ => return None,

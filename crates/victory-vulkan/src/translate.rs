@@ -329,7 +329,7 @@ mod tests {
     /// includes the transfer destination an upload needs.
     #[test]
     fn a_plain_texture_translates() {
-        let image = Content::texture(61, 256, 128).image().expect("rgba8 256x128");
+        let image = Content::texture(28, 256, 128).image().expect("rgba8 256x128");
         assert_eq!(image.format, vk::Format::R8G8B8A8_UNORM);
         assert_eq!((image.width, image.height), (256, 128));
         assert_eq!((image.mips, image.layers), (1, 1));
@@ -352,7 +352,7 @@ mod tests {
     /// field means one rather than zero.
     #[test]
     fn mips_and_layers_are_kept_and_zero_means_one() {
-        let mut content = Content::texture(61, 512, 512);
+        let mut content = Content::texture(28, 512, 512);
         content.mips = 10;
         content.depth_or_array_size = 6;
         let image = content.image().expect("a cubemap");
@@ -379,22 +379,22 @@ mod tests {
     }
 
     /// Every refusal names the number it refused, because a bug report that
-    /// says "format 24" is the whole point.
+    /// says "format 89" is the whole point.
     #[test]
     fn an_untranslatable_resource_names_its_number() {
-        let unknown_format = Content::texture(24, 64, 64).image().expect_err("XR bias");
-        assert!(unknown_format.contains("24"), "{unknown_format}");
+        let unknown_format = Content::texture(89, 64, 64).image().expect_err("XR bias");
+        assert!(unknown_format.contains("89"), "{unknown_format}");
 
-        let mut sampled = Content::texture(61, 64, 64);
+        let mut sampled = Content::texture(28, 64, 64);
         sampled.samples = 4;
         let multisampled = sampled.image().expect_err("4 samples");
         assert!(multisampled.contains('4'), "{multisampled}");
 
-        let mut three = Content::texture(61, 64, 64);
+        let mut three = Content::texture(28, 64, 64);
         three.dimension = 4;
         assert!(three.image().is_err(), "a 3D texture is not a 2D one");
 
-        let empty = Content::texture(61, 0, 64).image().expect_err("no texels");
+        let empty = Content::texture(28, 0, 64).image().expect_err("no texels");
         assert!(empty.contains('0'), "{empty}");
     }
 
@@ -404,13 +404,13 @@ mod tests {
     fn the_texel_bytes_follow_the_mips_and_layers() {
         // RGBA8 is four bytes a texel, so 4x4 is 64 bytes, 2x2 is 16 and 1x1
         // is 4: three levels are 84 bytes a layer, and two layers 168.
-        let mut content = Content::texture(61, 4, 4);
+        let mut content = Content::texture(28, 4, 4);
         content.mips = 3;
         content.depth_or_array_size = 2;
         assert_eq!(content.image_bytes(), Some((64 + 16 + 4) * 2));
 
         // One level of two layers is just the texels twice.
-        let mut flat = Content::texture(61, 4, 4);
+        let mut flat = Content::texture(28, 4, 4);
         flat.depth_or_array_size = 2;
         assert_eq!(flat.image_bytes(), Some(64 * 2));
 

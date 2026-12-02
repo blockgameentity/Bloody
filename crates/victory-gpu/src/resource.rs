@@ -171,7 +171,7 @@ mod translation_tests {
             height: 256,
             depth_or_array_size: 1,
             mip_levels: 1,
-            format: 61,
+            format: 28,
             sample_count: 1,
             sample_quality: 0,
             layout: 0,
@@ -181,7 +181,7 @@ mod translation_tests {
         assert_eq!(image.width, 256);
         assert_eq!(
             image.format,
-            victory_vulkan::format::from_console(61).expect("the table has rgba8")
+            victory_vulkan::format::from_console(28).expect("DXGI 28 is R8G8B8A8_UNORM")
         );
     }
 
