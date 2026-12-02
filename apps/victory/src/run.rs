@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "boot_patch_run.rs"]
+mod boot_patch_run;
 
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -367,6 +369,7 @@ pub fn run(
     // of work.
     #[cfg(windows)]
     if execute {
+        boot_patch_run::apply_boot_patches(image.base(), image.info().size_of_image as usize);
         apply_frame_rate(image.base(), image.info().size_of_image as usize);
     }
     if !execute {
@@ -948,10 +951,13 @@ pub fn run(
             hex_str(new)
         );
     }
-    victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
+    // Code patches before the probes: a write leaves its page R+X, and a
+    // probe needs its page writable to re-arm.
     if execute {
+        boot_patch_run::apply_boot_patches(image.base(), image.info().size_of_image as usize);
         apply_frame_rate(image.base(), image.info().size_of_image as usize);
     }
+    victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
     drop(mapped);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);

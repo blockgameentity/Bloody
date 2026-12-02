@@ -19,6 +19,8 @@
 //! Neither is a dependency of this crate, so this compiles and tests on any
 //! host.
 
+pub mod boot_patches;
+mod code;
 pub mod crash_log;
 pub mod exports;
 pub mod frame_rate;

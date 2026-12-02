@@ -201,58 +201,20 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
             let code = replacement(site.kind, rate);
             let len = code.len();
             let done = (|| {
-                if site.len < len || site.at.checked_add(site.len).is_none_or(|end| end > size) {
+                if site.len < len {
                     return Patched::Failed("outside the image");
                 }
-                let at = base + site.at;
-                // SAFETY: inside the mapped image (checked above).
-                let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.len) };
-                if victory_core::hash::hash(there).to_hex().as_str() != site.hash {
-                    return Patched::Differs;
+                // SAFETY: the caller's image, mapped for `size` bytes.
+                match unsafe { crate::code::matches(base, size, site.at, site.len, site.hash) } {
+                    Ok(()) => {}
+                    Err(crate::code::Mismatch::Outside) => return Patched::Failed("outside the image"),
+                    Err(crate::code::Mismatch::Differs(_)) => return Patched::Differs,
                 }
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-                    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-                    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-                    let mut old = 0;
-                    // SAFETY: the load's bytes, made writable for this and put
-                    // back; nothing runs them yet.
-                    unsafe {
-                        if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                            return Patched::Failed("Windows would not make it writable");
-                        }
-                        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                        VirtualProtect(at as *const _, len, old, &mut old);
-                        FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
-                    }
+                // SAFETY: inside the image (checked above); nothing runs it yet.
+                match unsafe { crate::code::write(base + site.at, &code) } {
+                    Ok(()) => Patched::Done,
+                    Err(why) => Patched::Failed(why),
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let page_size = 4096usize;
-                    let page = at & !(page_size - 1);
-                    let end = (at + len).next_multiple_of(page_size);
-                    let span = end - page;
-                    // SAFETY: the load's bytes, made writable for this and put
-                    // back; nothing runs them yet.
-                    unsafe {
-                        if libc::mprotect(
-                            page as *mut libc::c_void,
-                            span,
-                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                        ) != 0
-                        {
-                            return Patched::Failed("mprotect would not make it writable");
-                        }
-                        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                        libc::mprotect(
-                            page as *mut libc::c_void,
-                            span,
-                            libc::PROT_READ | libc::PROT_EXEC,
-                        );
-                    }
-                }
-                Patched::Done
             })();
             let offset = format_args!("{:#x}", site.at);
             match done {
