@@ -467,6 +467,9 @@ fn open(
     // `p_next` node, and the backend refuses the device without it: a
     // translated shader cannot be created on one.
     let mut core = vk::PhysicalDeviceFeatures::default();
+    if offered.fragment_stores {
+        core = core.fragment_stores_and_atomics(true);
+    }
     if offered.shader_int64 {
         core = core.shader_int64(true);
     } else {

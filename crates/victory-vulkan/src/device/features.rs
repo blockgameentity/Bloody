@@ -35,6 +35,15 @@ pub(super) struct Offered {
     /// `VUID-VkShaderModuleCreateInfo-pCode-08740`, and the device is lost on
     /// the submission that uses it.
     pub(super) shader_int64: bool,
+    /// `fragmentStoresAndAtomics`: a pixel shader writes a storage buffer or
+    /// image. A console pixel shader does that as a matter of course (the
+    /// title's UAVs are storage buffers here), and without the feature
+    /// `vkCreateGraphicsPipelines` is
+    /// `VUID-RuntimeSpirv-NonWritable-06340` -- "uses descriptor [Set 0,
+    /// Binding 0] (type VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) which is not
+    /// marked with NonWritable". The alternative is to declare every one of
+    /// them `NonWritable`, which is a lie about what the shader does.
+    pub(super) fragment_stores: bool,
 }
 
 pub(super) fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
@@ -67,6 +76,7 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         // The indexing rules the console's heaps need, all of them.
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
+        fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
