@@ -461,9 +461,24 @@ fn open(
             .descriptor_binding_partially_bound(true)
             .descriptor_binding_variable_descriptor_count(true);
     }
+    // `shaderInt64`, for the `u64` parameter block and every
+    // `OpConvertUToPtr` a translated shader makes. A *core* feature, so it
+    // goes in the `VkDeviceCreateInfo::pEnabledFeatures` struct rather than a
+    // `p_next` node, and the backend refuses the device without it: a
+    // translated shader cannot be created on one.
+    let mut core = vk::PhysicalDeviceFeatures::default();
+    if offered.shader_int64 {
+        core = core.shader_int64(true);
+    } else {
+        tracing::warn!(
+            "this adapter has no shaderInt64 with bufferDeviceAddress, so no translated shader \\
+             can run: a console address is a physical pointer, and the parameter block is u64"
+        );
+    }
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
-        .enabled_extension_names(&enabled_ptrs);
+        .enabled_extension_names(&enabled_ptrs)
+        .enabled_features(&core);
     // The `p_next` chain, built from the tail forward: each node's `p_next`
     // is written once, so it is acyclic, and every struct is a local of this
     // function that outlives the `vkCreateDevice` call below.

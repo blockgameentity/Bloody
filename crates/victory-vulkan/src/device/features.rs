@@ -27,6 +27,14 @@ pub(super) struct Offered {
     pub(super) descriptor_indexing: bool,
     /// `timelineSemaphore`: what every fence this backend makes needs.
     pub(super) timeline_semaphore: bool,
+    /// `shaderInt64` and `bufferDeviceAddress`: the two a translated shader
+    /// needs the moment it turns a console address into a physical pointer.
+    /// The emitter's parameter block is `u64[]` and every buffer access is an
+    /// `OpConvertUToPtr` under `PhysicalStorageBuffer64`, so a device without
+    /// `shaderInt64` does not merely draw wrong -- creating the module is
+    /// `VUID-VkShaderModuleCreateInfo-pCode-08740`, and the device is lost on
+    /// the submission that uses it.
+    pub(super) shader_int64: bool,
 }
 
 pub(super) fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
@@ -43,6 +51,10 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
     // SAFETY: a physical device the caller's instance listed, and the query
     // structs are locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    // `shaderInt64` is a *core* feature, not a 1.2 struct's: the query above
+    // never asked for it, so the backend enabled neither it nor the storage
+    // class that needs it.
+    let core = query.features;
     Offered {
         // Dynamic rendering was promoted in 1.3, so the 1.3 struct carries
         // it; a 1.2 adapter reports the same bit through the KHR struct.
@@ -54,6 +66,7 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
             && robust.robust_buffer_access2 == vk::TRUE,
         // The indexing rules the console's heaps need, all of them.
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
+        shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
             && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
             && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE

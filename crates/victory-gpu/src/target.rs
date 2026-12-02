@@ -157,15 +157,22 @@ pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, 
     // and a barrier that claims the wrong source layout is undefined
     // behaviour, not an error -- the device is simply lost, which is what the
     // first screenshot attempt did.
-    // The whole read (a pool, a command buffer, a host-visible heap) is a
-    // second device's worth of state, and there is one device here: it is
-    // taken from the target's own image rather than made again.
+    // Everything the title has submitted runs first. The readback submits on
+    // the same queue, so its own fence orders it after that queue's earlier
+    // work -- but not after a submission the recorder has not made yet, and
+    // not after a compute or copy stream whose result a later pass would have
+    // shown. A screenshot is a diagnostic on a stall-free path, and idle is
+    // the honest way to say "the frame is finished".
+    // SAFETY: the device is the recorder's own and nothing here depends on a
+    // submission staying in flight.
+    unsafe { device.device().device_wait_idle() }
+        .map_err(|why| format!("before reading back {key:#x}: {why}"))?;
     let (width, height, rgba) = victory_vulkan::readback::read_image_rgba_in(
         device,
         &target.image,
         ash_layout(),
     )
-    .map_err(|why| format!("read back {:#x}: {why}", key))?;
+    .map_err(|why| format!("read back {key:#x}: {why}"))?;
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
