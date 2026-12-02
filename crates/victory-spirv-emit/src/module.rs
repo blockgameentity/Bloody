@@ -46,6 +46,9 @@ pub struct Variable {
     pub space: StorageClass,
 }
 
+/// The descriptor set sampled images live in: the layout's second set.
+pub const SAMPLED_SET: u32 = 1;
+
 /// A shader module under construction: its declared types, its interface
 /// and the variables the emitter loads and stores.
 pub struct Module {
@@ -77,6 +80,8 @@ pub struct Module {
     /// Whether `GroupNonUniform` has been declared (see
     /// [`Module::require_subgroup`]).
     subgroup: bool,
+    /// The sampled-image array, made once (see [`Module::sampled_images`]).
+    sampled: Option<Variable>,
 }
 
 impl Module {
@@ -143,6 +148,7 @@ impl Module {
             glsl,
             local_size: None,
             subgroup: false,
+            sampled: None,
             interface: Vec::new(),
             void,
         }
@@ -248,6 +254,48 @@ impl Module {
         Variable { id, ty, space }
     }
 
+
+    /// The sampled images a shader can sample: `set = 1`, `binding = 0`, an
+    /// array of `texture2D`.
+    ///
+    /// The console's texture path is not an address. Its descriptor holds a
+    /// view, and `image_sample` reads it through a sampler, so textures get
+    /// their own set rather than being smuggled through the one the buffers
+    /// use.
+    ///
+    /// The dimension and sampled type are fixed here: `texture2D`, float,
+    /// sampled. A shader that samples a cube or an array needs its own image
+    /// type, and a first version that guesses one shape and is wrong about
+    /// another is worse than the refusal it replaces.
+    pub fn sampled_images(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled {
+            return existing;
+        }
+        // Every id is taken before the builder is borrowed mutably: `f32_ty`
+        // is a field of this same module.
+        let f32_ = self.f32_ty;
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: f32_,
+            dim: victory_spirv::enums::Dim::TwoD,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 1,
+            format: 0,
+        });
+        let combined = self.builder.sampled_image_type(image);
+        let array = self.builder.array(combined, count);
+        let space = victory_spirv::enums::StorageClass::UniformConstant;
+        let ptr = self.builder.pointer(space, array);
+        let id = self.builder.variable(ptr, space, None);
+        self.builder
+            .decorate(id, victory_spirv::enums::Decoration::DescriptorSet, &[SAMPLED_SET]);
+        self.builder
+            .decorate(id, victory_spirv::enums::Decoration::Binding, &[0]);
+        let variable = Variable { id, ty: ptr, space };
+        self.sampled = Some(variable);
+        variable
+    }
     /// The parameter block: a storage buffer of dwords, one per root
     /// parameter.
     ///

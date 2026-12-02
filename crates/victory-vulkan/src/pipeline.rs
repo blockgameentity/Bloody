@@ -36,7 +36,21 @@ pub const PARAMETERS_BINDING: u32 = 0;
 /// The name every module `victory-spirv-emit` finishes is given.
 pub const ENTRY_POINT: &std::ffi::CStr = c"main";
 
-/// The bindings a pipeline layout offers: the parameter block.
+/// The descriptor set sampled images live in.
+///
+/// Set 0 is the root-parameter block, which carries *addresses*; a texture is
+/// not an address, so a shader that samples one reads a combined image sampler
+/// from set 1 instead of turning a number into a pointer.
+pub const SAMPLED_SET: u32 = 1;
+
+/// The binding of the sampled-image array within [`SAMPLED_SET`].
+pub const SAMPLED_BINDING: u32 = 0;
+
+/// How many sampled images a set offers: the largest index a shader can name.
+pub const SAMPLED_COUNT: u32 = 256;
+
+/// The bindings a pipeline layout offers: the parameter block, and the
+/// sampled-image array a shader that samples a texture reads.
 ///
 /// A shader with no root parameters declares no block; an unused binding in
 /// a layout is legal, so this is stated once rather than per module.
@@ -46,6 +60,11 @@ pub fn bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
             .binding(PARAMETERS_BINDING)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(SAMPLED_BINDING)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(SAMPLED_COUNT)
             .stage_flags(vk::ShaderStageFlags::ALL),
     ]
 }
@@ -645,7 +664,7 @@ mod tests {
     #[test]
     fn the_layout_offers_the_parameter_block_the_emitter_declares() {
         let bindings = bindings();
-        assert_eq!(bindings.len(), 1, "one binding: the parameter block");
+        assert_eq!(bindings.len(), 2, "the parameter block and the sampled images");
         let binding = &bindings[0];
         assert_eq!(binding.binding, PARAMETERS_BINDING);
         assert_eq!(
@@ -656,6 +675,19 @@ mod tests {
         assert_eq!(binding.descriptor_count, 1);
         assert_eq!(binding.stage_flags, vk::ShaderStageFlags::ALL);
         assert_eq!(PARAMETERS_SET, 0);
+        // A texture is not an address, so it is not in the parameter block:
+        // the second set carries combined image samplers, and its length is
+        // the largest index a shader can name.
+        let sampled = &bindings[1];
+        assert_eq!(sampled.binding, SAMPLED_BINDING);
+        assert_eq!(
+            sampled.descriptor_type,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            "a shader samples through a combined image sampler"
+        );
+        assert_eq!(sampled.descriptor_count, SAMPLED_COUNT);
+        assert_eq!(sampled.stage_flags, vk::ShaderStageFlags::ALL);
+        assert_eq!(SAMPLED_SET, 1);
     }
 
     #[test]
