@@ -163,6 +163,26 @@ impl<'a> Emitter<'a> {
         let storing = name.starts_with("buffer_store_");
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let address = self.address(inst)?;
+        // Whether this access takes its per-lane address, and from which
+        // register: a load with `offen`/`idxen` clear reads one fixed address
+        // for every vertex of a draw, which is a degenerate triangle -- and
+        // that is a frame the clear colour with everything else working.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if at <= 8 {
+                tracing::warn!(
+                    name,
+                    at = format_args!("{:#x}", inst.machine.offset),
+                    offen,
+                    idxen,
+                    addr = ?addr,
+                    constant = format_args!("{constant:#x}"),
+                    "a MUBUF's own address fields"
+                );
+            }
+        }
         let base = self.base_pointer(b, address)?;
         let mut offset = self.byte_offset(b, address)?;
         // A MUBUF's byte offset is the descriptor's *plus* the instruction's
