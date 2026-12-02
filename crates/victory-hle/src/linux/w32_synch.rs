@@ -109,6 +109,10 @@ struct State {
     /// that is never satisfied can name the code that made what it is waiting
     /// for and not just the handle number.
     made_at: usize,
+    /// The title routine that made it, from a stack scan at creation time.
+    /// `made_at` is a return address *into this module* -- `caller()` reads its
+    /// own caller's slot -- so it names `victory+0x...` and never the title.
+    made_in: String,
 }
 
 struct Waitable {
@@ -127,6 +131,7 @@ impl Waitable {
                 owner: 0,
                 recursion: 0,
                 made_at: caller(),
+                made_in: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -143,6 +148,7 @@ impl Waitable {
                 owner: if owned { me } else { 0 },
                 recursion: u32::from(owned),
                 made_at: caller(),
+                made_in: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -158,6 +164,7 @@ impl Waitable {
                 owner: 0,
                 recursion: 0,
                 made_at: caller(),
+                made_in: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -202,12 +209,11 @@ impl Waitable {
             what
         } else {
             // The handle number says nothing about which code made it; the
-            // call that created it does, and that is where the code that
-            // should have set it lives.
-            format!(
-                "{what}, made at {}",
-                victory_loader::linux::seh::locate(state.made_at)
-            )
+            // routine that created it does, and that is where the code that
+            // should have set it lives. `made_in` is the title's frame, from
+            // a stack scan: `made_at` is a return address into *this* module,
+            // so it names `victory+0x...` and never the title.
+            format!("{what}, made in {}", state.made_in)
         }
     }
     /// Takes the object for this thread, as a satisfied wait does.
@@ -242,14 +248,35 @@ fn thread_id() -> u32 {
 }
 
 fn make(object: Waitable) -> usize {
+    // Where the title made it, kept on the object itself.
+    //
+    // The `made at` a blocked wait used to print was `victory+0x...` -- our
+    // own code -- because `caller()` reads *its* caller's return address, and
+    // by then the frame between it and the title is ours. The stack scan names
+    // the title's own routine, which is what the question is about: a wait
+    // that never returns names a subsystem, and the routine that made the
+    // object is the subsystem's name.
+    let made_in = title_frame();
+    let object = match object {
+        Waitable { mut state, changed } => {
+            state.get_mut().made_in = made_in;
+            Waitable { state, changed }
+        }
+    };
     let leaked: &'static Waitable = Box::leak(Box::new(object));
     let mut table = TABLE.lock();
-    if let Some(index) = table.iter().position(Option::is_none) {
-        table[index] = Some(leaked);
-        return FIRST_HANDLE + index * HANDLE_STRIDE;
-    }
-    table.push(Some(leaked));
-    FIRST_HANDLE + (table.len() - 1) * HANDLE_STRIDE
+    let index = match table.iter().position(Option::is_none) {
+        Some(index) => index,
+        None => {
+            table.push(None);
+            table.len() - 1
+        }
+    };
+    table[index] = Some(leaked);
+    let handle = FIRST_HANDLE + index * HANDLE_STRIDE;
+    drop(table);
+
+    handle
 }
 
 fn object(handle: usize) -> Option<&'static Waitable> {
