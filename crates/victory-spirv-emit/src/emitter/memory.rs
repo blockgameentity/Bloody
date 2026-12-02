@@ -398,7 +398,14 @@ impl<'a> Emitter<'a> {
         let member = b.constant_u32(0);
         let array = b.access_chain(array_ty, block, &[member]);
         let at = b.access_chain(ptr_ty, array, &[index]);
-        Ok(b.load(u64_, at))
+        let value = b.load(u64_, at);
+        // In the *shader*, this is the descriptor an `s_buffer_load` reads: a
+        // device address the Vulkan side publishes into the block. A zero here
+        // is a read of nothing, which is a black frame with no validation error
+        // to say so -- so the value is named, and a disassembly of the module
+        // (`spirv-dis` names OpName) can point at it.
+        b.name(value, "root_parameter");
+        Ok(value)
     }
 
     /// The workgroup's shared memory, made once.
