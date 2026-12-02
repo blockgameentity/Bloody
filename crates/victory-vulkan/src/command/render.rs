@@ -183,7 +183,22 @@ impl CommandBuffer<'_> {
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
         index_type: vk::IndexType,
+        size: vk::DeviceSize,
     ) {
+        // Vulkan 1.4 `maintenance5`: the bound range ends where the title's
+        // view does, so an index read past it is out of range (zero under
+        // robustness) instead of whatever the buffer holds next. `0` is "to
+        // the end of the buffer", the old binding.
+        if size > 0 && self.backend_device().extensions.maintenance5 {
+            // SAFETY: as below; `offset + size` lies in the buffer, which the
+            // caller's view states.
+            unsafe {
+                self.device()
+                    .cmd_bind_index_buffer2(self.raw(), buffer, offset, size, index_type)
+            };
+            self.index_buffer.set(true);
+            return;
+        }
         // SAFETY: recording is open, and `buffer` was created with
         // `INDEX_BUFFER` usage (or is `VK_NULL_HANDLE` under Vulkan 1.4
         // `maintenance6`), which is the caller's one obligation.
@@ -204,7 +219,7 @@ impl CommandBuffer<'_> {
             return true;
         }
         if self.backend_device().extensions.maintenance6 {
-            self.bind_index_buffer(vk::Buffer::null(), 0, vk::IndexType::UINT16);
+            self.bind_index_buffer(vk::Buffer::null(), 0, vk::IndexType::UINT16, 0);
             return true;
         }
         false

@@ -228,6 +228,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
                         - crate::resource::imported_base(view.address)
                             .unwrap_or(view.address),
                     index_type,
+                    size: u64::from(view.size),
                 });
         }
         return;
@@ -246,5 +247,6 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             buffer: victory_vulkan::stream::handles::buffer(buffer),
             offset,
             index_type,
+            size: u64::from(view.size),
         });
 }

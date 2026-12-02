@@ -1179,9 +1179,23 @@ impl Pipeline {
         if let Some(ref mut smci) = inline_module {
             stage_info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
         }
-        let info = vk::ComputePipelineCreateInfo::default()
+        let mut info = vk::ComputePipelineCreateInfo::default()
             .stage(stage_info)
             .layout(layout.handle());
+        // Vulkan 1.4 `pipelineRobustness`: a title compute pass is the one
+        // place this backend runs title code that writes through descriptors
+        // with nothing drawn to show it went wrong, so its buffer accesses are
+        // bounds-checked per pipeline (`robustBufferAccess2`, which the
+        // device has when `robustness2` is on) without asking every graphics
+        // pipeline to pay for it.
+        let mut robust = vk::PipelineRobustnessCreateInfo::default()
+            .storage_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
+            .uniform_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
+            .vertex_inputs(vk::PipelineRobustnessBufferBehavior::DEVICE_DEFAULT)
+            .images(vk::PipelineRobustnessImageBehavior::DEVICE_DEFAULT);
+        if device.extensions.pipeline_robustness && device.extensions.robustness2 {
+            info.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
+        }
         // SAFETY: the stage borrows a live module, the layout was made by
         // this device, and no pipeline cache is given.
         let created = unsafe {

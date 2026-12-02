@@ -162,6 +162,8 @@ pub enum Command {
         offset: vk::DeviceSize,
         /// Sixteen or thirty-two bit indices.
         index_type: vk::IndexType,
+        /// How many bytes of indices the view holds; `0` for "to the end".
+        size: vk::DeviceSize,
     },
     /// Draws `vertex_count` vertices `instance_count` times.
     Draw {
@@ -874,7 +876,8 @@ impl Command {
                 buffer,
                 offset,
                 index_type,
-            } => commands.bind_index_buffer(*buffer, *offset, *index_type),
+                size,
+            } => commands.bind_index_buffer(*buffer, *offset, *index_type, *size),
             Command::Draw {
                 vertex_count,
                 instance_count,
