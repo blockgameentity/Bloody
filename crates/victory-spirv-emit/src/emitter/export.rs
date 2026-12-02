@@ -127,6 +127,37 @@ impl<'a> Emitter<'a> {
         // by `VICTORY_FRAGMENT_TEST`, so this one is about the value on the
         // wire between the stages.
         let vertex_test = std::env::var("VICTORY_VERTEX_TEST").unwrap_or_default();
+        // `VICTORY_VERTEX_TEST=slots`: which of block[0..3] are non-zero, as
+        // four channels. Distinguishes "the block is bound but slot 0 holds
+        // zero" from "no slot holds anything" from "the block is not bound".
+        if vertex_test == "slots"
+            && self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+        {
+            if let Some(block) = self.parameters {
+                let u64_ = b.int(64, false);
+                let zero64 = b.constant_u64(0);
+                let one = b.constant_f32(1.0);
+                let none = b.constant_f32(0.0);
+                let runtime = b.runtime_array(u64_);
+                let array_ty =
+                    b.pointer(victory_spirv::enums::StorageClass::StorageBuffer, runtime);
+                let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::StorageBuffer, u64_);
+                let member = b.constant_u32(0);
+                let mut parts = Vec::with_capacity(4);
+                for slot in 0..4u32 {
+                    let index = b.constant_u32(slot);
+                    let array = b.access_chain(array_ty, block, &[member]);
+                    let at = b.access_chain(ptr_ty, array, &[index]);
+                    let v = b.load(u64_, at);
+                    let nz = b.inotequal(self.types.bool_, v, zero64);
+                    parts.push(b.select(self.types.f32_, nz, one, none));
+                }
+                let vec = b.composite_construct(self.types.f32_4, &parts);
+                b.store(row.variable.id, vec);
+                return Ok(());
+            }
+        }
         // `VICTORY_VERTEX_TEST=gate`: block[0] != 0 as a colour, so the fetch's
         // own gate is the measurement rather than a reading of the registers it
         // would fill.
