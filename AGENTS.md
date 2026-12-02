@@ -79,7 +79,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 
 | flag | what it does |
 |---|---|
-| `--break <rva[:count[:[reg+off]]],...>` | live `int3` probes logging regs, string previews and `[reg+off]` reads, up to `count` hits (default 5). **Use instead of statically reversing callers.** (`VICTORY_BREAK_RVA`) |
+| `--break <rva[:count[:[reg+off]]],...>` | live `int3` probes logging regs, string previews and `[reg+off]` reads, up to `count` hits (default 5). **Use instead of statically reversing callers.** Every hit, with time and tid, lands in `<out>/run-*.log.probes` (stderr keeps only a tail). (`VICTORY_BREAK_RVA`) |
 | `--hle-ret <Sym=hex,...>` | override an import's return value (`VICTORY_HLE_RET`) |
 | `--patch <rva:old:new,...>` | patch guest code at load (`VICTORY_TITLE_PATCH`) |
 | `--build` | rebuild first; otherwise it warns when the binary is older than any `.rs` |
