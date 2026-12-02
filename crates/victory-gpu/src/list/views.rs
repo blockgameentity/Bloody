@@ -22,37 +22,37 @@ use super::This;
 /// `pipeline::vulkan::current_bind` is for the pipeline -- without it a draw
 /// is `VUID-vkCmdDraw-None-04007` ("vertex input binding was not bound") in
 /// every list but the one the title called it on.
-static LAST: Mutex<Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)>> =
-    Mutex::new(None);
+static LAST: std::sync::LazyLock<
+    arc_swap::ArcSwapOption<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)>,
+> = std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
 
 /// Host addresses and stride of the most recent VB/IB binds (for `--frame-dump`).
 pub(crate) static LAST_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static LAST_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static LAST_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The vertex and index binds in force, for a list that draws.
+/// The vertex and index binds in force, for a list that draws (wait-free read).
 pub(crate) fn current_bind()
 -> Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)> {
-    LAST.lock().clone()
+    LAST.load().as_deref().cloned()
 }
 
 /// Remembers a vertex bind as the one in force.
 fn remember_vertex(command: victory_vulkan::stream::Command) {
-    let mut last = LAST.lock();
-    let index = last.as_ref().and_then(|(_, index)| index.clone());
-    *last = Some((command, index));
+    let index = LAST.load().as_deref().and_then(|(_, index)| index.clone());
+    LAST.store(Some(std::sync::Arc::new((command, index))));
 }
 
 /// Remembers an index bind as the one in force.
 fn remember_index(command: victory_vulkan::stream::Command) {
-    let mut last = LAST.lock();
-    let vertex = last.as_ref().map(|(vertex, _)| vertex.clone());
-    match vertex {
-        Some(vertex) => *last = Some((vertex, Some(command))),
+    let vertex = LAST.load().as_deref().map(|(vertex, _)| vertex.clone());
+    let next = match vertex {
+        Some(vertex) => (vertex, Some(command)),
         // An index bind with no vertex bind yet: kept on its own so the pair is
         // still what a later list gets.
-        None => *last = Some((command.clone(), Some(command))),
-    }
+        None => (command.clone(), Some(command)),
+    };
+    LAST.store(Some(std::sync::Arc::new(next)));
 }
 
 /// A `D3D12_VERTEX_BUFFER_VIEW`: an address, a size and a stride.

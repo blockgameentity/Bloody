@@ -1193,23 +1193,27 @@ pub(crate) fn unmirrored(address: u64) {
 /// by [`MIRRORS`]. Importing the range as device memory
 /// (`victory_vulkan::mirror::import`) gives a buffer over those same pages, and
 /// this is where a view's address finds it again.
-/// `(base, size, buffer, device address)` per imported range.
-static IMPORTS: parking_lot::Mutex<Option<Vec<(u64, u64, u64, u64)>>> =
-    parking_lot::Mutex::new(None);
+/// `base..end -> (buffer, device address)` per imported range, `O(log n)` lookup.
+static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64)>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
 
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
 fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
-    let mut all = IMPORTS.lock();
-    all.get_or_insert_with(Vec::new).push((base, bytes, buffer, device));
+    if bytes == 0 {
+        return;
+    }
+    IMPORTS
+        .lock()
+        .insert(base..base.saturating_add(bytes), (buffer, device));
 }
 
 /// The base of the imported range `address` sits in, for its offset.
 pub(crate) fn imported_base(address: u64) -> Option<u64> {
-    let all = IMPORTS.lock();
-    all.as_ref()?.iter().find_map(|&(base, size, _, _)| {
-        (address >= base && address - base < size).then_some(base)
-    })
+    IMPORTS
+        .lock()
+        .get_key_value(&address)
+        .map(|(range, _)| range.start)
 }
 
 /// The *device* address a console address names.
@@ -1240,15 +1244,8 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     // the pointer: writing the pointer into the parameters block hands the
     // shader a host address, which `OpConvertUToPtr` dereferences as device
     // memory. A run that does it loses the device on frame 3.
-    {
-        let all = IMPORTS.lock();
-        if let Some(all) = all.as_ref() {
-            for &(base, size, _, device) in all {
-                if address >= base && address - base < size {
-                    return device + (address - base);
-                }
-            }
-        }
+    if let Some((range, &(_, device))) = IMPORTS.lock().get_key_value(&address) {
+        return device + (address - range.start);
     }
     // Not one of our heaps, so the title's own pointer stands. Importing the
     // range here would give a device address, but doing it from this call site
@@ -1269,15 +1266,10 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
 /// reaches past its import".
 pub(crate) fn import_covers(address: u64, size: u64) -> Option<(u64, u64)> {
     let all = IMPORTS.lock();
-    let all = all.as_ref()?;
-    all.iter().find_map(|&(base, span, _, _)| {
-        if address < base || address - base >= span {
-            return None;
-        }
-        let into = address - base;
-        let left = span - into;
-        (left < size).then_some((into, left))
-    })
+    let (range, _) = all.get_key_value(&address)?;
+    let into = address - range.start;
+    let left = range.end - address;
+    (left < size).then_some((into, left))
 }
 
 /// Says, once per slot, whether the address a shader is about to dereference
@@ -1320,11 +1312,10 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
 
 /// The buffer and offset `address` names in an imported range.
 fn imported_place(address: u64) -> Option<(u64, u64)> {
-    let all = IMPORTS.lock();
-    let all = all.as_ref()?;
-    all.iter().find_map(|&(base, size, buffer, _)| {
-        (address >= base && address - base < size).then(|| (buffer, address - base))
-    })
+    IMPORTS
+        .lock()
+        .get_key_value(&address)
+        .map(|(range, &(buffer, _))| (buffer, address - range.start))
 }
 
 /// Imports the page range starting at `address` -- the title's own memory --

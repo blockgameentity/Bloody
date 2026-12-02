@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
 
 use crate::report::strip_ansi;
 
@@ -169,6 +168,54 @@ fn parse_threads(raw: &[String]) -> Vec<ThreadStack> {
     threads
 }
 
+/// In-process DWARF symbolication of hex offsets (`0x...`) against `bin`.
+pub(crate) fn symbolize_offsets(bin: &Path, offsets: &[String]) -> HashMap<String, String> {
+    if offsets.is_empty() || !bin.exists() {
+        return HashMap::new();
+    }
+    let Ok(loader) = addr2line::Loader::new(bin) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for off in offsets {
+        let Some(addr) = off
+            .strip_prefix("0x")
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+        else {
+            continue;
+        };
+        let Ok(mut frames) = loader.find_frames(addr) else {
+            continue;
+        };
+        let Ok(Some(frame)) = frames.next() else {
+            continue;
+        };
+        let Some(func) = frame
+            .function
+            .as_ref()
+            .and_then(|f| f.demangle().ok())
+            .map(|s| s.into_owned())
+        else {
+            continue;
+        };
+        let loc = frame.location.as_ref().and_then(|l| l.file).map(|f| {
+            let base = Path::new(f)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(f);
+            match frame.location.as_ref().and_then(|l| l.line) {
+                Some(line) => format!("{base}:{line}"),
+                None => base.to_owned(),
+            }
+        });
+        match loc {
+            Some(loc) => map.insert(off.clone(), format!("{func} ({loc})")),
+            None => map.insert(off.clone(), func),
+        };
+    }
+    map
+}
+
 fn symbolize_victory_frames(
     bin: &OsString,
     threads: &[ThreadStack],
@@ -183,37 +230,7 @@ fn symbolize_victory_frames(
             }
         }
     }
-    if offsets.is_empty() || !Path::new(bin).exists() {
-        return HashMap::new();
-    }
-    let Ok(out) = Command::new("addr2line")
-        .arg("-e")
-        .arg(bin)
-        .args(["-f", "-C", "-s"])
-        .args(&offsets)
-        .output()
-    else {
-        return HashMap::new();
-    };
-    if !out.status.success() {
-        return HashMap::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let mut map = HashMap::new();
-    for off in offsets {
-        let func = lines.next().unwrap_or("??").trim();
-        let loc = lines.next().unwrap_or("??:?").trim();
-        if func != "??" {
-            let clean_loc = loc.split_whitespace().next().unwrap_or(loc);
-            if clean_loc.starts_with("??") {
-                map.insert(off, func.to_owned());
-            } else {
-                map.insert(off, format!("{func} ({clean_loc})"));
-            }
-        }
-    }
-    map
+    symbolize_offsets(Path::new(bin), &offsets)
 }
 
 fn extract_victory_offset(frame: &str) -> Option<String> {

@@ -157,32 +157,11 @@ pub fn symbolize_host_faults(command: &[OsString], report: &Report) -> Vec<Strin
             }
         }
     }
-    if offsets.is_empty() || !Path::new(bin).exists() {
-        return Vec::new();
-    }
-    let Ok(out) = Command::new("addr2line")
-        .arg("-e")
-        .arg(bin)
-        .args(["-f", "-C", "-s"])
-        .args(&offsets)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let mut resolved = Vec::new();
-    for off in offsets {
-        let func = lines.next().unwrap_or("??").trim();
-        let loc = lines.next().unwrap_or("??:?").trim();
-        if func != "??" {
-            resolved.push(format!("host fault    +{off}  {func} ({loc})"));
-        }
-    }
-    resolved
+    let syms = crate::stall_fmt::symbolize_offsets(Path::new(bin), &offsets);
+    offsets
+        .into_iter()
+        .filter_map(|off| syms.get(&off).map(|sym| format!("host fault    +{off}  {sym}")))
+        .collect()
 }
 
 /// Extracts all `VIctory: probe ...` lines from `report.tail`.

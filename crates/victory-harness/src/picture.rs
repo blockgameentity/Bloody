@@ -192,120 +192,44 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
     })
 }
 
-/// The PNG's 8-bit RGBA pixels.
-fn decode_rgba(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if png.len() < 8 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+/// The PNG's 8-bit RGBA pixels, decoded via the `png` crate.
+fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("not a PNG".to_owned());
     }
-    let mut at = 8usize;
-    let (mut width, mut height, mut depth, mut colour, mut interlace) = (0u32, 0u32, 0u8, 0u8, 0u8);
-    let mut idat: Vec<u8> = Vec::new();
-    while at + 8 <= png.len() {
-        let len = u32::from_be_bytes(png[at..at + 4].try_into().expect("4 bytes")) as usize;
-        let kind = &png[at + 4..at + 8];
-        let start = at + 8;
-        let end = start.checked_add(len).ok_or("a chunk length overflowed")?;
-        if end + 4 > png.len() {
-            return Err("a chunk runs past the file".to_owned());
-        }
-        let data = &png[start..end];
-        match kind {
-            b"IHDR" => {
-                if data.len() < 13 {
-                    return Err("a short IHDR".to_owned());
-                }
-                width = u32::from_be_bytes(data[0..4].try_into().expect("4 bytes"));
-                height = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes"));
-                depth = data[8];
-                colour = data[9];
-                interlace = data[12];
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| format!("PNG header: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG frame: {e}"))?;
+    let raw = &buf[..info.buffer_size()];
+    let out = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for px in raw.chunks_exact(3) {
+                rgba.extend_from_slice(px);
+                rgba.push(255);
             }
-            b"IDAT" => idat.extend_from_slice(data),
-            b"IEND" => break,
-            _ => {}
+            rgba
         }
-        at = end + 4;
-    }
-    if width == 0 || height == 0 {
-        return Err("a frame with no pixels".to_owned());
-    }
-    if depth != 8 || interlace != 0 || !(colour == 2 || colour == 6) {
-        return Err(format!(
-            "an 8-bit RGB/RGBA non-interlaced PNG is what the harness writes; this one is \
-             depth {depth}, colour type {colour}, interlace {interlace}"
-        ));
-    }
-    let channels = if colour == 6 { 4 } else { 3 };
-    // The deflate is expanded to the size the header promises: `width * height`
-    // rows of `channels` bytes, each with one filter byte in front.
-    let want = (width as usize * channels + 1) * height as usize;
-    let mut raw = vec![0u8; want];
-    let (got, rc) =
-        zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig { window_bits: 15 });
-    if rc != zlib_rs::ReturnCode::Ok {
-        return Err(format!("a picture's deflate: {rc:?}"));
-    }
-    if got.len() != want {
-        return Err(format!(
-            "the picture's pixels are {} bytes, and {want} were expected",
-            got.len()
-        ));
-    }
-    let stride = width as usize * channels;
-    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-    let mut prev = vec![0u8; stride];
-    let mut line = vec![0u8; stride];
-    let mut at = 0usize;
-    for _ in 0..height {
-        let Some(&filter) = raw.get(at) else {
-            return Err("the picture's pixel rows ended early".to_owned());
-        };
-        at += 1;
-        let Some(src) = raw.get(at..at + stride) else {
-            return Err("a pixel row runs past the data".to_owned());
-        };
-        line.copy_from_slice(src);
-        at += stride;
-        for i in 0..stride {
-            let a = if i >= channels { line[i - channels] } else { 0 };
-            let b = prev[i];
-            let c = if i >= channels { prev[i - channels] } else { 0 };
-            let x = line[i];
-            line[i] = match filter {
-                0 => x,
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => x.wrapping_add(paeth(a, b, c)),
-                other => return Err(format!("an unknown row filter {other}")),
-            };
-        }
-        for px in line.chunks_exact(channels) {
-            out.extend_from_slice(px);
-            if channels == 3 {
-                out.push(255);
+        png::ColorType::Grayscale => {
+            let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for &g in raw {
+                rgba.extend_from_slice(&[g, g, g, 255]);
             }
+            rgba
         }
-        std::mem::swap(&mut prev, &mut line);
-    }
-    Ok((width, height, out))
-}
-
-/// The PNG spec's Paeth predictor.
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = i32::from(a) + i32::from(b) - i32::from(c);
-    let (pa, pb, pc) = (
-        (p - i32::from(a)).abs(),
-        (p - i32::from(b)).abs(),
-        (p - i32::from(c)).abs(),
-    );
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for px in raw.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            rgba
+        }
+        other => return Err(format!("unsupported PNG colour type: {other:?}")),
+    };
+    Ok((info.width, info.height, out))
 }
 
 /// The device losses a run reported, and the first frame one was seen at.
