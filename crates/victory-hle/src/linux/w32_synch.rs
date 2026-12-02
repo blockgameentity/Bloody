@@ -263,15 +263,19 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
         if !said && began.elapsed() > Duration::from_secs(3) {
             said = true;
             if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
-                let mut caller = 0usize;
-                // SAFETY: reading our own caller's return address; nothing is
-                // written.
-                unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) caller, options(nostack, preserves_flags)) };
+                // The thread matters and a return address here does not: the
+                // line used to print `caller 0x0`, because `[rsp]` inside this
+                // frame is not the title's return address at all. A title that
+                // blocks 33 threads blocks them on 33 different handles, and
+                // the question is always *which* thread -- the stall report
+                // names the title frames, and this names the wait that belongs
+                // to them.
+                let thread = std::thread::current();
+                let thread = thread.name().unwrap_or("unnamed");
                 eprintln!(
-                    "VIctory: a wait of {milliseconds} ms on handle {handle:#x} ({}) has been blocked for {:?}, caller {}",
+                    "VIctory: {thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}",
                     Waitable::describe(&state),
-                    began.elapsed(),
-                    victory_loader::linux::seh::locate(caller)
+                    began.elapsed()
                 );
             }
         }
