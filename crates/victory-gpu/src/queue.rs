@@ -866,8 +866,12 @@ fn submit_to_vulkan(lists: &[This]) {
             // tail is the only record of which work was in flight.
             {
                 use std::sync::atomic::{AtomicU64, Ordering};
+                // An empty submission is a poll, not work: the first failures
+                // after a lost device are the frame's own empty lists, and
+                // logging those says nothing about which commands were in
+                // flight. Only a submission with commands is worth a tail.
                 static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                if commands > 0 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
                     let mut tail: Vec<String> = Vec::new();
                     for (list, stream) in streams.iter().enumerate() {
                         let mut words: Vec<String> = stream
