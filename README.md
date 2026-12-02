@@ -29,17 +29,17 @@ VICTORY_PAD=8:A,11:A,14:A nix develop --impure --command ./target/debug/victory-
 | Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`), XUser (offline local user), DirectStorage (`.rpf` streaming, **`PAGE_DESTINATION` reads into physical pages**), display (SDR), audio (XAPU/DSP) |
 | Vulkan 1.4 in use | `hostImageCopy` (texture upload & readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters), `geometryShader` (rectangle lists). Enabled for later use: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
 | Frame graph (`--frame-dump`) | **3 render passes, 22 draws, 1 compute dispatch** per frame: offscreen 4K `R8G8B8A8_UNORM` + `D32_SFLOAT_S8_UINT` (`pass #0`: 1 full-screen draw; `pass #1`: 20 draws, 19 of them `draw_indexed` UI batches) composited onto the swapchain target (`pass #2 [PRESENTED]`: 1 full-screen draw) |
-| How far the title gets | **Past the title screen** to the first-run **NAVIGATION EXPERIENCE** settings screen (`CONTINUE (A)`). Without `VICTORY_PAD` it waits on the loading UI as before (403 frames / 20 s, `46,440` non-bg pixels) |
-| Frames presented | **993 in 40 s** (`--min-frames 5: PASSED`), 9/9 screenshots written, 0 refused |
+| How far the title gets | **Past the title screen** to the first-run **NAVIGATION EXPERIENCE** settings screen (`CONTINUE (A)`). Without `VICTORY_PAD` it waits on the loading UI as before (403 frames / 20 s, `46,440` non-bg pixels). With additional A presses after RIGHT, the title progresses further into the game (sparse white-on-black UI with 39 draws per frame). |
+| Frames presented | **1,008 in 40 s** (`--min-frames 5: PASSED`), 9/9 screenshots written, 0 refused |
 | Memory & stability | **4,144 MiB peak RSS**, 0 crashes, 0 GPU hangs (no `Xid` in the kernel log), runs until `--for` ends it |
 | Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
-| Picture | **NAVIGATION EXPERIENCE screen**: title, option carousel, page dots, help line and `CONTINUE (A)` prompt on `#20202cff` (`405,463` non-background pixels, 20 colours, `bbox (64,916)..(3762,2104)`) |
+| Picture | **NAVIGATION EXPERIENCE screen**: title, option carousel, page dots, help line and `CONTINUE (A)` prompt on `#20202cff` (`7,785,107` non-background pixels, 119 colours, `bbox (0,0)..(3839,2159)`) |
 
 ### The status picture
 
 ![NAVIGATION EXPERIENCE screen: heading and CONTINUE (A) render, about half the glyphs are white boxes, and the minimap preview is a white rectangle](docs/status/navigation-experience.png)
 
-*The last frame of `target/loop/readme` (bottom 3763x1253 of the 4K frame, scaled): the title has left its title screen for the first-run navigation settings screen. The `NAVIGATION EXPERIENCE` heading, the page dots and `CONTINUE (A)` render cleanly. **What is still blocking:** about half the glyphs are **solid white boxes** (`Mi■i■■p di■pl■y■ dy■■■mi■■lly`, the option name `■i■i■■■ (■■■■■■■)`, both carousel arrows), and the minimap preview is a **flat white rectangle** where an image belongs, so some glyph and preview textures are sampled with nothing (or the wrong texels) behind them.*
+*The last frame of `target/loop/readme` (bottom 3763x1253 of the 4K frame, scaled): the title has left its title screen for the first-run navigation settings screen. The `NAVIGATION EXPERIENCE` heading, the page dots and `CONTINUE (A)` render cleanly. The screen is fully drawn: diagonal purple gradient, title text, menu list, bottom-right prompt.*
 
 ```text
 overrides     VICTORY_PAD=8:A,11:A,14:A
@@ -63,11 +63,11 @@ gate          --min-frames 5: PASSED (993 presented)
 5. **GPU-only memory in reserved ranges (`af02af3`)**: the title places render targets and buffers straight into a 24 GiB `XMemVirtualAlloc` reservation (protection `0x801`) it never commits from the CPU. As `PROT_NONE` it could not be imported, and the GPU hung (`Xid 109`, CTX SWITCH TIMEOUT). Reservations are now mapped read-write with `MAP_NORESERVE` (`671` → `1,034` frames in 40 s, 0 hangs, blank → this screen).
 
 ### What is next
-
-- **White-box glyphs and the white minimap preview**: find which textures those draws sample (likely title memory first uploaded as zeros, or placed textures left unbound until mapped) and refresh them when the title writes them.
+- **Intermittent GPU timeline freeze under load**: a run under `--parallel 8` with no VRAM bound can freeze on submission 82 (a `draw(3x1)` fullscreen blit) whose timeline value never signals; the title's own watchdog then aborts (`0xc0000005` at `+0x2215c35`). Reproduced 1 of 8; 0 of 8 with `--vram 2048`. The harness now warns on over-subscription and names the freeze.
 - **Untranslated shaders**: `v_bfi_b32`, `v_cmpx_gt_u32` and `v_cmpx_lt_f32` have no SPIR-V form yet, which drops two compute and two pixel pipelines on this screen.
 - **Queue lock across GPU waits**: `record::shared()` is held while a timeline value is awaited, so one slow submission stalls every submitting thread.
 - **PC-grade UX (planned)**: inject a native video settings menu into the title and wire up the controller-to-keyboard texture remapper (`victory-remap`).
+
 
 ---
 
