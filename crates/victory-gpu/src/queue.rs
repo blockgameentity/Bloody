@@ -758,6 +758,11 @@ fn submit_to_vulkan(lists: &[This]) {
     // So each stream is given the bind in force, before its first pass. This
     // is the last place that can still change the buffer, and it is the only
     // one that sees every list at once.
+    // The block a shader reads its root arguments from, written here rather
+    // than where the title set them: a console bind is title-wide and a list
+    // here becomes its own command buffer, so the submission is the last place
+    // that can still put the arguments in force into the block a frame reads.
+    crate::list::roots::publish();
     let streams: Vec<victory_vulkan::stream::Stream> =
         match crate::pipeline::vulkan::current_bind() {
             None => streams,
