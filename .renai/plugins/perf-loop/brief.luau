@@ -261,7 +261,7 @@ local function nag()
         lever,
         (tonumber(lever) ~= nil and tonumber(lever) > 0)
             and "The loop will carry itself between turns."
-            or "It is 0 or unset, so NOTHING continues this turn automatically. Ask the operator to set [agent] auto_continue = 8 in ~/.config/renai/config.toml."
+            or "It is 0 or unset, so NOTHING continues this turn automatically. Ask the operator to set [agent] auto_continue = 8 in ~/.renai/settings.toml (this build's configuration root; ~/.config/renai/config.toml is not read)."
     )
     lines[#lines + 1] = "Keep going: run the command above, record the number, then take the next candidate. Do not call `done()`: it ends the run and no hook can continue it."
     -- `done()` is a tool call, and the harness only continues a turn that made

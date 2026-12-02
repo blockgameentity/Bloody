@@ -10,7 +10,10 @@ local CTX = "perf-loop:context:v1"
 local DYNAMIC_CANDIDATES = "perf-loop:candidates:v1"
 local HINT_OVERRIDES = "perf-loop:hints:v1"
 local CHECKPOINT = "perf-loop:checkpoint:v1"
-local AUTO_CONTINUE_CACHE = "perf-loop:auto-continue:v1"
+-- `v2` because `v1` was written by a probe that read a file this build does
+-- not load: a cached wrong answer is worse than a slow right one, so the
+-- version moves with the probe and an old reading is never replayed.
+local AUTO_CONTINUE_CACHE = "perf-loop:auto-continue:v3"
 local BOOT_SLOT = "perf-loop:boot-slot:v1"
 -- One restart per threshold crossed. The successor inherits plugin state, so
 -- without this mark the first turn after a restart would read the old count
