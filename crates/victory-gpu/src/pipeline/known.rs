@@ -32,14 +32,20 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
-const SHADERS: &str = "known-shaders.bin";
-const PIPELINES: &str = "known-pipelines.bin";
+// `-2`: the book as written with 16-byte XXH3-128 hashes; the earlier one
+// (32-byte BLAKE3) has another layout and is not read.
+const SHADERS: &str = "known-shaders-2.bin";
+const PIPELINES: &str = "known-pipelines-2.bin";
+/// The bytes of a shader's hash in the book (`victory_core::hash`).
+const HASH: usize = 16;
+/// A shader record's head: stage, hash, length.
+const SHADER_HEAD: usize = 1 + HASH + 4;
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
-fn on() -> bool {
+fn on() -> bool    let mut read = |hash: &[u8; HASH]| {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
@@ -47,7 +53,7 @@ fn on() -> bool {
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
-    shaders: HashSet<[u8; 32]>,
+    shaders: HashSet<[u8; HASH]>,
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
@@ -104,7 +110,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        let hash = *victory_core::hash::hash(&s.container).as_bytes();
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
@@ -151,21 +157,21 @@ fn flush() {
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; HASH], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
-    let mut head = [0u8; 37];
+    let mut head = [0u8; SHADER_HEAD];
     while file.read_exact(&mut head).is_ok() {
-        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        let size = u32::from_le_bytes([head[1 + HASH], head[2 + HASH], head[3 + HASH], head[4 + HASH]]);
+        if at + SHADER_HEAD as u64 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
             break;
         }
-        let mut hash = [0; 32];
-        hash.copy_from_slice(&head[1..33]);
-        f(head[0], hash, at + 37, size);
-        at += 37 + u64::from(size);
+        let mut hash = [0; HASH];
+        hash.copy_from_slice(&head[1..1 + HASH]);
+        f(head[0], hash, at + SHADER_HEAD as u64, size);
+        at += SHADER_HEAD as u64 + u64::from(size);
     }
     at
 }
@@ -203,7 +209,7 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
-    let mut h = blake3::Hasher::new();
+    let mut h = victory_core::hash::Hasher::new();
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
@@ -248,7 +254,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    let mut read = |hash: &[u8; HASH]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
@@ -269,16 +275,16 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    read: &mut impl FnMut(&[u8; HASH]) -> Option<Vec<u8>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
     rest = after;
     let mut shaders = Vec::new();
     for _ in 0..count {
-        let (head, after) = rest.split_first_chunk::<33>()?;
+        let (head, after) = rest.split_first_chunk::<{ 1 + HASH }>()?;
         rest = after;
-        let mut hash = [0; 32];
+        let mut hash = [0; HASH];
         hash.copy_from_slice(&head[1..]);
         shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
     }
@@ -485,7 +491,7 @@ mod tests {
         assert_eq!(keys(&dir)[1], "01".repeat(16));
         assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
         let mut shader = vec![5u8];
-        shader.extend([9; 32]);
+        shader.extend([9; HASH]);
         shader.extend(4u32.to_le_bytes());
         shader.extend([1, 2, 3, 4]);
         let one = shader.len() as u64;
@@ -493,7 +499,7 @@ mod tests {
         std::fs::write(dir.join(SHADERS), &shader).unwrap();
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
-        assert_eq!(seen, [(5, 9, 37, 4)]);
+        assert_eq!(seen, [(5, 9, SHADER_HEAD as u64, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -159,7 +159,7 @@ colour without the interface and the interface plane its colour and alpha
 **The colour without the interface on Series X.** There the title keeps the
 interface in a target of its own (3840x2160, RGBA8, with its own depth) and
 blends it over the frame itself: one triangle with the shaders vertex
-`0602c2384acbb3b2`, pixel `a78d088fa55aa495` (blend one, 1 - source alpha: the
+`26de5b61e0038b84`, pixel `331104cb50a9654b` (blend one, 1 - source alpha: the
 interface target is premultiplied), the last draw into the texture it presents,
 after the scene's composite into that texture. Every frame listing of
 2026-11-26 has it once a frame (stock 3840x2160 output), and the 1440p runs
@@ -302,7 +302,7 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
 ## Limits
 
 - Motion vectors: blocks of wrong motion inside character silhouettes (likely
-  the heat-haze pass `731a39171b568298`) show as smearing with DLSS and as
+  the heat-haze pass `994d219facaf0ec0`) show as smearing with DLSS and as
   warped shapes in generated frames.
 - The colour without the interface on Series X is a copy in front of one
   known draw (the interface composite by its shaders, this build's); not yet

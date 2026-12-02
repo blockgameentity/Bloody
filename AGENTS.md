@@ -287,7 +287,7 @@ Measured on this tree, so the next agent starts where this one stopped:
 | `VICTORY_DEPTH_TEST=off` (on current UI rendering) | unchanged (`20,243` non-bg pixels): depth rejection is not why most bottom-right glyphs fill black |
 | `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; the painting draw reads a slice published hundreds of writes back |
 | `queue.rs::refresh_offsets` (replacing recorded dynamic offsets with current slice) | frame stops drawing (`#00000000`), so recorded offsets are not stale — reverted |
-| `VICTORY_SKIP_PIPELINES=02c6cf86ca283ce1` | validation-layer frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
+| `VICTORY_SKIP_PIPELINES=5983e7a1cb6cacb2` | validation-layer frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
 | `VICTORY_BARRIER_TEST=skip`, `VICTORY_HEAP_SYNC=0` | historical: ruled out barriers and heap syncs during earlier readback/blank bring-up |
 | `VICTORY_VERTEX_TEST=triangle`, `VICTORY_FRAGMENT_TEST=1,0,0,1` | historical: proved coverage & fragment writes worked before `d2fd01f`..`c6864c4` fixed smooth varyings, per-PSO input layouts, MUBUF `idxen` stride, BGRA8 vertex colour/alpha blend, and `R16_UINT` index buffers |
 
@@ -343,8 +343,8 @@ A screenshot nobody captioned is a screenshot nobody can act on.
   busy guest threads. `victory-soak --cpu` profiles the harness, not the
   title. No call graphs at `perf_event_paranoid=2`; attribute by symbol and
   thread, and time a suspect path in code. Boot to the prompt is measured as
-  first log line → `first bind ... hash=02c6cf86ca283ce1` (with
-  `--stop-on "hash=02c6cf86ca283ce1"`), from log timestamps: `ran` is
+  first log line → `first bind ... hash=5983e7a1cb6cacb2` (with
+  `--stop-on "hash=5983e7a1cb6cacb2"`), from log timestamps: `ran` is
   quantized to the soak's 250 ms poll.
 
 - **Annotated x86-64 disassembly & xrefs:**

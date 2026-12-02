@@ -20,12 +20,12 @@ pub struct PreparedImage {
     pub info: ImageInfo,
     /// The patched bytes to hand to the Windows loader.
     pub bytes: Vec<u8>,
-    /// BLAKE3 of the original bytes: identifies the exact build.
-    pub original_hash: blake3::Hash,
-    /// BLAKE3 of the title-code patches applied ([`PreparedImage::patch`]),
+    /// XXH3-128 of the original bytes: identifies the exact build.
+    pub original_hash: victory_core::hash::Hash,
+    /// XXH3-128 of the title-code patches applied ([`PreparedImage::patch`]),
     /// if any: part of the copy's file name, so a patched copy and the
     /// plain one never stand in for each other.
-    pub patched: Option<blake3::Hash>,
+    pub patched: Option<victory_core::hash::Hash>,
 }
 
 impl PreparedImage {
@@ -67,7 +67,7 @@ impl PreparedImage {
             }
             at.push(offset);
         }
-        let mut id = blake3::Hasher::new();
+        let mut id = victory_core::hash::Hasher::new();
         for ((rva, old, new), offset) in patches.iter().zip(at) {
             self.bytes[offset..offset + new.len()].copy_from_slice(new);
             id.update(&rva.to_le_bytes());
@@ -175,7 +175,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash: victory_core::hash::hash(original),
         patched: None,
     })
 }

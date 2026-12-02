@@ -202,7 +202,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             let Some(bytes) = job.bytes() else {
                                 continue;
                             };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                            let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
                             if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
@@ -465,7 +465,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else { continue };
                             note_headers(job, &bytes, &headers);
-                            let hash = blake3::hash(&bytes);
+                            let hash = victory_core::hash::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
@@ -537,7 +537,7 @@ fn note_headers(
 fn translate(
     source: &Source,
     path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
+    seen: &Mutex<HashSet<victory_core::hash::Hash>>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -547,7 +547,7 @@ fn translate(
     };
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
     // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -572,7 +572,7 @@ fn translate(
     };
     // `~`: the hash of the code alone; containers that differ only around
     // it are translated once, the others listed as duplicates of it.
-    let code = blake3::hash(dxil);
+    let code = victory_core::hash::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
     // `VICTORY_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
@@ -696,7 +696,7 @@ fn translate_programs(
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             let line = label();
-                            if line.contains("02384a60fda6f2d0") {
+                            if line.contains("ff50dc44dd404070") {
                                 let (lds_reads, lds_writes) = emit::defrag_lds_sites();
                                 eprintln!(
                                     "meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}",
@@ -784,7 +784,7 @@ fn check(
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.
     if t.list {
-        let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
+        let hash = victory_core::hash::hash(format!("{shader:?}").as_bytes()).to_hex();
         t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
     }
     // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.

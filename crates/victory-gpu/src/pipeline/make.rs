@@ -181,7 +181,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 /// Shader hashes whose pipelines are left out in every build
 /// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; `VICTORY_SKIP_PIPELINES` does
 /// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
+/// `CS_DefragHeap_ComputeRelocations` (ff50dc44dd404070), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
 fn leave_out() -> &'static [String] {
@@ -207,7 +207,7 @@ fn leave_out() -> &'static [String] {
 /// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
 /// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
 /// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
-const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+const WATER_LIGHT: [&str; 2] = ["9c1b9eba2ed60a8d", "75e5d4a9ba704312"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
@@ -257,7 +257,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 ///
-/// `61e54e90adccaf6a` is the compute program that builds the heads' blend-shape
+/// `10c8e11b44199daf` is the compute program that builds the heads' blend-shape
 /// map, which the title dispatches once: a dispatch dropped while its pipeline
 /// was still being made left the faces without their skin, eyes and teeth
 /// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
@@ -267,19 +267,19 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
             s.hash.as_str(),
-            "970c4fbb3b017c0e"
-                | "068c90badc86f1fd"
-                | "e4a7e088c7780ce8"
-                | "ebe4e53f031f5249"
-                | "2cc4c197ee29e291"
-                | "369cbe906ea72764"
+            "93965358cf7eb1ee"
+                | "f6ebcfb594308095"
+                | "16834d4eccfc7ab9"
+                | "8df13f178f238e11"
+                | "8bc3d5166331ad65"
+                | "9239231235d269b1"
                 | HEAD_BLEND_SHAPE_MAP
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
 /// The compute program that builds the heads' blend-shape map ([`scene_input`]).
-const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+const HEAD_BLEND_SHAPE_MAP: &str = "10c8e11b44199daf";
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -297,7 +297,7 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         dead_rt: DeadRtPolicy,
     ) -> Pending {
-        let mut key = blake3::Hasher::new();
+        let mut key = victory_core::hash::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
@@ -1198,7 +1198,7 @@ mod tests {
         let shader = |stage: &'static str, name: &[u8]| {
             Arc::new(Shader {
                 stage,
-                hash: crate::pipeline::name::ShaderName::fixed("1122334455667788".to_owned()),
+                hash: "1122334455667788".to_owned(),
                 container: name.into(),
                 ambient: None,
                 translated: OnceLock::from(None),

@@ -38,7 +38,7 @@
 //! own limiter follow the rate asked for, and +0x2241fd0 returns the rate
 //! too (1000 for no limit), so the shortest step follows; the setting
 //! itself is left as it is. Each site's bytes, from the load to the store of the frame time, are
-//! compared before anything is written, by their length and BLAKE3 hash (no
+//! compared before anything is written, by their length and XXH3-128 hash (no
 //! bytes of the title are kept here); a site whose bytes differ is left alone
 //! and said so (another build of the title).
 
@@ -108,7 +108,7 @@ pub fn title_interval_us(rate: u32, display_120: bool) -> u32 {
 }
 
 /// A read of the setting to change: its offset in the image, what it is,
-/// and the length and BLAKE3 hash (hex) of the bytes there, compared first;
+/// and the length and XXH3-128 hash (hex) of the bytes there, compared first;
 /// the replacement goes at the start.
 pub struct Site {
     pub at: usize,
@@ -137,21 +137,21 @@ pub const SITES: [Site; 3] = [
         at: 0x1e0fc62,
         kind: Kind::Load,
         len: 56,
-        hash: "cd1788fdbef9991dd4f69d96f68c438bd9b739b149e532c4839db140f95ad6e7",
+        hash: "c9507c4518386271925f7a1ba659a186",
     },
     // +0x22434a0: mov eax, [rsi+210h] ... mov [+0x98f84ac], eax
     Site {
         at: 0x224359a,
         kind: Kind::Load,
         len: 58,
-        hash: "dbf806417dd47b8d671825844b93516843e04d5c43cc3bc157cd473d9b905e50",
+        hash: "a5a3126149b90a26a86c4063a1cfe348",
     },
     // +0x2241fd0: cmp dword [rax+210h], 0 ; je ; call ; mov eax, [rax+210h] ; vcvtsi2ss xmm0, xmm0, rax
     Site {
         at: 0x2241fdb,
         kind: Kind::SimRate,
         len: 25,
-        hash: "8f23569c5501b2bf3c68aab953ce563647a47e6d2c872e4273b51a9d7f2365f1",
+        hash: "01b1aebd7c80d06e64331604f3e9fb00",
     },
 ];
 
@@ -210,7 +210,7 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
                 let at = base + site.at;
                 // SAFETY: inside the mapped image (checked above).
                 let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.len) };
-                if blake3::hash(there).to_hex().as_str() != site.hash {
+                if victory_core::hash::hash(there).to_hex().as_str() != site.hash {
                     return Patched::Differs;
                 }
                 let mut old = 0;
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(replacement(Kind::Load, 60), [0xb8, 60, 0, 0, 0, 0x90]);
         assert_eq!(replacement(Kind::SimRate, 0)[1..5], 1000u32.to_le_bytes());
         for site in &SITES {
-            assert!(site.hash.len() == 64 && site.hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(site.hash.len() == 32 && site.hash.bytes().all(|b| b.is_ascii_hexdigit()));
             assert!(site.len >= replacement(site.kind, 60).len());
         }
     }
@@ -309,7 +309,7 @@ mod tests {
             at,
             kind,
             len: bytes.len(),
-            hash: Box::leak(blake3::hash(bytes).to_hex().to_string().into_boxed_str()),
+            hash: Box::leak(victory_core::hash::hash(bytes).to_hex().to_string().into_boxed_str()),
         };
         // SAFETY: fresh memory of our own, written and run inside it.
         unsafe {

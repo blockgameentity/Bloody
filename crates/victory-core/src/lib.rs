@@ -10,6 +10,7 @@
 //!   copies of the runner truncating each other.
 
 pub mod config;
+pub mod hash;
 pub mod logging;
 pub mod profile;
 /// A recorded session of inputs, and the mutations that reach a scenario

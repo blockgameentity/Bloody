@@ -275,7 +275,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// The title's tile lists are dispatches of one group per tile, and two of
 /// them are classes of the picture's 8x4 tiles, 115,200 in all at
 /// 2560x1440: in a captured frame 67,440 and 47,760 (the program
-/// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
+/// 5f4a8014ca7c61c7 and b95d0de43a86dfa3). Cut to 65,535 the first list lost
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at

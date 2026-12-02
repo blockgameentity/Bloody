@@ -26,18 +26,18 @@ use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
 
-/// Whether `bytes` are the stock ones whose BLAKE3 hash (hex) is `hash`.
+/// Whether `bytes` are the stock ones whose XXH3-128 hash (hex) is `hash`.
 /// The stock bytes of each place patched are kept as their hash only: no
 /// bytes of the title are in this repository.
 fn same(bytes: &[u8], hash: &str) -> bool {
-    blake3::hash(bytes).to_hex().as_str() == hash
+    victory_core::hash::hash(bytes).to_hex().as_str() == hash
 }
 
-pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(super) const RETAIL_BUILD: &str = "4b1a9744c15d0a5c2630f542452b4f81";
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
-const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
+const STOCK_SDR_MODE: &str = "3cfaa02be09972a0a5016a02ebb883f8";
 const LEGACY_UI_WIDTH: u32 = 3840;
 const LEGACY_UI_HEIGHT: u32 = 2160;
 /// The UI memory pool's size in the UI setup at `0x247AD10`: `mov ecx,
@@ -53,7 +53,7 @@ const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
 /// (`+0x204/+0x208`).
 const SETTINGS_COPY: u32 = 0x01d7_0b98;
-const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const STOCK_SETTINGS_COPY: &str = "180b842b65ac3b148e3f248aa7ea49e7";
 const SETTINGS_COPY_LEN: usize = 11;
 /// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
 /// the mapped code.
@@ -159,18 +159,18 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 /// title's own temporal pass, or on Series S with the upscaler there the
 /// FidelityFX path, 7).
 const RENDERER_SELECTION: u32 = 0x007e_9421;
-const STOCK_RENDERER_SELECTION: &str = "f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464";
+const STOCK_RENDERER_SELECTION: &str = "981fc761f1b31f02f1d42b35724a4e82";
 /// The FidelityFX path's render size: the console check's result (Series S)
 /// is noted as the FidelityFX quality mode and picks the scaled branch
 /// (`movzx eax, al; mov [r14+0x90], eax; test al, al; jne`), whose scale
 /// multiplies the output size.
 const UPSCALER_SIZING: u32 = 0x028e_f69a;
-const STOCK_UPSCALER_SIZING: &str = "2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd";
+const STOCK_UPSCALER_SIZING: &str = "e669d649f525f212d0ea6d0670811630";
 /// The native branch's load of 1.0, and the scaled branch's of the scale.
 const NATIVE_LOAD: u32 = 0x028e_f6a8;
-const STOCK_NATIVE_LOAD: &str = "2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5";
+const STOCK_NATIVE_LOAD: &str = "214939ed82519e2e0ca09c768295b0e2";
 const SCALED_LOAD: u32 = 0x028e_f6b2;
-const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
+const STOCK_SCALED_LOAD: &str = "e2a98ac738ba2e3df67da8d064822677";
 /// The scale the scaled branch loads (shared with other code: not written).
 const UPSCALER_SCALE: u32 = 0x0615_d95c;
 

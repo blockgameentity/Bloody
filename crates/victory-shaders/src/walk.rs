@@ -54,7 +54,7 @@ pub trait Translator: Send + Sync {
     /// adapter's capabilities, which clean-up passes ran. Part of the [`Key`],
     /// so a change here makes every record stale rather than serving a
     /// translation this build would not produce.
-    fn key(&self) -> [u8; 32];
+    fn key(&self) -> [u8; 16];
 
     /// The shader containers in one file, in order.
     ///
@@ -449,7 +449,7 @@ impl State {
                 entries: Vec::new(),
             };
         }
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = victory_core::hash::Hasher::new();
         let mut modules = 0u32;
         let mut entries = Vec::with_capacity(containers.len());
         for container in &containers {
@@ -622,7 +622,7 @@ mod tests {
     struct Upper {
         runs: AtomicUsize,
         version: u32,
-        key: [u8; 32],
+        key: [u8; 16],
     }
 
     impl Upper {
@@ -630,7 +630,7 @@ mod tests {
             Arc::new(Upper {
                 runs: AtomicUsize::new(0),
                 version,
-                key: *blake3::hash(key).as_bytes(),
+                key: *victory_core::hash::hash(key).as_bytes(),
             })
         }
     }
@@ -642,7 +642,7 @@ mod tests {
         fn version(&self) -> u32 {
             self.version
         }
-        fn key(&self) -> [u8; 32] {
+        fn key(&self) -> [u8; 16] {
             self.key
         }
         fn translate(&self, _path: &Path, bytes: &[u8]) -> std::result::Result<Vec<Vec<u8>>, String> {

@@ -17,7 +17,7 @@ static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static DEFRAG_GROUPS: AtomicU64 = AtomicU64::new(0);
 static DEFRAG_INDIRECT: AtomicU64 = AtomicU64::new(0);
 
-const DEFRAG_HASH: &str = "02384a60fda6f2d0";
+const DEFRAG_HASH: &str = "ff50dc44dd404070";
 
 pub(crate) fn defrag_counts() -> (u64, u64, u64) {
     (
@@ -380,20 +380,20 @@ struct BakeSync {
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
-    "c0a7fe77b1862e10",
-    "0d1575a396dfe513",
-    "b7cfd8dda91ebb6b",
-    "280967ad158cee0b",
-    "fa455c8a3c32577b",
-    "d126bcae5d5d8d26",
-    "fcee612943c008e0",
+    "7638ef47ca974229",
+    "d9450864aacb5e78",
+    "e15d6da06685fb4b",
+    "a4d97132a6c8026a",
+    "2a7ca7670e5a7328",
+    "21324f6667b089fa",
+    "1ee0166c2229d60e",
 ];
 
 /// Geometry stages shared by every ped texture compositor / decoration bake
-/// permutation (`vertex 089d6271be6650ef` fullscreen-triangle ped baker and
-/// `mesh d4111a6e6ea49d91` decoration projection mesh), catching pixel-shader
+/// permutation (`vertex 365ab4591842d48a` fullscreen-triangle ped baker and
+/// `mesh 0eef6c957b18b114` decoration projection mesh), catching pixel-shader
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
-const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
+const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["365ab4591842d48a", "0eef6c957b18b114"];
 
 /// Whether `shader` is a program of the title's decoration bake.
 fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
@@ -4356,7 +4356,7 @@ impl State {
         // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of plane
         // 1) is no depth: the estimate made of it puts every point far away
         // with its normal to the camera (flat floors). Seen in the capture
-        // haze2: after the _ReflectiveCaustics variant 34fb51b8a0312e82 the
+        // haze2: after the _ReflectiveCaustics variant 8c496945ebc9d5fe the
         // place (0,464) named #6481's stencil plane.
         // (The description's words are D3D12_SHADER_RESOURCE_VIEW_DESC's: its
         // union starts at word 4, so a 2D view's plane is word 6; word 5 is
@@ -4938,15 +4938,15 @@ impl State {
     /// the frame in which that changes.
     fn walls_census(&self, p: &HostPipeline, compute: bool) {
         const CULL: [(&str, &str); 9] = [
-            ("55679a0547649d0b", "tree"),
-            ("89d08e561897d4e5", "tree_imposter"),
-            ("9209777e8face9dd", "grass"),
-            ("17af15c4015cb4b6", "prop"),
-            ("fdd56d97a806bcca", "prop_nocull"),
-            ("42f717f1b4d18e94", "simple"),
-            ("1c4b3c0547e3e6fa", "slod"),
-            ("9146291b38ea9ce1", "meshlet_args"),
-            ("42683eebec081520", "depth_pyramid_cpu_occlusion"),
+            ("e72257eabafce4b8", "tree"),
+            ("2bca053e5ead6444", "tree_imposter"),
+            ("0dd93c5adbc573b1", "grass"),
+            ("5c2aea34de44d827", "prop"),
+            ("88b0aa8822448623", "prop_nocull"),
+            ("c174a0d84800251b", "simple"),
+            ("ba9a2f0c24340e78", "slod"),
+            ("6336e4df6462a5d6", "meshlet_args"),
+            ("0c7b134b2e52c1ef", "depth_pyramid_cpu_occlusion"),
         ];
         type Census = (u64, std::collections::BTreeMap<[i32; 4], u32>, [u32; 9]);
         static CENSUS: parking_lot::Mutex<Census> =
@@ -5463,8 +5463,8 @@ impl State {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
-            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "26de5b61e0038b84")
+            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "331104cb50a9654b")
         {
             return None;
         }

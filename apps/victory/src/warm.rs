@@ -48,7 +48,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let fingerprint = {
         let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
         let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-        let mut h = blake3::Hasher::new();
+        let mut h = victory_core::hash::Hasher::new();
         h.update(known::fingerprint().as_bytes());
         h.update(program.as_bytes());
         h.update(card.as_bytes());

@@ -3,7 +3,8 @@
 //! compatible between versions beyond the number in [`VERSION`].
 
 /// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+/// 2: a shader code's hash is 16 bytes (XXH3-128), not 32 (BLAKE3).
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 
@@ -501,7 +502,7 @@ wire_struct! {
 
 wire_struct! {
     /// Bytes in `shaders.bin`.
-    Code { at: u64, len: u64, hash: [u8; 32] }
+    Code { at: u64, len: u64, hash: [u8; 16] }
 }
 
 wire_struct! {
@@ -923,7 +924,7 @@ pub(crate) mod tests {
             codes: vec![Code {
                 at: 1,
                 len: 2,
-                hash: [7; 32],
+                hash: [7; 16],
             }],
             pipelines: vec![Pipeline {
                 id: 4,

@@ -29,14 +29,14 @@ impl Translator for Pass {
     fn version(&self) -> u32 {
         1
     }
-    fn key(&self) -> [u8; 32] {
-        *blake3::hash(b"bench.pass v1").as_bytes()
+    fn key(&self) -> [u8; 16] {
+        *victory_core::hash::hash(b"bench.pass v1").as_bytes()
     }
     fn translate(&self, _path: &Path, bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(vec![blake3::hash(bytes).as_bytes().to_vec()])
+        Ok(vec![victory_core::hash::hash(bytes).as_bytes().to_vec()])
     }
 }
 

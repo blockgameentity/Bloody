@@ -83,7 +83,7 @@ const KEYED: &[&str] = &[
 /// The console's shaders, translated to SPIR-V.
 pub struct Emitter {
     /// The `VICTORY_*` values as this process sees them, hashed into the key.
-    key: [u8; 32],
+    key: [u8; 16],
     /// Whether the adapter's capabilities were folded into the key.
     adapter: Option<String>,
 }
@@ -126,8 +126,8 @@ impl Emitter {
 ///
 /// Split out so a test can prove that a switch's value changes it without
 /// mutating the process's environment.
-pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<&str>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
+pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<&str>) -> [u8; 16] {
+    let mut hasher = victory_core::hash::Hasher::new();
     hasher.update(b"victory-shaders emitter");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(&[0]);
@@ -223,7 +223,7 @@ impl Translator for Emitter {
         3
     }
 
-    fn key(&self) -> [u8; 32] {
+    fn key(&self) -> [u8; 16] {
         self.key
     }
 

@@ -569,7 +569,7 @@ impl Player {
                             .bytes(p)
                             .chunks(PIECE)
                             .map(|c| {
-                                let h = blake3::hash(c);
+                                let h = victory_core::hash::hash(c);
                                 u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
                             })
                             .collect();

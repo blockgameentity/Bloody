@@ -3330,7 +3330,7 @@ impl Player {
             p.file,
         )?;
         let was = gpu::rgb(p.width, p.height, p.pitch, p.format, &recorded).unwrap_or_default();
-        let hash = blake3::hash(&rgb).to_hex().to_string();
+        let hash = victory_core::hash::hash(&rgb).to_hex().to_string();
         Ok(Some((
             gpu::psnr(&rgb, &was),
             rows_equal(&p, &bytes, &recorded),
@@ -3371,10 +3371,10 @@ impl Player {
         let was = gpu::rgb(p.width, p.height, p.pitch, p.format, &recorded).unwrap_or_default();
         report.picture = Some((gpu::psnr(&rgb, &was), rows_equal(&p, &bytes, &recorded)));
         report.notes.push(format!(
-            "picture {} (blake3 {}; recorded {})",
+            "picture {} (xxh3-128 {}; recorded {})",
             path.display(),
-            &blake3::hash(&rgb).to_hex()[..16],
-            &blake3::hash(&was).to_hex()[..16]
+            &victory_core::hash::hash(&rgb).to_hex()[..16],
+            &victory_core::hash::hash(&was).to_hex()[..16]
         ));
         Ok(())
     }

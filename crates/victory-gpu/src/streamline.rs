@@ -1733,7 +1733,7 @@ pub fn upscaler_destroyed(context: usize) {
 /// frame, after the scene's composite into the same texture) and bound from
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
 /// (DexNom's) names the same draw.
-const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+const INTERFACE_COMPOSITE: [&str; 2] = ["26de5b61e0038b84", "331104cb50a9654b"];
 
 /// Whether draws are looked at for the colour without the interface: frame
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.

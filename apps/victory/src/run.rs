@@ -57,7 +57,7 @@ fn changed_copy(exe: &Path) -> String {
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(&stem))
                 && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == len)
         })
-        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
+        .find(|p| std::fs::read(p).is_ok_and(|bytes| victory_core::hash::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
     match stock {
         Some(stock) => format!(
             "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",

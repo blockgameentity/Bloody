@@ -2919,8 +2919,8 @@ mod allocation_costs {
         timed("read through the kernel or a safe copy", &mut || {
             std::hint::black_box(crate::host::read_into(title.as_ptr(), &mut read));
         });
-        timed("blake3", &mut || {
-            std::hint::black_box(blake3::hash(&title));
+        timed("xxh3-128", &mut || {
+            std::hint::black_box(victory_core::hash::hash(&title));
         });
         timed("digest", &mut || {
             std::hint::black_box(super::digest(&title));

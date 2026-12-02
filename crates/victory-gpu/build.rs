@@ -30,7 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
     all.sort();
-    let mut hash = blake3::Hasher::new();
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
     for path in &all {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
@@ -72,5 +72,5 @@ fn main() {
         }
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", format_args!("{:032x}", hash.digest128()));
 }

@@ -145,7 +145,7 @@ pub fn translate_or_cached(
 
 /// Precompiles one raw shader container into `fast_cache` (used by `victory precompile`).
 pub fn precompile_container(container: &[u8]) -> Result<bool, String> {
-    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let hash = victory_core::hash::hash(container).to_hex()[..16].to_owned();
     let (_, hit) = translate_or_cached(&hash, container).map_err(|e| e.to_string())?;
     Ok(hit)
 }

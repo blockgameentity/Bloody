@@ -299,7 +299,7 @@ struct QueueState {
 pub(super) struct Codes {
     file: Option<std::fs::File>,
     at: u64,
-    index: HashMap<[u8; 32], u32>,
+    index: HashMap<[u8; 16], u32>,
     pub(super) all: Vec<wire::Code>,
 }
 
@@ -707,7 +707,7 @@ impl Recorder {
 
     fn code(&self, bytes: &[u8]) -> u32 {
         use std::io::Write;
-        let hash = *blake3::hash(bytes).as_bytes();
+        let hash = *victory_core::hash::hash(bytes).as_bytes();
         let mut codes = lock(&self.codes);
         if let Some(&i) = codes.index.get(&hash) {
             return i;

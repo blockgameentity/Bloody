@@ -9,7 +9,7 @@ use crate::Converter;
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CacheKey(blake3::Hash);
+pub struct CacheKey(victory_core::hash::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
@@ -22,7 +22,7 @@ impl CacheKey {
     /// asking whether a translation is already stored — computes the same key
     /// the writer did, from the same three things and nothing else.
     pub fn keyed(id: &str, version: u32, input: &[u8]) -> Self {
-        let mut h = blake3::Hasher::new();
+        let mut h = victory_core::hash::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());

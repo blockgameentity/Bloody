@@ -32,7 +32,7 @@ pub fn run(
     }
     println!("file           {}", file.display());
     println!("file size      {} bytes", data.len());
-    println!("blake3         {}", blake3::hash(&data).to_hex());
+    println!("xxh3-128       {}", victory_core::hash::hash(&data).to_hex());
     if let Some(cv) = &info.codeview {
         println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
     }

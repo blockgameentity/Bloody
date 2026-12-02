@@ -697,11 +697,11 @@ mod tests {
                 std::hint::black_box(&raw);
             });
             let hash = time(&mut |t| {
-                std::hint::black_box(blake3::hash(t));
+                std::hint::black_box(victory_core::hash::hash(t));
             });
             let mb = layout.size as f64 / 1e6;
             eprintln!(
-                "{swizzle:?} {width}x{width} {format:?}: {mb:.1} MB, cold, into write-combined memory; detile {:.2} ms ({:.1} GB/s), plain copy {:.2} ms ({:.1} GB/s), blake3 {:.2} ms ({:.1} GB/s)",
+                "{swizzle:?} {width}x{width} {format:?}: {mb:.1} MB, cold, into write-combined memory; detile {:.2} ms ({:.1} GB/s), plain copy {:.2} ms ({:.1} GB/s), xxh3-128 {:.2} ms ({:.1} GB/s)",
                 detile * 1e3,
                 mb / detile / 1e3,
                 copy * 1e3,

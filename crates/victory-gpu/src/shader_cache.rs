@@ -1,6 +1,6 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content and by the translator
-//! (the BLAKE3 of its sources) and its settings, so a changed translator
+//! (the XXH3-128 of its sources) and its settings, so a changed translator
 //! never serves an old translation. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
@@ -100,10 +100,10 @@ const KEYED: [&str; 33] = [
 ];
 
 /// What identifies a translation beside its container: the translator
-/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
+/// (the XXH3-128 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
-fn build() -> [u8; 32] {
+fn build() -> [u8; 16] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
@@ -165,7 +165,7 @@ fn build() -> [u8; 32] {
         }
         bytes
     });
-    let mut hash = blake3::Hasher::new();
+    let mut hash = victory_core::hash::Hasher::new();
     hash.update(fixed);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
@@ -174,7 +174,7 @@ fn build() -> [u8; 32] {
 }
 
 /// What tells one set of translations from another ([`build`]).
-pub(crate) fn translation() -> [u8; 32] {
+pub(crate) fn translation() -> [u8; 16] {
     build()
 }
 
@@ -221,7 +221,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
-        let hash = blake3::hash(c).to_hex();
+        let hash = victory_core::hash::hash(c).to_hex();
         // A SPIR-V module states its own interface, so there is nothing to
         // link (`emit::link_pixel`/`link_mesh` answer `Err` for that reason):
         // a linked or masked variant is a translation of the same container
@@ -237,7 +237,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     };
     let mut key = build();
     if let Some(link) = &link {
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = victory_core::hash::Hasher::new();
         hasher.update(&key);
         match link {
             MeshLink::Pixel => {
@@ -253,7 +253,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         key = *hasher.finalize().as_bytes();
     }
     if masked {
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = victory_core::hash::Hasher::new();
         hasher.update(&key);
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
@@ -292,7 +292,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 fn cached(
     cache: &Cache,
-    build: &[u8; 32],
+    build: &[u8; 16],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -532,7 +532,7 @@ mod tests {
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
-        let build = [7u8; 32];
+        let build = [7u8; 16];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 16], container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
@@ -589,7 +589,7 @@ mod tests {
     fn bvh_no_hit_changes_the_shader_cache_key() {
         const CHILD: &str = "VICTORY_CACHE_BVH_NO_HIT_KEY_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build()));
+            println!("\nbvh-cache-key={}", victory_core::hash::Hash::from_bytes(build()));
             return;
         }
         let key = |no_hit: Option<&str>, builder: Option<&str>| {

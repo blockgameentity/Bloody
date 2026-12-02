@@ -259,7 +259,7 @@ used a stale size, or the trace does not tie them to their ask, is not settled b
 `victory shaders` with `VICTORY_HOST_WAVE=32`: 25,760 in the cache, 225 do not translate:
 198 containers without a vertex, pixel, compute or mesh program, 22 wave64 programs with no
 wave32 lowering, 5 with a descriptor read only as data. Two of the 22 were created in these
-runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
+runs (`3e7600ef850250df`, `78a1547e5327a659`, both compute).
 
 # What was learned on an RTX 5090 D (2026-11-28)
 

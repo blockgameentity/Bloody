@@ -8,7 +8,7 @@
 //! written through one stayed on the card: title memory, and the title's own
 //! copies and textures made from it, never saw it, and a refresh of its 64
 //! KiB put title memory's older bytes over it. (Captures replay1 and
-//! replay2: `[compute 82a2ad6d07417d36]` writes 4.6 MB a frame of a 24 MB
+//! replay2: `[compute 90ca9ea3ce73db9d]` writes 4.6 MB a frame of a 24 MB
 //! buffer so.) To declare all such a shader could write would be 987 MB of
 //! 573 buffers for every list that runs one.
 //!

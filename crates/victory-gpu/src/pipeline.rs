@@ -62,9 +62,9 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
-    /// The first 8 bytes of its BLAKE3, as logged, made when first read
-    /// ([`name::ShaderName`]).
-    pub(crate) hash: name::ShaderName,
+    /// Its name: the first 8 bytes of its XXH3-128 (`victory_core::hash`), in
+    /// hex, as logged and as VICTORY_SKIP_PIPELINES and the workarounds name it.
+    pub(crate) hash: String,
     container: Arc<[u8]>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -92,8 +92,8 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by its XXH3-128 ([`name::identity`]).
-static SHADERS: Mutex<Option<HashMap<u128, Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by its XXH3-128.
+static SHADERS: Mutex<Option<HashMap<victory_core::hash::Hash, Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -120,7 +120,7 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let identity = name::identity(bytes);
+    let identity = victory_core::hash::hash(bytes);
     let mut shaders = SHADERS.lock();
     shaders
         .get_or_insert_with(HashMap::new)
@@ -131,7 +131,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             let container: Arc<[u8]> = Arc::from(bytes);
             Arc::new(Shader {
                 stage,
-                hash: name::ShaderName::of(Arc::clone(&container)),
+                hash: identity.to_hex()[..16].to_owned(),
                 container,
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -148,7 +148,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// The shader for a container out of the title's shader archive. Those
 /// containers are `'static` and never change, so where they are names them:
-/// [`shader`]'s blake3 of the whole container is paid once per container
+/// [`shader`]'s hash of the whole container is paid once per container
 /// instead of once per pipeline description (16k-32k of them at boot, ~0.5
 /// CPU-s of hashing on the title's threads in a perf profile).
 #[cfg(not(windows))]
@@ -238,7 +238,7 @@ impl Shader {
             .get_or_init(|| {
                 Arc::new(Shader {
                     stage: self.stage,
-                    hash: name::ShaderName::fixed(format!("{}-mask", self.hash)),
+                    hash: format!("{}-mask", self.hash),
                     container: self.container.clone(),
                     ambient: None,
                     translated: OnceLock::new(),
@@ -1110,8 +1110,6 @@ pub mod native_index;
 pub use native_index::use_shader_archive;
 /// The archive's containers, unpacked once and kept between runs.
 mod native_unpacked;
-/// A shader's name, made when first read, and what tells shaders apart.
-mod name;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run

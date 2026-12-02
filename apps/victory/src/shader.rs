@@ -66,12 +66,12 @@ mod tests {
         let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
         let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
         let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
-        let runtime_hash = blake3::hash(shader);
+        let runtime_hash = victory_core::hash::hash(shader);
         for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
             let entries = sources(carrier);
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].label(), label);
-            assert_eq!(blake3::hash(&entries[0].bytes().unwrap()), runtime_hash);
+            assert_eq!(victory_core::hash::hash(&entries[0].bytes().unwrap()), runtime_hash);
         }
     }
 }
@@ -133,7 +133,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     continue;
                 };
                 if let Some(only) = &only {
-                    let hash = blake3::hash(&bytes).to_hex();
+                    let hash = victory_core::hash::hash(&bytes).to_hex();
                     if !only.iter().any(|h| h == &hash[..16]) {
                         continue;
                     }
@@ -162,7 +162,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                     "{}{} hash {}",
                                     path.display(),
                                     source.label(),
-                                    &blake3::hash(&bytes).to_hex()[..16]
+                                    &victory_core::hash::hash(&bytes).to_hex()[..16]
                                 )
                             });
                             *t.native_stages.entry(n.stage).or_default() += 1;
@@ -226,7 +226,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 } + &native;
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
-                    let hash = blake3::hash(&bytes).to_hex();
+                    let hash = victory_core::hash::hash(&bytes).to_hex();
                     println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
                         println!("{l}");

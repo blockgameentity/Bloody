@@ -13101,7 +13101,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             for _ in 0..LISTS {
                 for t in &textures {
                     if !dedupe || batch.texture_due(t) {
-                        std::hint::black_box(blake3::hash(t));
+                        std::hint::black_box(victory_core::hash::hash(t));
                         hashed += 1;
                     }
                 }

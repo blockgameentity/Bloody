@@ -62,8 +62,8 @@ err:vulkan:vkCreateComputePipelines Exception 0xc000001d in Unix call.
 In each run, one translated compute shader had no `host pipeline` line after it
 in the layer's log, so it is the likely trigger (the driver does not name it):
 
-1. first run: `4e296b1885c37b29`;
-2. second run, with that one added to `VICTORY_LEAVE_OUT`: `8bb272e763f76148`.
+1. first run: `fe3118f8e9fe5654`;
+2. second run, with that one added to `VICTORY_LEAVE_OUT`: `f545e05984ef26d5`.
 
 Switching to Proton Experimental avoided this without leaving either shader
 out. The two setups differ in more than the vkd3d-proton version, so which
@@ -77,7 +77,7 @@ If you have to stay on the other Proton, a shader can be skipped, at the cost
 of whatever it draws or computes. Keep the two the launcher already leaves out:
 
 ```sh
---set VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
+--set VICTORY_LEAVE_OUT=ff50dc44dd404070,994d219facaf0ec0,<hash>
 ```
 
 This got past the first shader only to stop at the second.

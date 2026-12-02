@@ -4,7 +4,7 @@
 //!
 //! * the [`Identity`] the filesystem reports (`len` and `modified`), so an
 //!   unchanged file is recognised without opening it;
-//! * the [`Outcome`] the last run reached, either the BLAKE3 of every module
+//! * the [`Outcome`] the last run reached, either the XXH3-128 of every module
 //!   the file's containers produced or the reason they did not translate.
 //!
 //! The manifest is written as one blob, compressed, by rename. It carries the
@@ -127,20 +127,20 @@ impl Stats {
 /// answers whether two runs agree, and names itself in the manifest so a
 /// mismatch is a sentence rather than a silent re-translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Key(pub [u8; 32]);
+pub struct Key(pub [u8; 16]);
 
 impl Key {
-    pub fn from_bytes(bytes: [u8; 32]) -> Key {
+    pub fn from_bytes(bytes: [u8; 16]) -> Key {
         Key(bytes)
     }
 
     /// A key from anything whose bytes identify it.
     pub fn of(bytes: &[u8]) -> Key {
-        Key(*blake3::hash(bytes).as_bytes())
+        Key(*victory_core::hash::hash(bytes).as_bytes())
     }
 
     pub fn to_hex(&self) -> String {
-        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+        victory_core::hash::Hash::from_bytes(self.0).to_hex().to_string()
     }
 }
 
@@ -185,7 +185,7 @@ impl Identity {
 pub enum Outcome {
     /// Every container translated. The hash covers the modules in order, so a
     /// change to any of them is visible.
-    Translated { modules: u32, hash: [u8; 32] },
+    Translated { modules: u32, hash: [u8; 16] },
     /// Nothing in the file translated, or the file was not a container at all.
     Refused { reason: String },
     /// The file holds no shader container (and is not a refusal).
@@ -294,13 +294,13 @@ impl Manifest {
     /// The manifest as text. One header line and one record per file.
     pub fn format(&self) -> Vec<u8> {
         let mut out = String::with_capacity(self.files.len() * 128);
-        out.push_str("victory-shaders manifest v1\n");
+        out.push_str("victory-shaders manifest v2\n");
         out.push_str(&format!("key {}\n", self.key.map_or_else(|| "-".into(), |k| k.to_hex())));
         for (path, entry) in &self.files {
             let (tag, payload) = match &entry.outcome {
                 Outcome::Translated { modules, hash } => (
                     'M',
-                    format!("{} {}", modules, blake3::Hash::from_bytes(*hash).to_hex()),
+                    format!("{} {}", modules, victory_core::hash::Hash::from_bytes(*hash).to_hex()),
                 ),
                 Outcome::Refused { reason } => ('R', escape(reason)),
                 Outcome::Empty => ('E', String::new()),
@@ -325,7 +325,7 @@ impl Manifest {
     fn parse(text: &[u8]) -> Option<Manifest> {
         let text = std::str::from_utf8(text).ok()?;
         let mut lines = text.lines();
-        if lines.next()? != "victory-shaders manifest v1" {
+        if lines.next()? != "victory-shaders manifest v2" {
             return None;
         }
         let key_line = lines.next()?;
@@ -470,7 +470,7 @@ mod tests {
                 identity: identity(4096, 1_700_000_000),
                 outcome: Outcome::Translated {
                     modules: 12,
-                    hash: *blake3::hash(b"modules").as_bytes(),
+                    hash: *victory_core::hash::hash(b"modules").as_bytes(),
                 },
                 entries: vec![
                     PathBuf::from("/cache/shaders/aa/bb"),
