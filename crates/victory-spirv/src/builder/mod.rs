@@ -16,12 +16,13 @@ mod atomics;
 mod constants;
 mod decorate;
 mod function;
-mod images;
+pub mod images;
 mod memory;
 #[cfg(test)]
 mod tests;
 
 pub use function::{Block, Function};
+pub use images::Operands as ImageOperands;
 
 use crate::enums::{Dim, StorageClass};
 use crate::module::{Id, Module};

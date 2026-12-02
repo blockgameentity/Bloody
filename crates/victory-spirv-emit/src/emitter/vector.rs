@@ -113,26 +113,26 @@ impl<'a> Emitter<'a> {
                 b.shift_right_arithmetic(i32_, value, shift)
             }
             "v_add_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let sum = b.fadd(f32_, a, c);
                 self.output_modifier(b, sum, &v)?
             }
             "v_sub_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let difference = b.fsub(f32_, a, c);
                 self.output_modifier(b, difference, &v)?
             }
             "v_mul_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let product = b.fmul(f32_, a, c);
                 self.output_modifier(b, product, &v)?
             }
             "v_min_f32" | "v_max_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let condition = if name == "v_min_f32" {
                     b.ford_less_than(bool_, a, c)
                 } else {
@@ -149,10 +149,10 @@ impl<'a> Emitter<'a> {
             // accumulator is the destination's own value, which is what the
             // hardware reads.
             "v_fmac_f32" | "v_fma_f32" | "v_mad_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = match v.src.get(2).copied() {
-                    Some(third) => self.float_of(b, inst, third, &v, 2)?,
+                    Some(third) => self.float_of(b, inst, third, Some(&v), 2)?,
                     None => {
                         let value = inst.read(dst);
                         match value.and_then(|v| self.load_f32(b, v)) {
@@ -170,9 +170,9 @@ impl<'a> Emitter<'a> {
                 self.output_modifier(b, out, &v)?
             }
             "v_mac_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
-                let d = self.float_of(b, inst, v.src[0], &v, 0)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let d = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let sum = b.fmul(f32_, a, c);
                 let out = b.fadd(f32_, sum, d);
                 self.output_modifier(b, out, &v)?
@@ -181,12 +181,12 @@ impl<'a> Emitter<'a> {
             // console selects each operand's half, and the result is a f32
             // dword, so it is the f32 form.
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let Some(third) = v.src.get(2).copied() else {
                     return Err(unsupported(inst));
                 };
-                let d = self.float_of(b, inst, third, &v, 2)?;
+                let d = self.float_of(b, inst, third, Some(&v), 2)?;
                 self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
             }
             // `1 / x`, with the hardware's approximation off: SPIR-V's
@@ -195,7 +195,7 @@ impl<'a> Emitter<'a> {
             // good.
             "v_rcp_iflag_f32" | "v_rcp_f32" | "v_rcp_f64" => {
                 let one = b.constant_f32(1.0);
-                let c = self.float_of(b, inst, v.src[0], &v, 0)?;
+                let c = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let out = b.fdiv(f32_, one, c);
                 self.output_modifier(b, out, &v)?
             }
@@ -206,7 +206,7 @@ impl<'a> Emitter<'a> {
                 // f32, so a widening is the identity on the exact value.
                 // `OpFConvert` from f16 would need the f16 type, which a
                 // register file of f32 never has.
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 a
             }
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same
@@ -245,14 +245,14 @@ impl<'a> Emitter<'a> {
             // The legacy multiply ignores denormal flushing and has no
             // output modifier; for every finite input it is `OpFMul`.
             "v_mul_legacy_f32" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 b.fmul(f32_, a, c)
             }
             // `a * 2^-b`, the reciprocal-multiply forms.
             "v_mul_f32_legacy" => {
-                let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-                let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 b.fmul(f32_, a, c)
             }
             // `f32(a << 8)`: a byte widened by a shift, then converted.
@@ -404,21 +404,25 @@ impl<'a> Emitter<'a> {
     }
 
     /// An operand's `f32`, with its negate and absolute modifiers.
-    fn float_of(
+    pub(crate) fn float_of(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         operand: Operand,
-        v: &Valu,
+        v: Option<&Valu>,
         at: usize,
     ) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
         let bits = self.bits_of(b, inst, operand);
         let mut out = b.bitcast(f32_, bits);
-        if v.neg >> at & 1 != 0 {
+        // An image instruction has no VALU modifiers, so a caller with none
+        // passes `None` and every modifier is zero.
+        let negate = v.is_some_and(|m| m.neg >> at & 1 != 0);
+        let absolute = v.is_some_and(|m| m.abs >> at & 1 != 0);
+        if negate {
             out = b.fnegate(f32_, out);
         }
-        if v.abs >> at & 1 != 0 {
+        if absolute {
             // `|x|` is `max(x, -x)`, which is a select on the comparison.
             let negated = b.fnegate(f32_, out);
             let condition = b.ford_greater_than(self.types.bool_, out, negated);
@@ -437,8 +441,8 @@ impl<'a> Emitter<'a> {
         let name = plain.as_str();
         let float = name.contains("_f32");
         if float {
-            let a = self.float_of(b, inst, v.src[0], &v, 0)?;
-            let c = self.float_of(b, inst, v.src[1], &v, 1)?;
+            let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+            let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
             let condition = match name {
                 "v_cmp_eq_f32" => b.ford_equal(bool_, a, c),
                 "v_cmp_ne_u32" | "v_cmp_ne_i32" => b.ford_not_equal(bool_, a, c),

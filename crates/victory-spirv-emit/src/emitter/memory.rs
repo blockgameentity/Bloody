@@ -48,7 +48,7 @@ impl<'a> Emitter<'a> {
             // An image access needs a descriptor, a sampler and a format,
             // none of which this emitter can state yet; refusing is the only
             // honest answer.
-            Fields::Image { .. } => Err(unsupported(inst)),
+            Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
     }
@@ -155,6 +155,56 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+
+    /// MIMG: `image_sample`, through set 1's combined image samplers.
+    ///
+    /// The console names a texture by a resource descriptor, and a descriptor
+    /// is not an address: `OpImageSampleImplicitLod` takes a combined image
+    /// sampler, so the instruction's `rsrc` indexes set 1 and the sample runs
+    /// on the card. Nothing here reads a pixel on the CPU.
+    ///
+    /// What this does not do yet: resolve the descriptor's index from the
+    /// tracer (it uses the register's value), honour the instruction's `dim`
+    /// or filter, or handle a shape other than `texture2D`. What it does is
+    /// the shape: a texture sampled at the console's `(u, v)`, four channels
+    /// written back to `data`.
+    fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let data = data;
+        // The image: set 1's array, indexed by the instruction's resource.
+        let index = self.bits_of(b, inst, *rsrc);
+        let combined = self.types.sampled;
+        let space = StorageClass::UniformConstant;
+        let ptr = b.pointer(space, combined);
+        let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
+        let sampled = b.load(combined, at);
+        // The coordinate: one VGPR per component, `(u, v)` for a 2D texture.
+        let u = self.float_of(b, inst, addr[0], None, 0)?;
+        let v = match addr.get(1) {
+            Some(second) => self.float_of(b, inst, *second, None, 1)?,
+            None => b.constant_f32(0.0),
+        };
+        let coordinate = b.composite_construct(self.types.f32_2, &[u, v]);
+        let texel = b.image_sample_implicit_lod(
+            self.types.f32_4,
+            sampled,
+            coordinate,
+            victory_spirv::builder::ImageOperands::None,
+        );
+        // Four channels, as the console writes them.
+        let Operand::Vector { reg, .. } = data else {
+            return Err(unsupported(inst));
+        };
+        let reg = *reg;
+        for k in 0..4u8 {
+            let part = b.composite_extract(self.types.f32_, texel, u32::from(k));
+            let bits = b.bitcast(self.types.i32_, part);
+            self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
+        }
+        Ok(())
+    }
     /// LDS: the workgroup's shared memory, one `Workgroup` variable.
     ///
     /// The console's LDS is a byte-addressed scratch space per workgroup.
