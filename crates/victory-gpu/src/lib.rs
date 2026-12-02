@@ -167,6 +167,7 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+pub mod remap;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;

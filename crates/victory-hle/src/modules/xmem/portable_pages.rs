@@ -312,6 +312,14 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         }
         (within, done) = (0, done + k);
     }
+    // An image the GPU side made from these pages, wherever they are shown,
+    // is made again from the new bytes (`victory_gpu::remap`).
+    #[cfg(target_os = "linux")]
+    for slice in &slices {
+        for at in super::alias::shown_at(slice) {
+            victory_gpu::remap::memory_written(at as u64, PAGE as u64);
+        }
+    }
     true
 }
 

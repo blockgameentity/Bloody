@@ -1,0 +1,213 @@
+//! What a sampled image is made from: its title memory, detiled when the
+//! description says it is tiled, and the book of which memory each image came
+//! from, so a remap or a streamed write into that memory makes it again
+//! (`crate::remap`).
+
+use std::collections::HashMap;
+
+use parking_lot::Mutex;
+
+use super::{TARGETS, UPLOADED};
+use crate::resource::ResourceDesc;
+
+/// Mip 0 of a texture in title memory at `ptr`, as packed rows: the
+/// description's swizzle detiled ([`crate::resource::texture_layout`]), or
+/// `None` when the memory is already linear (or the layout is one this
+/// cannot walk), in which case the bytes are uploaded as they are.
+///
+/// A texture the title streams into its tiled heap is in the console's
+/// swizzle (`SW_4KB_S` unless the description says otherwise); uploaded as
+/// linear rows its icons were streaks of every fourth texel.
+pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> Option<Vec<u8>> {
+    let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let layout = &texture.planes[0].layout;
+    if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR {
+        return None;
+    }
+    let end = crate::resource::readable_end(ptr as u64)?;
+    if (ptr as u64).saturating_add(texture.size) > end {
+        return None;
+    }
+    let mip = layout.mips.first()?;
+    let row = mip.width as usize * layout.desc.element_bytes as usize;
+    let rows = mip.height as usize;
+    if (row * rows) as u64 != needed {
+        return None;
+    }
+    // SAFETY: the texture's whole layout lies in readable memory (checked).
+    let tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
+    let mut linear = vec![0u8; row * rows];
+    layout.detile(tiled, 0, 0, &mut linear, row, row * rows).ok()?;
+    Some(linear)
+}
+
+/// The title memory each image in [`UPLOADED`] was made from, by key:
+/// `(start, end)`. What [`memory_changed`] looks an address up in.
+static MADE_FROM: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+/// Keys whose memory changed since their image was made ([`stale`]).
+static DIRTY: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Whether [`DIRTY`] may hold anything: the bind path asks every time.
+static ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the image for `key` was just filled from `start..start + len`.
+pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
+    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    // A texture the GPU writes is the GPU's: its memory is not what it
+    // shows, and making it again from there would undo what was drawn (an
+    // R8 target remade from memory every frame turned the picture black).
+    if desc.gpu_writable() {
+        return;
+    }
+    keep_shadow(key, start, len);
+    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    MADE_FROM
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (start, start.saturating_add(len)));
+}
+
+/// The bytes a texture's image is read from: its whole layout when it is
+/// tiled (detiling walks all of it), else mip 0.
+pub(super) fn span(desc: &ResourceDesc, needed: u64) -> u64 {
+    crate::resource::texture_layout(desc).map_or(needed, |t| t.size.max(needed))
+}
+
+/// Marks every image made from memory overlapping `start..end`, so its next
+/// bind makes it again; answers how many were marked.
+pub(crate) fn memory_changed(start: u64, end: u64) -> u64 {
+    let hit: Vec<usize> = {
+        let made = MADE_FROM.lock();
+        let Some(made) = made.as_ref() else {
+            return 0;
+        };
+        made.iter()
+            .filter(|&(_, &(s, e))| s < end && start < e)
+            .map(|(&key, _)| key)
+            .collect()
+    };
+    if hit.is_empty() {
+        return 0;
+    }
+    let mut dirty = DIRTY.lock();
+    let dirty = dirty.get_or_insert_with(Default::default);
+    let before = dirty.len();
+    dirty.extend(hit);
+    ANY_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    (dirty.len() - before) as u64
+}
+
+/// Whether the image for `key` has to be made again: its memory changed
+/// ([`memory_changed`]). Taken: answering yes clears the mark.
+pub(crate) fn stale(key: usize) -> bool {
+    if !ANY_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut dirty = DIRTY.lock();
+    let Some(set) = dirty.as_mut() else {
+        return false;
+    };
+    let was = set.remove(&key);
+    if set.is_empty() {
+        ANY_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+    }
+    was
+}
+
+/// Forgets the image for `key`, so the next bind makes a new one from the
+/// memory as it is now. The old image may still be named by a list in flight,
+/// so it is handed to `crate::remap` and freed once the GPU is past it.
+pub(crate) fn retire(key: usize) {
+    if !UPLOADED.lock().as_mut().is_some_and(|set| set.remove(&key)) {
+        return;
+    }
+    if let Some(made) = MADE_FROM.lock().as_mut() {
+        made.remove(&key);
+    }
+    if let Some(shadows) = SHADOWS.lock().as_mut() {
+        shadows.remove(&key);
+    }
+    let target = TARGETS.lock().as_mut().and_then(|targets| targets.remove(&key));
+    if let Some(target) = target {
+        crate::remap::retire(Box::new(target));
+    }
+}
+
+/// Textures the title has `Map`ped: the CPU may write them at any time
+/// without a call saying so (Scaleform rasterises each new glyph straight
+/// into its glyph cache).
+static MAPPED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// What a mapped texture's image was made from: `(start, bytes, frame last
+/// compared)`.
+static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, u64)>>> = Mutex::new(None);
+
+/// Notes that the title mapped the texture `key`.
+pub(crate) fn note_mapped(key: usize) {
+    MAPPED.lock().get_or_insert_with(Default::default).insert(key);
+}
+
+/// Keeps the bytes a mapped texture's image was just made from.
+fn keep_shadow(key: usize, start: u64, len: u64) {
+    if !MAPPED.lock().as_ref().is_some_and(|m| m.contains(&key)) {
+        return;
+    }
+    // SAFETY: the image was just uploaded from these bytes, so they are
+    // mapped and readable.
+    let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) }.to_vec();
+    SHADOWS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (start, bytes, crate::frame::current()));
+}
+
+/// Whether a mapped texture's memory differs from what its image was made
+/// from: compared at most once a frame (a `memcmp` of the texture, 0.2 ms
+/// for a 2048x2048 glyph cache). A texture never mapped answers no at once.
+pub(crate) fn cpu_changed(key: usize) -> bool {
+    // Off unless asked for: remaking a mapped texture retires the image every
+    // list in flight names, and a run with it on drew a black frame (measured:
+    // 93.86% of the frame non-background without it, 0% with). `VICTORY_GLYPH_REFRESH=1`
+    // turns it on for the white-box glyph question.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_GLYPH_REFRESH").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let mut shadows = SHADOWS.lock();
+    let Some((start, bytes, checked)) = shadows.as_mut().and_then(|s| s.get_mut(&key)) else {
+        return false;
+    };
+    let frame = crate::frame::current();
+    if *checked == frame {
+        return false;
+    }
+    *checked = frame;
+    // SAFETY: the memory of a resource a descriptor names this frame, which
+    // the title keeps alive while it is in use; the length is the one it
+    // was uploaded with.
+    let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
+    now != bytes.as_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change to memory an image was made from marks it once; a change
+    /// beside it does not; a retired key is forgotten.
+    #[test]
+    fn a_change_marks_the_images_made_from_it_once() {
+        let plain = ResourceDesc::sampled(41, 64, 64);
+        uploaded(7, 0x1000, 0x1000, &plain);
+        uploaded(8, 0x4000, 0x1000, &plain);
+        assert_eq!(memory_changed(0x2000, 0x3000), 0, "beside both");
+        assert!(!stale(7));
+        assert_eq!(memory_changed(0x1800, 0x1900), 1);
+        assert!(stale(7), "marked");
+        assert!(!stale(7), "taken once");
+        assert!(!stale(8));
+        retire(8);
+        assert_eq!(memory_changed(0x4000, 0x5000), 0, "retired: no longer made from it");
+    }
+}

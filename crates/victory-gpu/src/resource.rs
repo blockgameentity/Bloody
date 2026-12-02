@@ -83,7 +83,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResourceDesc {
     dimension: u32,
     alignment: u64,
@@ -99,6 +99,31 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// A 2D, single-mip texture description, for tests that only need the
+    /// fields an upload reads.
+    #[cfg(test)]
+    pub(crate) fn sampled(format: u32, width: u64, height: u32) -> Self {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        }
+    }
+
+    /// Whether the GPU may write it (render target, depth or unordered
+    /// access): its image's content is then the GPU's, not its memory's.
+    pub(crate) fn gpu_writable(&self) -> bool {
+        self.flags & (1 | 2 | 4) != 0
+    }
+
     /// This description as the backend's translation sees it.
     ///
     /// The console's fields are plain numbers in the console's numbering, and
@@ -1202,6 +1227,35 @@ pub(crate) fn unmirrored(address: u64) {
 static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64)>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
 
+/// What each import in [`IMPORTS`] is made of, by the base of its range.
+static IMPORT_HELD: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<u64, victory_vulkan::mirror::Held>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Forgets every import overlapping `start..end` (its pages are other pages
+/// now) and hands what it was made of to `crate::remap`, to be freed once the
+/// GPU is past it. The next view of those bytes imports them again. Answers
+/// how many were retired.
+pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let ranges: Vec<std::ops::Range<u64>> = {
+        let mut all = IMPORTS.lock();
+        let ranges: Vec<_> = all.overlapping(&(start..end)).map(|(r, _)| r.clone()).collect();
+        for r in &ranges {
+            all.remove(r.clone());
+        }
+        ranges
+    };
+    let mut held = IMPORT_HELD.lock();
+    for r in &ranges {
+        if let Some(h) = held.remove(&r.start) {
+            crate::remap::retire(Box::new(h));
+        }
+    }
+    ranges.len() as u64
+}
+
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
 fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
@@ -1379,14 +1433,13 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
             return None;
         }
     };
-    let device = recorder.device().clone();
-    // The memory and the `VkBuffer` are kept for the run: a view over these
-    // pages can be named by any later list, and a buffer destroyed between
-    // frames is a use-after-free the driver is entitled to report.
+    // The memory and the `VkBuffer` are kept until a remap retires them
+    // ([`retire_imports`]), and then until the GPU is past them
+    // (`crate::remap`): a buffer destroyed while a list names it is a
+    // use-after-free the driver is entitled to report.
     hold_import(base, span, import.buffer, import.device_address);
-    // Leaked on purpose, and named: the run keeps title memory as long as the
-    // title does, exactly as the console's allocator does.
-    std::mem::forget((device, memory, buffer));
+    IMPORT_HELD.lock()
+        .insert(base, victory_vulkan::mirror::Held::new(recorder.device(), memory, buffer));
     tracing::debug!(
         base = format_args!("{base:#x}"),
         buffer = format_args!("{:#x}", import.buffer),
@@ -4974,6 +5027,12 @@ extern "win64" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    // A texture the CPU can write: its image is checked against its memory
+    // (`target::cpu_changed`), since no call says when the title writes it.
+    #[cfg(not(windows))]
+    if resource(this).desc.dimension != BUFFER {
+        crate::target::note_mapped(this as usize);
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };

@@ -385,3 +385,34 @@ mod tests {
         assert!(outside < placement.device_address);
     }
 }
+
+/// The memory and buffer of one [`import`], owned: dropping it frees both.
+/// Kept by the caller for as long as any submitted command may name the
+/// buffer, and dropped only once the GPU is past them.
+pub struct Held {
+    device: ash::Device,
+    memory: ash::vk::DeviceMemory,
+    buffer: ash::vk::Buffer,
+}
+
+impl Held {
+    /// Takes ownership of what [`import`] returned.
+    pub fn new(device: &Device, memory: ash::vk::DeviceMemory, buffer: ash::vk::Buffer) -> Held {
+        Held {
+            device: device.device().clone(),
+            memory,
+            buffer,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: made by `import` on this device; the owner drops it only
+        // once no submitted command can name the buffer.
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}

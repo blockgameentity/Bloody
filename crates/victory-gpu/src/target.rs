@@ -47,6 +47,10 @@ static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+mod made;
+pub(crate) use made::{cpu_changed, memory_changed, note_mapped, retire, stale};
+use made::{linear_mip0, span, uploaded};
+
 /// How many were made and how many could not be, for a run's report: a
 /// texture Vulkan cannot express is refused by
 /// [`ResourceDesc::vulkan_image`] and this is where that shows.
@@ -357,7 +361,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
         return None;
     }
-    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    uploaded(key, ptr as u64, span(&desc, needed), &desc);
     Some((target.view.raw(), true))
 }
 
@@ -400,7 +404,7 @@ pub(crate) fn sampled_placed_view(
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");
         return None;
     }
-    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    uploaded(key, addr, span(desc, needed), desc);
     Some((target.view.raw(), true))
 }
 
@@ -555,33 +559,3 @@ pub(crate) fn probe_dump(resource: usize) {
     });
 }
 
-/// Mip 0 of a texture in title memory at `ptr`, as packed rows: the
-/// description's swizzle detiled ([`crate::resource::texture_layout`]), or
-/// `None` when the memory is already linear (or the layout is one this
-/// cannot walk), in which case the bytes are uploaded as they are.
-///
-/// A texture the title streams into its tiled heap is in the console's
-/// swizzle (`SW_4KB_S` unless the description says otherwise); uploaded as
-/// linear rows its icons were streaks of every fourth texel.
-fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> Option<Vec<u8>> {
-    let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1)?;
-    let layout = &texture.planes[0].layout;
-    if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR {
-        return None;
-    }
-    let end = crate::resource::readable_end(ptr as u64)?;
-    if (ptr as u64).saturating_add(texture.size) > end {
-        return None;
-    }
-    let mip = layout.mips.first()?;
-    let row = mip.width as usize * layout.desc.element_bytes as usize;
-    let rows = mip.height as usize;
-    if (row * rows) as u64 != needed {
-        return None;
-    }
-    // SAFETY: the texture's whole layout lies in readable memory (checked).
-    let tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
-    let mut linear = vec![0u8; row * rows];
-    layout.detile(tiled, 0, 0, &mut linear, row, row * rows).ok()?;
-    Some(linear)
-}

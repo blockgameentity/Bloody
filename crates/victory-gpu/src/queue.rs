@@ -946,6 +946,12 @@ fn submit_to_vulkan(lists: &[This]) {
     let mut queue = queue.lock();
     match queue.execute_streams(&streams) {
         Ok(value) => {
+            // What a remap retired is freed once the GPU is past it
+            // (`crate::remap`).
+            crate::remap::note_issued(value);
+            if let Ok(done) = queue.completed() {
+                crate::remap::release(done);
+            }
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_multiple_of(4096) {

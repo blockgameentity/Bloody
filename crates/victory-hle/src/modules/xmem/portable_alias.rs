@@ -10,10 +10,11 @@
 //! (the minimap preview, the arrow icons) sampled as transparent.
 //!
 //! The mapper needs the one thing the page table does not have: which page
-//! is shown at an address. [`VIEWS`] is that, run by run, kept by every map
+//! is shown at an address. [`Books`] is that, run by run (and the other way,
+//! for a DirectStorage write into a page), kept by every map
 //! and unmap in `portable_pages.rs` and by [`map_alias`] itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -27,59 +28,109 @@ struct Run {
     pages: usize,
 }
 
-/// Every mapped run of physical pages, by the address it starts at.
-static VIEWS: Mutex<BTreeMap<usize, Run>> = Mutex::new(BTreeMap::new());
+/// Which physical page is shown where, both ways.
+#[derive(Default)]
+struct Books {
+    /// Every mapped run of physical pages, by the address it starts at.
+    views: BTreeMap<usize, Run>,
+    /// Every address a page is shown at, by `(backing, index)`: what a
+    /// DirectStorage write into a page asks ([`shown_at`]).
+    shown: HashMap<(usize, usize), Vec<usize>>,
+}
 
-/// Notes that `pages` pages from `first` on are now shown at `start`.
+/// The books, behind one lock.
+static BOOKS: Mutex<Option<Books>> = Mutex::new(None);
+
+fn books() -> parking_lot::MappedMutexGuard<'static, Books> {
+    parking_lot::MutexGuard::map(BOOKS.lock(), |b| b.get_or_insert_with(Books::default))
+}
+
+fn key(slice: &PageSlice) -> (usize, usize) {
+    (Arc::as_ptr(&slice.backing) as usize, slice.index)
+}
+
+impl Books {
+    /// Adds a run, both ways.
+    fn insert(&mut self, start: usize, first: &PageSlice, pages: usize) {
+        for k in 0..pages {
+            let page = (Arc::as_ptr(&first.backing) as usize, first.index + k);
+            self.shown.entry(page).or_default().push(start + k * PAGE);
+        }
+        self.views.insert(start, Run { first: first.clone(), pages });
+    }
+
+    /// Cuts `[start, start + len)` out of the runs, keeping what is either
+    /// side; only the pages cut leave [`Books::shown`].
+    fn forget(&mut self, start: usize, len: usize) {
+        let end = start + len;
+        let hit: Vec<usize> = self
+            .views
+            .range(..end)
+            .rev()
+            .take_while(|&(&s, run)| s + run.pages * PAGE > start || s >= start)
+            .filter(|&(&s, run)| s + run.pages * PAGE > start)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in hit {
+            let Some(run) = self.views.remove(&s) else {
+                continue;
+            };
+            let run_end = s + run.pages * PAGE;
+            for at in (s.max(start)..run_end.min(end)).step_by(PAGE) {
+                let page = (Arc::as_ptr(&run.first.backing) as usize, run.first.index + (at - s) / PAGE);
+                if let Some(list) = self.shown.get_mut(&page) {
+                    list.retain(|&a| a != at);
+                    if list.is_empty() {
+                        self.shown.remove(&page);
+                    }
+                }
+            }
+            if s < start {
+                let pages = (start - s) / PAGE;
+                self.views.insert(s, Run { first: run.first.clone(), pages });
+            }
+            if run_end > end {
+                let skip = (end - s) / PAGE;
+                let first = PageSlice {
+                    backing: Arc::clone(&run.first.backing),
+                    index: run.first.index + skip,
+                };
+                self.views.insert(end, Run { first, pages: run.pages - skip });
+            }
+        }
+    }
+
+    /// The page shown at `address`, if it is a physical page.
+    fn slice_at(&self, address: usize) -> Option<PageSlice> {
+        let (&s, run) = self.views.range(..=address).next_back()?;
+        let k = (address - s) / PAGE;
+        (k < run.pages).then(|| PageSlice {
+            backing: Arc::clone(&run.first.backing),
+            index: run.first.index + k,
+        })
+    }
+}
+
+/// Notes that `pages` pages from `first` on are now shown at `start`, and
+/// tells the GPU side the range's pages changed.
 pub(super) fn record(start: usize, first: &PageSlice, pages: usize) {
-    let mut views = VIEWS.lock();
-    forget_in(&mut views, start, pages * PAGE);
-    views.insert(start, Run { first: first.clone(), pages });
+    {
+        let mut books = books();
+        books.forget(start, pages * PAGE);
+        books.insert(start, first, pages);
+    }
+    victory_gpu::remap::memory_remapped(start as u64, (pages * PAGE) as u64);
 }
 
 /// Notes that nothing physical is shown at `[start, start + len)` any more.
 pub(super) fn forget(start: usize, len: usize) {
-    forget_in(&mut VIEWS.lock(), start, len);
+    books().forget(start, len);
+    victory_gpu::remap::memory_remapped(start as u64, len as u64);
 }
 
-/// Cuts `[start, start + len)` out of the runs, keeping what is either side.
-fn forget_in(views: &mut BTreeMap<usize, Run>, start: usize, len: usize) {
-    let end = start + len;
-    let hit: Vec<usize> = views
-        .range(..end)
-        .rev()
-        .take_while(|&(&s, run)| s + run.pages * PAGE > start || s >= start)
-        .filter(|&(&s, run)| s + run.pages * PAGE > start)
-        .map(|(&s, _)| s)
-        .collect();
-    for s in hit {
-        let Some(run) = views.remove(&s) else {
-            continue;
-        };
-        let run_end = s + run.pages * PAGE;
-        if s < start {
-            let pages = (start - s) / PAGE;
-            views.insert(s, Run { first: run.first.clone(), pages });
-        }
-        if run_end > end {
-            let skip = (end - s) / PAGE;
-            let first = PageSlice {
-                backing: Arc::clone(&run.first.backing),
-                index: run.first.index + skip,
-            };
-            views.insert(end, Run { first, pages: run.pages - skip });
-        }
-    }
-}
-
-/// The page shown at `address`, if it is a physical page.
-fn slice_at(views: &BTreeMap<usize, Run>, address: usize) -> Option<PageSlice> {
-    let (&s, run) = views.range(..=address).next_back()?;
-    let k = (address - s) / PAGE;
-    (k < run.pages).then(|| PageSlice {
-        backing: Arc::clone(&run.first.backing),
-        index: run.first.index + k,
-    })
+/// Every address `slice` is shown at.
+pub(super) fn shown_at(slice: &PageSlice) -> Vec<usize> {
+    books().shown.get(&key(slice)).cloned().unwrap_or_default()
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well, in
@@ -88,29 +139,35 @@ fn slice_at(views: &BTreeMap<usize, Run>, address: usize) -> Option<PageSlice> {
 /// address is not page-aligned or a source page is not physical memory (the
 /// pages that are, are mapped all the same, as on Windows).
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
+    let ok = alias(to as usize, from as usize, len as usize);
+    // Outside the books' lock: the GPU side takes its own.
+    victory_gpu::remap::memory_remapped(to, len);
+    ok
+}
+
+fn alias(to: usize, from: usize, len: usize) -> bool {
     if len == 0 {
         return true;
     }
     if to % PAGE != 0 || from % PAGE != 0 || len % PAGE != 0 {
         return false;
     }
-    let mut views = VIEWS.lock();
+    let mut books = books();
     if from == 0 {
-        forget_in(&mut views, to, len);
+        books.forget(to, len);
         return zeros(to, len);
     }
     // Every source page first: the source may overlap the destination.
     let slices: Vec<Option<PageSlice>> =
-        (0..len / PAGE).map(|k| slice_at(&views, from + k * PAGE)).collect();
-    forget_in(&mut views, to, len);
+        (0..len / PAGE).map(|k| books.slice_at(from + k * PAGE)).collect();
+    books.forget(to, len);
     let mut ok = true;
     let mut k = 0;
     while k < slices.len() {
         let at = to + k * PAGE;
         let Some(first) = &slices[k] else {
             ok = false;
-            ok &= zeros(at, PAGE);
+            zeros(at, PAGE);
             k += 1;
             continue;
         };
@@ -136,13 +193,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         if mapped == libc::MAP_FAILED {
             ok = false;
         } else {
-            views.insert(at, Run { first: first.clone(), pages: run });
+            books.insert(at, first, run);
         }
         k += run;
     }
     ok
 }
-
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     ranges.iter().fold(true, |ok, &(to, from, len)| map_alias(to, from, len) & ok)
@@ -172,17 +228,22 @@ mod tests {
         PageSlice { backing: Arc::clone(backing), index }
     }
 
-    /// Cutting a hole in a run keeps both sides, each with the right pages.
+    /// Cutting a hole in a run keeps both sides, each with the right pages,
+    /// and a page is found where it is shown and nowhere it was cut from.
     #[test]
     fn a_forgotten_range_splits_the_run_around_it() {
         let backing = super::super::pages::test_backing();
-        let mut views = BTreeMap::new();
-        views.insert(0x10_0000, Run { first: slice(4, &backing), pages: 8 });
-        forget_in(&mut views, 0x10_0000 + 2 * PAGE, 3 * PAGE);
-        assert_eq!(slice_at(&views, 0x10_0000 + PAGE).map(|s| s.index), Some(5));
-        assert!(slice_at(&views, 0x10_0000 + 3 * PAGE).is_none(), "the hole");
-        assert_eq!(slice_at(&views, 0x10_0000 + 5 * PAGE).map(|s| s.index), Some(9));
-        assert_eq!(slice_at(&views, 0x10_0000 + 7 * PAGE).map(|s| s.index), Some(11));
-        assert!(slice_at(&views, 0x10_0000 + 8 * PAGE).is_none(), "past the run");
+        let mut books = Books::default();
+        books.insert(0x10_0000, &slice(4, &backing), 8);
+        books.insert(0x80_0000, &slice(9, &backing), 1);
+        books.forget(0x10_0000 + 2 * PAGE, 3 * PAGE);
+        assert_eq!(books.slice_at(0x10_0000 + PAGE).map(|s| s.index), Some(5));
+        assert!(books.slice_at(0x10_0000 + 3 * PAGE).is_none(), "the hole");
+        assert_eq!(books.slice_at(0x10_0000 + 5 * PAGE).map(|s| s.index), Some(9));
+        assert_eq!(books.slice_at(0x10_0000 + 7 * PAGE).map(|s| s.index), Some(11));
+        assert!(books.slice_at(0x10_0000 + 8 * PAGE).is_none(), "past the run");
+        let at = |i| books.shown.get(&key(&slice(i, &backing))).cloned().unwrap_or_default();
+        assert_eq!(at(9), vec![0x10_0000 + 5 * PAGE, 0x80_0000], "shown twice");
+        assert!(at(7).is_empty(), "page 7 was in the hole");
     }
 }
