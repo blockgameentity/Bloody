@@ -46,23 +46,23 @@ is not in the table.
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
 | Console services up | `xgameruntime`, GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
-| Pipelines built | **6–8 Vulkan pipelines built** (0 readback timeouts) |
-| Draws issued | **~441–504 draws/s** (`drawn=462` on frame 264, `blocked="nothing"`) |
-| Frames presented | **264 in a 15 s soak** (404 in a 20 s soak), until `--for` ends it |
-| Screenshot | excluded — frame 257 is only a 2-colour white-vs-black triangle (`#ffffffff 51%, #000000ff 49%`, stand-in white texture over black clear; not a real scene) |
+| Vulkan 1.4 backend | `hostImageCopy` (zero-staging texture upload & readback), `maintenance5` (inline shader modules), `maintenance6` (null index buffer binding), `pushDescriptor`, `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness` |
+| Pipelines built | **7 Vulkan pipelines built** (0 readback timeouts) |
+| Draws issued | **630 draws/s** (`drawn=630` on frame 497, `blocked="nothing"`) |
+| Frames presented | **497 in a 20 s soak** (`target/loop/readme-vk14`), until `--for` ends it |
+| Screenshot | excluded — frame 3 currently draws only a 2-colour white-vs-black triangle (`#ffffffff 51%, #000000ff 49%`, stand-in white texture over black clear; excluded by `--assert-picture drawn` until real multi-colour textures/UI render) |
 | Validation | **0 VUIDs, 0 lost devices** under `VK_LAYER_KHRONOS_validation` (`--fail-on-vuid: PASSED`) |
-| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), ~3.0 GB RSS |
+| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), **2699 MiB peak RSS** |
 | Crashes | **none** in the current runs |
 
 ### The status picture
 
-*(Excluded: frame 257 currently draws only a 2-colour white-vs-black triangle from the stand-in texture in Descriptor Set 1, which is not a real scene. A status screenshot will be added once real multi-colour textures/UI render.)*
+*(Excluded: the current frame draws only a 2-colour white-vs-black triangle from the stand-in texture in Descriptor Set 1, which is not a real scene. A status screenshot will be added once real multi-colour textures/UI render.)*
 
 ```
-milestones    first draw yes · first capture frame 21 · first VUID never · 264 presented
-shaders       6 pipelines built · 1 translation refusals · 0 readback timeouts
-picture       3840x2160 drawn: 2 colours (#ffffffff 51%, #000000ff 49%) of 4096 sampled pixels
-gate          --assert-picture not-blank: PASSED (2 colours)
+milestones    first draw yes · first capture never · first VUID never · 497 presented
+shaders       7 pipelines built · 1 translation refusals · 0 readback timeouts
+rss           3 MiB at start, 2699 MiB at end, 2699 MiB peak
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
 ```
 
