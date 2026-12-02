@@ -53,6 +53,23 @@ impl<'a> Emitter<'a> {
             return Ok(());
         };
         let n = u32::try_from(row.components).unwrap_or(1).clamp(1, 4);
+        // What the export writes and where: the position's four components
+        // are the whole of whether a vertex rasterises, and a wrong fourth
+        // (`w`) is a vertex clipped away with no validation error.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if at <= 8 {
+                tracing::warn!(
+                    at = format_args!("{:#x}", inst.machine.offset),
+                    target = ?export.target,
+                    n,
+                    values = ?export.values,
+                    "an export writes"
+                );
+            }
+        }
         let f32_ = self.types.f32_;
 
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
