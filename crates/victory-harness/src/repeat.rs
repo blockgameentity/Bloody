@@ -14,6 +14,8 @@ use crate::cli::Options;
 use crate::report::{Report, json_list, json_quoted, strip_ansi};
 use crate::run::EXIT_ERROR;
 use crate::sample::percentile;
+use std::collections::VecDeque;
+
 use crate::soak_run::soak;
 
 /// Runs the same command `times` times, `parallel` of them at a time.
@@ -57,6 +59,21 @@ fn batch(
                 if attempt > times || failure.lock().is_some() {
                     break;
                 }
+                // One place per run in flight, not one per batch: `--parallel
+                // 8` is eight GPU contexts, and admitting the batch once let
+                // eight of them share one run's VRAM/RAM promise, so the card
+                // was over-subscribed and nothing said so (measured: one run
+                // in eight froze on a timeline value that never arrived, and
+                // the title's own watchdog aborted it). A worker waits for
+                // room rather than starting anyway.
+                let _place = match admitted(budget, fail_fast_hit) {
+                    Ok(Some(place)) => place,
+                    Ok(None) => break,
+                    Err(why) => {
+                        failure.lock().replace(anyhow::anyhow!("--budget: {why}"));
+                        break;
+                    }
+                };
                 match soak(options, budget.max_rss << 20, attempt) {
                     Ok(report) => {
                         if options.fail_fast && (report.crashed || report.stalled) {
@@ -102,6 +119,9 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
     let mut black_runs = 0u64;
     let mut pictured = 0u64;
     let mut losses = 0u64;
+    let mut timeline_runs = 0u64;
+    let mut timeline_worst_ms = 0u64;
+    let mut timeline_worst = String::new();
 
     for (attempt, report) in batch(options, budget, times, options.parallel)? {
         slowest = slowest.max(report.ran);
@@ -153,6 +173,27 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         for thread in &report.waiting_threads {
             println!("           {thread}");
         }
+        // A run that faulted or stalled and never completed GPU work: the
+        // freeze came first and the fault is its symptom (a title watchdog
+        // aborting on stale work looks like a crash). Said here, where the
+        // reader already is, instead of buried in the run's log.
+        let (waits, worst_ms, worst) = timeline_waits(&report.tail);
+        if waits > 0 {
+            timeline_runs += 1;
+            if worst_ms >= timeline_worst_ms {
+                timeline_worst_ms = worst_ms;
+                timeline_worst = worst.clone();
+            }
+            let after = if report.crashed || report.stalled {
+                " - the queue stopped completing work before this fault"
+            } else {
+                ""
+            };
+            println!("           timeline waits {waits}x, worst {worst_ms} ms{after}");
+            if !worst.is_empty() {
+                println!("           {worst}");
+            }
+        }
     }
 
     seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -201,6 +242,12 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         lines.push(format!(
             "device lost   {losses} of {times} runs reported a lost device"
         ));
+    }
+    if timeline_runs > 0 {
+        lines.push(format!(
+            "timeline      {timeline_runs} of {times} runs waited on a GPU value that never arrived"
+        ));
+        lines.push(format!("  worst         {}", timeline_worst.trim()));
     }
     if max_imports > 0 || max_tls > 0 || max_hle > 0 {
         lines.push(format!(
@@ -273,6 +320,53 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         std::process::exit(EXIT_ERROR);
     }
     Ok(())
+}
+
+/// A place for one run of a parallel batch: admission is per run in flight,
+/// so a worker waits for room (a slot, VRAM, RAM) instead of starting anyway
+/// and sharing one run's promise. `Ok(None)` is a batch that is stopping;
+/// `Err` is a budget nothing is running against and nothing can free.
+fn admitted(
+    budget: &budget::Budget,
+    stopping: &AtomicBool,
+) -> Result<Option<budget::Place>, String> {
+    loop {
+        match budget::admit(budget) {
+            Ok(place) => return Ok(Some(place)),
+            Err(why) => {
+                if stopping.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if budget::in_flight() == 0 {
+                    return Err(why);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// How many times a run's tail says the GPU queue never completed work, and
+/// its worst sampled wait (the `wanted`/`at`/`waited_ms` line).
+fn timeline_waits(tail: &VecDeque<String>) -> (u64, u64, String) {
+    let (mut n, mut worst_ms, mut worst) = (0u64, 0u64, String::new());
+    for line in tail {
+        let Some(rest) = line.split("still waiting for a timeline value").nth(1) else {
+            continue;
+        };
+        n += 1;
+        let ms = rest
+            .split("waited_ms=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        if ms >= worst_ms {
+            worst_ms = ms;
+            worst = strip_ansi(line).trim().to_owned();
+        }
+    }
+    (n, worst_ms, worst)
 }
 
 fn tally(list: &mut Vec<(&'static str, u64)>, key: &'static str) {
