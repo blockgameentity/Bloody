@@ -491,6 +491,26 @@ impl<'a> Emitter<'a> {
         Ok(value)
     }
 
+    /// `block[slot]` as the shader loads it, for a probe.
+    ///
+    /// A root parameter that reads zero is a frame with no data and no
+    /// validation message, so the one thing worth being able to see from
+    /// outside is whether the value the shader *loads* is the address the host
+    /// published. `VICTORY_VERTEX_TEST=root` exports its two dwords as colour
+    /// channels, which turns "the block is bound and holds X" into a pixel.
+    pub(crate) fn block_word(&mut self, b: &mut Builder, slot: u32) -> Option<Id> {
+        let block = self.parameters?;
+        let u64_ = b.int(64, false);
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let index = b.constant_u32(slot);
+        let at = b.access_chain(ptr_ty, array, &[index]);
+        Some(b.load(u64_, at))
+    }
+
     /// The workgroup's shared memory, made once.
     fn shared_memory(&mut self, b: &mut Builder) -> Id {
         if let Some(id) = self.shared {

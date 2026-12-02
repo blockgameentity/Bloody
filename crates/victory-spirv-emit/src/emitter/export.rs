@@ -126,14 +126,66 @@ impl<'a> Emitter<'a> {
         // output never reaches the target" -- the second is already ruled out
         // by `VICTORY_FRAGMENT_TEST`, so this one is about the value on the
         // wire between the stages.
+        let vertex_test = std::env::var("VICTORY_VERTEX_TEST").unwrap_or_default();
         let as_colour: Option<[f32; 4]> = if self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
-            && std::env::var_os("VICTORY_VERTEX_TEST").is_some_and(|v| v == "colour")
+            && vertex_test == "colour"
         {
             Some([1.0, 0.0, 1.0, 1.0])
         } else {
             None
         };
+        // `VICTORY_VERTEX_TEST=root`: the block's slot 0, as colour.
+        //
+        // dword 0 of the published address becomes red's low byte, dword 1
+        // green's. A shader that loads zero exports black, one that loads the
+        // address the host published exports something else -- which is the
+        // question "is the parameter block bound" answered with a pixel
+        // instead of with an inference.
+        if vertex_test == "root"
+            && self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+            && n >= 3
+        {
+            if let Some(word) = self.block_word(b, 0) {
+                // The low half of the address, as red: an address the host
+                // published is a host pointer, so its low 32 bits are large
+                // and its top bits are the region -- both are non-zero when
+                // the block is bound and hold the value when it is.
+                let u64_ = b.int(64, false);
+                let u32_ = self.types.u32_;
+                let thirty_two = b.constant_u64(32);
+                let lo = b.uconvert(u32_, word);
+                let high = b.shift_right_logical(u64_, word, thirty_two);
+                let hi = b.uconvert(u32_, high);
+                // The *nibbles* of the address, so a specific value can be
+                // recognised instead of saturating: red is bits 0-7 of the low
+                // half, green bits 8-15, blue bits 16-23, each as 0..1. Two
+                // dwords of a published pointer are then a colour somebody can
+                // compare with `the block a frame reads`.
+                let two_fifty_five = b.constant_u32(255);
+                let eight = b.constant_u32(8);
+                let sixteen = b.constant_u32(16);
+                let r_bits = b.bitwise_and(self.types.u32_, lo, two_fifty_five);
+                let g_shifted = b.shift_right_logical(self.types.u32_, lo, eight);
+                let g_bits = b.bitwise_and(self.types.u32_, g_shifted, two_fifty_five);
+                let b_shifted = b.shift_right_logical(self.types.u32_, lo, sixteen);
+                let b_bits = b.bitwise_and(self.types.u32_, b_shifted, two_fifty_five);
+                let _ = hi;
+                let scale = b.constant_f32(1.0 / 255.0);
+                let f32_ = self.types.f32_;
+                let r_f = b.convert_u_to_f(f32_, r_bits);
+                let g_f = b.convert_u_to_f(f32_, g_bits);
+                let b_f = b.convert_u_to_f(f32_, b_bits);
+                let r = b.fmul(f32_, r_f, scale);
+                let g = b.fmul(f32_, g_f, scale);
+                let blue = b.fmul(f32_, b_f, scale);
+                let one = b.constant_f32(1.0);
+                let vec = b.composite_construct(self.types.f32_4, &[r, g, blue, one]);
+                b.store(row.variable.id, vec);
+                return Ok(());
+            }
+        }
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
         if let Some(colour) = as_colour {
             for k in 0..n {
