@@ -528,6 +528,40 @@ pub const PARAMETERS_BYTES: u64 = PARAMETERS_SLICE_BYTES * PARAMETERS_SLICES;
 static PARAMETERS_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_PARAM_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The `u64` of a slice that says *which* slice it is (slot 63, the last of the
+/// 64 a 512-byte slice holds).
+///
+/// `VICTORY_SLICE_STAMP=1` writes a counter there, and
+/// `VICTORY_VERTEX_TEST=slice` exports it from a vertex program as colour. A
+/// draw whose block reads zeros is then two different facts -- the block is
+/// not bound, or it is bound to a slice nobody wrote -- and only the number
+/// distinguishes them from a draw that read the slice the host had just
+/// published. It is off by default because a signature could name slot 63;
+/// when one does, the stamp is skipped rather than clobbering it.
+pub const SLICE_STAMP_SLOT: u32 = 63;
+
+/// The slot that carries the slice's own *index* (`offset / 512`) when the
+/// stamping is on, so a shader's pixel can be compared with the index the
+/// host's log names for the slice it last wrote: equal means the binding
+/// reached the shader, different means it read an older slice, and the
+/// difference is how many writes stale.
+pub const SLICE_INDEX_SLOT: u32 = 62;
+
+static SLICE_STAMPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static SLICE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_STAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn stamping() -> bool {
+    *SLICE_STAMPING
+        .get_or_init(|| std::env::var_os("VICTORY_SLICE_STAMP").is_some_and(|v| v == "1"))
+}
+
+/// The stamp the last written slice carries: the number a shader's `slice`
+/// pixel is compared against, and zero when the stamping is off.
+pub fn last_stamp() -> u32 {
+    LAST_STAMP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Returns the dynamic byte offset of the most recently published parameter slice.
 pub fn last_parameters_offset() -> u32 {
     LAST_PARAM_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
@@ -555,6 +589,8 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
         if n <= 8 || n.is_multiple_of(256) {
             tracing::info!(
                 offset = off,
+                slice = off / PARAMETERS_SLICE_BYTES as u32,
+                stamp = last_stamp(),
                 words = words.len(),
                 first = words.first().map(|(slot, at)| format!("{slot}:{at:#x}")).unwrap_or_default(),
                 "the block a frame reads was written"
@@ -576,6 +612,7 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
     trace_words(words);
     let idx = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PARAMETERS_SLICES;
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
+    let seq_index = u64::from(idx);
     // SAFETY: the ring buffer is mapped for the process's life with size
     // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
     unsafe {
@@ -588,6 +625,20 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
                 continue;
             }
             u64_ptr.add(slot as usize).write_unaligned(value);
+        }
+        if stamping()
+            && !words
+                .iter()
+                .any(|(slot, _)| *slot == SLICE_STAMP_SLOT || *slot == SLICE_INDEX_SLOT)
+        {
+            let seq = SLICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            LAST_STAMP.store(seq, std::sync::atomic::Ordering::Relaxed);
+            u64_ptr
+                .add(SLICE_STAMP_SLOT as usize)
+                .write_unaligned(u64::from(seq));
+            u64_ptr
+                .add(SLICE_INDEX_SLOT as usize)
+                .write_unaligned(seq_index);
         }
     }
     byte_offset as u32

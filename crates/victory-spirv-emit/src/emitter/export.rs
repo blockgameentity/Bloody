@@ -158,6 +158,65 @@ impl<'a> Emitter<'a> {
                 return Ok(());
             }
         }
+        // `VICTORY_VERTEX_TEST=slice`: three states in one pixel.
+        //
+        // red   = 1 whenever this probe ran at all, so a black frame is "the
+        //         probe is not in the shader that paints" and never "the block
+        //         read zero";
+        // green = this program declares the root-argument block and slot 0 of
+        //         the slice the draw read is non-zero, which is the address the
+        //         host publishes there;
+        // blue  = the low byte of the slice's own stamp
+        //         (`VICTORY_SLICE_STAMP=1` writes it at slot 63, the host's
+        //         log names the one it last wrote). Blue with a number is a
+        //         draw reading a *different* slice than the host's last; blue
+        //         at zero with red on is a block bound to a slice nobody ever
+        //         wrote, which is what a stale dynamic offset looks like.
+        if vertex_test == "slice"
+            && self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+        {
+            let one = b.constant_f32(1.0);
+            let none = b.constant_f32(0.0);
+            let declared = self.parameters.is_some();
+            let mut green = none;
+            let mut blue = none;
+            let mut alpha = one;
+            if declared {
+                let zero64 = b.constant_u64(0);
+                let u32_ = self.types.u32_;
+                if let Some(slot0) = self.block_word(b, 0) {
+                    let anything = b.inotequal(self.types.bool_, slot0, zero64);
+                    green = b.select(self.types.f32_, anything, one, none);
+                }
+                // Slot 63 is `victory_vulkan::pipeline::SLICE_STAMP_SLOT`; the
+                // emit crate does not depend on the back end, so the number is
+                // written here and asserted there.
+                let low_byte = self.types.u32_;
+                let mask = b.constant_u32(255);
+                let scale = b.constant_f32(1.0 / 255.0);
+                if let Some(stamp) = self.block_word(b, 63) {
+                    let low = b.uconvert(low_byte, stamp);
+                    let bits = b.bitwise_and(low_byte, low, mask);
+                    let as_float = b.convert_u_to_f(self.types.f32_, bits);
+                    blue = b.fmul(self.types.f32_, as_float, scale);
+                }
+                // alpha: the *index* of the slice this draw read, low byte. The
+                // host logs the index it last wrote, so equal means the binding
+                // reached the shader and different means a stale slice, by the
+                // distance between the two numbers.
+                if let Some(index) = self.block_word(b, 62) {
+                    let low = b.uconvert(low_byte, index);
+                    let bits = b.bitwise_and(low_byte, low, mask);
+                    let as_float = b.convert_u_to_f(self.types.f32_, bits);
+                    alpha = b.fmul(self.types.f32_, as_float, scale);
+                }
+            }
+            let red = one;
+            let vec = b.composite_construct(self.types.f32_4, &[red, green, blue, alpha]);
+            b.store(row.variable.id, vec);
+            return Ok(());
+        }
         // `VICTORY_VERTEX_TEST=gate`: block[0] != 0 as a colour, so the fetch's
         // own gate is the measurement rather than a reading of the registers it
         // would fill.
