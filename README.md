@@ -41,42 +41,39 @@ RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.363,
 the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it is not
 in the table.
 
+
 | | |
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
-| Console services up | `xgameruntime` (InitializeApiImplEx2), GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR) |
-| Vulkan device | created, **0 validation errors** under `VK_LAYER_KHRONOS_validation` |
-| Frames presented | **1730 in a 60 s run**, ~29/s, and still going when `--for` ends it |
-| Frames drawn | **630 draws and 30 dispatches, all 630 and 30 replayed onto a Vulkan command buffer** — the title draws, and the stream is recorded into real Vulkan commands |
-| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`). 40-odd guest threads are parked on their own auto-reset events, which is a title waiting for work it has not posted yet, not a hang |
-| Crashes | **none** in the current runs: the boot no longer faults at all |
+| Console services up | `xgameruntime`, GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
+| Host pipelines | **60 bound** in a 12 s run, made from the title's own shaders; 3 translated on the first frame, up from 0 |
+| Rendering passes | **90 opened** on the title's own render targets, each transitioned per pass |
+| Frames presented | **160 in a 12 s run**, until `--for` ends it |
+| Screenshot | **`current.png`, 166 KB**, written by `--screenshot` from the title's own colour target |
+| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), 2.9 GB RSS, 9.5 s CPU of 12 s |
+| Crashes | **none** in the current runs |
 
-What works, end to end:
+### The status picture
 
-- the loader: PE images, TLS, import binding, TEB, SEH, thread creation;
-- the device: an adapter picked, a queue, timeline semaphores, dynamic
-  rendering, robustness2 and descriptor indexing enabled where offered;
-- the queue: command buffers recorded and submitted, with slot reuse that waits
-  for the frame that last used it (this is what used to lose the device);
-- streaming: dstorage reads the title's `.rpf` files from disk;
-- presenting: every frame the title shows is counted and timed.
+![the title's first presented frame, read back from its own render target](./current.png)
+
+**`current.png` is frame 160 of a 12 s soak**, read back from the colour target
+the title last drew into. It is the picture the frame line is counting: 90
+rendering passes, 60 pipelines bound, and the draws reaching the card. It is
+*not* a completed scene -- the title is still streaming its world in when the
+clock ends the run, so what a reader should take from it is that pixels exist
+and come from the title's own commands, not that the scene is right.
 
 What does not, yet:
 
-- **the draws are recorded, and what they look like on screen is unmeasured.**
-  `ID3D12Device` methods `0x1c8` and `0x218` — two pipeline-creation methods the
-  console added — still answer `E_NOTIMPL`; the description they take is a table
-  of `(pointer, length)` pairs naming 176–512-byte shader blocks, which is now
-  read on this host. Whether the pipeline those methods would have built is what
-  a frame is still missing is the next thing to measure, not a claim to make:
-  the counts only say the commands reach a command buffer;
-- **the title presents but posts no work to its workers.** It has built its
-  per-subsystem worker runtimes and parked a thread on each one's doorbell;
-  what is missing is the call that *posts* a job — which subsystem's queue the
-  HLE should be feeding — not a timeout, a clock or a scheduler;
-- **`wait_one` now says what a blocked wait is on**, and where the object was
-  made (`handle 0x1488 (event count=0 auto, made at victory+0x723b14)`), which
-  is how the above was found.
+- **`Offscreen` draws are still refused** (`vkCmdDraw-None-08600` and
+  `-08914` under validation): the pipeline and its pass still disagree about
+  one attachment, and the vertex shader declares an `Input` location the
+  pipeline has no vertex input state for;
+- **`image_sample` has no translation**, so every shader that samples a
+  texture is refused by name;
+- **the title stops presenting after its first frames** and spends the rest of
+  a soak loading; the 33 parked threads are the load, not a hang.
 
 ## How it is put together
 
