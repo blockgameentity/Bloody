@@ -153,7 +153,18 @@ pub(crate) fn publish() {
     let words: Vec<(u32, u64)> = parameters(false)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
-        .map(|(slot, at)| (slot, crate::resource::device_address_of(at)))
+        // The address a shader is handed must be one `OpConvertUToPtr` can
+        // dereference: a mirrored heap's, an imported range's, or nothing. A
+        // title pointer in neither is read as device memory at 0x7ff2...,
+        // which faults the GPU and loses the device four seconds into the
+        // frame -- measured at frame 3, the first draw whose clip position is
+        // a real `buffer_load`. So the range is imported here, exactly as
+        // `list::views` imports a vertex buffer's, and the shader gets the
+        // address the driver gave those pages.
+        .map(|(slot, at)| {
+            crate::resource::import_at(at);
+            (slot, crate::resource::device_address_of(at))
+        })
         .collect();
     victory_vulkan::pipeline::write_parameters(&words);
 }
