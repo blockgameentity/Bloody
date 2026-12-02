@@ -1,27 +1,32 @@
 //! Turning an emitted SPIR-V module into something Vulkan will run.
 //!
-//! The emitter's output is a `Vec<u8>` of words; `vkCreateShaderModule`
-//! wants exactly that, so the only work here is the ownership and the check
-//! that the bytes really are a module (a truncated or empty buffer produces
-//! a driver error far away from its cause). The stage is *not* part of a
-//! module: it is given at pipeline creation, so nothing here guesses it.
+//! On Vulkan 1.4 (`maintenance5`), `VkShaderModuleCreateInfo` can be chained
+//! directly onto `VkPipelineShaderStageCreateInfo::p_next` with a null
+//! `VkShaderModule` handle, eliminating `vkCreateShaderModule` /
+//! `vkDestroyShaderModule` churn. Pre-1.4 devices fall back to creating a
+//! `VkShaderModule` object as before.
 
 use ash::vk;
 
 use super::create::Device;
 
-/// A `VkShaderModule` that destroys itself with the device.
+/// SPIR-V magic number (little-endian word 0 of every valid module).
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// A SPIR-V shader ready for pipeline creation: either inline words (Vulkan
+/// 1.4 `maintenance5`) or a `VkShaderModule` destroyed on drop.
 pub struct ShaderModule {
     device: ash::Device,
     handle: vk::ShaderModule,
+    inline_words: Option<Vec<u32>>,
 }
 
 impl Device {
-    /// Creates a shader module from an emitted SPIR-V module.
+    /// Prepares an emitted SPIR-V module for pipeline creation.
     ///
-    /// Fails before touching the driver when `spirv` is empty or not a
-    /// whole number of words, because both are mistakes in the emitter
-    /// rather than something a driver can report usefully.
+    /// When Vulkan 1.4 `maintenance5` is enabled, stores the validated SPIR-V
+    /// words for inline `VkShaderModuleCreateInfo` chaining without creating a
+    /// driver `VkShaderModule` handle. Otherwise calls `vkCreateShaderModule`.
     pub fn shader_module(&self, spirv: &[u8]) -> Result<ShaderModule, String> {
         if spirv.is_empty() {
             return Err("an empty SPIR-V module".to_owned());
@@ -33,6 +38,23 @@ impl Device {
             ));
         }
         let words = words(spirv);
+        if self.extensions.maintenance5 {
+            if words.first().copied() != Some(SPIRV_MAGIC) {
+                return Err(format!(
+                    "not a SPIR-V module (magic {:#x}, expected {SPIRV_MAGIC:#x})",
+                    words.first().copied().unwrap_or(0)
+                ));
+            }
+            tracing::debug!(
+                words = words.len(),
+                "shader module prepared inline (Vulkan 1.4 maintenance5)"
+            );
+            return Ok(ShaderModule {
+                device: self.device().clone(),
+                handle: vk::ShaderModule::null(),
+                inline_words: Some(words),
+            });
+        }
         let create = vk::ShaderModuleCreateInfo::default().code(&words);
         // SAFETY: `words` is a whole number of words, and `self` owns the
         // device it is created on.
@@ -44,33 +66,36 @@ impl Device {
         Ok(ShaderModule {
             device: self.device().clone(),
             handle,
+            inline_words: None,
         })
     }
 }
 
 impl ShaderModule {
-    /// The handle, for a pipeline's stage.
+    /// The handle, for a pipeline's stage (or `vk::ShaderModule::null()` when
+    /// using Vulkan 1.4 `maintenance5` inline creation).
     pub fn handle(&self) -> vk::ShaderModule {
         self.handle
+    }
+
+    /// The SPIR-V words when using Vulkan 1.4 `maintenance5` inline pipeline
+    /// stage creation, or `None` when backed by a `VkShaderModule` handle.
+    pub fn inline_code(&self) -> Option<&[u32]> {
+        self.inline_words.as_deref()
     }
 }
 
 impl Drop for ShaderModule {
     fn drop(&mut self) {
-        // SAFETY: created by this object, and we hold the device clone that
-        // created it, so the device cannot have been dropped first.
-        unsafe { self.device.destroy_shader_module(self.handle, None) };
+        if self.handle != vk::ShaderModule::null() {
+            // SAFETY: created by this object, and we hold the device clone that
+            // created it, so the device cannot have been dropped first.
+            unsafe { self.device.destroy_shader_module(self.handle, None) };
+        }
     }
 }
 
 /// The module's bytes as the `u32` words `vkCreateShaderModule` takes.
-///
-/// `spirv` is already little-endian (SPIR-V is defined that way), so this is
-/// a reinterpretation, not a byte swap.
 fn words(spirv: &[u8]) -> Vec<u32> {
-    // `bytemuck` is the checked form of exactly this reinterpretation: it
-    // verifies the length and `u32`'s alignment (guaranteed, since `spirv`
-    // came from a `Vec<u32>`'s bytes), and returns a borrow rather than a
-    // copy. The length check is done by the caller.
     bytemuck::cast_slice(spirv).to_vec()
 }

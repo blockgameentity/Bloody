@@ -185,11 +185,29 @@ impl CommandBuffer<'_> {
         index_type: vk::IndexType,
     ) {
         // SAFETY: recording is open, and `buffer` was created with
-        // `INDEX_BUFFER` usage, which is the caller's one obligation.
+        // `INDEX_BUFFER` usage (or is `VK_NULL_HANDLE` under Vulkan 1.4
+        // `maintenance6`), which is the caller's one obligation.
         unsafe {
             self.device()
                 .cmd_bind_index_buffer(self.raw(), buffer, offset, index_type)
         };
+        self.index_buffer.set(true);
+    }
+
+    /// Ensures an index buffer is bound before an indexed draw.
+    ///
+    /// On Vulkan 1.4 (`maintenance6`), binding `VK_NULL_HANDLE` is valid and
+    /// avoids `VUID-vkCmdDrawIndexed-None-07312` when a title issues an
+    /// indexed draw whose console index buffer was not mirrored.
+    pub(crate) fn ensure_index_buffer(&self) -> bool {
+        if self.index_buffer.get() {
+            return true;
+        }
+        if self.backend_device().extensions.maintenance6 {
+            self.bind_index_buffer(vk::Buffer::null(), 0, vk::IndexType::UINT16);
+            return true;
+        }
+        false
     }
 
     /// Whether a rendering pass is open: what a graphics bind needs.
@@ -246,7 +264,7 @@ impl CommandBuffer<'_> {
         first_instance: u32,
     ) {
         self.note_draw(self.can_draw());
-        if !self.can_draw() {
+        if !self.can_draw() || !self.ensure_index_buffer() {
             return;
         }
         // SAFETY: as `draw`; the index buffer is bound.

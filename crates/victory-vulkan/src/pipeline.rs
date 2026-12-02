@@ -932,8 +932,28 @@ impl Pipeline {
         if stages.is_empty() {
             return Err("a graphics pipeline needs a stage".to_owned());
         }
-        let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> =
-            stages.iter().map(Stage::info).collect();
+        // Vulkan 1.4 `maintenance5`: keep inline `VkShaderModuleCreateInfo`
+        // structs alive in a fixed-size Vec so their pointers remain valid
+        // across `vkCreateGraphicsPipelines`.
+        let mut inline_modules: Vec<Option<vk::ShaderModuleCreateInfo<'_>>> = stages
+            .iter()
+            .map(|s| {
+                s.module
+                    .inline_code()
+                    .map(|code| vk::ShaderModuleCreateInfo::default().code(code))
+            })
+            .collect();
+        let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> = stages
+            .iter()
+            .zip(inline_modules.iter_mut())
+            .map(|(s, inline)| {
+                let mut info = s.info();
+                if let Some(smci) = inline {
+                    info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
+                }
+                info
+            })
+            .collect();
         // The console's fetch, done by the hardware: one binding whose
         // stride is the title's vertex view, one attribute per declared
         // location, all `R32G32B32A32_SFLOAT` at 16-byte steps because the
@@ -1061,8 +1081,15 @@ impl Pipeline {
             stage: vk::ShaderStageFlags::COMPUTE,
             module,
         };
+        let mut inline_module = module
+            .inline_code()
+            .map(|code| vk::ShaderModuleCreateInfo::default().code(code));
+        let mut stage_info = stage.info();
+        if let Some(ref mut smci) = inline_module {
+            stage_info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
+        }
         let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage.info())
+            .stage(stage_info)
             .layout(layout.handle());
         // SAFETY: the stage borrows a live module, the layout was made by
         // this device, and no pipeline cache is given.

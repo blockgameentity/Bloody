@@ -225,6 +225,7 @@ impl<'a> Pool<'a> {
                 pass_open: std::cell::Cell::new(false),
                 graphics_pipeline: std::cell::Cell::new(false),
                 compute_pipeline: std::cell::Cell::new(false),
+                index_buffer: std::cell::Cell::new(false),
             })
             .collect())
     }
@@ -263,6 +264,8 @@ pub struct CommandBuffer<'a> {
     pub(crate) graphics_pipeline: std::cell::Cell<bool>,
     /// Whether a compute pipeline is bound: what a dispatch needs.
     pub(crate) compute_pipeline: std::cell::Cell<bool>,
+    /// Whether an index buffer has been bound in this recording.
+    pub(crate) index_buffer: std::cell::Cell<bool>,
 }
 
 impl<'a> CommandBuffer<'a> {
@@ -277,6 +280,7 @@ impl<'a> CommandBuffer<'a> {
             pass_open: std::cell::Cell::new(false),
             graphics_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
+            index_buffer: std::cell::Cell::new(false),
         }
     }
 
@@ -313,6 +317,7 @@ impl<'a> CommandBuffer<'a> {
         unsafe { self.device.device().begin_command_buffer(self.buffer, &info) }
             .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
         self.recording = true;
+        self.index_buffer.set(false);
         Ok(())
     }
 
