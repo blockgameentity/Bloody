@@ -1311,7 +1311,14 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // exactly what the first version of this did, one 2 MiB request at a time.
     const ALIGN: u64 = 4096;
     let base = address & !(ALIGN - 1);
-    let span = 2 << 20;
+    // The span must lie inside the host's mapping of these pages: importing
+    // 2 MiB from a 4 KiB-aligned base walks off the end of a small allocation
+    // into unmapped address space, and a shader's read there faults the GPU --
+    // the device is lost, with no validation message to name the range.
+    let span = (2 << 20).min(mapped_end(base).map_or(u64::MAX, |end| end.saturating_sub(base)));
+    if span < ALIGN {
+        return None;
+    }
     let queue = crate::record::shared()?;
     let recorder = queue.lock();
     let (import, memory, buffer) = match victory_vulkan::mirror::import(
@@ -1347,6 +1354,31 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         "a title page range is imported"
     );
     Some(import.buffer)
+}
+
+/// The end of the host mapping that holds `address`, from `/proc/self/maps`:
+/// the most bytes an import may cover from a base inside that mapping.
+fn mapped_end(address: u64) -> Option<u64> {
+    use std::io::BufRead;
+    let file = std::fs::File::open("/proc/self/maps").ok()?;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.ok()?;
+        let (range, _) = line.split_once(' ')?;
+        let (start, end) = range.split_once('-')?;
+        let (start, end) = (
+            u64::from_str_radix(start, 16).ok()?,
+            u64::from_str_radix(end, 16).ok()?,
+        );
+        if address >= start && address < end {
+            return Some(end);
+        }
+        // The maps are in address order: the first entry past the address is
+        // the one that would hold it, and there is no mapping to import.
+        if start > address {
+            return None;
+        }
+    }
+    None
 }
 
 /// The buffer and offset a console address names, or `None` when the address
