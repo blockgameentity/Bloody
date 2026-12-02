@@ -9,72 +9,13 @@ use std::ffi::CStr;
 
 use ash::vk;
 
-use super::features::{available_extensions, available_features};
+use super::features::{Extensions, available_extensions, available_features};
 use super::queue;
 
-/// Which optional device extensions the backend got, so a caller can tell a
-/// fast path from the fallback rather than assuming.
 /// `VK_EXT_robustness2`'s name. A literal because this fork's `ash` has no
 /// constant for it: the extension's module is generated only when it is
 /// listed in the generator's table, and the older ones are not.
 const ROBUSTNESS_2_NAME: &std::ffi::CStr = c"VK_EXT_robustness2";
-
-/// Which optional device extensions the backend got.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Extensions {
-    /// `VK_KHR_buffer_device_address`: a heap can report a GPU address.
-    pub buffer_device_address: bool,
-    /// `VK_EXT_descriptor_buffer`: a descriptor heap can live in a buffer.
-    pub descriptor_buffer: bool,
-    /// `VK_EXT_multi_draw`: several draws behind one call, which is what a
-    /// console command signature that concatenates draw arguments becomes.
-    pub multi_draw: bool,
-    /// `VK_EXT_conditional_rendering`: a draw or dispatch predicated on a
-    /// word in memory, which is a console signature's predication.
-    pub conditional_rendering: bool,
-    /// `VK_KHR_swapchain`: a surface can be presented through the device.
-    ///
-    /// Without it `ash`'s swapchain functions are never loaded, and calling
-    /// one is a panic rather than an error — which is exactly what a window
-    /// on a real driver hit.
-    pub swapchain: bool,
-    /// `VkPhysicalDeviceVulkan13Features::synchronization2`: the recording
-    /// layer's barriers go through `vkCmdPipelineBarrier2`.
-    ///
-    /// A feature, not an extension: the entry point always resolves, and
-    /// calling it without the feature enabled is undefined behaviour the
-    /// driver turns into a SIGSEGV. This is the flag that says it is safe.
-    pub synchronization2: bool,
-    /// `VK_EXT_robustness2`: a null descriptor reads zero and an
-    /// out-of-range buffer access is clamped, which is the console's own
-    /// rule and the reason the emitter need not spell it out.
-    pub robustness2: bool,
-    /// `VkPhysicalDeviceVulkan12Features::descriptorIndexing` and the four
-    /// rules the console's heaps need: a runtime-sized descriptor array,
-    /// non-uniform indexing into sampled image and sampler arrays, partially
-    /// bound sets, and variable descriptor counts.
-    pub descriptor_indexing: bool,
-    /// `VK_EXT_external_memory_dma_buf` with `VK_KHR_external_memory_fd`: a
-    /// heap can be exported to and imported from a DMA-BUF. Always false off
-    /// Linux, where there is no such fd.
-    pub dma_buf: bool,
-    /// `VK_EXT_external_memory_host`: a page of the title's own memory can be
-    /// imported as a `VkDeviceMemory`, so a shader reads the bytes the title
-    /// wrote through the pointer its allocator gave it.
-    ///
-    /// This is what a console title's `VirtualAlloc` memory needs. Without it
-    /// a title's geometry lives in pages Vulkan has never heard of, and the
-    /// vertex buffer it binds names no buffer at all.
-    pub external_memory_host: bool,
-    /// `VkPhysicalDeviceVulkan12Features::dynamicRendering`.
-    ///
-    /// `vkCmdBeginRendering` is a 1.3 entry point: it resolves on every
-    /// device, and calling it without the feature enabled is undefined
-    /// behaviour rather than an error. [`crate::command`] and
-    /// [`crate::pipeline`] both create or record on that promise, so a
-    /// device without it is refused at creation.
-    pub dynamic_rendering: bool,
-}
 
 use crate::loader::entry;
 
@@ -541,6 +482,7 @@ fn open(
              can run: a console address is a physical pointer, and the parameter block is u64"
         );
     }
+    let mut vk14 = offered.vulkan_1_4_features();
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs)
@@ -549,6 +491,10 @@ fn open(
     // is written once, so it is acyclic, and every struct is a local of this
     // function that outlives the `vkCreateDevice` call below.
     let mut chain: *mut std::ffi::c_void = std::ptr::null_mut();
+    if offered.vulkan_1_4 {
+        vk14.p_next = chain;
+        chain = std::ptr::from_mut(&mut vk14).cast::<std::ffi::c_void>();
+    }
     if offered.descriptor_indexing {
         indexing.p_next = chain;
         chain = std::ptr::from_mut(&mut indexing).cast::<std::ffi::c_void>();
@@ -602,6 +548,16 @@ fn open(
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
         dynamic_rendering: offered.dynamic_rendering,
+        vulkan_1_4: offered.vulkan_1_4,
+        push_descriptor: offered.push_descriptor,
+        host_image_copy: offered.host_image_copy,
+        dynamic_rendering_local_read: offered.dynamic_rendering_local_read,
+        maintenance5: offered.maintenance5,
+        maintenance6: offered.maintenance6,
+        index_type_uint8: offered.index_type_uint8,
+        vertex_attribute_instance_rate_divisor: offered.vertex_attribute_instance_rate_divisor,
+        shader_subgroup_rotate: offered.shader_subgroup_rotate,
+        pipeline_robustness: offered.pipeline_robustness,
     };
     if !extensions.swapchain {
         // A device that cannot present is not one this backend can use; say
@@ -628,6 +584,12 @@ fn open(
         robustness2 = extensions.robustness2,
         descriptor_indexing = extensions.descriptor_indexing,
         dma_buf = extensions.dma_buf,
+        vulkan_1_4 = extensions.vulkan_1_4,
+        push_descriptor = extensions.push_descriptor,
+        host_image_copy = extensions.host_image_copy,
+        dynamic_rendering_local_read = extensions.dynamic_rendering_local_read,
+        maintenance5 = extensions.maintenance5,
+        maintenance6 = extensions.maintenance6,
         "device created"
     );
     // SAFETY: the queue belongs to a device this function just created, and

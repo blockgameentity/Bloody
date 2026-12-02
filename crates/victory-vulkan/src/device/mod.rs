@@ -18,6 +18,7 @@ mod shader;
 pub use shader::ShaderModule;
 
 pub use create::{Device, create};
+pub use features::Extensions;
 pub use queue::{PRIORITY, family, wanted};
 
 #[cfg(test)]
