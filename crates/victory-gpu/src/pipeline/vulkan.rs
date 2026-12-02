@@ -626,9 +626,9 @@ fn make(
         }
     }
     let width = |n: usize| match n {
-        // A 1-dword attribute in a packed D3D/Scaleform vertex is `B8G8R8A8_UNORM`
-        // (D3DCOLOR): byte 0 is `.z` (blue / Scaleform batch index), byte 3 is `.w` (alpha).
-        1 => victory_vulkan::stream::handles::format(44),  // B8G8R8A8_UNORM
+        // A 1-dword attribute in a packed DXGI/Scaleform vertex is `R8G8B8A8_UNORM`
+        // (DXGI 28): byte 2 is `.z` (Scaleform batch index), byte 3 is `.w` (AA alpha).
+        1 => victory_vulkan::stream::handles::format(37),  // R8G8B8A8_UNORM
         2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
         3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
