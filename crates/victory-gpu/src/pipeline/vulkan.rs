@@ -262,6 +262,46 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     slot
 }
 
+/// Binds a `View::Placed` 2D texture at `addr` into Descriptor Set 1 via
+/// Vulkan 1.4 `hostImageCopy` and returns its slot (`1..=255`), or `0`.
+pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
+    if addr < 0x10000 {
+        return 0;
+    }
+    static PLACED_SLOTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(128);
+    {
+        let map = PLACED_SLOTS.lock();
+        if let Some(slot) = map.as_ref().and_then(|m| m.get(&addr).copied()) {
+            return slot;
+        }
+    }
+    let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
+        return 0;
+    };
+    let Some(recorder) = crate::record::shared() else {
+        return 0;
+    };
+    let Some((view_raw, shader_read_only)) =
+        crate::target::sampled_placed_view(recorder.lock().device(), addr, desc)
+    else {
+        return 0;
+    };
+    let raw_slot = NEXT_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = 128 + ((raw_slot - 128) % (victory_vulkan::pipeline::SAMPLED_COUNT - 128));
+    bound.update_sampled_raw(slot, view_raw, shader_read_only);
+    PLACED_SLOTS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(addr, slot);
+    tracing::info!(
+        addr = format_args!("{addr:#x}"),
+        slot,
+        "bound placed title texture into Descriptor Set 1 via hostImageCopy"
+    );
+    slot
+}
+
 /// Same as [`sets_command`], binding the parameters ring at `offset`.
 pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
     let bound = BOUND.get()?.as_ref()?;

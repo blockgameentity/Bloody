@@ -143,6 +143,15 @@ fn stamp_table_slots(table_host: u64) {
             View::Shader(res, _) if res != 0 && target_host.is_none() => {
                 crate::pipeline::vulkan::bind_sampled_texture(res)
             }
+            View::Placed(false, res_words, view_words) => {
+                let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
+                let desc = crate::resource::ResourceDesc::from_words(res_words);
+                if desc.vulkan_image().is_ok() {
+                    crate::pipeline::vulkan::bind_placed_texture(addr, &desc)
+                } else {
+                    0
+                }
+            }
             _ => 0,
         };
         // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title

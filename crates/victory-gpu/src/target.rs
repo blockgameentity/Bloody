@@ -278,6 +278,42 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     Some((target.view.raw(), true))
 }
 
+/// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,
+/// creating its Vulkan image and uploading mip-0 texels via Vulkan 1.4
+/// `hostImageCopy` on first use.
+pub(crate) fn sampled_placed_view(
+    device: &Device,
+    addr: u64,
+    desc: &ResourceDesc,
+) -> Option<(u64, bool)> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let key = addr as usize;
+    if let Some(targets) = TARGETS.lock().as_ref()
+        && let Some(target) = targets.get(&key)
+    {
+        return Some((target.view.raw(), true));
+    }
+    let vk_desc = desc.vulkan_image().ok()?;
+    let needed = victory_vulkan::upload::byte_size(vk_desc.format, vk_desc.width, vk_desc.height)?;
+    // Ensure the address lies inside a live mapped range of sufficient size.
+    let (_start, end) = crate::resource::mapped_range(addr)?;
+    if addr.saturating_add(needed) > end {
+        return None;
+    }
+    image(device, key as This, desc)?;
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&key)?;
+    // SAFETY: `addr..addr+needed` is verified to lie inside a live host mapping.
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
+    if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
+        tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");
+        return None;
+    }
+    Some((target.view.raw(), true))
+}
+
 /// The handles a rendering pass names for `resource`, with its format and
 /// size: `(image, view, format, width, height)`, all of them numbers so this
 /// crate keeps its distance from `ash`.

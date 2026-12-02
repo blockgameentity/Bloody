@@ -125,6 +125,14 @@ impl ResourceDesc {
     pub(crate) fn vulkan_image(&self) -> Result<victory_vulkan::image::Description, String> {
         self.content().image()
     }
+
+    /// Reconstructs a `ResourceDesc` from the 14 raw `u32` words stored in
+    /// `View::Placed`.
+    pub(crate) fn from_words(words: [u32; 14]) -> Self {
+        // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`),
+        // matching the exact D3D12_RESOURCE_DESC layout copied into `View::Placed`.
+        unsafe { std::mem::transmute::<[u32; 14], ResourceDesc>(words) }
+    }
 }
 
 #[cfg(windows)]
@@ -1403,7 +1411,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
 
 /// The host mapping that holds `address`, from `/proc/self/maps`:
 /// `(start, end)` of the range the kernel has there.
-fn mapped_range(address: u64) -> Option<(u64, u64)> {
+pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
     use std::io::BufRead;
     let file = std::fs::File::open("/proc/self/maps").ok()?;
     for line in std::io::BufReader::new(file).lines() {
