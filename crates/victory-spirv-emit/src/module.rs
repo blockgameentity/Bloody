@@ -285,14 +285,21 @@ impl Module {
         });
         let combined = self.builder.sampled_image_type(image);
         let array = self.builder.array(combined, count);
+        // `Builder::variable` takes the *pointee* and makes the pointer: the
+        // parameter block passes its struct type for the same reason. Handing
+        // it a pointer made `%_ptr_UniformConstant__ptr_UniformConstant__arr_`
+        // -- a pointer to a pointer -- which `spirv-val` refused for every
+        // module with "In Logical addressing, variables can only allocate a
+        // pointer to the StorageBuffer or Workgroup storage classes". That was
+        // the whole of the earlier failure, and nothing about it was
+        // architectural.
         let space = victory_spirv::enums::StorageClass::UniformConstant;
-        let ptr = self.builder.pointer(space, array);
-        let id = self.builder.variable(ptr, space, None);
+        let id = self.builder.variable(array, space, None);
         self.builder
             .decorate(id, victory_spirv::enums::Decoration::DescriptorSet, &[SAMPLED_SET]);
         self.builder
             .decorate(id, victory_spirv::enums::Decoration::Binding, &[0]);
-        let variable = Variable { id, ty: ptr, space };
+        let variable = Variable { id, ty: array, space };
         self.sampled = Some(variable);
         variable
     }
