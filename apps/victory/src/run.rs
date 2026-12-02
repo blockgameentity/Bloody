@@ -1057,6 +1057,11 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper, as on Windows.
+    // Without it `VICTORY_SKIP_MOVIE` (the soak's default) did nothing here,
+    // and every soak sat through the intro movie in real time.
+    victory_hle::modules::bink::announce();
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
