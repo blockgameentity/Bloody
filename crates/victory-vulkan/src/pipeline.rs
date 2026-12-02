@@ -87,7 +87,13 @@ impl Layout {
     /// `STORAGE_BUFFER` binding so each draw pushes its slice directly via
     /// `vkCmdPushDescriptorSet` without a pooled descriptor set.
     pub fn new(device: &Device) -> Result<Layout, String> {
-        let push_parameters = device.extensions.push_descriptor;
+        // `VICTORY_PUSH_DESCRIPTORS=0`: use pooled descriptor sets for the
+        // parameter block instead of Vulkan 1.4's push descriptors. The push is
+        // the only thing that binds set 0 when it is on, so a shader that reads
+        // zero through a push and a real address through a pooled set says which
+        // of the two paths is broken.
+        let push_parameters = device.extensions.push_descriptor
+            && std::env::var_os("VICTORY_PUSH_DESCRIPTORS").is_none_or(|v| v != "0");
         let wanted = bindings();
         let mut sets = Vec::with_capacity(wanted.len());
         for (set_index, binding) in wanted.iter().enumerate() {
