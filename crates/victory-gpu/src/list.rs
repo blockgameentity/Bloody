@@ -1410,6 +1410,8 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // before the list is locked: making one takes the queue's lock.
         let command = crate::pipeline::vulkan::bind_command(&crate::pipeline::shaders_of(pipeline));
         if let Some(command) = command {
+            // Kept as state as well: a draw on another list has to re-emit it.
+            crate::pipeline::vulkan::remember_bind(command.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
             }

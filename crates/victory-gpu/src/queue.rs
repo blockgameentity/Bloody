@@ -747,6 +747,44 @@ fn submit_to_vulkan(lists: &[This]) {
     let Some(streams) = crate::list::vulkan_streams(lists) else {
         return;
     };
+    // Every submitted list gets the pipeline state the title has set.
+    //
+    // A console title's bind is title-wide; Vulkan's is per command buffer,
+    // and each list here becomes its own buffer. The stream dump showed the
+    // consequence: the lists that draw read `end_rendering,begin_target,draw`
+    // with no bind at all, because the bind went to whichever list
+    // `SetPipelineState` was called on -- a different buffer.
+    //
+    // So each stream is given the bind in force, before its first pass. This
+    // is the last place that can still change the buffer, and it is the only
+    // one that sees every list at once.
+    let streams: Vec<victory_vulkan::stream::Stream> =
+        match crate::pipeline::vulkan::current_bind() {
+            None => streams,
+            Some(bind) => streams
+                .into_iter()
+                .map(|stream| {
+                    let mut stream = stream;
+                    if stream
+                        .commands()
+                        .iter()
+                        .any(|c| c.name() == "begin_target" || c.name() == "begin_rendering")
+                    {
+                        let mut with = victory_vulkan::stream::Stream::new();
+                        // A pass that is already open when this list starts
+                        // gets its bind after that opening command, not before.
+                        for command in stream.commands() {
+                            with.push(command.clone());
+                            if command.name() == "begin_target" || command.name() == "begin_rendering" {
+                                with.push(bind.clone());
+                            }
+                        }
+                        stream = with;
+                    }
+                    stream
+                })
+                .collect(),
+        };
     let Some(queue) = crate::record::shared() else {
         return;
     };

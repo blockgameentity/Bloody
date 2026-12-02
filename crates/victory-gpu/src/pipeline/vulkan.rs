@@ -61,6 +61,34 @@ pub(crate) fn counts() -> (u64, u64) {
     )
 }
 
+/// The bind command for the pipeline the title last set, whatever list it was
+/// set on.
+///
+/// A console title's pipeline state is *title-wide*; Vulkan's is per command
+/// buffer, and `Record::execute_streams` gives each list its own buffer. The
+/// stream dump makes the consequence plain: the lists that draw read
+/// `end_rendering,begin_target,draw` with **no bind at all**, because the bind
+/// went to whichever list `SetPipelineState` was called on. Replaying a bind
+/// differently inside one stream cannot bridge two buffers.
+///
+/// So the bind is kept as state and re-emitted into each list as it is
+/// submitted, which is the only place that can still change the buffer.
+///
+/// Keyed by nothing on purpose: an earlier version keyed it by the title
+/// pipeline's address and never matched (`have_command=false`), because an
+/// interface query can hand back a different pointer for the same object.
+static LAST_BIND: Mutex<Option<Command>> = Mutex::new(None);
+
+/// Remembers `command` as the bind in force for later lists.
+pub(crate) fn remember_bind(command: Command) {
+    *LAST_BIND.lock() = Some(command);
+}
+
+/// The bind in force, if a title pipeline has been made one.
+pub(crate) fn current_bind() -> Option<Command> {
+    LAST_BIND.lock().clone()
+}
+
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
 /// have does so every frame.
 fn refused(shaders: &[Arc<Shader>], why: &str) {

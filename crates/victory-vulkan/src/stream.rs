@@ -504,8 +504,40 @@ impl Stream {
     /// error a replay can raise is an extension the device does not have, and
     /// it names the command that needed it.
     pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        // A graphics bind is issued *after* the pass opens, not before it.
+        //
+        // The console records `SetPipelineState` and `OMSetRenderTargets` in
+        // the order the title calls them, which is the bind first, so the
+        // stream reads `bind_pipeline, begin_target, draw`. Replayed verbatim
+        // that binds outside the pass -- and `vkCmdBindPipeline(GRAPHICS)`
+        // outside a dynamic rendering pass does not take, so the draw that
+        // follows has no pipeline (`vkCmdDraw-None-08600`).
+        //
+        // So a graphics bind is held and issued again the moment the pass it
+        // belongs to opens. The recorded stream is untouched: `commands()`
+        // still says what the title did, and this is only how it is replayed.
+        let mut held: Option<&Command> = None;
         for command in &self.commands {
+            let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
             command.record(commands)?;
+            if opens {
+                if let Some(bind) = held.take() {
+                    bind.record(commands)?;
+                }
+            }
+            if let Command::BindPipeline {
+                point: vk::PipelineBindPoint::GRAPHICS,
+                ..
+            } = command
+            {
+                // If the pass was already open the bind above took effect and
+                // there is nothing to hold; outside one it did not.
+                if commands.pass_is_open() {
+                    commands.bind_graphics(true);
+                } else {
+                    held = Some(command);
+                }
+            }
         }
         Ok(())
     }
