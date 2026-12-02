@@ -16,6 +16,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 fn to_color_attachment(image: vk::Image) -> Barrier {
     Barrier::Image {
         image,
+        aspect: vk::ImageAspectFlags::COLOR,
         from: vk::ImageLayout::UNDEFINED,
         to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         src: vk::PipelineStageFlags2::TOP_OF_PIPE,
@@ -68,6 +69,7 @@ fn an_image_barrier_to_the_same_layout_is_still_one_barrier() {
     let image = vk::Image::from_raw(1);
     let barrier = Barrier::Image {
         image,
+        aspect: vk::ImageAspectFlags::COLOR,
         from: vk::ImageLayout::GENERAL,
         to: vk::ImageLayout::GENERAL,
         src: vk::PipelineStageFlags2::ALL_COMMANDS,
