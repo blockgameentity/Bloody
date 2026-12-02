@@ -82,6 +82,24 @@ fn is_stack_sensitive(symbol: &victory_pe::ImportSymbol) -> bool {
     )
 }
 
+/// `VICTORY_TRACE_CALLS=dll:<part>[,<part>...]`: only imports of DLLs whose
+/// name contains one of the parts (any case) are traced. A title idling in a
+/// menu fills the 4096-call ring with `QueryPerformanceCounter` and maths in
+/// well under a second; the platform calls a stuck screen is waiting on
+/// (`xgameruntime`, `xuser` ...) are what is worth keeping.
+fn in_traced_dlls(dll: &str) -> bool {
+    static PARTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let parts = PARTS.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_CALLS")
+            .ok()
+            .and_then(|v| v.strip_prefix("dll:").map(str::to_owned))
+            .map(|v| v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    let dll = dll.to_ascii_lowercase();
+    parts.is_empty() || parts.iter().any(|p| dll.contains(p.as_str()))
+}
+
 /// Ultra-hot CRT, lock, and TLS imports that fire millions of times during boot
 /// and drown the 4096-entry call trace ring while bouncing the global `NEXT`
 /// counter across all guest cores. Left untraced unless `VICTORY_TRACE_CALLS=all`.
@@ -707,7 +725,8 @@ impl LoadedImage {
                             Some(block)
                                 if provenance == Provenance::Hle
                                     && !is_stack_sensitive(&entry.symbol)
-                                    && !is_hot_noise(&entry.symbol) =>
+                                    && !is_hot_noise(&entry.symbol)
+                                    && in_traced_dlls(&module.dll) =>
                             {
                                 let name: &'static str = Box::leak(
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),

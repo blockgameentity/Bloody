@@ -237,7 +237,8 @@ enum Command {
         /// that were simply not the ones meant.
         #[arg(long, value_name = "RVA[:LEN]")]
         disasm: Option<String>,
-        /// Find `.pdata` functions referencing an IAT import, export, or hex RVA.
+        /// Find `.pdata` functions referencing an IAT import, export, or hex RVA;
+        /// `disp:<hex>` finds a displacement or immediate (an object field).
         #[arg(long, value_name = "SYMBOL|RVA")]
         xrefs: Option<String>,
         /// Search sections for an ASCII/UTF-8 or UTF-16LE string and print its RVAs.

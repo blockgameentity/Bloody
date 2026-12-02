@@ -2,7 +2,7 @@
 //! (`--find-string <text>`) for `victory inspect`.
 
 use anyhow::{Context, Result};
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, OpKind};
 use memchr::memmem;
 use rayon::prelude::*;
 use victory_pe::ImageInfo;
@@ -62,7 +62,22 @@ pub fn find_string(data: &[u8], info: &ImageInfo, needle: &str) -> Result<()> {
 }
 
 /// Finds `.pdata` functions and instructions referencing an IAT import, export, or hex RVA.
+/// What a scan looks for: references to addresses, or one displacement.
+enum Want {
+    Targets(Vec<u64>),
+    /// `disp:<hex>`: a memory operand with this displacement (not
+    /// RIP-relative), or an immediate of this value: how a field of an object
+    /// (`[rsi+0x3ced0]`) is found, which no address names.
+    Disp(u64),
+}
+
 pub fn find_xrefs(data: &[u8], info: &ImageInfo, query: &str) -> Result<()> {
+    if let Some(hex) = query.trim().strip_prefix("disp:") {
+        let value = u64::from_str_radix(hex.trim().trim_start_matches("0x"), 16)
+            .with_context(|| format!("--xrefs disp:<hex>: not hex: {hex}"))?;
+        println!("target  displacement or immediate {value:#x}");
+        return scan_all(data, info, &Want::Disp(value));
+    }
     let targets = resolve_targets(info, query)?;
     for (rva, label) in &targets {
         println!(
@@ -74,7 +89,10 @@ pub fn find_xrefs(data: &[u8], info: &ImageInfo, query: &str) -> Result<()> {
         .iter()
         .map(|(rva, _)| info.image_base + *rva as u64)
         .collect();
+    scan_all(data, info, &Want::Targets(target_vas))
+}
 
+fn scan_all(data: &[u8], info: &ImageInfo, target_vas: &Want) -> Result<()> {
     let funcs = pdata_functions(data, info);
     let hits: Vec<(u32, u32, u32, String)> = if !funcs.is_empty() {
         // Leaf routines need no unwind data, so `.pdata` does not list them:
@@ -131,7 +149,7 @@ fn scan_range(
     info: &ImageInfo,
     begin_rva: u32,
     end_rva: u32,
-    target_vas: &[u64],
+    target_vas: &Want,
 ) -> Vec<(u32, u32, u32, String)> {
     let Some(bytes) = slice_rva(data, info, begin_rva, end_rva.saturating_sub(begin_rva) as usize)
     else {
@@ -143,10 +161,24 @@ fn scan_range(
     let mut out = Vec::new();
     while decoder.can_decode() {
         decoder.decode_out(&mut instr);
-        let hit = (instr.is_ip_rel_memory_operand()
-            && target_vas.contains(&instr.ip_rel_memory_address()))
-            || (instr.near_branch_target() != 0
-                && target_vas.contains(&instr.near_branch_target()));
+        let hit = match target_vas {
+            Want::Targets(vas) => {
+                (instr.is_ip_rel_memory_operand() && vas.contains(&instr.ip_rel_memory_address()))
+                    || (instr.near_branch_target() != 0 && vas.contains(&instr.near_branch_target()))
+            }
+            Want::Disp(value) => (0..instr.op_count()).any(|i| match instr.op_kind(i) {
+                OpKind::Memory => !instr.is_ip_rel_memory_operand() && instr.memory_displacement64() == *value,
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64 => instr.immediate(i) == *value,
+                _ => false,
+            }),
+        };
         if hit {
             let mut formatter = IntelFormatter::new();
             formatter.options_mut().set_uppercase_hex(false);
