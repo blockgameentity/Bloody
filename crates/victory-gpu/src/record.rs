@@ -132,6 +132,15 @@ pub struct Recorder {
     /// three frames ago without waiting for it resets a buffer the GPU still
     /// owns. Waiting on the value is the whole answer.
     slot_values: Vec<u64>,
+    /// The last submission this queue handed to the GPU: its timeline value
+    /// and what it was made of.
+    ///
+    /// A wait that runs past `SAMPLE` is a wait on *this* submission (a value
+    /// is reached in order), and "what is in it" is the difference between a
+    /// GPU that is slow and a GPU that will never finish the command it is in.
+    /// The composition is built once per submission, off the same streams the
+    /// submission already walks.
+    last_submit: Option<(u64, String)>,
     /// Whether the device was lost: set by the first submission that answers
     /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
     /// advance in the harness instead (see [`Recorder::execute_streams`]).
@@ -179,6 +188,7 @@ impl Recorder {
             next: 0,
             slots: slots as usize,
             slot_values: vec![0; slots as usize],
+            last_submit: None,
             lost: false,
         })
     }
@@ -225,6 +235,10 @@ impl Recorder {
             return Ok(());
         }
         let started = std::time::Instant::now();
+        // What the value names once, on the first sample: the value is
+        // reached in order, so whatever is below it is the submission the GPU
+        // is inside.
+        let mut said = false;
         loop {
             let wait = self.timeline.wait_up_to(value, SAMPLE);
             let reached = match wait {
@@ -242,10 +256,18 @@ impl Recorder {
                 }
                 return Ok(());
             }
+            let stuck = match &self.last_submit {
+                Some((v, what)) if *v == value && !said => {
+                    said = true;
+                    Some(what.as_str())
+                }
+                _ => None,
+            };
             tracing::warn!(
                 wanted = value,
                 at = self.timeline.value().unwrap_or(u64::MAX),
                 waited_ms = started.elapsed().as_millis() as u64,
+                submission = stuck.unwrap_or(""),
                 "still waiting for a timeline value (the queue is held across this wait)"
             );
         }
@@ -363,6 +385,7 @@ impl Recorder {
                 *entry = value;
             }
         }
+        self.last_submit = Some((value, describe(streams)));
         self.next = value;
         Ok(value)
     }
@@ -380,6 +403,60 @@ impl Recorder {
         }
         Ok(())
     }
+}
+
+/// What one submission was made of, in the words the stream dump uses: the
+/// commands by kind, then the last few in order.
+///
+/// The tail is the part that names a hung command: the GPU stops inside one
+/// of them, and every command before it already finished.
+/// One command in the words a reader can act on: a draw's size, a dispatch's
+/// group counts, and the bare name for everything else.
+///
+/// A hung GPU is inside one command, and "draw" alone does not say whether
+/// that is three vertices or three million.
+fn word(command: &victory_vulkan::stream::Command) -> String {
+    use victory_vulkan::stream::Command;
+    match command {
+        Command::Draw {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            ..
+        } => format!("draw({vertex_count}x{instance_count}@{first_vertex})"),
+        Command::DrawIndexed {
+            index_count,
+            instance_count,
+            ..
+        } => format!("draw_indexed({index_count}x{instance_count})"),
+        Command::Dispatch { x, y, z } => format!("dispatch({x}x{y}x{z})"),
+        other => other.name().to_owned(),
+    }
+}
+
+fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
+    let mut kinds: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    let mut tail: Vec<String> = Vec::new();
+    for stream in streams {
+        for (kind, n) in stream.counts() {
+            *kinds.entry(kind).or_insert(0) += n;
+        }
+        for command in stream.commands() {
+            tail.push(word(command));
+        }
+    }
+    let kinds: Vec<String> = kinds
+        .into_iter()
+        .map(|(kind, n)| format!("{kind}={n}"))
+        .collect();
+    let from = tail.len().saturating_sub(8);
+    format!(
+        "lists={} {} tail=[{}]",
+        streams.len(),
+        kinds.join(","),
+        tail[from..].join(" ")
+    )
 }
 
 /// A queue handed a recorded stream by another thread.
