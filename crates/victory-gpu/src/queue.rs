@@ -1045,6 +1045,25 @@ fn replayed_counts() -> (u64, u64) {
 /// The milliseconds since the first frame are the clock, and `compare_exchange`
 /// is what makes the decision: whoever moves the deadline on prints, and a
 /// present a microsecond later does not print a second line.
+
+/// Whether a frame is the first one to have carried a draw to the card.
+///
+/// The line a second is printed when the frame is *presented*, and the list
+/// that draws is submitted in the frame after it: a title that starts drawing
+/// between two ticks showed `drawn=0` for up to a second, which on a soak with
+/// a long stall is most of the run. So the first frame that drew prints
+/// whatever the clock says, and `replayed_counts`' own reading is the one the
+/// line reports.
+fn first_draw_due() -> bool {
+    static PRINTED: AtomicU64 = AtomicU64::new(0);
+    if victory_vulkan::command::issued::draws().1 == 0 {
+        return false;
+    }
+    PRINTED
+        .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 fn presented_due() -> bool {
     static FIRST_FRAME: OnceLock<Instant> = OnceLock::new();
     static DEADLINE: AtomicU64 = AtomicU64::new(0);
@@ -1113,7 +1132,7 @@ extern "win64" fn present(
     // `victory-soak` measures liveness by output, and this line is the only
     // thing a running title says. A line a second says the same thing at any
     // rate and cannot be mistaken for a hang.
-    if presented_due() {
+    if presented_due() || first_draw_due() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
