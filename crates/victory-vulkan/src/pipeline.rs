@@ -532,6 +532,23 @@ pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     let off = write_slice(words);
     LAST_PARAM_OFFSET.store(off, std::sync::atomic::Ordering::Relaxed);
+    // The offset a push must name to read this write. Two numbers, one line:
+    // a shader that loads zeros while the host wrote an address is either a
+    // different slice (these disagree) or the same one (they agree, and the
+    // fault is elsewhere).
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(256) {
+            tracing::info!(
+                offset = off,
+                words = words.len(),
+                first = words.first().map(|(slot, at)| format!("{slot}:{at:#x}")).unwrap_or_default(),
+                "the block a frame reads was written"
+            );
+        }
+    }
     off
 }
 

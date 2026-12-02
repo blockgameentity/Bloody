@@ -854,6 +854,21 @@ impl Command {
                 range,
                 sampled_set,
             } => {
+                {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_multiple_of(256) {
+                        tracing::info!(
+                            set,
+                            binding,
+                            offset = *offset,
+                            range = *range,
+                            buffer = format_args!("{:?}", *buffer),
+                            "a parameter block is pushed"
+                        );
+                    }
+                }
                 commands.push_descriptor_buffer(
                     *point, *layout, *set, *binding, *buffer, *offset, *range,
                 );
