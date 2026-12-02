@@ -102,14 +102,51 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
 /// of the resource it describes. That is the one shape this backend has ever
 /// written into a descriptor (`descriptor::create_srv`), and a slot holding
 /// anything else is written as it stands.
-fn content_of(address: u64) -> u64 {
+/// Stamps the resolved 64-bit Vulkan device address of each buffer/CBV view
+/// into bytes `+16..+24` of every 32-byte descriptor slot in the table
+/// starting at `table_host`, so shaders with `Source::Loaded` descriptors can
+/// dereference the underlying buffer directly on the GPU.
+fn stamp_table_slots(table_host: u64) {
     use crate::descriptor::View;
-    // A descriptor slot the title wrote (`create_srv`, `create_cbv`, ...):
-    // `View::Constant` already carries the address its bytes start at, which is
-    // what a shader dereferences through the block.
-    if let Some(View::Constant(at, _)) = crate::descriptor::view(address) {
-        return at;
+    if table_host < 0x10000 {
+        return;
     }
+    // Check if slot 0..3 looks like a descriptor table before scanning.
+    let is_table = (0..4u64).any(|i| crate::descriptor::view(table_host + i * 32).is_some());
+    if !is_table {
+        return;
+    }
+    for i in 0..16u64 {
+        let slot_addr = table_host + i * 32;
+        let Some(view) = crate::descriptor::view(slot_addr) else {
+            continue;
+        };
+        let target_host = match view {
+            View::Constant(buf, _) => Some(buf),
+            View::Placed(_, _, desc) => {
+                let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                (buf != 0).then_some(buf)
+            }
+            View::Shader(res, _) | View::Unordered(res, _, _) => {
+                crate::resource::buffer_address(res as super::This)
+            }
+            _ => None,
+        };
+        let dev_addr = match target_host {
+            Some(buf) if buf >= 0x10000 => {
+                let _ = crate::resource::import_at(buf);
+                crate::resource::device_address_of(buf)
+            }
+            _ => 0,
+        };
+        // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title
+        // memory (verified by `descriptor::view`), and bytes 16..24 are
+        // unused by our 12-byte CPU tag record.
+        unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
+    }
+}
+
+fn content_of(address: u64) -> u64 {
     // A render target or depth view: the resource's bytes rather than the
     // record's.
     if let Some(record) = crate::descriptor::rtv_record(address)
@@ -119,16 +156,13 @@ fn content_of(address: u64) -> u64 {
             return at;
         }
     }
-    // Anything else -- a table base, a placed range -- is the title's own
-    // address, already in device terms where it needs to be.
+    // Descriptor tables keep their table base address and get their slots'
+    // resolved device addresses stamped at +16 per 32-byte slot.
     address
 }
 
 pub(crate) fn publish() {
     {
-        // What slot 0 resolves to, once per run: the vertex shader's clip
-        // position is a buffer read through it, so a descriptor that is not the
-        // title's data is a black frame with no validation error.
         use std::sync::atomic::{AtomicU64, Ordering as O};
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, O::Relaxed) + 1;
@@ -153,16 +187,9 @@ pub(crate) fn publish() {
     let words: Vec<(u32, u64)> = parameters(false)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
-        // The address a shader is handed must be one `OpConvertUToPtr` can
-        // dereference: a mirrored heap's, an imported range's, or nothing. A
-        // title pointer in neither is read as device memory at 0x7ff2...,
-        // which faults the GPU and loses the device four seconds into the
-        // frame -- measured at frame 3, the first draw whose clip position is
-        // a real `buffer_load`. So the range is imported here, exactly as
-        // `list::views` imports a vertex buffer's, and the shader gets the
-        // address the driver gave those pages.
         .map(|(slot, at)| {
             let imported = crate::resource::import_at(at);
+            stamp_table_slots(at);
             crate::resource::note_published(slot, at, imported);
             (slot, crate::resource::device_address_of(at))
         })

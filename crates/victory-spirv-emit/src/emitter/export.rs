@@ -72,6 +72,35 @@ impl<'a> Emitter<'a> {
         }
         let f32_ = self.types.f32_;
 
+        // `VICTORY_VERTEX_TEST=triangle` overrides `gl_Position` with a
+        // fullscreen triangle from `gl_VertexIndex` (`(-1,-1)`, `(3,-1)`,
+        // `(-1,3)` at `z=0.5, w=1.0`). Paired with `VICTORY_FRAGMENT_TEST`,
+        // this separates "vertex positions miss the viewport" from "pass /
+        // target / draw state drops the pixels".
+        if matches!(export.target, victory_shader::io::Target::Position(0))
+            && std::env::var_os("VICTORY_VERTEX_TEST").is_some_and(|v| v == "triangle")
+            && let Some(vi) = self
+                .interface
+                .builtin(victory_spirv::enums::BuiltIn::VertexIndex)
+                .copied()
+        {
+            let idx = b.load(self.types.u32_, vi.variable.id);
+            let one_u = b.constant_u32(1);
+            let two_u = b.constant_u32(2);
+            let is_1 = b.iequal(self.types.bool_, idx, one_u);
+            let is_2 = b.iequal(self.types.bool_, idx, two_u);
+            let neg1 = b.constant_f32(-1.0);
+            let pos3 = b.constant_f32(3.0);
+            let half = b.constant_f32(0.5);
+            let one_f = b.constant_f32(1.0);
+            let x = b.select(f32_, is_1, pos3, neg1);
+            let y = b.select(f32_, is_2, pos3, neg1);
+            let vec4 = b.vector(f32_, 4);
+            let pos = b.composite_construct(vec4, &[x, y, half, one_f]);
+            b.store(row.variable.id, pos);
+            return Ok(());
+        }
+
         // `VICTORY_FRAGMENT_TEST=r,g,b,a` exports that colour from every pixel
         // shader, whatever the program computed. The question it answers is
         // the one `VICTORY_CLEAR_TEST` cannot: the pass, the pipeline and the

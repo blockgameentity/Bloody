@@ -63,16 +63,36 @@ impl<'a> Emitter<'a> {
     /// Every dword of the result is one `OpLoad` of one `u32`, in register
     /// order, so the arm does not depend on the shape of the load.
     fn smem(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Smem { data, .. } = &inst.fields else {
+        let Fields::Smem {
+            data,
+            offset: smem_off,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
             return Err(unsupported(inst));
         };
         let Some(Operand::Scalar { code, .. }) = *data else {
             return Err(unsupported(inst));
         };
         let n = dwords(inst.name()).ok_or_else(|| unsupported(inst))?;
-        let address = self.address(inst)?;
-        let offset = self.byte_offset(b, address)?;
-        self.guarded_load(b, address, offset, n, |k| Reg::S(code.wrapping_add(k)))
+        let (base_u64, offset) = match self.access_base(inst)? {
+            AccessBase::Direct(address) => {
+                let base_u64 = self.base_address(b, address)?;
+                let mut offset = self.byte_offset(b, address)?;
+                if inst.name().starts_with("s_buffer_") {
+                    offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
+                }
+                (base_u64, offset)
+            }
+            AccessBase::Table(table_addr) => {
+                let base_u64 = self.resolve_table_address(b, table_addr)?;
+                let zero = b.constant_u32(0);
+                let offset = self.add_smem_offset(b, inst, zero, *smem_off, *soffset);
+                (base_u64, offset)
+            }
+        };
+        self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)))
     }
 
     /// A global (FLAT/GLOBAL) load or store, each lane at its own address:
@@ -145,31 +165,17 @@ impl<'a> Emitter<'a> {
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
-        let address = self.address(inst)?;
-        // Whether this access takes its per-lane address, and from which
-        // register: a load with `offen`/`idxen` clear reads one fixed address
-        // for every vertex of a draw, which is a degenerate triangle -- and
-        // that is a frame the clear colour with everything else working.
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if at <= 8 {
-                tracing::warn!(
-                    name,
-                    at = format_args!("{:#x}", inst.machine.offset),
-                    offen,
-                    idxen,
-                    addr = ?addr,
-                    constant = format_args!("{constant:#x}"),
-                    "a MUBUF's own address fields"
-                );
+        let (base_u64, mut offset) = match self.access_base(inst)? {
+            AccessBase::Direct(address) => {
+                let base_u64 = self.base_address(b, address)?;
+                let offset = self.byte_offset(b, address)?;
+                (base_u64, offset)
             }
-        }
-        let mut offset = self.byte_offset(b, address)?;
-        // A MUBUF's byte offset is the descriptor's *plus* the instruction's
-        // own: its constant `offset` always, and the VGPR it names when
-        // `offen`/`idxen` is set.
+            AccessBase::Table(table_addr) => {
+                let base_u64 = self.resolve_table_address(b, table_addr)?;
+                (base_u64, b.constant_u32(0))
+            }
+        };
         if *constant != 0 {
             let add = b.constant_u32(u32::from(*constant));
             offset = b.iadd(self.types.u32_, offset, add);
@@ -196,9 +202,9 @@ impl<'a> Emitter<'a> {
                 };
                 vals.push(b.bitcast(self.types.u32_, value));
             }
-            self.guarded_store(b, address, offset, &vals)
+            self.guarded_store_u64(b, base_u64, offset, &vals)
         } else {
-            self.guarded_load(b, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
+            self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
     }
 
@@ -319,17 +325,21 @@ impl<'a> Emitter<'a> {
 
     /// The address the tracer found for the instruction being emitted.
     fn address(&self, inst: &Inst) -> Result<Address, Error> {
+        match self.access_base(inst)? {
+            AccessBase::Direct(a) | AccessBase::Table(a) => Ok(a),
+        }
+    }
+
+    /// Whether this access reads directly from a root parameter or indirectly
+    /// through a descriptor loaded out of a descriptor table.
+    fn access_base(&self, inst: &Inst) -> Result<AccessBase, Error> {
         let site = self.site;
         if let Some((_, address)) = self.res.scalar.iter().find(|(at, _)| *at == site) {
-            return Ok(*address);
+            return Ok(AccessBase::Direct(*address));
         }
-        // A buffer load names its resource by a descriptor, not by an
-        // address: `s_buffer_*` is a typed view of a root parameter's buffer
-        // rather than a pointer the shader dereferences, so its address is
-        // the descriptor's own. The tracer keeps those with the descriptors.
         if let Some(d) = self.res.descriptors.iter().find(|d| d.site == site) {
-            if let Some(address) = first_address(&d.source, &self.res.scalar) {
-                return Ok(address);
+            if let Some(base) = first_access_base(&d.source, &self.res.scalar) {
+                return Ok(base);
             }
         }
         Err(Error::Unsupported {
@@ -383,7 +393,7 @@ impl<'a> Emitter<'a> {
     /// instructions and the driver keeps them; a device that carries the
     /// rule skips both, which is why the switch is part of the cache key and
     /// not a runtime decision.
-    fn byte_offset(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
+    pub(crate) fn byte_offset(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
         let base = b.constant_u32(address.offset);
         let offset = match address.dynamic {
             None => base,
@@ -446,7 +456,7 @@ impl<'a> Emitter<'a> {
         b.access_chain(ptr_ty, base, &[index])
     }
 
-    /// The push constant dword that holds root parameter `param`'s value.
+    /// The 64-bit device address that holds root parameter `param`'s value.
     fn parameter_value(&mut self, b: &mut Builder, param: usize) -> Result<Id, Error> {
         let Some(block) = self.parameters else {
             return Err(Error::Unsupported {
@@ -454,13 +464,35 @@ impl<'a> Emitter<'a> {
                 what: "a root parameter with no parameter block",
             });
         };
-        let Ok(slot) = u32::try_from(param) else {
-            return Err(Error::Unsupported {
+        // `param` is an index into `program.layout`, whose entries are root
+        // parameter / table ranges; `entry.slot` is the D3D12 root-signature
+        // slot index that `SetGraphicsRoot*` writes into the block. Indexing
+        // by `param` instead of `entry.slot` read unset slots (e.g. 22) as 0.
+        let layout_entry = self.program.layout.get(param);
+        let slot = match layout_entry {
+            Some(entry) => u32::from(entry.slot),
+            None => u32::try_from(param).map_err(|_| Error::Unsupported {
                 offset: 0,
                 what: "a root parameter beyond the parameter block",
-            });
+            })?,
         };
-        // `block` is `struct { u32[] }`, so the chain is member 0, then the
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if let Some(entry) = layout_entry
+                && usize::from(entry.slot) != param
+                && SAID.fetch_add(1, Ordering::Relaxed) < 8
+            {
+                tracing::info!(
+                    param,
+                    slot = entry.slot,
+                    root = ?entry.root,
+                    table_offset_dwords = entry.table_offset_dwords,
+                    "mapped layout param index to root signature slot"
+                );
+            }
+        }
+        // `block` is `struct { u64[] }`, so the chain is member 0, then the
         // element.
         let index = b.constant_u32(slot);
         // The block holds one 64-bit device address per root parameter, which
@@ -495,22 +527,22 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// The address a descriptor's source is built around, when it has one.
-///
-/// A descriptor is four dwords: a base address, a stride, and the size. A
-/// source is a resource only when its base address is a root parameter's:
-/// `Source::Built` carries one directly, and `Source::Loaded` names the
-/// scalar load whose own address is the parameter (a descriptor read out of
-/// a constant buffer). Anything assembled from arbitrary dwords (`Constant`,
-/// a per-lane fetch) does not name memory the shader can reach, and the
-/// access must then be refused rather than given a guessed pointer.
-fn first_address(source: &Source, scalar: &[(Site, Address)]) -> Option<Address> {
+/// Whether a buffer access uses a root parameter directly or through a
+/// descriptor table slot.
+enum AccessBase {
+    Direct(Address),
+    Table(Address),
+}
+
+/// Resolves a descriptor's source to a direct root-parameter address or a
+/// descriptor-table slot address.
+fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<AccessBase> {
     source.leaves().into_iter().find_map(|leaf| match leaf {
-        Source::Built { address, .. } => Some(*address),
+        Source::Built { address, .. } => Some(AccessBase::Direct(*address)),
         Source::Loaded { load, .. } => scalar
             .iter()
             .find(|(at, _)| at == load)
-            .map(|(_, address)| *address),
+            .map(|(_, address)| AccessBase::Table(*address)),
         _ => None,
     })
 }
