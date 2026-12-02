@@ -37,54 +37,82 @@ changes.
 ## Status
 
 Measured, not assumed: every number below comes from `victory-soak` and its
-`report.json` on this machine — **Intel Core i7-14700K** (28 threads), **32 GB
-RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.363,
-the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it is not
-in the table.
-
+`report.json` on this machine — **Intel Core i7-14700K** (20 cores, 28 threads),
+**31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan
+1.4.357, the title's Xbox Series build v1.0.2.1. Where a number is unmeasured it
+is not in the table.
 
 | | |
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + the exe, **1186 HLE imports**, 0 missing |
 | Console services up | `xgameruntime`, GameInput, XUser (offline local user), dstorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
-| Host pipelines | **60 bound** in a 12 s run, made from the title's own shaders; 3 translated on the first frame, up from 0 |
-| Rendering passes | **90 opened** on the title's own render targets, each transitioned per pass |
-| Frames presented | **160 in a 12 s run**, until `--for` ends it |
+| Rendering passes | **80 opened** on the title's own render targets |
+| Draws issued | **588 draws issued** in a 20 s run, 3 of the first 3 taken |
+| Frames presented | **19 in a 20 s run**, until `--for` ends it |
 | Screenshot | **`current.png`, 166 KB**, written by `--screenshot` from the title's own colour target |
-| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), 2.9 GB RSS, 9.5 s CPU of 12 s |
+| Validation | **0 VUIDs, 0 lost devices** under the Khronos layer |
+| Where it stops | nowhere: it runs until the soak's clock ends it (`stopped: ran past --for`), 3.2 GB RSS, 16.5 s CPU of 20 s |
 | Crashes | **none** in the current runs |
 
 ### The status picture
 
 ![the title's last presented frame, read back from its own render target](./current.png)
 
-**`current.png` is a presented frame of a 12 s soak, and it is black.** The
-readback is not at fault -- measured, a single capture completes with the
-device healthy before and after, and writes a correct PNG of the title's own
-colour target. The frame is black because it carries **no issued draw**
-(`drawn=0`): the pixel shaders that would paint it sample a texture, the
-emitter refuses `image_sample`, so their pipelines are never made and
-`can_draw` gates the draws away.
+**`current.png` is a presented frame of a 20 s soak, and it is black**, and the
+harness now says so in words rather than leaving it to a reader:
 
-Measured A/B on the same soak: with `--screenshot` the title presents 160
-frames, without it 2. Capturing is not what breaks the run; it is what gives
-the title enough wall time to keep presenting.
+```
+picture       3840x2160 blank (every sampled pixel is black): 1 of 4096 sampled pixels, common #000000ff
+milestones    first draw yes · first capture frame 2 · first VUID never · 19 presented
+```
 
-What the frame line does show working: **90 rendering passes opened** on the
-title's own targets and **60 title pipelines bound**, over 160 presented
-frames. Those are real; the picture is empty because the draws behind them
-are not.
+That line is the whole of this section's work: a frame is decoded and sampled on
+a 64×64 grid, so "the picture is blank" is a number in the report and an
+`--assert-picture not-blank` gate a run can fail.
+
+### What is proven sound, by its own experiment
+
+Three switches bracket the remaining fault, and each is a run:
+
+| probe | result | what it proves |
+|---|---|---|
+| `VICTORY_CLEAR_TEST=1,0,0,1` | `common #ff0000ff` | the pass opens, the attachments transition, the copy runs, the readback reads the image it names |
+| position program in `report.txt` | `(x, y, z, 1.0)` from `(-1, 1, 0)`, `offen=true` | the vertex shader fetches per-vertex bytes and computes a real clip position |
+| `VICTORY_FRAGMENT_TEST=0,1,0,1` | `common #000000ff` | the fragment never reaches the target — the pixel shader's arithmetic is not what is wrong |
+| `VICTORY_DEPTH_TEST=off` | unchanged | the depth compare is not what rejects it |
+| viewport / scissor / topology | `0,0,3840x2160`, `0,0,3840x2160`, `TRIANGLE_LIST` | every state the title or the pass states is correct |
+| `VICTORY_SPIRV_DUMP=…` + `spirv-val` | clean, `OpStore %30 %70` | the emitted pixel shader validates and writes its output |
+
+**What that leaves, fixed or not fixed today:** nothing in the title's numbers,
+nothing in the pass's state, nothing in the shaders' text. The vertex module
+declared `gl_VertexIndex` and never loaded it, so every vertex of a draw
+computed one address; it is now seeded into `v0` (the console's own vertex
+index), and the frame is still blank — so at least one more defect sits between
+the vertex fetch and the target, and the report's `picture`/`milestones`/`words`
+lines are what will show it.
 
 What does not, yet:
 
-- **`Offscreen` draws are still refused** (`vkCmdDraw-None-08600` and
-  `-08914` under validation): the pipeline and its pass still disagree about
-  one attachment, and the vertex shader declares an `Input` location the
-  pipeline has no vertex input state for;
-- **`image_sample` has no translation**, so every shader that samples a
-  texture is refused by name;
-- **the title stops presenting after its first frames** and spends the rest of
-  a soak loading; the 33 parked threads are the load, not a hang.
+- **the picture is still one flat colour**: every candidate named above is
+  disproved by its own measurement, and the remaining one is inside the draw the
+  command tail prints (`begin_target bind_pipeline bind_descriptor_sets
+  bind_vertex_buffers draw(3x1)`), not in any number the title states;
+- **the title presents 19 frames and then loads**; the parked threads are the
+  load, not a hang;
+- **`image_sample` is translated now**, but the pixels that would paint come
+  through draws that do not cover anything.
+
+### What this instrument now holds
+
+The harness gained, in this tree, the things a bring-up needs to be argued with:
+`picture` (a decoded frame and its blankness), `device lost` and a `BLIND`
+verdict, `message classes` (the WARN/ERROR tail collapsed to shapes with
+counts), `--assert-picture` / `--fail-on-vuid` / `--min-frames` as gates a run
+can fail, `--diff <report.json>` for the before/after a commit message needs,
+`--screenshot first-drawn` and `last` for frames nobody can number in advance,
+and — on the child's side — the commands in flight when the card goes away, with
+the handles each draw reads through. `AGENTS.md` documents all of it, including
+the bisect switches and which of them have already been ruled out.
 
 ## How it is put together
 
