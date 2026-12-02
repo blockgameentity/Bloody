@@ -669,10 +669,31 @@ impl Command {
                 // leaving it `UNDEFINED` clears the depth and leaves the
                 // stencil undefined, which is not a validation error and is a
                 // draw that may pass or fail per driver.
+                // `VICTORY_CLEAR_TEST=r,g,b,a` paints every pass's colour
+                // clear instead of the title's: the experiment that separates
+                // "the pass and the readback read the same image" from "the
+                // draw covers nothing". A non-black clear that does not appear
+                // in `current.png` is a readback reading the wrong attachment;
+                // one that does appear is a draw that paints nothing.
+                let asked: Vec<f32> = std::env::var("VICTORY_CLEAR_TEST")
+                    .ok()
+                    .and_then(|v| {
+                        let parts: Vec<f32> = v
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<f32>().ok())
+                            .collect();
+                        (parts.len() == 4).then_some(parts)
+                    })
+                    .unwrap_or_default();
+                let cleared = if asked.len() == 4 {
+                    [asked[0], asked[1], asked[2], asked[3]]
+                } else {
+                    *clear
+                };
                 let mut clears: Vec<vk::ClearValue> = color
                     .iter()
                     .map(|_| vk::ClearValue {
-                        color: vk::ClearColorValue { float32: *clear },
+                        color: vk::ClearColorValue { float32: cleared },
                     })
                     .collect();
                 if depth.is_some() {

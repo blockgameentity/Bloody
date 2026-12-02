@@ -264,6 +264,24 @@ Measured on this tree, so the next agent starts where this one stopped:
 | **`VICTORY_READBACK_TEST=skip`** | **`STALLED`, no device loss at all** |
 | no `--screenshot` | presents 2 frames, no loss reported at all |
 
+### `VICTORY_CLEAR_TEST=r,g,b,a`: is the picture empty or unread?
+
+The one experiment that separates "nothing reaches the target" from "the target
+is read wrong": force every pass's colour clear to a colour nobody drew.
+
+```sh
+VICTORY_CLEAR_TEST=1,0,0,1 victory-soak --screenshot all --for 15 -- ...
+# picture       3840x2160 blank (one flat colour): ... common #ff0000ff
+```
+
+`#ff0000ff` in `current.png` proves the pass opened, the attachments
+transitioned, the copy ran and the readback read the image it thinks it read.
+If it stays `#000000ff` instead, the readback is reading the wrong attachment.
+
+Measured on this tree: `#ff0000ff`. So the picture is empty because the draws
+paint nothing, not because the capture is wrong — and `first draw yes` in
+`milestones` is a draw *count*, which is not coverage.
+
 The last two rows are the answer: the device is lost in the **readback's own
 submission**, not in the title's draws. The title's three passes
 (`bind_pipeline` / `bind_descriptor_sets` / `bind_vertex_buffers` / `draw(3x1)`,
