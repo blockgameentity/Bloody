@@ -14,11 +14,11 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 Measured, not assumed: every number below comes from `victory-soak` and its `report.json` on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.357, Xbox Series build v1.0.2.1.
 
-Command:
+Command (`VICTORY_PAD` presses A at 8, 11 and 14 s, which is what walks the title past its title screen headlessly):
 
 ```sh
-nix develop --impure --command ./target/debug/victory-soak \
-    --for 20 --stall 8 --screenshot last --frame-dump \
+VICTORY_PAD=8:A,11:A,14:A nix develop --impure --command ./target/debug/victory-soak \
+    --for 40 --stall 10 --screenshot last --frame-dump \
     --fail-on-vuid --min-frames 5 --out target/loop/readme \
     -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
 ```
@@ -26,46 +26,47 @@ nix develop --impure --command ./target/debug/victory-soak \
 | Metric | Measured |
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + main exe, **1,186 HLE imports**, 0 missing |
-| Console services up | `xgameruntime`, GameInput, XUser (offline local user), DirectStorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
+| Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`), XUser (offline local user), DirectStorage (`.rpf` streaming, **`PAGE_DESTINATION` reads into physical pages**), display (SDR), audio (XAPU/DSP) |
 | Vulkan 1.4 in use | `hostImageCopy` (texture upload & readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters), `geometryShader` (rectangle lists). Enabled for later use: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
-| Frame graph (`--frame-dump`) | **3 render passes, 21 draws, 1 compute dispatch** per frame: offscreen 4K `R8G8B8A8_UNORM` + `D32_SFLOAT_S8_UINT` (`pass #0`: 1 full-screen draw; `pass #1`: 1 full-screen draw + 18 `draw_indexed` UI batches of 60..4,596 indices) composited onto the swapchain target (`pass #2 [PRESENTED]`: 1 full-screen draw) |
-| Frames presented | **532 in 20 s** (`--min-frames 5: PASSED`), 11/11 screenshots written, 0 refused |
-| Memory & stability | **3,593 MiB peak RSS**, 0 crashes, runs cleanly until `--for` ends it |
+| Frame graph (`--frame-dump`) | **3 render passes, 22 draws, 1 compute dispatch** per frame: offscreen 4K `R8G8B8A8_UNORM` + `D32_SFLOAT_S8_UINT` (`pass #0`: 1 full-screen draw; `pass #1`: 20 draws, 19 of them `draw_indexed` UI batches) composited onto the swapchain target (`pass #2 [PRESENTED]`: 1 full-screen draw) |
+| How far the title gets | **Past the title screen** to the first-run **NAVIGATION EXPERIENCE** settings screen (`CONTINUE (A)`). Without `VICTORY_PAD` it waits on the loading UI as before (403 frames / 20 s, `46,440` non-bg pixels) |
+| Frames presented | **993 in 40 s** (`--min-frames 5: PASSED`), 9/9 screenshots written, 0 refused |
+| Memory & stability | **4,144 MiB peak RSS**, 0 crashes, 0 GPU hangs (no `Xid` in the kernel log), runs until `--for` ends it |
 | Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
-| Picture | **4K loading screen UI**: dark charcoal `#2c2020ff` background + bottom-right loading prompt, Xbox `(Y)` button icon, and white loading spinner (`20,243` non-background pixels in `bbox (2461,2044)..(3761,2104)`) |
+| Picture | **NAVIGATION EXPERIENCE screen**: title, option carousel, page dots, help line and `CONTINUE (A)` prompt on `#20202cff` (`405,463` non-background pixels, 20 colours, `bbox (64,916)..(3762,2104)`) |
 
 ### The status picture
 
-![Frame 532: 4K loading screen background with bottom-right loading text, Xbox (Y) prompt, and white loading spinner](docs/status/frame-532-loading-ui.png)
+![NAVIGATION EXPERIENCE screen: heading and CONTINUE (A) render, about half the glyphs are white boxes, and the minimap preview is a white rectangle](docs/status/navigation-experience.png)
 
-*Frame 532 of `target/loop/readme`: the title now renders real 4K Scaleform UI geometry — dark charcoal `#2c2020ff` background, the bottom-right prompt with the Xbox `(Y)` button icon, and a crisp white `#f9f9f9ff` loading spinner on the far right (`20,243` non-background pixels, `0` VUIDs, `0` lost devices). **What is still blocking:** most letter glyphs in the bottom-right prompt fill black (`#000000ff`) while two vertical strokes and the spinner render white, and the center boot/legal text is not yet visible.*
+*The last frame of `target/loop/readme` (bottom 3763x1253 of the 4K frame, scaled): the title has left its title screen for the first-run navigation settings screen. The `NAVIGATION EXPERIENCE` heading, the page dots and `CONTINUE (A)` render cleanly. **What is still blocking:** about half the glyphs are **solid white boxes** (`Mi■i■■p di■pl■y■ dy■■■mi■■lly`, the option name `■i■i■■■ (■■■■■■■)`, both carousel arrows), and the minimap preview is a **flat white rectangle** where an image belongs, so some glyph and preview textures are sampled with nothing (or the wrong texels) behind them.*
 
 ```text
-overrides     none (plain run)
-ran           20.154s
-rss           4 MiB at start, 3593 MiB at end, 3593 MiB peak
-milestones    first draw yes · first capture frame 228 · first VUID never · 532 presented
-picture       3840x2160 drawn: 5 colours (#2c2020ff 100%, #000000ff 0%, #f9f9f9ff 0%) of 4096 sampled pixels
-picture stats R[0..249] G[0..249] B[0..249] A[88..255] · 20243 non-bg pixels (0.24%) bbox (2461,2044)..(3761,2104)
-capture       --screenshot last: 11 written, 0 refused
-frame dump    frame=513 shown=0x7ff250a500c0 passes=3 draws=21 dispatches=1
+overrides     VICTORY_PAD=8:A,11:A,14:A
+ran           40.231s
+rss           8 MiB at start, 4144 MiB at end, 4144 MiB peak
+milestones    first draw yes · first capture frame 790 · first VUID never · 993 presented
+picture       3840x2160 drawn: 20 colours (#20202cff 95%, #00000000 3%, #e6e6e6ff 1%) of 4096 sampled pixels
+picture stats R[0..249] G[0..255] B[0..249] A[0..255] · 405463 non-bg pixels (4.89%) bbox (64,916)..(3762,2104)
+capture       --screenshot last: 9 written, 0 refused
+frame dump    frame=1012 shown=0x20003881000 passes=3 draws=22 dispatches=1
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
-gate          --min-frames 5: PASSED (532 presented)
+gate          --min-frames 5: PASSED (993 presented)
 ```
 
 ### What moved since the last Status
 
-1. **Harness diagnostics (`fe0cd6b`)**: added `--frame-dump` (per-frame pass/draw/dispatch table + presented shader `.spv` dump), `--bisect-blank` (4-stage automated blank-screen ladder), full-image `picture stats` (exact channel ranges, non-background pixel count, bounding box), deduplicated `last output`, and an `overrides` banner so probe/layer runs are never confused with plain runs.
-2. **Smooth float varyings (`d2fd01f`)**: stopped decorating `vec4` float varyings `Flat` in `victory-spirv-emit`, moving the 4K picture from solid `#000000ff` blank to real interpolated output (`1 -> 13` colours, `2,880` non-bg pixels).
-3. **Per-PSO input layouts (`c8af919`)**: parsed `INPUT_LAYOUT` chunks per pipeline stream and packed 4-component colour attributes to fit the bound vertex stride (`13 -> 20` colours, `50.16%` non-bg coverage).
-4. **MUBUF `idxen` stride scaling (`4ed46a6`)**: scaled `idxen` buffer offsets by element width (`n * 4` bytes) in `victory-spirv-emit` (`20 -> 345` sampled colours).
-5. **Packed BGRA8 vertex colour & UI alpha blending (`30e3c23`)**: mapped 1-dword packed D3DCOLOR attributes to `B8G8R8A8_UNORM` and enabled `SRC_ALPHA / ONE_MINUS_SRC_ALPHA` blending for `stride=16` UI draws (`345 -> 1,103` colours, `A[36..255]`).
-6. **16-bit index buffers (`c6864c4`)**: matched `DXGI_FORMAT_R16_UINT` (57) on index buffer views, turning scrambled UI triangles into legible bottom-right loading text, the Xbox `(Y)` prompt, and a crisp white spinner (`20,243` non-bg pixels, `0` VUIDs, `0` lost devices).
+1. **Scripted gamepad (`4e1d971`)**: `VICTORY_PAD=<t>:<button>,...` presses pad buttons on a schedule, so a soak walks past screens that wait for input.
+2. **GPU-only textures at unreadable addresses (`80b80a6`, `ba41e49`)**: the first A press crashed the run with `SIGSEGV` inside `libnvidia-glcore` because `hostImageCopy` was handed title textures whose memory was not readable. Both upload paths now check `/proc/self/maps` readability first. The host fault handler names the shared object and prints a `victory+0x…`/`lib+0x…` backtrace.
+3. **DirectStorage `PAGE_DESTINATION` (`0ccba58`)**: the destination is a list of 64 KiB physical page numbers. Reads are written into the pages' `memfd` (`627` failed reads → `0` of 16,384).
+4. **`CopyBufferRegion` named host addresses as `VkBuffer`s (`73f4cac`)**: the copy engine faulted (kernel `Xid 31`, CE0, `FAULT_PDE`) with no device loss reported, so the queue's timeline never moved and every title thread parked behind it (the "single-threaded" CPU picture). Both sides now resolve to real buffers. `VICTORY_SKIP_PIPELINES` now works on the Vulkan path (it was a silent no-op there).
+5. **GPU-only memory in reserved ranges (`af02af3`)**: the title places render targets and buffers straight into a 24 GiB `XMemVirtualAlloc` reservation (protection `0x801`) it never commits from the CPU. As `PROT_NONE` it could not be imported, and the GPU hung (`Xid 109`, CTX SWITCH TIMEOUT). Reservations are now mapped read-write with `MAP_NORESERVE` (`671` → `1,034` frames in 40 s, 0 hangs, blank → this screen).
 
 ### What is next
 
-- **Glyph shading & center boot text**: diagnose why most Scaleform glyphs in `pixel:e370f602fa0db9b2` fill black while the spinner and two strokes render white, and bring up the center boot/legal text.
-- **Title menu & 3D scene**: advance past the loading screen into interactive menu and 3D world rendering.
+- **White-box glyphs and the white minimap preview**: find which textures those draws sample (likely title memory first uploaded as zeros, or placed textures left unbound until mapped) and refresh them when the title writes them.
+- **Untranslated shaders**: `v_bfi_b32`, `v_cmpx_gt_u32` and `v_cmpx_lt_f32` have no SPIR-V form yet, which drops two compute and two pixel pipelines on this screen.
+- **Queue lock across GPU waits**: `record::shared()` is held while a timeline value is awaited, so one slow submission stalls every submitting thread.
 - **PC-grade UX (planned)**: inject a native video settings menu into the title and wire up the controller-to-keyboard texture remapper (`victory-remap`).
 
 ---
