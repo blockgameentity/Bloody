@@ -988,6 +988,9 @@ pub(crate) mod vulkan;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.
 #[cfg(not(windows))]
 pub(crate) mod topology;
+/// A title compute pipeline on the Vulkan device, bound at the compute point.
+#[cfg(not(windows))]
+pub(crate) mod compute;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run

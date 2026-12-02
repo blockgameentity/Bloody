@@ -521,9 +521,21 @@ pub fn last_parameters_offset() -> u32 {
     LAST_PARAM_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// [`write_parameters`] for a compute dispatch: a slice of its own that does
+/// not become [`last_parameters_offset`], which graphics binds re-read.
+pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
+    write_slice(words)
+}
+
 /// Writes the root argument at each slot into a fresh 512-byte slice of the
 /// parameters ring buffer and returns its dynamic byte offset.
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
+    let off = write_slice(words);
+    LAST_PARAM_OFFSET.store(off, std::sync::atomic::Ordering::Relaxed);
+    off
+}
+
+fn write_slice(words: &[(u32, u64)]) -> u32 {
     let Some(base) = *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -549,9 +561,7 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
             u64_ptr.add(slot as usize).write_unaligned(value);
         }
     }
-    let off = byte_offset as u32;
-    LAST_PARAM_OFFSET.store(off, std::sync::atomic::Ordering::Relaxed);
-    off
+    byte_offset as u32
 }
 
 fn trace_words(words: &[(u32, u64)]) {

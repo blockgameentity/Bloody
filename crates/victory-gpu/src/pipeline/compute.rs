@@ -1,0 +1,87 @@
+//! A title compute pipeline on this target's Vulkan device.
+//!
+//! A console `SetPipelineState` names graphics and compute pipelines alike,
+//! and the graphics path ([`super::vulkan`]) refused a compute one ("no vertex
+//! or pixel stage") -- so every dispatch the title recorded ran with no compute
+//! pipeline bound and was dropped (`dispatched=0` in every frame line).
+//!
+//! A compute pipeline needs none of what makes a graphics one awkward: no
+//! pass, no attachment formats, no topology. It is keyed by its shader alone,
+//! bound at the compute point, and made against the same layout and sets as
+//! every graphics pipeline, so its root arguments come out of the same ring.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+
+use victory_vulkan::pipeline::Pipeline;
+use victory_vulkan::stream::Command;
+
+use super::Shader;
+
+/// Every compute pipeline made so far, by shader hash; `None` is one refused.
+static MADE: OnceLock<Mutex<HashMap<String, Option<Arc<Pipeline>>>>> = OnceLock::new();
+
+/// Whether `shaders` is a compute pipeline.
+pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.stage == "compute")
+}
+
+/// The command that binds the compute pipeline standing for `shaders`, making
+/// it on first use, or `None` where it cannot be made.
+pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
+    let shader = shaders.iter().find(|s| s.stage == "compute")?;
+    let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    made.entry(shader.hash.to_string())
+        .or_insert_with(|| make(shaders, shader))
+        .as_ref()
+        .map(|pipeline| pipeline.bind_command())
+}
+
+/// The descriptor sets a dispatch reads, at the compute point, with the
+/// parameters slice at `offset`.
+pub(crate) fn sets_command(offset: u32) -> Option<Command> {
+    super::vulkan::sets_command_for(offset, victory_vulkan::stream::handles::compute())
+}
+
+fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
+    let queue = crate::record::shared()?;
+    let recorder = queue.lock();
+    let device = recorder.device();
+    let layout = super::vulkan::layout_with_sets(device, shaders)?;
+    let translation = match victory_spirv_emit::translate(shader.container()) {
+        Ok(translation) => translation,
+        Err(e) => {
+            super::vulkan::refused(shaders, &format!("compute {} does not translate: {e}", shader.hash));
+            return None;
+        }
+    };
+    if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("compute-{}.spv", shader.hash)), &translation.spirv);
+    }
+    let module = match device.shader_module(&translation.spirv) {
+        Ok(module) => module,
+        Err(e) => {
+            super::vulkan::refused(shaders, &format!("compute {} is not a module: {e}", shader.hash));
+            return None;
+        }
+    };
+    let began = std::time::Instant::now();
+    match Pipeline::compute(device, layout, &module, Default::default()) {
+        Ok(pipeline) => {
+            tracing::info!(
+                hash = %shader.hash,
+                ms = began.elapsed().as_secs_f64() * 1e3,
+                "a title compute pipeline is now a Vulkan pipeline"
+            );
+            Some(Arc::new(pipeline))
+        }
+        Err(e) => {
+            super::vulkan::refused(shaders, &e);
+            None
+        }
+    }
+}

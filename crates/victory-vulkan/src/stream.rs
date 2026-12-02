@@ -391,6 +391,14 @@ pub mod handles {
         ash::vk::PipelineBindPoint::GRAPHICS
     }
 
+    /// A bind point, named without `ash` by a crate that has none.
+    pub type Point = ash::vk::PipelineBindPoint;
+
+    /// The compute bind point, for a dispatch's pipeline and sets.
+    pub fn compute() -> ash::vk::PipelineBindPoint {
+        ash::vk::PipelineBindPoint::COMPUTE
+    }
+
     /// The layout a rendering pass leaves its attachment in.
     pub fn color_attachment() -> ImageLayout {
         ImageLayout::COLOR_ATTACHMENT_OPTIMAL

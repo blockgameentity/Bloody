@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Bound, Graphics, Layout, Pipeline, Stage};
 use victory_vulkan::stream::Command;
+use victory_vulkan::stream::handles::Point;
 
 use super::Shader;
 
@@ -114,7 +115,7 @@ pub(crate) fn current_bind() -> Option<(Command, Vec<Arc<Shader>>)> {
 
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
 /// have does so every frame.
-fn refused(shaders: &[Arc<Shader>], why: &str) {
+pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
     let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");
@@ -315,11 +316,17 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
 
 /// Same as [`sets_command`], binding the parameters ring at `offset`.
 pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
+    sets_command_for(offset, victory_vulkan::stream::handles::graphics())
+}
+
+/// [`sets_command_at`] at either bind point: a dispatch reads its sets from
+/// the compute point, which a graphics bind does not touch.
+pub(crate) fn sets_command_for(offset: u32, point: Point) -> Option<Command> {
     let bound = BOUND.get()?.as_ref()?;
     let layout = LAYOUT.get()?.as_ref()?;
     if bound.uses_push_descriptor() {
         Some(Command::PushDescriptorBuffer {
-            point: victory_vulkan::stream::handles::graphics(),
+            point,
             layout: layout.handle(),
             set: victory_vulkan::pipeline::PARAMETERS_SET,
             binding: victory_vulkan::pipeline::PARAMETERS_BINDING,
@@ -330,13 +337,27 @@ pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
         })
     } else {
         Some(Command::BindDescriptorSets {
-            point: victory_vulkan::stream::handles::graphics(),
+            point,
             layout: layout.handle(),
             first_set: bound.first_set(),
             sets: bound.all().to_vec(),
             dynamic_offsets: vec![offset],
         })
     }
+}
+
+/// The one layout every pipeline here is made against, with its descriptor
+/// sets made: a bind without them is a draw or dispatch the validator refuses.
+pub(super) fn layout_with_sets(device: &Device, shaders: &[Arc<Shader>]) -> Option<&'static Layout> {
+    let Some(layout) = LAYOUT.get_or_init(|| Layout::new(device).ok()).as_ref() else {
+        refused(shaders, "vkCreatePipelineLayout refused the parameter block");
+        return None;
+    };
+    if bound(device, layout).is_none() {
+        refused(shaders, "no descriptor sets, so a draw would have none bound");
+        return None;
+    }
+    Some(layout)
 }
 
 /// The sets every pipeline binds, made on first use against `layout`.
@@ -414,19 +435,7 @@ fn make(
     let queue = crate::record::shared()?;
     let recorder = queue.lock();
     let device = recorder.device();
-    let layout = match LAYOUT.get_or_init(|| Layout::new(device).ok()).as_ref() {
-        Some(layout) => layout,
-        None => {
-            refused(shaders, "vkCreatePipelineLayout refused the parameter block");
-            return None;
-        }
-    };
-    // The sets its shaders read, made once for the process against this layout:
-    // a bind of the pipeline without them is a draw the validator refuses.
-    if bound(device, layout).is_none() {
-        refused(shaders, "no descriptor sets, so a draw would have none bound");
-        return None;
-    }
+    let layout = layout_with_sets(device, shaders)?;
     let mut modules = Vec::new();
     let mut attributes: Vec<(u32, u8)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;

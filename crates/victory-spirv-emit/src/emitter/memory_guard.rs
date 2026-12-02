@@ -94,12 +94,27 @@ impl<'a> Emitter<'a> {
             },
         };
         let coordinate = b.composite_construct(self.types.f32_2, &[u, v]);
-        let texel = b.image_sample_implicit_lod(
-            self.types.f32_4,
-            sampled,
-            coordinate,
-            victory_spirv::builder::ImageOperands::None,
-        );
+        // Only a fragment stage has the derivatives an implicit LOD takes: a
+        // compute or vertex stage's `image_sample` is the top level, as
+        // `spirv-val` requires there ("ImplicitLod instructions require
+        // DerivativeGroup*KHR ... for GLCompute"), which refused the compute
+        // pipeline whose dispatches were every one this title records.
+        let texel = if self.stage() == crate::module::Stage::Pixel {
+            b.image_sample_implicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                victory_spirv::builder::ImageOperands::None,
+            )
+        } else {
+            let lod = b.constant_f32(0.0);
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                victory_spirv::builder::ImageOperands::Some(0x2, &[lod]),
+            )
+        };
         let Operand::Vector { reg, .. } = data else {
             return Err(unsupported(inst));
         };

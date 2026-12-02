@@ -124,6 +124,14 @@ impl<'a> Emitter<'a> {
                 let difference = b.fsub(f32_, a, c);
                 self.output_modifier(b, difference, &v)?
             }
+            // The reversed form, `src1 - src0`: each source keeps its own
+            // modifiers, which belong to the operand rather than the order.
+            "v_subrev_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let difference = b.fsub(f32_, c, a);
+                self.output_modifier(b, difference, &v)?
+            }
             "v_mul_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
@@ -148,7 +156,11 @@ impl<'a> Emitter<'a> {
             // forms carry two sources (`v_mad_f32` a literal third), so the
             // accumulator is the destination's own value, which is what the
             // hardware reads.
-            "v_fmac_f32" | "v_fma_f32" | "v_mad_f32" => {
+            // The `mk`/`ak` forms carry their literal as a source the decoder
+            // already puts in place (`fields::valu`: `a * K + c`, `a * b + K`),
+            // so they are this same three-source form.
+            "v_fmac_f32" | "v_fma_f32" | "v_mad_f32" | "v_fmaak_f32" | "v_fmamk_f32"
+            | "v_madak_f32" | "v_madmk_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = match v.src.get(2).copied() {
@@ -211,13 +223,13 @@ impl<'a> Emitter<'a> {
             }
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same
             // `OpIAdd`, since the console's carry flag has no reader here.
-            "v_add_nc_u32" | "v_sub_nc_u32" => {
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
                 let c = self.bits_of(b, inst, v.src[1]);
-                if name == "v_add_nc_u32" {
-                    b.iadd(i32_, a, c)
-                } else {
-                    b.isub(i32_, a, c)
+                match name {
+                    "v_add_nc_u32" => b.iadd(i32_, a, c),
+                    "v_sub_nc_u32" => b.isub(i32_, a, c),
+                    _ => b.isub(i32_, c, a),
                 }
             }
             // `v_writelane_b32`: one lane's register, written into another

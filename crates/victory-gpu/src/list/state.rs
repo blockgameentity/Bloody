@@ -125,10 +125,12 @@ pub(super) use super::ignored_state as heaps;
 /// so its positions come out of the root arguments rather than a vertex buffer.
 fn root(this: This, compute: bool, slot: u32, address: u64) {
     super::roots::set(compute, slot, address);
-    let offset = super::roots::publish();
-    if !compute
-        && let Some(bind) = crate::pipeline::vulkan::sets_command_at(offset)
-    {
+    let bind = if compute {
+        crate::pipeline::compute::sets_command(super::roots::publish_compute())
+    } else {
+        crate::pipeline::vulkan::sets_command_at(super::roots::publish())
+    };
+    if let Some(bind) = bind {
         super::record(this, bind);
     }
 }

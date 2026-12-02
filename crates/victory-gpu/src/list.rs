@@ -1419,7 +1419,23 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // so a draw that reaches `can_draw` has one, and the frame line's
         // "pipelines bound" is a number that moves. The pipeline is made
         // before the list is locked: making one takes the queue's lock.
-        let command = crate::pipeline::vulkan::bind_command(&crate::pipeline::shaders_of(pipeline));
+        let shaders = crate::pipeline::shaders_of(pipeline);
+        // A compute pipeline binds at the compute point, with its own root
+        // arguments' sets, and leaves the graphics bind in force alone.
+        if crate::pipeline::compute::is_compute(&shaders) {
+            if let Some(command) = crate::pipeline::compute::bind_command(&shaders)
+                && let Some(mut list) = vulkan(this)
+            {
+                list.stream_mut().push(command);
+                let offset = roots::compute_offset();
+                if let Some(sets) = crate::pipeline::compute::sets_command(offset) {
+                    list.stream_mut().push(sets);
+                }
+            }
+            state::saw_pipeline();
+            return;
+        }
+        let command = crate::pipeline::vulkan::bind_command(&shaders);
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.
             crate::pipeline::vulkan::remember_bind(&crate::pipeline::shaders_of(pipeline), command.clone());

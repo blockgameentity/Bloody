@@ -215,8 +215,20 @@ impl CommandBuffer<'_> {
         if !bound {
             return;
         }
-        // SAFETY: recording is open with a compute pipeline bound; a zero
-        // workgroup count is legal and runs nothing.
+        // `VUID-vkCmdDispatch-renderpass`: no dispatch inside a rendering
+        // pass. The console has no passes, so a title dispatches between two
+        // draws of one target; dropped by name rather than recorded wrong.
+        if self.pass_open.get() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::warn!(dropped = n, "a dispatch inside a rendering pass is not recorded");
+            }
+            return;
+        }
+        // SAFETY: recording is open with a compute pipeline bound and no pass
+        // open; a zero workgroup count is legal and runs nothing.
         unsafe { self.device().cmd_dispatch(self.raw(), x, y, z) };
     }
 }

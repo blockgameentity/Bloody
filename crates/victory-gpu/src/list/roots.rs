@@ -203,7 +203,29 @@ pub(crate) fn publish() -> u32 {
             tracing::info!(publishes = n, words = ?all, "the block a frame reads");
         }
     }
-    let words: Vec<(u32, u64)> = parameters(false)
+    victory_vulkan::pipeline::write_parameters(&device_words(false))
+}
+
+/// The compute root arguments' slice, written by [`publish_compute`]: what a
+/// compute bind re-binds its sets at.
+static COMPUTE_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`publish`] for the compute root arguments: a slice of its own, so a
+/// dispatch reads what `SetComputeRoot*` stated and a draw does not.
+pub(crate) fn publish_compute() -> u32 {
+    let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(true));
+    COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
+    at
+}
+
+/// The slice the compute root arguments in force were last written to.
+pub(crate) fn compute_offset() -> u32 {
+    COMPUTE_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The root arguments in force as the device addresses a shader reads.
+fn device_words(compute: bool) -> Vec<(u32, u64)> {
+    parameters(compute)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
         .map(|(slot, at)| {
@@ -212,6 +234,5 @@ pub(crate) fn publish() -> u32 {
             crate::resource::note_published(slot, at, imported);
             (slot, crate::resource::device_address_of(at))
         })
-        .collect();
-    victory_vulkan::pipeline::write_parameters(&words)
+        .collect()
 }
