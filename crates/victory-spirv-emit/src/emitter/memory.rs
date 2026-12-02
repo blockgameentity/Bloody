@@ -329,12 +329,18 @@ impl<'a> Emitter<'a> {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
             let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if at <= 8 || at.is_power_of_two() {
+            // A *dynamic* base is the interesting one: a vertex's clip position
+            // is `base + index * stride`, so a base with no dynamic term is the
+            // same address for every vertex and no triangle can come out of it.
+            // Both shapes are worth a line, but the dynamic ones first.
+            let dynamic = address.dynamic.is_some();
+            if (dynamic && at <= 16) || (!dynamic && at <= 4) {
                 tracing::warn!(
                     n = at,
                     param = address.param,
                     offset = format_args!("{:#x}", address.offset),
-                    dynamic = address.dynamic.is_some(),
+                    dynamic,
+                    term = ?address.dynamic,
                     "a physical base a shader builds"
                 );
             }
