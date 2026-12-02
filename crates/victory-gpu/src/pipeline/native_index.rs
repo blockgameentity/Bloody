@@ -76,6 +76,9 @@ fn open(path: &Path, saved: Option<&Path>) -> Option<Index> {
     // mapped read-only asset.
     let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     let stamp = stamp(path)?;
+    if let Some(saved) = saved {
+        super::native_unpacked::open(saved, stamp);
+    }
     let (entries, from) = match saved.and_then(|s| load(s, stamp)) {
         Some(entries) => (entries, "the precompiler's index"),
         None => {
@@ -163,12 +166,17 @@ pub(crate) fn container_for(code: &[u8]) -> Option<&'static [u8]> {
             index.map.get(offset as usize..offset as usize + size as usize)
         }
         Place::Packed { offset } => {
+            // Unpacked by an earlier run: read where it was kept.
+            if let Some(bytes) = super::native_unpacked::get(offset) {
+                return Some(bytes);
+            }
             if let Some(bytes) = UNPACKED.lock().get_or_insert_with(HashMap::new).get(&offset) {
                 return Some(bytes);
             }
             let record = victory_game::sgd5::record_at(&index.map, offset as usize)?;
             let bytes: &'static [u8] = Box::leak(record.unpack()?.into_boxed_slice());
             UNPACKED.lock().get_or_insert_with(HashMap::new).insert(offset, bytes);
+            super::native_unpacked::note(offset, bytes);
             Some(bytes)
         }
     }

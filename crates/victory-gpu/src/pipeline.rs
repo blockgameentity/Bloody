@@ -144,6 +144,24 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// The shader for a container out of the title's shader archive. Those
+/// containers are `'static` and never change, so where they are names them:
+/// [`shader`]'s blake3 of the whole container is paid once per container
+/// instead of once per pipeline description (16k-32k of them at boot, ~0.5
+/// CPU-s of hashing on the title's threads in a perf profile).
+#[cfg(not(windows))]
+fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
+    type Key = (usize, usize, &'static str);
+    static BY_ADDRESS: Mutex<Option<HashMap<Key, Arc<Shader>>>> = Mutex::new(None);
+    let key = (bytes.as_ptr() as usize, bytes.len(), stage);
+    if let Some(found) = BY_ADDRESS.lock().as_ref().and_then(|m| m.get(&key)) {
+        return Arc::clone(found);
+    }
+    let made = shader(stage, bytes);
+    BY_ADDRESS.lock().get_or_insert_with(HashMap::new).insert(key, Arc::clone(&made));
+    made
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
@@ -850,9 +868,8 @@ pub(crate) extern "win64" fn create_described(
                 if !found.is_empty() {
                     let shaders: Vec<Arc<Shader>> = found
                         .iter()
-                        .filter_map(|(stage, bytes)| {
-                            copy(stage, &Bytecode { code: bytes.as_ptr(), size: bytes.len() })
-                        })
+                        .filter(|(_, bytes)| !bytes.is_empty())
+                        .map(|&(stage, bytes)| archived_shader(stage, bytes))
                         .collect();
                     if std::env::var_os("VICTORY_DESCRIPTION_DUMP").is_some() {
                         tracing::info!(calls, shaders = ?shaders, "a dumped description's shaders");
@@ -1089,6 +1106,8 @@ pub(crate) mod compute;
 /// the precompiler writes the index a run reads.
 pub mod native_index;
 pub use native_index::use_shader_archive;
+/// The archive's containers, unpacked once and kept between runs.
+mod native_unpacked;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run
