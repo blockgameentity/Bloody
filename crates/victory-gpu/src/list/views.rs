@@ -96,6 +96,33 @@ pub(crate) extern "win64" fn vertex_buffers(
                 Some(buffer) => {
                     let base = crate::resource::imported_base(view.address)
                         .unwrap_or(view.address);
+                    // What the bind reaches against what the import covers: a
+                    // fetch past the end of an imported range is unmapped
+                    // device memory, which faults the GPU with no validation
+                    // message at all. Said once, because the first bind decides
+                    // whether every vertex read lands.
+                    {
+                        use std::sync::atomic::{AtomicBool, Ordering};
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            match crate::resource::import_covers(view.address, u64::from(view.size)) {
+                                Some((into, left)) => tracing::error!(
+                                    address = format_args!("{:#x}", view.address),
+                                    size = view.size,
+                                    into,
+                                    left,
+                                    "a vertex bind reaches past the range its import covers: \
+                                     every fetch past that point reads unmapped device memory"
+                                ),
+                                None => tracing::warn!(
+                                    address = format_args!("{:#x}", view.address),
+                                    size = view.size,
+                                    base = format_args!("{base:#x}"),
+                                    "a vertex bind is inside its import"
+                                ),
+                            }
+                        }
+                    }
                     buffers.push((
                         victory_vulkan::stream::handles::buffer(buffer),
                         view.address - base,

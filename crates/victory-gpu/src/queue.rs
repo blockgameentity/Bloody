@@ -891,6 +891,46 @@ fn submit_to_vulkan(lists: &[This]) {
                                 victory_vulkan::stream::Command::Dispatch { x, y, z } => {
                                     format!("dispatch({x}x{y}x{z})")
                                 }
+                                // The handles a draw reads through, so the tail
+                                // says *which* memory was in flight and not
+                                // only which call: a fault is an address, and
+                                // the address is one of these.
+                                victory_vulkan::stream::Command::BindVertexBuffers {
+                                    first,
+                                    buffers,
+                                } => {
+                                    let each: Vec<String> = buffers
+                                        .iter()
+                                        .map(|(buffer, offset)| {
+                                            format!("{buffer:?}@{offset:#x}")
+                                        })
+                                        .collect();
+                                    format!("bind_vertex_buffers({first}: {})", each.join(","))
+                                }
+                                victory_vulkan::stream::Command::BindIndexBuffer {
+                                    buffer,
+                                    offset,
+                                    ..
+                                } => format!("bind_index_buffer({buffer:?}@{offset:#x})"),
+                                victory_vulkan::stream::Command::BindPipeline {
+                                    pipeline,
+                                    layout,
+                                    ..
+                                } => format!("bind_pipeline({pipeline:?} layout {layout:?})"),
+                                victory_vulkan::stream::Command::BeginTarget {
+                                    color, depth, ..
+                                } => {
+                                    let each: Vec<String> = color
+                                        .iter()
+                                        .map(|(image, view, format)| {
+                                            format!("{image:?}/{view:?}/{format:?}")
+                                        })
+                                        .collect();
+                                    let deep = depth.map_or_else(String::new, |(i, v, f)| {
+                                        format!(" depth {i:?}/{v:?}/{f:?}")
+                                    });
+                                    format!("begin_target({}{deep})", each.join(","))
+                                }
                                 other => other.name().to_owned(),
                             })
                             .collect();

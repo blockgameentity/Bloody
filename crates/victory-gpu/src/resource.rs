@@ -1250,6 +1250,28 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     address
 }
 
+/// Whether an imported range covers `address .. address + size`, and by how
+/// much it misses when it does not.
+///
+/// A `VkBuffer` is bound at an offset into the range it was imported for, and
+/// a shader's fetch adds to that: a range that ends before the bytes the fetch
+/// reaches is a read of unmapped device memory, which is a GPU fault and a lost
+/// device with nothing in the validation layers to name it. Asking the question
+/// where the bind is made is what turns "the device was lost" into "this bind
+/// reaches past its import".
+pub(crate) fn import_covers(address: u64, size: u64) -> Option<(u64, u64)> {
+    let all = IMPORTS.lock();
+    let all = all.as_ref()?;
+    all.iter().find_map(|&(base, span, _, _)| {
+        if address < base || address - base >= span {
+            return None;
+        }
+        let into = address - base;
+        let left = span - into;
+        (left < size).then_some((into, left))
+    })
+}
+
 /// Says, once per slot, whether the address a shader is about to dereference
 /// is one this process can back: a mirrored heap, an imported range, or
 /// neither. A slot in neither is the shape that loses the device, so the line

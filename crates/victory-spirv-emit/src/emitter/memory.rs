@@ -27,6 +27,11 @@ use crate::Error;
 /// The bytes in one dword, the unit both offsets and indices count in.
 const DWORD: u32 = 4;
 
+/// The largest range a title's pages are ever imported over
+/// (`victory-gpu`'s `resource::import_at`): the largest byte offset a
+/// dereference can name and still land somewhere the device has memory.
+const IMPORT_SPAN: u64 = 64 << 20;
+
 /// Dwords a push constant block may hold: Vulkan's guaranteed 128 bytes.
 pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;
 
@@ -393,7 +398,12 @@ impl<'a> Emitter<'a> {
         // `device_wait_idle`. Keeping the console's own rule (an access past a
         // buffer reads zero) inside the shader is the only version of it that
         // holds for a *physical* pointer.
-        let ceiling = b.constant_u32(victory_shader::emit::RAW_OFFSET_MAX);
+        // The ceiling is the largest range this backend ever imports
+        // (`resource::import_at` caps a range at 64 MiB), not the 2 GiB
+        // `RAW_OFFSET_MAX`: an address that is wrong-but-plausible must land
+        // inside some import, because anything past the import is unmapped
+        // device memory and the GPU faults with no validation message at all.
+        let ceiling = b.constant_u32(IMPORT_SPAN as u32);
         // `offset > RAW_OFFSET_MAX ? RAW_OFFSET_MAX : offset`: `OpSelect`
         // needs a scalar condition, which `UGreaterThan` is.
         let over = b.ugt(self.types.bool_, offset, ceiling);
