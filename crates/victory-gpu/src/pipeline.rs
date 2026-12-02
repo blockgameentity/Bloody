@@ -472,6 +472,9 @@ struct Pipeline {
     bound: std::sync::atomic::AtomicBool,
     /// Per-pipeline D3D12 input layout elements: `(dxgi_format, byte_offset, input_slot)`.
     input_elements: Vec<(u32, u32, u32)>,
+    /// Target 0's `CB_BLEND0_CONTROL`, from a console description's state
+    /// block (`description::blend`); `None` where nothing described it.
+    blend: Option<u32>,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -527,6 +530,14 @@ pub(crate) fn bound(this: This) {
             return Vec::new();
         }
         pipeline(this).input_elements.clone()
+    }
+
+    /// The `CB_BLEND0_CONTROL` this pipeline was described with, if any.
+    pub(crate) fn blend_of(this: This) -> Option<u32> {
+        if this.is_null() {
+            return None;
+        }
+        pipeline(this).blend
     }
 
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -681,6 +692,7 @@ fn hand_out(
     hand_out_with_elements(
         shaders,
         Vec::new(),
+        None,
         #[cfg(windows)]
         graphics,
         iid,
@@ -691,6 +703,7 @@ fn hand_out(
 fn hand_out_with_elements(
     shaders: Vec<Arc<Shader>>,
     input_elements: Vec<(u32, u32, u32)>,
+    blend: Option<u32>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
@@ -723,6 +736,7 @@ fn hand_out_with_elements(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
         input_elements,
+        blend,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -811,6 +825,7 @@ pub(crate) extern "win64" fn create_described(
     };
     let read = &read;
     let blocks = description::blocks(words, read);
+    description::dump(calls, desc as usize, &blocks, read);
     let _elements = description::elements(words, read);
     match description::container(words, read) {
         Some((stage, code)) => {
@@ -839,11 +854,15 @@ pub(crate) extern "win64" fn create_described(
                             copy(stage, &Bytecode { code: bytes.as_ptr(), size: bytes.len() })
                         })
                         .collect();
+                    if std::env::var_os("VICTORY_DESCRIPTION_DUMP").is_some() {
+                        tracing::info!(calls, shaders = ?shaders, "a dumped description's shaders");
+                    }
                     if calls <= 8 || calls.is_power_of_two() {
                         let stages: Vec<_> = found.iter().map(|(s, _)| *s).collect();
                         tracing::info!(calls, ?stages, "a console pipeline description built from the shader archive");
                     }
-                    return hand_out(shaders, iid, out);
+                    let blend = description::blend(&blocks, read);
+                    return hand_out_with_elements(shaders, Vec::new(), blend, iid, out);
                 }
             }
             if calls <= 4 || calls.is_power_of_two() {
@@ -868,7 +887,6 @@ pub(crate) extern "win64" fn create_described(
                     );
                 }
             }
-            description::dump(calls, desc as usize, &blocks, read);
             E_NOTIMPL
         }
     }
@@ -1026,6 +1044,7 @@ pub(crate) extern "win64" fn create_stream(
     hand_out_with_elements(
         shaders,
         input_elements,
+        None,
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,

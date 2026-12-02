@@ -268,6 +268,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     };
     let raw_slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot = 1 + ((raw_slot - 1) % (victory_vulkan::pipeline::SAMPLED_COUNT - 1));
+    crate::target::probe_dump(resource);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
     SLOTS
         .lock()
@@ -414,6 +415,15 @@ static STRIDE: Mutex<Option<u32>> = Mutex::new(None);
 /// The input elements the title last described: `(DXGI_FORMAT, byte offset,
 /// input slot)` per attribute, in the order it listed them.
 static ELEMENTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// The bound pipeline's `CB_BLEND0_CONTROL`, when a console description named
+/// it ([`set_blend`]).
+static BLEND: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Records the blend the pipeline being bound was described with.
+pub(crate) fn set_blend(blend: Option<u32>) {
+    *BLEND.lock() = blend;
+}
 
 /// Records the currently bound pipeline's input layout.
 pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
@@ -704,14 +714,18 @@ fn make(
                 // clear.
                 depth.map(|_| victory_vulkan::translate::compare(0).unwrap_or_default())
             },
-            blend: if stride == 16 {
-                Some(victory_vulkan::pipeline::Blend {
+            // The title's own blend when its description named one: a guess by
+            // vertex stride (alpha blending at 16 bytes, none otherwise) drew
+            // Scaleform's 20-byte text vertices opaque, every glyph a box.
+            blend: match *BLEND.lock() {
+                Some(control) => victory_vulkan::translate::gfx10_blend(control),
+                None if stride == 16 => Some(victory_vulkan::pipeline::Blend {
                     src: victory_vulkan::translate::blend_factor(5).unwrap(),
                     dst: victory_vulkan::translate::blend_factor(6).unwrap(),
                     op: victory_vulkan::translate::blend_op(1).unwrap(),
-                })
-            } else {
-                None
+                    alpha: None,
+                }),
+                None => None,
             },
             ..Default::default()
         },
@@ -753,6 +767,9 @@ fn key_with_vertex(
 ) -> String {
     let mut k = key(shaders, color, depth, topology);
     k.push_str(&format!("@s{stride}"));
+    if let Some(blend) = *BLEND.lock() {
+        k.push_str(&format!("@b{blend:x}"));
+    }
     for &(fmt, off, slot) in elements {
         k.push_str(&format!(",{fmt}:{off}:{slot}"));
     }

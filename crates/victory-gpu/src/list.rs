@@ -1197,6 +1197,8 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
 }
 
 mod copies;
+#[cfg(not(windows))]
+mod copy_vulkan;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
 pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};
 
@@ -1461,6 +1463,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             return;
         }
         crate::pipeline::vulkan::set_input_elements(crate::pipeline::input_elements_of(pipeline));
+        crate::pipeline::vulkan::set_blend(crate::pipeline::blend_of(pipeline));
         let command = crate::pipeline::vulkan::bind_command(&shaders).filter(|_| !skipped);
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.

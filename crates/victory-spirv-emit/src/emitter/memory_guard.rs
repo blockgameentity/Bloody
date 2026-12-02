@@ -47,11 +47,16 @@ impl<'a> Emitter<'a> {
     /// slot (`1..=255`, or `0` for the stand-in).
     pub(crate) fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         let Fields::Image {
-            data, addr, rsrc, ..
+            data,
+            addr,
+            rsrc,
+            dmask,
+            ..
         } = &inst.fields
         else {
             return Err(unsupported(inst));
         };
+        let dmask = *dmask;
         let raw_tag = self.bits_of(b, inst, *rsrc);
         let index = match *rsrc {
             Operand::Scalar { code, .. } if code < 100 => {
@@ -119,10 +124,23 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let reg = *reg;
+        // `dmask` picks the components, and they land in consecutive
+        // registers from `data`: `dmask:0x8` writes the alpha to `data` and
+        // nothing else. Writing all four (as this did) handed a font shader
+        // red for alpha -- every glyph a solid box -- and overwrote the two
+        // registers after `data`, which held the vertex colour. A gather
+        // returns four texels of the one component `dmask` names.
+        let gather = inst.name().starts_with("image_gather4");
+        let dmask = if gather || dmask == 0 { 0xF } else { dmask };
+        let mut to = 0u8;
         for k in 0..4u8 {
+            if dmask >> k & 1 == 0 {
+                continue;
+            }
             let part = b.composite_extract(self.types.f32_, texel, u32::from(k));
             let bits = b.bitcast(self.types.i32_, part);
-            self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
+            self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
+            to += 1;
         }
         Ok(())
     }

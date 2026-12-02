@@ -321,6 +321,89 @@ pub fn blends(src: u32, dst: u32) -> bool {
     !(src == 2 && dst == 1)
 }
 
+/// A GFX10 `CB_BLENDn_CONTROL` register, as a console pipeline description
+/// carries it: `None` when its `ENABLE` bit is clear (the target is opaque).
+///
+/// The fields are the hardware's: colour source `[4:0]`, function `[7:5]`,
+/// destination `[12:8]`; alpha source `[20:16]`, function `[23:21]`,
+/// destination `[28:24]`; separate alpha `[29]`; enable `[30]`. The factor
+/// and function numbers are the hardware's own, not D3D12's (`0` is ZERO,
+/// `4` SRC_ALPHA; `0` is add), which is why [`blend_factor`] does not apply.
+pub fn gfx10_blend(control: u32) -> Option<crate::pipeline::Blend> {
+    fn factor(n: u32) -> Option<vk::BlendFactor> {
+        use vk::BlendFactor as F;
+        Some(match n {
+            0 => F::ZERO,
+            1 => F::ONE,
+            2 => F::SRC_COLOR,
+            3 => F::ONE_MINUS_SRC_COLOR,
+            4 => F::SRC_ALPHA,
+            5 => F::ONE_MINUS_SRC_ALPHA,
+            6 => F::DST_ALPHA,
+            7 => F::ONE_MINUS_DST_ALPHA,
+            8 => F::DST_COLOR,
+            9 => F::ONE_MINUS_DST_COLOR,
+            10 => F::SRC_ALPHA_SATURATE,
+            13 => F::CONSTANT_COLOR,
+            14 => F::ONE_MINUS_CONSTANT_COLOR,
+            15 => F::SRC1_COLOR,
+            16 => F::ONE_MINUS_SRC1_COLOR,
+            17 => F::SRC1_ALPHA,
+            18 => F::ONE_MINUS_SRC1_ALPHA,
+            19 => F::CONSTANT_ALPHA,
+            20 => F::ONE_MINUS_CONSTANT_ALPHA,
+            _ => return None,
+        })
+    }
+    fn op(n: u32) -> Option<vk::BlendOp> {
+        Some(match n {
+            0 => vk::BlendOp::ADD,
+            1 => vk::BlendOp::SUBTRACT,
+            2 => vk::BlendOp::MIN,
+            3 => vk::BlendOp::MAX,
+            4 => vk::BlendOp::REVERSE_SUBTRACT,
+            _ => return None,
+        })
+    }
+    if control >> 30 & 1 == 0 {
+        return None;
+    }
+    let field = |at: u32, bits: u32| control >> at & ((1 << bits) - 1);
+    let colour = (factor(field(0, 5))?, factor(field(8, 5))?, op(field(5, 3))?);
+    let alpha = (factor(field(16, 5))?, factor(field(24, 5))?, op(field(21, 3))?);
+    Some(crate::pipeline::Blend {
+        src: colour.0,
+        dst: colour.1,
+        op: colour.2,
+        alpha: (control >> 29 & 1 == 1).then_some(alpha),
+    })
+}
+
+#[cfg(test)]
+mod gfx10_tests {
+    use super::*;
+
+    /// The values the title's descriptions carry: Scaleform's text and
+    /// shapes (`0xe5010504`), its premultiplied blit (`0xe5010501`) and a
+    /// target with blending off (`0x80000000`).
+    #[test]
+    fn a_blend_control_is_the_hardware_fields() {
+        let text = gfx10_blend(0xe501_0504).expect("enabled");
+        assert_eq!((text.src, text.dst, text.op), (
+            vk::BlendFactor::SRC_ALPHA,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            vk::BlendOp::ADD
+        ));
+        assert_eq!(
+            text.alpha,
+            Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD))
+        );
+        let blit = gfx10_blend(0xe501_0501).expect("enabled");
+        assert_eq!(blit.src, vk::BlendFactor::ONE);
+        assert!(gfx10_blend(0x8000_0000).is_none(), "opaque");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

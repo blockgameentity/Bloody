@@ -190,7 +190,7 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
             translate::blend_factor(dst),
             translate::blend_op(op),
         ) {
-            (Ok(src), Ok(dst), Ok(op)) => Some(victory_vulkan::pipeline::Blend { src, dst, op }),
+            (Ok(src), Ok(dst), Ok(op)) => Some(victory_vulkan::pipeline::Blend { src, dst, op, alpha: None }),
             // A factor this backend cannot express is no blend rather than the
             // wrong one: the run will make the pipeline itself if it needs it.
             _ => None,

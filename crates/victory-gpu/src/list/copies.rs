@@ -9,9 +9,9 @@ use super::This;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CopyLocation {
-    resource: This,
-    kind: u32,
-    footprint: crate::resource::PlacedFootprint,
+    pub(super) resource: This,
+    pub(super) kind: u32,
+    pub(super) footprint: crate::resource::PlacedFootprint,
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -220,7 +220,7 @@ pub(crate) extern "win64" fn copy_texture_region(
         };
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, x, y, z, src, source_box);
+    super::copy_vulkan::copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

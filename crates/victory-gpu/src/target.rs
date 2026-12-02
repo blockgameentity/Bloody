@@ -41,6 +41,12 @@ pub(crate) struct Target {
 /// The images made so far, by the title resource they stand for.
 static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 
+/// The images whose content came from title memory ([`sampled_view`],
+/// [`sampled_placed_view`]), by the same key: only these may be refreshed
+/// from it ([`refresh`]). A render target's content is the GPU's, and copying
+/// memory over it would undo what was drawn.
+static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
 /// How many were made and how many could not be, for a run's report: a
 /// texture Vulkan cannot express is refused by
 /// [`ResourceDesc::vulkan_image`] and this is where that shows.
@@ -349,6 +355,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
         return None;
     }
+    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
     Some((target.view.raw(), true))
 }
 
@@ -389,6 +396,7 @@ pub(crate) fn sampled_placed_view(
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");
         return None;
     }
+    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
     Some((target.view.raw(), true))
 }
 
@@ -474,3 +482,71 @@ pub(crate) fn missed_count() -> u64 {
     MISSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+
+/// After a copy wrote texels `(x, y, width, height)` of mip 0 into a
+/// texture's memory at `mip0`, copies that rectangle into its image, if the
+/// image exists and was filled from memory ([`UPLOADED`]). An image made
+/// later reads the memory whole, so it needs nothing. Keys are tried in
+/// order (the resource, then its address for a placed view).
+///
+/// # Safety
+///
+/// `mip0` must be readable for the image's whole mip 0.
+pub(crate) unsafe fn refresh(
+    device: &Device,
+    keys: &[usize],
+    mip0: *const u8,
+    rect: (u32, u32, u32, u32),
+) -> Option<Result<(), String>> {
+    let uploaded = UPLOADED.lock();
+    let key = keys
+        .iter()
+        .copied()
+        .find(|k| uploaded.as_ref().is_some_and(|set| set.contains(k)))?;
+    drop(uploaded);
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&key)?;
+    // SAFETY: the caller vouches for `mip0`.
+    Some(unsafe { victory_vulkan::upload::refresh_region(device, &target.image, mip0, rect) })
+}
+
+/// `VICTORY_TEXTURE_DUMP=<resource hex>:<dir>`: once that texture is bound,
+/// writes its mip 0 memory to `<dir>/<n>.bin` every 3 s (a probe).
+pub(crate) fn probe_dump(resource: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let Ok(spec) = std::env::var("VICTORY_TEXTURE_DUMP") else {
+        return;
+    };
+    let Some((which, dir)) = spec.split_once(':') else {
+        return;
+    };
+    let a8 = crate::resource::texture_memory(resource as This)
+        .and_then(|(_, d)| d.vulkan_image().ok())
+        .is_some_and(|i| format!("{:?}", i.format) == "A8_UNORM");
+    let named = usize::from_str_radix(which.trim_start_matches("0x"), 16).ok() == Some(resource);
+    if !(named || (which == "a8" && a8)) || STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        for n in 0.. {
+            let Some((ptr, desc)) = crate::resource::texture_memory(resource as This) else {
+                return;
+            };
+            let Ok(image) = desc.vulkan_image() else {
+                return;
+            };
+            let Some(needed) =
+                victory_vulkan::upload::byte_size(image.format, image.width, image.height)
+            else {
+                return;
+            };
+            // SAFETY: a probe on a texture this backend already uploaded whole.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(format!("{dir}/{n:04}.bin"), bytes);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+}

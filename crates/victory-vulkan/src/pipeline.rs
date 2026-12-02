@@ -435,7 +435,14 @@ impl StandIn {
         let image = Image::new(device, description)?;
         // `upload` submits and waits, so the texel is there before the
         // descriptor can name it and the layout is `SHADER_READ_ONLY_OPTIMAL`.
-        crate::upload::upload(device, &image, &[0xff, 0xff, 0xff, 0xff])?;
+        // `VICTORY_STAND_IN=RRGGBBAA` tints it: a draw that samples the
+        // stand-in (no texture resolved for its slot) then shows in that
+        // colour instead of passing for white content.
+        let texel = std::env::var("VICTORY_STAND_IN")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches('#'), 16).ok())
+            .map_or([0xff; 4], u32::to_be_bytes);
+        crate::upload::upload(device, &image, &texel)?;
         let view = ImageView::new(device, &image, vk::ImageAspectFlags::COLOR)?;
         let sampler = Sampler::new(
             device,
@@ -1048,6 +1055,9 @@ pub struct Blend {
     pub dst: vk::BlendFactor,
     /// How the two are combined.
     pub op: vk::BlendOp,
+    /// The alpha channel's own `(src, dst, op)`, when the title names separate
+    /// alpha factors; `None` blends alpha as colour.
+    pub alpha: Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)>,
 }
 
 impl Blend {
@@ -1060,9 +1070,9 @@ impl Blend {
             .src_color_blend_factor(self.src)
             .dst_color_blend_factor(self.dst)
             .color_blend_op(self.op)
-            .src_alpha_blend_factor(self.src)
-            .dst_alpha_blend_factor(self.dst)
-            .alpha_blend_op(self.op)
+            .src_alpha_blend_factor(self.alpha.map_or(self.src, |a| a.0))
+            .dst_alpha_blend_factor(self.alpha.map_or(self.dst, |a| a.1))
+            .alpha_blend_op(self.alpha.map_or(self.op, |a| a.2))
             // Every channel is written: a title's mask is a separate field,
             // and a pipeline that dropped channels would be a silently wrong
             // image rather than a visible one.
@@ -1494,6 +1504,7 @@ mod tests {
             src: super::super::translate::blend_factor(5).unwrap(),
             dst: super::super::translate::blend_factor(6).unwrap(),
             op: super::super::translate::blend_op(1).unwrap(),
+            alpha: None,
         };
         let attachment = blend.attachment();
         assert_eq!(attachment.blend_enable, vk::TRUE);

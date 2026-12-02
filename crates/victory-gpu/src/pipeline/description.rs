@@ -228,7 +228,8 @@ pub(super) fn container(
     None
 }
 
-/// `VICTORY_DESCRIPTION_DUMP=<dir>`: the first 64 descriptions' blocks as
+/// `VICTORY_DESCRIPTION_DUMP=<dir>`: the first 64 descriptions' blocks (every
+/// description, the archive-built ones too) as
 /// files, `<call>-<block>-<kind>.bin`, and the first 64 words as `<call>-desc.bin`. The
 /// bytes a parser for this shape has to be written against.
 pub(super) fn dump(
@@ -237,12 +238,17 @@ pub(super) fn dump(
     blocks: &[Block],
     read: &dyn Fn(usize, &mut [u8]) -> bool,
 ) {
-    if call > 64 {
-        return;
-    }
     let Some(dir) = std::env::var_os("VICTORY_DESCRIPTION_DUMP") else {
         return;
     };
+    // `VICTORY_DESCRIPTION_DUMP_MAX=<n>` dumps more than the first 64.
+    let most: u32 = std::env::var("VICTORY_DESCRIPTION_DUMP_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    if call > most {
+        return;
+    }
     let dir = std::path::PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
     let mut raw = [0u8; 64 * 8];
@@ -285,4 +291,23 @@ pub(super) fn archived(
         }
     }
     out
+}
+
+/// Target 0's `CB_BLEND0_CONTROL` from a description's graphics-state block:
+/// the block whose first word is `0x4005d8xx` carries the eight targets'
+/// blend controls at byte 208 (measured over 643 of the title's
+/// descriptions: `0x80000000` off, `0xe5010504` Scaleform's text and shapes,
+/// `0xe5010501` its premultiplied blit; every one with `DISABLE_ROP3` set,
+/// which is how a word at that offset is told from anything else).
+pub(super) fn blend(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<u32> {
+    const AT: usize = 208;
+    let block = blocks.iter().find(|b| {
+        b.len >= AT + 4 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
+    })?;
+    let mut word = [0u8; 4];
+    if !read(block.at + AT, &mut word) {
+        return None;
+    }
+    let control = u32::from_le_bytes(word);
+    (control >> 31 == 1).then_some(control)
 }

@@ -340,6 +340,7 @@ impl State {
                             src: crate::translate::blend_factor(src)?,
                             dst: crate::translate::blend_factor(dst)?,
                             op: crate::translate::blend_op(op)?,
+                            alpha: None,
                         })
                     })
             }

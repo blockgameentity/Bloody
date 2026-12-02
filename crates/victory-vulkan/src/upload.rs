@@ -259,6 +259,72 @@ fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+/// Re-copies the texel rectangle `(x, y, width, height)` of mip 0 from
+/// `mip0`, the image's whole mip 0 laid out tightly as [`upload`] reads it,
+/// into an image [`upload`] already filled (so it is in
+/// `SHADER_READ_ONLY_OPTIMAL`). A host copy and no transition: the rest of
+/// the image keeps what it has, which is what a title's `CopyTextureRegion`
+/// into part of a texture means.
+///
+/// # Safety
+///
+/// `mip0` must be readable for the image's whole mip 0
+/// ([`byte_size`]` (format, width, height)` bytes).
+pub unsafe fn refresh_region(
+    device: &Device,
+    image: &Image,
+    mip0: *const u8,
+    (x, y, width, height): (u32, u32, u32, u32),
+) -> Result<(), String> {
+    let description = image.description();
+    if !(device.extensions.host_image_copy
+        && description.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER))
+    {
+        return Err("no host image copy for this image".to_owned());
+    }
+    if x.saturating_add(width) > description.width || y.saturating_add(height) > description.height
+    {
+        return Err(format!(
+            "({x}, {y}) + {width}x{height} is outside {}x{}",
+            description.width, description.height
+        ));
+    }
+    let (block_w, block_h, element) = crate::footprint::block_size(description.format)
+        .ok_or_else(|| format!("{:?} has no known block size", description.format))?;
+    let row = u64::from(description.width.div_ceil(block_w)) * element;
+    let at = u64::from(y / block_h) * row + u64::from(x / block_w) * element;
+    let region = [vk::MemoryToImageCopy::default()
+        // SAFETY: `at` lies inside mip 0, which the caller vouches for.
+        .host_pointer(unsafe { mip0.add(at as usize) }.cast())
+        .memory_row_length(description.width)
+        .memory_image_height(0)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(crate::format::aspect(description.format))
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })];
+    let info = vk::CopyMemoryToImageInfo::default()
+        .dst_image(image.handle())
+        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .regions(&region);
+    // SAFETY: the rows read lie in mip 0 (checked against the extent above
+    // and vouched for by the caller); the image is in the layout named.
+    unsafe { device.device().copy_memory_to_image(&info) }
+        .map_err(|e| format!("vkCopyMemoryToImage (region): {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
