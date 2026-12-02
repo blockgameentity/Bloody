@@ -114,6 +114,31 @@ pub(crate) extern "win64" fn vertex_buffers(
     // which is why this is state rather than an argument.
     if let Some(view) = views.first() {
         crate::pipeline::vulkan::set_stride(view.stride);
+        // What the title's vertex bytes actually hold, once: a position that
+        // is zeros, NaN or noise says the fault is upstream of the shader.
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                // SAFETY: the view names `size` bytes of title memory, which
+                // outlives the read; 64 is well inside a vertex buffer.
+                let words: Vec<u32> = if view.address != 0 {
+                    unsafe {
+                        std::slice::from_raw_parts(view.address as *const u32, 16).to_vec()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let floats: Vec<f32> = words.iter().map(|w| f32::from_bits(*w)).collect();
+                tracing::warn!(
+                    address = format_args!("{:#x}", view.address),
+                    size = view.size,
+                    stride = view.stride,
+                    first_floats = ?&floats[..floats.len().min(12)],
+                    "the first vertex buffer's bytes"
+                );
+            }
+        }
     }
     let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers };
     remember_vertex(command.clone());
