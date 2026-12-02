@@ -174,8 +174,15 @@ pub fn read_image_rgba_in(
         // A fence rather than `vkDeviceWaitIdle`: only this submission has
         // to finish, and the wait is what makes the buffer's bytes readable.
         let fence = Fence::new(device)?;
-        device.submit(&commands, &[], &[], fence.handle())?;
-        fence.wait()?;
+        // `VICTORY_READBACK_TEST=nofence` submits and does not wait: the
+        // experiment that separates "the submission itself loses the device"
+        // from "waiting on it does".
+        if !std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "nofence") {
+            device.submit(&commands, &[], &[], fence.handle())?;
+            fence.wait()?;
+        } else {
+            tracing::warn!("the readback is submitted and not waited for (VICTORY_READBACK_TEST=nofence)");
+        }
         // SAFETY: the submission that wrote the buffer has finished, and
         // nothing else reads or writes this range.
         unsafe { buffer.read(0, size as usize) }

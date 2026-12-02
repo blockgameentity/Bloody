@@ -73,11 +73,15 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
         .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
         .envs(options.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))
+        // The directory is always stated, never left to the child's default
+        // ("."): `Report::picture` reads `current.png` from this directory, and
+        // a run whose capture landed in the child's working directory was a run
+        // the harness reported as "no picture" while the file existed.
         .envs(
             options
-                .screenshot_dir
+                .screenshot
                 .as_ref()
-                .map(|v| ("VICTORY_SCREENSHOT_DIR", v)),
+                .map(|_| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
         )
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)));
@@ -373,17 +377,22 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
     })
 }
 
+/// The directory a `--screenshot` writes into: `--screenshot-dir` when given,
+/// and the run's own `--out` otherwise.
+fn screenshot_dir(options: &Options) -> std::ffi::OsString {
+    options
+        .screenshot_dir
+        .clone()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| options.out.clone().into_os_string())
+}
+
 /// The file a `--screenshot` wrote, from the flag and the directory it was
 /// given: the child names it `current.png`, in `--screenshot-dir` or beside the
 /// report (`VICTORY_SCREENSHOT_DIR` default).
 fn screenshot_file(options: &Options) -> Option<PathBuf> {
     options.screenshot.as_ref()?;
-    let dir = options
-        .screenshot_dir
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| options.out.clone());
-    let path = dir.join("current.png");
+    let path = PathBuf::from(screenshot_dir(options)).join("current.png");
     path.exists().then_some(path)
 }
 
