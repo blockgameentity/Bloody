@@ -262,6 +262,8 @@ Measured on this tree, so the next agent starts where this one stopped:
 | `VICTORY_BARRIER_TEST=skip` | unchanged (761x): the barriers are not the fault |
 | `VICTORY_HEAP_SYNC=0` | unchanged: the heap syncs are not the fault |
 | **`VICTORY_READBACK_TEST=skip`** | **`STALLED`, no device loss at all** |
+| `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; the painting draw reads a slice published hundreds of writes back |
+| `queue.rs::refresh_offsets` (every recorded graphics bind's dynamic offset replaced by the current slice) | the frame stops being drawn at all (`#00000000`), so the recorded offset is not simply stale — reverted |
 | no `--screenshot` | presents 2 frames, no loss reported at all |
 | `VICTORY_SKIP_PIPELINES=02c6cf86ca283ce1` | the frame-170 stall moves to frame 380, so *that* pixel shader's draws bound it |
 | `VICTORY_VERTEX_TEST=triangle` | `#00000000`: the geometry is not what is missing |
