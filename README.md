@@ -55,14 +55,20 @@ in the table.
 
 ### The status picture
 
-![the title's first presented frame, read back from its own render target](./current.png)
+![the title's last presented frame, read back from its own render target](./current.png)
 
-**`current.png` is frame 160 of a 12 s soak**, read back from the colour target
-the title last drew into. It is the picture the frame line is counting: 90
-rendering passes, 60 pipelines bound, and the draws reaching the card. It is
-*not* a completed scene -- the title is still streaming its world in when the
-clock ends the run, so what a reader should take from it is that pixels exist
-and come from the title's own commands, not that the scene is right.
+**`current.png` is frame 160 of a 12 s soak, and it is black.** That is the
+honest status, not a rendering bug in the capture: the readback path works
+(the file is a correct PNG of the title's own colour target), but that frame
+carries **no issued draw** -- `drawn=0` -- so the target holds its clear
+colour. The reason is the refusal below: the pixel shaders that would paint
+that frame sample a texture, and the emitter refuses `image_sample`, so their
+pipelines are never made and the draws are gated out.
+
+What the frame line does show working: **90 rendering passes opened** on the
+title's own targets and **60 title pipelines bound**, over 160 presented
+frames. Those are real; the picture is empty because the draws behind them
+are not.
 
 What does not, yet:
 
