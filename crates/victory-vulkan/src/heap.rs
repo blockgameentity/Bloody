@@ -78,11 +78,16 @@ impl Heap {
         // an ash panic rather than a Vulkan error, so the decision is made
         // here from what the device actually got.
         let mut flags = vk::MemoryAllocateFlagsInfo::default();
-        if class.needs_address() && addressable {
+        // Every buffer this backend makes carries `SHADER_DEVICE_ADDRESS`
+        // (`buffer::Usage::flags` says why), so *any* heap holding one must be
+        // allocated with `DEVICE_ADDRESS` -- not only the classes that hand
+        // out an address themselves. Binding such a buffer to memory without
+        // it is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`.
+        if addressable {
             flags = flags.flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             flags.p_next = std::ptr::null_mut();
         }
-        let info = if class.needs_address() && addressable {
+        let info = if addressable {
             let mut info = info;
             info.p_next = (&flags as *const vk::MemoryAllocateFlagsInfo).cast();
             info
@@ -99,7 +104,7 @@ impl Heap {
             size,
             memory_type,
             class = ?class,
-            addressable = class.needs_address() && addressable,
+            addressable,
             "heap allocated"
         );
 

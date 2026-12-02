@@ -324,9 +324,16 @@ impl Buffer {
 
         // SAFETY: the buffer was just created.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let allocate = vk::MemoryAllocateInfo::default()
+        // The buffer carries `SHADER_DEVICE_ADDRESS`, so its memory must be
+        // allocated with `DEVICE_ADDRESS` (`VUID-vkBindBufferMemory-
+        // bufferDeviceAddress-03339`). `p_next` by hand: this fork's `ash` has
+        // no `push_next`.
+        let mut flags = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type);
+        allocate.p_next = std::ptr::from_mut(&mut flags).cast();
         // SAFETY: the memory type index came from the caller, who resolved
         // it against this adapter's memory types.
         let memory = match unsafe { device.allocate_memory(&allocate, None) } {

@@ -106,11 +106,13 @@ impl Module {
         // not require it.
         // The Vulkan 1.2 promotion, not the EXT original: declaring
         // `SPV_EXT_physical_storage_buffer` makes the module require
-        // `VK_EXT_buffer_device_address` specifically
-        // (`VUID-VkShaderModuleCreateInfo-pCode-08742`), and that extension may
-        // not be enabled beside `VK_KHR_buffer_device_address`
-        // (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`), which is
-        // what gives the device its `bufferDeviceAddress` here.
+        // `VK_EXT_buffer_device_address` specifically, and that extension may
+        // not be enabled beside `VK_KHR_buffer_device_address`, which is what
+        // gives the device its `bufferDeviceAddress` here.
+        //
+        // The extension is declared because the module's addressing model is
+        // `PhysicalStorageBuffer64`; leaving it out is
+        // `VUID-VkShaderModuleCreateInfo-pCode-08740`.
         builder.extension("SPV_KHR_physical_storage_buffer");
         builder.memory_model(
             AddressingModel::PhysicalStorageBuffer64,

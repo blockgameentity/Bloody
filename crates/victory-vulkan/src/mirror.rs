@@ -26,6 +26,15 @@ use crate::device::Device;
 use crate::heap::Heap;
 use crate::resource::Class;
 
+/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`.
+///
+/// The handle type `VK_EXT_external_memory_host` imports, and the one a buffer
+/// over such memory must declare. This fork's `ash` does not name the bit, so
+/// it is spelled here once rather than at each use.
+fn external_type() -> ash::vk::ExternalMemoryHandleTypeFlags {
+    ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80)
+}
+
 /// A heap of memory the CPU writes and the GPU reads, with no copy.
 pub struct Mirror {
     device: ash::Device,
@@ -205,7 +214,7 @@ pub fn import(
     let code = unsafe {
         (host.fp().get_memory_host_pointer_properties_ext)(
             device.device().handle(),
-            ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80),
+            external_type(),
             handle,
             &mut properties,
         )
@@ -233,12 +242,19 @@ pub fn import(
             properties.memory_type_bits
         ));
     };
+    // The buffer must say which external handles it may be bound from
+    // (`VUID-vkBindBufferMemory-memory-02985`: an imported memory bound to a
+    // buffer whose `handleTypes` is empty). `p_next` is written by hand for
+    // the same reason the device's feature chain is: this fork's `ash` has no
+    // `push_next`.
+    let mut external = ash::vk::ExternalMemoryBufferCreateInfo::default()
+        .handle_types(external_type());
     let mut import = ash::vk::ImportMemoryHostPointerInfoEXT::default();
     // `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT` is 0x80: the
     // handle type `VK_EXT_external_memory_host` imports. 0x40000000 is not a
     // handle type at all, and the driver answers
     // `ERROR_INITIALIZATION_FAILED` for it.
-    import.handle_type = ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80);
+    import.handle_type = external_type();
     import.p_host_pointer = handle;
     let mut allocate = ash::vk::MemoryAllocateInfo::default()
         .allocation_size(bytes)
@@ -266,6 +282,8 @@ pub fn import(
                 | ash::vk::BufferUsageFlags::INDIRECT_BUFFER,
         )
         .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
+    let mut buffer_info = buffer_info;
+    buffer_info.p_next = std::ptr::from_mut(&mut external).cast();
     // SAFETY: a plain buffer creation on this device.
     let buffer = match unsafe { device.device().create_buffer(&buffer_info, None) } {
         Ok(buffer) => buffer,
