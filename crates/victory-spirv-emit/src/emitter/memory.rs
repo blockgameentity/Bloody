@@ -87,6 +87,27 @@ impl<'a> Emitter<'a> {
         let storing = name.starts_with("global_store_") || name.starts_with("flat_store_");
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let address = self.address(inst)?;
+        // What the access will read, once per shape: the root parameter whose
+        // device address is the base, and the byte offset from it. A base that
+        // is a descriptor slot rather than a resource reads the title's memory
+        // as if it were the buffer, and past the import it faults the GPU with
+        // no validation message at all -- so the numbers that say which is
+        // which are worth one line.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if at <= 8 {
+                tracing::warn!(
+                    name,
+                    at = format_args!("{:#x}", inst.machine.offset),
+                    param = address.param,
+                    offset = format_args!("{:#x}", address.offset),
+                    dynamic = address.dynamic.is_some(),
+                    "a buffer access's base"
+                );
+            }
+        }
         let base = self.base_pointer(b, address)?;
         let offset = self.byte_offset(b, address)?;
         for k in 0..n {
@@ -299,6 +320,25 @@ impl<'a> Emitter<'a> {
     /// reached non-composite type while indexes still remain to be
     /// traversed".
     fn base_pointer(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
+        // The base a dereference starts at, once per shape: a root parameter's
+        // device address plus a byte offset. A base that names a descriptor
+        // slot rather than the resource reads title memory as the buffer, and
+        // past the import it faults the GPU with no validation message -- the
+        // numbers that tell the two apart are worth one line each.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if at <= 8 || at.is_power_of_two() {
+                tracing::warn!(
+                    n = at,
+                    param = address.param,
+                    offset = format_args!("{:#x}", address.offset),
+                    dynamic = address.dynamic.is_some(),
+                    "a physical base a shader builds"
+                );
+            }
+        }
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         if address.param == CODE {
