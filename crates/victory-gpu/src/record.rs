@@ -406,7 +406,23 @@ fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
         // the first.
         let commands: Vec<String> = stream.commands().iter().map(word).collect();
         let from = commands.len().saturating_sub(4);
-        lists.push(format!("list{at}=[{}]", commands[from..].join(" ")));
+        // The pipelines the list binds, in order: the hung draw's shaders are
+        // among them, and the last four commands rarely include its bind.
+        let mut bound: Vec<String> = Vec::new();
+        for command in stream.commands() {
+            if let victory_vulkan::stream::Command::BindPipeline { pipeline, .. } = command {
+                let raw = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
+                let label = crate::frame_dump::pipeline_label(raw).unwrap_or_else(|| format!("{raw:#x}"));
+                if !bound.contains(&label) {
+                    bound.push(label);
+                }
+            }
+        }
+        lists.push(format!(
+            "list{at}=[{}] pipelines{at}=[{}]",
+            commands[from..].join(" "),
+            bound.join(" ")
+        ));
     }
     let kinds: Vec<String> = kinds
         .into_iter()

@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use crate::cli::{Options, WatchSpec};
 use crate::gpu_lines::GpuSummary;
 use crate::procfs::{self, MemReader};
-use crate::report::{Progress, Report, WatchReport, strip_ansi};
+use crate::report::{Progress, Report, WatchReport};
 use crate::run::end;
 use crate::{headless_setting, sample};
 

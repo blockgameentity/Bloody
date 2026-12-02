@@ -45,6 +45,22 @@ fn pipelines() -> &'static Mutex<HashMap<u64, PipelineMeta>> {
     PIPELINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Every Vulkan pipeline's shaders (`stage:name+...`), by handle, always: a
+/// submission that never completes is named by the pipelines it binds
+/// (`record::describe`), and that line is printed in runs that asked for no
+/// frame dump.
+static LABELS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+
+/// Notes the shaders of a built pipeline under its handle.
+pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
+    LABELS.get_or_init(|| Mutex::new(HashMap::new())).lock().insert(pipeline_raw, label);
+}
+
+/// The shaders of the pipeline with this handle, if it was built here.
+pub(crate) fn pipeline_label(pipeline_raw: u64) -> Option<String> {
+    LABELS.get()?.lock().get(&pipeline_raw).cloned()
+}
+
 /// Registers a newly built Vulkan pipeline with its stage names, hashes, and
 /// SPIR-V bytes (only stored when `VICTORY_FRAME_DUMP` is enabled).
 pub(crate) fn register_pipeline(
@@ -52,14 +68,15 @@ pub(crate) fn register_pipeline(
     topology: u32,
     stages: Vec<(String, String, Vec<u8>)>,
 ) {
-    if dump_path().is_none() {
-        return;
-    }
     let label = stages
         .iter()
         .map(|(st, hash, _)| format!("{st}:{hash}"))
         .collect::<Vec<_>>()
         .join("+");
+    label_pipeline(pipeline_raw, label.clone());
+    if dump_path().is_none() {
+        return;
+    }
     pipelines().lock().insert(
         pipeline_raw,
         PipelineMeta {
