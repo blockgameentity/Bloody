@@ -46,6 +46,17 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         std::process::id()
     ));
 
+    // The whole log, beside the report: the report keeps a filtered tail, and
+    // the INFO line that says what a run was doing is usually not in it. A
+    // caller that named a log file keeps its own.
+    let log_file = std::env::var_os("VICTORY_LOG_FILE").unwrap_or_else(|| {
+        let ours = options.out.join(format!("run-{attempt_id}-{seq}.log"));
+        // The child appends; a file left by an earlier soak into this folder
+        // would make two runs one log.
+        let _ = std::fs::remove_file(&ours);
+        ours.into_os_string()
+    });
+
     let seh_trace = std::env::var_os("VICTORY_SEH_TRACE")
         .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_else(|| "1".to_owned());
@@ -58,6 +69,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         .env("VICTORY_SEH_TRACE", seh_trace)
         .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_TRACE_FILE", &trace_file)
+        .env("VICTORY_LOG_FILE", &log_file)
         .envs(
             options
                 .scenario

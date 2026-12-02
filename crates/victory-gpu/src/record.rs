@@ -307,9 +307,6 @@ impl Recorder {
                 self.wait(used)?;
             }
             self.ring.record(slot, |commands| stream.record(commands))?;
-            if let Some(entry) = self.slot_values.get_mut(slot) {
-                *entry = value;
-            }
         }
         let slots: Vec<usize> = (0..streams.len()).collect();
         if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
@@ -320,6 +317,14 @@ impl Recorder {
                 tracing::warn!(%e, "the device was lost: later submissions advance the fence and send nothing");
             }
             return Err(e);
+        }
+        // Only a submitted value names a slot: marked before the submit, a
+        // failed record or submit left a value nothing will signal, and the
+        // next submission waited on it forever, holding the queue.
+        for slot in 0..streams.len() {
+            if let Some(entry) = self.slot_values.get_mut(slot) {
+                *entry = value;
+            }
         }
         self.next = value;
         Ok(value)

@@ -15,15 +15,39 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-/// One dump: when it was taken, and its raw lines.
+/// One dump: when it was taken, its raw lines, and each thread's context
+/// switches so far (`/proc/<pid>/task/<tid>/status`), by thread id.
 pub struct Snapshot {
     pub at: Duration,
     pub raw: Vec<String>,
+    pub switches: BTreeMap<String, u64>,
 }
 
 /// Takes one dump of `pid`'s threads.
 pub fn take(pid: u32, at: Duration, tail: &Arc<Mutex<VecDeque<String>>>) -> Snapshot {
-    Snapshot { at, raw: crate::procfs::capture_stall_stacks(pid, tail) }
+    let switches = switches_of(pid);
+    Snapshot { at, raw: crate::procfs::capture_stall_stacks(pid, tail), switches }
+}
+
+/// Voluntary plus involuntary context switches of every thread of `pid`.
+fn switches_of(pid: u32) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+    for task in tasks.flatten() {
+        let tid = task.file_name().to_string_lossy().into_owned();
+        let Ok(status) = std::fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        let total: u64 = status
+            .lines()
+            .filter(|l| l.contains("ctxt_switches"))
+            .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
+            .sum();
+        out.insert(tid, total);
+    }
+    out
 }
 
 /// Each thread of a dump, by id: its name and its frames' addresses.
@@ -74,12 +98,24 @@ pub fn unmoved(snapshots: &[Snapshot]) -> Vec<String> {
             continue;
         }
         if all[1..].iter().all(|t| t.get(id).is_some_and(|(_, f)| f == frames)) {
-            groups.entry(title).or_default().push(name.clone());
+            // Woken how often over the span: zero is a thread blocked the whole
+            // time; more is a loop that keeps coming back to the same wait.
+            let woke = match (snapshots[0].switches.get(id), snapshots[snapshots.len() - 1].switches.get(id)) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(*a)),
+                _ => None,
+            };
+            let state = match woke {
+                Some(0) => "blocked".to_owned(),
+                Some(n) => format!("woke {n}x"),
+                None => "?".to_owned(),
+            };
+            groups.entry(title).or_default().push(format!("{name}({state})"));
         }
     }
     let (first, last) = (snapshots[0].at.as_secs_f64(), snapshots[snapshots.len() - 1].at.as_secs_f64());
     let mut lines = vec![format!(
-        "did not move  {} title stack(s) the same from {first:.1}s to {last:.1}s (most threads first):",
+        "did not move  {} title stack(s) the same from {first:.1}s to {last:.1}s; (blocked) = no \
+         context switch in between, (woke Nx) = a loop back at the same wait:",
         groups.len()
     )];
     let mut ordered: Vec<_> = groups.into_iter().collect();
@@ -128,19 +164,20 @@ mod tests {
         let a = dump(&[("1", "title-main", stuck), ("2", "guest-1", &["game.exe+0x400"])]);
         let b = dump(&[("1", "title-main", stuck), ("2", "guest-1", &["game.exe+0x500"])]);
         let snaps = [
-            Snapshot { at: Duration::from_secs(25), raw: a },
-            Snapshot { at: Duration::from_secs(30), raw: b },
+            Snapshot { at: Duration::from_secs(25), raw: a, switches: [("1".into(), 7)].into() },
+            Snapshot { at: Duration::from_secs(30), raw: b, switches: [("1".into(), 7)].into() },
         ];
         let lines = unmoved(&snaps).join("\n");
         assert!(lines.contains("1 title stack(s)"), "{lines}");
-        assert!(lines.contains("title-main"), "{lines}");
+        assert!(lines.contains("title-main(blocked)"), "{lines}");
         assert!(!lines.contains("guest-1"), "{lines}");
         assert!(lines.contains("game.exe+0x200 < game.exe+0x300"), "{lines}");
     }
 
     #[test]
     fn one_snapshot_says_nothing_about_movement() {
-        let snaps = [Snapshot { at: Duration::from_secs(1), raw: dump(&[("1", "t", &["g.exe+0x1"])]) }];
+        let raw = dump(&[("1", "t", &["g.exe+0x1"])]);
+        let snaps = [Snapshot { at: Duration::from_secs(1), raw, switches: BTreeMap::new() }];
         assert!(unmoved(&snaps).is_empty());
     }
 }

@@ -215,6 +215,15 @@ impl CommandBuffer<'_> {
         if !bound {
             return;
         }
+        // `VICTORY_DISPATCH_TEST=skip`: no title dispatch reaches the GPU. The
+        // bisect for a hang no layer names: the title's compute passes run
+        // since they got pipelines, and a shader that loops forever (on a
+        // flag another pass or the CPU was to write) is a fence that never
+        // signals.
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_TEST").is_some_and(|v| v == "skip")) {
+            return;
+        }
         // `VUID-vkCmdDispatch-renderpass`: no dispatch inside a rendering
         // pass. The console has no passes, so a title dispatches between two
         // draws of one target; dropped by name rather than recorded wrong.

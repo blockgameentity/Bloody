@@ -298,6 +298,7 @@ extern "win64" fn submit(this: QueueRef) {
         match cmd {
             Command::Read(req) => {
                 let res = execute_read(&req);
+                super::portable_reads::note_read(u64::from(req.options), u64::from(req.source_size), u64::from(req.destination_size), res);
                 if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
                     release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
                 }
