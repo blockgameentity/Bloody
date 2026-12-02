@@ -32,6 +32,9 @@ impl<'a> Emitter<'a> {
             });
         }
         let dst = match v.dst {
+            // GFX10 `v_cmpx_*` writes EXEC and nothing else, whatever its
+            // VOP3 form names (the IR records the same).
+            _ if inst.name().starts_with("v_cmpx_") => Reg::S(victory_shader::ir::EXEC),
             Some(operand) => register_of(operand),
             None => return Err(unsupported(inst)),
         };
@@ -237,6 +240,17 @@ impl<'a> Emitter<'a> {
             // file already is, so with no cross-lane exchange this stores the
             // source in every lane's copy of the destination.
             "v_writelane_b32" => self.bits_of(b, inst, v.src[0]),
+            // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from
+            // `b` or `c` -- `copysign(1.0, x)` is `v_bfi_b32 0x7fffffff, 1.0, x`.
+            "v_bfi_b32" => {
+                let mask = self.bits_of(b, inst, v.src[0]);
+                let from = self.bits_of(b, inst, v.src[1]);
+                let rest = self.bits_of(b, inst, v.src[2]);
+                let kept = b.bitwise_and(i32_, mask, from);
+                let inverse = b.bitwise_not(i32_, mask);
+                let other = b.bitwise_and(i32_, inverse, rest);
+                b.bitwise_or(i32_, kept, other)
+            }
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
@@ -457,11 +471,30 @@ impl<'a> Emitter<'a> {
             let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
             let condition = match name {
                 "v_cmp_eq_f32" => b.ford_equal(bool_, a, c),
-                "v_cmp_ne_u32" | "v_cmp_ne_i32" => b.ford_not_equal(bool_, a, c),
                 "v_cmp_lt_f32" => b.ford_less_than(bool_, a, c),
                 "v_cmp_le_f32" => b.ford_less_than_equal(bool_, a, c),
                 "v_cmp_gt_f32" => b.ford_greater_than(bool_, a, c),
                 "v_cmp_ge_f32" => b.ford_greater_than_equal(bool_, a, c),
+                "v_cmp_lg_f32" => b.ford_not_equal(bool_, a, c),
+                // The `n` forms are the negations, so true when unordered.
+                "v_cmp_neq_f32" => b.funord_not_equal(bool_, a, c),
+                "v_cmp_nlg_f32" => b.funord_equal(bool_, a, c),
+                "v_cmp_nlt_f32" => b.funord_greater_than_equal(bool_, a, c),
+                "v_cmp_nle_f32" => b.funord_greater_than(bool_, a, c),
+                "v_cmp_ngt_f32" => b.funord_less_than_equal(bool_, a, c),
+                "v_cmp_nge_f32" => b.funord_less_than(bool_, a, c),
+                "v_cmp_o_f32" | "v_cmp_u_f32" => {
+                    let a_nan = b.isnan(bool_, a);
+                    let c_nan = b.isnan(bool_, c);
+                    let either = b.logical_or(bool_, a_nan, c_nan);
+                    if name == "v_cmp_u_f32" {
+                        either
+                    } else {
+                        b.logical_not(bool_, either)
+                    }
+                }
+                "v_cmp_f_f32" => b.constant_bool(false),
+                "v_cmp_tru_f32" | "v_cmp_t_f32" => b.constant_bool(true),
                 other => return Err(unsupported_name(inst, other)),
             };
             return Ok(condition);
@@ -487,7 +520,7 @@ impl<'a> Emitter<'a> {
 
 /// Whether an instruction name is a compare.
 fn is_compare(name: &str) -> bool {
-    name.starts_with("v_cmp_")
+    name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")
 }
 
 /// The register an operand names.

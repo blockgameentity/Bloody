@@ -89,3 +89,18 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
         }
     }
 }
+
+/// `VICTORY_REFUSED_DUMP=dir`: the containers of a pipeline that did not
+/// translate, as `<stage>-<hash>.dxbc`, so `victory shader-info --disasm`
+/// can show the code the emitter stopped at.
+pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
+    let Some(dir) = std::env::var_os("VICTORY_REFUSED_DUMP") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    for shader in shaders {
+        let path = dir.join(format!("{}-{}.dxbc", shader.stage, shader.hash));
+        let _ = std::fs::write(path, shader.container());
+    }
+}

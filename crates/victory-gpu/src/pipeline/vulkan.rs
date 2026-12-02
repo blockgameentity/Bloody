@@ -116,6 +116,7 @@ pub(crate) fn current_bind() -> Option<(Command, Vec<Arc<Shader>>)> {
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
 /// have does so every frame.
 pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
+    super::compute::dump_refused(shaders);
     let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");

@@ -43,6 +43,9 @@ impl<'a> Emitter<'a> {
                 self.store_i32(b, reg, value);
             }
         }
+        // A phi that a lane condition tests is captured as the block starts.
+        let made: Vec<_> = block.phis.iter().map(|p| (p.reg, p.value)).collect();
+        self.capture_atoms(b, &made);
         // Whether the block's terminator has been written: `s_endpgm` is a
         // return, and the block's exit may be another.
         let mut terminated = false;
@@ -60,8 +63,13 @@ impl<'a> Emitter<'a> {
             // A memory access's address is found by the site the tracer
             // recorded, which is this instruction's place in the program.
             self.site = (i, at);
-            self.instruction(b, inst);
+            self.guarded(b, i, at, inst);
+            self.capture_atoms(b, &inst.writes);
             terminated = self.returned;
+        }
+        // The block's exit runs in every lane that reached it.
+        if !terminated {
+            self.close_guard(b);
         }
         // A block that cannot be terminated has no SPIR-V form, and a block
         // without a terminator is invalid whatever follows: both are gaps
@@ -89,7 +97,7 @@ impl<'a> Emitter<'a> {
     /// An instruction the emitter does not name is recorded as a gap: the
     /// shader's translation reports it with its offset, so a missing arm is
     /// an error and never a silently dropped operation.
-    fn instruction(&mut self, b: &mut Builder, inst: &Inst) {
+    pub(super) fn instruction(&mut self, b: &mut Builder, inst: &Inst) {
         let result = match &inst.fields {
             // The transcendental and three-input families have no core
             // opcode, so they are dispatched before the arithmetic arms.
@@ -175,4 +183,11 @@ pub(crate) fn static_name(name: &str) -> &'static str {
     let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
     set.insert(leaked);
     leaked
+}
+
+/// Whether an image instruction writes memory (a store or an atomic), so it
+/// must be skipped rather than run and discarded in a lane outside EXEC.
+pub(crate) fn has_store(inst: &Inst) -> bool {
+    let name = inst.name();
+    name.starts_with("image_store") || name.starts_with("image_atomic")
 }

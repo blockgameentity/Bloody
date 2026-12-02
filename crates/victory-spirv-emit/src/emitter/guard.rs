@@ -1,0 +1,200 @@
+//! Per-instruction lane guards: the EXEC narrowing a block does without a
+//! branch.
+//!
+//! The console narrows EXEC inside a block all the time -- `v_cmpx` then the
+//! `pow` half of an sRGB encode, `s_andn2_b64 exec` then the linear half,
+//! `s_mov_b64 exec` back -- and structurisation gives every vector
+//! instruction the condition, beyond reaching its block, under which a lane
+//! runs it ([`Structured::guards`]). Without these guards both halves wrote
+//! every lane, and the second write always won.
+//!
+//! Three shapes, by what the instruction does:
+//!
+//! * most instructions run inside `if (guard) { ... }`; a run of neighbours
+//!   with the same guard shares one selection, and a register a skipped lane
+//!   does not write keeps its old value because it is a function variable;
+//! * an image instruction runs in every lane and its results are selected
+//!   back, since an implicit-LOD sample inside divergent control flow has no
+//!   defined derivatives in Vulkan, and an image read is bounds-checked
+//!   anyway;
+//! * a pixel export with the valid-mask bit kills the lanes outside the
+//!   guard, which is what the console does to a pixel whose EXEC bit is
+//!   clear at its `exp ... vm`.
+//!
+//! A guard's atoms are read from their own variables
+//! ([`Emitter::capture_atoms`]), not from the registers that held them:
+//! `v_cmpx` writes EXEC and the next `s_andn2_b64 exec` overwrites it, so a
+//! condition that names the compare must see the compare's value.
+//!
+//! [`Structured::guards`]: victory_shader::structure::Structured
+
+use std::collections::{HashMap, HashSet};
+
+use victory_shader::gfx10::Fields;
+use victory_shader::ir::{Inst, Reg, Value};
+use victory_shader::structure::{Atom, Bool, Structured};
+use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
+
+use super::Emitter;
+use crate::module::Stage;
+
+/// The guard state of one translation.
+#[derive(Default)]
+pub(crate) struct Guards {
+    /// The values some diagram tests: each gets a `bool` variable written
+    /// where the value is made.
+    atoms: HashSet<Value>,
+    /// The variable of each atom value made so far.
+    vars: HashMap<Value, Id>,
+    /// The selection open now: its guard and its merge label.
+    open: Option<(Bool, Id)>,
+    /// Guards with no lane value, run unguarded as before (counted, so a
+    /// shader that needs one is visible).
+    pub(crate) unevaluated: usize,
+}
+
+impl Guards {
+    pub(crate) fn new(st: &Structured) -> Self {
+        let atoms = st
+            .bools
+            .atoms()
+            .iter()
+            .filter_map(|atom| match *atom {
+                Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Opaque(v) => Some(v),
+                Atom::Quad(_) | Atom::Constant(_) => None,
+            })
+            .collect();
+        Guards {
+            atoms,
+            ..Guards::default()
+        }
+    }
+}
+
+/// What a guarded instruction needs.
+enum Shape {
+    Branch,
+    Select,
+    Kill,
+}
+
+impl<'a> Emitter<'a> {
+    /// The variable holding an atom value's lane bit, once its maker ran.
+    pub(crate) fn atom_var(&self, value: Value) -> Option<Id> {
+        self.guards.vars.get(&value).copied()
+    }
+
+    /// Copies the lane bit of every atom value `writes` made into its own
+    /// variable, so a later guard reads the value and not whatever its
+    /// register holds by then.
+    pub(crate) fn capture_atoms(&mut self, b: &mut Builder, writes: &[(Reg, Value)]) {
+        for &(_, value) in writes {
+            if !self.guards.atoms.contains(&value) {
+                continue;
+            }
+            let Some(bit) = self.load_bit(b, value) else {
+                continue;
+            };
+            let var = match self.guards.vars.get(&value) {
+                Some(&var) => var,
+                None => {
+                    let var = self.new_variable(b, self.types.bool_);
+                    self.guards.vars.insert(value, var);
+                    var
+                }
+            };
+            b.store(var, bit);
+        }
+    }
+
+    /// Runs one instruction of block `i` under its guard.
+    pub(crate) fn guarded(&mut self, b: &mut Builder, i: usize, at: usize, inst: &Inst) {
+        let guard = self.st.guards.get(i).and_then(|g| g.get(at)).copied().flatten();
+        let Some(guard) = guard else {
+            self.close_guard(b);
+            self.instruction(b, inst);
+            return;
+        };
+        let shape = match &inst.fields {
+            Fields::Exp { vm: true, .. } if self.stage() == Stage::Pixel => Shape::Kill,
+            Fields::Image { .. } if !super::body::has_store(inst) => Shape::Select,
+            _ => Shape::Branch,
+        };
+        if matches!(shape, Shape::Branch) && self.guards.open.is_some_and(|(g, _)| g == guard) {
+            self.instruction(b, inst);
+            return;
+        }
+        self.close_guard(b);
+        let Some(condition) = self.lane_bit(b, guard) else {
+            self.guards.unevaluated += 1;
+            self.instruction(b, inst);
+            return;
+        };
+        match shape {
+            Shape::Branch => {
+                self.open_guard(b, guard, condition);
+                self.instruction(b, inst);
+            }
+            Shape::Select => self.select_writes(b, inst, condition),
+            Shape::Kill => {
+                // `if (!guard) kill;`, then the export for the lanes left.
+                let alive = b.reserve_label().label;
+                let dead = b.reserve_label().label;
+                let (alive_at, dead_at) = (b.at(alive), b.at(dead));
+                b.selection_merge(alive_at, 0);
+                b.branch_conditional(condition, alive_at, dead_at);
+                b.label(dead);
+                b.kill();
+                b.label(alive);
+                self.block = alive;
+                self.instruction(b, inst);
+            }
+        }
+    }
+
+    /// Ends the open selection, if any: the code after it runs in every lane
+    /// that reached the block.
+    pub(crate) fn close_guard(&mut self, b: &mut Builder) {
+        let Some((_, merge)) = self.guards.open.take() else {
+            return;
+        };
+        let at = b.at(merge);
+        b.branch(at);
+        b.label(merge);
+        self.block = merge;
+    }
+
+    fn open_guard(&mut self, b: &mut Builder, guard: Bool, condition: Id) {
+        let then = b.reserve_label().label;
+        let merge = b.reserve_label().label;
+        let (then_at, merge_at) = (b.at(then), b.at(merge));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(condition, then_at, merge_at);
+        b.label(then);
+        self.block = then;
+        self.guards.open = Some((guard, merge));
+    }
+
+    /// Runs `inst` in every lane and keeps its vector results only where
+    /// `condition` holds.
+    fn select_writes(&mut self, b: &mut Builder, inst: &Inst, condition: Id) {
+        let i32_ = self.types.i32_;
+        let olds: Vec<(Reg, Id)> = inst
+            .writes
+            .iter()
+            .filter(|(reg, _)| matches!(reg, Reg::V(_)))
+            .map(|&(reg, _)| {
+                let var = self.var_of(b, reg);
+                (reg, b.load(i32_, var))
+            })
+            .collect();
+        self.instruction(b, inst);
+        for (reg, old) in olds {
+            let var = self.var_of(b, reg);
+            let new = b.load(i32_, var);
+            let kept = b.select(i32_, condition, new, old);
+            b.store(var, kept);
+        }
+    }
+}

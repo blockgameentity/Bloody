@@ -1,7 +1,7 @@
 //! Zero-copy (`rkyv`) + `zstd` compressed cache codec and on-disk SPIR-V cache.
 //!
 //! Stores translated SPIR-V modules and their vertex-interface metadata in
-//! `<cache>/spirv-v1/<hash>.zst` using atomic temp-file renames, so every boot
+//! `<cache>/spirv-<translator>/<hash>.zst` using atomic temp-file renames, so every boot
 //! after the first loads translated shaders in microseconds with zero launch
 //! penalty. Automatically bypassed when any shader-altering probe env var is
 //! active (`VICTORY_FRAGMENT_TEST`, `VICTORY_VERTEX_TEST`, `VICTORY_SLICE_STAMP`,
@@ -82,7 +82,10 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
             return Some(dir);
         }
         let cfg = victory_core::Config::load().ok()?;
-        let dir = cfg.cache_subdir("spirv-v1").ok()?;
+        // One folder per translator build (`build.rs`): a module an older
+        // emitter wrote is not this emitter's answer.
+        let sub = concat!("spirv-", env!("VICTORY_TRANSLATOR_HASH"));
+        let dir = cfg.cache_subdir(sub).ok()?;
         let _ = std::fs::create_dir_all(&dir);
         Some(dir)
     })

@@ -171,6 +171,8 @@ impl Module {
         }
         self.subgroup = true;
         self.builder.capability(Capability::GroupNonUniform);
+        // `v_readfirstlane` is `OpGroupNonUniformBroadcastFirst`, a ballot op.
+        self.builder.capability(Capability::GroupNonUniformBallot);
     }
 
     /// The console's thread group: the workgroup a compute shader runs in.

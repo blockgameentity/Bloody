@@ -28,6 +28,11 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// Every atom any diagram tests, in variable order.
+    pub fn atoms(&self) -> &[Atom] {
+        &self.atoms
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);

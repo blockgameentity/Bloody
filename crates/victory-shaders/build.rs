@@ -1,0 +1,49 @@
+//! Fingerprint of the whole translator -- `victory-shader`, `victory-spirv`
+//! and `victory-spirv-emit` -- for the SPIR-V cache's folder name
+//! (`fast_cache`). The cache was keyed by the container alone, so a module an
+//! older emitter wrote was loaded forever: a fix to the emitter reached only
+//! the shaders that had never translated. Writes nothing but cargo
+//! directives.
+
+use std::path::{Path, PathBuf};
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// FNV-1a, 64 bits: a collision only costs a stale cache, never memory
+/// safety, and a fix that changes source changes the hash.
+fn fnv(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= u64::from(b);
+        *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn main() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut state = 0xcbf2_9ce4_8422_2325u64;
+    for name in ["victory-shader", "victory-spirv", "victory-spirv-emit"] {
+        let src = crates.join(name).join("src");
+        println!("cargo:rerun-if-changed={}", src.display());
+        let mut list = Vec::new();
+        files(&src, &mut list);
+        list.sort();
+        for p in &list {
+            let rel = p.strip_prefix(&crates).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            fnv(&mut state, rel.as_bytes());
+            fnv(&mut state, &std::fs::read(p).unwrap_or_default());
+        }
+    }
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR_HASH={state:016x}");
+}

@@ -208,7 +208,9 @@ pub enum Op {
     LifetimeStart = 256,
     LifetimeStop = 257,
     GroupNonUniform = 333,
-    GroupNonUniformBroadcastFirst = 352,
+    // 338 in the SPIR-V spec; 352 is `OpGroupNonUniformFMul`, which takes a
+    // group operation and made every `v_readfirstlane` module invalid.
+    GroupNonUniformBroadcastFirst = 338,
     ControlBarrier = 224,
     MemoryBarrier = 225,
 }
@@ -243,6 +245,8 @@ pub enum Capability {
     SampleRateShading = 35,
     DrawParameters = 4427,
     GroupNonUniform = 61,
+    /// What `OpGroupNonUniformBroadcastFirst` needs.
+    GroupNonUniformBallot = 64,
     SubgroupBallotKHR = 4423,
     SubgroupVoteKHR = 4431,
     PhysicalStorageBufferAddresses = 5347,

@@ -221,3 +221,48 @@ fn every_register_is_one_function_variable() {
         2
     );
 }
+
+/// EXEC narrowed inside a block -- `v_cmpx`, a write, `s_andn2_b64 exec` to
+/// the other lanes, a second write, EXEC restored -- is the console's
+/// branchless if/else (an sRGB encode is exactly this). Each half runs
+/// under its own guard, so the module has a selection per half rather than
+/// two unconditional writes where the second always won, and the
+/// `v_bfi_b32` after the restore runs in every lane.
+#[test]
+fn exec_narrowed_in_a_block_guards_each_half() {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let words: [u32; 10] = [
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x8AFE_7E00, // s_andn2_b64 exec, s[0:1], exec
+        0x7E02_02F2, // v_mov_b32 v1, 1.0
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0xD54A_0002, // v_bfi_b32 v2, lit(0x7fffffff), 1.0, v1
+        0x0405_E4FF,
+        0x7FFF_FFFF,
+        0xBF81_0000, // s_endpgm
+    ];
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("it translates");
+    let instructions = parse(&translation.spirv).expect("it parses");
+    let merges = instructions
+        .iter()
+        .filter(|i| i.op == Op::SelectionMerge as u32)
+        .count();
+    assert!(merges >= 2, "one selection per guarded half, got {merges}");
+    if let Some(error) = validate(&translation.spirv) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+}

@@ -56,6 +56,16 @@ impl<'a> Emitter<'a> {
             // A compare's or a carry's lane bit: the compare wrote its
             // per-lane condition to the mask, and the dword the IR recorded
             // holds that condition as 0 or 1, so a nonzero test is the bit.
+            // Read from the value's own variable once its maker ran: the
+            // register may hold a later value by now ([`super::guard`]).
+            Atom::Lane(value) | Atom::Phi(value) | Atom::Opaque(value)
+                if let Some(var) = self.atom_var(value) =>
+            {
+                Some(b.load(self.types.bool_, var))
+            }
+            Atom::Uniform(value) if let Some(var) = self.atom_var(value) => {
+                Some(b.load(self.types.bool_, var))
+            }
             Atom::Lane(value) | Atom::Phi(value) | Atom::Opaque(value) => self.load_bit(b, value),
             // A uniform value: SCC is a bool already; any other dword is
             // uniform, so its nonzero test is too.

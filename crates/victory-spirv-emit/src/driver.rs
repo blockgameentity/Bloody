@@ -112,56 +112,71 @@ pub fn emit(
     // An instruction the emitter could not express makes the module wrong,
     // not merely incomplete: SPIR-V has no "skip this", so a dropped
     // instruction is a shader that renders wrongly with no error anywhere.
-    // The gap is reported before the module is even validated.
+    // The gap is reported before the module is even validated -- unless it
+    // is a merge the CFG has no legal point for, which is exactly what the
+    // state machine below exists for. (Returning that gap as final refused
+    // ~4,000 of the title's programs that the state machine takes.)
+    let why = match emitter.gap.as_ref().map(gap_error) {
+        Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(e),
+        Some(Error::Unsupported { what, .. }) => what.to_owned(),
+        Some(other) => return Err(other),
+        None => match crate::validate::validate(&spirv).reason() {
+            None => return Ok(translation(program, spirv, emitter)),
+            Some(why) => why.to_owned(),
+        },
+    };
+    // The console's CFG is often not something SPIR-V can nest, and no
+    // amount of merge analysis makes an irreducible graph legal. The retry
+    // emits the same program as a per-lane state machine, which is
+    // structured by construction; only a program that fails both is a gap.
+    let (spirv, emitter) = assemble(program, p, st, io, res, true);
     if let Some(gap) = &emitter.gap {
-        return Err(match gap {
-            Error::Unsupported { offset, what } => Error::Unsupported {
-                offset: *offset,
-                what,
-            },
-            other => Error::Invalid(other.to_string()),
-        });
+        return Err(gap_error(gap));
     }
     match crate::validate::validate(&spirv).reason() {
-        None => Ok(Translation {
-            spirv,
-            stage: program.stage,
-            user_data: emitter.user_data,
-            samplers: emitter.samplers,
-            root_cbvs: emitter.root_cbvs,
-            root_srvs: emitter.root_srvs,
-            vertex_inputs: emitter.interface.attribute_locations(),
-            vertex_outputs: emitter.interface.output_locations(),
-        }),
-        // The console's CFG is often not something SPIR-V can nest, and no
-        // amount of merge analysis makes an irreducible graph legal. The
-        // retry emits the same program as a per-lane state machine, which is
-        // structured by construction; only a program that fails both is a
-        // gap.
-        Some(why) => {
-            let (spirv, emitter) = assemble(program, p, st, io, res, true);
-            match crate::validate::validate(&spirv).reason() {
-                None => Ok(Translation {
-                    spirv,
-                    stage: program.stage,
-                    user_data: emitter.user_data,
-                    samplers: emitter.samplers,
-                    root_cbvs: emitter.root_cbvs,
-                    root_srvs: emitter.root_srvs,
-                    vertex_inputs: emitter.interface.attribute_locations(),
-            vertex_outputs: emitter.interface.output_locations(),
-                }),
-                // The reason reported is the state machine's: it is the
-                // shape that decided, so what it cannot express is what
-                // there is left to fix. (The structured attempt's message,
-                // "selection must be structured", says nothing a reader can
-                // act on.)
-                Some(second) => {
-                    let _ = why;
-                    Err(Error::Invalid(second.to_owned()))
-                }
-            }
+        None => Ok(translation(program, spirv, emitter)),
+        // The reason reported is the state machine's: it is the shape that
+        // decided, so what it cannot express is what there is left to fix.
+        // (The structured attempt's message, "selection must be
+        // structured", says nothing a reader can act on.)
+        Some(second) => {
+            let _ = why;
+            Err(Error::Invalid(second.to_owned()))
         }
+    }
+}
+
+/// A gap the structured shape has and the state machine does not.
+fn is_merge_gap(what: &str) -> bool {
+    what.ends_with("with no legal merge point")
+}
+
+/// The error a gap reports.
+fn gap_error(gap: &Error) -> Error {
+    match gap {
+        Error::Unsupported { offset, what } => Error::Unsupported {
+            offset: *offset,
+            what,
+        },
+        other => Error::Invalid(other.to_string()),
+    }
+}
+
+/// The translation an emitted module is.
+fn translation(
+    program: &NativeProgram,
+    spirv: Vec<u8>,
+    emitter: crate::emitter::Emitter<'_>,
+) -> Translation {
+    Translation {
+        spirv,
+        stage: program.stage,
+        user_data: emitter.user_data,
+        samplers: emitter.samplers,
+        root_cbvs: emitter.root_cbvs,
+        root_srvs: emitter.root_srvs,
+        vertex_inputs: emitter.interface.attribute_locations(),
+        vertex_outputs: emitter.interface.output_locations(),
     }
 }
 
