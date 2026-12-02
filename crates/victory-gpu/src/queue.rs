@@ -930,6 +930,19 @@ fn submit_to_vulkan(lists: &[This]) {
         return;
     };
     crate::frame_dump::record_submission(&streams);
+    crate::record::contention_line();
+    // The GPU wait a ring slot needs is taken before the queue lock, so a
+    // slow frame on the card holds only the next submission, not every
+    // thread that builds a pipeline or uploads a texture meanwhile.
+    // Submissions stay one at a time, so the slots cannot move between this
+    // wait and the submit (`record::shared`'s module docs).
+    let _submitting = crate::record::SUBMITTING.lock();
+    let pending = queue.lock().slot_wait(streams.len());
+    if let Some(pending) = pending
+        && let Err(e) = pending.wait()
+    {
+        tracing::warn!(%e, "a slot wait outside the queue lock failed; the submission waits under it");
+    }
     let mut queue = queue.lock();
     match queue.execute_streams(&streams) {
         Ok(value) => {

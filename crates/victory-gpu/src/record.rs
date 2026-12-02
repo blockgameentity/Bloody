@@ -32,6 +32,9 @@ use victory_vulkan::device::{self, Device};
 use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
+mod shared;
+pub use shared::{SUBMITTING, Shared, SlotWait, contention, contention_line};
+
 /// One command list: what a console title records into.
 ///
 /// The commands are held as a [`Stream`], so a list is a value that can be
@@ -108,15 +111,11 @@ impl List {
 /// created at boot and lives as long as the queue does; the ring inside it
 /// holds the command buffers a frame's lists record into, and the timeline is
 /// the fence value.
-/// How long one sample of a timeline wait runs before the counter is looked
-/// at again.
-const SAMPLE: std::time::Duration = std::time::Duration::from_secs(2);
-
 pub struct Recorder {
     /// Declared before `ring` on purpose: fields drop in declaration order,
     /// and the ring owns the `Device`. A timeline dropped after it would
     /// destroy its semaphore on a dead device.
-    timeline: Timeline,
+    timeline: std::sync::Arc<Timeline>,
     ring: Ring,
     /// The value the queue will signal next, so a caller does not track it.
     next: u64,
@@ -181,7 +180,7 @@ impl Recorder {
             );
         }
         let ring = Ring::new(device, slots)?;
-        let timeline = Timeline::new(ring.device())?;
+        let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
         Ok(Recorder {
             timeline,
             ring,
@@ -218,14 +217,9 @@ impl Recorder {
     }
     /// Blocks until the GPU reaches `value`: `SetEventOnCompletion`'s wait.
     ///
-    /// The wait is sampled rather than handed to `vkWaitSemaphores` in one
-    /// unbounded call, because this is the wait that holds the queue: a slot
-    /// is only recorded into again once its last submission has been reached,
-    /// and that happens with `record::shared()`'s lock held. A wait that never
-    /// returns is therefore every drawing thread blocked behind one value, and
-    /// a report that says only "stalled" cannot tell a value the GPU is still
-    /// working towards from one it will never reach. The counter is printed
-    /// while the wait runs, and it is the answer either way.
+    /// Sampled ([`shared::wait_on`]) so a value never reached says where the
+    /// counter is. A submission takes its slot wait *before* the queue lock
+    /// ([`Recorder::slot_wait`]); under it this finds the value reached.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         // `next` is the last value *issued*, not the last one reached: it is
         // not evidence that the work has run, and answering from it would make
@@ -234,43 +228,7 @@ impl Recorder {
         if self.lost {
             return Ok(());
         }
-        let started = std::time::Instant::now();
-        // What the value names once, on the first sample: the value is
-        // reached in order, so whatever is below it is the submission the GPU
-        // is inside.
-        let mut said = false;
-        loop {
-            let wait = self.timeline.wait_up_to(value, SAMPLE);
-            let reached = match wait {
-                Ok(reached) => reached,
-                Err(e) => return Err(e),
-            };
-            if reached {
-                let waited = started.elapsed();
-                if waited > SAMPLE {
-                    tracing::warn!(
-                        wanted = value,
-                        after_ms = waited.as_millis() as u64,
-                        "the queue reached the value it was waiting for"
-                    );
-                }
-                return Ok(());
-            }
-            let stuck = match &self.last_submit {
-                Some((v, what)) if *v == value && !said => {
-                    said = true;
-                    Some(what.as_str())
-                }
-                _ => None,
-            };
-            tracing::warn!(
-                wanted = value,
-                at = self.timeline.value().unwrap_or(u64::MAX),
-                waited_ms = started.elapsed().as_millis() as u64,
-                submission = stuck.unwrap_or(""),
-                "still waiting for a timeline value (the queue is held across this wait)"
-            );
-        }
+        shared::wait_on(&self.timeline, value, self.last_submit.as_ref())
     }
 
 
@@ -535,12 +493,12 @@ impl Handoff {
 /// The `Mutex` is not contention: the title submits from one thread at a
 /// time (its own), and the lock is what makes that a safe assumption rather
 /// than a hope.
-pub fn shared() -> Option<&'static parking_lot::Mutex<Recorder>> {
-    static QUEUE: std::sync::OnceLock<Option<parking_lot::Mutex<Recorder>>> =
+pub fn shared() -> Option<&'static Shared> {
+    static QUEUE: std::sync::OnceLock<Option<Shared>> =
         std::sync::OnceLock::new();
     QUEUE
         .get_or_init(|| match Recorder::open(c"victory", &[], 16) {
-            Ok(Some(recorder)) => Some(parking_lot::Mutex::new(recorder)),
+            Ok(Some(recorder)) => Some(Shared::new(recorder)),
             Ok(None) => {
                 tracing::warn!(
                     "no Vulkan device on this machine: the console's command \
