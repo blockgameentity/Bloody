@@ -1251,7 +1251,20 @@ extern "win64" fn clear_rtv(
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, handle, color, count, rects);
+    {
+        // Not recorded on this target yet: a pass clears on opening. Said
+        // (bounded) because a title clear that is dropped is a frame of the
+        // wrong colour with nothing else to say why.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            // SAFETY: the title passes four floats (null is tolerated).
+            let colour = unsafe { color.as_ref() }.copied();
+            tracing::warn!(clears = n, ?colour, rects = count, "a title colour clear is not recorded");
+        }
+        let _ = (this, handle, rects);
+    }
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
