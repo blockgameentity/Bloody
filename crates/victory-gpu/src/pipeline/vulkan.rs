@@ -446,7 +446,7 @@ fn make(
         }
         dump_stages.push((
             shader.stage.to_owned(),
-            shader.hash.clone(),
+            shader.hash.to_string(),
             translation.spirv,
         ));
         modules.push((flags, module));

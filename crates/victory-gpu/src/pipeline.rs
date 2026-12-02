@@ -62,9 +62,10 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
-    /// The first 8 bytes of its BLAKE3, as logged.
-    pub(crate) hash: String,
-    container: Vec<u8>,
+    /// The first 8 bytes of its BLAKE3, as logged, made when first read
+    /// ([`name::ShaderName`]).
+    pub(crate) hash: name::ShaderName,
+    container: Arc<[u8]>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -91,8 +92,8 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by its XXH3-128 ([`name::identity`]).
+static SHADERS: Mutex<Option<HashMap<u128, Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -119,18 +120,19 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    let identity = name::identity(bytes);
     let mut shaders = SHADERS.lock();
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .entry(identity)
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let container: Arc<[u8]> = Arc::from(bytes);
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                hash: name::ShaderName::of(Arc::clone(&container)),
+                container,
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -236,7 +238,7 @@ impl Shader {
             .get_or_init(|| {
                 Arc::new(Shader {
                     stage: self.stage,
-                    hash: format!("{}-mask", self.hash),
+                    hash: name::ShaderName::fixed(format!("{}-mask", self.hash)),
                     container: self.container.clone(),
                     ambient: None,
                     translated: OnceLock::new(),
@@ -650,7 +652,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     }
     p.shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| hashes.iter().any(|h| *h == *shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
@@ -1108,6 +1110,8 @@ pub mod native_index;
 pub use native_index::use_shader_archive;
 /// The archive's containers, unpacked once and kept between runs.
 mod native_unpacked;
+/// A shader's name, made when first read, and what tells shaders apart.
+mod name;
 #[cfg(windows)]
 pub mod known;
 /// The recorded pipelines as files, with no host API in them: what a run
@@ -1169,7 +1173,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 

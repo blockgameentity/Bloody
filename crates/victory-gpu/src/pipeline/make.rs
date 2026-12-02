@@ -217,7 +217,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| *h == *s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -1198,8 +1198,8 @@ mod tests {
         let shader = |stage: &'static str, name: &[u8]| {
             Arc::new(Shader {
                 stage,
-                hash: "1122334455667788".to_owned(),
-                container: name.to_vec(),
+                hash: crate::pipeline::name::ShaderName::fixed("1122334455667788".to_owned()),
+                container: name.into(),
                 ambient: None,
                 translated: OnceLock::from(None),
                 masked: false,
