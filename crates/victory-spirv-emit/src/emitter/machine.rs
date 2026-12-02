@@ -39,6 +39,8 @@ use super::Emitter;
 /// The shape of the state machine.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Machine {
+    /// The loop header the continue block branches back to.
+    pub header: Id,
     /// The lane's program counter.
     pub pc: Id,
     /// Where a block branches when it is done: back to the header.
@@ -86,11 +88,16 @@ impl<'a> Emitter<'a> {
             .map(|(n, label)| (n as u32, b.at(*label)))
             .collect();
         b.switch(counter, plain_block, &targets);
-        // The continue block: the loop's one back edge.
-        b.label(continue_at);
-        let block = b.at(header);
-        b.branch(block);
+        // The continue block is not written here. Its body is the loop's one
+        // back edge, and the only blocks that branch to it are the shader's
+        // own, so it is dominated by them: writing it beside the dispatch put
+        // it in the binary ahead of its dominator, and `spirv-val` answers
+        // "Block '48' appears in the binary before its dominator '45'".
+        // `OpLoopMerge` names it before the branch, which is legal -- a label
+        // may be named before it is defined -- and `machine_tail` writes it
+        // after the blocks.
         Machine {
+            header: header,
             pc,
             continue_at,
             after,
@@ -101,7 +108,10 @@ impl<'a> Emitter<'a> {
     /// The loop's tail, after the shader's blocks: the switch's merge, the
     /// loop's merge, and the return.
     pub(crate) fn machine_tail(&mut self, b: &mut Builder, machine: Machine) {
-        let _ = self;
+        // The loop's back edge, after the blocks that jump to it.
+        b.label(machine.continue_at);
+        let block = b.at(machine.header);
+        b.branch(block);
         b.label(machine.plain);
         let block = b.at(machine.after);
         b.branch(block);
