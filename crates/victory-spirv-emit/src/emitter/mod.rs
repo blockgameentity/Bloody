@@ -525,7 +525,7 @@ impl<'a> Emitter<'a> {
             // the earlier conclusion went wrong.
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
                 let rows: Vec<_> = inputs
                     .iter()
                     .filter_map(|(v, i)| match i {
@@ -535,7 +535,14 @@ impl<'a> Emitter<'a> {
                         _ => None,
                     })
                     .collect();
-                tracing::warn!(rows = ?rows, "the attribute rows a vertex shader fetches");
+                let stage = self.stage();
+                let reading = rows.len();
+                tracing::warn!(
+                    ?stage,
+                    reading,
+                    rows = ?rows,
+                    "the attribute rows a vertex shader fetches"
+                );
             }
         }
         // `v0` is the vertex index on the console, and no instruction in the
