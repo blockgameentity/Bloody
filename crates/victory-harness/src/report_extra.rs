@@ -388,21 +388,54 @@ pub fn terminal_lines(
         }
     }
     if !interesting.is_empty() {
-        let keep = interesting.len().saturating_sub(15);
-        let kept = &interesting[keep..];
-        let hidden = skipped + keep;
+        let (deduped, collapsed) = dedup_tail(&interesting, 15);
+        let hidden = skipped + collapsed;
         if hidden > 0 {
             out.push(format!(
-                "last output ({hidden} startup/earlier lines omitted; see report.txt):"
+                "last output ({hidden} startup/duplicate/earlier lines omitted; see report.txt):"
             ));
         } else {
             out.push("last output:".to_owned());
         }
-        for line in kept {
+        for line in deduped {
             out.push(format!("  {line}"));
         }
     }
     out
+}
+
+/// Deduplicates `lines` by normalized log shape, keeping the latest occurrence
+/// of each distinct shape with an `(xN)` suffix when repeated, and returns the
+/// last `limit` unique shapes plus how many input lines were collapsed/omitted.
+pub fn dedup_tail(lines: &[String], limit: usize) -> (Vec<String>, usize) {
+    use std::collections::HashMap;
+    let mut order: Vec<(String, String, usize)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        let shape = crate::picture::shape_of(crate::picture::strip_timestamp(line));
+        if let Some(&pos) = index.get(&shape) {
+            order[pos].1 = line.clone();
+            order[pos].2 += 1;
+        } else {
+            let pos = order.len();
+            index.insert(shape.clone(), pos);
+            order.push((shape, line.clone(), 1));
+        }
+    }
+    let total = lines.len();
+    let start = order.len().saturating_sub(limit);
+    let kept: Vec<String> = order[start..]
+        .iter()
+        .map(|(_, line, count)| {
+            if *count > 1 {
+                format!("{line}  (x{count})")
+            } else {
+                line.clone()
+            }
+        })
+        .collect();
+    let collapsed = total.saturating_sub(kept.len());
+    (kept, collapsed)
 }
 
 #[cfg(test)]
@@ -437,5 +470,24 @@ mod tests {
         assert!(is_startup_noise("  title dll      msvcp140.dll at 0x180000000"));
         assert!(is_startup_noise("  bound          game.exe: 378 hle, 0 host"));
         assert!(!is_startup_noise("  INFO victory_hle::modules::gameinput: GameInputCreate"));
+    }
+
+    #[test]
+    fn dedup_tail_keeps_distinct_events_past_warn_spam() {
+        let mut lines = vec![
+            "2026-12-02T10:00:01Z INFO victory_gpu::pipeline: first bind frame=2".to_owned(),
+            "2026-12-02T10:00:02Z INFO victory_gpu::queue: frame presented frame=10".to_owned(),
+        ];
+        for i in 0..50 {
+            lines.push(format!(
+                "2026-12-02T10:00:03Z WARN victory_gpu::list::roots: stamped slot=0x{i:x}"
+            ));
+        }
+        let (kept, collapsed) = dedup_tail(&lines, 15);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(collapsed, 49);
+        assert!(kept[0].contains("first bind"));
+        assert!(kept[1].contains("frame presented"));
+        assert!(kept[2].contains("(x50)"));
     }
 }

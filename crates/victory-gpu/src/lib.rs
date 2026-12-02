@@ -67,6 +67,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+pub(crate) mod frame_dump;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

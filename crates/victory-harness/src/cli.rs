@@ -48,6 +48,7 @@ impl WatchSpec {
 }
 
 /// What a run is asked to do.
+#[derive(Clone)]
 pub struct Options {
     pub command: Vec<std::ffi::OsString>,
     pub for_duration: Duration,
@@ -121,6 +122,11 @@ pub struct Options {
     /// start: two or more say which threads did not move between them, which is
     /// what a title that runs but never advances is stuck on.
     pub stacks_at: Vec<Duration>,
+    /// Dump one presented frame's render passes, draws, and presented shaders
+    /// (`--frame-dump`, child `VICTORY_FRAME_DUMP=<out>/frame-dump.txt`).
+    pub frame_dump: bool,
+    /// Run the automated 4-stage blank-screen bisect ladder (`--bisect-blank`).
+    pub bisect_blank: bool,
 }
 
 impl Options {
@@ -178,6 +184,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         min_frames: None,
         diff: None,
         stacks_at: Vec::new(),
+        frame_dump: false,
+        bisect_blank: false,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -250,6 +258,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 })?);
             }
             "--diff" => options.diff = Some(value("--diff")?),
+            "--frame-dump" => options.frame_dump = true,
+            "--bisect-blank" => options.bisect_blank = true,
             "--stacks-at" => {
                 for part in value("--stacks-at")?.split(',').filter(|p| !p.trim().is_empty()) {
                     options.stacks_at.push(duration_of("--stacks-at", part.trim())?);

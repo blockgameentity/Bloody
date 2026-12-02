@@ -759,6 +759,9 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
 fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     use victory_vulkan::stream::{Command, handles};
     use std::sync::atomic::{AtomicU64, Ordering};
+    if std::env::var_os("VICTORY_SLICE_TRACE").is_none() {
+        return;
+    }
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 8 && !n.is_multiple_of(256) {
@@ -767,7 +770,23 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     let graphics = handles::graphics();
     let (mut draws, mut current, mut older, mut none) = (0usize, 0usize, 0usize, 0usize);
     let mut ages: Vec<u32> = Vec::new();
+    // A draw in a list with no pass opening is a draw this submission does not
+    // inject a bind in front of, so it replays whatever offset the title
+    // recorded -- the one place a stale slice could still come from.
+    let mut draws_without_pass = 0usize;
+    let mut lists_without_pass = 0usize;
     for stream in streams {
+        let opens = stream.commands().iter().any(|c| {
+            c.name() == "begin_target" || c.name() == "begin_rendering"
+        });
+        if !opens {
+            lists_without_pass += 1;
+            draws_without_pass += stream
+                .commands()
+                .iter()
+                .filter(|c| matches!(c, Command::Draw { .. } | Command::DrawIndexed { .. }))
+                .count();
+        }
         for command in stream.commands() {
             match command {
                 Command::Draw { .. } | Command::DrawIndexed { .. } => draws += 1,
@@ -806,6 +825,8 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
         oldest_slices_behind = ages.last().copied().unwrap_or(0),
         nearest_slices_behind = ages.first().copied().unwrap_or(0),
         distinct = ages.len(),
+        lists_without_pass,
+        draws_without_pass,
         "the parameter slice a submission's lists name"
     );
 }
@@ -834,6 +855,22 @@ fn submit_to_vulkan(lists: &[This]) {
     // that can still put the arguments in force into the block a frame reads.
     let published = crate::list::roots::publish();
     measure_offsets(&streams, published);
+    // Whether the submission's own bind is injected at all: the `None` arm
+    // below replays the recorded offsets untouched, and that one number
+    // decides whether the shader can be reading an old slice because nothing
+    // replaced the offset or in spite of its replacement.
+    if std::env::var_os("VICTORY_SLICE_TRACE").is_some() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(64) {
+            tracing::warn!(
+                submission = n,
+                injected = crate::pipeline::vulkan::current_bind().is_some(),
+                "whether this submission replaces a list's recorded bind"
+            );
+        }
+    }
     let streams: Vec<victory_vulkan::stream::Stream> =
         match crate::pipeline::vulkan::current_bind() {
             None => streams,
@@ -892,6 +929,7 @@ fn submit_to_vulkan(lists: &[This]) {
     let Some(queue) = crate::record::shared() else {
         return;
     };
+    crate::frame_dump::record_submission(&streams);
     let mut queue = queue.lock();
     match queue.execute_streams(&streams) {
         Ok(value) => {
@@ -1388,6 +1426,7 @@ extern "win64" fn present(
             // SAFETY: the plane lists `count` resources.
             .map(|plane| unsafe { *plane.resources } as usize)
     };
+    crate::frame_dump::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);
 
     // One line a second, whatever the frame rate.

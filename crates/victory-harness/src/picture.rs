@@ -39,6 +39,8 @@ pub struct Picture {
     pub black: usize,
     /// How many pixels were sampled.
     pub sampled: usize,
+    /// Full-image channel bounds, non-background pixel count, and bounding box.
+    pub stats: crate::picture_stats::PixelStats,
 }
 
 impl Picture {
@@ -46,6 +48,9 @@ impl Picture {
     /// draw that issued nothing. Two "colours" that are both black (opaque and
     /// transparent) are still a frame with nothing in it.
     pub fn blank(&self) -> bool {
+        if self.stats.non_common_pixels > 0 {
+            return false;
+        }
         self.colours <= 1 || self.fully_black()
     }
 
@@ -172,6 +177,7 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
     let colours = ranked.len();
     let common = ranked.first().map(|(px, _)| *px).unwrap_or([0; 4]);
     ranked.truncate(3);
+    let stats = crate::picture_stats::PixelStats::scan(width, height, &rgba, common);
     Ok(Picture {
         path: path.to_path_buf(),
         width,
@@ -181,6 +187,7 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
         top_colours: ranked,
         black,
         sampled,
+        stats,
     })
 }
 
@@ -411,12 +418,21 @@ pub fn classes<'a>(lines: impl IntoIterator<Item = &'a String>) -> Vec<Class> {
     out
 }
 
+/// Strips a leading ISO timestamp before a tracing level marker if present.
+pub(crate) fn strip_timestamp(line: &str) -> &str {
+    let trimmed = line.trim();
+    [" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "]
+        .into_iter()
+        .find_map(|m| trimmed.find(m).filter(|&at| at > 0).map(|at| trimmed[at + 1..].trim_start()))
+        .unwrap_or(trimmed)
+}
+
 /// A line's shape: the words kept, its numbers dropped.
 ///
 /// `victory_gpu::queue: frame=7 draws=9` and `frame=4031 draws=2` are the same
 /// event; a shape keeps the words and the `key=` of a numeric `key=value`, so
 /// one report line is one fact with a count.
-fn shape_of(line: &str) -> String {
+pub(crate) fn shape_of(line: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for token in line.split_whitespace() {
         let (key, value) = match token.split_once('=') {

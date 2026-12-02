@@ -437,6 +437,7 @@ fn make(
     let device = recorder.device();
     let layout = layout_with_sets(device, shaders)?;
     let mut modules = Vec::new();
+    let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut attributes: Vec<(u32, u8)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
     let shape = super::topology::of(topology);
@@ -513,6 +514,11 @@ fn make(
         if stage == 0 {
             outputs = Some(translation.vertex_outputs.clone());
         }
+        dump_stages.push((
+            shader.stage.to_owned(),
+            shader.hash.clone(),
+            translation.spirv,
+        ));
         modules.push((flags, module));
     }
     // A rectangle list: the stage that completes each rectangle's fourth
@@ -704,6 +710,11 @@ fn make(
         Default::default(),
     ) {
         Ok(pipeline) => {
+            crate::frame_dump::register_pipeline(
+                victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+                topology,
+                dump_stages,
+            );
             let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::info!(

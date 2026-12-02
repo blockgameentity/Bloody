@@ -38,6 +38,16 @@ static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Runs the workload once and returns its report.
 pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> {
+    soak_with_env(options, max_rss, attempt_id, &[])
+}
+
+/// Runs the workload once with additional child environment variables.
+pub fn soak_with_env(
+    options: &Options,
+    max_rss: u64,
+    attempt_id: u64,
+    extra_env: &[(&str, &str)],
+) -> Result<Report> {
     let rss_start = resident();
     let began = Instant::now();
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -61,6 +71,12 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_else(|| "1".to_owned());
 
+    let frame_dump_path = options.frame_dump.then(|| {
+        let p = options.out.join("frame-dump.txt");
+        let _ = std::fs::remove_file(&p);
+        p
+    });
+
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
         .stdout(Stdio::piped())
@@ -70,6 +86,7 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_LOG_FILE", &log_file)
+        .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(
             options
                 .scenario
@@ -96,7 +113,8 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
                 .map(|_| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
         )
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
-        .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)));
+        .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
+        .envs(extra_env.iter().copied());
     // Said here as well as by the child: the harness is what decided it, and
     // a run whose report keeps only the child's last lines would otherwise
     // never show which way movies were asked for.
@@ -367,6 +385,12 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
             }
         });
 
+    let frame_dump = frame_dump_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+
     Ok(Report {
         ran,
         status,
@@ -393,6 +417,8 @@ pub fn soak(options: &Options, max_rss: u64, attempt_id: u64) -> Result<Report> 
         lost,
         picture,
         capture,
+        overrides: crate::env_banner::collect(options),
+        frame_dump,
     })
 }
 

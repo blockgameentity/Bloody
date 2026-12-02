@@ -138,6 +138,15 @@ pub(crate) fn set_last_color(resource: This) {
 /// picture of the first is a clear and nothing else.
 static PASSED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Returns the title resource key that owns `image_raw`, if any.
+pub(crate) fn key_of_image(image_raw: u64) -> Option<usize> {
+    let targets = TARGETS.lock();
+    targets.as_ref()?.iter().find_map(|(&key, target)| {
+        let raw = victory_vulkan::stream::handles::image_raw(target.image.handle());
+        (raw == image_raw).then_some(key)
+    })
+}
+
 /// Writes the frame the title last drew into `png`, if it drew into one.
 ///
 /// This is the title's own present: there is no swapchain in this path (the

@@ -104,6 +104,10 @@ pub struct Report {
     /// What the capture itself cost the run: the `--screenshot` flag as given,
     /// how many frames were written and how many refused.
     pub capture: (Option<String>, usize, usize),
+    /// Active `VICTORY_*` probes, Vulkan layers, and non-default harness flags.
+    pub overrides: Vec<String>,
+    /// One-frame pass/draw table from `--frame-dump`, when requested.
+    pub frame_dump: Vec<String>,
 }
 
 impl Report {
@@ -136,6 +140,8 @@ impl Report {
             lost: crate::picture::Losses::default(),
             picture: None,
             capture: (None, 0, 0),
+            overrides: Vec::new(),
+            frame_dump: Vec::new(),
         }
     }
 
@@ -170,6 +176,7 @@ impl Report {
 
     pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
         let mut lines = vec![
+            crate::env_banner::line(&self.overrides),
             format!("ran           {:.3}s", self.ran.as_secs_f64()),
             match (self.status, self.signal) {
                 (Some(status), _) => format!("exit          {status}"),
@@ -221,11 +228,20 @@ impl Report {
         }
         if let Some(picture) = &self.picture {
             lines.push(picture.line());
+            if picture.stats.total_pixels > 0 {
+                lines.push(picture.stats.line());
+            }
         }
         if let Some(note) =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2)
         {
             lines.push(note);
+        }
+        if !self.frame_dump.is_empty() {
+            lines.push("frame dump:".to_owned());
+            for line in &self.frame_dump {
+                lines.push(format!("  {line}"));
+            }
         }
         if self.stalled {
             if self.stall_kind.is_empty() {
@@ -399,7 +415,7 @@ impl Report {
     fn extra_json(&self) -> String {
         let picture = match &self.picture {
             Some(p) => format!(
-                "{{\"width\":{},\"height\":{},\"colours\":{},\"sampled\":{},\"black\":{},\"blank\":{},\"fully_black\":{},\"common\":\"#{:02x}{:02x}{:02x}{:02x}\"}}",
+                "{{\"width\":{},\"height\":{},\"colours\":{},\"sampled\":{},\"black\":{},\"blank\":{},\"fully_black\":{},\"common\":\"#{:02x}{:02x}{:02x}{:02x}\",{}}}",
                 p.width,
                 p.height,
                 p.colours,
@@ -410,14 +426,17 @@ impl Report {
                 p.common[0],
                 p.common[1],
                 p.common[2],
-                p.common[3]
+                p.common[3],
+                p.stats.json_fields(),
             ),
             None => "null".to_owned(),
         };
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}}",
+            json_list(&self.overrides),
+            json_list(&self.frame_dump),
             self.presented(),
             self.pipelines_built(),
             self.shader_refusals(),

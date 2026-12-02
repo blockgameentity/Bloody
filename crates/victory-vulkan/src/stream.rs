@@ -468,11 +468,20 @@ pub mod handles {
 
     /// A format's number, the direction `format` reads.
     pub fn format_bits(format: ash::vk::Format) -> i32 {
-        use ash::vk::Handle as _;
         format.as_raw()
     }
 
+    /// Raw handle value of a `VkPipeline` for diagnostics and frame dumps.
+    pub fn pipeline_raw(pipeline: ash::vk::Pipeline) -> u64 {
+        use ash::vk::Handle as _;
+        pipeline.as_raw()
+    }
 
+    /// Raw handle value of a `VkImage` for diagnostics and frame dumps.
+    pub fn image_raw(image: ash::vk::Image) -> u64 {
+        use ash::vk::Handle as _;
+        image.as_raw()
+    }
 }
 
 impl Command {

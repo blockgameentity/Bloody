@@ -5,8 +5,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use victory_core::scenario;
 
+mod bisect_blank;
 mod budget;
 mod cli;
+mod env_banner;
 mod gpu_lines;
 mod procfs;
 mod repeat;
@@ -15,6 +17,7 @@ mod report_extra;
 mod run;
 mod sample;
 mod picture;
+mod picture_stats;
 mod report_diff;
 mod screenshot;
 mod soak;
@@ -152,6 +155,13 @@ fn run() -> Result<()> {
     };
     for line in budget::lines(&budget) {
         println!("{line}");
+    }
+
+    if options.bisect_blank {
+        let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+        let res = bisect_blank::run(&options, &budget);
+        drop(place);
+        return res;
     }
 
     if let Some(times) = options.repeat

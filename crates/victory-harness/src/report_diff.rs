@@ -182,6 +182,7 @@ mod tests {
             top_colours: vec![([1, 2, 3, 255], 16)],
             black: 0,
             sampled: 16,
+            stats: crate::picture_stats::PixelStats::default(),
         });
         let lines = against(&path, &report);
         let joined = lines.join("\n");
