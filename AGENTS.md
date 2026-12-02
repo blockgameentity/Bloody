@@ -493,6 +493,31 @@ Do not push with a stale Status, and do not rewrite the whole file when the
 status is what changed: a README whose diff is one table row plus one sentence
 is a README a reader can trust.
 
+## A soak fault: read the freeze before the fault.
+
+When a soak reports a guest crash (`0xc0000005`, a faulting address in
+`game_scarlett_master.exe`), look for a **frozen GPU timeline first**, before
+disassembling guest code. On this tree a fault is often a *symptom*: a
+submission's timeline value never arrives, the title's own stale-work watchdog
+aborts on it, and the abort looks like a memory bug.
+
+```sh
+# One grep. If it hits, the fault is downstream of it.
+rg "still waiting for a timeline value" target/loop/<out>/run-*.log
+```
+
+`victory-soak --repeat N` now prints this correlation itself (`timeline waits
+Nx, worst T ms - the queue stopped completing work before this fault`), and
+`repeat.txt` carries it. A fault with **no** timeline waits is a genuine
+crash; a fault with them is a queue freeze and the fix belongs in
+`victory-gpu/src/record.rs` / `record/shared.rs`, not in guest code.
+
+Also: under `--parallel N` the batch now takes one budget place per run in
+flight, so `--vram`/`--ram` actually bound what N concurrent GPU contexts can
+promise. If the promises cannot all fit on the card, the batch says so before
+the first run. A freeze under parallel load is worth checking against that
+warning first.
+
 ## Never run `cargo test`. Use the shell, and use nextest.
 
 Every test run goes through the Nix dev shell, because several crates need system

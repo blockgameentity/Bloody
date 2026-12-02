@@ -123,6 +123,21 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
     let mut timeline_worst_ms = 0u64;
     let mut timeline_worst = String::new();
 
+    // A batch's worst case is `parallel` GPU contexts at once, and a title
+    // takes far more than the budget's per-run promise to draw a 4K frame.
+    // When the promises cannot all fit on the card at once, say it before the
+    // first run rather than after one freezes on a timeline value that never
+    // arrives (measured: 1 run in 8 at `--parallel 8` with 8 x 4 GiB on one
+    // 24 GiB card; 0 of 8 with `--vram 2048` bounding admission).
+    if options.parallel > 1 && budget.vram > 0 {
+        let promised = budget.vram.saturating_mul(options.parallel);
+        match crate::vram::cached() {
+            Some(card) if promised > card.free() => {
+                lines_warn(budget.vram, promised, card.free(), card.total)
+            }
+            _ => {}
+        }
+    }
     for (attempt, report) in batch(options, budget, times, options.parallel)? {
         slowest = slowest.max(report.ran);
         ran_ms.push(report.ran.as_secs_f64() * 1000.0);
@@ -367,6 +382,15 @@ fn timeline_waits(tail: &VecDeque<String>) -> (u64, u64, String) {
         }
     }
     (n, worst_ms, worst)
+}
+
+/// One line before the batch: the promises do not fit on the card at once.
+fn lines_warn(per_run: u64, promised: u64, free: u64, total: u64) {
+    println!(
+        "budget        {promised} MiB promised at --parallel ({per_run} MiB each), but only \
+         {free} of {total} MiB VRAM is free: runs serialise on admission, and one that takes \
+         more than its promise can freeze the queue (see `timeline waits` below)"
+    );
 }
 
 fn tally(list: &mut Vec<(&'static str, u64)>, key: &'static str) {
