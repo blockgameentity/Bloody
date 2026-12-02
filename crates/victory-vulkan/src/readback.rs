@@ -329,6 +329,7 @@ fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
             half_to_float(half)
         }
     };
+    let lut = srgb_lut();
     let mut out = Vec::with_capacity(texels * 4);
     for texel in 0..texels {
         for c in 0..4 {
@@ -336,11 +337,29 @@ fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
             // A NaN (a shader's undefined value) becomes black rather than
             // whatever the cast happens to do.
             let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
-            let encoded = if c == 3 { value } else { srgb_encode(value) };
-            out.push((encoded * 255.0).round().clamp(0.0, 255.0) as u8);
+            let byte = if c == 3 {
+                (value * 255.0 + 0.5) as u8
+            } else {
+                lut[(value * 4095.0 + 0.5) as usize]
+            };
+            out.push(byte);
         }
     }
     out
+}
+
+/// 12-bit-to-8-bit sRGB lookup table, computed once so 4K HDR readbacks do not
+/// call `f32::powf` 25 million times per frame in debug builds.
+fn srgb_lut() -> &'static [u8; 4096] {
+    static LUT: std::sync::OnceLock<[u8; 4096]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 4096];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f32 / 4095.0;
+            *slot = (srgb_encode(v) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        table
+    })
 }
 
 /// The sRGB transfer function, for one linear channel in `[0, 1]`.
