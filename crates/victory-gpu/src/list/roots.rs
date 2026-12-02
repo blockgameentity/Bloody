@@ -256,11 +256,23 @@ fn dump_table(table_host: u64) {
             _ => None,
         })
         .collect();
+    // What a *vertex* program does with this table, when it is not a table at
+    // all: the emitted module reads dword 0 as a buffer descriptor and derives
+    // `stride = (dword0 >> 3) & 60` and `count = (dword0 >> 7) & 0x1ffffffc`,
+    // then indexes rows at `base + stride * vertexIndex`. Printing those two
+    // numbers beside the bytes is what lets a reader compare them with the
+    // vertex view this backend bound -- a stride of 28 and a stride of 24 are
+    // two different vertex streams, and a frame that draws nothing is what
+    // reading the wrong one looks like.
+    let first = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let stride = (first >> 3) & 60;
+    let count = (first >> 7) & 0x1ff_ffffc;
     tracing::warn!(
         table = format_args!("{table_host:#x}"),
         times,
         views = ?views,
         constants = ?constants,
+        as_buffer = %format_args!("stride={stride} count={count}"),
         words = ?words,
         "a root table's first four slots"
     );
