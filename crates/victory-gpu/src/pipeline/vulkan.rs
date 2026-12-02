@@ -190,7 +190,14 @@ pub(crate) fn bind_for(
     if shaders.is_empty() {
         return None;
     }
-    let key = key(shaders, color, depth, topology);
+    let key = key_with_vertex(
+        shaders,
+        color,
+        depth,
+        topology,
+        STRIDE.lock().unwrap_or(0),
+        &input_elements(),
+    );
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(key)
         .or_insert_with(|| make(shaders, color, depth, topology))
@@ -391,38 +398,30 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
 /// pipeline cannot be made before the title has bound a vertex buffer -- which
 /// it does, before it draws (`IASetVertexBuffers` at `0x180`). `None` until
 /// then: a pipeline made without it would read every vertex from offset zero.
-pub(crate) fn set_stride(bytes: u32) {
-    if bytes != 0 {
-        *STRIDE.lock() = Some(bytes);
+pub(crate) fn set_stride(bytes: u32) -> bool {
+    if bytes == 0 {
+        return false;
     }
+    let mut cur = STRIDE.lock();
+    let changed = *cur != Some(bytes);
+    *cur = Some(bytes);
+    changed
 }
 
 static STRIDE: Mutex<Option<u32>> = Mutex::new(None);
 
 /// The input elements the title last described: `(DXGI_FORMAT, byte offset,
 /// input slot)` per attribute, in the order it listed them.
-///
-/// A pipeline's vertex input attribute descriptions need a *format* and an
-/// *offset* per location, and the only place the title states them is the
-/// `D3D12_INPUT_ELEMENT_DESC` array of its pipeline description. Reading them
-/// here is what turns the attribute layout from a guess into a reading.
-static ELEMENTS: Mutex<Option<Vec<(u32, u32, u32)>>> = Mutex::new(None);
+static ELEMENTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
-/// Records the title's input layout, from the description of a pipeline.
+/// Records the currently bound pipeline's input layout.
 pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
-    if elements.is_empty() {
-        return;
-    }
-    let mut all = ELEMENTS.lock();
-    match all.as_mut() {
-        Some(existing) if existing.len() >= elements.len() => {}
-        _ => *all = Some(elements),
-    }
+    *ELEMENTS.lock() = elements;
 }
 
-/// The input layout in force, if the title has described one.
+/// The input layout in force, if the currently bound pipeline described one.
 pub(crate) fn input_elements() -> Vec<(u32, u32, u32)> {
-    ELEMENTS.lock().clone().unwrap_or_default()
+    ELEMENTS.lock().clone()
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.
@@ -608,49 +607,44 @@ fn make(
     // position read as two components has `z = 0` and `w = 0` -- a point at
     // infinity, discarded, and a black frame with no validation error to say
     // why. The rest share what is left, in whole dwords, capped at four.
-    let count = attributes.len().max(1);
     let floats = (stride / 4) as usize;
-    let mut sizes: Vec<usize> = Vec::with_capacity(count);
-    // Three components, not four: Vulkan fills a missing component with zero
-    // and a missing *fourth* with one, so `R32G32B32` gives a shader `(x, y, z,
-    // 1)` -- the clip position this title's vertex is. Reading four dwords would
-    // take the packed word that follows the position as `w`, and `0xffffffff` as
-    // a float is a NaN: a vertex that discards itself.
-    let first = if count > 1 {
-        floats.saturating_sub(count - 1).min(3).max(1)
-    } else {
-        floats.clamp(1, 4)
-    };
-    sizes.push(first);
-    let mut left = floats.saturating_sub(first).max(count - 1);
-    for at in 1..count {
-        let remaining = count - at;
-        let take = (left / remaining).clamp(1, 4);
-        sizes.push(take);
-        left -= take;
+    // Start from each attribute's actual shader component count (`1..=4`).
+    // When the unpacked float count exceeds the vertex buffer stride (e.g.
+    // 24-byte `[pos:3, rgba8:4, uv:2]` or 16-byte `[color:4, factor:4, pos:2]`),
+    // pack 4-component attributes into 1-dword `R8G8B8A8_UNORM` until they fit.
+    let mut sizes: Vec<usize> = attributes
+        .iter()
+        .map(|&(_, comps)| usize::from(comps).clamp(1, 4))
+        .collect();
+    while sizes.iter().sum::<usize>() > floats && floats > 0 {
+        if let Some(s) = sizes.iter_mut().find(|s| **s == 4) {
+            *s = 1;
+        } else if let Some(s) = sizes.iter_mut().max() && *s > 1 {
+            *s -= 1;
+        } else {
+            break;
+        }
     }
-    // `handles::format` takes a *Vulkan* number (`vk::Format::from_raw`), not the
-    // console's: writing a console number here asked the driver for
-    // `R5G5B5A1_UNORM_PACK16` as a vertex format, which has no
-    // `VERTEX_BUFFER_BIT` and made `vkCreateGraphicsPipelines` refuse every
-    // pipeline that described a synthesised attribute
-    // (`VUID-VkVertexInputAttributeDescription-format-00623`).
     let width = |n: usize| match n {
-        // A 1-dword attribute in an undescribed 24-byte vertex (e.g.
-        // `pos: float3, color: rgba8, uv: float2`) is a packed RGBA8 color
-        // (`0xffffffff`), not a single float (`0xffffffff` as f32 is NaN).
+        // A 1-dword attribute in a packed vertex is `R8G8B8A8_UNORM` (color/factor).
         1 => victory_vulkan::stream::handles::format(37),  // R8G8B8A8_UNORM
         2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
         3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
     };
+    let use_pso = elements.len() == attributes.len() && !elements.is_empty();
     let mut offset = 0u32;
     let described: Vec<(u32, u8, i32, u32)> = attributes
         .iter()
         .enumerate()
-        .map(|(at, &(location, _))| match elements.get(at) {
-            Some(&(format, describe_offset, _)) => (location, 4, format as i32, describe_offset),
-            None => {
+        .map(|(at, &(location, _))| {
+            if use_pso {
+                let (dxgi_fmt, describe_offset, _) = elements[at];
+                let vk_fmt = victory_vulkan::format::from_console(dxgi_fmt)
+                    .map(victory_vulkan::stream::handles::format_bits)
+                    .unwrap_or(109);
+                (location, 4, vk_fmt, describe_offset)
+            } else {
                 let n = sizes.get(at).copied().unwrap_or(1).clamp(1, 4);
                 let at_offset = offset;
                 offset += (n as u32) * 4;
@@ -659,11 +653,13 @@ fn make(
         })
         .collect();
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !described.is_empty() && !SAID.swap(true, Ordering::Relaxed) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if !described.is_empty() && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::warn!(
+                stages = ?shaders,
                 stride,
+                from_pso = !elements.is_empty(),
                 described = ?described,
                 "the vertex input a pipeline is built with"
             );
@@ -731,6 +727,24 @@ fn make(
             None
         }
     }
+}
+
+/// Includes vertex stride and input-element layout in the pipeline cache key so
+/// two draws or PSOs with different vertex layouts never collide.
+fn key_with_vertex(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    stride: u32,
+    elements: &[(u32, u32, u32)],
+) -> String {
+    let mut k = key(shaders, color, depth, topology);
+    k.push_str(&format!("@s{stride}"));
+    for &(fmt, off, slot) in elements {
+        k.push_str(&format!(",{fmt}:{off}:{slot}"));
+    }
+    k
 }
 
 /// The stages and hashes a pipeline is built from, which is what makes two

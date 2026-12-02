@@ -1455,6 +1455,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             state::saw_pipeline();
             return;
         }
+        crate::pipeline::vulkan::set_input_elements(crate::pipeline::input_elements_of(pipeline));
         let command = crate::pipeline::vulkan::bind_command(&shaders);
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.

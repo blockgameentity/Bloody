@@ -214,6 +214,13 @@ impl Interface {
         // title bound, so `VUID-VkGraphicsPipelineCreateInfo-Input-07904` (an
         // input location nothing describes) cannot come back.
         let v4 = module.vec(module.f32_ty, 4);
+        let mut max_channel: std::collections::BTreeMap<u8, u8> = std::collections::BTreeMap::new();
+        for input in io.inputs.iter().map(|(_, input)| input) {
+            if let victory_shader::io::Input::Attribute { row, channel } = *input {
+                let entry = max_channel.entry(row).or_insert(0);
+                *entry = (*entry).max(channel.min(3));
+            }
+        }
         let mut seen: Vec<u8> = Vec::new();
         for input in io.inputs.iter().map(|(_, input)| input) {
             let victory_shader::io::Input::Attribute { row, channel } = *input else {
@@ -225,11 +232,12 @@ impl Interface {
             seen.push(row);
             let location = attribute_location(row);
             let variable = module.input_at(location, v4);
+            let components = max_channel.get(&row).map(|c| c + 1).unwrap_or(4);
             let declared = Row {
                 location: Some(location),
                 builtin: None,
                 variable,
-                components: 4,
+                components,
             };
             // Every channel of the row resolves to the same `vec4`; the
             // channel only picks which component the load reads, which is

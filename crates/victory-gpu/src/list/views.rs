@@ -143,7 +143,19 @@ pub(crate) extern "win64" fn vertex_buffers(
     // title states it once per view and the pipeline is made on first bind,
     // which is why this is state rather than an argument.
     if let Some(view) = views.first() {
-        crate::pipeline::vulkan::set_stride(view.stride);
+        let stride_changed = crate::pipeline::vulkan::set_stride(view.stride);
+        if stride_changed
+            && let Some((_, shaders)) = crate::pipeline::vulkan::current_bind()
+            && let Some(command) = crate::pipeline::vulkan::bind_command(&shaders)
+        {
+            crate::pipeline::vulkan::remember_bind(&shaders, command.clone());
+            if let Some(mut list) = super::vulkan(this) {
+                list.stream_mut().push(command);
+                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                    list.stream_mut().push(sets);
+                }
+            }
+        }
         // What the title's vertex bytes actually hold, once: a position that
         // is zeros, NaN or noise says the fault is upstream of the shader.
         {

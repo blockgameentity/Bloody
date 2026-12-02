@@ -470,6 +470,8 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
+    /// Per-pipeline D3D12 input layout elements: `(dxgi_format, byte_offset, input_slot)`.
+    input_elements: Vec<(u32, u32, u32)>,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -516,6 +518,15 @@ pub(crate) fn bound(this: This) {
             return Vec::new();
         }
         pipeline(this).shaders.clone()
+    }
+
+    /// The `D3D12_INPUT_LAYOUT_DESC` elements parsed from this pipeline's
+    /// creation stream: `(dxgi_format, byte_offset, input_slot)`.
+    pub(crate) fn input_elements_of(this: This) -> Vec<(u32, u32, u32)> {
+        if this.is_null() {
+            return Vec::new();
+        }
+        pipeline(this).input_elements.clone()
     }
 
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -667,6 +678,23 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_with_elements(
+        shaders,
+        Vec::new(),
+        #[cfg(windows)]
+        graphics,
+        iid,
+        out,
+    )
+}
+
+fn hand_out_with_elements(
+    shaders: Vec<Arc<Shader>>,
+    input_elements: Vec<(u32, u32, u32)>,
+    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
@@ -694,6 +722,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        input_elements,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -782,19 +811,7 @@ pub(crate) extern "win64" fn create_described(
     };
     let read = &read;
     let blocks = description::blocks(words, read);
-    // The vertex layout the title states: what every attribute of every draw
-    // from this pipeline is and where in a vertex it starts. Read here because
-    // this is the only place the title says it, and a pipeline built on a
-    // guessed layout turns every position into garbage.
-    let elements = description::elements(words, read);
-    if !elements.is_empty() {
-        crate::pipeline::vulkan::set_input_elements(
-            elements
-                .iter()
-                .map(|e| (e.format, e.offset, e.slot))
-                .collect(),
-        );
-    }
+    let _elements = description::elements(words, read);
     match description::container(words, read) {
         Some((stage, code)) => {
             let shaders = copy(stage, unsafe { &*std::ptr::from_ref(&code) })
@@ -909,6 +926,7 @@ pub(crate) extern "win64" fn create_stream(
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
+    let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
@@ -927,6 +945,48 @@ pub(crate) extern "win64" fn create_stream(
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
+        }
+        // `kind == 12` is `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT`:
+        // `(pInputElementDescs: *const InputElementDesc, NumElements: u32)` at +8.
+        if kind == 12 && at + 24 <= desc.size {
+            #[repr(C)]
+            struct RawInputLayout {
+                descs: *const RawInputElement,
+                count: u32,
+            }
+            #[repr(C)]
+            struct RawInputElement {
+                _semantic_name: *const u8,
+                _semantic_index: u32,
+                format: u32,
+                input_slot: u32,
+                aligned_byte_offset: u32,
+                _slot_class: u32,
+                _step_rate: u32,
+            }
+            // SAFETY: 24-byte input layout subobject lies at `at`.
+            let layout = unsafe { desc.stream.add(at + 8).cast::<RawInputLayout>().read_unaligned() };
+            if !layout.descs.is_null() && layout.count > 0 && layout.count <= 64 {
+                // SAFETY: title passed `layout.count` input element descriptors.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(layout.descs, layout.count as usize)
+                };
+                let mut cursor = [0u32; 32];
+                for e in slice {
+                    let slot = (e.input_slot as usize).min(31);
+                    let offset = if e.aligned_byte_offset == 0xffff_ffff {
+                        cursor[slot]
+                    } else {
+                        e.aligned_byte_offset
+                    };
+                    let elem_bytes = victory_vulkan::format::from_console(e.format)
+                        .and_then(|f| victory_vulkan::format::byte_size(f, 1, 1))
+                        .map(|b| b as u32)
+                        .unwrap_or(4);
+                    cursor[slot] = offset.saturating_add(elem_bytes);
+                    input_elements.push((e.format, offset, e.input_slot));
+                }
+            }
         }
         // A subobject that holds a pointer and a count is a candidate input
         // layout: `D3D12_INPUT_LAYOUT_DESC` is exactly that, and it is where a
@@ -963,8 +1023,9 @@ pub(crate) extern "win64" fn create_stream(
         };
         at += size;
     }
-    hand_out(
+    hand_out_with_elements(
         shaders,
+        input_elements,
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,
