@@ -88,6 +88,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--watch +0xRVA,0xADDR` | sample mappings and distinct 64-bit values live |
 | `--speed N` | scale the title's clock (`VICTORY_SPEED`, 1..=1000, default 1): QPC/QPF, `GetTickCount64`, `Sleep` (`w32_base.rs`). Host waits and GPU work stay real-time |
 | `--skip-movie all\|1` / `--no-skip-movie` | default `all`; `1` = play-once movies only. Skips the *movie*, not Bink2 — DLL loaded, exports bound, movie set to its last frame (`modules/bink.rs`). (`VICTORY_SKIP_MOVIE`; old name `VICTORY_SKIP_BINK`) |
+| `VICTORY_PAD=<t:BUTTON,...>` (env) | scripted pad on Linux. **On by default** (`DEFAULT_PAD`, `modules/gameinput.rs`: A every 1.2 s from 2.8 s): a plain run walks past the prompt to the legal screen. `VICTORY_PAD=off` keeps a run on the prompt -- what the "Already measured" baselines below were taken with. |
 | `--frozen-after S` | default 8 (0 = off): a GPU timeline stuck on one value ends the run as `GPU TIMELINE FROZEN` |
 | `--cpu` | profile the *harness* with `hotpath` (off by default) |
 | `--diff <report.json>` | before/after of verdict, device lost, picture colours, etc. — use it for commit messages |

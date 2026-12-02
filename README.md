@@ -12,13 +12,13 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its `report.json` on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Vulkan 1.4.357, Xbox Series build v1.0.2.1.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1.
 
-Command (`VICTORY_PAD` presses A at 4.5, 6 and 7.5 s, which is what walks the title past its title screen headlessly; the title takes input from about 4 s, and the later presses cover a slower boot under `--parallel`):
+Command — a plain run, nothing set. On Linux `VICTORY_PAD` now defaults to A every 1.2 s from 2.8 s to 14.8 s (`DEFAULT_PAD` in `crates/victory-hle/src/modules/gameinput.rs`), which walks the first-run flow headlessly; `VICTORY_PAD=off` leaves the title at its prompt, and any other value is a script of its own (`4.5:A,6:B,7-8:DOWN`):
 
 ```sh
-VICTORY_PAD=4.5:A,6:A,7.5:A scripts/shell ./target/debug/victory-soak \
-    --for 20 --stall 10 --screenshot last --frame-dump \
+scripts/shell ./target/debug/victory-soak \
+    --for 20 --stall 8 --screenshot last --frame-dump \
     --fail-on-vuid --min-frames 5 --out target/loop/readme \
     -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
 ```
@@ -26,48 +26,47 @@ VICTORY_PAD=4.5:A,6:A,7.5:A scripts/shell ./target/debug/victory-soak \
 | Metric | Measured |
 |---|---|
 | Images mapped, imports bound | 8 title DLLs + main exe, **1,186 HLE imports**, 0 missing |
-| Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`), XUser (offline local user), DirectStorage (`.rpf` streaming, **`PAGE_DESTINATION` reads into physical pages**), display (SDR), audio (XAPU/DSP) |
-| Vulkan 1.4 in use | `hostImageCopy` (texture upload & readback), `maintenance5` (inline shader modules, `A8_UNORM` for DXGI 65), `maintenance6` (null index buffer), `pushDescriptor` (root parameters), `geometryShader` (rectangle lists). Enabled for later use: `dynamicRenderingLocalRead`, `indexTypeUint8`, `shaderSubgroupRotate`, `pipelineRobustness`, `vertexAttributeInstanceRateDivisor` |
-| Frame graph (`--frame-dump`) | **3 render passes, 22 draws, 1 compute dispatch** per frame: offscreen 4K `R8G8B8A8_UNORM` + `D32_SFLOAT_S8_UINT` (`pass #0`: 1 full-screen draw; `pass #1`: 20 draws, 19 of them `draw_indexed` UI batches) composited onto the swapchain target (`pass #2 [PRESENTED]`: 1 full-screen draw) |
-| How far the title gets | **Past the title screen** to the first-run settings carousel (**SUBTITLES**, page 1 of 4, `CONTINUE (A)` / `BACK (B)`), reached **5.2 s after the pad starts** in a single soak (8.2–8.75 s for each of 4 under `--parallel 4`). Without `VICTORY_PAD` it waits on the loading UI's press-to-continue prompt (`46,440` non-bg pixels). |
-| Load time | Boot to the loading prompt (its UI shader `5983e7a1cb6cacb2` bound, from the first log line) **4.35 s**; settings screen **5.34 s** (5.21 s after the pad starts). DirectStorage boot batch (~4,100 reads, 130 MiB in, 262 MiB out) in **59 ms** (785 ms serial, `VICTORY_DSTORAGE_SERIAL=1`). The 450-frame 4K intro movie is skipped on Linux (`VICTORY_SKIP_MOVIE`). Shader containers come from a store kept between runs (18,663, 186 MiB) and are told apart by XXH3-128, so no title thread unpacks or BLAKE3-hashes one. What is left is the title's own work: one single-threaded loop (~1 s) and a real-time wait to the prompt (`scripts/perf-boot`) |
-| Shader translation | `cargo xtask shaders --strict`: **109 files translated, 0 refused** over the whole title (224 GB read); 32 pipelines built in the boot, 0 refusals |
-| Frames presented | **499 in 20 s** (`--min-frames 5: PASSED`), 20 screenshots written, 1 refused |
-| Memory & stability | **4,243 MiB peak RSS**, **322 MiB peak VRAM** (this process, `nvidia-smi` per-process, peak at 6.2 s, 19 of 20 samples), 0 crashes, 0 lost devices; the GPU timeline freeze 0 of 72 runs on this tree (see What is next) |
-| Validation | **0 VUIDs, 0 lost devices** (`--fail-on-vuid: PASSED`) |
-| Picture | **SUBTITLES settings page**: diagonal purple gradient, heading, carousel arrows, page dots, help line, `CONTINUE (A)` / `BACK (B)` (`7,785,107` non-background pixels, 110 colours, `bbox (0,0)..(3839,2159)`) |
+| Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`, on by default), XUser (offline local user), DirectStorage (`.rpf` streaming, `PAGE_DESTINATION` reads into physical pages), display (SDR), audio (XAPU/DSP) |
+| How far the title gets | **Through the whole first-run flow** to the legal screen: press-to-continue prompt → SUBTITLES carousel (A 1–3) → BRIGHTNESS (A 4) → FINISH SETUP? (A 5) → **© legal screen** (A 6, 8.8 s after input starts). It stays there: the screen takes only B (back to FINISH SETUP?), and the game is never asked to start (see What is next). |
+| Load time | Boot to the prompt (its UI shader `5983e7a1cb6cacb2` bound): **2.39 s** p50 / 2.39 s p95 (`--repeat 5`; 3.91 / 4.38 s with `VICTORY_BOOT_PATCHES=0`); **4.68 s** p50 / 4.95 s p95 with 4 in parallel (was 9.55 s). DirectStorage: 16,384 reads by 4.5 s, 409 MiB in, 761 MiB out, 0 failed. The 4K intro movie is skipped on Linux (`VICTORY_SKIP_MOVIE`). |
+| Boot patches | Three hash-checked patches of the title's own slow steps (`crates/victory-loader/src/boot_patches.rs`, `VICTORY_BOOT_PATCHES=0` for none): its O(N² M²) page-overlap pass answered from an index (0.85 s → ~0; 642 of 642 lists equal to the title's, `VICTORY_BOOT_PATCH_CHECK=1`), its 100 ms per-frame wait for a parked render-side consumer, and its 33 ms loading-loop sleep |
+| Frame graph (`--frame-dump`) | **5 render passes, 39 draws, 1 compute dispatch** in the presented frame |
+| Frames presented | **16,310 in 20 s** (uncapped; `--min-frames 5: PASSED`) |
+| Memory & stability | **3,935 MiB peak RSS**, **335 MiB peak VRAM** (this process, peak at 10.3 s), 0 crashes, 0 lost devices |
+| Validation | **0 VUIDs** (`--fail-on-vuid: PASSED`) |
+| Picture | **Legal screen**: © text block on black and `BACK (B)` (`71,449` non-background pixels, 18 colours, `bbox (1988,512)..(3759,2101)`) |
 
 ### The status picture
 
-![SUBTITLES settings page: heading, arrows, page dots and CONTINUE (A) / BACK (B) render; the option value between the parentheses is empty and the help line drops letters](docs/status/first-run-settings.png)
+![Legal screen: the copyright text block renders with most lower-case letters missing; only BACK (B) is offered and the title never moves on](docs/status/legal-screen.png)
 
-*The last frame of `target/loop/readme` (the 4K frame scaled to 1280x720). What blocks now is **missing text**: the carousel's option value between `(` and `)` is empty, and the help line reads "More options a ailable in the Settings men ." -- the `v` and the `u` are not drawn. The heading, the arrows, the page dots and both button prompts render cleanly, so the font atlas is bound and most glyphs sample; some glyph quads, and the whole value string, do not reach the target.*
+*The last frame of `target/loop/readme` (the 4K frame scaled to 1920x1080). Two things block here. **The title never leaves this screen**: no A press, no time, nothing but B (back to FINISH SETUP?) changes it. **Missing glyphs**: "© 1997-2026 Rockstar Games..." reads "© 1997 2026 R k t G ..." -- `e`, `o`, `r`, `n`, `s`, `a`, `c`, `u`, `v` and others are not drawn while `T`, `h`, `i`, `t`, `d`, `g`, `k`, `p`, `y`, `l`, `f` are, the same defect as on the settings pages (BRIGHTNESS: "Adj st the  al e  ntil...").*
 
 ```text
-overrides     VICTORY_PAD=4.5:A,6:A,7.5:A
-ran           20.196s
-rss           8 MiB at start, 4243 MiB at end, 4243 MiB peak
-vram          322 MiB at end, 322 MiB peak (at 6.2s) · this process tree, 19 of 20 samples on the card
-milestones    first draw yes · first capture frame 2 · first VUID never · 499 presented
-picture       3840x2160 drawn: 110 colours (#915187ff 7%, #432b4fff 3%, #503359ff 2%) of 4096 sampled pixels
-picture stats R[0..255] G[0..255] B[0..255] A[255..255] · 7785107 non-bg pixels (93.86%) bbox (0,0)..(3839,2159)
-capture       --screenshot last: 20 written, 1 refused
-frame dump    frame=499 shown=0x20003820800 passes=3 draws=22 dispatches=1
+overrides     none (plain run)
+ran           20.147s
+rss           8 MiB at start, 3935 MiB at end, 3935 MiB peak
+vram          335 MiB at end, 335 MiB peak (at 10.3s) · this process tree, 19 of 20 samples on the card
+milestones    first draw yes · first capture frame 13517 · first VUID never · 16310 presented
+picture       3840x2160 drawn: 18 colours (#000000ff 99%, #e6e6e6ff 0%, #2e2e2eff 0%) of 4096 sampled pixels
+picture stats R[0..249] G[0..249] B[0..249] A[255..255] · 71449 non-bg pixels (0.86%) bbox (1988,512)..(3759,2101)
+frame dump    frame=16377 passes=5 draws=39 dispatches=1
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
-gate          --min-frames 5: PASSED (499 presented)
+gate          --min-frames 5: PASSED (16310 presented)
 ```
 
 ### What moved since the last Status
 
-1. **The dev shell, evaluated once (`e6aeb74`)**: `scripts/shell <command>` sources the cached `nix print-dev-env` output (same `LD_LIBRARY_PATH`): 1.8 s → 0.05 s per soak, test or build.
-2. **Shader containers kept between runs (`3d9a3f3`)**: what a boot unpacks from `shaders.rpf` (18,663 containers, 186 MiB) is written beside the native index and mapped by the next run. Boot to the prompt 4.32 → 4.23-4.26 s alone, **11.0 → 9.55 s** with 4 in parallel.
-3. **XXH3-128 everywhere, BLAKE3 gone (`1183bdc`, `28b2d63`)**: shaders are told apart by XXH3-128 (~0.45 CPU-s of BLAKE3 left the title's threads), and every content hash goes through `victory_core::hash`. Shader names, the build ID (`4b1a9744c15d0a5c2630f542452b4f81`), patch-site hashes and the 44 names in code and docs were recomputed from the old values; the manifest, replay and pipeline-book formats were bumped; translations were re-keyed (the shader gate above re-translated the title).
-4. **`--stop-on` matches through colour codes (`e17aa4c`)** and **a frozen GPU timeline ends a run (`ecf5070`)**: `--frozen-after 8` stops a run whose submission never completes as `stalled: GPU timeline frozen`, cut at 11.8 and 15.8 s instead of `--for 30` on the build that still froze.
-5. **Asset policy (`01b559f`)**: status screenshots under `docs/status/` are allowed; the policy test, failing on 22 violations before, passes. **`scripts/perf-boot`** (`9a885db`) tables where a boot's CPU goes.
+1. **Uncapped frame rate and the 16 MiB seam (`d62f6c2`)**: the title's ring buffer crossing a 16 MiB host-import chunk hung the card (Xid 109) at uncapped rates; 64 MiB chunks, and no cap by default.
+2. **Boot host work (`7ba8534`, `d401862`)**: guest threads pinned to P-cores, zero-allocation CRT number parsing and physical-page remaps, less trace and PSO overhead.
+3. **Boot patches (`737f1fa`)**: prompt **3.91 → 2.39 s**. The "1.24 s idle splash timer" was not a timer (`--speed 8` left it at 1.17 s): title-main waited 100 ms each frame for a render-side consumer parked during loading, so its loop ran at 7.5 Hz for the whole run.
+4. **Past the settings carousel**: the default pad script walks SUBTITLES, BRIGHTNESS and FINISH SETUP? to the legal screen (was: SUBTITLES page 1).
+5. **Tools**: `victory inspect --xrefs` also scans leaf code `.pdata` does not list (`5980ec8`), and `--xrefs disp:<hex>` finds an object field (`[rsi+0x3ced0]`); every `--break` hit is in `<out>/run-*.log.probes` with time and thread; `VICTORY_TRACE_CALLS=dll:<part>,...` traces only those DLLs' imports.
 
 ### What is next
-- **Missing text on the settings screen**: the option value string and some glyphs of the help line (`v`, `u`) never reach the target while the rest of the line does -- the first thing the status picture shows wrong. `--frame-dump` lists the 19 `draw_indexed` UI batches of `pass #1` to start from.
-- **GPU timeline freeze, hidden but not explained**: submission 82 (three full-screen draws, ~2.3 s into boot) sometimes never completes -- the kernel logs `NVRM: Xid 109, CTX SWITCH TIMEOUT` (a channel that never finished), and under `--parallel` every other run stalls 2-4 s behind it. In one hour, 4 in parallel: `3d9a3f3` 3 of 16, `1183bdc` 1 of 16, `HEAD` **0 of 72**. Ruled out: stale cached translations (old and new byte-identical), shader-name keys, the title's memory waits (all met), the prepared image. The rate fell as CPU work left the title's and the submission path's threads, so the race is likely hidden rather than fixed. If it returns, the soak now ends the run at `--frozen-after` (8 s) as `stalled: GPU timeline frozen` instead of burning `--for`.
+- **The game is never asked to start**: the front-end loop (`+0x21b7530`) leaves only when a start request (`+0x7134ab8` / `+0x7134ab0`) is set, and the only writer is a user-state event handler (`+0x2206150`) that saw one event, state 0, at 1.5 s, and nothing after. After the prompt the title makes no runtime-API calls at all but networking-hint polls, so the missing step is the title's own user/profile state machine not advancing past state 0 -- what feeds it (the XUser change callbacks the HLE never calls, a profile or save load) is the next question.
+- **Missing glyphs**: many lower-case letters never reach the target on every text screen, while the rest of each line does.
+- **Render loop parked during loading**: the render thread's frame loop (`+0x1e95040`) waits on a lock another thread holds for the whole run; the `frame-sync` boot patch stops title-main from paying 100 ms a frame for it, but who holds it, and whether a console does the same, is open.
 - **PC-grade UX (planned)**: inject a native video settings menu into the title and wire up the controller-to-keyboard texture remapper (`victory-remap`).
 
 
