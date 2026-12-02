@@ -72,8 +72,30 @@ impl<'a> Emitter<'a> {
         }
         let f32_ = self.types.f32_;
 
+        // `VICTORY_FRAGMENT_TEST=r,g,b,a` exports that colour from every pixel
+        // shader, whatever the program computed. The question it answers is
+        // the one `VICTORY_CLEAR_TEST` cannot: the pass, the pipeline and the
+        // draw all work -- the frame is red -- and the pixel shader's own
+        // values are zero, or it is not and the raster path is at fault.
+        let painted: Option<[f32; 4]> = if row.builtin.is_none()
+            && matches!(export.target, victory_shader::io::Target::Color(0))
+        {
+            std::env::var("VICTORY_FRAGMENT_TEST").ok().and_then(|v| {
+                let parts: Vec<f32> = v
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok())
+                    .collect();
+                (parts.len() == 4).then(|| [parts[0], parts[1], parts[2], parts[3]])
+            })
+        } else {
+            None
+        };
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
         for k in 0..n {
+            if let Some(colour) = painted {
+                parts.push(b.constant_f32(colour[k as usize]));
+                continue;
+            }
             let value = export.values[k as usize];
             let id = match value {
                 Some(value) => {
