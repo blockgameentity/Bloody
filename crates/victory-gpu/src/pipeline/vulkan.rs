@@ -78,16 +78,27 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     if shaders.is_empty() {
         return None;
     }
-    // The window's format when the title has set no targets yet: a pipeline
-    // with no pass to match is one that will be drawn into the swapchain.
-    let (color, depth) = crate::target::formats().unwrap_or_else(|| {
-        (
-            vec![victory_vulkan::stream::handles::format_bits(
-                victory_vulkan::warm::window_format(),
-            )],
-            None,
-        )
-    });
+    // The formats of the pass this bind will be drawn in, which are the
+    // target formats the title last set -- never the window's.
+    //
+    // There is no swapchain in this path: the title draws into its own
+    // targets, and a pipeline whose colour attachment is the *window's*
+    // format while the pass names `R32G32B32A32_SFLOAT` is exactly what
+    // `vkCmdDraw-None-08600` and `-08910`/`-08914`
+    // (`dynamicRenderingUnusedAttachments`) report. Measured: the first
+    // pipeline a title binds is built with `formats=None` -- the window's
+    // format -- and every draw in the pass it is bound into is refused.
+    //
+    // A title that binds before it has set any target has no pass to build
+    // for, and a pipeline built against a guess is worse than none: the draw
+    // is refused by name here rather than by the driver later.
+    let Some((color, depth)) = crate::target::formats() else {
+        refused(
+            shaders,
+            "no target formats yet: a pipeline cannot be built for a pass that does not exist",
+        );
+        return None;
+    };
     let key = key(shaders, &color, depth);
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(key)
