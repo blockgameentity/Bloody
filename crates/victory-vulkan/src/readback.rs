@@ -133,6 +133,7 @@ pub fn read_image_rgba_in(
         // read before the preceding writes are visible.
         commands.barrier(&[Barrier::Image {
             image: image.handle(),
+ aspect: image.aspects(),
             from: current,
             to: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             src: vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -161,6 +162,7 @@ pub fn read_image_rgba_in(
         // image next is not reading a layout this left behind.
         commands.barrier(&[Barrier::Image {
             image: image.handle(),
+ aspect: image.aspects(),
             from: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             to: vk::ImageLayout::GENERAL,
             src: vk::PipelineStageFlags2::TRANSFER,

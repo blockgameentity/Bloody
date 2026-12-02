@@ -152,8 +152,8 @@ pub(super) extern "win64" fn targets(
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     // What the pass names: the images and views just made, in attachment
     // order, and which of them is the depth one.
-    let mut color: Vec<(u64, u64)> = Vec::new();
-    let mut depth_pair: Option<(u64, u64)> = None;
+    let mut color: Vec<(u64, u64, i32)> = Vec::new();
+    let mut depth_pair: Option<(u64, u64, i32)> = None;
     let mut first_color: Option<crate::object::This> = None;
     let mut color_formats: Vec<i32> = Vec::new();
     let mut depth_format: Option<i32> = None;
@@ -192,13 +192,13 @@ pub(super) extern "win64" fn targets(
         // `views` had `count` colour targets, so the handle at `last` is the
         // depth one -- which is how the call itself names it.
         if at >= last {
-            depth_pair = Some((image, handle));
+            depth_pair = Some((image, handle, format));
             depth_format = Some(format);
         } else {
             if first_color.is_none() {
                 first_color = Some(record.resource);
             }
-            color.push((image, handle));
+            color.push((image, handle, format));
             color_formats.push(format);
         }
     }
@@ -226,10 +226,20 @@ pub(super) extern "win64" fn targets(
     list.stream_mut().push(Command::BeginTarget {
         color: color
             .into_iter()
-            .map(|(image, view)| (handles::image(image), handles::image_view(view)))
+            .map(|(image, view, format)| {
+                (
+                    handles::image(image),
+                    handles::image_view(view),
+                    handles::format(format),
+                )
+            })
             .collect(),
-        depth: depth_pair.map(|(image, view)| {
-            (handles::image(image), handles::image_view(view))
+        depth: depth_pair.map(|(image, view, format)| {
+            (
+                handles::image(image),
+                handles::image_view(view),
+                handles::format(format),
+            )
         }),
         extent: handles::extent(extent.0.max(1), extent.1.max(1)),
         clear: [0.0, 0.0, 0.0, 1.0],

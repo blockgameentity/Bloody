@@ -187,6 +187,12 @@ impl Image {
         })
     }
 
+    /// The aspects its format has: `COLOR`, or `DEPTH`/`STENCIL` — what a
+    /// barrier's `subresourceRange.aspectMask` must be a subset of.
+    pub fn aspects(&self) -> vk::ImageAspectFlags {
+        crate::format::aspect(self.description.format)
+    }
+
     /// The handle a view, a copy or a barrier names.
     pub fn handle(&self) -> vk::Image {
         self.image

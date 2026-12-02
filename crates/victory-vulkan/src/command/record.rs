@@ -24,6 +24,12 @@ pub enum Barrier {
     Image {
         /// The image being transitioned.
         image: vk::Image,
+        /// The image's aspects. `subresourceRange.aspectMask` must be valid
+        /// for the image's format (`VUID-VkImageMemoryBarrier2-
+        /// subresourceRange-09601`), and a depth target given the colour
+        /// aspect is `-03320`; validation named the barrier as
+        /// `pImageMemoryBarriers[1]`, the depth attachment of a `BeginTarget`.
+        aspect: vk::ImageAspectFlags,
         /// The layout it is in now (`UNDEFINED` means "contents may be
         /// discarded", which is what a first use of a fresh image says).
         from: vk::ImageLayout,
@@ -72,6 +78,7 @@ impl Barrier {
         match self {
             Barrier::Image {
                 image,
+                aspect,
                 from,
                 to,
                 src,
@@ -89,7 +96,7 @@ impl Barrier {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
-                    .subresource_range(whole()),
+                    .subresource_range(whole_of(aspect)),
             ),
             Barrier::Memory { .. } => None,
         }
@@ -132,8 +139,25 @@ impl Barrier {
 /// Colour is what these image barriers cover: the images they name are the
 /// render targets a frame writes.
 pub fn whole() -> vk::ImageSubresourceRange {
+    whole_of(vk::ImageAspectFlags::COLOR)
+}
+
+/// The whole of an image whose aspects are `aspect`: one layer, one level.
+///
+/// `whole()`'s colour-only answer was wrong over a depth target, and
+/// validation said so twice: a `D32_SFLOAT_S8_UINT` attachment given
+/// `COLOR_BIT` is `VUID-VkImageMemoryBarrier2-subresourceRange-09601` (the
+/// mask must be valid for the format) and `-03320` (a combined
+/// depth/stencil image needs both bits, `separateDepthStencilLayouts` being
+/// off).
+pub fn whole_of(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+    let aspect = if aspect.is_empty() {
+        vk::ImageAspectFlags::COLOR
+    } else {
+        aspect
+    };
     vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .aspect_mask(aspect)
         .level_count(1)
         .layer_count(1)
 }

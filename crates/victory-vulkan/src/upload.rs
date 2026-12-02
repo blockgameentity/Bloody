@@ -116,6 +116,7 @@ impl<'a> Upload<'a> {
         let range = self.image.whole();
         commands.barrier(&[crate::command::Barrier::Image {
             image: self.image.handle(),
+            aspect: crate::format::aspect(self.image.format()),
             from: before,
             to: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             src: vk::PipelineStageFlags2::TOP_OF_PIPE,
@@ -140,6 +141,7 @@ impl<'a> Upload<'a> {
         if after != vk::ImageLayout::UNDEFINED {
             commands.barrier(&[crate::command::Barrier::Image {
                 image: self.image.handle(),
+                aspect: crate::format::aspect(self.image.format()),
                 from: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 to: after,
                 src: vk::PipelineStageFlags2::TRANSFER,

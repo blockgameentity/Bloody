@@ -62,10 +62,12 @@ pub enum Command {
     /// with the two calls a pass needs kept together where a caller that has
     /// no `ash` can reach them.
     BeginTarget {
-        /// The colour images and their views, in attachment order.
-        color: Vec<(vk::Image, vk::ImageView)>,
-        /// The depth image and its view, when the pass has one.
-        depth: Option<(vk::Image, vk::ImageView)>,
+        /// The colour images, their views and their formats, in attachment
+        /// order: a barrier's aspect mask must be valid for the format the
+        /// image was created with (`VUID-...-subresourceRange-09601`).
+        color: Vec<(vk::Image, vk::ImageView, vk::Format)>,
+        /// The depth image, its view and its format, when the pass has one.
+        depth: Option<(vk::Image, vk::ImageView, vk::Format)>,
         /// The area the pass covers.
         extent: vk::Extent2D,
         /// What the colour attachments are cleared to.
@@ -529,9 +531,10 @@ impl Command {
             } => {
                 let mut barriers = Vec::with_capacity(color.len() + usize::from(depth.is_some()));
                 let mut views = Vec::with_capacity(color.len());
-                for (image, view) in color {
+                for (image, view, format) in color {
                     barriers.push(crate::command::Barrier::Image {
                         image: *image,
+ aspect: crate::format::aspect(*format),
                         from: vk::ImageLayout::UNDEFINED,
                         to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         src: vk::PipelineStageFlags2::TOP_OF_PIPE,
@@ -542,11 +545,20 @@ impl Command {
                     views.push(*view);
                 }
                 let mut depth_view = None;
-                if let Some((image, view)) = depth {
+                if let Some((image, view, format)) = depth {
                     barriers.push(crate::command::Barrier::Image {
                         image: *image,
+ aspect: crate::format::aspect(*format),
                         from: vk::ImageLayout::UNDEFINED,
-                        to: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        // A depth-and-stencil target needs the *combined*
+                        // attachment layout: with a stencil aspect in the
+                        // mask, `DEPTH_ATTACHMENT_OPTIMAL` is
+                        // `VUID-VkImageMemoryBarrier2-aspectMask-08703` (a
+                        // depth-only layout may not carry stencil), and
+                        // leaving stencil out was `-09601` (the mask must
+                        // cover the format). Only the combined layout
+                        // satisfies both.
+                        to: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         src: vk::PipelineStageFlags2::TOP_OF_PIPE,
                         dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
                         src_access: vk::AccessFlags2::empty(),
