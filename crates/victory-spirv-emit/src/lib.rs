@@ -19,6 +19,7 @@
 //! [`emitter`] owns the per-instruction translation; [`driver`] runs the
 //! three translation stages and hands back a finished module.
 
+pub mod disasm;
 pub mod driver;
 pub mod emitter;
 pub mod interface;

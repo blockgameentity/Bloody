@@ -436,6 +436,12 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                     let fname = format!("{stage}-{hash}.spv");
                     if st.written_shaders.insert(fname.clone()) {
                         let _ = std::fs::write(shader_dir.join(&fname), spv);
+                        if let Some(asm) = victory_spirv_emit::disasm::disassemble_spv(spv) {
+                            let _ = std::fs::write(
+                                shader_dir.join(format!("{stage}-{hash}.spvasm")),
+                                asm,
+                            );
+                        }
                     }
                     dumped.push(fname);
                 }

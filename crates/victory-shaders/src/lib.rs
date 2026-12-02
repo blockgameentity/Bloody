@@ -26,6 +26,7 @@
 //! emitter.
 
 pub mod emitter;
+pub mod fast_cache;
 mod manifest;
 pub mod store;
 pub mod vulkan;

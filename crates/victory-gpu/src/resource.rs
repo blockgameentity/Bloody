@@ -1166,8 +1166,8 @@ fn place<'a>(
 /// A title names memory the way the console does -- by the pointer it holds --
 /// and a command needs the `VkBuffer` those bytes live in. This is the one
 /// table that answers the second from the first.
-static MIRRORS: parking_lot::Mutex<Option<Vec<(u64, u64, u64, u64)>>> =
-    parking_lot::Mutex::new(None);
+static MIRRORS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64)>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
 
 /// Counts a view whose address is in no mirrored heap, and names the first
 /// few: a bind dropped here is a draw that reads nothing, so the address is
@@ -1228,15 +1228,8 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
 /// Falls back to `address` itself for an imported range, whose device memory is
 /// the title's own pages and whose address therefore is the title's.
 pub(crate) fn device_address_of(address: u64) -> u64 {
-    {
-        let all = MIRRORS.lock();
-        if let Some(all) = all.as_ref() {
-            for &(base, size, _, device) in all {
-                if address >= base && address - base < size {
-                    return device + (address - base);
-                }
-            }
-        }
+    if let Some((range, &(_, device))) = MIRRORS.lock().get_key_value(&address) {
+        return device + (address - range.start);
     }
     // An imported range is the title's own pages behind a `VkBuffer` the driver
     // gave an address of its own -- `mirror::import` asks for
@@ -1284,10 +1277,7 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
     if !seen.lock().insert(slot) {
         return;
     }
-    let mirrored = MIRRORS.lock().as_ref().is_some_and(|all| {
-        all.iter()
-            .any(|&(base, size, _, _)| host >= base && host - base < size)
-    });
+    let mirrored = MIRRORS.lock().contains_key(&host);
     // The bytes at the host address: a console resource descriptor holds a
     // base address in its first two dwords, so they say whether a shader that
     // reads them gets the title's memory or something else entirely.
@@ -1428,16 +1418,13 @@ pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
 /// The buffer and offset a console address names, or `None` when the address
 /// is not in a mirrored heap.
 pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
-    let all = MIRRORS.lock();
-    let all = all.as_ref()?;
-    all.iter().find_map(|&(base, size, buffer, _)| {
-        // A range check, not a subtraction: an address below the base would
-        // wrap and land inside some other heap's bytes.
-        (address >= base && address - base < size).then(|| (buffer, address - base))
-    })
-    // A title's own pages, imported on first use: the memory its allocator
-    // gave it is not one of our heaps, so it is found by its own table.
-    .or_else(|| imported_place(address))
+    MIRRORS
+        .lock()
+        .get_key_value(&address)
+        .map(|(range, &(buffer, _))| (buffer, address - range.start))
+        // A title's own pages, imported on first use: the memory its allocator
+        // gave it is not one of our heaps, so it is found by its own table.
+        .or_else(|| imported_place(address))
 }
 
 /// Zeroed host memory standing in for GPU memory.
@@ -1596,13 +1583,12 @@ impl Memory {
             mirror: Some(mirror),
         };
         let base = ptr.as_ptr() as u64;
-        let mut all = MIRRORS.lock();
-        all.get_or_insert_with(Vec::new).push((
-            base,
-            placement.size,
-            placement.buffer,
-            placement.device_address,
-        ));
+        if placement.size > 0 {
+            MIRRORS.lock().insert(
+                base..base.saturating_add(placement.size),
+                (placement.buffer, placement.device_address),
+            );
+        }
         Ok(memory)
     }
 
@@ -1672,18 +1658,17 @@ impl Memory {
             attributes: None,
             mirror,
         };
-        if let Some(device) = memory.device() {
+        if let Some(device) = memory.device()
+            && info.size > 0
+        {
             // Every mirrored heap is registered by its *console* range -- the
             // CPU pointer a title holds and does arithmetic on -- because that
             // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
-            let mut all = MIRRORS.lock();
-            let all = all.get_or_insert_with(Vec::new);
-            all.push((
-                ptr.as_ptr() as u64,
-                info.size,
-                device.buffer,
-                device.device_address,
-            ));
+            let base = ptr.as_ptr() as u64;
+            MIRRORS.lock().insert(
+                base..base.saturating_add(info.size),
+                (device.buffer, device.device_address),
+            );
         }
         Ok(memory)
     }
