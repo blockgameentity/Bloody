@@ -119,7 +119,41 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
+        // `VICTORY_VERTEX_TEST=colour` exports a known colour from every
+        // *vertex* parameter, whatever the program computed. Paired with a
+        // pixel program that passes its input straight through, it separates
+        // "the parameter the fragment reads is black" from "the fragment's
+        // output never reaches the target" -- the second is already ruled out
+        // by `VICTORY_FRAGMENT_TEST`, so this one is about the value on the
+        // wire between the stages.
+        let as_colour: Option<[f32; 4]> = if self.stage() == crate::module::Stage::Vertex
+            && matches!(export.target, victory_shader::io::Target::Param { .. })
+            && std::env::var_os("VICTORY_VERTEX_TEST").is_some_and(|v| v == "colour")
+        {
+            Some([1.0, 0.0, 1.0, 1.0])
+        } else {
+            None
+        };
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
+        if let Some(colour) = as_colour {
+            for k in 0..n {
+                parts.push(b.constant_f32(colour[k as usize]));
+            }
+            let pointer = row.variable.id;
+            if n == 1 {
+                let one = parts.pop().unwrap_or_else(|| b.undef(f32_));
+                b.store(pointer, one);
+                return Ok(());
+            }
+            let vec = match n {
+                2 => self.types.f32_2,
+                3 => self.types.f32_3,
+                _ => self.types.f32_4,
+            };
+            let value = b.composite_construct(vec, &parts);
+            b.store(pointer, value);
+            return Ok(());
+        }
         for k in 0..n {
             if let Some(colour) = painted {
                 parts.push(b.constant_f32(colour[k as usize]));
