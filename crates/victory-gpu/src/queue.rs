@@ -740,6 +740,76 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
 /// its list), then handed to the process's queue in order. A failure is
 /// logged rather than propagated: a submission is not a call the title can
 /// answer a failure to, and a missing Vulkan is already a clean skip.
+/// What the lists about to be submitted say about the parameter slice.
+///
+/// `VICTORY_VERTEX_TEST=slice` measured a block that is bound and holds the
+/// host's slot-0 address, but whose publish serial disagrees with the host's
+/// between runs -- so the next question is not on the GPU: does a submitted
+/// list carry the offset the host just published, an older one, or none at
+/// all? Counted here, where every list can be seen at once, and **before** the
+/// submission's own bind is injected, so the count is the title's recording
+/// and not this function's repair.
+///
+/// Measured on this tree: `current=0` on every submission and the recorded
+/// binds 1 to 5 slices behind -- which is the design, since each
+/// `SetGraphicsRoot*` publishes a slice of its own. A lag of one frame would
+/// show as hundreds behind, and it never does. So the recorded offset is not
+/// the stale thing the GPU probe's serial suggested, and the next question is
+/// what the shader's load actually addresses.
+fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
+    use victory_vulkan::stream::{Command, handles};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_multiple_of(256) {
+        return;
+    }
+    let graphics = handles::graphics();
+    let (mut draws, mut current, mut older, mut none) = (0usize, 0usize, 0usize, 0usize);
+    let mut ages: Vec<u32> = Vec::new();
+    for stream in streams {
+        for command in stream.commands() {
+            match command {
+                Command::Draw { .. } | Command::DrawIndexed { .. } => draws += 1,
+                Command::BindDescriptorSets { point, dynamic_offsets, .. } if *point == graphics => {
+                    match dynamic_offsets.first() {
+                        Some(at) if *at == now => current += 1,
+                        Some(at) => {
+                            older += 1;
+                            ages.push(now.wrapping_sub(*at) / 512);
+                        }
+                        None => none += 1,
+                    }
+                }
+                Command::PushDescriptorBuffer { point, offset, .. } if *point == graphics => {
+                    let at = *offset as u32;
+                    if at == now {
+                        current += 1;
+                    } else {
+                        older += 1;
+                        ages.push(now.wrapping_sub(at) / 512);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    ages.sort_unstable();
+    ages.dedup();
+    tracing::warn!(
+        submission = n,
+        now,
+        draws,
+        current,
+        older,
+        none,
+        oldest_slices_behind = ages.last().copied().unwrap_or(0),
+        nearest_slices_behind = ages.first().copied().unwrap_or(0),
+        distinct = ages.len(),
+        "the parameter slice a submission's lists name"
+    );
+}
+
 fn submit_to_vulkan(lists: &[This]) {
     if lists.is_empty() {
         return;
@@ -762,7 +832,8 @@ fn submit_to_vulkan(lists: &[This]) {
     // than where the title set them: a console bind is title-wide and a list
     // here becomes its own command buffer, so the submission is the last place
     // that can still put the arguments in force into the block a frame reads.
-    crate::list::roots::publish();
+    let published = crate::list::roots::publish();
+    measure_offsets(&streams, published);
     let streams: Vec<victory_vulkan::stream::Stream> =
         match crate::pipeline::vulkan::current_bind() {
             None => streams,
