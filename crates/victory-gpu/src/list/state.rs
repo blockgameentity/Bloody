@@ -336,12 +336,26 @@ pub(super) use super::views::{index_buffer, vertex_buffers};
 /// title that states a zero-area or off-target viewport is therefore ignored
 /// rather than honoured, which is harmless. Logged because an empty picture
 /// with everything else sound is exactly what a wrong viewport looks like.
-pub(super) extern "win64" fn viewports(_: This, count: u32, views: *const [f32; 6]) {
+pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f32; 6]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 4 && !views.is_null() && count > 0 {
         // SAFETY: the title passes `count` viewports.
         let all = unsafe { std::slice::from_raw_parts(views, count as usize) };
         tracing::warn!(count, views = ?all, "the title states a viewport");
+        // The title's own rectangle is the pass's -- measured
+        // `[0, 0, 3840, 2160, 0, 1]`, the whole screen -- but "discarded" is
+        // only harmless while it agrees with the pass. Recording it as the
+        // dynamic state the pipeline declares makes the agreement the title's
+        // statement rather than an assumption.
+        if let Some(&rect) = all.first() {
+            if let Some(mut list) = super::vulkan(this) {
+                list.stream_mut().push(
+                    victory_vulkan::stream::Command::SetViewport(vec![
+                        victory_vulkan::stream::handles::viewport(rect),
+                    ]),
+                );
+            }
+        }
     }
 }

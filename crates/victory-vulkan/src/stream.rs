@@ -407,6 +407,23 @@ pub mod handles {
         ash::vk::IndexType::UINT32
     }
 
+    /// A viewport from the six floats a title states: `x, y, width, height,
+    /// min_depth, max_depth`.
+    ///
+    /// The console's `RSSetViewports` is that rectangle, and `vk::Viewport`
+    /// is the same six numbers: the translation is a copy, done here so
+    /// `victory-gpu` needs no `ash`.
+    pub fn viewport(rect: [f32; 6]) -> ash::vk::Viewport {
+        ash::vk::Viewport {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+            min_depth: rect[4],
+            max_depth: rect[5],
+        }
+    }
+
     /// A format from the number `Image::format_bits` answers.
     pub fn format(bits: i32) -> ash::vk::Format {
         use ash::vk::Handle as _;
