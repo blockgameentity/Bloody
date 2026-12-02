@@ -405,7 +405,11 @@ impl CommandBuffer<'_> {
             return;
         }
         if bind_point == vk::PipelineBindPoint::GRAPHICS {
-            self.bind_graphics(true);
+            // Only a bind *inside* a rendering pass takes. Outside one the
+            // driver drops it, and setting the flag anyway made every draw in
+            // the pass that followed read `pipeline_bound=false` while the
+            // frame line counted the bind (`vkCmdDraw-None-08600`).
+            self.bind_graphics(self.pass_is_open());
         } else {
             self.compute_pipeline.set(true);
         }

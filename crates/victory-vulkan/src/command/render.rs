@@ -119,6 +119,12 @@ impl CommandBuffer<'_> {
         // SAFETY: recording is open and a rendering pass is the one
         // `begin_rendering` opened; the pair is the only way to reach here.
         unsafe { device.cmd_end_rendering(self.raw()) };
+        // A graphics bind does not survive the pass it was made in: the next
+        // pass needs its own. Leaving the flag set is how the gate came to
+        // believe a pipeline was bound while the driver had none -- a bind
+        // issued *outside* a pass does not take, and this flag was set for it
+        // all the same.
+        self.graphics_pipeline.set(false);
     }
 
     /// Sets viewports, from index 0.
@@ -167,6 +173,11 @@ impl CommandBuffer<'_> {
             self.device()
                 .cmd_bind_index_buffer(self.raw(), buffer, offset, index_type)
         };
+    }
+
+    /// Whether a rendering pass is open: what a graphics bind needs.
+    pub(crate) fn pass_is_open(&self) -> bool {
+        self.pass_open.get()
     }
 
     /// Whether a draw may be recorded now: a rendering pass is open and a
