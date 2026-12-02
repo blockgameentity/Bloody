@@ -527,6 +527,14 @@ aborts on it, and the abort looks like a memory bug.
 rg "still waiting for a timeline value" target/loop/<out>/run-*.log
 ```
 
+A timeline stuck on one value now ends the run itself: `--frozen-after
+SECONDS` (default 8, 0 = off) turns it into `stalled: GPU timeline frozen`
+with a `GPU TIMELINE FROZEN (N ms on one submission)` stall kind and the
+threads' stacks, instead of letting the "still waiting" lines (every 2 s)
+keep the stall timer from firing until `--for`. Check `journalctl -k` for
+`NVRM: Xid` at the same time: 109 (CTX SWITCH TIMEOUT) is a channel that
+never finished, 13/31 an MMU fault.
+
 `victory-soak --repeat N` now prints this correlation itself (`timeline waits
 Nx, worst T ms - the queue stopped completing work before this fault`), and
 `repeat.txt` carries it. A fault with **no** timeline waits is a genuine

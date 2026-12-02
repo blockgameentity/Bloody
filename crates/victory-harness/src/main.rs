@@ -11,6 +11,7 @@ use victory_core::scenario;
 mod bisect_blank;
 mod budget;
 mod cli;
+mod collector;
 mod env_banner;
 mod gpu_lines;
 mod procfs;

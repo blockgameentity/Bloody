@@ -53,6 +53,11 @@ pub struct Options {
     pub command: Vec<std::ffi::OsString>,
     pub for_duration: Duration,
     pub stall: Duration,
+    /// `--frozen-after SECONDS`: a run whose GPU timeline has waited this long
+    /// for one value is stalled, however much it logs (0: never). 8 s by
+    /// default: longer than the 2-4 s a healthy run waits while *another*
+    /// run's hung channel holds the card.
+    pub frozen_after: Duration,
     pub out: PathBuf,
     pub cpu: bool,
     pub heap: bool,
@@ -152,6 +157,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         command: Vec::new(),
         for_duration: Duration::from_secs(60),
         stall: Duration::from_secs(20),
+        frozen_after: Duration::from_secs(8),
         out: PathBuf::from("soak"),
         // Opt-in: `hotpath` instruments `victory-soak` itself, not the child.
         cpu: false,
@@ -219,6 +225,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--for" => options.for_duration = seconds("--for")?,
             "--stall" => options.stall = seconds("--stall")?,
+            "--frozen-after" => options.frozen_after = seconds("--frozen-after")?,
             "--out" => options.out = PathBuf::from(value("--out")?),
             "--timeline" => options.timeline = Some(PathBuf::from(value("--timeline")?)),
             "--period" => {
@@ -308,7 +315,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--baseline PATH] [--watch ADDR|+RVA[,...]] [--cpu | --no-cpu] [--heap] \
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
-                     [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--period MS] \
+                     [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] \
                      -- COMMAND [ARGS...]"
                 );

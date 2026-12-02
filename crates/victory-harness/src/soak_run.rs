@@ -2,7 +2,6 @@
 //! `--watch` memory targets, and captures stall stacks before killing.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -22,10 +21,6 @@ use crate::report::{Progress, Report, WatchReport, strip_ansi};
 use crate::run::end;
 use crate::{headless_setting, sample};
 
-/// How many of the child's last lines the report keeps.
-const TAIL_LINES: usize = 2000;
-/// How often the reader thread samples the child's RSS.
-const RSS_SAMPLE: Duration = Duration::from_millis(50);
 /// How often a run's CPU and I/O counters are read while it is alive.
 const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
 /// How long a child may sit at zero resident memory before the harness takes
@@ -178,8 +173,9 @@ pub fn soak_with_env(
     let seen_mappings: Arc<Mutex<Vec<Option<String>>>> =
         Arc::new(Mutex::new(vec![None; options.watches.len()]));
     let mut seen_words: Vec<Vec<u64>> = vec![Vec::new(); options.watches.len()];
+    let timeline_wait = Arc::new(AtomicU64::new(0));
 
-    let collector = spawn_collector(
+    let collector = crate::collector::spawn_collector(
         &mut child,
         Arc::clone(&tail),
         Arc::clone(&last),
@@ -192,6 +188,7 @@ pub fn soak_with_env(
         Arc::clone(&stop_matched),
         Arc::clone(&watch_specs),
         Arc::clone(&seen_mappings),
+        Arc::clone(&timeline_wait),
     );
 
     let profiled = options.cpu.then(|| crate::env_banner::Hotspots::start(options));
@@ -291,13 +288,23 @@ pub fn soak_with_env(
             stopped = Some("ran past --for");
             break crate::run::reap(&mut child);
         }
-        if last.lock().elapsed() > options.stall {
+        // A GPU timeline stuck on one value is a stall however much the
+        // child logs: its "still waiting" lines every 2 s kept the stall
+        // timer from ever firing, and a hung channel (kernel Xid 109) burned
+        // the whole --for.
+        let frozen = !options.frozen_after.is_zero()
+            && timeline_wait.load(Ordering::Acquire) >= options.frozen_after.as_millis() as u64;
+        if frozen || last.lock().elapsed() > options.stall {
             stalled = true;
             let probe_before = sample::Sample::take(child.id()).unwrap_or(cost_last);
             std::thread::sleep(Duration::from_millis(150));
             let probe_after = sample::Sample::take(child.id()).unwrap_or(probe_before);
             let delta = probe_after.since(&probe_before);
             stall_kind = crate::stall_fmt::classify_stall(delta.cpu_ticks, delta.read_bytes);
+            if frozen {
+                let ms = timeline_wait.load(Ordering::Acquire);
+                stall_kind = format!("GPU TIMELINE FROZEN ({ms} ms on one submission; {stall_kind})");
+            }
             waiting_in = procfs::wchan_of(child.id());
             waiting_threads = procfs::threads_of(child.id());
             stall_stacks = crate::stall_fmt::format_stall_stacks(
@@ -305,7 +312,7 @@ pub fn soak_with_env(
                 &procfs::capture_stall_stacks(child.id(), &tail),
             );
             end(&mut child);
-            stopped = Some("stalled: no output");
+            stopped = Some(if frozen { "stalled: GPU timeline frozen" } else { "stalled: no output" });
             break crate::run::reap(&mut child);
         }
         std::thread::sleep(if options.period_set || began.elapsed() >= Duration::from_secs(2) {
@@ -458,140 +465,9 @@ fn screenshot_file(options: &Options) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_collector(
-    child: &mut std::process::Child,
-    tail: Arc<Mutex<VecDeque<String>>>,
-    last: Arc<Mutex<Instant>>,
-    peak: Arc<AtomicU64>,
-    image_base: Arc<AtomicU64>,
-    active_readers: Arc<AtomicUsize>,
-    stop_on: Arc<Option<String>>,
-    until_frame: Option<u64>,
-    wait_shot: bool,
-    stop_matched: Arc<AtomicBool>,
-    watch_specs: Arc<Vec<WatchSpec>>,
-    seen_mappings: Arc<Mutex<Vec<Option<String>>>>,
-) -> std::thread::JoinHandle<()> {
-    let pid = child.id();
-    let frame_reached = Arc::new(AtomicBool::new(false));
-    let mut sinks: Vec<Box<dyn std::io::Read + Send>> = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        sinks.push(Box::new(out));
-    }
-    if let Some(err) = child.stderr.take() {
-        sinks.push(Box::new(err));
-    }
-    active_readers.store(sinks.len(), Ordering::Release);
-    std::thread::spawn(move || {
-        let readers: Vec<_> = sinks
-            .into_iter()
-            .map(|sink| {
-                let tail = Arc::clone(&tail);
-                let last = Arc::clone(&last);
-                let peak = Arc::clone(&peak);
-                let image_base = Arc::clone(&image_base);
-                let active_readers = Arc::clone(&active_readers);
-                let stop_on = Arc::clone(&stop_on);
-                let stop_matched = Arc::clone(&stop_matched);
-                let frame_reached = Arc::clone(&frame_reached);
-                let watch_specs = Arc::clone(&watch_specs);
-                let seen_mappings = Arc::clone(&seen_mappings);
-                std::thread::spawn(move || {
-                    let mut last_sample = Instant::now() - RSS_SAMPLE;
-                    for line in BufReader::new(sink).lines() {
-                        let Ok(line) = line else { break };
-                        // Matched on the line as it reads, not as it is coloured:
-                        // the child's log puts ANSI codes around every
-                        // `field=value`, so `reads=16384` was never in the raw line.
-                        if let Some(needle) = stop_on.as_deref()
-                            && (line.contains(needle)
-                                || (line.contains('\x1b') && strip_ansi(&line).contains(needle)))
-                        {
-                            stop_matched.store(true, Ordering::Release);
-                        }
-                        if let Some(target) = until_frame {
-                            let clean = strip_ansi(&line);
-                            if let Some(f) = crate::env_banner::parse_frame_number(&clean)
-                                && f >= target
-                            {
-                                frame_reached.store(true, Ordering::Release);
-                                if !wait_shot || clean.contains("a screenshot was written") {
-                                    stop_matched.store(true, Ordering::Release);
-                                }
-                            } else if wait_shot
-                                && frame_reached.load(Ordering::Acquire)
-                                && clean.contains("a screenshot was written")
-                            {
-                                stop_matched.store(true, Ordering::Release);
-                            }
-                        }
-                        if last_sample.elapsed() >= RSS_SAMPLE {
-                            peak.fetch_max(procfs::resident_of(pid), Ordering::Relaxed);
-                            last_sample = Instant::now();
-                        }
-                        if image_base.load(Ordering::Relaxed) == 0
-                            && let Some(base) = parse_mapped_base(&line)
-                        {
-                            image_base.store(base, Ordering::Release);
-                        }
-                        if !watch_specs.is_empty() {
-                            let base = {
-                                let b = image_base.load(Ordering::Acquire);
-                                (b != 0).then_some(b)
-                            };
-                            let mut maps = seen_mappings.lock();
-                            for (idx, spec) in watch_specs.iter().enumerate() {
-                                if maps[idx].is_none()
-                                    && let Some(addr) = spec.resolve(base)
-                                    && let Some(what) = procfs::mapping_of(pid, addr)
-                                {
-                                    maps[idx] = Some(what);
-                                }
-                            }
-                        }
-                        *last.lock() = Instant::now();
-                        let mut tail = tail.lock();
-                        if tail.len() == TAIL_LINES {
-                            tail.pop_front();
-                        }
-                        tail.push_back(line);
-                    }
-                    active_readers.fetch_sub(1, Ordering::AcqRel);
-                })
-            })
-            .collect();
-        for reader in readers {
-            let _ = reader.join();
-        }
-    })
-}
-
-/// Parses `mapped at      0x140000000 (preferred ...)` from `victory run` stdout.
-fn parse_mapped_base(line: &str) -> Option<u64> {
-    let clean = strip_ansi(line);
-    let rest = clean.trim().strip_prefix("mapped at")?;
-    let tok = rest.split_whitespace().next()?;
-    let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X"))?;
-    u64::from_str_radix(hex, 16).ok()
-}
 
 fn resident() -> u64 {
     memory_stats::memory_stats()
         .map(|stats| stats.physical_mem as u64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_mapped_base_line() {
-        assert_eq!(
-            parse_mapped_base("mapped at      0x140000000 (preferred 0x140000000)"),
-            Some(0x140000000)
-        );
-        assert_eq!(parse_mapped_base("other line"), None);
-    }
 }
