@@ -136,6 +136,26 @@ impl<'a> Emitter<'a> {
             && matches!(export.target, victory_shader::io::Target::Param { .. })
             && n >= 3
         {
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    let mapped: Vec<(String, Option<String>)> = export.values
+                        .iter()
+                        .take(n as usize)
+                        .map(|v| {
+                            let name = v.map(|v| format!("{v:?}")).unwrap_or_default();
+                            let reg = v.and_then(|v| self.reg_of(v)).map(|r| format!("{r:?}"));
+                            (name, reg)
+                        })
+                        .collect();
+                    tracing::warn!(
+                        at = format_args!("{:#x}", inst.machine.offset),
+                        mapped = ?mapped,
+                        "the regs probe's values and the registers they live in"
+                    );
+                }
+            }
             let f32_ = self.types.f32_;
             let zero = b.constant_i32(0);
             let mut parts = Vec::with_capacity(n as usize);
