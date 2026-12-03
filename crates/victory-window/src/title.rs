@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}};
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
+use winit::keyboard::PhysicalKey;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -33,7 +34,13 @@ pub struct Shared {
     generation: AtomicU64,
     closed: AtomicBool,
     focused: AtomicBool,
+    /// The physical keys held down while the window has focus.
+    keys: Mutex<Vec<KeyCode>>,
+    /// Whether the first key press was said in the log.
+    heard: AtomicBool,
 }
+
+use crate::keys::{KeyCode, scan_and_vk};
 
 /// [`Handles`] holds raw pointers (`wl_display`, `wl_surface`), which are not
 /// `Send`. They are plain addresses of objects owned by the window, which stays
@@ -68,6 +75,34 @@ impl Shared {
     /// Whether the window has keyboard focus.
     pub fn focused(&self) -> bool {
         self.focused.load(Acquire)
+    }
+
+    /// The keys held now as `(scan code, virtual key)`, for the title'"'"'s keyboard
+    /// device and its stand-in pad ([`crate::keys`]). Empty without focus.
+    pub fn held_keys(&self) -> Vec<(u32, u8)> {
+        if !self.focused() {
+            return Vec::new();
+        }
+        self.keys.lock().iter().filter_map(|code| scan_and_vk(*code)).collect()
+    }
+
+    /// A key went down or up. A key that has no entry in [`crate::keys`] is
+    /// still tracked (it may be one a later table carries) but never read.
+    fn key(&self, code: KeyCode, down: bool) {
+        let mut keys = self.keys.lock();
+        let at = keys.iter().position(|k| *k == code);
+        match (down, at) {
+            (true, None) => {
+                keys.push(code);
+                if !self.heard.swap(true, Release) {
+                    tracing::info!(key = ?code, mapped = scan_and_vk(code).is_some(), "first keyboard input");
+                }
+            }
+            (false, Some(at)) => {
+                keys.remove(at);
+            }
+            _ => {}
+        }
     }
 
     fn set_size(&self, width: u32, height: u32) {
@@ -189,7 +224,21 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 shared.set_size(size.width, size.height);
                 tracing::debug!(width = size.width, height = size.height, "the title's window was resized");
             }
-            WindowEvent::Focused(focused) => shared.focused.store(focused, Release),
+            WindowEvent::Focused(focused) => {
+                shared.focused.store(focused, Release);
+                // A key released while another window had focus never reports
+                // here: forget them all, or it stays pressed.
+                if !focused {
+                    shared.keys.lock().clear();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if !event.repeat {
+                        shared.key(code, event.state == ElementState::Pressed);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -288,6 +337,24 @@ fn resize_script() -> Vec<(std::time::Duration, (u32, u32))> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_follow_presses_and_are_empty_without_focus() {
+        let shared = Shared::default();
+        shared.key(KeyCode::KeyW, true);
+        shared.key(KeyCode::Enter, true);
+        // No focus yet: the title sees no keys, as on a window that is behind.
+        assert!(shared.held_keys().is_empty());
+        shared.focused.store(true, Release);
+        assert_eq!(shared.held_keys(), vec![(0x11, b'W'), (0x1C, 0x0D)]);
+        // A repeat of a held key is one key; a release removes it.
+        shared.key(KeyCode::KeyW, true);
+        shared.key(KeyCode::KeyW, false);
+        assert_eq!(shared.held_keys(), vec![(0x1C, 0x0D)]);
+        // A key the table does not carry is tracked but never read.
+        shared.key(KeyCode::F13, true);
+        assert_eq!(shared.held_keys().len(), 1);
+    }
 
     #[test]
     fn a_resize_script_parses_in_time_order() {

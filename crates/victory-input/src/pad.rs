@@ -97,11 +97,11 @@ impl Pad {
             buttons: 0,
             left: (
                 stick_axis(pad.value(gilrs::Axis::LeftStickX)),
-                stick_axis(-pad.value(gilrs::Axis::LeftStickY)),
+                stick_axis(pad.value(gilrs::Axis::LeftStickY)),
             ),
             right: (
                 stick_axis(pad.value(gilrs::Axis::RightStickX)),
-                stick_axis(-pad.value(gilrs::Axis::RightStickY)),
+                stick_axis(pad.value(gilrs::Axis::RightStickY)),
             ),
             left_trigger: trigger_byte(pad.value(gilrs::Axis::LeftZ)),
             right_trigger: trigger_byte(pad.value(gilrs::Axis::RightZ)),
@@ -168,10 +168,10 @@ impl Pad {
         let trigger = trigger_byte(value);
         match axis {
             gilrs::Axis::LeftStickX => self.state.left.0 = stick,
-            // The console's Y axis grows upwards, `gilrs`'s downwards.
-            gilrs::Axis::LeftStickY => self.state.left.1 = stick.saturating_neg(),
+            // Both grow upwards: gilrs flips evdev's Y itself (`IS_Y_AXIS_REVERSED`).
+            gilrs::Axis::LeftStickY => self.state.left.1 = stick,
             gilrs::Axis::RightStickX => self.state.right.0 = stick,
-            gilrs::Axis::RightStickY => self.state.right.1 = stick.saturating_neg(),
+            gilrs::Axis::RightStickY => self.state.right.1 = stick,
             gilrs::Axis::LeftZ => self.state.left_trigger = trigger,
             gilrs::Axis::RightZ => self.state.right_trigger = trigger,
             // `HAT0X`/`HAT0Y` are a d-pad on some pads; `gilrs` reports those as
@@ -272,14 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn the_stick_y_axis_is_flipped_to_the_console_direction() {
+    fn the_stick_y_axis_already_grows_upwards_like_the_consoles() {
         let mut pad = Pad::new();
-        // `gilrs` reports +1 as "down"; the console's Y grows upwards.
+        // gilrs normalises evdev's Y itself (`IS_Y_AXIS_REVERSED`): +1 is up, as on the console.
         pad.axis(gilrs::Axis::LeftStickY, 1.0);
-        assert_eq!(pad.state().left.1, -32767);
-        pad.axis(gilrs::Axis::LeftStickY, -1.0);
         assert_eq!(pad.state().left.1, 32767);
-        // And X is not flipped.
+        pad.axis(gilrs::Axis::LeftStickY, -1.0);
+        assert_eq!(pad.state().left.1, -32767);
+        // X is the same.
         pad.axis(gilrs::Axis::LeftStickX, 1.0);
         assert_eq!(pad.state().left.0, 32767);
     }

@@ -1085,6 +1085,9 @@ pub fn run(
     victory_loader::linux::seh::report_crashes();
     let temp = cfg.data_subdir(&format!("{:08X}/temp", 0))?;
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    if crate::windowed::requested() {
+        crate::windowed::prepare();
+    }
     // SAFETY: every import is bound and the image stays mapped.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     // A window unless the run is headless (`VICTORY_HEADLESS`, which

@@ -96,10 +96,53 @@ pub enum Hosted {
     Unavailable(Main, String),
 }
 
+/// The host's input for the title's GameInput: gamepads from `victory-input`
+/// (gilrs), keys from the window's own events while it has focus.
+struct HostInput {
+    pads: Option<victory_input::Devices>,
+}
+
+impl victory_hle::modules::gameinput::Live for HostInput {
+    fn pads(&self) -> Vec<victory_hle::modules::gameinput::HostPad> {
+        let Some(devices) = &self.pads else {
+            return Vec::new();
+        };
+        devices
+            .pads()
+            .into_iter()
+            .map(|p| victory_hle::modules::gameinput::HostPad {
+                buttons: p.buttons,
+                left: p.left,
+                right: p.right,
+                left_trigger: p.left_trigger,
+                right_trigger: p.right_trigger,
+            })
+            .collect()
+    }
+
+    fn keys(&self) -> Vec<(u32, u8)> {
+        title::shared().held_keys()
+    }
+}
+
+/// Everything the title reads from the host that a window provides: installed
+/// before the title starts, because its GameInput chooses its source once, at
+/// the first call. (`VICTORY_PAD` set keeps the scripted pad regardless.)
+pub fn prepare() {
+    victory_gpu::window::install(Box::new(WindowSink::new()));
+    let pads = match victory_input::Devices::gamepads_only() {
+        Ok(devices) => Some(devices),
+        Err(why) => {
+            tracing::warn!(%why, "no gamepad system: the keyboard is the only input");
+            None
+        }
+    };
+    victory_hle::modules::gameinput::install_live(Box::new(HostInput { pads }));
+}
+
 /// Runs the window's event loop on this (the main) thread until the title
 /// ends or the window is closed, with the title's frames going into it.
 pub fn host(main: Main) -> Hosted {
-    victory_gpu::window::install(Box::new(WindowSink::new()));
     let slot = Arc::new(Mutex::new(Some(main)));
     let taken = Arc::clone(&slot);
     let hosted = title::host(title::Options::default(), move || taken.lock().take().map(|m| m.join()));
