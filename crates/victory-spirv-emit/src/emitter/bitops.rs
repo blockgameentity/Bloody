@@ -352,7 +352,7 @@ impl<'a> Emitter<'a> {
         let Some(dst) = v.dst else {
             return Err(unsupported(inst));
         };
-        let reg = super::vector::register_of(dst);
+        let reg = super::operands::register_of(dst);
         self.store_i32(b, reg, out_low);
         self.store_i32(b, next_dword(reg), out_high);
         Ok(out_low)
@@ -361,7 +361,7 @@ impl<'a> Emitter<'a> {
     /// An operand's 64-bit pair as `(low, high)` dwords.
     fn pair(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> (Id, Id) {
         let low = self.bits_of(b, inst, operand);
-        let reg = super::vector::register_of(operand);
+        let reg = super::operands::register_of(operand);
         let high = match inst.read(next_dword(reg)) {
             Some(value) => self.load_i32(b, value),
             None => None,

@@ -13,7 +13,7 @@ use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::vector::register_of;
+use super::operands::register_of;
 use super::{Emitter, unsupported};
 use crate::Error;
 

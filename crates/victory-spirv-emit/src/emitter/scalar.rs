@@ -36,7 +36,7 @@ impl<'a> Emitter<'a> {
         // source; the widening only matters for lanes that do not run.
         if name == "s_wqm_b32" || name == "s_wqm_b64" {
             let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
-            let dst = super::vector::register_of(dst_operand);
+            let dst = super::operands::register_of(dst_operand);
             let a = match src.first() {
                 Some(operand) => self.scalar_operand(b, inst, *operand),
                 None => b.constant_i32(0),
@@ -50,7 +50,7 @@ impl<'a> Emitter<'a> {
         // one for a loop's step.
         if matches!(name, "s_addk_i32" | "s_mulk_i32") {
             let operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
-            let dst = super::vector::register_of(operand);
+            let dst = super::operands::register_of(operand);
             let old = {
                 let var = self.var_of(b, dst);
                 b.load(self.types.i32_, var)
@@ -65,7 +65,7 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
-        let dst = super::vector::register_of(dst_operand);
+        let dst = super::operands::register_of(dst_operand);
         let a_reg = src.first().copied().unwrap_or(dst_operand);
         let a = match src.first() {
             Some(operand) => self.scalar_operand(b, inst, *operand),
@@ -321,7 +321,7 @@ impl<'a> Emitter<'a> {
                 let high_of = |this: &mut Self, b: &mut Builder, first: Id, operand: victory_shader::gfx10::Operand| {
                     match operand {
                         victory_shader::gfx10::Operand::Scalar { code, .. } => {
-                            let reg = super::vector::register_of(operand);
+                            let reg = super::operands::register_of(operand);
                             let next = match reg {
                                 Reg::S(code) => Reg::S(code.wrapping_add(1)),
                                 other => other,
@@ -517,10 +517,10 @@ impl<'a> Emitter<'a> {
         match operand {
             victory_shader::gfx10::Operand::Literal(value) => b.constant_i32(value as i32),
             victory_shader::gfx10::Operand::Const(code) => {
-                b.constant_i32(super::vector::const_value(code))
+                b.constant_i32(super::operands::const_value(code))
             }
             other => {
-                let reg = super::vector::register_of(other);
+                let reg = super::operands::register_of(other);
                 let value = inst.read(reg);
                 match value.and_then(|v| self.load_i32(b, v)) {
                     Some(id) => id,
