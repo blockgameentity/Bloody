@@ -11,6 +11,7 @@
 //! every graphics pipeline, so its root arguments come out of the same ring.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -24,8 +25,16 @@ use super::Shader;
 static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
 
 /// One pipeline's slot: the map is locked to find or add it and not while it
-/// is built, so a compile blocks only the lookups of that same pipeline.
-type Made = Arc<OnceLock<Option<Arc<Pipeline>>>>;
+/// is built, so a compile blocks only the lookups of that same pipeline (with
+/// async compiling off; on, it blocks nothing).
+type Made = Arc<Slot>;
+
+#[derive(Default)]
+struct Slot {
+    cell: OnceLock<Option<Arc<Pipeline>>>,
+    /// A worker has been started for it (`super::async_make`).
+    started: AtomicBool,
+}
 
 /// Whether `shaders` is a compute pipeline.
 pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
@@ -45,9 +54,28 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         .entry(shader.hash().to_string())
         .or_default()
         .clone();
-    slot.get_or_init(|| make(shaders, shader))
-        .as_ref()
-        .map(|pipeline| pipeline.bind_command())
+    if super::async_make::enabled() {
+        // A compute compile stopped the thread that bound it in the driver for
+        // seconds (up to 17 s measured), and every other thread binding the
+        // same pipeline waited on the same `OnceLock`: the Subrender job
+        // threads, then the render thread waiting for them, then the title's
+        // main thread, until its 30 s hang watchdog (`+0x23cf683`) fired. As
+        // for graphics, the first bind starts the compile on a worker and every
+        // bind until it is done is a bind of no pipeline: its dispatches wait.
+        if slot.cell.get().is_none() {
+            if !slot.started.swap(true, Ordering::AcqRel) {
+                let shaders = shaders.to_vec();
+                super::async_make::submit(Box::new(move || {
+                    if let Some(shader) = shaders.iter().find(|s| s.stage == "compute") {
+                        let _ = slot.cell.set(make(&shaders, shader));
+                    }
+                }));
+            }
+            return None;
+        }
+        return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
+    }
+    slot.cell.get_or_init(|| make(shaders, shader)).as_ref().map(|pipeline| pipeline.bind_command())
 }
 
 /// The descriptor sets a dispatch reads, at the compute point, with the
