@@ -40,20 +40,66 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let name = inst.name();
-        // `ds_swizzle_b32` permutes lanes by a pattern the *immediate* carries,
-        // and the three encodings of that pattern (quad, row and full perm)
-        // select different bits of it. Naming the value is what makes the
-        // tally a work list: the handful of patterns a title actually uses
-        // are visible in it, and every one of them has to be right, because a
-        // wrong permutation is a wrong picture with no error anywhere.
+        // `ds_swizzle_b32` is a cross-lane read of one VGPR, with the
+        // permutation in the instruction's 16-bit immediate rather than in a
+        // control register. Its source is the `addr` operand, not a `data`
+        // one, because the encoding reuses that field for the value.
         if name == "ds_swizzle_b32" {
-            return Err(Error::Unsupported {
-                offset: inst.machine.offset,
-                what: super::body::static_name(&format!(
-                    "ds_swizzle_b32 with pattern {:#06x}",
-                    u16::from(*offset0) | u16::from(*offset1) << 8
-                )),
-            });
+            let pattern = u16::from(*offset0) | u16::from(*offset1) << 8;
+            let Some(source) = *addr else {
+                return Err(unsupported(inst));
+            };
+            let Some(Operand::Vector { reg: source_reg, .. }) = Some(source) else {
+                return Err(unsupported(inst));
+            };
+            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(source_reg))) else {
+                return Err(unsupported(inst));
+            };
+            let Some(lane) = self.lane_index(b).ok() else {
+                return Err(unsupported(inst));
+            };
+            let u32_ = self.types.u32_;
+            // `0x80xx`: the low byte holds four 2-bit lane selectors, applied
+            // within each quad — the same permutation DPP's `quad_perm` names.
+            // `0x0000..=0x003F`: every lane reads the one lane in the low five
+            // bits. Anything else (a bit or byte permute) moves bits rather
+            // than lanes and is refused by value rather than guessed.
+            // Every lane of a quad reads one of its four lanes, so the index
+            // is the quad's base with the selected lane in the low two bits.
+            let base = {
+                let mask = b.constant_u32(!3u32);
+                b.bitwise_and(u32_, lane, mask)
+            };
+            let index = if pattern & 0xF000 == 0x8000 {
+                let quad = {
+                    let mask = b.constant_u32(3);
+                    b.bitwise_and(u32_, lane, mask)
+                };
+                let two = b.constant_u32(2);
+                let by = b.imul(u32_, quad, two);
+                let selectors = b.constant_u32(u32::from(pattern & 0xFF));
+                let shifted = b.shift_right_logical(u32_, selectors, by);
+                let three = b.constant_u32(3);
+                let picked = b.bitwise_and(u32_, shifted, three);
+                b.bitwise_or(u32_, picked, base)
+            } else if pattern <= 0x003F {
+                // Every lane reads the one lane the low five bits name.
+                b.constant_u32(u32::from(pattern) & 31)
+            } else {
+                return Err(Error::Unsupported {
+                    offset: inst.machine.offset,
+                    what: super::body::static_name(&format!(
+                        "ds_swizzle_b32 with pattern {pattern:#06x}"
+                    )),
+                });
+            };
+            let group = b.constant_u32(super::dpp::SUBGROUP);
+            let shuffled = b.group_shuffle(self.types.i32_, group, value, index);
+            let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
+                return Err(unsupported(inst));
+            };
+            self.store_i32(b, Reg::V(dst_reg), shuffled);
+            return Ok(());
         }
         // `ds_write2_b32` / `ds_write2st64_b32`: two dwords, at `offset0` and
         // `offset1`, each written by its own store. The `st64` form expresses
