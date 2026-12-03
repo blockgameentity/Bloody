@@ -25,17 +25,16 @@ impl<'a> Emitter<'a> {
     /// exact and cheaper.
     pub(crate) fn lane_index(&mut self, b: &mut Builder) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
-        if let Some(id) = self.subgroup_lane {
-            return Ok(id);
-        }
         let Some(variable) = self.interface.subgroup_lane() else {
             return Err(Error::Unsupported {
                 offset: 0,
                 what: "a lane index with no built-in to read",
             });
         };
+        // Loaded where it is used: an id cached from the first use is defined
+        // in whichever block that was, and does not dominate a use in another
+        // (spirv-val: "ID defined in block X does not dominate its use").
         let id = b.load(u32_, variable);
-        self.subgroup_lane = Some(id);
         // A register variable is `i32`: the built-in is `u32`, so the same
         // bits go in under the register file's type (`spirv-val`:
         // "pointer's type does not match object's type").

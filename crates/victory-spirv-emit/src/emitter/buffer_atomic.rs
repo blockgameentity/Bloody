@@ -1,0 +1,155 @@
+//! MUBUF `buffer_atomic_*`: the 32-bit read-modify-writes through a
+//! descriptor's address.
+
+
+use victory_shader::ir::{Inst, Reg};
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+use victory_spirv::module::Id;
+
+use super::names::ReadValue;
+use super::{Emitter, unsupported};
+use crate::Error;
+
+
+
+
+/// `Scope::Device`: a buffer atomic is visible to every workgroup.
+const DEVICE: u32 = 1;
+
+/// No memory-ordering semantics: the console's buffer atomics are relaxed.
+const RELAXED: u32 = 0;
+
+/// The read-modify-write a `buffer_atomic_*` mnemonic names.
+#[derive(Clone, Copy)]
+pub(super) enum Rmw {
+    Swap,
+    CmpSwap,
+    Add,
+    Sub,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
+}
+
+impl Rmw {
+    /// The 32-bit forms; the `_x2`, `inc`, `dec`, `csub` and float ones stay
+    /// refused (no SPIR-V instruction is exactly their rule).
+    pub(super) fn of(name: &str) -> Option<Rmw> {
+        Some(match name.strip_prefix("buffer_atomic_")? {
+            "swap" => Rmw::Swap,
+            "cmpswap" => Rmw::CmpSwap,
+            "add" => Rmw::Add,
+            "sub" => Rmw::Sub,
+            "smin" => Rmw::SMin,
+            "umin" => Rmw::UMin,
+            "smax" => Rmw::SMax,
+            "umax" => Rmw::UMax,
+            "and" => Rmw::And,
+            "or" => Rmw::Or,
+            "xor" => Rmw::Xor,
+            _ => return None,
+        })
+    }
+}
+
+impl<'a> Emitter<'a> {
+    /// The `n` dwords of `v[reg..]` the instruction reads, as `u32`.
+    fn dword_values(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        reg: u8,
+        n: u8,
+    ) -> Result<Vec<Id>, Error> {
+        let mut vals = Vec::with_capacity(usize::from(n));
+        for k in 0..n {
+            let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
+            let Some(value) = value else {
+                return Err(unsupported(inst));
+            };
+            vals.push(b.bitcast(self.types.u32_, value));
+        }
+        Ok(vals)
+    }
+
+    /// `buffer_atomic_*` on the dword at `at.0 + at.1` (base, byte offset).
+    ///
+    /// `v[reg]` is the operand (for `cmpswap`, `v[reg]` is the new value and
+    /// `v[reg+1]` the compare value). With `glc` the old memory value comes
+    /// back in `v[reg]`; a null base discards the write and returns zero, the
+    /// console's rule for an unbound buffer.
+    pub(super) fn buffer_atomic(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rmw: Rmw,
+        at: (Id, Id),
+        reg: u8,
+        glc: bool,
+    ) -> Result<(), Error> {
+        let (base_u64, offset) = at;
+        let count = if matches!(rmw, Rmw::CmpSwap) { 2 } else { 1 };
+        let operands = self.dword_values(b, inst, reg, count)?;
+        let zero64 = b.constant_u64(0);
+        let ok = b.inotequal(self.types.bool_, base_u64, zero64);
+        let then_label = b.reserve_label().label;
+        let else_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let then_block = b.at(then_label);
+        let else_block = b.at(else_label);
+        let merge_block = b.at(merge_label);
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(ok, then_block, else_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let ptr = self.dword_pointer(b, base, offset, 0);
+        let u32_ = self.types.u32_;
+        let v = operands[0];
+        // Scope and semantics are ids of constants, not literals.
+        let scope = b.constant_u32(DEVICE).0;
+        let relaxed = b.constant_u32(RELAXED).0;
+        let old = match rmw {
+            Rmw::Swap => b.atomic_exchange(u32_, ptr, scope, relaxed, v),
+            // `OpAtomicCompareExchange` stores `value` when memory equals
+            // `comparator`, and returns the old content either way.
+            Rmw::CmpSwap => {
+                b.atomic_compare_exchange(u32_, ptr, scope, relaxed, relaxed, v, operands[1])
+            }
+            Rmw::Add => b.atomic_iadd(u32_, ptr, scope, relaxed, v),
+            Rmw::Sub => b.atomic_isub(u32_, ptr, scope, relaxed, v),
+            Rmw::SMin => b.atomic_smin(u32_, ptr, scope, relaxed, v),
+            Rmw::UMin => b.atomic_umin(u32_, ptr, scope, relaxed, v),
+            Rmw::SMax => b.atomic_smax(u32_, ptr, scope, relaxed, v),
+            Rmw::UMax => b.atomic_umax(u32_, ptr, scope, relaxed, v),
+            Rmw::And => b.atomic_and(u32_, ptr, scope, relaxed, v),
+            Rmw::Or => b.atomic_or(u32_, ptr, scope, relaxed, v),
+            Rmw::Xor => b.atomic_xor(u32_, ptr, scope, relaxed, v),
+        };
+        if glc {
+            let bits = b.bitcast(self.types.i32_, old);
+            self.store_i32(b, Reg::V(reg), bits);
+        }
+        b.branch(merge_block);
+
+        b.label(else_label);
+        self.block = else_label;
+        if glc {
+            let zero = b.constant_i32(0);
+            self.store_i32(b, Reg::V(reg), zero);
+        }
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        Ok(())
+    }
+}

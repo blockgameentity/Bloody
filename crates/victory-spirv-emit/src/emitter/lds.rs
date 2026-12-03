@@ -61,16 +61,15 @@ impl<'a> Emitter<'a> {
             let u32_ = self.types.u32_;
             // `0x80xx`: the low byte holds four 2-bit lane selectors, applied
             // within each quad — the same permutation DPP's `quad_perm` names.
-            // `0x0000..=0x003F`: every lane reads the one lane in the low five
-            // bits. Anything else (a bit or byte permute) moves bits rather
-            // than lanes and is refused by value rather than guessed.
+            // Otherwise bitmask mode (below), `((lane & and) | or) ^ xor`
+            // inside the lane's group of 32.
             // Every lane of a quad reads one of its four lanes, so the index
             // is the quad's base with the selected lane in the low two bits.
             let base = {
                 let mask = b.constant_u32(!3u32);
                 b.bitwise_and(u32_, lane, mask)
             };
-            let index = if pattern & 0xF000 == 0x8000 {
+            let index = if pattern & 0x8000 != 0 {
                 let quad = {
                     let mask = b.constant_u32(3);
                     b.bitwise_and(u32_, lane, mask)
@@ -82,16 +81,19 @@ impl<'a> Emitter<'a> {
                 let three = b.constant_u32(3);
                 let picked = b.bitwise_and(u32_, shifted, three);
                 b.bitwise_or(u32_, picked, base)
-            } else if pattern <= 0x003F {
-                // Every lane reads the one lane the low five bits name.
-                b.constant_u32(u32::from(pattern) & 31)
             } else {
-                return Err(Error::Unsupported {
-                    offset: inst.machine.offset,
-                    what: super::body::static_name(&format!(
-                        "ds_swizzle_b32 with pattern {pattern:#06x}"
-                    )),
-                });
+                // Bitmask mode: `and = offset[4:0]`, `or = offset[9:5]`,
+                // `xor = offset[14:10]`, applied to the lane's index inside
+                // its group of 32; the group itself is kept.
+                let and = b.constant_u32(u32::from(pattern & 0x1F));
+                let or = b.constant_u32(u32::from(pattern >> 5 & 0x1F));
+                let xor = b.constant_u32(u32::from(pattern >> 10 & 0x1F));
+                let kept = b.bitwise_and(u32_, lane, and);
+                let set = b.bitwise_or(u32_, kept, or);
+                let flipped = b.bitwise_xor(u32_, set, xor);
+                let group = b.constant_u32(!0x1Fu32);
+                let group_base = b.bitwise_and(u32_, lane, group);
+                b.bitwise_or(u32_, group_base, flipped)
             };
             let group = b.constant_u32(super::dpp::SUBGROUP);
             let shuffled = b.group_shuffle(self.types.i32_, group, value, index);
@@ -161,6 +163,44 @@ impl<'a> Emitter<'a> {
                 let value = b.load(self.types.u32_, ptr);
                 let bits = b.bitcast(self.types.i32_, value);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), bits);
+            }
+            return Ok(());
+        }
+        // `ds_cmpst_[rtn_]b32 vdst, vaddr, data0, data1` (RDNA2 ISA):
+        // `tmp = MEM[addr]; MEM[addr] = (tmp == data0) ? data1 : tmp;
+        // vdst = tmp`. `data0` is the compare value and `data1` the new one,
+        // which is `OpAtomicCompareExchange`'s comparator and value; it
+        // returns the old content either way.
+        if matches!(name, "ds_cmpst_rtn_b32" | "ds_cmpst_b32") {
+            let [Operand::Vector { reg: compare, .. }, Operand::Vector { reg: new, .. }] = data[..]
+            else {
+                return Err(unsupported(inst));
+            };
+            let shared = self.shared_memory(b);
+            let at = self.ds_address(b, inst, *addr, *offset0)?;
+            let ptr_ty = b.pointer(StorageClass::Workgroup, self.types.u32_);
+            let ptr = b.access_chain(ptr_ty, shared, &[at]);
+            let mut compare_new = [0; 2];
+            for (slot, reg) in compare_new.iter_mut().zip([compare, new]) {
+                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg)));
+                let value = value.ok_or_else(|| unsupported(inst))?;
+                *slot = b.bitcast(self.types.u32_, value).0;
+            }
+            // Scope and semantics are ids of constants, not literals.
+            let scope = b.constant_u32(2).0;
+            let relaxed = b.constant_u32(0).0;
+            let old = b.atomic_compare_exchange(
+                self.types.u32_,
+                ptr,
+                scope,
+                relaxed,
+                relaxed,
+                Id(compare_new[1]),
+                Id(compare_new[0]),
+            );
+            if let Some(Operand::Vector { reg, .. }) = *dst {
+                let bits = b.bitcast(self.types.i32_, old);
+                self.store_i32(b, Reg::V(reg), bits);
             }
             return Ok(());
         }

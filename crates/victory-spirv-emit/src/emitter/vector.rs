@@ -27,6 +27,9 @@ impl<'a> Emitter<'a> {
         let Fields::Valu(v) = inst.fields.clone() else {
             return Err(unsupported(inst));
         };
+        if matches!(inst.name(), "v_movrels_b32" | "v_movreld_b32") {
+            return self.movrel(b, inst, &v);
+        }
         // A DPP operand is a cross-lane permutation within the wave, which
         // nothing here does yet. An SDWA one is a bit move within the dword,
         // and `sdwa.rs` does both halves of it — unless the same operand is

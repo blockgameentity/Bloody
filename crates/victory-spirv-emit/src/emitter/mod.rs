@@ -21,8 +21,10 @@
 //! can never render wrongly in silence.
 
 mod bitops;
+mod buffer_atomic;
 mod body;
 mod compare;
+mod d16;
 mod diag;
 mod dpp;
 mod export;
@@ -39,6 +41,7 @@ mod operands;
 mod memory;
 mod memory_guard;
 mod registers;
+mod relative;
 mod scalar;
 mod sdwa;
 pub(crate) mod structure;
