@@ -61,6 +61,11 @@ const ID: &str = "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000001}";
 
 /// The class the title asks `CoCreateInstance` for, when it is one served here.
 pub fn create(class: &Guid, iid: *const Guid, out: *mut *mut c_void) -> Option<HRESULT> {
+    // `VICTORY_AUDIO_ENDPOINT=0`: no endpoint, as before this module (the
+    // class is "not registered"), to measure what the endpoint changes.
+    if std::env::var("VICTORY_AUDIO_ENDPOINT").as_deref() == Ok("0") {
+        return None;
+    }
     (*class == CLSID_MM_DEVICE_ENUMERATOR).then(|| {
         let object = combase::new(Enumerator { vtbl: &ENUMERATOR, refs: 0.into() });
         combase::hand_out(object, iid, out)
