@@ -21,6 +21,10 @@ const DWORD: u32 = 4;
 /// dereference can name and still land somewhere the device has memory.
 const IMPORT_SPAN: u64 = 64 << 20;
 
+/// The console's LDS, in dwords: 64 KiB of scratch per workgroup. A fixed
+/// length because Vulkan does not allow a variable of a runtime array.
+const LDS_DWORDS: u32 = 16_384;
+
 /// Dwords a push constant block may hold: Vulkan's guaranteed 128 bytes.
 pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;
 
@@ -553,11 +557,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// The workgroup's shared memory, made once.
+    ///
+    /// A fixed array, not a runtime one: Vulkan allows `OpTypeRuntimeArray`
+    /// only as the last member of a struct, so a variable of it is refused
+    /// (VUID-StandaloneSpirv-OpTypeRuntimeArray-04680) and every compute
+    /// shader that used LDS was one `spirv-val` error away from translating.
+    /// The console's LDS is 64 KiB, which is [`LDS_DWORDS`] dwords; an access
+    /// past the end is the title's own bug and reads whatever the host's
+    /// array has there, as the console would read its own scratch.
     fn shared_memory(&mut self, b: &mut Builder) -> Id {
         if let Some(id) = self.shared {
             return id;
         }
-        let array = b.runtime_array(self.types.u32_);
+        let array = b.array(self.types.u32_, LDS_DWORDS);
         let id = b.variable(array, StorageClass::Workgroup, None);
         self.shared = Some(id);
         id

@@ -12,7 +12,7 @@
 //! method borrows the module mutably, so `b.a(b.b(..))` does not compile.
 
 use victory_shader::gfx10::{Operand, Valu};
-use victory_shader::ir::Inst;
+use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
@@ -221,6 +221,89 @@ impl<'a> Emitter<'a> {
             hit = b.logical_or(bool_, hit, both);
         }
         Ok(hit)
+    }
+
+    /// `v_mul_u32_u24`: `S0[23:0] * S1[23:0]`, the low 24 bits of each.
+    pub(crate) fn mul_u24(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let reach = b.constant_u32(0x00ff_ffff);
+        let a = self.unsigned_bits(b, inst, v.src[0]);
+        let c = self.unsigned_bits(b, inst, v.src[1]);
+        let a = b.bitwise_and(u32_, a, reach);
+        let c = b.bitwise_and(u32_, c, reach);
+        Ok(b.imul(u32_, a, c))
+    }
+
+    /// `v_xad_u32`: `(a ^ b) + c`.
+    pub(crate) fn xad(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let a = self.bits_of(b, inst, v.src[0]);
+        let c = self.bits_of(b, inst, v.src[1]);
+        let d = self.bits_of(b, inst, v.src[2]);
+        let xored = b.bitwise_xor(i32_, a, c);
+        Ok(b.iadd(i32_, xored, d))
+    }
+
+    /// `v_add_co_u32` / `v_subrev_co_u32`: the add or reverse subtract, with
+    /// SCC set to the carry or borrow out.
+    pub(crate) fn add_co(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let a = self.bits_of(b, inst, v.src[0]);
+        let c = self.bits_of(b, inst, v.src[1]);
+        let (out, out_of_range) = if name == "v_add_co_u32" {
+            let sum = b.iadd(i32_, a, c);
+            // A carry is the sum being below either addend.
+            let below = b.ult(bool_, sum, a);
+            (sum, below)
+        } else {
+            let out = b.isub(i32_, c, a);
+            let borrow = b.ult(bool_, c, a);
+            (out, borrow)
+        };
+        self.store_bit(b, Reg::Scc, out_of_range);
+        Ok(out)
+    }
+
+    /// `v_alignbit_b32` / `v_alignbyte_b32`: the low dword of the 64-bit
+    /// `{src1:src0}` shifted right by the third source's low bits (6 bits for
+    /// the bit form, which is why the amount can be 32 or more).
+    ///
+    /// Both are shifted by the *same* amount and the choice is a compare, so
+    /// no shift is by 32 or more, which SPIR-V leaves undefined. The byte form
+    /// counts in bytes on the console, so its amount is scaled by eight.
+    pub(crate) fn align(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let low = self.unsigned_bits(b, inst, v.src[0]);
+        let high = self.unsigned_bits(b, inst, v.src[1]);
+        let amount = self.unsigned_bits(b, inst, v.src[2]);
+        let amount = if name == "v_alignbyte_b32" {
+            let eight = b.constant_u32(8);
+            b.imul(u32_, amount, eight)
+        } else {
+            amount
+        };
+        let thirty_two = b.constant_u32(32);
+        let under = b.ult(bool_, amount, thirty_two);
+        let over = b.isub(u32_, amount, thirty_two);
+        let low_by = b.select(u32_, under, amount, over);
+        let high_by = b.select(u32_, under, over, amount);
+        let from_low = b.shift_right_logical(u32_, low, low_by);
+        let from_high = b.shift_right_logical(u32_, high, high_by);
+        Ok(b.select(u32_, under, from_low, from_high))
     }
 
     /// An operand's `u32` bits, for the arms that read the dword unsigned.

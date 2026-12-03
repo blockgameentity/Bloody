@@ -250,6 +250,19 @@ impl<'a> Emitter<'a> {
                 let other = b.bitwise_and(i32_, inverse, rest);
                 b.bitwise_or(i32_, kept, other)
             }
+            // `v_mul_u32_u24`: `S0[23:0] * S1[23:0]`, the offset arithmetic.
+            "v_mul_u32_u24" => self.mul_u24(b, inst, &v)?,
+            // `v_xad_u32`: `a ^ b + c`, one instruction on the console.
+            "v_xad_u32" => self.xad(b, inst, &v)?,
+            // `v_add_co_u32` / `v_subrev_co_u32`: the add or reverse subtract
+            // with SCC set to the carry or borrow out.
+            "v_add_co_u32" | "v_subrev_co_u32" => self.add_co(b, inst, &v, name)?,
+            // `v_alignbit_b32` / `v_alignbyte_b32`: the 64-bit `{src1:src0}`
+            // shifted right by the third source's low bits, keeping the low
+            // dword. A shift of 32 or more is the other dword, so the two
+            // candidates are shifted and chosen rather than one shift of an
+            // amount SPIR-V leaves undefined.
+            "v_alignbit_b32" | "v_alignbyte_b32" => self.align(b, inst, &v, name)?,
             // The three-input forms: `a | b | c`, and `a + b + c`. Both are
             // two of the instruction the name says.
             "v_or3_b32" => {
