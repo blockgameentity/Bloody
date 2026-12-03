@@ -515,11 +515,11 @@ pub(crate) fn probe_dump(resource: usize) {
     let a8 = crate::resource::texture_memory(resource as This)
         .and_then(|(_, d)| d.vulkan_image().ok())
         .is_some_and(|i| format!("{:?}", i.format) == "A8_UNORM");
-    // "ramp": every 256x1 float texture, each in its own file (`<dir>/<resource>-<n>.bin`).
+    // "ramp": every 256x1 and 2x2 float texture, each in its own file (`<dir>/<resource>-<n>.bin`).
     let ramp = which == "ramp"
         && crate::resource::texture_memory(resource as This)
             .and_then(|(_, d)| d.vulkan_image().ok())
-            .is_some_and(|i| i.width == 256 && i.height == 1 && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT");
+            .is_some_and(|i| (i.width == 256 && i.height == 1 || i.width == 2 && i.height == 2) && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT");
     let named = usize::from_str_radix(which.trim_start_matches("0x"), 16).ok() == Some(resource);
     if !(named || ramp || (which == "a8" && a8)) || (!ramp && STARTED.swap(true, Relaxed)) {
         return;
