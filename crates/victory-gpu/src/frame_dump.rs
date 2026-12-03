@@ -121,7 +121,7 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
     {
         return;
     }
-    st.queued_draw_inputs.push((key, crate::list::views::captured_draw_bind()));
+    st.queued_draw_inputs.push((key, Some(crate::list::views::live_draw_bind())));
     st.queued_roots.push(roots_summary());
 }
 
@@ -138,11 +138,8 @@ fn roots_summary() -> String {
             // least a few descriptors; only a dump reads it.
             unsafe { ((at + off) as *const u32).read_unaligned() }
         };
-        let w: Vec<String> = (0..8).map(|i| format!("{:x}", rd(i * 4))).collect();
-        let rest: Vec<String> = (1..8u64)
-            .map(|i| format!("{:x}:{}", rd(i * 32), rd(i * 32 + 24)))
-            .collect();
-        out.push_str(&format!(" r{slot}@{at:#x}=[{}|{}]", w.join(" "), rest.join(" ")));
+        let w: Vec<String> = (0..112u64).map(|i| format!("{:x}", rd(i * 4))).collect();
+        out.push_str(&format!(" r{slot}@{at:#x}=[{}]", w.join(" ")));
     }
     out
 }
@@ -201,6 +198,42 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
         f32::from_bits(v_words[2]),
         f32::from_bits(v_words[3]),
     );
+    if ib >= 0x10000 && vb >= 0x10000 && (count == 774 || count == 870) && stride == 24 {
+        // Every index triple of a rect-list draw with its vertices
+        // (x y z color u v), to `rects-<count>.txt` beside the dump.
+        let mut text = String::new();
+        // SAFETY: the title's bound index buffer holds `first + count` indices.
+        let all = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize) };
+        for tri in all.chunks(3) {
+            for &i in tri {
+                let at = vb + (i64::from(base) + i64::from(i)).max(0) as u64 * 24;
+                // SAFETY: a probe read of the bound vertex buffer.
+                let w: [u32; 6] = std::array::from_fn(|k| unsafe { ((at + k as u64 * 4) as *const u32).read_unaligned() });
+                text.push_str(&format!(
+                    "{i}:({:.1},{:.1},{:.1}) {:08x} uv({:.4},{:.4})  ",
+                    f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), w[3],
+                    f32::from_bits(w[4]), f32::from_bits(w[5])
+                ));
+            }
+            text.push('\n');
+        }
+        if let Some(dir) = dump_path().and_then(|p| p.parent()) {
+            let _ = std::fs::write(dir.join(format!("rects-{count}.txt")), text);
+        }
+    }
+    if ib >= 0x10000 && vb >= 0x10000 && count >= 6 && stride >= 8 {
+        // SAFETY: the title's bound index and vertex buffers; a probe read.
+        let idx = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, 9) };
+        summary.push_str(&format!(" idx={idx:?} verts:"));
+        for &i in &idx[..6] {
+            let at = vb + (i64::from(base) + i64::from(i)).max(0) as u64 * u64::from(stride);
+            let w: Vec<String> = (0..(stride / 4).min(6) as u64)
+                // SAFETY: as above.
+                .map(|k| format!("{:08x}", unsafe { ((at + k * 4) as *const u32).read_unaligned() }))
+                .collect();
+            summary.push_str(&format!(" [{}]", w.join(" ")));
+        }
+    }
     if cb_host >= 0x10000 {
         let mut cb = [0.0f32; 16];
         // SAFETY: `cb_host` is the title's bound constant buffer memory.

@@ -82,6 +82,20 @@ pub(super) extern "win64" fn draw(
     // host draws it made `draws=0` on this target read as "the title
     // draws nothing", when every frame had been recording its draws.
     count_draw();
+    // `VICTORY_SKIP_DRAW=d3` drops non-indexed draws of 3 vertices.
+    static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_DRAW")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|n| n.trim().strip_prefix('d')?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if skip.contains(&vertices) {
+        return;
+    }
     record_call::draw(this, vertices, instances, first, first_instance);
 }
 pub(super) extern "win64" fn draw_indexed(

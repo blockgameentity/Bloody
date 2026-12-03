@@ -278,3 +278,10 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             size: u64::from(view.size),
         });
 }
+
+/// The vertex/index addresses and stride in force *now*, at a draw's record
+/// time (`captured_draw_bind` is the previous submission's last bind).
+pub(crate) fn live_draw_bind() -> (u64, u64, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DRAW_HOST_VB.load(Relaxed), DRAW_HOST_IB.load(Relaxed), DRAW_STRIDE.load(Relaxed))
+}
