@@ -82,12 +82,20 @@ pub extern "win64" fn CoUninitialize() {
 
 /// `CoCreateInstance`: there is no class table, so no class is registered.
 pub unsafe extern "win64" fn CoCreateInstance(
-    _class: *const Guid,
+    class: *const Guid,
     _outer: *mut c_void,
     _context: u32,
-    _interface: *const Guid,
+    interface: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    // The classes this host serves: the audio endpoint enumerator (the title's
+    // own audio engine creates one at start-up).
+    // SAFETY: the caller passes a class id.
+    if !class.is_null()
+        && let Some(answer) = crate::linux::wasapi::create(unsafe { &*class }, interface, out)
+    {
+        return answer;
+    }
     if !out.is_null() {
         // SAFETY: the caller passes room for the interface pointer.
         unsafe { out.write_unaligned(std::ptr::null_mut()) };
