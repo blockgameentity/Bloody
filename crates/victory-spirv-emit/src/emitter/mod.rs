@@ -21,6 +21,7 @@
 //! can never render wrongly in silence.
 
 mod body;
+mod bvh;
 mod diag;
 mod export;
 mod flow;
