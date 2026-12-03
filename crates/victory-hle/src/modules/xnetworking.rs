@@ -1,7 +1,10 @@
-//! XNetworking as an offline console answers it: the network stack is up
-//! (titles wait for that before anything else) but reaches nothing, the
-//! connectivity hint never changes, and the title's security allow list,
-//! which comes from the service, cannot be fetched.
+//! XNetworking as an online console answers it: the network stack is up and
+//! the connectivity hint says internet (level 3), which the title needs to
+//! open its UDP transport (the legal screen's Next waits on that socket).
+//! The hint never changes, and the services behind it (the title's security
+//! allow list, tokens, Rockstar/Xbox Live endpoints) are not reached: they
+//! fail with documented "unreachable" results the title handles.
+//! `VICTORY_NET_LEVEL=1` answers as an offline console.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -50,9 +53,10 @@ pub struct ConnectivityHint {
     pub roaming: bool,
 }
 
-/// Initialized, no connectivity (level 1), cost unknown (0).
-const OFFLINE: ConnectivityHint = ConnectivityHint {
-    level: 1,
+/// Initialized, internet connectivity (level 3), cost unknown (0). The
+/// service behind it is not reached: see the module doc.
+const ONLINE: ConnectivityHint = ConnectivityHint {
+    level: 3,
     cost: 0,
     interface_type: 0,
     initialized: true,
@@ -139,7 +143,7 @@ extern "win64" fn verify_certificate(
     UNREACHABLE
 }
 
-/// `VICTORY_NET_LEVEL=<0..4>` overrides the hint's level (0 unknown, 1 none,
+/// `VICTORY_NET_LEVEL=<0..4>` overrides the hint's level (default 3; 0 unknown, 1 none,
 /// 2 local, 3 internet, 4 constrained internet).
 fn level() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -148,12 +152,12 @@ fn level() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .filter(|l| *l <= 4)
-            .unwrap_or(OFFLINE.level)
+            .unwrap_or(ONLINE.level)
     })
 }
 
 extern "win64" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
-    put(out, ConnectivityHint { level: level(), ..OFFLINE })
+    put(out, ConnectivityHint { level: level(), ..ONLINE })
 }
 
 /// The hint and preferred port never change offline, so callbacks never run.
@@ -206,13 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn offline_but_initialized() {
+    fn online_and_initialized() {
         let this: This = &OBJECT;
         type Hint = extern "win64" fn(This, *mut ConnectivityHint) -> HRESULT;
-        let mut hint = OFFLINE;
+        let mut hint = ONLINE;
         hint.initialized = false;
         assert_eq!(method::<Hint>(&OBJECT, 0x78)(this, &mut hint), S_OK);
-        assert!(hint.initialized && hint.level == 1);
+        assert!(hint.initialized && hint.level == 3);
         assert_eq!(size_of::<ConnectivityHint>(), 16);
 
         type Begin = extern "win64" fn(This, *mut AsyncBlock) -> HRESULT;
