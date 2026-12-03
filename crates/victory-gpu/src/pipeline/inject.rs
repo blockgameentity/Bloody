@@ -46,9 +46,14 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
             // was made for, so the bind this list needs is the one for *this*
             // pass -- the remembered command is right only when the formats
             // agree (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`).
-            with.push(
-                super::vulkan::bind_in(draw, shaders, command).unwrap_or_else(|| bind.clone()),
-            );
+            let made = super::vulkan::bind_in(draw, shaders, command);
+            if made.is_none()
+                && let Command::BindPipeline { pipeline, .. } = bind
+                && victory_vulkan::stream::handles::pipeline_raw(*pipeline) == 0
+            {
+                super::unbound::note("pass_open", draw, shaders, false);
+            }
+            with.push(made.unwrap_or_else(|| bind.clone()));
             // And the descriptor sets that bind belongs with: a pipeline
             // without them is `-08600`.
             if let Some(sets) = super::vulkan::sets_command() {

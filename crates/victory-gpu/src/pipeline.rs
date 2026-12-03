@@ -1160,6 +1160,9 @@ pub(crate) mod draw_state;
 mod counters;
 #[cfg(not(windows))]
 pub(crate) mod inject;
+/// Why a bind became a bind of no pipeline.
+#[cfg(not(windows))]
+pub(crate) mod unbound;
 #[cfg(not(windows))]
 mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.

@@ -1511,8 +1511,20 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 victory_vulkan::stream::handles::graphics(),
             );
             crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
-            if let Some(mut list) = vulkan(this) {
-                list.stream_mut().push(none);
+            // A pipeline bound before this list's first `OMSetRenderTargets`
+            // is not refused, it is waiting for a pass to be built for
+            // (`vulkan::bind_command`): the list has no pass open, so no draw
+            // can run through an earlier pipeline, and submission puts the
+            // real bind in at the top of each pass (`inject::passes`). A null
+            // bind pushed here only made the recorder warn on every bind
+            // (thousands a run, one pipeline). A pipeline that is refused
+            // for another reason still unbinds, and is named.
+            let waiting = !skipped && !shaders.is_empty() && draw.formats.is_none();
+            if !waiting {
+                crate::pipeline::unbound::note("set_pipeline", &draw, &shaders, skipped);
+                if let Some(mut list) = vulkan(this) {
+                    list.stream_mut().push(none);
+                }
             }
         }
         state::saw_pipeline();
