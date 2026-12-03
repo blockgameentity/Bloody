@@ -822,11 +822,22 @@ fn host() -> Box<dyn Source> {
 pub const DEFAULT_PAD: &str =
     "2.8:A,4:A,5.2:A,6.4:A,7.6:A,8.8:A,10:A,11.2:A,12.4:A,13.6:A,14.8:A";
 
+/// [`DEFAULT_PAD`] plus LEGAL NOTICES (arrives at ~12 s) and the Terms &
+/// Policies screen after it, to the loading art. Legal Notices holds a
+/// countdown: a page change locks the other page and Next for ~7 s and
+/// input is ignored meanwhile, so the walk is DOWN (page 2, lock starts),
+/// wait it out, DOWN (onto Next), A. The 17.2 s DOWN covers an arrival after
+/// 16 s (the lock ignores it otherwise). Terms: A ticks Privacy, DOWN, A
+/// ticks Service, DOWN, A is Confirm. `VICTORY_PAD=legal`.
+pub const LEGAL_PAD: &str = "2.8:A,4:A,5.2:A,6.4:A,7.6:A,8.8:A,10:A,11.2:A,12.4:A,13.6:A,14.8:A,\
+     16:DOWN,17.2:DOWN,26:DOWN,27.4:A,32:A,33.2:DOWN,34.4:A,35.6:DOWN,36.8:A,38:A";
+
 /// The script `VICTORY_PAD` (`value`) asks for: unset is [`DEFAULT_PAD`];
-/// empty, `0`, `off` or `none` is no pad at all.
+/// `legal` is [`LEGAL_PAD`]; empty, `0`, `off` or `none` is no pad at all.
 fn pad_script(value: Option<&str>) -> Option<String> {
     match value.map(str::trim) {
         None => Some(DEFAULT_PAD.to_owned()),
+        Some("legal") => Some(LEGAL_PAD.to_owned()),
         Some("" | "0" | "off" | "none") => None,
         Some(script) => Some(script.to_owned()),
     }
@@ -1936,6 +1947,7 @@ mod tests {
     fn the_pad_script_defaults_and_turns_off() {
         assert_eq!(pad_script(None).as_deref(), Some(DEFAULT_PAD));
         assert_eq!(pad_script(Some("4.5:A")).as_deref(), Some("4.5:A"));
+        assert_eq!(pad_script(Some("legal")).as_deref(), Some(LEGAL_PAD));
         for off in ["", "0", "off", " none "] {
             assert_eq!(pad_script(Some(off)), None, "{off:?}");
         }
