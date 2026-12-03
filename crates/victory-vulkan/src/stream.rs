@@ -645,7 +645,10 @@ impl Stream {
             })
         };
         let mut draws_in_pass: usize = 0;
-        for command in &self.commands {
+        for (command_index, command) in self.commands.iter().enumerate() {
+            if !crate::bisect::enabled(command, command_index) {
+                continue;
+            }
             let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
             if opens {
                 draws_in_pass = 0;

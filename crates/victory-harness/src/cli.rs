@@ -132,6 +132,10 @@ pub struct Options {
     pub frame_dump: bool,
     /// Run the automated 4-stage blank-screen bisect ladder (`--bisect-blank`).
     pub bisect_blank: bool,
+    /// Find the first bad commit after this known-good revision.
+    pub bisect: Option<String>,
+    /// Isolate the GPU commands whose removal clears a failing run.
+    pub bisect_gpu: bool,
     /// Stop cleanly as soon as the title presents frame N (`--until-frame N`).
     pub until_frame: Option<u64>,
     /// Cap draws per render pass (`--draw-limit N`, child `VICTORY_DRAW_LIMIT=N`).
@@ -198,6 +202,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         stacks_at: Vec::new(),
         frame_dump: false,
         bisect_blank: false,
+        bisect: None,
+        bisect_gpu: false,
         until_frame: None,
         draw_limit: None,
         dump_passes: false,
@@ -276,6 +282,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
             "--bisect-blank" => options.bisect_blank = true,
+            "--bisect" => options.bisect = Some(value("--bisect")?),
+            "--bisect-gpu" => options.bisect_gpu = true,
             "--until-frame" => {
                 let n = value("--until-frame")?;
                 options.until_frame = Some(n.trim().parse().map_err(|_| {
@@ -324,6 +332,15 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             other => anyhow::bail!("unknown argument {other}: see --help"),
         }
     }
+    let modes = usize::from(options.bisect_blank)
+        + usize::from(options.bisect.is_some())
+        + usize::from(options.bisect_gpu);
+    if modes > 1 {
+        anyhow::bail!("--bisect, --bisect-gpu and --bisect-blank are separate modes");
+    }
+    if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
+        anyhow::bail!("bisection runs one command at a time, not --repeat or --trials");
+    }
     if options.command.is_empty() {
         anyhow::bail!("no command: pass `-- COMMAND [ARGS...]`");
     }
@@ -357,6 +374,26 @@ mod tests {
             Some(0x140000100)
         );
         assert_eq!(WatchSpec::Rva(0x100).resolve(None), None);
+    }
+
+    #[test]
+    fn bisect_modes_parse_and_cannot_be_combined() {
+        let args = |mode: &str| {
+            vec![
+                std::ffi::OsString::from(if mode == "--bisect" { "HEAD~1" } else { mode }),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("true"),
+            ]
+        };
+        assert_eq!(parse([std::ffi::OsString::from("--bisect"), std::ffi::OsString::from("HEAD~1"), std::ffi::OsString::from("--"), std::ffi::OsString::from("true")].into_iter()).unwrap().bisect.as_deref(), Some("HEAD~1"));
+        assert!(parse(args("--bisect-gpu").into_iter()).unwrap().bisect_gpu);
+        let combined = vec![
+            std::ffi::OsString::from("--bisect-gpu"),
+            std::ffi::OsString::from("--bisect-blank"),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("true"),
+        ];
+        assert!(parse(combined.into_iter()).is_err());
     }
 
     #[test]

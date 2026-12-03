@@ -102,6 +102,25 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
                 .map_or_else(|| "no capture".to_owned(), |p| p.blank().to_string()),
         },
         Moved {
+            what: "first stuck submission",
+            before: field(&text, "stuck_submission").unwrap_or_else(|| "none".to_owned()),
+            after: report.stuck_submission().unwrap_or_else(|| "none".to_owned()),
+        },
+        Moved {
+            what: "kernel Xid",
+            before: field(&text, "kernel_xid").unwrap_or_else(|| "none".to_owned()),
+            after: crate::report::kernel_xid().unwrap_or_else(|| "none".to_owned()),
+        },
+        Moved {
+            what: "picture non-bg",
+            before: number(&text, "\\\"non_common_pixels\\\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report.picture.as_ref().map_or_else(
+                || "no capture".to_owned(),
+                |p| p.stats.non_common_pixels.to_string(),
+            ),
+        },
+        Moved {
             what: "picture colours",
             before: number(&text, "\"colours\":")
                 .map_or_else(|| "?".to_owned(), |n| n.to_string()),

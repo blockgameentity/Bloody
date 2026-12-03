@@ -110,6 +110,7 @@ pub struct Report {
     pub overrides: Vec<String>,
     /// One-frame pass/draw table from `--frame-dump`, when requested.
     pub frame_dump: Vec<String>,
+    pub revision: crate::revision::Revision,
 }
 
 impl Report {
@@ -145,6 +146,7 @@ impl Report {
             capture: (None, 0, 0),
             overrides: Vec::new(),
             frame_dump: Vec::new(),
+            revision: crate::revision::Revision::default(),
         }
     }
 
@@ -180,6 +182,12 @@ impl Report {
     pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
         let mut lines = vec![
             crate::env_banner::line(&self.overrides),
+            format!(
+                "revision      {}{}",
+                self.revision.commit.as_deref().unwrap_or("unknown"),
+                if self.revision.dirty { " (dirty)" } else { "" },
+            ),
+            format!("kernel Xid    {}", kernel_xid().as_deref().unwrap_or("none")),
             format!("ran           {:.3}s", self.ran.as_secs_f64()),
             match (self.status, self.signal) {
                 (Some(status), _) => format!("exit          {status}"),
@@ -358,11 +366,15 @@ impl Report {
             }
         }
         let probes = crate::report_extra::probe_lines(self);
+        let mut lines = lines.to_vec();
         let fault = lines
             .iter()
             .find_map(|l| l.strip_prefix("fault at      "))
             .map(strip_ansi)
             .or_else(|| self.fault_site());
+        if let Some(submission) = self.stuck_submission() {
+            lines.push(format!("stuck         {submission}"));
+        }
         let gpu_json = self
             .gpu
             .as_ref()
@@ -371,7 +383,7 @@ impl Report {
         format!(
             "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"probes\":{},\"disasm\":{},\"calls_tail\":{},\"stall_kind\":{},\"stall_stacks\":{},\
              \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
-             \"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
+             \"revision\":{{\"commit\":{},\"dirty\":{}}},\"kernel_xid\":{},\"stuck_submission\":{},\"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
              \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3},{}}}",
             json_quoted(self.stop_reason()),
             json_quoted(self.stopped.unwrap_or("")),
@@ -390,8 +402,12 @@ impl Report {
                 .time_to_fault_ms
                 .map(|m| m.to_string())
                 .unwrap_or_else(|| "null".to_owned()),
+            self.revision.commit.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+            self.revision.dirty,
+            kernel_xid().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+            self.stuck_submission().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
             gpu_json,
-            json_list(lines),
+            json_list(&lines),
             self.ran.as_secs_f64(),
             self.status
                 .map(|s| s.code().unwrap_or(-1).to_string())
@@ -460,6 +476,19 @@ impl Report {
             note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n)),
             crate::vram_proc::ProcessVram::json(self.vram.as_ref()),
         )
+    }
+
+    /// The first non-empty submission named by a timeline wait.
+    pub fn stuck_submission(&self) -> Option<String> {
+        self.tail.iter().find_map(|raw| {
+            let line = strip_ansi(raw);
+            if !line.contains("still waiting for a timeline value") {
+                return None;
+            }
+            let (_, submission) = line.split_once("submission=")?;
+            let submission = submission.trim().trim_matches('"');
+            (!submission.is_empty()).then(|| submission.to_owned())
+        })
     }
 
     /// The gates `--assert-picture`, `--fail-on-vuid` and `--min-frames` put
@@ -756,7 +785,24 @@ pub fn write_report(
     Ok(())
 }
 
+/// The most recent NVIDIA Xid line, when this user may read the kernel log.
+pub fn kernel_xid() -> Option<String> {
+    let output = std::process::Command::new("journalctl")
+        .args(["-k", "-n", "20", "--no-pager"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .find(|line| line.contains("NVRM: Xid"))
+        .map(str::to_owned)
+}
+
 pub fn strip_ansi(text: &str) -> String {
+
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

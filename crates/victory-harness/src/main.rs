@@ -9,11 +9,14 @@ use anyhow::{Context, Result};
 use victory_core::scenario;
 
 mod bisect_blank;
+mod gpu_bisect;
+mod revision_bisect;
 mod budget;
 mod cli;
 mod collector;
 mod env_banner;
 mod gpu_lines;
+mod revision;
 mod procfs;
 mod repeat;
 mod report;
@@ -168,6 +171,18 @@ fn run() -> Result<()> {
         println!("{line}");
     }
 
+    if let Some(good) = options.bisect.as_deref() {
+        let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+        let res = revision_bisect::run(&options, &budget, good);
+        drop(place);
+        return res;
+    }
+    if options.bisect_gpu {
+        let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+        let res = gpu_bisect::run(&options, &budget);
+        drop(place);
+        return res;
+    }
     if options.bisect_blank {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
         let res = bisect_blank::run(&options, &budget);
@@ -210,7 +225,8 @@ fn run() -> Result<()> {
         gated &= line.contains("PASSED");
         println!("{line}");
     }
-    if let Some(before) = options.diff.as_deref() {
+    let before = options.diff.as_deref().or(options.baseline.as_deref().and_then(|path| path.to_str()));
+    if let Some(before) = before {
         for line in report_diff::against(std::path::Path::new(before), &report) {
             println!("{line}");
         }

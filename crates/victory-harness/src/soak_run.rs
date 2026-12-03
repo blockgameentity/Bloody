@@ -443,6 +443,7 @@ pub fn soak_with_env(
         capture,
         overrides: crate::env_banner::collect(options),
         frame_dump,
+        revision: crate::revision::current(),
     })
 }
 

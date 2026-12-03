@@ -19,6 +19,7 @@
 pub mod allocator;
 pub mod buffer;
 pub mod cache;
+pub mod bisect;
 pub mod command;
 pub mod descriptor;
 pub mod device;
