@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -207,7 +207,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
+                            if (!all && !wanted.contains(&hash)) || !done.lock().insert(hash.clone()) {
                                 continue;
                             }
                             // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
@@ -315,13 +315,13 @@ pub fn run(
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }
-                        lock(&total).merge(t);
+                        total.lock().merge(t);
                     });
                 }
             });
         }
     }
-    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let t = total.into_inner();
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -371,7 +371,7 @@ pub fn run(
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
     if !pairs.is_empty() {
-        let kept = lock(&kept);
+        let kept = kept.lock();
         let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
         for (v, p) in &pairs {
             // A pipeline is made from two modules and a device; what this can
@@ -445,7 +445,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             let Some(bytes) = job.bytes() else { continue };
                             note_headers(job, &bytes, &headers);
                             let hash = victory_core::hash::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
+                            if !seen.lock().insert(hash) {
                                 continue;
                             }
                             let res = if cfg!(windows) {
@@ -461,7 +461,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     }
                                 }
                                 Err(why) => {
-                                    let mut failed = lock(&failed);
+                                    let mut failed = failed.lock();
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
@@ -469,7 +469,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     });
                 }
             });
-            let headers = headers.into_inner().unwrap_or_else(|e| e.into_inner());
+            let headers = headers.into_inner();
             if let (false, Some(name), Some(stamp)) = (
                 headers.is_empty(),
                 entry.path().file_name(),
@@ -482,7 +482,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     println!("{indexed} native programs indexed by header in {}", index_dir.display());
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let failed = failed.into_inner();
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),
@@ -509,7 +509,7 @@ fn note_headers(
     };
     let found = headers(bytes);
     if !found.is_empty() {
-        lock(into).extend(found.into_iter().map(|h| (h, place)));
+        into.lock().extend(found.into_iter().map(|h| (h, place)));
     }
 }
 
@@ -572,7 +572,7 @@ fn translate(
             let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
-    if !lock(seen).insert(code) {
+    if !seen.lock().insert(code) {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
@@ -743,7 +743,7 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &Tr
     }
     line.push_str(&format!("\th_words={words}"));
     line.push('\n');
-    let _ = lock(out).write_all(line.as_bytes());
+    let _ = out.lock().write_all(line.as_bytes());
 }
 
 /// Validates an emitted shader if asked to.
@@ -757,7 +757,7 @@ fn check(
     if let Some(keep) = &checks.keep {
         let name = label();
         if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
-            lock(keep).push((name, shader.clone(), source.to_vec()));
+            keep.lock().push((name, shader.clone(), source.to_vec()));
         }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
@@ -990,10 +990,6 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             }
         }
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

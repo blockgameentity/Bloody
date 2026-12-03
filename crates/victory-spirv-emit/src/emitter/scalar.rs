@@ -86,9 +86,7 @@ impl<'a> Emitter<'a> {
                 // The high dword of the unsigned product: `OpUMulExtended`
                 // gives both halves as a struct.
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let wide = b.umul_extended(self.types.u32_pair, a, c);
-                let high = b.composite_extract(self.types.u32_, wide, 1);
-                b.bitcast(i32_, high)
+                self.mul_hi_u32(b, a, c)
             }
             "s_min_u32" | "s_min_i32" | "s_max_u32" | "s_max_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
