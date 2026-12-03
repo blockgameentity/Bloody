@@ -179,6 +179,7 @@ Already measured on this tree — don't repeat these:
 | `VICTORY_SKIP_PIPELINES` (before `e30131a`) | did not skip on Linux: topology/stride/queue re-binds restored the pipeline. Results with it from before that commit are void |
 | copyright body letters: who draws what | visible letters = vector meshes, pixel `971d2a2e56a8536e` (`VICTORY_FRAGMENT_TEST_ONLY` paints them); missing letters = exactly the glyphs in the 2048x2048 A8 cache, drawn through rect lists in pass #3 |
 | copyright body letters: ruled out | cache image stale (full re-upload every frame), depth/stencil (`DEPTH_TEST=off`), A8 sampled black (views forced to `(1,1,1,a)`), placed views aliasing the cache, SRV component mappings, rect-list right-angle corner chosen by geometry (2 of 3 runs went black; reverted) |
+| copyright body letters: cause (`a6da596`) | a pass re-inserted the list's *final* bind; the cached-glyph draws (pixel `e075e00d08c6acfb`, stride 20) ran under the composite's pipeline and drew nothing. Fixed by a snapshot at each pass open. `VICTORY_SKIP_DRAW=774,870,dN` drops draws by index/vertex count |
 | `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; painting draw reads a slice published hundreds of writes back |
 | `queue.rs::refresh_offsets` (current slice for dynamic offsets) | frame stops drawing → recorded offsets aren't stale; reverted |
 | `VICTORY_SKIP_PIPELINES=5983e7a1cb6cacb2` | validation-layer stall moves frame 170 → 380; that pixel shader's draws bound it |
