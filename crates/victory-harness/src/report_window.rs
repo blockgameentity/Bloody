@@ -78,11 +78,14 @@ impl WindowStats {
                 g("call_p99_ms"),
             ),
             format!(
-                "  swapchain   {} recreations (worst resize wait {:.2} ms), {} out of date, {} suboptimal",
+                "  swapchain   {} recreations (worst resize wait {:.2} ms), {} out of date, {} suboptimal, {} dropped (display did not release an image in time), {} mode switches ({} rebuilt the swapchain)",
                 g("recreations"),
                 g("resize_wait_max_ms"),
                 g("out_of_date"),
                 g("suboptimal"),
+                g("dropped"),
+                g("mode_switches"),
+                g("mode_recreations"),
             ),
         ]
     }

@@ -83,3 +83,5 @@ pub use instance::{
 };
 pub use device::{Device, create};
 pub use presenter::Presenter;
+/// A present mode, for callers that do not depend on `ash`.
+pub use ash::vk::PresentModeKHR as PresentMode;

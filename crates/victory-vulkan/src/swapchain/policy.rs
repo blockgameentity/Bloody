@@ -51,6 +51,7 @@ pub fn choose_format(available: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
 /// | unset, `fifo` | `FIFO` | v-sync, capped at the display's refresh |
 /// | `mailbox` | `MAILBOX` | no tearing, no cap, the newest image wins |
 /// | `immediate` | `IMMEDIATE` | uncapped and unsynced; may tear |
+/// | `latest` | `FIFO_LATEST_READY` | v-sync, the newest queued frame wins (else `FIFO`) |
 /// | `vsync-off`, `off` | `MAILBOX`, else `IMMEDIATE` | the usual meaning |
 ///
 /// A mode the surface does not offer falls back to the next best, and a mode
@@ -66,6 +67,9 @@ pub fn choose_present_mode(available: &[vk::PresentModeKHR]) -> vk::PresentModeK
             vk::PresentModeKHR::IMMEDIATE,
         ],
         Some("mailbox") => &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
+        // FIFO that drops a stale queued image for the newest (VK_KHR_present_mode_
+        // fifo_latest_ready); plain FIFO when the surface does not list it.
+        Some("latest") => &[vk::PresentModeKHR::FIFO_LATEST_READY, vk::PresentModeKHR::FIFO],
         Some("immediate") => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
         Some("vsync-off") | Some("off") => {
             &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
@@ -170,4 +174,28 @@ pub fn choose_blit_format(available: &[vk::SurfaceFormatKHR]) -> vk::SurfaceForm
         };
     }
     choose_format(available)
+}
+
+/// A present mode by the name `VICTORY_PRESENT` and `VICTORY_PRESENT_SWITCH` use.
+pub fn parse_mode(name: &str) -> Option<vk::PresentModeKHR> {
+    match name.trim() {
+        "fifo" | "vsync" | "on" => Some(vk::PresentModeKHR::FIFO),
+        "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
+        "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
+        "latest" => Some(vk::PresentModeKHR::FIFO_LATEST_READY),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn modes_are_named_the_way_the_switches_spell_them() {
+        assert_eq!(parse_mode("fifo"), Some(vk::PresentModeKHR::FIFO));
+        assert_eq!(parse_mode(" mailbox"), Some(vk::PresentModeKHR::MAILBOX));
+        assert_eq!(parse_mode("latest"), Some(vk::PresentModeKHR::FIFO_LATEST_READY));
+        assert_eq!(parse_mode("nope"), None);
+    }
 }

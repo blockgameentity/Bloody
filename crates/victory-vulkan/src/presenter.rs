@@ -21,10 +21,12 @@ use crate::swapchain::{Options, Status, Surface, Swapchain};
 
 mod blit;
 mod capture;
+mod retire;
 mod stream;
 pub mod stats;
 
 pub use blit::Source;
+pub use retire::Switch;
 
 /// A swapchain, the command buffers that draw into it, and the semaphores
 /// that order the frames.
@@ -55,6 +57,18 @@ pub struct Presenter {
     pub stats: stats::Stats,
     /// `VICTORY_WINDOW_CAPTURE`: a PNG of what the window was given.
     capture: Option<capture::Capture>,
+    /// swapchain_maintenance1 is on: presents carry fences ([`retire`]).
+    maintenance: bool,
+    /// One fence per swapchain image, signalled when its last present let go.
+    fences: Vec<vk::Fence>,
+    fence_busy: Vec<bool>,
+    /// The mode asked for ([`Presenter::set_present_mode`]), if any.
+    mode_wanted: Option<vk::PresentModeKHR>,
+    /// Signalled when an acquired image is really ours: the host waits on it, so
+    /// the queue never waits on the display ([`blit`]).
+    acquire_fence: vk::Fence,
+    /// An image acquired whose fence has not signalled yet, kept for the next frame.
+    pending_acquire: Option<(usize, Status)>,
     /// The surface, when this presenter made it (a window's): destroyed
     /// after the swapchain and before the device, which is the order its
     /// declaration gives. A struct drops its fields top to bottom, so the
@@ -128,9 +142,10 @@ impl Presenter {
                 height,
             },
             None,
-            Options { blit },
+            options(&device, blit, None),
         )?;
         let pool = create_pool(&device)?;
+        let maintenance = options(&device, blit, None).maintenance;
         let mut presenter = Presenter {
             device,
             surface_loader,
@@ -147,6 +162,12 @@ impl Presenter {
             blit,
             stats: stats::Stats::new(),
             capture: if blit { capture::Capture::from_env() } else { None },
+            maintenance,
+            fences: Vec::new(),
+            fence_busy: Vec::new(),
+            mode_wanted: None,
+            acquire_fence: vk::Fence::null(),
+            pending_acquire: None,
             owned,
         };
         presenter.stats.mode = format!("{:?}", presenter.swapchain.present_mode());
@@ -154,7 +175,12 @@ impl Presenter {
         tracing::info!(
             width,
             height,
-            images = presenter.buffers.len(),
+            images = presenter.swapchain.images().len(),
+            mode = ?presenter.swapchain.present_mode(),
+            compatible = ?presenter.swapchain.compatible_modes(),
+            present_fences = presenter.maintenance,
+            present_ids = presenter.swapchain.has_ids(),
+            present_waits = presenter.swapchain.can_wait(),
             "Vulkan swapchain ready"
         );
         Ok(presenter)
@@ -196,15 +222,12 @@ impl Presenter {
                 height,
             },
             Some(old),
-            Options { blit: self.blit },
+            self.swapchain_options(),
         )?;
         // The old swapchain is destroyed by the assignment below, and a present
-        // of one of its images may still be queued: wait for the queue (not the
-        // device: the title's other threads are not ours to stop). Present
-        // fences retire this wait (docs/vulkan-1.4.md step 4).
-        let waited = std::time::Instant::now();
-        self.wait_queue()?;
-        self.stats.resize_wait(waited.elapsed());
+        // of one of its images may still be queued: wait for those presents (and
+        // the last submission), not for the whole queue.
+        self.retire_old()?;
         self.swapchain = next;
         self.stats.mode = format!("{:?}", self.swapchain.present_mode());
         self.size = (width, height);
@@ -379,7 +402,7 @@ impl Presenter {
     /// count, discarding any earlier ones.
     fn sync(&mut self) -> Result<(), String> {
         self.release();
-        let device = self.device.device();
+        let device = self.device.device().clone();
         let count = self.swapchain.images().len().max(1) as u32;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
@@ -403,11 +426,23 @@ impl Presenter {
         // SAFETY: as above.
         self.in_flight = unsafe { device.create_fence(&fence, None) }
             .map_err(|e| format!("vkCreateFence: {e}"))?;
+        self.make_present_fences(count as usize)?;
+        let plain = vk::FenceCreateInfo::default();
+        // SAFETY: as above.
+        self.acquire_fence = unsafe { device.create_fence(&plain, None) }
+            .map_err(|e| format!("vkCreateFence (acquire): {e}"))?;
+        self.pending_acquire = None;
         Ok(())
     }
 
     /// Frees everything [`sync`](Self::sync) allocated. Safe to call twice.
     fn release(&mut self) {
+        self.destroy_present_fences();
+        if self.acquire_fence != vk::Fence::null() {
+            // SAFETY: nothing waits on it (the callers waited for the frame).
+            unsafe { self.device.device().destroy_fence(self.acquire_fence, None) };
+            self.acquire_fence = vk::Fence::null();
+        }
         let device = self.device.device();
         self.buffers.clear();
         if self.acquired != vk::Semaphore::null() {
@@ -474,4 +509,17 @@ fn subresource_range() -> vk::ImageSubresourceRange {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
         .layer_count(1)
+}
+
+/// The swapchain settings for a presenter on `device`: a window's frames are
+/// blitted (`blit`), and present fences and per-present modes come with the
+/// device's swapchain_maintenance1.
+fn options(device: &Device, blit: bool, mode: Option<vk::PresentModeKHR>) -> Options {
+    Options {
+        blit,
+        maintenance: blit && device.extensions.extras.swapchain_maintenance1,
+        present_ids: false,
+        present_waits: false,
+        mode,
+    }
 }

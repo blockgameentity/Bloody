@@ -57,6 +57,13 @@ pub struct Swapchain {
     format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
     mode: vk::PresentModeKHR,
+    /// The modes [`Swapchain::present_with`] may switch to without a new
+    /// swapchain (swapchain_maintenance1), `mode` included; empty without it.
+    compatible: Vec<vk::PresentModeKHR>,
+    /// Whether presents carry ids (`PRESENT_ID_2`).
+    ids: bool,
+    /// `vkWaitForPresent2KHR`, when the swapchain was made for it.
+    wait2: Option<ash::khr::present_wait2::Device>,
 }
 
 /// What a caller wants of a swapchain beyond the defaults.
@@ -66,6 +73,15 @@ pub struct Options {
     /// destination: the title's frames are already display-encoded, and a
     /// blit into an `_SRGB` image would encode them twice.
     pub blit: bool,
+    /// The device has `VK_EXT_swapchain_maintenance1`: record the modes the
+    /// swapchain can switch between, so a present may name one.
+    pub maintenance: bool,
+    /// Ids on presents (`VK_KHR_present_id2`), when the surface supports it.
+    pub present_ids: bool,
+    /// Waits on those ids (`VK_KHR_present_wait2`), when the surface supports it.
+    pub present_waits: bool,
+    /// A present mode to prefer over `VICTORY_PRESENT`'s, if the surface has it.
+    pub mode: Option<vk::PresentModeKHR>,
 }
 
 impl Swapchain {
@@ -123,7 +139,10 @@ impl Swapchain {
         let modes =
             unsafe { surface_loader.get_physical_device_surface_present_modes(physical, surface) }
                 .map_err(|e| format!("surface present modes: {e}"))?;
-        let present_mode = choose_present_mode(&modes);
+        let present_mode = options
+            .mode
+            .filter(|m| modes.contains(m))
+            .unwrap_or_else(|| choose_present_mode(&modes));
 
         // SAFETY: as above.
         let caps =
@@ -153,7 +172,35 @@ impl Swapchain {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
         }
-        let create = vk::SwapchainCreateInfoKHR::default()
+        let support = if options.present_ids || options.present_waits {
+            super::maintenance::surface_support(instance, physical, surface)
+        } else {
+            super::maintenance::SurfaceSupport::default()
+        };
+        let ids = options.present_ids && support.present_id2;
+        let waits = ids && options.present_waits && support.present_wait2;
+        let mut flags = vk::SwapchainCreateFlagsKHR::empty();
+        if ids {
+            flags |= vk::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+        }
+        if waits {
+            flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+        }
+        let compatible = if options.maintenance && std::env::var_os("VICTORY_PRESENT_INPLACE").is_some_and(|v| v == "1") {
+            super::maintenance::compatible_modes(instance, physical, surface, present_mode)
+        } else {
+            Vec::new()
+        };
+        let images = if compatible.len() > 1 {
+            let most = super::maintenance::min_images_for(instance, physical, surface, &compatible);
+            image_count(caps.min_image_count.max(most), caps.max_image_count)
+        } else {
+            images
+        };
+        let modes_info =
+            vk::SwapchainPresentModesCreateInfoKHR::default().present_modes(&compatible);
+        let mut create = vk::SwapchainCreateInfoKHR::default()
+            .flags(flags)
             .surface(surface)
             .min_image_count(images)
             .image_format(format.format)
@@ -167,6 +214,9 @@ impl Swapchain {
             .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old.unwrap_or(vk::SwapchainKHR::null()));
+        if compatible.len() > 1 {
+            create.p_next = std::ptr::from_ref(&modes_info).cast();
+        }
 
         let loader = ash::khr::swapchain::Device::load(instance, device);
         // SAFETY: every handle in `create` is valid for `device`.
@@ -195,7 +245,42 @@ impl Swapchain {
             format,
             extent,
             mode: present_mode,
+            compatible,
+            ids,
+            wait2: waits.then(|| ash::khr::present_wait2::Device::load(instance, device)),
         })
+    }
+
+    /// The modes a present may name without a new swapchain: more than one only
+    /// with swapchain_maintenance1 and a surface that allows it.
+    pub fn compatible_modes(&self) -> &[vk::PresentModeKHR] {
+        &self.compatible
+    }
+
+    /// Whether presents carry ids.
+    pub fn has_ids(&self) -> bool {
+        self.ids
+    }
+
+    /// Whether [`wait_present`](Self::wait_present) works.
+    pub fn can_wait(&self) -> bool {
+        self.wait2.is_some()
+    }
+
+    /// Waits until present `id` is on the screen, or `timeout_ns` passes.
+    /// `Ok(true)` when it is, `Ok(false)` on timeout.
+    pub fn wait_present(&self, id: u64, timeout_ns: u64) -> Result<bool, String> {
+        let Some(wait) = &self.wait2 else {
+            return Err("this swapchain was not made for present waits".to_owned());
+        };
+        let info = vk::PresentWait2InfoKHR::default().present_id(id).timeout(timeout_ns);
+        // SAFETY: the swapchain is ours and was made with PRESENT_WAIT_2.
+        match unsafe { (wait.fp().wait_for_present2_khr)(self.device.handle(), self.handle, &info) } {
+            vk::Result::SUCCESS => Ok(true),
+            vk::Result::TIMEOUT => Ok(false),
+            vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR => Ok(true),
+            other => Err(format!("vkWaitForPresent2KHR: {other}")),
+        }
     }
 
     /// The present mode the swapchain was created with.
@@ -251,6 +336,25 @@ impl Swapchain {
         }
     }
 
+    /// [`Swapchain::acquire`] that gives up after `timeout_ns` (`Status::NotReady`):
+    /// a compositor that stopped releasing images (a blanked screen, a window
+    /// nobody asks frames for) would otherwise hold the caller for good.
+    pub fn acquire_within(
+        &self,
+        signal: vk::Semaphore,
+        fence: vk::Fence,
+        timeout_ns: u64,
+    ) -> Result<(u32, Status), String> {
+        // SAFETY: as `acquire`.
+        match unsafe { self.loader.acquire_next_image(self.handle, timeout_ns, signal, fence) } {
+            Ok((index, false)) => Ok((index, Status::Ok)),
+            Ok((index, true)) => Ok((index, Status::Suboptimal)),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok((0, Status::OutOfDate)),
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok((0, Status::NotReady)),
+            Err(e) => Err(format!("vkAcquireNextImageKHR: {e}")),
+        }
+    }
+
     /// Presents `index` on `queue`, classifying the results that are not
     /// failures.
     pub fn present(
@@ -259,13 +363,45 @@ impl Swapchain {
         index: u32,
         wait: vk::Semaphore,
     ) -> Result<Status, String> {
+        self.present_with(queue, index, wait, super::maintenance::PresentExtras::default())
+    }
+
+    /// [`Swapchain::present`] with a fence, a mode and an id.
+    pub fn present_with(
+        &self,
+        queue: vk::Queue,
+        index: u32,
+        wait: vk::Semaphore,
+        extras: super::maintenance::PresentExtras,
+    ) -> Result<Status, String> {
         let swapchains = [self.handle];
         let indices = [index];
         let waits = [wait];
-        let present = vk::PresentInfoKHR::default()
+        let fences = [extras.fence.unwrap_or_default()];
+        let modes = [extras.mode.unwrap_or_default()];
+        let ids = [extras.id.unwrap_or_default()];
+        let mut fence_info = vk::SwapchainPresentFenceInfoKHR::default().fences(&fences);
+        let mut mode_info = vk::SwapchainPresentModeInfoKHR::default().present_modes(&modes);
+        let mut id_info = vk::PresentId2KHR::default().present_ids(&ids);
+        let mut present = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&indices)
             .wait_semaphores(&waits);
+        // `p_next` by hand, as everywhere here: the fork's `ash` has no `push_next`.
+        let mut next: *const std::ffi::c_void = std::ptr::null();
+        if extras.fence.is_some() {
+            fence_info.p_next = next;
+            next = std::ptr::from_ref(&fence_info).cast();
+        }
+        if extras.mode.is_some() {
+            mode_info.p_next = next;
+            next = std::ptr::from_ref(&mode_info).cast();
+        }
+        if extras.id.is_some() {
+            id_info.p_next = next;
+            next = std::ptr::from_ref(&id_info).cast();
+        }
+        present.p_next = next;
         // SAFETY: the queue, swapchain and semaphore are the caller's valid
         // handles, and the image index came from this swapchain.
         match unsafe { self.loader.queue_present(queue, &present) } {

@@ -102,22 +102,18 @@ impl Presenter {
             .map_err(|e| format!("vkWaitForFences: {e}"))?;
 
         let waiting = Instant::now();
-        let mut acquired = None;
-        for _ in 0..3 {
-            let (index, status) = self.swapchain.acquire(self.acquired, vk::Fence::null())?;
-            if status == Status::OutOfDate {
-                self.stats.out_of_date += 1;
-                let (width, height) = self.size;
-                self.rebuild(width, height)?;
-                continue;
-            }
-            acquired = Some((index as usize, status));
-            break;
-        }
+        let acquired = self.acquire_for_blit(&device)?;
         let blocked = waiting.elapsed();
         let Some((index, acquire_status)) = acquired else {
-            return Err("the swapchain stayed out of date through three rebuilds".to_owned());
+            // The display held every image past the deadline: this frame is
+            // not shown, the title goes on (and so does the queue).
+            self.stats.dropped += 1;
+            self.stats.publish(self.size);
+            return Ok(Status::NotReady);
         };
+        // The semaphore this image's present waits on is free again only when that
+        // present has released it.
+        self.settle_present_fence(index)?;
         let Some(&buffer) = self.buffers.get(index) else {
             return Err(format!("no command buffer for image {index}"));
         };
@@ -136,14 +132,21 @@ impl Presenter {
         submit2::submit(
             &self.device,
             &[buffer],
-            &[Sem::binary(self.acquired)],
+            &[],
             &[Sem::binary(self.rendered[index])],
             self.in_flight,
         )?;
-        let present = self
-            .swapchain
-            .present(self.device.queue(), index as u32, self.rendered[index]);
+        let extras = self.present_extras(index);
+        let present = self.swapchain.present_with(
+            self.device.queue(),
+            index as u32,
+            self.rendered[index],
+            extras,
+        );
         drop(queue);
+        if present.is_ok() {
+            self.present_queued(index);
+        }
         let mut status = present?;
         if status == Status::Ok && acquire_status == Status::Suboptimal {
             status = Status::Suboptimal;
@@ -157,6 +160,52 @@ impl Presenter {
         self.stats.frame(began, blocked);
         self.stats.publish(self.size);
         Ok(status)
+    }
+
+    /// How long the host waits for the display to give an image back before the
+    /// frame is dropped. Long against a 60 Hz refresh, short against a stall.
+    const ACQUIRE_TIMEOUT: u64 = 250_000_000;
+
+    /// The next image, owned by the host before this returns: acquired with a
+    /// fence that is waited on here, so the frame's submission needs no wait on
+    /// the display and a display that stops answering cannot freeze the queue.
+    /// `None` when none came in time (the image, if one was handed out, is kept
+    /// for the next call).
+    fn acquire_for_blit(
+        &mut self,
+        device: &ash::Device,
+    ) -> Result<Option<(usize, Status)>, String> {
+        for _ in 0..3 {
+            if self.pending_acquire.is_none() {
+                // SAFETY: ours, and not in use (it was waited and reset below).
+                unsafe { device.reset_fences(&[self.acquire_fence]) }
+                    .map_err(|e| format!("vkResetFences (acquire): {e}"))?;
+                let (index, status) = self.swapchain.acquire_within(
+                    vk::Semaphore::null(),
+                    self.acquire_fence,
+                    Self::ACQUIRE_TIMEOUT,
+                )?;
+                match status {
+                    Status::OutOfDate => {
+                        self.stats.out_of_date += 1;
+                        let (width, height) = self.size;
+                        self.rebuild(width, height)?;
+                        continue;
+                    }
+                    Status::NotReady => return Ok(None),
+                    _ => self.pending_acquire = Some((index as usize, status)),
+                }
+            }
+            // SAFETY: the fence is ours and was given to the acquire.
+            match unsafe {
+                device.wait_for_fences(&[self.acquire_fence], true, Self::ACQUIRE_TIMEOUT)
+            } {
+                Ok(()) => return Ok(self.pending_acquire.take()),
+                Err(vk::Result::TIMEOUT) => return Ok(None),
+                Err(e) => return Err(format!("vkWaitForFences (acquire): {e}")),
+            }
+        }
+        Err("the swapchain stayed out of date through three rebuilds".to_owned())
     }
 
     /// Records the copy of `source` into swapchain image `index`.

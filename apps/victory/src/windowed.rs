@@ -27,11 +27,20 @@ pub struct WindowSink {
     /// Consecutive failures: a presenter that keeps failing is dropped and the
     /// run goes on without a picture rather than logging every frame.
     failures: std::sync::atomic::AtomicU32,
+    /// `VICTORY_PRESENT_SWITCH=<s>:<mode>,...`: present modes to switch to, from
+    /// the first presented frame (the hand a soak has).
+    switches: Mutex<Vec<(std::time::Duration, victory_vulkan::PresentMode)>>,
+    first: Mutex<Option<std::time::Instant>>,
 }
 
 impl WindowSink {
     pub fn new() -> WindowSink {
-        WindowSink { presenter: Mutex::new(None), failures: 0.into() }
+        WindowSink {
+            presenter: Mutex::new(None),
+            failures: 0.into(),
+            switches: Mutex::new(switch_script()),
+            first: Mutex::new(None),
+        }
     }
 
     fn open(device: &Arc<Device>) -> Result<Presenter, String> {
@@ -71,6 +80,18 @@ impl Sink for WindowSink {
         let Some(presenter) = slot.as_mut() else {
             return;
         };
+        let began = *self.first.lock().get_or_insert_with(std::time::Instant::now);
+        {
+            let mut script = self.switches.lock();
+            while script.first().is_some_and(|(at, _)| began.elapsed() >= *at) {
+                let (_, mode) = script.remove(0);
+                let took = std::time::Instant::now();
+                match presenter.set_present_mode(mode) {
+                    Ok(how) => tracing::info!(?mode, ?how, took_ms = took.elapsed().as_secs_f64() * 1000.0, "present mode switched (VICTORY_PRESENT_SWITCH)"),
+                    Err(why) => tracing::warn!(?mode, %why, "present mode not switched"),
+                }
+            }
+        }
         match presenter.present_image(source, title::shared().size()) {
             Ok(_) => self.failures.store(0, Relaxed),
             Err(why) => {
@@ -157,4 +178,21 @@ pub fn host(main: Main) -> Hosted {
             }
         },
     }
+}
+
+/// `VICTORY_PRESENT_SWITCH`: `<seconds>:<fifo|mailbox|immediate|latest>,...`.
+fn switch_script() -> Vec<(std::time::Duration, victory_vulkan::PresentMode)> {
+    let Ok(text) = std::env::var("VICTORY_PRESENT_SWITCH") else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = text
+        .split(',')
+        .filter_map(|entry| {
+            let (at, mode) = entry.trim().split_once(':')?;
+            let at = std::time::Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?;
+            Some((at, victory_vulkan::swapchain::parse_mode(mode)?))
+        })
+        .collect();
+    out.sort_by_key(|(at, _)| *at);
+    out
 }

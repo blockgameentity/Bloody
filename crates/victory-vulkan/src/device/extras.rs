@@ -11,6 +11,11 @@ use std::ffi::{CStr, c_void};
 
 use ash::vk;
 
+/// `VK_KHR_present_id2` and `VK_KHR_present_wait2`: written out because the
+/// pinned `ash` has constants for neither.
+pub const PRESENT_ID2_NAME: &CStr = c"VK_KHR_present_id2";
+pub const PRESENT_WAIT2_NAME: &CStr = c"VK_KHR_present_wait2";
+
 /// What came back, on [`super::Extensions`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
@@ -28,6 +33,15 @@ pub struct Extras {
     pub address_binding_report: bool,
     /// `VK_EXT_swapchain_maintenance1`: present fences, per-present modes.
     pub swapchain_maintenance1: bool,
+    /// `VK_KHR_present_id2`: an id on every present of a swapchain made with
+    /// `PRESENT_ID_2`.
+    pub present_id2: bool,
+    /// `VK_KHR_present_wait2`: wait until present `id` is on the screen
+    /// (needs [`present_id2`](Self::present_id2)).
+    pub present_wait2: bool,
+    /// `VK_KHR_present_mode_fifo_latest_ready`: FIFO that replaces a stale
+    /// queued image with the newest.
+    pub fifo_latest_ready: bool,
     /// `robustness2`'s `robustImageAccess2`: an out-of-range texel reads 0.
     pub robust_image_access2: bool,
 }
@@ -38,7 +52,8 @@ impl Extras {
         let f = |on: bool| if on { "yes" } else { "NO" };
         format!(
             "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={} \
-             address_binding_report={} swapchain_maintenance1={} robust_image_access2={}",
+             address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
+             present_wait2={} fifo_latest_ready={}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
@@ -46,6 +61,9 @@ impl Extras {
             f(self.address_binding_report),
             f(self.swapchain_maintenance1),
             f(self.robust_image_access2),
+            f(self.present_id2),
+            f(self.present_wait2),
+            f(self.fifo_latest_ready),
         )
     }
 }
@@ -128,6 +146,9 @@ pub(super) fn query(
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
     let mut maint = vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR::default();
+    let mut id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+    let mut wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
+    let mut latest = vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     macro_rules! link {
         ($on:expr, $node:ident) => {
@@ -148,6 +169,15 @@ pub(super) fn query(
     link!(has(vk::EXT_DEVICE_FAULT_NAME), fault);
     link!(has(vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME) && debug_utils, binding);
     link!(maint_ok, maint);
+    // The present ids and waits are the surface's own capability too (asked per
+    // swapchain); here only the device features. `get_surface_capabilities2`
+    // is the instance half, which the maintenance pair already asks for.
+    let present_ok = has(PRESENT_ID2_NAME)
+        && has(PRESENT_WAIT2_NAME)
+        && instance_enabled.contains(&vk::KHR_GET_SURFACE_CAPABILITIES2_NAME);
+    link!(present_ok, id2);
+    link!(present_ok, wait2);
+    link!(has(vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME) && maint_ok, latest);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -164,6 +194,11 @@ pub(super) fn query(
             && debug_utils
             && on(binding.report_address_binding),
         swapchain_maintenance1: maint_ok && on(maint.swapchain_maintenance1),
+        present_id2: present_ok && on(id2.present_id2),
+        present_wait2: present_ok && on(id2.present_id2) && on(wait2.present_wait2),
+        fifo_latest_ready: has(vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME)
+            && maint_ok
+            && on(latest.present_mode_fifo_latest_ready),
         robust_image_access2: false,
     }
 }
@@ -183,6 +218,9 @@ impl Extras {
         add(self.device_fault, vk::EXT_DEVICE_FAULT_NAME);
         add(self.address_binding_report, vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME);
         add(self.swapchain_maintenance1, vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
+        add(self.present_id2 || self.present_wait2, PRESENT_ID2_NAME);
+        add(self.present_wait2, PRESENT_WAIT2_NAME);
+        add(self.fifo_latest_ready, vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME);
         names
     }
 }
@@ -196,6 +234,9 @@ pub(super) struct Chain {
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
     binding: vk::PhysicalDeviceAddressBindingReportFeaturesEXT<'static>,
     maint: vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR<'static>,
+    id2: vk::PhysicalDevicePresentId2FeaturesKHR<'static>,
+    wait2: vk::PhysicalDevicePresentWait2FeaturesKHR<'static>,
+    latest: vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR<'static>,
 }
 
 impl Chain {
@@ -219,7 +260,13 @@ impl Chain {
         link!(o.pageable_device_local_memory, pageable);
         link!(o.device_fault, fault);
         link!(o.address_binding_report, binding);
+        self.id2.present_id2 = vk::Bool32::from(o.present_id2 || o.present_wait2);
+        self.wait2.present_wait2 = vk::Bool32::from(o.present_wait2);
+        self.latest.present_mode_fifo_latest_ready = vk::Bool32::from(o.fifo_latest_ready);
         link!(o.swapchain_maintenance1, maint);
+        link!(o.present_id2 || o.present_wait2, id2);
+        link!(o.present_wait2, wait2);
+        link!(o.fifo_latest_ready, latest);
         tail
     }
 }

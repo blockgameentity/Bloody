@@ -22,6 +22,12 @@ pub struct Stats {
     pub out_of_date: u64,
     /// Presents that answered `SUBOPTIMAL`.
     pub suboptimal: u64,
+    /// Present-mode changes ([`super::Presenter::set_present_mode`]), and how many
+    /// of them rebuilt the swapchain.
+    pub mode_switches: u64,
+    /// Frames not shown because the display did not release an image in time.
+    pub dropped: u64,
+    pub mode_recreations: u64,
     /// Each resize's wait for the old swapchain's presents, in ms.
     resize_waits_ms: Vec<f64>,
     /// Gap between consecutive presents, in ms.
@@ -80,6 +86,9 @@ impl Stats {
             recreations: 0,
             out_of_date: 0,
             suboptimal: 0,
+            mode_switches: 0,
+            dropped: 0,
+            mode_recreations: 0,
             resize_waits_ms: Vec::new(),
             durations_ms: Vec::new(),
             blocked_ms: Vec::new(),
@@ -152,9 +161,10 @@ impl Stats {
              \"duration_mean_ms\":{:.3},\"blocked_p50_ms\":{:.3},\"blocked_p99_ms\":{:.3},\
              \"blocked_max_ms\":{:.3},\"call_p50_ms\":{:.3},\"call_p99_ms\":{:.3},\
              \"call_max_ms\":{:.3},\"recreations\":{},\"out_of_date\":{},\"suboptimal\":{},\
-             \"resize_wait_max_ms\":{:.3},\"width\":{},\"height\":{}}}\n",
+             \"dropped\":{},\"mode_switches\":{},\"mode_recreations\":{},\"resize_wait_max_ms\":{:.3},\"width\":{},\"height\":{}}}\n",
             self.mode, self.frames, ran, fps, d.p50, d.p99, d.max, d.mean, b.p50, b.p99, b.max,
-            w.p50, w.p99, w.max, self.recreations, self.out_of_date, self.suboptimal,
+            w.p50, w.p99, w.max, self.recreations, self.out_of_date, self.suboptimal, self.dropped, self.mode_switches,
+            self.mode_recreations,
             self.worst_resize_wait_ms(), size.0, size.1,
         )
     }
