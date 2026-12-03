@@ -266,3 +266,76 @@ fn exec_narrowed_in_a_block_guards_each_half() {
         panic!("the module is not valid SPIR-V: {error}");
     }
 }
+
+/// A compute program of `words` (the last an `s_endpgm`), translated and,
+/// with `spirv-val` installed, validated.
+fn translate_and_validate(words: &[u32]) {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("it translates");
+    if let Some(error) = validate(&translation.spirv) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+}
+
+/// `OpUMulExtended` takes two unsigned operands and returns a struct of two
+/// unsigned halves. The registers are `i32`, so the scalar high-multiply
+/// used to hand it `i32` operands (`Expected both operands to be of Result
+/// Type member type`, about 70 shaders in `victory precompile`).
+#[test]
+fn s_mul_hi_u32_is_valid_spirv() {
+    translate_and_validate(&[
+        0x9A82_0100, // s_mul_hi_u32 s2, s0, s1
+        0xBF81_0000, // s_endpgm
+    ]);
+}
+
+/// The vector form built its result struct from `i32` members, which the
+/// validator refuses (`Expected Result Type struct member types to be
+/// unsigned integer scalar or vector`).
+#[test]
+fn v_mul_hi_u32_is_valid_spirv() {
+    translate_and_validate(&[
+        0xD56A_0003, // v_mul_hi_u32 v3, v0, v1
+        0x0002_0300,
+        0xBF81_0000, // s_endpgm
+    ]);
+}
+
+/// A depth export replaces the interpolated depth, but it is a plain output:
+/// `NoPerspective` on a fragment-stage output is a Vulkan violation
+/// (`VUID-StandaloneSpirv-Flat-06201`, 365 pixel shaders in `victory
+/// precompile`).
+#[test]
+fn gl_frag_depth_carries_no_interpolation_decoration() {
+    use victory_spirv::enums::{BuiltIn, Decoration};
+    let mut module = crate::module::Module::new(crate::module::Stage::Pixel);
+    let f32_ty = module.f32_ty;
+    let depth = module.builtin(BuiltIn::FragDepth, f32_ty);
+    let words = module.finish("main", |b, function| {
+        let value = b.constant_f32(0.5);
+        b.store(depth.id, value);
+        b.return_void();
+        b.end_function(function);
+    });
+    let decorated = instructions(&words).iter().any(|i| {
+        i.op == Op::Decorate as u32
+            && i.operands.first() == Some(&depth.id.0)
+            && i.operands.get(1) == Some(&(Decoration::NoPerspective as u32))
+    });
+    assert!(!decorated, "gl_FragDepth is decorated NoPerspective");
+    if let Some(error) = validate(&words) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+}

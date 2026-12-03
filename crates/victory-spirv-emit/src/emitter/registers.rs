@@ -97,6 +97,20 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The high dword of the unsigned 64-bit product of two dwords, as an
+    /// `i32` (`s_mul_hi_u32`, `v_mul_hi_u32`).
+    ///
+    /// `OpUMulExtended` wants both operands and both members of its result
+    /// struct to be the *same unsigned* type, and registers hold `i32`, so
+    /// the operands are bitcast to `u32` and the high half back.
+    pub(crate) fn mul_hi_u32(&mut self, b: &mut Builder, a: Id, c: Id) -> Id {
+        let a = b.bitcast(self.types.u32_, a);
+        let c = b.bitcast(self.types.u32_, c);
+        let wide = b.umul_extended(self.types.u32_pair, a, c);
+        let high = b.composite_extract(self.types.u32_, wide, 1);
+        b.bitcast(self.types.i32_, high)
+    }
+
     /// Writes a `bool` into a register.
     pub(crate) fn store_bit(&mut self, b: &mut Builder, reg: Reg, value: Id) {
         let var = self.var_of(b, reg);

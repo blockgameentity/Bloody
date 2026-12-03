@@ -77,9 +77,7 @@ impl<'a> Emitter<'a> {
             "v_mul_hi_u32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
                 let c = self.bits_of(b, inst, v.src[1]);
-                let pair = b.struct_of(&[i32_, i32_]);
-                let halves = b.umul_extended(pair, a, c);
-                b.composite_extract(i32_, halves, 1)
+                self.mul_hi_u32(b, a, c)
             }
             "v_and_b32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
