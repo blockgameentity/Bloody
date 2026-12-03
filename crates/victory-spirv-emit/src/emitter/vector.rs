@@ -213,8 +213,16 @@ impl<'a> Emitter<'a> {
                 let out = b.fdiv(f32_, one, c);
                 self.output_modifier(b, out, &v)?
             }
-            // A f16 value widened to f32: the console stores f16 pairs, and
-            // the host's inputs and registers are f32.
+            // f16 <-> f32. The register file this emitter builds is f32 all
+            // the way down (a console f16 pair is two halves in one dword,
+            // and its consumers are widened here), so a narrowing to f16 and a
+            // widening from it are both the identity on the value the shader
+            // computes with. `spirv-val` never sees a half.
+            "v_cvt_f16_f32" | "v_cvt_f16_f32_d16" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let bits = b.bitcast(self.types.i32_, a);
+                self.output_modifier(b, bits, &v)?
+            }
             "v_cvt_f32_f16" => {
                 // The console stores f16 pairs; the host's registers are
                 // f32, so a widening is the identity on the exact value.

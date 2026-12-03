@@ -30,6 +30,7 @@ mod guard;
 mod immediate;
 mod interp;
 mod lds;
+mod lds_rmw;
 mod lanes;
 mod machine;
 mod memory;

@@ -15,6 +15,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::lds_rmw::ds_rmw;
 use super::memory::{ReadValue, dwords};
 use super::{Emitter, unsupported};
 use crate::Error;
@@ -101,9 +102,38 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         }
-        let storing = name.starts_with("ds_write")
-            || name.starts_with("ds_add")
-            || name.starts_with("ds_sub");
+        // The read-modify-write forms: `ds_add_u32` adds a lane's dword into
+        // LDS, `ds_add_rtn_u32` does the same and reads the *old* value back.
+        // One load, one operation, one store, which is what the console does
+        // (LDS ops are per-lane, not atomics).
+        if let Some((operation, rtn)) = ds_rmw(name) {
+            let Fields::Ds { dst, data, .. } = &inst.fields else {
+                return Err(unsupported(inst));
+            };
+            let shared = self.shared_memory(b);
+            let at = self.ds_address(b, inst, *addr, *offset0)?;
+            let ptr_ty = b.pointer(StorageClass::Workgroup, self.types.u32_);
+            let ptr = b.access_chain(ptr_ty, shared, &[at]);
+            let old = b.load(self.types.u32_, ptr);
+            let Some(Operand::Vector { reg, .. }) = data.first().copied() else {
+                return Err(unsupported(inst));
+            };
+            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
+                return Err(unsupported(inst));
+            };
+            let value = b.bitcast(self.types.u32_, value);
+            let fresh = self.ds_combine(b, operation, old, value)?;
+            b.store(ptr, fresh);
+            if rtn {
+                let Some(Operand::Vector { reg, .. }) = *dst else {
+                    return Err(unsupported(inst));
+                };
+                let bits = b.bitcast(self.types.i32_, old);
+                self.store_i32(b, Reg::V(reg), bits);
+            }
+            return Ok(());
+        }
+        let storing = name.starts_with("ds_write");
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let shared = self.shared_memory(b);
         let at = self.ds_address(b, inst, *addr, *offset0)?;
