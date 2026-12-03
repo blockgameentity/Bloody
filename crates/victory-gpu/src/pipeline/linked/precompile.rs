@@ -58,6 +58,7 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 4]; // vertex, rect, pixel, other
     let refused = Mutex::new(Vec::new());
+    let (done, last) = (AtomicUsize::new(0), Mutex::new(began));
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, wanted.len().max(1)) {
             s.spawn(|| {
@@ -84,6 +85,7 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
                             Err(why) => refused.lock().push((hash.clone(), why)),
                         }
                     }
+                    checkpoint(&last, began, &done, wanted.len(), cache);
                 }
             });
         }
@@ -106,6 +108,30 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
         cache: cache.path().map(PathBuf::from),
         written,
     })
+}
+
+/// After each translation: every 30 s, one thread prints how far the step is
+/// and writes the cache. The title's big shaders take the driver seconds each,
+/// so a whole archive is tens of minutes, and a step stopped before the end
+/// used to keep nothing (measured: 16,881 translations, 20 min at 28 threads,
+/// no line and no file written).
+fn checkpoint(
+    last: &Mutex<std::time::Instant>,
+    began: std::time::Instant,
+    done: &AtomicUsize,
+    of: usize,
+    cache: &victory_vulkan::cache::Cache,
+) {
+    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+    {
+        let Some(mut last) = last.try_lock() else { return };
+        if last.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        *last = std::time::Instant::now();
+    }
+    let written = cache.save().map_or_else(|e| format!("not written: {e}"), |w| if w { "written" } else { "unchanged" }.to_owned());
+    println!("libraries      {n} of {of} translations, {:.0} s, cache {written}", began.elapsed().as_secs_f64());
 }
 
 impl Report {
