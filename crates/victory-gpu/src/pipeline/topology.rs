@@ -2,8 +2,9 @@
 //!
 //! The console states its topology on the list (`IASetPrimitiveTopology`),
 //! title-wide like the rest of its draw state; a Vulkan pipeline is fixed to
-//! one. So the topology in force is kept here, it is part of a pipeline's key
-//! ([`super::vulkan`]), and a change of it re-binds the pipeline in force.
+//! one. So the topology in force is kept here. It is dynamic state
+//! (`super::dynamic`), and only what the *pipeline* must know of it is part of
+//! the key ([`key_class`]); a change of that re-binds the pipeline in force.
 //!
 //! The one the host has no primitive for is the rectangle list (17,
 //! `DI_PT_RECTLIST`): three corners per rectangle and a fourth the hardware
@@ -18,14 +19,14 @@ pub(crate) const RECTANGLES: u32 = 17;
 /// The console's default topology: a triangle list.
 pub(crate) const DEFAULT: u32 = 4;
 
-/// Records the title's topology on list `this`, answering whether the class a
-/// pipeline is built for changed (and so the pipeline in force needs
-/// re-binding).
-pub(crate) fn set(this: crate::object::This, topology: u32) -> bool {
+/// Records the title's topology on list `this`, answering `(rebind, changed)`:
+/// whether the class a pipeline is keyed on changed (and so the pipeline in
+/// force needs re-binding), and whether the topology is not the one it was.
+pub(crate) fn set(this: crate::object::This, topology: u32) -> (bool, bool) {
     super::draw_state::edit(this, |d| {
-        let before = d.topology_class();
+        let (class, was) = (d.topology_class(), d.topology);
         d.topology = Some(topology);
-        before != d.topology_class()
+        (class != d.topology_class(), was != Some(topology))
     })
 }
 
@@ -35,6 +36,33 @@ pub(crate) fn normal(topology: u32) -> u32 {
     match topology {
         1..=5 | RECTANGLES => topology,
         _ => 4,
+    }
+}
+
+/// The topology class a pipeline is *keyed* on: the topology is dynamic state
+/// (`pipeline::dynamic`), so only what the pipeline itself has to know is left.
+/// That is whether a rectangle stage completes it, and -- on a device whose
+/// dynamic topology is restricted to one class (`dynamicPrimitiveTopologyUnrestricted`
+/// false) -- the class of the primitive.
+pub(crate) fn key_class(topology: u32) -> u32 {
+    let class = normal(topology);
+    if class == RECTANGLES || !unrestricted() {
+        class
+    } else {
+        DEFAULT
+    }
+}
+
+/// Whether the device lets a dynamic topology change class. Unknown (no device
+/// yet) reads as no, which keys by class: never wrong, only more pipelines.
+fn unrestricted() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(answer) = ANSWER.get() {
+        return *answer;
+    }
+    match crate::record::shared() {
+        Some(queue) => *ANSWER.get_or_init(|| queue.device().extensions.dynamic_primitive_topology_unrestricted),
+        None => false,
     }
 }
 

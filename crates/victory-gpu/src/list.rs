@@ -1485,6 +1485,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.elements = crate::pipeline::input_elements_of(pipeline);
             d.blend = crate::pipeline::blend_of(pipeline);
             d.depth_stencil = crate::pipeline::depth_of(pipeline);
+            d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
         let draw = crate::pipeline::draw_state::snapshot(this);
         let command = crate::pipeline::vulkan::bind_command(&draw, &shaders).filter(|_| !skipped);
@@ -1495,6 +1496,8 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             // Kept as the list's state as well: its submission re-emits it
             // into each pass.
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
+            // What the pipeline no longer bakes, for this list's stream.
+            let state = crate::pipeline::dynamic::delta(this);
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
@@ -1502,6 +1505,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 if let Some(sets) = crate::pipeline::vulkan::sets_command() {
                     list.stream_mut().push(sets);
                 }
+                list.stream_mut().extend(state);
             }
             state::pushed_pipeline();
         } else {

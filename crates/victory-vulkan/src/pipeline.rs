@@ -1173,41 +1173,22 @@ impl Pipeline {
                 info
             })
             .collect();
-        // The console's fetch, done by the hardware: one binding whose
-        // stride is the title's vertex view, one attribute per declared
-        // location, all `R32G32B32A32_SFLOAT` at 16-byte steps because the
-        // emitter declares each row as a `vec4` (`Interface::attribute`).
-        let bindings: Vec<vk::VertexInputBindingDescription> =
-            if state.vertex.attributes.is_empty() || state.vertex.stride == 0 {
-                Vec::new()
-            } else {
-                vec![vk::VertexInputBindingDescription::default()
-                    .binding(0)
-                    .stride(state.vertex.stride)
-                    .input_rate(vk::VertexInputRate::VERTEX)]
-            };
-        let attributes: Vec<vk::VertexInputAttributeDescription> = state
-            .vertex
-            .attributes
-            .iter()
-            .map(|&(location, _, format, offset)| {
-                // The title's format, translated; `R32G32B32A32_SFLOAT` where
-                // it described none, which is the `vec4` the emitter declares.
-                let format = if format == 0 {
-                    vk::Format::R32G32B32A32_SFLOAT
-                } else {
-                    crate::stream::handles::format(format)
-                };
-                vk::VertexInputAttributeDescription::default()
-                    .location(location)
-                    .binding(0)
-                    .format(format)
-                    .offset(offset)
-            })
-            .collect();
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attributes);
+        // Everything a title states per draw is dynamic state, set by the
+        // recorder before the draw (`crate::dynamic`): vertex input (bindings,
+        // attributes, strides), topology, blend enable and equation, depth
+        // test/write/compare and the stencil test, ops, masks and reference.
+        // What stays in the pipeline is what cannot move: the shaders, the
+        // layout and the attachment formats (`docs/vulkan-dynamic-state.md`).
+        let missing = crate::dynamic::missing(device);
+        if !missing.is_empty() {
+            return Err(format!(
+                "a graphics pipeline needs dynamic state this device lacks: {}",
+                missing.join(", ")
+            ));
+        }
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        // The topology here only names the class; the recorder sets the real
+        // one (`vkCmdSetPrimitiveTopology`).
         let input_assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(state.topology());
         // Viewport and scissor are dynamic: a title changes them per draw and
@@ -1215,15 +1196,8 @@ impl Pipeline {
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
-        // The stencil reference is the title's `OMSetStencilRef`, set per
-        // pass and per call (`Command::SetStencilReference`).
-        let stencil = depth.is_some() && state.depth_stencil.is_some_and(|d| d.stencil());
-        let dynamic: &[vk::DynamicState] = if stencil {
-            &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE]
-        } else {
-            &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]
-        };
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
+        let dynamic = crate::dynamic::PIPELINE_STATES;
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         // Culling is the console's: a title that culls back faces gets the
         // same winding rule it was compiled for, and one that culls nothing
         // (the default here) draws every triangle.
@@ -1237,18 +1211,14 @@ impl Pipeline {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = state.depth_stencil();
-        // The first target carries the translated blend, and any further
-        // target writes opaquely: a console state block describes one blend,
-        // and inventing one for a second target would be a guess.
+        // Test, write, compare and the stencil are dynamic; the bounds are not.
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .min_depth_bounds(0.0)
+            .max_depth_bounds(1.0);
+        // Blend enable and equation are dynamic; every channel is written.
         let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
             .iter()
-            .enumerate()
-            .map(|(index, _)| match state.blend {
-                Some(blend) if index == 0 => blend.attachment(),
-                _ => vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::RGBA),
-            })
+            .map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA))
             .collect();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
         // `p_next` is written by hand because this fork's `ash` has no

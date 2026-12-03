@@ -47,6 +47,9 @@ pub(crate) struct State {
     pub(crate) depth_stencil: Option<[u32; 3]>,
     /// Colour and depth formats of the pass the last `OMSetRenderTargets` named.
     pub(crate) formats: Option<Arc<Formats>>,
+    /// Which of `elements` are integer-typed, a bit each: the part of the input
+    /// layout a vertex shader module can depend on (`vertex_layout::integer_inputs`).
+    pub(crate) int_inputs: u32,
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,
@@ -65,6 +68,8 @@ pub(crate) struct Draw {
     state: Arc<State>,
     /// The state at each pass this list opened, in order.
     pub(crate) opens: Arc<Vec<Arc<State>>>,
+    /// The dynamic-state block this list's stream was last sent (`dynamic::delta`).
+    pub(crate) sent: Option<super::dynamic::Block>,
 }
 
 /// A list that has set nothing shares one empty state, so asking for it
@@ -72,7 +77,7 @@ pub(crate) struct Draw {
 impl Default for Draw {
     fn default() -> Draw {
         static EMPTY: LazyLock<Draw> =
-            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default() });
+            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None });
         EMPTY.clone()
     }
 }
@@ -89,13 +94,16 @@ pub(crate) fn note_pass_open(this: crate::object::This) {
     with_list(this, |d| {
         let at = Arc::clone(&d.state);
         Arc::make_mut(&mut d.opens).push(at);
+        // The pass's top re-states the whole block (`inject`), so the list is
+        // told the next change in full.
+        d.sent = None;
     });
 }
 
 impl State {
     /// The topology class a pipeline is built for.
     pub(crate) fn topology_class(&self) -> u32 {
-        super::topology::normal(self.topology.unwrap_or(super::topology::DEFAULT))
+        super::topology::key_class(self.topology.unwrap_or(super::topology::DEFAULT))
     }
 }
 
@@ -111,6 +119,11 @@ fn with_list<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) 
 /// Changes list `this`'s state.
 pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State) -> R) -> R {
     with_list(this, |d| change(Arc::make_mut(&mut d.state)))
+}
+
+/// Records what dynamic state list `this`'s stream has been sent.
+pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Block>) {
+    with_list(this, |d| d.sent = sent);
 }
 
 /// List `this`'s state, shared: no copy of any field.

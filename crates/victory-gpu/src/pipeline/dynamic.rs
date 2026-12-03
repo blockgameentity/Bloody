@@ -1,0 +1,187 @@
+//! A list's dynamic pipeline state: what the title has set that a pipeline no
+//! longer bakes (`docs/vulkan-dynamic-state.md`, step 3).
+//!
+//! Topology, vertex input (layout and stride), blend and depth/stencil are
+//! not part of a pipeline here. [`block`] works out the Vulkan calls the list's
+//! current state means; [`delta`] answers what a stream still needs to be told
+//! after a change, and [`full`] is the whole block for the top of a pass.
+
+use std::sync::Arc;
+
+use smallvec::SmallVec;
+use victory_vulkan::dynamic::{BlendEquation, DynamicState, VertexAttribute, VertexBinding};
+use victory_vulkan::stream::Command;
+
+use super::draw_state::{self, State};
+use crate::object::This;
+
+/// The calls one state means, always in this order: topology, vertex input,
+/// blend enable, blend equation, then the eight of depth and stencil.
+pub(crate) type Block = Arc<[DynamicState]>;
+
+/// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
+fn depth_forced_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off"))
+}
+
+/// The title's blend for `state`: its own description's, or alpha blending for
+/// a 16-byte vertex that described none (Scaleform's text and fills).
+fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend> {
+    match state.blend {
+        Some(control) => victory_vulkan::translate::gfx10_blend(control),
+        None if state.stride == Some(16) => Some(victory_vulkan::pipeline::Blend {
+            src: victory_vulkan::translate::blend_factor(5).unwrap(),
+            dst: victory_vulkan::translate::blend_factor(6).unwrap(),
+            op: victory_vulkan::translate::blend_op(1).unwrap(),
+            alpha: None,
+        }),
+        None => None,
+    }
+}
+
+/// `vkCmdSetVertexInputEXT` for the bound vertex shader, the stride the title
+/// stated and its input elements. No stride, no vertex input: a binding of
+/// zero stride would read every vertex from one address.
+fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
+    let stride = state.stride.unwrap_or(0);
+    let inputs = shaders.iter().find(|s| s.stage == "vertex").map(|s| s.inputs()).unwrap_or_default();
+    if stride == 0 || inputs.is_empty() {
+        return DynamicState::VertexInput { bindings: Vec::new(), attributes: Vec::new() };
+    }
+    let described = super::vertex_layout::described(&inputs, stride, &state.elements);
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            tracing::warn!(
+                stages = ?shaders,
+                stride,
+                from_pso = !state.elements.is_empty(),
+                described = ?described,
+                "the vertex input a list sets"
+            );
+        }
+    }
+    DynamicState::VertexInput {
+        bindings: vec![VertexBinding { binding: 0, stride, per_instance: false, divisor: 1 }],
+        attributes: described
+            .iter()
+            .map(|&(location, _, format, offset)| VertexAttribute {
+                location,
+                binding: 0,
+                // The title's format, translated; `R32G32B32A32_SFLOAT` where
+                // it described none, which is the `vec4` the emitter declares.
+                format: victory_vulkan::stream::handles::format(if format == 0 { 109 } else { format }),
+                offset,
+            })
+            .collect(),
+    }
+}
+
+/// The calls for `state` in a pass of `colors` colour targets, with a depth
+/// attachment or without; `None` while the list has no pipeline to set them for.
+pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<Block> {
+    // A bind that waited for its first pass is remembered as an unbind and made
+    // for real when the pass opens (`inject`): the block is the list's either way.
+    let (_, shaders) = state.bind.as_ref()?;
+    let blend = blend_of(state);
+    let mut calls: Vec<DynamicState> = Vec::with_capacity(12);
+    calls.push(DynamicState::topology_of(super::topology::of(state.topology.unwrap_or(super::topology::DEFAULT)).vulkan));
+    calls.push(vertex_input(state, shaders));
+    // The first target carries the title's blend, and any further target
+    // writes opaquely: a console state block describes one blend.
+    calls.push(DynamicState::ColorBlendEnable { first: 0, enable: (0..colors).map(|at| at == 0 && blend.is_some()).collect() });
+    calls.push(DynamicState::ColorBlendEquation {
+        first: 0,
+        equations: (0..colors)
+            .map(|at| match blend {
+                Some(blend) if at == 0 => blend.equation(),
+                _ => BlendEquation::opaque(),
+            })
+            .collect(),
+    });
+    let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
+    // The console's own default compare: 0 is LESS_OR_EQUAL, which a fragment
+    // inside the clip volume passes against a far-plane clear.
+    let default_op = victory_vulkan::translate::compare(0).unwrap_or_default();
+    calls.extend(victory_vulkan::dynamic::depth_stencil_states(own, has_depth && !depth_forced_off(), default_op));
+    Some(calls.into())
+}
+
+/// [`block_in`] for the pass `state`'s last `OMSetRenderTargets` named.
+pub(crate) fn block(state: &State) -> Option<Block> {
+    let formats = state.formats.as_ref()?;
+    block_in(state, formats.0.len(), formats.1.is_some())
+}
+
+/// Every call of `block`, as stream commands.
+pub(crate) fn commands(block: &Block) -> SmallVec<[Command; 12]> {
+    block.iter().cloned().map(Command::Dynamic).collect()
+}
+
+/// What list `this`'s stream still needs after a change of state: the calls of
+/// its block that differ from what it was last sent, and the block is then
+/// what it was sent.
+pub(crate) fn delta(this: This) -> SmallVec<[Command; 12]> {
+    let draw = draw_state::snapshot(this);
+    let Some(now) = block(&draw) else {
+        return SmallVec::new();
+    };
+    let sent = draw.sent.clone();
+    drop(draw);
+    let changed = now
+        .iter()
+        .enumerate()
+        .filter(|&(at, call)| sent.as_ref().is_none_or(|before| before.get(at) != Some(call)))
+        .map(|(_, call)| Command::Dynamic(call.clone()))
+        .collect();
+    draw_state::set_sent(this, Some(now));
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_bind() -> State {
+        let command = Command::Barrier(Vec::new());
+        State { bind: Some((command, Arc::from([]))), ..State::default() }
+    }
+
+    #[test]
+    fn nothing_is_set_for_a_list_with_no_pipeline() {
+        assert!(block_in(&State::default(), 1, false).is_none());
+    }
+
+    #[test]
+    fn a_block_is_twelve_calls_in_a_fixed_order() {
+        let block = block_in(&with_bind(), 2, true).expect("a bound list");
+        let names: Vec<_> = block.iter().map(DynamicState::name).collect();
+        assert_eq!(&names[..4], ["set_primitive_topology", "set_vertex_input", "set_color_blend_enable", "set_color_blend_equation"]);
+        assert_eq!(block.len(), 12);
+        match &block[2] {
+            DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_target_without_depth_tests_nothing() {
+        let state = State { depth_stencil: Some([0x2f1, 0, 0x01ffff00]), ..with_bind() };
+        let on = block_in(&state, 1, true).unwrap();
+        let off = block_in(&state, 1, false).unwrap();
+        assert_eq!(off[4], DynamicState::DepthTest(false));
+        assert_ne!(on[7], off[7], "the stencil test follows the attachment");
+    }
+
+    #[test]
+    fn a_change_of_stride_changes_only_the_vertex_input() {
+        let a = block_in(&State { stride: Some(16), ..with_bind() }, 1, false).unwrap();
+        let b = block_in(&State { stride: Some(24), ..with_bind() }, 1, false).unwrap();
+        // A sixteen byte vertex with no description blends: that is the title's
+        // text, and its blend rides along with the stride.
+        let differing: Vec<_> = (0..a.len()).filter(|&at| a[at] != b[at]).collect();
+        assert_eq!(differing, [2, 3]);
+    }
+}

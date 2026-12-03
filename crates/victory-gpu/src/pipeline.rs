@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// Computed lazily so archived containers that are never bound cost zero hashing.
     hash: OnceLock<String>,
     container: std::borrow::Cow<'static, [u8]>,
+    /// The vertex attributes this shader reads, `(location, components)`:
+    /// set when its pipeline is first made, read when the list states its
+    /// vertex input (`pipeline::dynamic`). Empty for any other stage.
+    inputs: OnceLock<Arc<[(u32, u8)]>>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -81,6 +85,15 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// The vertex attributes the translation of this shader declared, once known.
+    pub(crate) fn inputs(&self) -> Arc<[(u32, u8)]> {
+        self.inputs.get().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_inputs(&self, inputs: &[(u32, u8)]) {
+        let _ = self.inputs.set(inputs.into());
+    }
+
     /// The console's bytes for this shader, which the emitter translates.
     pub(crate) fn container(&self) -> &[u8] {
         &self.container
@@ -142,6 +155,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash,
+                inputs: OnceLock::new(),
                 container: std::borrow::Cow::Owned(bytes.to_vec()),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -173,6 +187,7 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: OnceLock::new(),
+                inputs: OnceLock::new(),
                 container: std::borrow::Cow::Borrowed(bytes),
             })
         })
@@ -256,6 +271,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash,
+                    inputs: OnceLock::new(),
                     container: self.container.clone(),
                     ambient: None,
                     translated: OnceLock::new(),
@@ -1153,6 +1169,10 @@ pub(crate) mod vulkan;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.
 #[cfg(not(windows))]
 pub(crate) mod topology;
+#[cfg(not(windows))]
+pub(crate) mod dynamic;
+#[cfg(not(windows))]
+pub(crate) mod vertex_layout;
 #[cfg(not(windows))]
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.

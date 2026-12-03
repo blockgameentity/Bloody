@@ -52,6 +52,31 @@ impl DepthStencil {
             .max_depth_bounds(1.0)
     }
 
+    /// The same state as eight dynamic calls, in the order
+    /// [`crate::dynamic::depth_stencil_states`] documents. The reference is
+    /// not among them: it is the title's `OMSetStencilRef`.
+    pub fn dynamic_states(&self) -> [crate::dynamic::DynamicState; 8] {
+        use crate::dynamic::DynamicState as D;
+        let s = self.state();
+        let op = |face: vk::StencilFaceFlags, f: vk::StencilOpState| D::StencilOp {
+            faces: face,
+            fail: f.fail_op,
+            pass: f.pass_op,
+            depth_fail: f.depth_fail_op,
+            compare: f.compare_op,
+        };
+        [
+            D::DepthTest(s.depth_test_enable != 0),
+            D::DepthWrite(s.depth_write_enable != 0),
+            D::DepthCompare(s.depth_compare_op),
+            D::StencilTest(s.stencil_test_enable != 0),
+            op(vk::StencilFaceFlags::FRONT, s.front),
+            op(vk::StencilFaceFlags::BACK, s.back),
+            D::StencilCompareMask(s.front.compare_mask),
+            D::StencilWriteMask(s.front.write_mask),
+        ]
+    }
+
     /// One face: its function and the three ops at the bottom of `ops`.
     fn face(&self, function: u32, ops: u32) -> vk::StencilOpState {
         vk::StencilOpState {

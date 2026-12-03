@@ -403,28 +403,38 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
     if n <= 8 || n.is_power_of_two() {
         tracing::info!(topology, "the title states a primitive topology");
     }
-    if !crate::pipeline::topology::set(this, topology) {
+    // The pipeline is re-bound only when what the pipeline itself is made of
+    // changed (a rectangle list has its own stage); the primitive is dynamic
+    // state, told to the stream below either way.
+    let (rebind, changed) = crate::pipeline::topology::set(this, topology);
+    if !changed {
         return;
     }
-    let draw = crate::pipeline::draw_state::snapshot(this);
-    let Some((_, shaders)) = &draw.bind else {
-        return;
-    };
-    // Made before the list is locked, as `set_pipeline` does: making one
-    // takes the queue's lock.
-    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders) else {
-        return;
-    };
-    // The snapshot is let go first: a state still shared is copied whole by
-    // the change.
-    let shaders = shaders.clone();
-    drop(draw);
-    crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
-    if let Some(mut list) = super::vulkan(this) {
-        list.stream_mut().push(command);
-        if let Some(sets) = crate::pipeline::vulkan::sets_command() {
-            list.stream_mut().push(sets);
+    if rebind {
+        let draw = crate::pipeline::draw_state::snapshot(this);
+        // Made before the list is locked, as `set_pipeline` does: making one
+        // takes the queue's lock.
+        if let Some((_, shaders)) = &draw.bind
+            && let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders)
+        {
+            // The snapshot is let go first: a state still shared is copied
+            // whole by the change.
+            let shaders = shaders.clone();
+            drop(draw);
+            crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
+            if let Some(mut list) = super::vulkan(this) {
+                list.stream_mut().push(command);
+                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                    list.stream_mut().push(sets);
+                }
+            }
         }
+    }
+    let state = crate::pipeline::dynamic::delta(this);
+    if !state.is_empty()
+        && let Some(mut list) = super::vulkan(this)
+    {
+        list.stream_mut().extend(state);
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};

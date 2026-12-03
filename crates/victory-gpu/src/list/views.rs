@@ -152,22 +152,14 @@ pub(crate) extern "win64" fn vertex_buffers(
                 d.stride = Some(view.stride);
                 changed
             });
-        // Only a changed stride re-binds: no snapshot otherwise.
-        let draw = stride_changed.then(|| crate::pipeline::draw_state::snapshot(this));
-        if let Some(draw) = draw
-            && let Some((_, shaders)) = &draw.bind
-            && let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders)
-        {
-            // The snapshot is let go first: a state still shared is copied
-            // whole by the change.
-            let shaders = shaders.clone();
-            drop(draw);
-            crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
-            if let Some(mut list) = super::vulkan(this) {
-                list.stream_mut().push(command);
-                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
-                    list.stream_mut().push(sets);
-                }
+        // A changed stride is a changed vertex input, which is dynamic state:
+        // the list's stream is told, and no pipeline is re-bound.
+        if stride_changed {
+            let state = crate::pipeline::dynamic::delta(this);
+            if !state.is_empty()
+                && let Some(mut list) = super::vulkan(this)
+            {
+                list.stream_mut().extend(state);
             }
         }
         // What the title's vertex bytes actually hold, once per distinct stride.

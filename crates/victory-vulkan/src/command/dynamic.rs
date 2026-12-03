@@ -20,7 +20,6 @@ use crate::device::Device;
 
 /// Extension tables for the commands `ash::Device` does not carry.
 struct Tables {
-    eds2: Option<ash::ext::extended_dynamic_state2::Device>,
     eds3: Option<ash::ext::extended_dynamic_state3::Device>,
     vertex_input: Option<ash::ext::vertex_input_dynamic_state::Device>,
 }
@@ -34,9 +33,6 @@ fn tables(device: &Device) -> &'static Tables {
         // sound for an extension that was enabled at device creation, which
         // the flags below say.
         Tables {
-            eds2: e
-                .extended_dynamic_state2
-                .then(|| ash::ext::extended_dynamic_state2::Device::load(device.instance(), device.device())),
             eds3: (e.eds3.count() > 0)
                 .then(|| ash::ext::extended_dynamic_state3::Device::load(device.instance(), device.device())),
             vertex_input: e.vertex_input_dynamic_state.then(|| {

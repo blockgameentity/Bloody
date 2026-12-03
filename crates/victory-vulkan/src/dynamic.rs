@@ -160,7 +160,10 @@ impl DynamicState {
                 commands.set_blend_constants(*constants);
                 Ok(())
             }
+            DynamicState::ColorBlendEnable { enable, .. } if enable.is_empty() => Ok(()),
             DynamicState::ColorBlendEnable { first, enable } => commands.set_color_blend_enable(*first, enable),
+            DynamicState::ColorBlendEquation { equations, .. } if equations.is_empty() => Ok(()),
+            DynamicState::ColorWriteMask { masks, .. } if masks.is_empty() => Ok(()),
             DynamicState::ColorBlendEquation { first, equations } => {
                 let raw: Vec<_> = equations.iter().map(BlendEquation::raw).collect();
                 commands.set_color_blend_equation(*first, &raw)
@@ -214,5 +217,116 @@ impl DynamicState {
                 commands.bind_vertex_buffers2(*first, &handles, &offsets, sizes.as_deref(), strides.as_deref())
             }
         }
+    }
+}
+
+/// The dynamic states every graphics pipeline declares: what the recorder
+/// sets before a draw (`docs/vulkan-dynamic-state.md`, step 3).
+pub const PIPELINE_STATES: [vk::DynamicState; 14] = [
+    vk::DynamicState::VIEWPORT,
+    vk::DynamicState::SCISSOR,
+    vk::DynamicState::PRIMITIVE_TOPOLOGY,
+    vk::DynamicState::VERTEX_INPUT_EXT,
+    vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+    vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_WRITE_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::STENCIL_COMPARE_MASK,
+    vk::DynamicState::STENCIL_WRITE_MASK,
+    vk::DynamicState::STENCIL_REFERENCE,
+];
+
+/// What a device lacks of the state [`PIPELINE_STATES`] needs, by name.
+pub fn missing(device: &crate::device::Device) -> Vec<&'static str> {
+    let e = &device.extensions;
+    [
+        ("extendedDynamicState", e.extended_dynamic_state),
+        ("vertexInputDynamicState", e.vertex_input_dynamic_state),
+        ("extendedDynamicState3ColorBlendEnable", e.eds3.color_blend_enable),
+        ("extendedDynamicState3ColorBlendEquation", e.eds3.color_blend_equation),
+    ]
+    .into_iter()
+    .filter(|(_, on)| !on)
+    .map(|(name, _)| name)
+    .collect()
+}
+
+impl BlendEquation {
+    /// Blending off: the equation a target that does not blend still carries.
+    pub fn opaque() -> BlendEquation {
+        BlendEquation {
+            src_color: vk::BlendFactor::ONE,
+            dst_color: vk::BlendFactor::ZERO,
+            color_op: vk::BlendOp::ADD,
+            src_alpha: vk::BlendFactor::ONE,
+            dst_alpha: vk::BlendFactor::ZERO,
+            alpha_op: vk::BlendOp::ADD,
+        }
+    }
+}
+
+impl crate::pipeline::Blend {
+    /// This blend as the dynamic equation (the factors of
+    /// [`attachment`](Self::attachment)).
+    pub fn equation(&self) -> BlendEquation {
+        BlendEquation {
+            src_color: self.src,
+            dst_color: self.dst,
+            color_op: self.op,
+            src_alpha: self.alpha.map_or(self.src, |a| a.0),
+            dst_alpha: self.alpha.map_or(self.dst, |a| a.1),
+            alpha_op: self.alpha.map_or(self.op, |a| a.2),
+        }
+    }
+}
+
+/// The eight depth and stencil calls of one title state, in a fixed order:
+/// test, write, compare, stencil test, front op, back op, compare mask, write
+/// mask. A target with no depth attachment tests nothing.
+pub fn depth_stencil_states(own: Option<crate::depth_stencil::DepthStencil>, has_depth: bool, default_op: vk::CompareOp) -> [DynamicState; 8] {
+    let keep = |faces| DynamicState::StencilOp {
+        faces,
+        fail: vk::StencilOp::KEEP,
+        pass: vk::StencilOp::KEEP,
+        depth_fail: vk::StencilOp::KEEP,
+        compare: vk::CompareOp::ALWAYS,
+    };
+    match (has_depth, own) {
+        (true, Some(own)) => own.dynamic_states(),
+        (true, None) => [
+            DynamicState::DepthTest(true),
+            DynamicState::DepthWrite(true),
+            DynamicState::DepthCompare(default_op),
+            DynamicState::StencilTest(false),
+            keep(vk::StencilFaceFlags::FRONT),
+            keep(vk::StencilFaceFlags::BACK),
+            DynamicState::StencilCompareMask(0xff),
+            DynamicState::StencilWriteMask(0xff),
+        ],
+        (false, _) => [
+            DynamicState::DepthTest(false),
+            DynamicState::DepthWrite(false),
+            DynamicState::DepthCompare(default_op),
+            DynamicState::StencilTest(false),
+            keep(vk::StencilFaceFlags::FRONT),
+            keep(vk::StencilFaceFlags::BACK),
+            DynamicState::StencilCompareMask(0xff),
+            DynamicState::StencilWriteMask(0xff),
+        ],
+    }
+}
+
+impl DynamicState {
+    /// `IASetPrimitiveTopology` for a console topology number (1-5: point,
+    /// line, line strip, triangle, triangle strip); anything else, rectangle
+    /// lists included, is a triangle list (the rectangle stage completes the
+    /// fourth corner).
+    pub fn topology_of(console: u32) -> DynamicState {
+        DynamicState::PrimitiveTopology(
+            crate::translate::topology(console).unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST),
+        )
     }
 }

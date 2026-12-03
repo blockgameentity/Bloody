@@ -38,10 +38,10 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
     let per_open = draw.opens.len() == openings;
     let mut opened = 0usize;
     let commands = stream.into_commands();
-    // Up to four commands follow each opening: bind, sets, vertex, index.
-    let mut with = Vec::with_capacity(commands.len() + openings * 4);
+    // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
+    let mut with = Vec::with_capacity(commands.len() + openings * 16);
     for command in commands {
-        let put: SmallVec<[Command; 4]> = if opens_pass(&command) {
+        let put: SmallVec<[Command; 16]> = if opens_pass(&command) {
             let at = per_open.then(|| &*draw.opens[opened]).filter(|at| at.bind.is_some());
             opened += 1;
             at_opening(at.unwrap_or(draw), &command)
@@ -56,7 +56,7 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
 
 /// What goes in after the command `opening`, which opens a pass, for the list
 /// state `draw` held there.
-fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 4]> {
+fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 16]> {
     let mut put = SmallVec::new();
     let Some((bind, shaders)) = &draw.bind else {
         return put;
@@ -77,6 +77,16 @@ fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 4]> {
     // without them is `-08600`.
     if let Some(sets) = super::vulkan::sets_command() {
         put.push(sets);
+    }
+    // The dynamic state the pipeline leaves to the list, for *this* pass:
+    // topology, vertex input, blend, depth and stencil. The whole block, not
+    // a change: whatever the stream set before is not this pass's to assume.
+    let block = match opening {
+        Command::BeginTarget { color, depth, .. } => super::dynamic::block_in(draw, color.len(), depth.is_some()),
+        _ => super::dynamic::block(draw),
+    };
+    if let Some(block) = block {
+        put.extend(super::dynamic::commands(&block));
     }
     // Without the vertex and index binds the list that draws is
     // `VUID-vkCmdDraw-None-04007`.

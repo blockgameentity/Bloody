@@ -573,6 +573,11 @@ impl Stream {
         Stream::default()
     }
 
+    /// Appends every command of `commands`, in order.
+    pub fn extend(&mut self, commands: impl IntoIterator<Item = Command>) {
+        self.commands.extend(commands);
+    }
+
     /// Appends one command.
     pub fn push(&mut self, command: Command) {
         self.commands.push(command);

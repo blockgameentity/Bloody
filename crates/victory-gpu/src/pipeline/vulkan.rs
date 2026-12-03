@@ -195,7 +195,7 @@ pub(crate) fn bind_for(
     // The slot is initialised once per key: that is the miss.
     slot.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
-        let made = make(draw, shaders, color, depth, topology);
+        let made = make(shaders, color, depth, topology);
         super::counters::publish();
         made
     })
@@ -312,7 +312,6 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
 
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(
-    draw: &State,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -323,7 +322,6 @@ fn make(
     let layout = layout_with_sets(device, shaders)?;
     let mut modules = Vec::new();
     let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut attributes: Vec<(u32, u8)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
     let shape = super::topology::of(topology);
     for shader in shaders {
@@ -392,11 +390,10 @@ fn make(
                 return None;
             }
         };
-        // The vertex attributes this stage declares, for the pipeline's
-        // input descriptions: the hardware does the console's fetch, so the
-        // pipeline must name exactly the locations the module declares.
-        if stage == 0 && translation.vertex_inputs.len() > attributes.len() {
-            attributes = translation.vertex_inputs.clone();
+        // The vertex attributes this stage declares: the list names exactly
+        // these locations when it states the vertex input (`super::dynamic`).
+        if stage == 0 {
+            shader.set_inputs(&translation.vertex_inputs);
         }
         if stage == 0 {
             outputs = Some(translation.vertex_outputs.clone());
@@ -439,131 +436,7 @@ fn make(
     use victory_vulkan::stream::handles::format;
     let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
     let depth = depth.map(format);
-    // The stride the title stated for its vertex buffer. No stride, no vertex
-    // input: a binding of zero stride reads every vertex from one address.
-    let stride = draw.stride.unwrap_or(0);
-    // The title's own layout, when it stated one: each element's format and
-    // byte offset for the location its row became. A location with no element
-    // keeps the `vec4` the emitter declared, which is what an interpolated
-    // attribute without a declared input would be.
-    let elements = draw.elements.clone();
-    // Said once per process: a vertex pipeline with no attributes at all is
-    // the shape that says the whole vertex input is a decoy, and it is worth
-    // one line rather than a guess.
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if attributes.is_empty() && !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                stride,
-                elements = elements.len(),
-                "a vertex pipeline declares no attributes: its positions come from \
-                 the root parameters, not from a vertex input"
-            );
-        }
-    }
-    // A location the title did not describe: its attributes share the stride
-    // evenly, so each one is `stride / count` bytes and starts where the last
-    // one ended. The old fallback of `location * 16` assumed four floats a
-    // channel, and with this title's 24-byte stride and three attributes it
-    // read location 2 from offset 32 -- past the end of the vertex, so every
-    // position came from the next vertex's bytes.
-    // The layout of a vertex nobody described, read off the bytes themselves.
-    //
-    // This title's bring-up vertex is 24 bytes -- six dwords -- that read as
-    // `(-1, 1, 0, ffffffff, 0, 0)` and `(-1, -1, 0, ffffffff, 0, 1)`: a
-    // clip-space position in the first three floats, one packed dword, then two
-    // floats. Splitting 24 evenly over three attributes gave `R32G32` at 0, 8
-    // and 16, so the reading position was `(x, y, NaN)` -- `0xffffffff` read as
-    // a float is a NaN -- and a triangle with a NaN in it covers nothing, which
-    // is the black frame.
-    //
-    // So the first attribute takes a position's three floats (or fewer, when the
-    // vertex is small), and the rest share what is left in whole floats with the
-    // remainder on the last. That describes this vertex as
-    // `R32G32B32@0, R32@12, R32G32@16` -- the bytes as they are.
-    // Every declared attribute is a `vec4` (that is what the emitter declares),
-    // and a vertex is `stride` bytes: give each location in turn as many dwords
-    // as are left, never fewer than one and never more than four. A location
-    // whose four components are not all present reads the missing ones as zero
-    // and one, which Vulkan supplies for an unspecified component -- so a
-    // location that only has two dwords of its own is not read out of the next
-    // vertex.
-    // A vertex's dwords go to the locations in declaration order, but the
-    // *first* one is a clip position and takes four: the title's vertex
-    // `(-1, 1, 0, ffffffff, 0, 0)` is `x, y, z` then a packed word, and a
-    // position read as two components has `z = 0` and `w = 0` -- a point at
-    // infinity, discarded, and a black frame with no validation error to say
-    // why. The rest share what is left, in whole dwords, capped at four.
-    let floats = (stride / 4) as usize;
-    // Start from each attribute's actual shader component count (`1..=4`).
-    // When the unpacked float count exceeds the vertex buffer stride (e.g.
-    // 24-byte `[pos:3, rgba8:4, uv:2]` or 16-byte `[color:4, factor:4, pos:2]`),
-    // pack 4-component attributes into 1-dword `R8G8B8A8_UNORM` until they fit.
-    let mut sizes: Vec<usize> = attributes
-        .iter()
-        .map(|&(_, comps)| usize::from(comps).clamp(1, 4))
-        .collect();
-    while sizes.iter().sum::<usize>() > floats && floats > 0 {
-        if let Some(s) = sizes.iter_mut().find(|s| **s == 4) {
-            *s = 1;
-        } else if let Some(s) = sizes.iter_mut().max() && *s > 1 {
-            *s -= 1;
-        } else {
-            break;
-        }
-    }
-    let width = |n: usize| match n {
-        // A 1-dword attribute in a packed DXGI/Scaleform vertex is `R8G8B8A8_UNORM`
-        // (DXGI 28): byte 2 is `.z` (Scaleform batch index), byte 3 is `.w` (AA alpha).
-        1 => victory_vulkan::stream::handles::format(37),  // R8G8B8A8_UNORM
-        2 => victory_vulkan::stream::handles::format(103), // R32G32_SFLOAT
-        3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
-        _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
-    };
-    let use_pso = elements.len() == attributes.len() && !elements.is_empty();
-    let mut offset = 0u32;
-    let described: Vec<(u32, u8, i32, u32)> = attributes
-        .iter()
-        .enumerate()
-        .map(|(at, &(location, _))| {
-            if use_pso {
-                let (dxgi_fmt, describe_offset, _) = elements[at];
-                let vk_fmt = victory_vulkan::format::from_console(dxgi_fmt)
-                    .map(victory_vulkan::stream::handles::format_bits)
-                    .unwrap_or(109);
-                (location, 4, vk_fmt, describe_offset)
-            } else {
-                let n = sizes.get(at).copied().unwrap_or(1).clamp(1, 4);
-                let at_offset = offset;
-                offset += (n as u32) * 4;
-                (location, n as u8, width(n).as_raw(), at_offset)
-            }
-        })
-        .collect();
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if !described.is_empty() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
-            tracing::warn!(
-                stages = ?shaders,
-                stride,
-                from_pso = !elements.is_empty(),
-                described = ?described,
-                "the vertex input a pipeline is built with"
-            );
-        }
-    }
-    let vertex = if stride == 0 {
-        Default::default()
-    } else {
-        victory_vulkan::pipeline::VertexInput {
-            attributes: described,
-            stride,
-        }
-    };
     let began = std::time::Instant::now();
-    let (title_blend, title_depth) = (draw.blend, draw.depth_stencil);
     match Pipeline::graphics(
         device,
         layout,
@@ -571,43 +444,11 @@ fn make(
         &color,
         depth,
         Graphics {
-            vertex,
-            // The title's primitive: a strip drawn as a list is triangles that
-            // cover nothing, and a rectangle list is a triangle list into the
-            // stage above.
+            // The class of the title's primitive: a rectangle list is a
+            // triangle list into the stage above. The primitive itself, the
+            // vertex input, the blend and the depth/stencil are dynamic state
+            // the list sets (`super::dynamic`), not part of this pipeline.
             topology: victory_vulkan::translate::topology(shape.vulkan).ok(),
-            // `VICTORY_DEPTH_TEST=off` builds every pipeline with no depth
-            // test and no depth write. A pass over a depth target clears it to
-            // 1.0, so a fragment that fails the compare writes nothing -- and
-            // this is the switch that separates "the depth rejects every
-            // fragment" from "the draw covers no pixels", which are the last
-            // two candidates now that the clear paints and a forced fragment
-            // does not.
-            depth: if std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off") {
-                None
-            } else {
-                // The console's own default: 0 is LESS_OR_EQUAL, which a
-                // fragment inside the clip volume passes against a far-plane
-                // clear.
-                depth.map(|_| victory_vulkan::translate::compare(0).unwrap_or_default())
-            },
-            // The title's own depth and stencil when its description named
-            // them (`VICTORY_DEPTH_TEST=off` still wins: no depth at all).
-            depth_stencil: title_depth
-                .map(victory_vulkan::depth_stencil::DepthStencil::from_words),
-            // The title's own blend when its description named one: a guess by
-            // vertex stride (alpha blending at 16 bytes, none otherwise) drew
-            // Scaleform's 20-byte text vertices opaque, every glyph a box.
-            blend: match title_blend {
-                Some(control) => victory_vulkan::translate::gfx10_blend(control),
-                None if stride == 16 => Some(victory_vulkan::pipeline::Blend {
-                    src: victory_vulkan::translate::blend_factor(5).unwrap(),
-                    dst: victory_vulkan::translate::blend_factor(6).unwrap(),
-                    op: victory_vulkan::translate::blend_op(1).unwrap(),
-                    alpha: None,
-                }),
-                None => None,
-            },
             ..Default::default()
         },
         Default::default(),
@@ -616,12 +457,7 @@ fn make(
             crate::frame_dump::register_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 topology,
-                format!(
-                    "blend={} z={} s={stride}",
-                    title_blend.map_or_else(|| "-".to_owned(), |b| format!("{b:08x}")),
-                    title_depth
-                        .map_or_else(|| "-".to_owned(), |[d, s, m]| format!("{d:08x}.{s:x}.{m:08x}")),
-                ),
+                "state=dynamic".to_owned(),
                 dump_stages,
             );
             let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
@@ -646,9 +482,11 @@ fn make(
 /// the pass's formats (a pipeline is fixed to them: two draws of one title
 /// pipeline into two differently formatted targets are two host pipelines,
 /// and sharing one would be the validation error dynamic rendering reports
-/// rather than a wrong colour), the topology class, and the vertex layout the
-/// list stated (stride, input elements, blend, depth and stencil), so two
-/// draws or PSOs with different vertex layouts never collide.
+/// rather than a wrong colour), the topology class (a rectangle list has its own
+/// stage; see [`super::topology::key_class`]), and which vertex inputs are
+/// integer-typed: the one thing about the input layout a shader module can
+/// depend on. Stride, layout, blend, depth and stencil are dynamic state and
+/// not here (`super::dynamic`).
 ///
 /// A 128-bit XXH3 digest of those, streamed: this is asked on every pipeline
 /// bind and every pass a list injects one into, and the string it used to be
@@ -662,7 +500,7 @@ fn key_with_vertex(
 ) -> u128 {
     use xxhash_rust::xxh3::Xxh3;
     let mut h = Xxh3::new();
-    let mut word = |h: &mut Xxh3, w: u32| h.update(&w.to_le_bytes());
+    let word = |h: &mut Xxh3, w: u32| h.update(&w.to_le_bytes());
     // A count before each list, a tag before each option: no two inputs
     // stream the same bytes.
     word(&mut h, shaders.len() as u32);
@@ -679,24 +517,9 @@ fn key_with_vertex(
     word(&mut h, u32::from(depth.is_some()));
     word(&mut h, depth.unwrap_or(0) as u32);
     word(&mut h, topology);
-    word(&mut h, draw.stride.unwrap_or(0));
-    word(&mut h, draw.blend.map_or(0, |_| 1));
-    word(&mut h, draw.blend.unwrap_or(0));
-    match draw.depth_stencil {
-        Some(words) => {
-            word(&mut h, 1);
-            for w in words {
-                word(&mut h, w);
-            }
-        }
-        None => word(&mut h, 0),
-    }
-    word(&mut h, draw.elements.len() as u32);
-    for &(format, offset, slot) in draw.elements.iter() {
-        word(&mut h, format);
-        word(&mut h, offset);
-        word(&mut h, slot);
-    }
+    // The hook for a module that is retyped for integer vertex inputs: two
+    // layouts that differ in which inputs are integers are two modules.
+    word(&mut h, draw.int_inputs);
     h.digest128()
 }
 
@@ -705,7 +528,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_key_names_the_pass_and_the_vertex_layout() {
+    fn a_key_names_the_pass_and_not_the_dynamic_state() {
         let d = State::default();
         let key = |color: &[i32], depth, topology, d: &State| key_with_vertex(&[], color, depth, topology, d);
         // No shaders is still a pass: the formats are what make two pipelines
@@ -714,12 +537,18 @@ mod tests {
         assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25], None, 17, &d));
         assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25], Some(0), 4, &d));
         assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25, 0], None, 4, &d));
-        let strided = State { stride: Some(16), ..State::default() };
-        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &strided));
-        let blended = State { blend: Some(0), ..State::default() };
-        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &blended));
-        let laid = State { elements: [(1, 0, 0)].into(), ..State::default() };
-        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &laid));
+        // Stride, blend, depth/stencil and the layout are dynamic state: the
+        // same pipeline whatever they are. Only the integer-typed inputs are not.
+        for same in [
+            State { stride: Some(16), ..State::default() },
+            State { blend: Some(0), ..State::default() },
+            State { depth_stencil: Some([1, 2, 3]), ..State::default() },
+            State { elements: [(1, 0, 0)].into(), ..State::default() },
+        ] {
+            assert_eq!(key(&[], None, 4, &d), key(&[], None, 4, &same));
+        }
+        let integer = State { int_inputs: 0b10, ..State::default() };
+        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &integer));
     }
 
     #[test]
