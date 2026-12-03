@@ -192,6 +192,11 @@ Already measured on this tree — don't repeat these:
 - `victory inspect <exe> --disasm <rva[:len],rva2[:0xlen],...>` — batch several
   functions in one call. `--find-string <text>` (ASCII/UTF-16LE → RVA).
   `--xrefs <symbol|rva>` (functions referencing an import or RVA).
+- `victory descriptions <dump-dir> [--block 4005d8] [--words 184,188,192]` —
+  reads a `VICTORY_DESCRIPTION_DUMP=<dir> VICTORY_DESCRIPTION_DUMP_MAX=5000`
+  run (static, no shell): distinct pipeline state blocks, which word offsets
+  vary and with what values, or how chosen offsets occur together. Where a
+  register lives: `0x4005d8xx` block, 184/188/192 depth/stencil, 208 blend.
 - `scripts/perf-boot <secs> <title.exe>` — `perf` on the title inside a soak;
   samples per 250 ms by title / zlib / hash / other, plus busy guest threads.
   No call graphs (`perf_event_paranoid=2`). Boot-to-prompt = first log line →

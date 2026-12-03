@@ -8,6 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod args;
 mod census;
+mod descriptions;
 mod frames;
 mod inspect;
 mod run;
@@ -257,6 +258,20 @@ enum Command {
         #[arg(long)]
         missing: bool,
     },
+    /// Read a `VICTORY_DESCRIPTION_DUMP` folder: the distinct pipeline state
+    /// blocks of one kind, which word offsets vary and with what values, or
+    /// (`--words`) how chosen offsets occur together.
+    Descriptions {
+        dir: PathBuf,
+        /// The blocks whose first word starts with these hex digits (the
+        /// graphics-state block by default).
+        #[arg(long, default_value = "4005d8")]
+        block: String,
+        /// Comma-separated byte offsets to tabulate together, e.g.
+        /// `184,188,192,208`.
+        #[arg(long)]
+        words: Option<String>,
+    },
     /// List the `dll!export` pairs an import library describes.
     LibExports {
         lib: PathBuf,
@@ -420,6 +435,9 @@ fn main() -> Result<()> {
             strict,
             missing,
         } => census::run(paths, strict, missing),
+        Command::Descriptions { dir, block, words } => {
+            descriptions::run(&dir, &block, words.as_deref())
+        }
         Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
         Command::ShaderInfo {
             paths,
