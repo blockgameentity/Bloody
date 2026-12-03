@@ -1254,18 +1254,22 @@ extern "win64" fn clear_rtv(
     }
     #[cfg(not(windows))]
     {
-        // Not recorded on this target yet: a pass clears on opening. Said
-        // (bounded) because a title clear that is dropped is a frame of the
-        // wrong colour with nothing else to say why.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            // SAFETY: the title passes four floats (null is tolerated).
-            let colour = unsafe { color.as_ref() }.copied();
-            tracing::warn!(clears = n, ?colour, rects = count, "a title colour clear is not recorded");
+        // Recorded where the title asked for it: passes load their targets,
+        // so this is what clears one. Rectangles are not kept: the whole
+        // view is cleared (said, bounded, when a title asks for less).
+        // SAFETY: the title passes four floats (null is tolerated).
+        let Some(colour) = (unsafe { color.as_ref() }).copied() else {
+            return;
+        };
+        if count > 0 && !rects.is_null() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(clears = n, ?colour, rects = count, "a title colour clear of rectangles clears the whole view");
+            }
         }
-        let _ = (this, handle, rects);
+        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour));
     }
 }
 
@@ -1313,7 +1317,18 @@ extern "win64" fn clear_dsv(
         };
     }
     #[cfg(not(windows))]
-    let _ = (this, handle, flags, depth, stencil, count, rects);
+    {
+        // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
+        let _ = (count, rects);
+        state::clear_target(
+            this,
+            handle,
+            victory_vulkan::stream::ClearValue::DepthStencil {
+                depth: (flags & 1 != 0).then_some(depth),
+                stencil: (flags & 2 != 0).then_some(stencil),
+            },
+        );
+    }
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses

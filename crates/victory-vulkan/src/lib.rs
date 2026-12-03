@@ -46,6 +46,7 @@ pub mod surface;
 pub mod upload;
 pub mod sync;
 pub mod swapchain;
+pub mod target_layout;
 pub mod texture;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;

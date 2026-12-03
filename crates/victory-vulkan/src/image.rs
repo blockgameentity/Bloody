@@ -305,6 +305,7 @@ impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: this object created both and holds the device clone that
         // keeps them valid; the image goes before the memory that backs it.
+        crate::target_layout::forget(self.image);
         unsafe {
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);

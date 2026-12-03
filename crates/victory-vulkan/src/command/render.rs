@@ -36,10 +36,21 @@ pub fn attachment(
     layout: vk::ImageLayout,
     clear: vk::ClearValue,
 ) -> vk::RenderingAttachmentInfo<'static> {
+    attachment_with(view, layout, clear, vk::AttachmentLoadOp::CLEAR)
+}
+
+/// One attachment stored on completion, loaded as `load` says: a title's
+/// target that earlier passes drew into is kept (`LOAD`), not cleared.
+pub fn attachment_with(
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+    clear: vk::ClearValue,
+    load: vk::AttachmentLoadOp,
+) -> vk::RenderingAttachmentInfo<'static> {
     vk::RenderingAttachmentInfo::default()
         .image_view(view)
         .image_layout(layout)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .load_op(load)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(clear)
 }
@@ -105,6 +116,75 @@ impl CommandBuffer<'_> {
         // can open a pass and then draw with neither.
         self.set_viewport(&[viewport_of(extent)]);
         self.set_scissor(&[scissor_of(extent)]);
+    }
+
+    /// [`begin_rendering`](Self::begin_rendering) with a load op per
+    /// attachment: a title's target keeps what earlier passes drew unless it
+    /// holds nothing yet (`crate::target_layout`).
+    pub fn begin_rendering_loads(
+        &self,
+        color: &[(vk::ImageView, vk::AttachmentLoadOp)],
+        depth: Option<(vk::ImageView, vk::AttachmentLoadOp)>,
+        extent: vk::Extent2D,
+        clears: &[vk::ClearValue],
+    ) {
+        let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color
+            .iter()
+            .enumerate()
+            .map(|(index, (view, load))| {
+                attachment_with(
+                    *view,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    clears.get(index).copied().unwrap_or_default(),
+                    *load,
+                )
+            })
+            .collect();
+        let depth_attachment = depth.map(|(view, load)| {
+            attachment_with(
+                view,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                clears.get(color.len()).copied().unwrap_or_default(),
+                load,
+            )
+        });
+        let mut info = vk::RenderingInfo::default()
+            .render_area(render_area(extent))
+            .layer_count(1)
+            .color_attachments(&color_attachments);
+        if let Some(ref depth_attachment) = depth_attachment {
+            info = info.depth_attachment(depth_attachment);
+        }
+        // SAFETY: as `begin_rendering`.
+        unsafe { self.device().cmd_begin_rendering(self.raw(), &info) };
+        self.pass_open.set(true);
+        self.set_viewport(&[viewport_of(extent)]);
+        self.set_scissor(&[scissor_of(extent)]);
+    }
+
+    /// Clears attachments of the open pass (`vkCmdClearAttachments`), over
+    /// the whole `extent`: a title clearing the target it is drawing into.
+    pub fn clear_attachments(&self, clears: &[vk::ClearAttachment], extent: vk::Extent2D) {
+        let rects = [vk::ClearRect { rect: render_area(extent), base_array_layer: 0, layer_count: 1 }];
+        // SAFETY: a pass is open (the caller checked) and names the attachments.
+        unsafe { self.device().cmd_clear_attachments(self.raw(), clears, &rects) };
+    }
+
+    /// Clears a depth/stencil image outside a pass; `layout` is `GENERAL`
+    /// or `TRANSFER_DST_OPTIMAL`, `aspect` the planes the title cleared.
+    pub fn clear_depth_image(
+        &self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        aspect: vk::ImageAspectFlags,
+        value: vk::ClearDepthStencilValue,
+    ) {
+        let ranges = [vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(vk::REMAINING_MIP_LEVELS)
+            .layer_count(vk::REMAINING_ARRAY_LAYERS)];
+        // SAFETY: recording is open, outside a pass, the image in a layout a clear may write.
+        unsafe { self.device().cmd_clear_depth_stencil_image(self.raw(), image, layout, &value, &ranges) };
     }
 
     /// Closes the rendering pass `begin_rendering` opened.

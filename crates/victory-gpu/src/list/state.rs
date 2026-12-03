@@ -175,6 +175,41 @@ pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
 }
 
 pub(super) use super::ignored_state as scissors;
+
+/// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:
+/// the title's clear of the image behind `view`, recorded in its place in
+/// the list (`victory_vulkan::stream::Command::ClearTarget`). Passes load
+/// what a target holds (`victory_vulkan::target_layout`), so these clears
+/// are what clears it, as on the console.
+pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream::ClearValue) {
+    let Some(queue) = crate::record::shared() else {
+        return;
+    };
+    let recorder = queue.lock();
+    let Some(record) = crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view)) else {
+        crate::target::missed(view);
+        return;
+    };
+    let Some(desc) = crate::resource::description_of(record.resource) else {
+        return;
+    };
+    if crate::target::image(recorder.device(), record.resource, &desc).is_none() {
+        return;
+    }
+    let Some((image, _, format, _, _)) = crate::target::handles(record.resource) else {
+        return;
+    };
+    drop(recorder);
+    let Some(mut list) = super::vulkan(this) else {
+        return;
+    };
+    use victory_vulkan::stream::{Command, handles};
+    list.stream_mut().push(Command::ClearTarget {
+        image: handles::image(image),
+        format: handles::format(format),
+        value,
+    });
+}
 /// `OMSetRenderTargets`: counted, and each target names a title resource
 /// whose Vulkan image is made here if it is not there yet.
 ///

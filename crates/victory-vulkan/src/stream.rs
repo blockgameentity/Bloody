@@ -23,6 +23,7 @@
 use ash::vk;
 
 use crate::command::{Barrier, CommandBuffer, MultiDraw, MultiDrawIndexed};
+pub use crate::target_layout::ClearValue;
 
 /// One recorded operation, with its arguments by value.
 ///
@@ -72,6 +73,16 @@ pub enum Command {
         extent: vk::Extent2D,
         /// What the colour attachments are cleared to.
         clear: [f32; 4],
+    },
+    /// A title's `ClearRenderTargetView` / `ClearDepthStencilView`, whole
+    /// image: inside the open pass when the image is one of its attachments
+    /// (`vkCmdClearAttachments`), else as a transfer clear outside a pass.
+    ClearTarget {
+        /// The image, its format.
+        image: vk::Image,
+        format: vk::Format,
+        /// A colour clear, or a depth/stencil one.
+        value: ClearValue,
     },
     /// Binds a pipeline and the layout its later commands use.
     BindPipeline {
@@ -621,7 +632,10 @@ impl Stream {
         // still says what the title did, and this is only how it is replayed.
         let mut held: Option<&Command> = None;
         let mut held_sets: Option<&Command> = None;
-        let mut open_color: Vec<(vk::Image, vk::Format)> = Vec::new();
+        let mut open = crate::target_layout::OpenPass::default();
+        let mut last_begin: Option<&Command> = None;
+        let mut last_bind: Option<&Command> = None;
+        let mut last_sets: Option<&Command> = None;
         let draw_limit: Option<usize> = {
             static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             *LIMIT.get_or_init(|| {
@@ -648,30 +662,49 @@ impl Stream {
                 }
                 draws_in_pass += 1;
             }
-            if let Command::BeginTarget { color, .. } = command {
-                open_color.clear();
-                for (image, _, format) in color {
-                    open_color.push((*image, *format));
+            if let Command::ClearTarget { image, format, value } = command {
+                // A title clear: inside the pass when it falls on one of the
+                // pass's attachments. Otherwise the pass is closed for the
+                // transfer clear and opened again over the same targets --
+                // now loading them -- with the graphics bind and sets that a
+                // closed pass loses, so the draws after the clear still draw.
+                if commands.pass_is_open() && !open.holds(*image, *value) {
+                    commands.end_rendering();
+                    open.close(commands);
+                    crate::target_layout::record_clear(commands, *image, *format, *value, &open);
+                    if let Some(begin) = last_begin {
+                        begin.record(commands)?;
+                        if let Command::BeginTarget { color, depth, extent, .. } = begin {
+                            open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
+                            open.depth = depth.map(|(i, _, f)| (i, f));
+                            open.extent = *extent;
+                        }
+                        for again in [last_bind, last_sets].into_iter().flatten() {
+                            again.record(commands)?;
+                        }
+                        commands.bind_graphics(last_bind.is_some());
+                    }
+                } else {
+                    crate::target_layout::record_clear(commands, *image, *format, *value, &open);
                 }
+                continue;
+            }
+            if let Command::BeginTarget { color, depth, extent, .. } = command {
+                open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
+                open.depth = depth.map(|(i, _, f)| (i, f));
+                open.extent = *extent;
+                last_begin = Some(command);
+            }
+            match command {
+                Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, .. } => last_bind = Some(command),
+                Command::BindDescriptorSets { point: vk::PipelineBindPoint::GRAPHICS, .. }
+                | Command::PushDescriptorBuffer { point: vk::PipelineBindPoint::GRAPHICS, .. } => last_sets = Some(command),
+                _ => {}
             }
             command.record(commands)?;
-            if matches!(command, Command::EndRendering) && !open_color.is_empty() {
-                let barriers: Vec<Barrier> = open_color
-                    .drain(..)
-                    .map(|(image, format)| Barrier::Image {
-                        image,
-                        aspect: crate::format::aspect(format),
-                        from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        to: vk::ImageLayout::GENERAL,
-                        src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        dst: vk::PipelineStageFlags2::ALL_COMMANDS,
-                        src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ
-                            | vk::AccessFlags2::TRANSFER_READ
-                            | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
-                    })
-                    .collect();
-                commands.barrier(&barriers);
+            if matches!(command, Command::EndRendering) {
+                open.close(commands);
+                last_begin = None;
             }
             if opens {
                 if let Some(bind) = held.take() {
@@ -711,26 +744,11 @@ impl Stream {
                 _ => {}
             }
         }
-        if !open_color.is_empty() {
+        if !open.color.is_empty() {
             if commands.pass_is_open() {
                 commands.end_rendering();
             }
-            let barriers: Vec<Barrier> = open_color
-                .drain(..)
-                .map(|(image, format)| Barrier::Image {
-                    image,
-                    aspect: crate::format::aspect(format),
-                    from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    to: vk::ImageLayout::GENERAL,
-                    src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    dst: vk::PipelineStageFlags2::ALL_COMMANDS,
-                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ
-                        | vk::AccessFlags2::TRANSFER_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
-                })
-                .collect();
-            commands.barrier(&barriers);
+            open.close(commands);
         }
         Ok(())
     }
@@ -748,6 +766,13 @@ impl Command {
                 clears,
             } => commands.begin_rendering(color, *depth, *extent, clears),
             Command::EndRendering => commands.end_rendering(),
+            Command::ClearTarget { image, format, value } => crate::target_layout::record_clear(
+                commands,
+                *image,
+                *format,
+                *value,
+                &crate::target_layout::OpenPass::default(),
+            ),
             Command::BeginTarget {
                 color,
                 depth,
@@ -757,34 +782,33 @@ impl Command {
                 let mut barriers = Vec::with_capacity(color.len() + usize::from(depth.is_some()));
                 let mut views = Vec::with_capacity(color.len());
                 for (image, view, format) in color {
+                    // From where the target was left: a target earlier
+                    // passes drew into is loaded, not cleared from
+                    // `UNDEFINED` (`crate::target_layout`). The source side
+                    // names every write (the last pass's store, a clear) so
+                    // the transition is ordered after them.
+                    let from = crate::target_layout::get(*image);
                     barriers.push(crate::command::Barrier::Image {
                         image: *image,
- aspect: crate::format::aspect(*format),
-                        from: vk::ImageLayout::UNDEFINED,
+                        aspect: crate::format::aspect(*format),
+                        from,
                         to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        // The target may have been written by the pass
-                        // before this one, whose store is a
-                        // `COLOR_ATTACHMENT_WRITE` at `END_OF_RENDERING`.
-                        // Naming neither side was
-                        // SYNC-HAZARD-WRITE-AFTER-WRITE: the layout
-                        // transition is itself a write, and nothing ordered
-                        // it after the storeOp. The contents are still
-                        // discarded (`UNDEFINED`), which is what allows the
-                        // transition to be cheap; it is the *ordering* that
-                        // was missing.
                         src: vk::PipelineStageFlags2::ALL_COMMANDS,
                         dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        src_access: vk::AccessFlags2::MEMORY_WRITE,
+                        dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     });
-                    views.push(*view);
+                    views.push((*view, crate::target_layout::load_op(from)));
+                    crate::target_layout::set(*image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                 }
                 let mut depth_view = None;
                 if let Some((image, view, format)) = depth {
+                    let from = crate::target_layout::get(*image);
                     barriers.push(crate::command::Barrier::Image {
                         image: *image,
- aspect: crate::format::aspect(*format),
-                        from: vk::ImageLayout::UNDEFINED,
+                        aspect: crate::format::aspect(*format),
+                        from,
                         // A depth-and-stencil target needs the *combined*
                         // attachment layout: with a stencil aspect in the
                         // mask, `DEPTH_ATTACHMENT_OPTIMAL` is
@@ -795,11 +819,14 @@ impl Command {
                         // satisfies both.
                         to: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         src: vk::PipelineStageFlags2::ALL_COMMANDS,
-                        dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
-                        src_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                        dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        src_access: vk::AccessFlags2::MEMORY_WRITE,
+                        dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     });
-                    depth_view = Some(*view);
+                    depth_view = Some((*view, crate::target_layout::load_op(from)));
+                    crate::target_layout::set(*image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 }
                 commands.barrier(&barriers);
                 // One clear per attachment. A depth attachment takes the
@@ -848,7 +875,7 @@ impl Command {
                         },
                     });
                 }
-                commands.begin_rendering(&views, depth_view, *extent, &clears);
+                commands.begin_rendering_loads(&views, depth_view, *extent, &clears);
             }
             Command::BindPipeline {
                 point,
@@ -1074,6 +1101,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::Barrier(_) => "barrier",
         Command::BeginRendering { .. } => "begin_rendering",
         Command::BeginTarget { .. } => "begin_target",
+        Command::ClearTarget { .. } => "clear_target",
         Command::EndRendering => "end_rendering",
         Command::BindPipeline { .. } => "bind_pipeline",
         Command::PushConstants { .. } => "push_constants",
