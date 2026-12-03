@@ -21,10 +21,12 @@
 //! and the counter it moves is the half of the blocked reason this module owns.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHasher;
 
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Bound, Graphics, Layout, Pipeline, Stage};
@@ -32,13 +34,13 @@ use victory_vulkan::stream::Command;
 use victory_vulkan::stream::handles::Point;
 
 use super::Shader;
-use super::draw_state::Draw;
+use super::draw_state::State;
 use crate::object::This;
 
 /// Every pipeline made so far, by the stages and hashes it is built from.
 /// An entry with `None` is a pipeline that was asked for and refused, kept so
 /// that a title binding it every frame costs one lookup and no second warning.
-static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
+static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> = OnceLock::new();
 
 /// One pipeline's slot: the map is locked to find or add it and not while it
 /// is built, so a compile blocks only the lookups of that same pipeline.
@@ -93,10 +95,10 @@ pub(crate) fn counts() -> (u64, u64) {
 /// without it (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`). The
 /// list a bind is re-inserted into knows those formats; the remembered command
 /// does not.
-pub(crate) fn remember_bind(this: This, shaders: &[Arc<Shader>], command: Command) {
+pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, command: Command) {
     super::draw_state::edit(this, |d| {
         d.bind_topology = Some(d.topology_class());
-        d.bind = Some((command, shaders.to_vec()));
+        d.bind = Some((command, Arc::clone(shaders)));
     });
 }
 
@@ -124,7 +126,7 @@ pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
 /// attachment formats are checked against the pass it is drawn in, so the
 /// formats the title's last `OMSetRenderTargets` named are what this builds
 /// it for, and two passes with different formats are two pipelines.
-pub(crate) fn bind_command(draw: &Draw, shaders: &[Arc<Shader>]) -> Option<Command> {
+pub(crate) fn bind_command(draw: &State, shaders: &[Arc<Shader>]) -> Option<Command> {
     if shaders.is_empty() {
         return None;
     }
@@ -151,16 +153,18 @@ pub(crate) fn bind_command(draw: &Draw, shaders: &[Arc<Shader>]) -> Option<Comma
     // first version did. The answer is neither: refuse *now* and let the next
     // bind that arrives after a pass opens build it, which is what `MADE`'s
     // "refused" entry has to stop being.
-    let Some((color, depth)) = draw.formats.clone() else {
+    let Some(formats) = &draw.formats else {
         // Not remembered as a refusal: this one is expected, and the same
         // pipeline is made on the next bind once a pass exists.
-        if std::env::var_os("VICTORY_PIPELINE_WAIT").is_some() {
+        static SAY: OnceLock<bool> = OnceLock::new();
+        if *SAY.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT").is_some()) {
             tracing::info!(shaders = ?shaders, "a pipeline waits for its first pass");
         }
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    bind_for(draw, shaders, &color, depth, draw.topology_class())
+    let (color, depth) = (&formats.0, formats.1);
+    bind_for(draw, shaders, color, depth, draw.topology_class())
 }
 
 /// The stream command that binds the pipeline standing for `shaders` **in a
@@ -170,7 +174,7 @@ pub(crate) fn bind_command(draw: &Draw, shaders: &[Arc<Shader>]) -> Option<Comma
 /// caller that is inserting a bind into a list knows which pass it is inserting
 /// into. Two passes of one title pipeline are two host pipelines.
 pub(crate) fn bind_for(
-    draw: &Draw,
+    draw: &State,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -187,7 +191,7 @@ pub(crate) fn bind_for(
         draw,
     );
     super::counters::lookup();
-    let slot = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock().entry(key).or_default().clone();
+    let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
     // The slot is initialised once per key: that is the miss.
     slot.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
@@ -206,13 +210,13 @@ pub(crate) fn bind_for(
 /// views only. A caller inserting a bind into a list has the opening command in
 /// hand and this is the whole of what it can say about which pipeline is legal
 /// there.
-pub(crate) fn bind_in(draw: &Draw, shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
+pub(crate) fn bind_in(draw: &State, shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
     let Command::BeginTarget { color, depth, .. } = command else {
         return None;
     };
     // `as_raw` rather than the type's name: this crate has no `ash`, and a
     // format is a word here for the same reason it is one in `key`.
-    let color: Vec<i32> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
+    let color: smallvec::SmallVec<[i32; 8]> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
     bind_for(
         draw,
         shaders,
@@ -308,7 +312,7 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
 
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(
-    draw: &Draw,
+    draw: &State,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -638,53 +642,62 @@ fn make(
     }
 }
 
-/// Includes vertex stride and input-element layout in the pipeline cache key so
-/// two draws or PSOs with different vertex layouts never collide.
+/// What makes two binds the same host pipeline: the stages and their hashes,
+/// the pass's formats (a pipeline is fixed to them: two draws of one title
+/// pipeline into two differently formatted targets are two host pipelines,
+/// and sharing one would be the validation error dynamic rendering reports
+/// rather than a wrong colour), the topology class, and the vertex layout the
+/// list stated (stride, input elements, blend, depth and stencil), so two
+/// draws or PSOs with different vertex layouts never collide.
+///
+/// A 128-bit XXH3 digest of those, streamed: this is asked on every pipeline
+/// bind and every pass a list injects one into, and the string it used to be
+/// (a dozen `format!`s, hashed with SipHash) was most of what a bind cost.
 fn key_with_vertex(
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
     topology: u32,
-    draw: &Draw,
-) -> String {
-    let mut k = key(shaders, color, depth, topology);
-    k.push_str(&format!("@s{}", draw.stride.unwrap_or(0)));
-    if let Some(blend) = draw.blend {
-        k.push_str(&format!("@b{blend:x}"));
-    }
-    if let Some([d, s, m]) = draw.depth_stencil {
-        k.push_str(&format!("@z{d:x}.{s:x}.{m:x}"));
-    }
-    for &(fmt, off, slot) in &draw.elements {
-        k.push_str(&format!(",{fmt}:{off}:{slot}"));
-    }
-    k
-}
-
-/// The stages and hashes a pipeline is built from, which is what makes two
-/// title pipelines the same pipeline here.
-fn key(shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32) -> String {
-    let mut key = String::with_capacity(shaders.len() * 24 + 8 * color.len() + 8);
+    draw: &State,
+) -> u128 {
+    use xxhash_rust::xxh3::Xxh3;
+    let mut h = Xxh3::new();
+    let mut word = |h: &mut Xxh3, w: u32| h.update(&w.to_le_bytes());
+    // A count before each list, a tag before each option: no two inputs
+    // stream the same bytes.
+    word(&mut h, shaders.len() as u32);
     for shader in shaders {
-        key.push_str(shader.stage);
-        key.push(':');
-        key.push_str(shader.hash());
-        key.push(';');
+        h.update(shader.stage.as_bytes());
+        h.update(&[0]);
+        h.update(shader.hash().as_bytes());
+        h.update(&[0]);
     }
-    // The pass's formats, which a pipeline is fixed to: two draws of one
-    // title pipeline into two differently formatted targets are two host
-    // pipelines, and sharing one would be the validation error dynamic
-    // rendering reports rather than a wrong colour.
-    key.push('|');
-    for bits in color {
-        key.push_str(&format!("{bits:08x},"));
+    word(&mut h, color.len() as u32);
+    for &bits in color {
+        word(&mut h, bits as u32);
     }
-    if let Some(bits) = depth {
-        key.push('/');
-        key.push_str(&format!("{bits:08x}"));
+    word(&mut h, u32::from(depth.is_some()));
+    word(&mut h, depth.unwrap_or(0) as u32);
+    word(&mut h, topology);
+    word(&mut h, draw.stride.unwrap_or(0));
+    word(&mut h, draw.blend.map_or(0, |_| 1));
+    word(&mut h, draw.blend.unwrap_or(0));
+    match draw.depth_stencil {
+        Some(words) => {
+            word(&mut h, 1);
+            for w in words {
+                word(&mut h, w);
+            }
+        }
+        None => word(&mut h, 0),
     }
-    key.push_str(&format!("#{topology}"));
-    key
+    word(&mut h, draw.elements.len() as u32);
+    for &(format, offset, slot) in draw.elements.iter() {
+        word(&mut h, format);
+        word(&mut h, offset);
+        word(&mut h, slot);
+    }
+    h.digest128()
 }
 
 #[cfg(test)]
@@ -692,16 +705,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_key_names_the_stages_hashes_and_the_pass() {
+    fn a_key_names_the_pass_and_the_vertex_layout() {
+        let d = State::default();
+        let key = |color: &[i32], depth, topology, d: &State| key_with_vertex(&[], color, depth, topology, d);
         // No shaders is still a pass: the formats are what make two pipelines
         // of the same shaders different host pipelines.
-        assert_eq!(key(&[], &[], None, 4), "|#4");
-        assert_eq!(key(&[], &[0x25], Some(0x7e), 4), "|00000025,/0000007e#4");
-        assert_ne!(key(&[], &[0x25], None, 4), key(&[], &[0x25], None, 17));
+        assert_eq!(key(&[0x25], Some(0x7e), 4, &d), key(&[0x25], Some(0x7e), 4, &d));
+        assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25], None, 17, &d));
+        assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25], Some(0), 4, &d));
+        assert_ne!(key(&[0x25], None, 4, &d), key(&[0x25, 0], None, 4, &d));
+        let strided = State { stride: Some(16), ..State::default() };
+        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &strided));
+        let blended = State { blend: Some(0), ..State::default() };
+        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &blended));
+        let laid = State { elements: [(1, 0, 0)].into(), ..State::default() };
+        assert_ne!(key(&[], None, 4, &d), key(&[], None, 4, &laid));
     }
 
     #[test]
     fn a_bind_needs_a_shader() {
-        assert!(bind_command(&Draw::default(), &[]).is_none());
+        assert!(bind_command(&State::default(), &[]).is_none());
     }
 }

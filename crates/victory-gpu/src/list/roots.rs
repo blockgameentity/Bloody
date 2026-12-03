@@ -73,6 +73,12 @@ pub(crate) fn set(compute: bool, slot: u32, address: u64) {
 
 /// Every set root argument, as `(slot, address)` pairs.
 pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
+    set_roots(compute).to_vec()
+}
+
+/// [`parameters`] without a heap allocation: a signature has at most 64
+/// slots and a draw sets a handful.
+fn set_roots(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
     let roots = ROOTS.lock()[which(compute)];
     roots
         .iter()
@@ -83,7 +89,6 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
         })
         .collect()
 }
-
 /// Writes the block a shader reads with the arguments in force.
 ///
 /// Called after every root-argument call and once per pass: a draw between two
@@ -171,10 +176,10 @@ fn stamp_table_slots(table_host: u64) {
         // every slot of every frame, and 2000 of those lines pushed a run's
         // real error out of `report.txt`'s `last output`.
         if dev_addr != 0 {
-            use std::collections::HashSet;
+            use rustc_hash::FxHashSet as HashSet;
             use std::sync::OnceLock;
             static SAID: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-            let seen = SAID.get_or_init(|| Mutex::new(HashSet::new()));
+            let seen = SAID.get_or_init(|| Mutex::new(HashSet::default()));
             let first = seen.lock().insert((slot_addr, dev_addr));
             if first {
                 // SAFETY: the slot is the 32-byte descriptor slot just
@@ -343,8 +348,8 @@ pub(crate) fn compute_offset() -> u32 {
 }
 
 /// The root arguments in force as the device addresses a shader reads.
-fn device_words(compute: bool) -> Vec<(u32, u64)> {
-    parameters(compute)
+fn device_words(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
+    set_roots(compute)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
         .map(|(slot, at)| {

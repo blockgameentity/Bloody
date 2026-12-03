@@ -1489,9 +1489,12 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         let draw = crate::pipeline::draw_state::snapshot(this);
         let command = crate::pipeline::vulkan::bind_command(&draw, &shaders).filter(|_| !skipped);
         if let Some(command) = command {
+            // Our snapshot is let go before the list's state changes: a state
+            // still shared is copied whole by the change.
+            drop(draw);
             // Kept as the list's state as well: its submission re-emits it
             // into each pass.
-            crate::pipeline::vulkan::remember_bind(this, &crate::pipeline::shaders_of(pipeline), command.clone());
+            crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
@@ -1511,7 +1514,6 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             let none = victory_vulkan::stream::Command::unbind(
                 victory_vulkan::stream::handles::graphics(),
             );
-            crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
             // A pipeline bound before this list's first `OMSetRenderTargets`
             // is not refused, it is waiting for a pass to be built for
             // (`vulkan::bind_command`): the list has no pass open, so no draw
@@ -1523,9 +1525,11 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             let waiting = !skipped && !shaders.is_empty() && draw.formats.is_none();
             if !waiting {
                 crate::pipeline::unbound::note("set_pipeline", &draw, &shaders, skipped);
-                if let Some(mut list) = vulkan(this) {
-                    list.stream_mut().push(none);
-                }
+            }
+            drop(draw);
+            crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
+            if !waiting && let Some(mut list) = vulkan(this) {
+                list.stream_mut().push(none);
             }
         }
         state::saw_pipeline();

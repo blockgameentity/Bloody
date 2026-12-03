@@ -12,18 +12,27 @@
 //! [`snapshot`] and work on that.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::BuildHasherDefault;
+use std::ops::Deref;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHasher;
 use victory_vulkan::stream::Command;
 
 use crate::pipeline::Shader;
 
-/// What one list has set so far.
+/// The shaders a bind was made from, shared with the pipeline that owns them.
+pub(crate) type Shaders = Arc<[Arc<Shader>]>;
+
+/// Colour and depth formats of a pass.
+pub(crate) type Formats = (Vec<i32>, Option<i32>);
+
+/// What one list has set at one moment.
 #[derive(Clone, Default)]
-pub(crate) struct Draw {
+pub(crate) struct State {
     /// The graphics bind in force, and the shaders it was made from.
-    pub(crate) bind: Option<(Command, Vec<Arc<Shader>>)>,
+    pub(crate) bind: Option<(Command, Shaders)>,
     /// The topology class `bind` was made for.
     pub(crate) bind_topology: Option<u32>,
     /// `IASetPrimitiveTopology`, as stated.
@@ -31,53 +40,141 @@ pub(crate) struct Draw {
     /// The vertex stride last stated.
     pub(crate) stride: Option<u32>,
     /// The bound pipeline's input layout: `(format, offset, slot)`.
-    pub(crate) elements: Vec<(u32, u32, u32)>,
+    pub(crate) elements: Arc<[(u32, u32, u32)]>,
     /// The bound pipeline's `CB_BLEND0_CONTROL`, when its description named one.
     pub(crate) blend: Option<u32>,
     /// The bound pipeline's depth and stencil words, likewise.
     pub(crate) depth_stencil: Option<[u32; 3]>,
     /// Colour and depth formats of the pass the last `OMSetRenderTargets` named.
-    pub(crate) formats: Option<(Vec<i32>, Option<i32>)>,
+    pub(crate) formats: Option<Arc<Formats>>,
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,
-    /// The state at each pass this list opened, in order (each with no
-    /// `opens` of its own).
-    pub(crate) opens: Vec<Draw>,
+}
+
+/// What one list has set so far: its state now, and its state at each pass it
+/// opened.
+///
+/// Both halves are shared, not copied: a [`snapshot`] is two reference-count
+/// increments, and a change copies the state only when something (a snapshot
+/// held across the change, or a pass-open record) still points at the old
+/// one. Before this a snapshot deep-copied every field and every earlier
+/// pass's copy, per draw.
+#[derive(Clone)]
+pub(crate) struct Draw {
+    state: Arc<State>,
+    /// The state at each pass this list opened, in order.
+    pub(crate) opens: Arc<Vec<Arc<State>>>,
+}
+
+/// A list that has set nothing shares one empty state, so asking for it
+/// allocates nothing.
+impl Default for Draw {
+    fn default() -> Draw {
+        static EMPTY: LazyLock<Draw> =
+            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default() });
+        EMPTY.clone()
+    }
+}
+
+impl Deref for Draw {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
 }
 
 /// Records list `this`'s state as a pass opens.
 pub(crate) fn note_pass_open(this: crate::object::This) {
-    edit(this, |d| {
-        let mut at = d.clone();
-        at.opens.clear();
-        d.opens.push(at);
+    with_list(this, |d| {
+        let at = Arc::clone(&d.state);
+        Arc::make_mut(&mut d.opens).push(at);
     });
 }
 
-impl Draw {
+impl State {
     /// The topology class a pipeline is built for.
     pub(crate) fn topology_class(&self) -> u32 {
         super::topology::normal(self.topology.unwrap_or(super::topology::DEFAULT))
     }
 }
 
-static LISTS: Mutex<Option<HashMap<usize, Draw>>> = Mutex::new(None);
+type Lists = HashMap<usize, Draw, BuildHasherDefault<FxHasher>>;
 
-/// Changes list `this`'s state.
-pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) -> R {
+static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
+
+fn with_list<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) -> R {
     let mut lists = LISTS.lock();
-    change(lists.get_or_insert_with(HashMap::new).entry(this as usize).or_default())
+    change(lists.get_or_insert_with(Lists::default).entry(this as usize).or_default())
 }
 
-/// A copy of list `this`'s state.
+/// Changes list `this`'s state.
+pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State) -> R) -> R {
+    with_list(this, |d| change(Arc::make_mut(&mut d.state)))
+}
+
+/// List `this`'s state, shared: no copy of any field.
 pub(crate) fn snapshot(this: crate::object::This) -> Draw {
     LISTS.lock().as_ref().and_then(|m| m.get(&(this as usize)).cloned()).unwrap_or_default()
+}
+
+/// The vertex stride list `this` last stated.
+pub(crate) fn stride(this: crate::object::This) -> Option<u32> {
+    LISTS.lock().as_ref().and_then(|m| m.get(&(this as usize))?.state.stride)
 }
 
 /// A reset (or release) forgets what the list had set.
 pub(crate) fn reset(this: crate::object::This) {
     if let Some(m) = LISTS.lock().as_mut() {
         m.remove(&(this as usize));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(n: usize) -> crate::object::This {
+        n as crate::object::This
+    }
+
+    #[test]
+    fn a_snapshot_does_not_see_later_changes() {
+        let a = list(0x1000);
+        edit(a, |d| d.stride = Some(16));
+        let before = snapshot(a);
+        edit(a, |d| d.stride = Some(32));
+        assert_eq!(before.stride, Some(16));
+        assert_eq!(snapshot(a).stride, Some(32));
+        assert_eq!(stride(a), Some(32));
+        reset(a);
+    }
+
+    #[test]
+    fn a_pass_keeps_the_state_it_opened_with() {
+        let a = list(0x2000);
+        edit(a, |d| d.stride = Some(20));
+        note_pass_open(a);
+        edit(a, |d| d.stride = Some(24));
+        note_pass_open(a);
+        let now = snapshot(a);
+        assert_eq!(now.stride, Some(24));
+        assert_eq!(now.opens.iter().map(|s| s.stride).collect::<Vec<_>>(), [Some(20), Some(24)]);
+        reset(a);
+        assert!(snapshot(a).opens.is_empty());
+    }
+
+    #[test]
+    fn lists_do_not_share_state() {
+        let (a, b) = (list(0x3000), list(0x3008));
+        edit(a, |d| d.topology = Some(17));
+        assert_eq!(snapshot(b).topology, None);
+        edit(b, |d| d.stride = Some(8));
+        assert_eq!(snapshot(a).stride, None);
+        // An untouched list's empty state is shared, and changing one list
+        // leaves it empty for the next.
+        assert_eq!(snapshot(list(0x3010)).stride, None);
+        reset(a);
+        reset(b);
     }
 }

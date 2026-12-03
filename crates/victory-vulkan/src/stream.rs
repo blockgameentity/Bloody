@@ -165,8 +165,8 @@ pub enum Command {
     BindVertexBuffers {
         /// The first binding index.
         first: u32,
-        /// Each buffer with the offset its bind starts at.
-        buffers: Vec<(vk::Buffer, vk::DeviceSize)>,
+        /// Each buffer with the offset its bind starts at (shared: the list's state keeps the bind too, and a clone is a reference count).
+        buffers: std::sync::Arc<[(vk::Buffer, vk::DeviceSize)]>,
     },
     /// Binds the index buffer.
     BindIndexBuffer {
@@ -586,6 +586,17 @@ impl Stream {
     /// The commands, in the order they were recorded.
     pub fn commands(&self) -> &[Command] {
         &self.commands
+    }
+
+    /// The commands, handed over: a caller that rebuilds a stream moves them
+    /// instead of cloning each.
+    pub fn into_commands(self) -> Vec<Command> {
+        self.commands
+    }
+
+    /// A stream of `commands`, in that order.
+    pub fn from_commands(commands: Vec<Command>) -> Stream {
+        Stream { commands }
     }
 
     /// How many commands the stream holds.

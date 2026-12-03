@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use super::Shader;
-use super::draw_state::Draw;
+use super::draw_state::State;
 
 /// Totals per distinct `(site, reason, shaders)`, and per `(site, reason)`.
 #[derive(Default)]
@@ -25,7 +25,7 @@ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// The reason `shaders` have no bind in the state `draw`.
-fn reason(draw: &Draw, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
+fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
     if shaders.is_empty() {
         "the pipeline has no shader container"
     } else if skipped || super::skipped_among(shaders).is_some() {
@@ -38,7 +38,7 @@ fn reason(draw: &Draw, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
 }
 
 /// Records that a bind of `shaders` at `site` became a bind of no pipeline.
-pub(crate) fn note(site: &'static str, draw: &Draw, shaders: &[Arc<Shader>], skipped: bool) {
+pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) {
     let why = reason(draw, shaders, skipped);
     let total = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let mut guard = SEEN.lock();

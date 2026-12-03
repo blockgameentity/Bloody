@@ -504,11 +504,11 @@ struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
-    shaders: Vec<Arc<Shader>>,
+    shaders: draw_state::Shaders,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// Per-pipeline D3D12 input layout elements: `(dxgi_format, byte_offset, input_slot)`.
-    input_elements: Vec<(u32, u32, u32)>,
+    input_elements: Arc<[(u32, u32, u32)]>,
     /// Target 0's `CB_BLEND0_CONTROL`, from a console description's state
     /// block (`description::blend`); `None` where nothing described it.
     blend: Option<u32>,
@@ -550,25 +550,25 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let frame = crate::frame::current();
-    for shader in &p.shaders {
+    for shader in p.shaders.iter() {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash(), "first bind");
     }
 }
 
     /// The containers a pipeline was made from: what its first bind
     /// translates and fixes into a Vulkan pipeline ([`vulkan::bind_command`]).
-    pub(crate) fn shaders_of(this: This) -> Vec<Arc<Shader>> {
+    pub(crate) fn shaders_of(this: This) -> draw_state::Shaders {
         if this.is_null() {
-            return Vec::new();
+            return Arc::default();
         }
         pipeline(this).shaders.clone()
     }
 
     /// The `D3D12_INPUT_LAYOUT_DESC` elements parsed from this pipeline's
     /// creation stream: `(dxgi_format, byte_offset, input_slot)`.
-    pub(crate) fn input_elements_of(this: This) -> Vec<(u32, u32, u32)> {
+    pub(crate) fn input_elements_of(this: This) -> Arc<[(u32, u32, u32)]> {
         if this.is_null() {
-            return Vec::new();
+            return Arc::default();
         }
         pipeline(this).input_elements.clone()
     }
@@ -616,7 +616,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
         .masked
         .get_or_init(|| {
             let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
-            let mut shaders = p.shaders.clone();
+            let mut shaders = p.shaders.to_vec();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
             Some(Arc::new(make::Pending::new(shaders, graphics)))
@@ -792,9 +792,9 @@ fn hand_out_with_elements(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
-        shaders,
+        shaders: shaders.into(),
         bound: std::sync::atomic::AtomicBool::new(false),
-        input_elements,
+        input_elements: input_elements.into(),
         blend,
         depth,
     });

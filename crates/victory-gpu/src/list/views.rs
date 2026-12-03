@@ -81,7 +81,9 @@ pub(crate) extern "win64" fn vertex_buffers(
     }
     // SAFETY: the title passes `count` views.
     let views = unsafe { std::slice::from_raw_parts(views, count as usize) };
-    let mut buffers = Vec::with_capacity(views.len());
+    // A bind names a handful of buffers (D3D12 allows 16).
+    let mut buffers: smallvec::SmallVec<[(victory_vulkan::stream::handles::Buffer, u64); 4]> =
+        smallvec::SmallVec::with_capacity(views.len());
     for view in views {
         match crate::resource::device_place(view.address) {
             Some((buffer, offset)) => {
@@ -150,11 +152,16 @@ pub(crate) extern "win64" fn vertex_buffers(
                 d.stride = Some(view.stride);
                 changed
             });
-        let draw = crate::pipeline::draw_state::snapshot(this);
-        if stride_changed
-            && let Some((_, shaders)) = draw.bind.clone()
-            && let Some(command) = crate::pipeline::vulkan::bind_command(&draw, &shaders)
+        // Only a changed stride re-binds: no snapshot otherwise.
+        let draw = stride_changed.then(|| crate::pipeline::draw_state::snapshot(this));
+        if let Some(draw) = draw
+            && let Some((_, shaders)) = &draw.bind
+            && let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders)
         {
+            // The snapshot is let go first: a state still shared is copied
+            // whole by the change.
+            let shaders = shaders.clone();
+            drop(draw);
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             if let Some(mut list) = super::vulkan(this) {
                 list.stream_mut().push(command);
@@ -222,7 +229,7 @@ pub(crate) extern "win64" fn vertex_buffers(
             );
         }
     }
-    let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers };
+    let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers: buffers[..].into() };
     crate::pipeline::draw_state::edit(this, |d| d.vertex = Some(command.clone()));
     let Some(mut list) = super::vulkan(this) else {
         return;

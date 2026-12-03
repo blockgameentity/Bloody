@@ -263,6 +263,25 @@ impl CommandBuffer<'_> {
         if buffers.is_empty() {
             return;
         }
+        // A bind names a handful of buffers (D3D12 allows 16): on the stack,
+        // since this runs for every vertex bind of every list submitted.
+        const INLINE: usize = 16;
+        if buffers.len() <= INLINE {
+            let mut handles = [vk::Buffer::null(); INLINE];
+            let mut offsets = [0 as vk::DeviceSize; INLINE];
+            for (at, (buffer, offset)) in buffers.iter().enumerate() {
+                handles[at] = *buffer;
+                offsets[at] = *offset;
+            }
+            let n = buffers.len();
+            // SAFETY: recording is open; both arrays live for the call and
+            // Vulkan reads exactly `n` of each.
+            unsafe {
+                self.device()
+                    .cmd_bind_vertex_buffers(self.raw(), first, &handles[..n], &offsets[..n])
+            };
+            return;
+        }
         let handles: Vec<vk::Buffer> = buffers.iter().map(|(buffer, _)| *buffer).collect();
         let offsets: Vec<vk::DeviceSize> = buffers.iter().map(|(_, offset)| *offset).collect();
         // SAFETY: recording is open; both vectors live for the call and

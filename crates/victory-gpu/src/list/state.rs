@@ -109,7 +109,7 @@ pub(super) extern "win64" fn draw_indexed(
 ) {
     crate::probe!("draw_indexed");
     count_draw();
-    crate::frame_dump::record_draw_inputs(indices, first, base, crate::pipeline::draw_state::snapshot(this).stride);
+    crate::frame_dump::record_draw_inputs(indices, first, base, crate::pipeline::draw_state::stride(this));
     // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
     // index counts, to learn which draw paints which part of a picture.
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -323,7 +323,7 @@ pub(super) extern "win64" fn targets(
     if color.is_empty() && depth_pair.is_none() {
         return;
     }
-    crate::pipeline::draw_state::edit(this, |d| d.formats = Some((color_formats, depth_format)));
+    crate::pipeline::draw_state::edit(this, |d| d.formats = Some(std::sync::Arc::new((color_formats, depth_format))));
     // The frame's colour target, which is what a `Present` shows: the first of
     // the pass's colour attachments is the one a screenshot reads back.
     if let Some(resource) = first_color {
@@ -407,14 +407,18 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
         return;
     }
     let draw = crate::pipeline::draw_state::snapshot(this);
-    let Some((_, shaders)) = draw.bind.clone() else {
+    let Some((_, shaders)) = &draw.bind else {
         return;
     };
     // Made before the list is locked, as `set_pipeline` does: making one
     // takes the queue's lock.
-    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, &shaders) else {
+    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders) else {
         return;
     };
+    // The snapshot is let go first: a state still shared is copied whole by
+    // the change.
+    let shaders = shaders.clone();
+    drop(draw);
     crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
     if let Some(mut list) = super::vulkan(this) {
         list.stream_mut().push(command);
