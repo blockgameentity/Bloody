@@ -60,9 +60,16 @@ pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
     LABELS.get_or_init(|| Mutex::new(HashMap::new())).lock().insert(pipeline_raw, label);
 }
 
-/// The shaders of the pipeline with this handle, if it was built here.
-pub(crate) fn pipeline_label(pipeline_raw: u64) -> Option<String> {
-    LABELS.get()?.lock().get(&pipeline_raw).cloned()
+/// Appends the shaders of the pipeline with this handle to `out`, or the
+/// handle itself when it was not built here.
+pub(crate) fn write_label(out: &mut String, pipeline_raw: u64) {
+    use std::fmt::Write;
+    match LABELS.get().and_then(|labels| labels.lock().get(&pipeline_raw).map(|l| out.push_str(l))) {
+        Some(()) => {}
+        None => {
+            let _ = write!(out, "{pipeline_raw:#x}");
+        }
+    }
 }
 
 /// Registers a newly built Vulkan pipeline with its stage names, hashes, and

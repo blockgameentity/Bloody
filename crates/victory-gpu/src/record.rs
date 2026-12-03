@@ -363,72 +363,100 @@ impl Recorder {
     }
 }
 
-/// What one submission was made of, in the words the stream dump uses: the
-/// commands by kind, then the last few in order.
-///
-/// The tail is the part that names a hung command: the GPU stops inside one
-/// of them, and every command before it already finished.
-/// One command in the words a reader can act on: a draw's size, a dispatch's
-/// group counts, and the bare name for everything else.
-///
-/// A hung GPU is inside one command, and "draw" alone does not say whether
-/// that is three vertices or three million.
-fn word(command: &victory_vulkan::stream::Command) -> String {
+/// The words for the last commands of a list, a draw's size and a dispatch's
+/// group counts included, written onto `out`: a hung GPU is inside one
+/// command, and "draw" alone does not say whether that is three vertices or
+/// three million.
+fn write_word(out: &mut String, command: &victory_vulkan::stream::Command) {
+    use std::fmt::Write;
     use victory_vulkan::stream::Command;
-    match command {
+    let _ = match command {
         Command::Draw {
             vertex_count,
             instance_count,
             first_vertex,
             ..
-        } => format!("draw({vertex_count}x{instance_count}@{first_vertex})"),
+        } => write!(out, "draw({vertex_count}x{instance_count}@{first_vertex})"),
         Command::DrawIndexed {
             index_count,
             instance_count,
             ..
-        } => format!("draw_indexed({index_count}x{instance_count})"),
-        Command::Dispatch { x, y, z } => format!("dispatch({x}x{y}x{z})"),
-        other => other.name().to_owned(),
-    }
+        } => write!(out, "draw_indexed({index_count}x{instance_count})"),
+        Command::Dispatch { x, y, z } => write!(out, "dispatch({x}x{y}x{z})"),
+        other => {
+            out.push_str(other.name());
+            Ok(())
+        }
+    };
 }
 
+/// What one submission was made of, in the words the stream dump uses: the
+/// commands by kind, then the last few of each list in order.
+///
+/// The tail is the part that names a hung command: the GPU stops inside one
+/// of them, and every command before it already finished.
+///
+/// Built on every submission (a hang is only ever explained from the last
+/// one), so it is written into one string and looks only at what it prints:
+/// the counts by kind, the last four commands, the distinct pipelines bound.
 fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
-    let mut kinds: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    let mut lists: Vec<String> = Vec::new();
+    use std::fmt::Write;
+    use victory_vulkan::stream::Command;
+    let mut kinds: smallvec::SmallVec<[(&'static str, usize); 32]> = smallvec::SmallVec::new();
+    let mut lists = String::with_capacity(256 * streams.len());
+    let mut bound: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
     for (at, stream) in streams.iter().enumerate() {
-        for (kind, n) in stream.counts() {
-            *kinds.entry(kind).or_insert(0) += n;
+        for command in stream.commands() {
+            let kind = command.name();
+            match kinds.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((kind, 1)),
+            }
         }
         // A submission's lists run one after another, and the GPU is inside
         // exactly one of them: a single tail over all of them names the end of
         // the last list, which is the wrong list whenever the hung draw is in
         // the first.
-        let commands: Vec<String> = stream.commands().iter().map(word).collect();
-        let from = commands.len().saturating_sub(4);
+        if at > 0 {
+            lists.push(' ');
+        }
+        let _ = write!(lists, "list{at}=[");
+        let commands = stream.commands();
+        for (i, command) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
+            if i > 0 {
+                lists.push(' ');
+            }
+            write_word(&mut lists, command);
+        }
         // The pipelines the list binds, in order: the hung draw's shaders are
         // among them, and the last four commands rarely include its bind.
-        let mut bound: Vec<String> = Vec::new();
-        for command in stream.commands() {
-            if let victory_vulkan::stream::Command::BindPipeline { pipeline, .. } = command {
+        let _ = write!(lists, "] pipelines{at}=[");
+        bound.clear();
+        for command in commands {
+            if let Command::BindPipeline { pipeline, .. } = command {
                 let raw = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
-                let label = crate::frame_dump::pipeline_label(raw).unwrap_or_else(|| format!("{raw:#x}"));
-                if !bound.contains(&label) {
-                    bound.push(label);
+                if !bound.contains(&raw) {
+                    if !bound.is_empty() {
+                        lists.push(' ');
+                    }
+                    bound.push(raw);
+                    crate::frame_dump::write_label(&mut lists, raw);
                 }
             }
         }
-        lists.push(format!(
-            "list{at}=[{}] pipelines{at}=[{}]",
-            commands[from..].join(" "),
-            bound.join(" ")
-        ));
+        lists.push(']');
     }
-    let kinds: Vec<String> = kinds
-        .into_iter()
-        .map(|(kind, n)| format!("{kind}={n}"))
-        .collect();
-    format!("{} {}", kinds.join(","), lists.join(" "))
+    kinds.sort_unstable_by_key(|(kind, _)| *kind);
+    let mut out = String::with_capacity(lists.len() + 16 * kinds.len() + 1);
+    for (i, (kind, n)) in kinds.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{kind}={n}");
+    }
+    out.push(' ');
+    out.push_str(&lists);
+    out
 }
 
 /// A queue handed a recorded stream by another thread.
