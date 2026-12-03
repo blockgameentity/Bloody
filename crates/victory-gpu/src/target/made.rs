@@ -228,7 +228,8 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // per frame was a quarter of the run's CPU. A title at 60 Hz still
         // gets one per frame.
         const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(4);
-        if checked.elapsed() < CHECK_EVERY {
+        static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if checked.elapsed() < CHECK_EVERY && !*EVERY.get_or_init(|| std::env::var_os("VICTORY_GLYPH_EVERY").is_some()) {
             return;
         }
         *checked = std::time::Instant::now();
@@ -284,8 +285,8 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
             }
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n <= 4 || n.is_power_of_two() {
-                tracing::info!(n, key = format_args!("{key:#x}"), ?rows, "a mapped texture's written rows reached its image");
+            if n <= 4 || n.is_power_of_two() || std::env::var_os("VICTORY_GLYPH_TRACE").is_some() {
+                tracing::info!(n, frame = crate::frame::current(), key = format_args!("{key:#x}"), ?rows, "a mapped texture's written rows reached its image");
             }
         }
         Err(why) => {

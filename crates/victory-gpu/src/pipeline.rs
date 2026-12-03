@@ -1202,6 +1202,8 @@ pub(crate) mod inject;
 #[cfg(not(windows))]
 pub(crate) mod unbound;
 #[cfg(not(windows))]
+mod integer_inputs;
+#[cfg(not(windows))]
 mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]

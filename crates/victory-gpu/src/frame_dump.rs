@@ -9,6 +9,9 @@
 //!
 //! Completely inert (one `OnceLock` check) when `VICTORY_FRAME_DUMP` is unset.
 
+mod order;
+mod quads;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -114,7 +117,7 @@ pub(crate) fn last_pass_targets() -> Vec<usize> {
 }
 
 /// Queues a compact VB/CBV input preview for one `DrawIndexed` call when
-/// `VICTORY_FRAME_DUMP` is active (at most 64 draws per frame). The title can
+/// `VICTORY_FRAME_DUMP` is active (at most 160 draws per frame). The title can
 /// still be filling the buffers here, so the bytes are read at submission.
 pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
     if dump_path().is_none() {
@@ -122,7 +125,7 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_strid
     }
     let mut st = state().lock();
     let key = (indices, first, base);
-    if st.queued_draw_inputs.len() >= 64
+    if st.queued_draw_inputs.len() >= 160
         || st.draw_inputs.contains_key(&key)
         || st.queued_draw_inputs.iter().any(|(k, _)| *k == key)
     {
@@ -241,6 +244,7 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
             summary.push_str(&format!(" [{}]", w.join(" ")));
         }
     }
+    summary.push_str(&quads::cells(vb, ib, first, count, base, stride));
     if cb_host >= 0x10000 {
         let mut cb = [0.0f32; 16];
         // SAFETY: `cb_host` is the title's bound constant buffer memory.
@@ -513,6 +517,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             pass.draws.len(),
         ));
 
+        out.push_str(&order::order_line(pass, &pipes));
         let mut grouped: BTreeMap<DrawKey, (usize, Option<u64>)> = BTreeMap::new();
         for d in &pass.draws {
             if d.key.pipeline_raw != 0 {

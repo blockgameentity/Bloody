@@ -230,9 +230,9 @@ pub(crate) fn bind_for(
                 PENDING.fetch_add(1, Ordering::Relaxed);
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::counters::miss(draw, shaders, color, depth, topology);
-                    let (shaders, color) = (shaders.to_vec(), color.to_vec());
+                    let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     super::async_make::submit(Box::new(move || {
-                        let made = make(&shaders, &color, depth, topology);
+                        let made = make(&shaders, &color, depth, topology, &elements);
                         let _ = slot.cell.set(made);
                         super::counters::publish();
                     }));
@@ -244,7 +244,7 @@ pub(crate) fn bind_for(
     // The slot is initialised once per key: that is the miss.
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
-        let made = make(shaders, color, depth, topology);
+        let made = make(shaders, color, depth, topology, &draw.elements);
         super::counters::publish();
         made
     })
@@ -360,11 +360,14 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.
+/// `elements` is the title's input layout, for the vertex attributes it fetches
+/// as integers ([`super::integer_inputs`]).
 fn make(
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
     topology: u32,
+    elements: &[(u32, u32, u32)],
 ) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
     let device = queue.device();
@@ -425,7 +428,26 @@ fn make(
             let path = dir.join(format!("{}-{hash}.spv", shader.stage));
             let _ = std::fs::write(&path, &translation.spirv);
         }
-        let module = match device.shader_module(&translation.spirv) {
+        // A vertex attribute the title fetches as integers is read as such.
+        let retyped = (stage == 0)
+            .then(|| super::integer_inputs::retyped(elements, &translation.vertex_inputs, &translation.spirv))
+            .flatten();
+        let spirv = match retyped {
+            Some((_, spirv)) => {
+                if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
+                    let name = format!("{}-{hash}-uint.spv", shader.stage);
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(name), &spirv);
+                }
+                spirv
+            }
+            None => translation.spirv.clone(),
+        };
+        // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
+        // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
+        let spirv = std::env::var_os("VICTORY_SPIRV_OVERRIDE")
+            .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join(format!("{}-{hash}.spv", shader.stage))).ok())
+            .unwrap_or(spirv);
+        let module = match device.shader_module(&spirv) {
             Ok(module) => module,
             Err(e) => {
                 refused(shaders, &format!("{} {hash} is not a module: {e}", shader.stage));
@@ -450,7 +472,7 @@ fn make(
         dump_stages.push((
             shader.stage.to_owned(),
             hash.to_string(),
-            translation.spirv,
+            spirv,
         ));
         modules.push((flags, module));
     }
@@ -502,33 +524,42 @@ fn make(
         },
         super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
     ) {
-        Ok(pipeline) => {
-            let us = began.elapsed().as_micros() as u64;
-            MADE_US[0].fetch_add(us, Ordering::Relaxed);
-            MADE_US[1].fetch_max(us, Ordering::Relaxed);
-            super::vk_cache::save_soon();
-            crate::frame_dump::register_pipeline(
-                victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
-                topology,
-                "state=dynamic".to_owned(),
-                dump_stages,
-            );
-            let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::info!(
-                    pipelines = n,
-                    stages = ?shaders,
-                    ms = began.elapsed().as_secs_f64() * 1e3,
-                    "a title pipeline is now a Vulkan pipeline"
-                );
-            }
-            Some(Arc::new(pipeline))
-        }
+        Ok(pipeline) => Some(made_ok(pipeline, topology, dump_stages, shaders, began)),
         Err(e) => {
             refused(shaders, &e);
             None
         }
     }
+}
+
+/// A pipeline that was made: counted, timed, registered for the frame dump.
+fn made_ok(
+    pipeline: Pipeline,
+    topology: u32,
+    dump_stages: Vec<(String, String, Vec<u8>)>,
+    shaders: &[Arc<Shader>],
+    began: std::time::Instant,
+) -> Arc<Pipeline> {
+    let us = began.elapsed().as_micros() as u64;
+    MADE_US[0].fetch_add(us, Ordering::Relaxed);
+    MADE_US[1].fetch_max(us, Ordering::Relaxed);
+    super::vk_cache::save_soon();
+    crate::frame_dump::register_pipeline(
+        victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+        topology,
+        "state=dynamic".to_owned(),
+        dump_stages,
+    );
+    let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            pipelines = n,
+            stages = ?shaders,
+            ms = began.elapsed().as_secs_f64() * 1e3,
+            "a title pipeline is now a Vulkan pipeline"
+        );
+    }
+    Arc::new(pipeline)
 }
 
 /// What makes two binds the same host pipeline: the stages and their hashes,
@@ -570,9 +601,12 @@ fn key_with_vertex(
     word(&mut h, u32::from(depth.is_some()));
     word(&mut h, depth.unwrap_or(0) as u32);
     word(&mut h, topology);
-    // The hook for a module that is retyped for integer vertex inputs: two
-    // layouts that differ in which inputs are integers are two modules.
+    // A module retyped for integer vertex inputs (`make`, `integer_inputs`):
+    // two layouts that differ in which inputs are integers are two modules,
+    // and the retype happens only when the layout has as many elements as the
+    // shader has inputs, so with integers in it the count is part of it too.
     word(&mut h, draw.int_inputs);
+    word(&mut h, if draw.int_inputs == 0 { 0 } else { draw.elements.len() as u32 });
     h.digest128()
 }
 

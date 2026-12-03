@@ -515,8 +515,13 @@ pub(crate) fn probe_dump(resource: usize) {
     let a8 = crate::resource::texture_memory(resource as This)
         .and_then(|(_, d)| d.vulkan_image().ok())
         .is_some_and(|i| format!("{:?}", i.format) == "A8_UNORM");
+    // "ramp": every 256x1 float texture, each in its own file (`<dir>/<resource>-<n>.bin`).
+    let ramp = which == "ramp"
+        && crate::resource::texture_memory(resource as This)
+            .and_then(|(_, d)| d.vulkan_image().ok())
+            .is_some_and(|i| i.width == 256 && i.height == 1 && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT");
     let named = usize::from_str_radix(which.trim_start_matches("0x"), 16).ok() == Some(resource);
-    if !(named || (which == "a8" && a8)) || STARTED.swap(true, Relaxed) {
+    if !(named || ramp || (which == "a8" && a8)) || (!ramp && STARTED.swap(true, Relaxed)) {
         return;
     }
     let dir = dir.to_owned();
@@ -536,7 +541,7 @@ pub(crate) fn probe_dump(resource: usize) {
             // SAFETY: a probe on a texture this backend already uploaded whole.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(format!("{dir}/{n:04}.bin"), bytes);
+            let _ = std::fs::write(format!("{dir}/{}{n:04}.bin", if ramp { format!("{resource:x}-") } else { String::new() }), bytes);
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
