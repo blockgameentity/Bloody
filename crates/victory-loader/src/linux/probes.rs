@@ -95,15 +95,15 @@ pub fn install(base: usize, image_size: usize) {
     let mut installed = PROBE_COUNT.load(Ordering::Relaxed);
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if installed >= MAX_PROBES {
-            eprintln!("VIctory: VICTORY_BREAK_RVA limit ({MAX_PROBES}) reached, skipping {raw}");
+            note(format_args!("VICTORY_BREAK_RVA limit ({MAX_PROBES}) reached, skipping {raw}"));
             break;
         }
         let Some((rva, max_hits, deref)) = parse_spec(raw) else {
-            eprintln!("VIctory: ignoring malformed VICTORY_BREAK_RVA entry `{raw}`");
+            note(format_args!("ignoring malformed VICTORY_BREAK_RVA entry `{raw}`"));
             continue;
         };
         if (rva as usize) >= image_size {
-            eprintln!("VIctory: probe +{rva:#x} is outside image size {image_size:#x}");
+            note(format_args!("probe +{rva:#x} is outside image size {image_size:#x}"));
             continue;
         }
         let addr = base + rva as usize;
@@ -118,7 +118,7 @@ pub fn install(base: usize, image_size: usize) {
             )
         };
         if rc != 0 {
-            eprintln!("VIctory: mprotect failed for probe +{rva:#x}");
+            note(format_args!("mprotect failed for probe +{rva:#x}"));
             continue;
         }
         let orig = unsafe { *(addr as *const u8) };
@@ -135,7 +135,7 @@ pub fn install(base: usize, image_size: usize) {
         PROBE_COUNT.store(installed, Ordering::Release);
         // SAFETY: page was just made writable; arm the int3 trap.
         unsafe { (addr as *mut u8).write_volatile(0xCC) };
-        eprintln!("VIctory: probe armed at +{rva:#x} (va {addr:#x}, max {max_hits} hits)");
+        note(format_args!("probe armed at +{rva:#x} (va {addr:#x}, max {max_hits} hits)"));
     }
 }
 
@@ -294,6 +294,14 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
         }
     }
     let _ = writeln!(line);
+    emit(&line);
+}
+
+/// A status line (armed, refused) through [`emit`], so it lands in the hits
+/// file beside the hits it explains: `run-*.log` only takes tracing output.
+pub(super) fn note(args: std::fmt::Arguments<'_>) {
+    let mut line = Buf::new();
+    let _ = writeln!(line, "VIctory: {args}");
     emit(&line);
 }
 

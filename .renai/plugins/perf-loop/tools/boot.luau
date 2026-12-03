@@ -31,6 +31,8 @@ return {
                 parallel = { type = "integer", minimum = 1, maximum = 32, description = "concurrent runs when repeat_count > 1 (default min(repeat_count, 8))" },
                 trace_calls = { type = "boolean", description = "set VICTORY_TRACE_CALLS=1 for HLE call trace & common_calls" },
                 watch = { type = "string", description = "address or +RVA (comma-separated) passed to --watch" },
+                break_rva = { type = "string", description = "int3 probes passed to --break (`<rva>[:count[:[reg+off]]],...`); hits in <out>/run-*.log.probes" },
+                watch_write = { type = "string", description = "hardware write watchpoints passed to --watch-write (`[*]0xVA|+RVA[+off][:len[:count]],...`, max 4); hits in <out>/run-*.log.probes" },
                 patch = { type = "string", description = "zero-rebuild guest code patch for VICTORY_TITLE_PATCH (`<rva>:<old>:<new>,...`)" },
                 hle_ret = { type = "string", description = "zero-rebuild HLE return override for VICTORY_HLE_RET (`<Symbol>=<hex>,...`)" },
                 env = { type = "array", items = { type = "string" }, description = "extra `KEY=VAL` env vars for the child" },
@@ -111,6 +113,13 @@ return {
             if type(args.watch) == "string" and args.watch ~= "" then
                 argv[#argv + 1] = "--watch"
                 argv[#argv + 1] = args.watch
+            end
+            for _, flag in ipairs({ { "break_rva", "--break" }, { "watch_write", "--watch-write" } }) do
+                local value = args[flag[1]]
+                if type(value) == "string" and value ~= "" then
+                    argv[#argv + 1] = flag[2]
+                    argv[#argv + 1] = value
+                end
             end
             if type(args.stop_on) == "string" and args.stop_on ~= "" then
                 argv[#argv + 1] = "--stop-on"
