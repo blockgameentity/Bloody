@@ -32,6 +32,9 @@ pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
 /// it on first use, or `None` where it cannot be made.
 pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     let shader = shaders.iter().find(|s| s.stage == "compute")?;
+    if super::skipped_among(shaders).is_some() {
+        return None;
+    }
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(shader.hash().to_string())
         .or_insert_with(|| make(shaders, shader))

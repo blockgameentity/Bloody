@@ -225,7 +225,7 @@ pub(crate) fn bind_for(
     depth: Option<i32>,
     topology: u32,
 ) -> Option<Command> {
-    if shaders.is_empty() {
+    if shaders.is_empty() || super::skipped_among(shaders).is_some() {
         return None;
     }
     let key = key_with_vertex(

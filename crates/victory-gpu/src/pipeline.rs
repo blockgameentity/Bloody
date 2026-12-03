@@ -670,7 +670,15 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn skipped_shader(p: &Pipeline) -> Option<String> {
+    skipped_among(&p.shaders)
+}
+
+/// The hash of the first of `shaders` named by `VICTORY_SKIP_PIPELINES`.
+/// Every path that makes a bind from shaders (re-binds on a topology or
+/// stride change, injection into a submitted list) asks this, so a skipped
+/// pipeline cannot come back through one that kept only its shaders.
+pub(crate) fn skipped_among(shaders: &[Arc<Shader>]) -> Option<String> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -679,10 +687,10 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.iter().any(|h| *h == shader.hash()))
-        .map(|shader| shader.hash())
+        .map(|shader| shader.hash().to_string())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
