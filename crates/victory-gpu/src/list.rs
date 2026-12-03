@@ -1201,6 +1201,8 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
 
 mod copies;
 #[cfg(not(windows))]
+mod copy_images;
+#[cfg(not(windows))]
 mod copy_vulkan;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
 pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};

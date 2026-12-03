@@ -33,7 +33,7 @@ fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str 
     } else if draw.formats.is_none() {
         "no pass formats yet (bound before the first render target)"
     } else {
-        "the host pipeline was refused or the recorder is not up"
+        super::vulkan::slot_state(draw, shaders)
     }
 }
 

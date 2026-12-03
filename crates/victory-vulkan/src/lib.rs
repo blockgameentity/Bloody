@@ -22,6 +22,7 @@ pub mod buffer;
 pub mod cache;
 pub mod bisect;
 pub mod command;
+pub mod copy_region;
 pub mod descriptor;
 pub mod device;
 #[cfg(target_os = "linux")]

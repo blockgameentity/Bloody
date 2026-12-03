@@ -118,6 +118,18 @@ impl ResourceDesc {
         }
     }
 
+    /// Subresource `index` as `(mip, layer, width, height)` in texels, for a
+    /// 2D texture: D3D12 numbers them `mip + mips * layer`.
+    pub(crate) fn subresource(&self, index: u32) -> Option<(u32, u32, u32, u32)> {
+        let mips = u32::from(self.mip_levels).max(1);
+        let layers = u32::from(self.depth_or_array_size).max(1);
+        let (mip, layer) = (index % mips, index / mips);
+        (self.dimension == 3 && layer < layers).then(|| {
+            let width = u32::try_from(self.width).unwrap_or(u32::MAX);
+            (mip, layer, (width >> mip).max(1), (self.height >> mip).max(1))
+        })
+    }
+
     /// Whether the GPU may write it (render target, depth or unordered
     /// access): its image's content is then the GPU's, not its memory's.
     pub(crate) fn gpu_writable(&self) -> bool {
@@ -4463,6 +4475,18 @@ impl OnDemand {
     }
 }
 
+/// One line about a resource for a report: its shape, mips, format, flags.
+pub(crate) fn summary(this: This) -> String {
+    if this.is_null() {
+        return "null".into();
+    }
+    let d = resource(this).desc;
+    format!(
+        "dim {} {}x{}x{} mips {} fmt {} flags {:#x} samples {}",
+        d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.sample_count
+    )
+}
+
 /// A texture's console memory and description; `None` for buffers.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
@@ -5202,6 +5226,18 @@ mod tests {
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
+
+    /// D3D12 numbers subresources `mip + mips * layer`; the sizes halve per mip.
+    #[test]
+    fn a_subresource_index_names_a_mip_a_layer_and_their_size() {
+        let mut d = ResourceDesc::sampled(3, 512, 256);
+        d.mip_levels = 10;
+        d.depth_or_array_size = 2;
+        assert_eq!(d.subresource(0), Some((0, 0, 512, 256)));
+        assert_eq!(d.subresource(3), Some((3, 0, 64, 32)));
+        assert_eq!(d.subresource(10 + 9), Some((9, 1, 1, 1)));
+        assert_eq!(d.subresource(20), None);
+    }
 
     /// Between the lines nothing starts; over the high one eviction starts
     /// and takes the excess over the low one, a capped step at a time, until

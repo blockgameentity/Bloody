@@ -278,7 +278,7 @@ fn dump_table(table_host: u64) {
     let first = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let stride = (first >> 3) & 60;
     let count = (first >> 7) & 0x1ff_ffffc;
-    tracing::warn!(
+    tracing::info!(
         table = format_args!("{table_host:#x}"),
         times,
         views = ?views,
