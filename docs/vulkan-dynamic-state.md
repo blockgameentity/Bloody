@@ -344,6 +344,20 @@ Coordinate with the agents editing the listed files before starting.
    Proof: cold-cache first-boot worst frame time and pipelines compiled on the
    draw path (target: ~0 on the second boot, and fast-link under 1 ms);
    `--diff` identical for fast-linked vs optimised.
+   **Partly done, opt-in** (`VICTORY_GPL=1`; `VICTORY_GPL_LTO=1` links with
+   link-time optimisation): `victory-vulkan/src/pipeline_library.rs` (four
+   builders + link), `victory-gpu/src/pipeline/linked.rs` (part tables: vertex
+   input by topology class, pre-rasterization by VS + rect stage + integer
+   inputs, fragment by PS, output by formats); anything else falls back to
+   the whole pipeline. Legal-screen flow, `--for 30 --repeat 2`: 19 pipelines
+   either way, linked from 17 pre-raster + 10 fragment + 2 output parts, 0
+   refused, no crash or stall; GPL runs pixel-identical to each other and
+   463-473 px from the baseline runs, which differ from each other by 936 px
+   (an animated element). Compile time 428/896 ms vs 131/182 ms, but those
+   were first-ever library compiles against a warm whole-pipeline cache, so
+   not a fair comparison. Not done: the second-boot / cold-cache measurement,
+   background optimised relink, `victory warm` building libraries, a
+   validation-layer run.
 9. **Shader-object spike** behind `VICTORY_SHADER_OBJECTS=1`: bind VS/PS/GS,
    same state commands. Proof: draw-CPU per frame (`perf-boot`), frame time at
    `frame=...draws=9658`-scale loads, cold-start stalls. Decide keep or drop by

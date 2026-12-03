@@ -1190,6 +1190,8 @@ pub(crate) mod vertex_layout;
 #[cfg(not(windows))]
 pub(crate) mod vk_cache;
 #[cfg(not(windows))]
+mod linked;
+#[cfg(not(windows))]
 mod async_make;
 #[cfg(not(windows))]
 pub(crate) mod draw_state;

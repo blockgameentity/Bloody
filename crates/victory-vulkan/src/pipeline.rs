@@ -953,9 +953,19 @@ pub struct Stage<'a> {
     pub module: &'a ShaderModule,
 }
 
+/// The rasterization state every title pipeline has: filled, both faces, the
+/// console's clockwise front (the viewport is flipped).
+pub(crate) fn raster_state() -> vk::PipelineRasterizationStateCreateInfo<'static> {
+    vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::CLOCKWISE)
+        .line_width(1.0)
+}
+
 impl Stage<'_> {
     /// The `VkPipelineShaderStageCreateInfo` for this stage.
-    fn info(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
+    pub(crate) fn info(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
         vk::PipelineShaderStageCreateInfo::default()
             .stage(self.stage)
             .module(self.module.handle())
@@ -1331,6 +1341,18 @@ impl Pipeline {
                 None => Err("vkCreateComputePipelines made nothing".to_owned()),
             },
             Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),
+        }
+    }
+
+    /// A graphics pipeline (or library) another module made: wraps the handle so
+    /// it is destroyed with the object, like any other.
+    pub(crate) fn from_raw(device: &Device, pipeline: vk::Pipeline, layout: vk::PipelineLayout) -> Pipeline {
+        Pipeline {
+            device: device.device().clone(),
+            pipeline,
+            layout,
+            point: vk::PipelineBindPoint::GRAPHICS,
+            first_set: PARAMETERS_SET,
         }
     }
 

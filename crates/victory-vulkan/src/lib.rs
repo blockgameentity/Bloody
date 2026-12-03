@@ -37,6 +37,7 @@ pub mod mirror;
 pub mod depth_stencil;
 pub mod dynamic;
 pub mod pipeline;
+pub mod pipeline_library;
 pub mod present;
 pub mod png;
 pub mod presenter;
