@@ -32,7 +32,7 @@ Outside the Nix shell there is no Vulkan loader/NVIDIA ICD: `victory` boots
 with **no device** (`record.rs` logs "no Vulkan device on this machine ...
 recorded and not submitted"), and every symptom after that is an artefact.
 Every command that *runs* something — soak, test, bench, build — is prefixed.
-Only static `victory inspect|config|census` are fine without it.
+Only static `victory inspect|config|census|descriptions` are fine without it.
 
 - `scripts/shell <cmd>` — cached `nix print-dev-env --impure` (in
   `target/devshell`, keyed on Nix files + `flake.lock`), same env as
@@ -58,7 +58,7 @@ No exceptions for `victory run`: not a quick probe, not "checking if it's
 flaky", not under `timeout`, backgrounded or `env VAR=...`. A bare run gives an
 exit code and can hang *you* (no stall timer, RSS/VRAM guard or report); the
 soak gives a verdict, fault site, stacks and call trace. Only static
-subcommands (`inspect`, `config`, `census`) may run bare.
+subcommands (`inspect`, `config`, `census`, `descriptions`) may run bare.
 
 The sole exception is a run that *must* be interactive (window, input, live
 frame time) — state that decision out loud in the message that runs it.
