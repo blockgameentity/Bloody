@@ -173,7 +173,7 @@ Already measured on this tree — don't repeat these:
 | `VICTORY_DEPTH_TEST=off` | unchanged — depth rejection isn't why bottom-right glyphs fill black |
 | legal screen, `VICTORY_DEPTH_TEST=off` (before `3c55039`) | COPYRIGHT body appears -> Scaleform stencil mask; fixed by the title's depth/stencil state (`victory_vulkan::depth_stencil`) |
 | legal screen, mapped glyph cache (before `3f4b83d`) | menu glyphs missing; fixed by in-place row refresh (`target::refresh_mapped`, `VICTORY_GLYPH_REFRESH=0` turns it off) |
-| `--repeat 6 --parallel 3 --screenshot last` (`b0c0a99`) | COPYRIGHT body draws in 5 of 6 runs (7,930,433 vs 7,928,230 non-bg px): a flake, fixed by per-list draw state (`41a3e6c`): 6 of 6 runs pixel-identical, body drawn, 0 black frames (`target/loop/verify-state`) |
+| `--repeat 6 --parallel 3 --screenshot last` (`b0c0a99`) | COPYRIGHT body draws in 5 of 6 runs (7,930,433 vs 7,928,230 non-bg px): a flake, fixed by per-list draw state (`89bbd8c`): 6 of 6 runs pixel-identical, body drawn, 0 black frames (`target/loop/verify-state`) |
 | `--bisect-hidden default` (`e8b48b7`) | INCONCLUSIVE: baseline was a body-less run, the second baseline moved the same 66,083 px |
 | legal screen background (before `d100681`) | black, alpha 0..0.11: D3D12 *stream* pipelines (overlay `c68fe7ddd58938cd`) drew opaque, their blend/depth subobjects unread; now a magenta-to-plum gradient |
 | `VICTORY_SKIP_PIPELINES` (before `e30131a`) | did not skip on Linux: topology/stride/queue re-binds restored the pipeline. Results with it from before that commit are void |
