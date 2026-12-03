@@ -213,9 +213,19 @@ impl Image {
                 description.width, description.height, description.format
             ));
         };
-        let allocate = vk::MemoryAllocateInfo::default()
+        // A render target or depth image is critical; a sampled texture is not.
+        let target = description.usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let mut hint = crate::budget::Hint::new(if target {
+            crate::budget::level::CRITICAL
+        } else {
+            crate::budget::level::NORMAL
+        });
+        let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(index);
+        allocate.p_next = hint.link(std::ptr::null());
         // SAFETY: the size and index came from the driver's own requirements
         // for this image.
         let memory = match unsafe { device.device().allocate_memory(&allocate, None) } {

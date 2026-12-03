@@ -95,9 +95,18 @@ pub struct Extensions {
     pub pipeline_creation_cache_control: bool,
     /// EDS3 `dynamicPrimitiveTopologyUnrestricted`.
     pub dynamic_primitive_topology_unrestricted: bool,
+    /// Memory budget/priority, device fault, swapchain maintenance, robust images
+    /// (`device/extras.rs`).
+    pub extras: super::extras::Extras,
 }
 
 impl Extensions {
+    /// Records the extras (`extras.rs`) that were enabled.
+    pub(super) fn with_extras(mut self, extras: super::extras::Extras) -> Self {
+        self.extras = extras;
+        self
+    }
+
     /// Records the dynamic-state groups that were enabled.
     pub(super) fn with_dynamic(mut self, o: &dynamic_state::Offered) -> Self {
         self.extended_dynamic_state = o.extended_dynamic_state;
@@ -175,6 +184,7 @@ impl Extensions {
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());
+        tracing::info!("device extras: {}", self.extras.describe());
     }
 }
 

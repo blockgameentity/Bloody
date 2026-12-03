@@ -94,6 +94,11 @@ impl Heap {
         } else {
             info
         };
+        // The title's heaps: the driver's default priority, the first to be
+        // demoted below the critical (target, descriptor) allocations.
+        let mut hint = crate::budget::Hint::new(crate::budget::level::NORMAL);
+        let mut info = info;
+        info.p_next = hint.link(info.p_next);
         // SAFETY: the caller vouches for `memory_type`, and `info` describes
         // one allocation with an outliving descriptor.
         let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|e| {

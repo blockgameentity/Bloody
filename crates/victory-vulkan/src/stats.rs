@@ -164,7 +164,7 @@ pub fn host_copy(bytes: u64) {
 
 fn json() -> String {
     let uptime = STARTED.lock().map_or(0, |t| t.elapsed().as_millis() as u64);
-    let fields: Vec<(&str, u64)> = vec![
+    let mut fields: Vec<(&str, u64)> = vec![
         ("uptime_ms", uptime),
         ("submissions", SUBMISSIONS.load(Relaxed)),
         ("slices_total", SLICES.total.load(Relaxed)),
@@ -183,6 +183,7 @@ fn json() -> String {
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
         ("issued", ISSUED.load(Relaxed)),
     ];
+    fields.extend(crate::budget::fields());
     let body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
     format!("{{{}}}", body.join(","))
 }

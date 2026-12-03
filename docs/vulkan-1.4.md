@@ -617,6 +617,19 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    line in `report.txt`; zero VUIDs; frames and `--diff` unchanged; a run with
    `--vram` forced below the working set no longer ends in an allocation
    failure but in a demotion (RSS/VRAM before/after).
+   **[measured, done]** `device/extras.rs` (own module, so the dynamic-state
+   edits to `device/create.rs` stay disjoint), `budget.rs`. Enabled here:
+   `memory_budget`, `memory_priority`, `pageable_device_local_memory`
+   (`VICTORY_EXTRAS=0` turns the whole group off for an A/B). `report.txt`
+   prints `vram budget 20297 MiB budget, 321 MiB usage, peak 321 MiB` on the
+   legal screen. A/B `--repeat 3 --parallel 2 --for 30` (`target/loop/s2-ab0`
+   vs `s2-ab1`): same outcome every time, the pictures differ only by the
+   usual timing spread (6.90M-6.91M non-bg px both sides), submissions
+   27-42k (extras off) vs 43-50k (on; machine noise from the other agents'
+   soaks, no regression); validation run: 3 VUID lines both with and without
+   (`VUID-VkShaderModuleCreateInfo-pCode-08742`, pre-existing, 0 new). **Not
+   measured:** the demotion under a forced budget (`--vram` is enforced from
+   outside by the harness, and 321 MiB is far below any budget here).
 
 3. **Device fault.** Enable `VK_EXT_device_fault` (or the KHR form) and
    `device_address_binding_report`; on `ERROR_DEVICE_LOST` print the fault
@@ -716,7 +729,7 @@ Ranked by (value x certainty) / (risk x edit-conflict):
 * **[measured, step 1]** Whether a title run wraps set 1's 255 slots or the 4,096-slice ring in flight: it does not, on the legal screen or the legal walk. Counters: 30-43 texture binds in a whole 30-70 s run (8 max per submission), 0 rebinds of a named slot, 0 slices overwritten in flight, 124 slices max per submission (ring 4,096). Steps 5 and 8 stay optimisations plus headroom for the world, not bug fixes. `target/loop/s1-legal`, `s1-walk`. Caveat: a draw is stamped with the value of the *next* submission, so a list executed in a later one is under-counted (never over-counted).
   step 1 counters (`VICTORY_SLICE_STAMP=1` already detects the second).
 * **[measured, step 1]** `frame=1985 draws=9658` is cumulative: a submission carries 83-124 slices at most (4.8 barriers and 2.2 pass opens on average, 0.4-0.7 MiB/s of host image copy).
-* `gpu-allocator`'s ability to carry `VkMemoryPriorityAllocateInfoEXT`: read the
+* **[measured, step 2]** `gpu-allocator` (0.27) cannot carry `VkMemoryPriorityAllocateInfoEXT`: `AllocationCreateDesc` has no priority field and `rg priority` in its `vulkan/mod.rs` finds nothing, so sub-allocations keep the driver default (0.5). Priority is set on the direct allocations instead (`heap.rs` 0.5, `image.rs` targets 1.0 / textures 0.5, parameter block and descriptor buffers 1.0). Original question: read the
   pinned version's `AllocationCreateDesc` (3.10).
 * NVIDIA's `VkDeviceFaultAddressInfoEXT` contents: provoke a fault (step 3).
 * A `refresh_mapped` share of CPU: `scripts/perf-boot` with the glyph screen.

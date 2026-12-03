@@ -333,7 +333,8 @@ impl Buffer {
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type);
-        allocate.p_next = std::ptr::from_mut(&mut flags).cast();
+        let mut hint = crate::budget::Hint::new(crate::budget::level::CRITICAL);
+        allocate.p_next = hint.link(std::ptr::from_mut(&mut flags).cast());
         // SAFETY: the memory type index came from the caller, who resolved
         // it against this adapter's memory types.
         let memory = match unsafe { device.allocate_memory(&allocate, None) } {

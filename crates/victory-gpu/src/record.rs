@@ -182,6 +182,7 @@ impl Recorder {
         let ring = Ring::new(device, slots)?;
         let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
         victory_vulkan::stats::watch(std::sync::Arc::clone(&timeline));
+        victory_vulkan::budget::init(ring.device());
         Ok(Recorder {
             timeline,
             ring,

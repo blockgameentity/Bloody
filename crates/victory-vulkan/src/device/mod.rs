@@ -11,6 +11,7 @@
 
 mod create;
 mod dynamic_state;
+mod extras;
 mod features;
 mod memory;
 mod queue;
@@ -19,6 +20,7 @@ mod shader;
 pub use shader::ShaderModule;
 
 pub use create::{Device, create};
+pub use extras::{Extras, binding_report_asked};
 pub use features::{Eds3, Extensions};
 pub use queue::{PRIORITY, family, wanted};
 

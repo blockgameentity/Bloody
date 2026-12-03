@@ -738,9 +738,11 @@ impl Bound {
             unsafe { raw.destroy_buffer(buffer, None) };
             return Err("no host-visible memory type for the parameters buffer".to_owned());
         };
-        let allocate = vk::MemoryAllocateInfo::default()
+        let mut hint = crate::budget::Hint::new(crate::budget::level::CRITICAL);
+        let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(index);
+        allocate.p_next = hint.link(std::ptr::null());
         // SAFETY: the type index is one of this adapter's and the size is the
         // driver's own requirement.
         let memory = match unsafe { raw.allocate_memory(&allocate, None) } {

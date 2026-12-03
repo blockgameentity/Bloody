@@ -17,6 +17,7 @@
 //! with no Vulkan at all.
 
 pub mod allocator;
+pub mod budget;
 pub mod buffer;
 pub mod cache;
 pub mod bisect;
