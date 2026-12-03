@@ -15,10 +15,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use victory_loader::linux::teb;
 
+use super::winhttp_fake as fake;
 use crate::{HleModule, hle_export};
 
-type Hinternet = usize;
-type Callback = extern "win64" fn(Hinternet, usize, u32, *mut c_void, u32);
+pub(super) type Hinternet = usize;
+pub(super) type Callback = extern "win64" fn(Hinternet, usize, u32, *mut c_void, u32);
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -66,6 +67,9 @@ pub extern "win64" fn WinHttpOpen(
 }
 
 pub extern "win64" fn WinHttpCloseHandle(h: Hinternet) -> i32 {
+    if fake::owns(h) {
+        return i32::from(fake::close(h));
+    }
     let Some(session) = sessions(|s| s.remove(&h)) else {
         return fail(ERROR_INVALID_HANDLE, 0);
     };
@@ -96,6 +100,10 @@ pub extern "win64" fn WinHttpConnect(
         return fail(ERROR_INVALID_HANDLE, 0);
     }
     let name = wide(server).unwrap_or_default();
+    if fake::active() {
+        let (cb, mask) = sessions(|s| s.get(&session).map(|x| (x.callback, x.notifications)).unwrap_or_default());
+        return fake::connect(&name, port, cb, mask);
+    }
     tracing::info!(server = %name, port, "WinHttpConnect refused: no network");
     fail(ERROR_WINHTTP_CANNOT_CONNECT, 0)
 }
@@ -106,6 +114,9 @@ pub extern "win64" fn WinHttpSetStatusCallback(
     notifications: u32,
     _reserved: usize,
 ) -> usize {
+    if let Some(old) = fake::set_callback(h, callback, notifications) {
+        return old;
+    }
     sessions(|s| match s.get_mut(&h) {
         Some(session) => {
             session.notifications = notifications;
@@ -121,6 +132,9 @@ pub extern "win64" fn WinHttpSetOption(
     buffer: *const c_void,
     len: u32,
 ) -> i32 {
+    if let Some(ok) = fake::set_option(h, option, buffer, len) {
+        return ok;
+    }
     sessions(|s| match s.get_mut(&h) {
         Some(session) => {
             if option == WINHTTP_OPTION_CONTEXT_VALUE
@@ -160,7 +174,7 @@ pub extern "win64" fn WinHttpSetTimeouts(
     _send: i32,
     _receive: i32,
 ) -> i32 {
-    if sessions(|s| s.contains_key(&h)) {
+    if sessions(|s| s.contains_key(&h)) || fake::owns(h) {
         1
     } else {
         fail(ERROR_INVALID_HANDLE, 0)
@@ -171,78 +185,102 @@ pub extern "win64" fn WinHttpSetTimeouts(
 // function sees an invalid handle.
 
 pub extern "win64" fn WinHttpOpenRequest(
-    _connect: Hinternet,
-    _verb: *const u16,
-    _object: *const u16,
+    connect: Hinternet,
+    verb: *const u16,
+    object: *const u16,
     _version: *const u16,
     _referrer: *const u16,
     _accept: *const *const u16,
-    _flags: u32,
+    flags: u32,
 ) -> Hinternet {
+    if fake::owns(connect) {
+        return fake::open_request(connect, verb, object, flags);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 pub extern "win64" fn WinHttpAddRequestHeaders(
-    _request: Hinternet,
-    _headers: *const u16,
-    _len: u32,
+    request: Hinternet,
+    headers: *const u16,
+    len: u32,
     _modifiers: u32,
 ) -> i32 {
+    if fake::owns(request) {
+        return fake::add_headers(request, headers, len);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 pub extern "win64" fn WinHttpSendRequest(
-    _request: Hinternet,
-    _headers: *const u16,
-    _headers_len: u32,
-    _optional: *const c_void,
-    _optional_len: u32,
+    request: Hinternet,
+    headers: *const u16,
+    headers_len: u32,
+    optional: *const c_void,
+    optional_len: u32,
     _total: u32,
-    _context: usize,
+    context: usize,
 ) -> i32 {
+    if fake::owns(request) {
+        return fake::send(request, headers, headers_len, optional, optional_len, context);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
-pub extern "win64" fn WinHttpReceiveResponse(_request: Hinternet, _reserved: *mut c_void) -> i32 {
+pub extern "win64" fn WinHttpReceiveResponse(request: Hinternet, _reserved: *mut c_void) -> i32 {
+    if fake::owns(request) {
+        return fake::receive(request);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 pub extern "win64" fn WinHttpQueryHeaders(
-    _request: Hinternet,
-    _level: u32,
+    request: Hinternet,
+    level: u32,
     _name: *const u16,
-    _buffer: *mut c_void,
-    _len: *mut u32,
+    buffer: *mut c_void,
+    len: *mut u32,
     _index: *mut u32,
 ) -> i32 {
+    if fake::owns(request) {
+        return fake::query_headers(request, level, buffer, len);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
-pub extern "win64" fn WinHttpQueryDataAvailable(_request: Hinternet, _available: *mut u32) -> i32 {
+pub extern "win64" fn WinHttpQueryDataAvailable(request: Hinternet, available: *mut u32) -> i32 {
+    if fake::owns(request) {
+        return fake::available(request, available);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 pub extern "win64" fn WinHttpReadData(
-    _request: Hinternet,
-    _buffer: *mut c_void,
-    _len: u32,
-    _read: *mut u32,
+    request: Hinternet,
+    buffer: *mut c_void,
+    len: u32,
+    read: *mut u32,
 ) -> i32 {
+    if fake::owns(request) {
+        return fake::read(request, buffer, len, read);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 pub extern "win64" fn WinHttpWriteData(
-    _request: Hinternet,
-    _buffer: *const c_void,
-    _len: u32,
-    _written: *mut u32,
+    request: Hinternet,
+    buffer: *const c_void,
+    len: u32,
+    written: *mut u32,
 ) -> i32 {
+    if fake::owns(request) {
+        return fake::write(request, buffer, len, written);
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
 // ---- URLs ----
 
-fn wide(text: *const u16) -> Option<String> {
+pub(super) fn wide(text: *const u16) -> Option<String> {
     // SAFETY: the title passes a NUL-terminated string or null.
     (!text.is_null()).then(|| unsafe {
         let len = (0..).take_while(|&i| *text.add(i) != 0).count();

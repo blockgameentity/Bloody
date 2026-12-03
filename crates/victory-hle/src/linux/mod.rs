@@ -47,6 +47,7 @@ pub mod w32_sysinfo;
 pub mod w32_thread;
 pub mod w32_threadpool;
 pub mod winhttp;
+mod winhttp_fake;
 pub mod xapu;
 pub mod xaudio2;
 pub mod ws2_32;
