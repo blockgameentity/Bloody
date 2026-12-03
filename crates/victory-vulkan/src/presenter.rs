@@ -10,17 +10,27 @@
 //! Everything here is skipped cleanly on a machine with no driver: the
 //! caller gets `Err` with the driver's message, and nothing is left open.
 
+use std::sync::Arc;
+
 use ash::vk;
 use ash::vk::Handle;
 
 use crate::device::Device;
 use crate::loader::entry;
-use crate::swapchain::{Status, Surface, Swapchain};
+use crate::swapchain::{Options, Status, Surface, Swapchain};
+
+mod blit;
+mod capture;
+mod retire;
+mod stream;
+pub mod stats;
+
+pub use blit::Source;
+pub use retire::Switch;
 
 /// A swapchain, the command buffers that draw into it, and the semaphores
 /// that order the frames.
 pub struct Presenter {
-    device: Device,
     surface_loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     swapchain: Swapchain,
@@ -40,24 +50,88 @@ pub struct Presenter {
     /// The colour the pass clears the image to, before the stream's own
     /// commands run: black unless a caller says otherwise.
     clear_color: [f32; 4],
+    /// Whether frames come from [`Presenter::present_image`]: the swapchain
+    /// is `UNORM` and takes a transfer destination.
+    blit: bool,
+    /// What the presents did, for the report ([`stats`]).
+    pub stats: stats::Stats,
+    /// `VICTORY_WINDOW_CAPTURE`: a PNG of what the window was given.
+    capture: Option<capture::Capture>,
+    /// swapchain_maintenance1 is on: presents carry fences ([`retire`]).
+    maintenance: bool,
+    /// One fence per swapchain image, signalled when its last present let go.
+    fences: Vec<vk::Fence>,
+    fence_busy: Vec<bool>,
+    /// The mode asked for ([`Presenter::set_present_mode`]), if any.
+    mode_wanted: Option<vk::PresentModeKHR>,
+    /// Signalled when an acquired image is really ours: the host waits on it, so
+    /// the queue never waits on the display ([`blit`]).
+    acquire_fence: vk::Fence,
+    /// An image acquired whose fence has not signalled yet, kept for the next frame.
+    pending_acquire: Option<(usize, Status)>,
+    /// The surface, when this presenter made it (a window's): destroyed
+    /// after the swapchain and before the device, which is the order its
+    /// declaration gives. A struct drops its fields top to bottom, so the
+    /// device, which owns the instance, is last. (Before this, the device
+    /// was the first field: it was destroyed before the swapchain that
+    /// lived on it, and a surface made inside a closure was destroyed
+    /// before its swapchain even presented, a segfault in the first frame.)
+    owned: Option<crate::surface::Surface>,
+    device: Arc<Device>,
 }
 
 impl Presenter {
     /// A presenter for `surface` at `width` x `height`.
     ///
     /// `device` is taken by value: the presenter owns the device it
-    /// presents on, and drops the swapchain before the device, which is the
-    /// order Vulkan requires.
+    /// presents on. `surface` stays the caller's, who must keep it alive
+    /// past the presenter; [`Presenter::open_window`] owns it instead.
     pub fn open(
         device: Device,
         surface: u64,
         width: u32,
         height: u32,
     ) -> Result<Presenter, String> {
-        let surface = vk::SurfaceKHR::from_raw(surface);
+        Presenter::build(Arc::new(device), vk::SurfaceKHR::from_raw(surface), None, false, width, height)
+    }
+
+    /// A presenter on a shared device, over a window's surface, for frames
+    /// that come from [`Presenter::present_image`]. It owns the surface and
+    /// holds the device alive (the title's own queue uses the same one).
+    pub fn open_window(
+        device: Arc<Device>,
+        surface: crate::surface::Surface,
+        width: u32,
+        height: u32,
+    ) -> Result<Presenter, String> {
+        let raw = surface.handle();
+        Presenter::build(device, raw, Some(surface), true, width, height)
+    }
+
+    fn build(
+        device: Arc<Device>,
+        surface: vk::SurfaceKHR,
+        owned: Option<crate::surface::Surface>,
+        blit: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<Presenter, String> {
         let entry = entry().map_err(str::to_owned)?;
         let surface_loader = ash::khr::surface::Instance::load(entry, device.instance());
-        let swapchain = Swapchain::new(
+        // The queue family has to be able to present to this surface.
+        // SAFETY: the surface and adapter belong to this device's instance.
+        let supported = unsafe {
+            surface_loader.get_physical_device_surface_support(
+                device.physical(),
+                device.queue_family(),
+                surface,
+            )
+        }
+        .map_err(|e| format!("vkGetPhysicalDeviceSurfaceSupportKHR: {e}"))?;
+        if !supported {
+            return Err("the device's queue family cannot present to this surface".to_owned());
+        }
+        let swapchain = Swapchain::with_options(
             device.instance(),
             &surface_loader,
             device.device(),
@@ -68,8 +142,10 @@ impl Presenter {
                 height,
             },
             None,
+            options(&device, blit, None),
         )?;
         let pool = create_pool(&device)?;
+        let maintenance = options(&device, blit, None).maintenance;
         let mut presenter = Presenter {
             device,
             surface_loader,
@@ -83,12 +159,28 @@ impl Presenter {
             size: (width, height),
             last: Status::Ok,
             clear_color: [0.0, 0.0, 0.0, 1.0],
+            blit,
+            stats: stats::Stats::new(),
+            capture: if blit { capture::Capture::from_env() } else { None },
+            maintenance,
+            fences: Vec::new(),
+            fence_busy: Vec::new(),
+            mode_wanted: None,
+            acquire_fence: vk::Fence::null(),
+            pending_acquire: None,
+            owned,
         };
+        presenter.stats.mode = format!("{:?}", presenter.swapchain.present_mode());
         presenter.sync()?;
         tracing::info!(
             width,
             height,
-            images = presenter.buffers.len(),
+            images = presenter.swapchain.images().len(),
+            mode = ?presenter.swapchain.present_mode(),
+            compatible = ?presenter.swapchain.compatible_modes(),
+            present_fences = presenter.maintenance,
+            present_ids = presenter.swapchain.has_ids(),
+            present_waits = presenter.swapchain.can_wait(),
             "Vulkan swapchain ready"
         );
         Ok(presenter)
@@ -119,7 +211,7 @@ impl Presenter {
     /// means the surface no longer matches even at the same size.
     fn rebuild(&mut self, width: u32, height: u32) -> Result<(), String> {
         let old = self.swapchain.handle();
-        let next = Swapchain::new(
+        let next = Swapchain::with_options(
             self.device.instance(),
             &self.surface_loader,
             self.device.device(),
@@ -130,12 +222,26 @@ impl Presenter {
                 height,
             },
             Some(old),
+            self.swapchain_options(),
         )?;
+        // The old swapchain is destroyed by the assignment below, and a present
+        // of one of its images may still be queued: wait for those presents (and
+        // the last submission), not for the whole queue.
+        self.retire_old()?;
         self.swapchain = next;
+        self.stats.mode = format!("{:?}", self.swapchain.present_mode());
         self.size = (width, height);
         self.sync()?;
         tracing::info!(width, height, "Vulkan swapchain rebuilt");
         Ok(())
+    }
+
+    /// Waits until the device's queue has finished everything it was given.
+    fn wait_queue(&self) -> Result<(), String> {
+        let _queue = self.device.queue_access();
+        // SAFETY: the queue is this device's and its lock is held.
+        unsafe { self.device.device().queue_wait_idle(self.device.queue()) }
+            .map_err(|e| format!("vkQueueWaitIdle: {e}"))
     }
 
     /// Draws one frame of `color` and presents it.
@@ -143,6 +249,7 @@ impl Presenter {
     /// Returns what the present did; `Suboptimal` and `OutOfDate` mean the
     /// next call rebuilds the swapchain, and neither is an error.
     pub fn frame(&mut self, color: [f32; 4]) -> Result<Status, String> {
+        let began = std::time::Instant::now();
         let device = self.device.device();
         // SAFETY: the fence belongs to this presenter and every submission
         // that signals it has been waited for by an earlier call.
@@ -185,12 +292,15 @@ impl Presenter {
             .signal_semaphores(&signals);
         // SAFETY: the queue, buffers and semaphores are this presenter's,
         // and `in_flight` is reset above.
+        let queue = self.device.queue_access();
         unsafe { device.queue_submit(self.device.queue(), &[submit], self.in_flight) }
             .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-
         let status =
             self.swapchain
                 .present(self.device.queue(), index as u32, self.rendered[index])?;
+        drop(queue);
+        self.stats.frame(began, std::time::Duration::ZERO);
+        self.stats.publish(self.size);
         self.last = status;
         Ok(status)
     }
@@ -206,164 +316,6 @@ impl Presenter {
     /// wants the menu's own background, and a run with no title wants black.
     pub fn recolor(&mut self, color: [f32; 4]) {
         self.clear_color = color;
-    }
-
-    /// Draws one frame of a recorded [`Stream`](crate::stream::Stream) and
-    /// presents it.
-    ///
-    /// This is the milestone-8 path: the frame is not "clear and present" but
-    /// "whatever the console recorded", played into a dynamic rendering pass
-    /// over the swapchain image. The pass's attachment is this presenter's
-    /// own image, so the stream's draw commands need no render pass of their
-    /// own — what a caller records is what the window shows.
-    ///
-    /// A stream that names `BeginRendering` itself is refused rather than
-    /// nested: Vulkan has one rendering pass at a time, and a stream that
-    /// opens its own is a stream recorded for a render target rather than
-    /// for the window.
-    pub fn frame_stream(&mut self, stream: &crate::stream::Stream) -> Result<Status, String> {
-        if stream
-            .commands()
-            .iter()
-            .any(|c| matches!(c, crate::stream::Command::BeginRendering { .. }))
-        {
-            return Err(
-                "a frame stream may not open its own rendering pass: the window's pass is \
-                 this presenter's"
-                    .to_owned(),
-            );
-        }
-        let device = self.device.device();
-        // SAFETY: as `frame`: the fence belongs to this presenter and its
-        // last signal has been waited for.
-        unsafe { device.wait_for_fences(&[self.in_flight], true, u64::MAX) }
-            .map_err(|e| format!("vkWaitForFences: {e}"))?;
-        let (index, status) = self.swapchain.acquire(self.acquired, vk::Fence::null())?;
-        if status == Status::OutOfDate {
-            let (width, height) = self.size;
-            self.rebuild(width, height)?;
-            return Ok(Status::OutOfDate);
-        }
-        let index = index as usize;
-        let Some(&buffer) = self.buffers.get(index) else {
-            return Err(format!("no command buffer for image {index}"));
-        };
-        // SAFETY: the fence is ours and nothing this frame submits has been
-        // sent yet.
-        unsafe { device.reset_fences(&[self.in_flight]) }
-            .map_err(|e| format!("vkResetFences: {e}"))?;
-        // SAFETY: the buffer came from our pool and its previous submission
-        // has completed (the fence above).
-        unsafe {
-            device
-                .reset_command_buffer(buffer, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
-        }
-        self.record_stream(buffer, index, stream)?;
-
-        let buffers = [buffer];
-        let waits = [self.acquired];
-        let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let signals = [self.rendered[index]];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&waits)
-            .wait_dst_stage_mask(&stages)
-            .command_buffers(&buffers)
-            .signal_semaphores(&signals);
-        // SAFETY: the queue, buffers and semaphores are this presenter's.
-        unsafe { device.queue_submit(self.device.queue(), &[submit], self.in_flight) }
-            .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-        let status =
-            self.swapchain
-                .present(self.device.queue(), index as u32, self.rendered[index])?;
-        self.last = status;
-        Ok(status)
-    }
-
-    /// Records `stream` into `buffer` inside a pass over image `index`.
-    fn record_stream(
-        &self,
-        buffer: vk::CommandBuffer,
-        index: usize,
-        stream: &crate::stream::Stream,
-    ) -> Result<(), String> {
-        let device = self.device.device();
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the buffer is ours, reset above and not recording.
-        unsafe { device.begin_command_buffer(buffer, &begin) }
-            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
-        let range = subresource_range();
-        let image = self.swapchain.images()[index];
-        let to_draw = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        // SAFETY: recording into our own buffer on the calling thread.
-        unsafe {
-            device.cmd_pipeline_barrier(
-                buffer,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_draw],
-            );
-        }
-        // The pass over the window's image: one colour attachment, cleared,
-        // and the stream's own commands recorded inside it. The command
-        // buffer borrow is `adopt`ed from the raw handle because the pool is
-        // this presenter's, which is the same shape `Ring` uses.
-        let commands = crate::command::CommandBuffer::adopt(&self.device, buffer);
-        let Some(&view) = self.swapchain.views().get(index) else {
-            return Err(format!("no image view for image {index}"));
-        };
-        let extent = vk::Extent2D {
-            width: self.size.0,
-            height: self.size.1,
-        };
-        // The pass's own clear values are passed as data rather than as an
-        // attachment structure, because `begin_rendering` builds the
-        // attachment from the view, the layout and the clear it is given.
-        let clears = [vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: self.clear_color,
-            },
-        }];
-        commands.begin_rendering(&[view], None, extent, &clears);
-        stream.record(&commands)?;
-        commands.end_rendering();
-        let to_present = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::empty())
-            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        // SAFETY: as above.
-        unsafe {
-            device.cmd_pipeline_barrier(
-                buffer,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_present],
-            );
-            device
-                .end_command_buffer(buffer)
-                .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
-        }
-        Ok(())
     }
 
     /// Records the clear into `buffer`, which belongs to image `index`.
@@ -450,7 +402,7 @@ impl Presenter {
     /// count, discarding any earlier ones.
     fn sync(&mut self) -> Result<(), String> {
         self.release();
-        let device = self.device.device();
+        let device = self.device.device().clone();
         let count = self.swapchain.images().len().max(1) as u32;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
@@ -474,11 +426,23 @@ impl Presenter {
         // SAFETY: as above.
         self.in_flight = unsafe { device.create_fence(&fence, None) }
             .map_err(|e| format!("vkCreateFence: {e}"))?;
+        self.make_present_fences(count as usize)?;
+        let plain = vk::FenceCreateInfo::default();
+        // SAFETY: as above.
+        self.acquire_fence = unsafe { device.create_fence(&plain, None) }
+            .map_err(|e| format!("vkCreateFence (acquire): {e}"))?;
+        self.pending_acquire = None;
         Ok(())
     }
 
     /// Frees everything [`sync`](Self::sync) allocated. Safe to call twice.
     fn release(&mut self) {
+        self.destroy_present_fences();
+        if self.acquire_fence != vk::Fence::null() {
+            // SAFETY: nothing waits on it (the callers waited for the frame).
+            unsafe { self.device.device().destroy_fence(self.acquire_fence, None) };
+            self.acquire_fence = vk::Fence::null();
+        }
         let device = self.device.device();
         self.buffers.clear();
         if self.acquired != vk::Semaphore::null() {
@@ -506,10 +470,15 @@ impl Drop for Presenter {
         // is cloned so `release` can still take `&mut self`.
         let device = self.device.device().clone();
         unsafe {
-            let _ = device.device_wait_idle();
+            // The queue, not the device: the device may be the title's, shared.
+            let _queue = self.device.queue_access();
+            let _ = device.queue_wait_idle(self.device.queue());
             if self.in_flight != vk::Fence::null() {
                 let _ = device.wait_for_fences(&[self.in_flight], true, u64::MAX);
             }
+        }
+        if let Some(mut capture) = self.capture.take() {
+            capture.destroy(&self.device);
         }
         self.release();
         // SAFETY: the pool is ours and its command buffers are gone.
@@ -518,10 +487,8 @@ impl Drop for Presenter {
                 device.destroy_command_pool(self.pool, None);
             }
         }
-        // The swapchain is destroyed by its own `Drop`; it is declared
-        // before the device below, but fields drop in declaration order, so
-        // the presenter's own `Drop` runs first and there is nothing left
-        // to order.
+        // Then the fields, in declaration order: the swapchain, the surface
+        // this presenter made (if it did), and last the device.
     }
 }
 
@@ -542,4 +509,17 @@ fn subresource_range() -> vk::ImageSubresourceRange {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
         .layer_count(1)
+}
+
+/// The swapchain settings for a presenter on `device`: a window's frames are
+/// blitted (`blit`), and present fences and per-present modes come with the
+/// device's swapchain_maintenance1.
+fn options(device: &Device, blit: bool, mode: Option<vk::PresentModeKHR>) -> Options {
+    Options {
+        blit,
+        maintenance: blit && device.extensions.extras.swapchain_maintenance1,
+        present_ids: false,
+        present_waits: false,
+        mode,
+    }
 }

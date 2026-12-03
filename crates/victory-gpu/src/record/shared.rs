@@ -67,6 +67,12 @@ impl Shared {
         &self.device
     }
 
+    /// The device as a shared handle, for a window's presenter that has to
+    /// keep the instance alive as long as its swapchain.
+    pub fn device_arc(&self) -> Arc<Device> {
+        Arc::clone(&self.device)
+    }
+
     /// The recorder, locked: the ring, the slot values and the timeline,
     /// which a submission changes. A lock that is free is taken at once and
     /// costs nothing to count; one that is held is timed.

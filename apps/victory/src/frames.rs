@@ -58,9 +58,15 @@ pub fn present_for(for_seconds: f64, clear: [f32; 4]) -> Result<Frames, String> 
         frames: Frames::default(),
         presenter: None,
         began: None,
+        window: None,
     };
     victory_window::run(event_loop, &mut run)
         .map_err(|e| format!("the event loop stopped: {e}"))?;
+    if let Some(presenter) = run.presenter.as_mut() {
+        let size = presenter.size();
+        presenter.stats.flush(size);
+        print!("present stats  {}", presenter.stats.json(size));
+    }
     Ok(run.frames)
 }
 
@@ -88,7 +94,7 @@ pub fn present_headless(for_seconds: f64, clear: [f32; 4], size: (u32, u32)) -> 
     )?
     .ok_or_else(|| "no Vulkan device on this host".to_owned())?;
     let surface = Surface::headless(&device, size.0, size.1)?;
-    let mut presenter = Presenter::open(device, surface.raw(), size.0, size.1)?;
+    let mut presenter = Presenter::open_window(std::sync::Arc::new(device), surface, size.0, size.1)?;
     let began = Instant::now();
     let mut frames = Frames {
         presented: 0,
@@ -114,6 +120,10 @@ struct Run {
     frames: Frames,
     presenter: Option<Presenter>,
     began: Option<Instant>,
+    /// Kept for the run: a dropped winit window is a destroyed one, which is
+    /// what this loop did before (it opened and closed inside `resumed`, and
+    /// no redraw was ever requested).
+    window: Option<victory_window::Window>,
 }
 
 impl ApplicationHandler for Run {
@@ -157,15 +167,17 @@ impl ApplicationHandler for Run {
                 return;
             }
         };
-        let created = Surface::new(&device, handles.display, handles.window)
-            .and_then(|surface| {
-                Presenter::open(device, surface.raw(), handles.size.0, handles.size.1)
-            });
+        let device = std::sync::Arc::new(device);
+        let created = Surface::new(&device, handles.display, handles.window).and_then(|surface| {
+            Presenter::open_window(device, surface, handles.size.0, handles.size.1)
+        });
         match created {
             Ok(presenter) => {
                 self.frames.size = handles.size;
                 self.began = Some(Instant::now());
                 self.presenter = Some(presenter);
+                window.request_redraw();
+                self.window = Some(window);
             }
             Err(why) => {
                 eprintln!("no surface or swapchain: {why}");
@@ -183,6 +195,14 @@ impl ApplicationHandler for Run {
         use victory_window::WindowEvent;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(presenter) = self.presenter.as_mut()
+                    && let Err(why) = presenter.resize(size.width, size.height)
+                {
+                    eprintln!("resize failed: {why}");
+                    event_loop.exit();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 let Some(presenter) = self.presenter.as_mut() else {
                     return;
@@ -198,6 +218,8 @@ impl ApplicationHandler for Run {
                 self.frames.ran = began.elapsed();
                 if self.frames.ran.as_secs_f64() >= self.for_seconds {
                     event_loop.exit();
+                } else if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             _ => {}

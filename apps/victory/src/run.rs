@@ -1085,11 +1085,39 @@ pub fn run(
     victory_loader::linux::seh::report_crashes();
     let temp = cfg.data_subdir(&format!("{:08X}/temp", 0))?;
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    if crate::windowed::requested() {
+        crate::windowed::prepare();
+    }
     // SAFETY: every import is bound and the image stays mapped.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A window unless the run is headless (`VICTORY_HEADLESS`, which
+    // `victory-soak` sets unless it is given `--window`). The loop owns this
+    // thread; the title is already running on its own and presents into the
+    // window as soon as it exists.
+    let main = if crate::windowed::requested() {
+        match crate::windowed::host(main) {
+            crate::windowed::Hosted::Done(result) => return finish(result),
+            crate::windowed::Hosted::Closed => {
+                println!("window closed: the title is stopped");
+                std::process::exit(0);
+            }
+            // No display, or the window would not open: the title carries on
+            // headless, which is what it was doing until now.
+            crate::windowed::Hosted::Unavailable(main, why) => {
+                eprintln!("no window ({why}): running headless");
+                main
+            }
+        }
+    } else {
+        main
+    };
+    finish(main.join())
+}
+
+/// The title's end: its exit code, or the failure that stopped it.
+#[cfg(not(windows))]
+fn finish(joined: std::thread::Result<Result<u32>>) -> Result<()> {
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
 }

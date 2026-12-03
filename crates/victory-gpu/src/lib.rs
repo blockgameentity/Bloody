@@ -135,6 +135,7 @@ pub mod root;
 // `victory_shader`'s translation, neither of which is host D3D12.
 pub mod screenshot;
 pub mod target;
+pub mod window;
 mod root_portable;
 #[cfg(windows)]
 mod safecopy;

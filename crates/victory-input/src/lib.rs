@@ -40,9 +40,11 @@
 
 mod keyboard;
 mod pad;
+mod registry;
 
 pub use keyboard::Keyboard;
 pub use pad::{Pad, PadState, Trigger, bits};
+pub use registry::Registry;
 
 use parking_lot::Mutex;
 
@@ -69,9 +71,18 @@ struct Inner {
     /// `None` when the host has no keyboard this crate can read — a Wayland-only
     /// session or a headless run. The pad is then the gamepad's, or nothing.
     keyboard: Option<Keyboard>,
+    /// The connected pads and the state their events built.
+    registry: Registry,
     /// The last state built, so a poll with no change costs no rebuild.
     last: PadState,
 }
+
+// SAFETY: the one field that is not `Send` is `device_query`'s `DeviceState`,
+// which holds its X connection in an `Rc`. That `Rc` is created inside
+// `Keyboard::open` and never cloned out of it, `Inner` is only reached through
+// `Devices`' mutex, and the connection is used by whichever thread holds that
+// lock: it is moved, never shared, which is what `Send` asks.
+unsafe impl Send for Inner {}
 
 impl Devices {
     /// Opens the input system.
@@ -79,7 +90,24 @@ impl Devices {
     /// A machine with no gamepad is not an error: `gilrs` opens fine and has no
     /// devices, and the keyboard fallback answers instead.
     pub fn new() -> Result<Devices, InputError> {
+        Devices::open(true)
+    }
+
+    /// Only the gamepads. A run that has a window gets its keyboard from the
+    /// window'"'"'s own events (focus-aware), and `device_query` reading the
+    /// whole keyboard of the machine would answer keys typed elsewhere.
+    pub fn gamepads_only() -> Result<Devices, InputError> {
+        Devices::open(false)
+    }
+
+    fn open(keyboard: bool) -> Result<Devices, InputError> {
         let gamepads = gilrs::Gilrs::new()?;
+        let mut registry = Registry::default();
+        for (id, pad) in gamepads.gamepads() {
+            if usable(&pad) {
+                registry.connected(usize::from(id), pad.name());
+            }
+        }
         let names: Vec<String> = gamepads
             .gamepads()
             .map(|(id, pad)| format!("{id:?}: {}", pad.name()))
@@ -88,7 +116,8 @@ impl Devices {
         Ok(Devices {
             inner: Mutex::new(Inner {
                 gamepads,
-                keyboard: Keyboard::open(),
+                keyboard: if keyboard { Keyboard::open() } else { None },
+                registry,
                 last: PadState::default(),
             }),
         })
@@ -103,10 +132,18 @@ impl Devices {
         let mut inner = self.inner.lock();
         // Drain the queue: an event that is not read stays queued, and a title
         // asking for the pad would be answered from a stale set of buttons.
-        while inner.gamepads.next_event().is_some() {}
+        inner.drain();
         let state = inner.pad_state();
         inner.last = state;
         state
+    }
+
+    /// Every connected gamepad, in the order they connected, with its events
+    /// applied: what a title that sees one pad per slot reads.
+    pub fn pads(&self) -> Vec<PadState> {
+        let mut inner = self.inner.lock();
+        inner.drain();
+        inner.registry.states()
     }
 
     /// The pad as it stands, without draining anything.
@@ -121,27 +158,65 @@ impl Devices {
 
     /// The names of the attached gamepads, for a log line or a settings screen.
     pub fn gamepads(&self) -> Vec<String> {
-        let inner = self.inner.lock();
-        inner
-            .gamepads
-            .gamepads()
-            .map(|(_, pad)| pad.name().to_owned())
-            .collect()
+        self.inner.lock().registry.names()
     }
 
     /// How many gamepads are attached. Zero means the keyboard is driving.
     pub fn attached(&self) -> usize {
-        self.inner.lock().gamepads.gamepads().count()
+        self.inner.lock().registry.names().len()
     }
 }
 
+/// Whether `pad` is a pad a title can be played with: one gilrs has a layout
+/// for. A keyboard or a mouse with a joystick interface (a QMK board'"'"'s "System
+/// Control") shows up as a gamepad with no mapping and only `Unknown` buttons;
+/// taking it for player one would answer an idle pad over the keyboard.
+fn usable(pad: &gilrs::Gamepad<'_>) -> bool {
+    // Without an SDL layout, only a driver that still reports a face button
+    // (a kernel-mapped pad) is one.
+    let mapped = match pad.mapping_source() {
+        gilrs::MappingSource::SdlMappings => true,
+        gilrs::MappingSource::Driver => pad.button_code(gilrs::Button::South).is_some(),
+        gilrs::MappingSource::None => false,
+    };
+    if !mapped {
+        tracing::info!(pad = pad.name(), "ignoring a device with no gamepad layout");
+    }
+    mapped
+}
+
 impl Inner {
+    /// Reads every queued gamepad event into the registry (connects, drops and
+    /// the buttons and axes in between).
+    fn drain(&mut self) {
+        while let Some(gilrs::Event { id, event, .. }) = self.gamepads.next_event() {
+            let pad = self.gamepads.gamepad(id);
+            if !usable(&pad) {
+                continue;
+            }
+            let name = pad.name().to_owned();
+            match event {
+                gilrs::EventType::Connected => {
+                    self.registry.connected(usize::from(id), &name);
+                }
+                gilrs::EventType::Disconnected => {
+                    self.registry.disconnected(usize::from(id));
+                }
+                other => {
+                    self.registry.apply(usize::from(id), &name, other);
+                }
+            }
+        }
+    }
+
     /// The pad state from whichever source has one.
     fn pad_state(&mut self) -> PadState {
         // A connected pad wins: it is what the title was written for, and the
-        // keyboard is only a stand-in for one.
-        if let Some((_, pad)) = self.gamepads.gamepads().next() {
-            return Pad::from_gilrs(&pad);
+        // keyboard is only a stand-in for one. (Its buttons are the ones its
+        // events built; this used to read the axes alone and answer no button
+        // ever pressed.)
+        if let Some(state) = self.registry.states().first() {
+            return *state;
         }
         match &mut self.keyboard {
             Some(keyboard) => keyboard.pad(),

@@ -1410,6 +1410,9 @@ extern "win64" fn present(
     };
     crate::frame_dump::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);
+    // The window, when this run has one: the frame is blitted into its
+    // swapchain here, on the title's thread, so a vsynced present paces it.
+    crate::window::on_present(frame, shown_resource);
 
     // One line a second, whatever the frame rate.
     //

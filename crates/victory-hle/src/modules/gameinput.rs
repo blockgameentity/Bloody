@@ -30,6 +30,12 @@ mod playstation;
 #[cfg(any(not(windows), test))]
 mod pad_file;
 
+// The window's keys and the host's gamepads, for a Linux run with a window.
+#[cfg(not(windows))]
+mod live;
+#[cfg(not(windows))]
+pub use live::{HostPad, Live, install_live};
+
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
@@ -849,6 +855,9 @@ fn pad_script(value: Option<&str>) -> Option<String> {
 fn host() -> Box<dyn Source> {
     if let Some(recorded) = Recorded::from_environment() {
         return Box::new(recorded);
+    }
+    if let Some(live) = live::source() {
+        return live;
     }
     // `VICTORY_PAD_FILE` (steered live, see `pad_file`) also needs the scripted pad.
     let from_file = std::env::var_os("VICTORY_PAD_FILE").is_some();

@@ -87,18 +87,25 @@ pub fn soak_with_env(
     let _ = std::fs::remove_file(&pipeline_stats);
     let gpu_stats_path = options.out.join(format!("gpu-stats-{attempt_id}-{seq}.json"));
     let _ = std::fs::remove_file(&gpu_stats_path);
+    let window_stats_path = options.out.join(format!("window-stats-{attempt_id}-{seq}.json"));
+    let _ = std::fs::remove_file(&window_stats_path);
     let fault_path = options.out.join(format!("device-fault-{attempt_id}-{seq}.txt"));
     let _ = std::fs::remove_file(&fault_path);
 
     let mut cmd = Command::new(&options.command[0]);
+    // `--window` is the one way a soak child is not headless: it says nothing, and
+    // an exported `VICTORY_HEADLESS` does not leak in.
+    let headless = (!options.window).then(crate::headless_setting).flatten();
     cmd.args(&options.command[1..])
         .current_dir(options.cwd.as_deref().unwrap_or_else(|| Path::new(".")))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("RUST_BACKTRACE", "1")
+        .env_remove("VICTORY_HEADLESS")
+        .envs(headless.map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_SEH_TRACE", seh_trace)
-        .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_TRACE_FILE", &trace_file)
+        .env("VICTORY_WINDOW_STATS", &window_stats_path)
         .env("VICTORY_LOG_FILE", &log_file)
         .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
         .env("VICTORY_GPU_STATS", &gpu_stats_path)
@@ -131,6 +138,14 @@ pub fn soak_with_env(
                 .as_ref()
                 .map(|_| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
         )
+        // A windowed run with a capture also keeps what the window was given
+        // (`window.png`, once a second), next to the title's own `current.png`.
+        .envs((options.window && options.screenshot.is_some()).then(|| {
+            (
+                "VICTORY_WINDOW_CAPTURE",
+                PathBuf::from(screenshot_dir(options)).join("window.png"),
+            )
+        }))
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
         .envs(
@@ -446,6 +461,7 @@ pub fn soak_with_env(
     );
 
     let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
+    let window = crate::report_window::WindowStats::load(&window_stats_path);
     let device_fault: Vec<String> = std::fs::read_to_string(&fault_path)
         .map(|t| t.lines().map(str::to_owned).collect())
         .unwrap_or_default();
@@ -487,6 +503,7 @@ pub fn soak_with_env(
         frame_dump,
         pipelines,
         gpu_stats,
+        window,
         device_fault,
         revision: crate::revision::current(),
     })
