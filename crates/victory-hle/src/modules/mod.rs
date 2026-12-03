@@ -127,3 +127,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     }
     all
 }
+
+/// `VICTORY_ONLINE=fake`: the title sees a signed-in, connected machine whose
+/// every answer is made here (tokens, own host name); nothing leaves it.
+/// Unset or `off`: the offline machine.
+pub fn online_fake() -> bool {
+    static FAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAKE.get_or_init(|| std::env::var("VICTORY_ONLINE").is_ok_and(|v| v == "fake"))
+}

@@ -258,10 +258,27 @@ pub unsafe extern "win64" fn BCryptGenRandom(
 /// `BCryptOpenAlgorithmProvider`: there is no CNG, so no provider.
 pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     out: *mut *mut c_void,
-    _algorithm: *const u16,
+    algorithm: *const u16,
     _implementation: *const u16,
     _flags: u32,
 ) -> i32 {
+    if !algorithm.is_null() {
+        // SAFETY: the title passes a NUL-terminated wide string.
+        let name = unsafe {
+            let len = (0..64).take_while(|&i| algorithm.add(i).read_unaligned() != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(algorithm, len))
+        };
+        // The one provider there is: `BCryptGenRandom` ignores its handle
+        // and reads the host's source (`VICTORY_BCRYPT_RNG=0` refuses it).
+        if name == "RNG" && std::env::var_os("VICTORY_BCRYPT_RNG").is_none_or(|v| v != "0") {
+            if !out.is_null() {
+                // SAFETY: the caller passes room for the handle.
+                unsafe { out.write_unaligned(0x524e_4700 as *mut c_void) };
+            }
+            return 0;
+        }
+        tracing::info!(%name, "BCryptOpenAlgorithmProvider: refused, no CNG");
+    }
     if !out.is_null() {
         // SAFETY: the caller passes room for the handle.
         unsafe { out.write_unaligned(std::ptr::null_mut()) };

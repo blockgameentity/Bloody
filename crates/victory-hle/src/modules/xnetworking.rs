@@ -91,28 +91,51 @@ fn wide(text: *const u16) -> Option<String> {
     })
 }
 
-/// The allow list comes from the service: unreachable offline.
+/// `XNetworkingSecurityInformation`: protocol flags (TLS 1.0-1.2), no
+/// thumbprints.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SecurityInfo {
+    protocols: u32,
+    thumbprints: u32,
+    list: *const c_void,
+}
+
+/// The allow list comes from the service: unreachable offline; under
+/// `VICTORY_ONLINE=fake` an empty one (made here, nothing is asked).
+fn security(block: *mut AsyncBlock) -> HRESULT {
+    if super::online_fake() {
+        let info = SecurityInfo {
+            protocols: 0xa80,
+            thumbprints: 0,
+            list: std::ptr::null(),
+        };
+        return xasync::finished_with(block, (&raw const SECURITY).cast(), Ok(xasync::bytes(info)));
+    }
+    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+}
+
 extern "win64" fn security_info_async(
     _: This,
     url: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
+    tracing::info!(
         url = text(url).unwrap_or_default(),
-        "security information: offline"
+        "security information requested"
     );
-    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+    security(block)
 }
 extern "win64" fn security_info_utf16_async(
     _: This,
     url: *const u16,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
+    tracing::info!(
         url = wide(url).unwrap_or_default(),
-        "security information (utf16): offline"
+        "security information requested (utf16)"
     );
-    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+    security(block)
 }
 extern "win64" fn security_info_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
     xasync::XAsyncGetResultSize(block, out)
@@ -123,15 +146,20 @@ extern "win64" fn security_info_result(
     size: usize,
     used: *mut usize,
     buffer: *mut u8,
-    _info: *mut *const c_void,
+    info: *mut *const c_void,
 ) -> HRESULT {
-    xasync::XAsyncGetResult(
+    let hr = xasync::XAsyncGetResult(
         block,
         (&raw const SECURITY).cast(),
         size,
         buffer.cast(),
         used,
-    )
+    );
+    if hr >= 0 && !info.is_null() && !buffer.is_null() {
+        // SAFETY: checked non-null; the structure is in the title's buffer.
+        unsafe { info.write(buffer.cast()) };
+    }
+    hr
 }
 
 /// No security information can exist offline, so no certificate passes.

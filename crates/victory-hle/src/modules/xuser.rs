@@ -219,21 +219,28 @@ extern "win64" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
-    _header_count: usize,
-    _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    header_count: usize,
+    headers: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    let request = token::describe(text(method), header_count, headers, body_size, body);
+    // SAFETY: the title's async block.
+    let callback = unsafe { block.as_ref() }.and_then(|b| b.callback).map_or(0, |c| c as usize);
+    tracing::info!(callback = format_args!("{callback:#x}"), "token and signature: completion callback");
+    if token::online() {
+        tracing::info!(%url, %request, "token and signature: fake");
+        return xasync::finished_with(block, (&raw const TOKEN).cast(), Ok(token::data(&url)));
+    }
+    tracing::info!(%url, %request, "token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "win64" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    tracing::info!("token and signature: result size asked");
     xasync::XAsyncGetResultSize(block, out)
 }
 extern "win64" fn token_result(
@@ -241,10 +248,15 @@ extern "win64" fn token_result(
     block: *mut AsyncBlock,
     size: usize,
     buffer: *mut c_void,
-    _data: *mut *const c_void,
+    data: *mut *const c_void,
     used: *mut usize,
 ) -> HRESULT {
-    xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
+    let hr = xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used);
+    tracing::info!(size, hr, "token and signature: result read");
+    if hr >= 0 {
+        token::fix_pointers(buffer, data);
+    }
+    hr
 }
 
 /// The user never changes, and its devices are its from the start, so
@@ -386,6 +398,9 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[path = "xuser/token.rs"]
+mod token;
 
 #[cfg(test)]
 #[path = "xuser/tests.rs"]
