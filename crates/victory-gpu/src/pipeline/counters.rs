@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use super::Shader;
-use super::draw_state::Draw;
+use super::draw_state::State;
 
 /// Every lookup of a pipeline by key, hit or miss.
 static LOOKUPS: AtomicU64 = AtomicU64::new(0);
@@ -47,7 +47,7 @@ struct Seen {
     strides: HashSet<u32>,
     blends: HashSet<Option<u32>>,
     depth_stencils: HashSet<Option<[u32; 3]>>,
-    elements: HashSet<Vec<(u32, u32, u32)>>,
+    elements: HashSet<std::sync::Arc<[(u32, u32, u32)]>>,
     /// Shaders + pass formats + rectangle-ness: the key with every state
     /// field dynamic, the depth format kept.
     dynamic: HashSet<(String, Vec<i32>, Option<i32>, bool)>,
@@ -59,7 +59,7 @@ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
 /// A key that has not been made before is about to be.
 pub(super) fn miss(
-    draw: &Draw,
+    draw: &State,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -93,7 +93,7 @@ pub(super) fn miss(
     s.strides.insert(draw.stride.unwrap_or(0));
     s.blends.insert(draw.blend);
     s.depth_stencils.insert(draw.depth_stencil);
-    s.elements.insert(draw.elements.clone());
+    s.elements.insert(std::sync::Arc::clone(&draw.elements));
     s.dynamic.insert((set.clone(), color.to_vec(), depth, rects));
     s.dynamic_no_depth.insert((set.clone(), color.to_vec(), rects));
     s.shader_sets.insert(set);
