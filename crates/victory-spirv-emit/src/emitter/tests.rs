@@ -339,3 +339,33 @@ fn gl_frag_depth_carries_no_interpolation_decoration() {
         panic!("the module is not valid SPIR-V: {error}");
     }
 }
+
+/// `s_cmpk_*` (SOPK) compares a register with a 16-bit immediate and writes
+/// SCC. It once had no arm: the result went to a throwaway variable, a
+/// 1024-sample loop's `s_cbranch_scc0` read an SCC nothing wrote, and the
+/// BRDF LUT pass never ended (Xid 109, `703346fd`).
+#[test]
+fn s_cmpk_eq_i32_compares_with_its_immediate() {
+    let words = [
+        0xB182_0400, // s_cmpk_eq_i32 s2, 0x400
+        0xBF81_0000, // s_endpgm
+    ];
+    translate_and_validate(&words);
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("it translates");
+    let bytes: Vec<u8> = translation.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let Some(text) = crate::disasm::disassemble_spv(&bytes) else {
+        return; // no spirv-dis on this machine
+    };
+    assert!(text.contains("OpIEqual"), "no compare:\n{text}");
+    assert!(text.contains("1024"), "the immediate is not the compared constant:\n{text}");
+}
