@@ -50,6 +50,7 @@ pub(crate) struct IndexView {
 /// Captures the current title addresses at submission, after the title has
 /// finished writing the buffers. A bind from another list cannot overwrite it.
 pub(crate) fn capture_draw_bind() {
+    crate::probe!("submit");
     use std::sync::atomic::Ordering::Relaxed;
     *DRAW_BINDS.lock() = Some((
         DRAW_HOST_VB.load(Relaxed),
@@ -74,6 +75,7 @@ pub(crate) extern "win64" fn vertex_buffers(
     count: u32,
     views: *const VertexView,
 ) {
+    crate::probe!("vertex_buffers");
     if views.is_null() || count == 0 {
         return;
     }
@@ -230,6 +232,7 @@ pub(crate) extern "win64" fn vertex_buffers(
 
 /// `IASetIndexBuffer`, translated the same way.
 pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
+    crate::probe!("index_buffer");
     // SAFETY: the title passes a view or null.
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;

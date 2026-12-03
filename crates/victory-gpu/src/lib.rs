@@ -49,6 +49,7 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+pub mod alloc_probe;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

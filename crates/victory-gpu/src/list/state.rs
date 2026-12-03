@@ -81,6 +81,7 @@ pub(super) extern "win64" fn draw(
     // console sent, and it is in the stream. Counting it only where a
     // host draws it made `draws=0` on this target read as "the title
     // draws nothing", when every frame had been recording its draws.
+    crate::probe!("draw");
     count_draw();
     // `VICTORY_SKIP_DRAW=d3` drops non-indexed draws of 3 vertices.
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -106,6 +107,7 @@ pub(super) extern "win64" fn draw_indexed(
     base: i32,
     first_instance: u32,
 ) {
+    crate::probe!("draw_indexed");
     count_draw();
     crate::frame_dump::record_draw_inputs(indices, first, base, crate::pipeline::draw_state::snapshot(this).stride);
     // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
@@ -150,6 +152,7 @@ pub(super) use super::ignored_state as heaps;
 /// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
 /// so its positions come out of the root arguments rather than a vertex buffer.
 fn root(this: This, compute: bool, slot: u32, address: u64) {
+    crate::probe!("root");
     super::roots::set(compute, slot, address);
     let bind = if compute {
         crate::pipeline::compute::sets_command(super::roots::publish_compute())
@@ -242,6 +245,7 @@ pub(super) extern "win64" fn targets(
     one_range: i32,
     depth: *const u64,
 ) {
+    crate::probe!("targets");
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -392,6 +396,7 @@ pub(super) use super::ignored_state as depth_bounds;
 /// in force here -- the one made for the new primitive (a rectangle list gets
 /// its completing geometry stage, a strip its strip).
 pub(super) extern "win64" fn topology(this: This, topology: u32) {
+    crate::probe!("topology");
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;

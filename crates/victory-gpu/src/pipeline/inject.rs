@@ -17,6 +17,7 @@ fn opens_pass(command: &Command) -> bool {
 /// has bound anything on the list; the submission is the last place that can
 /// still change the buffer.
 pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
+    crate::probe!("inject_passes");
     let Some((bind, shaders)) = &draw.bind else {
         return stream;
     };

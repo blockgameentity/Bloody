@@ -3,8 +3,13 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(not(feature = "alloc-probe"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(feature = "alloc-probe")]
+#[global_allocator]
+static GLOBAL: victory_gpu::alloc_probe::Counting<mimalloc::MiMalloc> =
+    victory_gpu::alloc_probe::Counting(mimalloc::MiMalloc);
 
 mod args;
 mod census;
