@@ -257,10 +257,9 @@ impl Module {
         };
         let id = self.builder.variable(ty, space, None);
         self.builder.decorate_builtin(id, builtin);
-        // A depth output replaces the interpolated depth.
-        if builtin == BuiltIn::FragDepth {
-            self.builder.decorate(id, Decoration::NoPerspective, &[]);
-        }
+        // A depth output replaces the interpolated depth. It takes no
+        // interpolation decoration: `NoPerspective` on a fragment-stage
+        // Output is VUID-StandaloneSpirv-Flat-06201.
         self.interface.push(id);
         Variable { id, ty, space }
     }

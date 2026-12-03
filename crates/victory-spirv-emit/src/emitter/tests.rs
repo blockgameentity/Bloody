@@ -312,3 +312,30 @@ fn v_mul_hi_u32_is_valid_spirv() {
         0xBF81_0000, // s_endpgm
     ]);
 }
+
+/// A depth export replaces the interpolated depth, but it is a plain output:
+/// `NoPerspective` on a fragment-stage output is a Vulkan violation
+/// (`VUID-StandaloneSpirv-Flat-06201`, 365 pixel shaders in `victory
+/// precompile`).
+#[test]
+fn gl_frag_depth_carries_no_interpolation_decoration() {
+    use victory_spirv::enums::{BuiltIn, Decoration};
+    let mut module = crate::module::Module::new(crate::module::Stage::Pixel);
+    let f32_ty = module.f32_ty;
+    let depth = module.builtin(BuiltIn::FragDepth, f32_ty);
+    let words = module.finish("main", |b, function| {
+        let value = b.constant_f32(0.5);
+        b.store(depth.id, value);
+        b.return_void();
+        b.end_function(function);
+    });
+    let decorated = instructions(&words).iter().any(|i| {
+        i.op == Op::Decorate as u32
+            && i.operands.first() == Some(&depth.id.0)
+            && i.operands.get(1) == Some(&(Decoration::NoPerspective as u32))
+    });
+    assert!(!decorated, "gl_FragDepth is decorated NoPerspective");
+    if let Some(error) = validate(&words) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+}
