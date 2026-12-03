@@ -103,9 +103,9 @@ fn run() -> Result<()> {
 
     {
         let per_trial = options.for_duration + options.stall;
-        let trials = options.trials.unwrap_or(options.repeat.unwrap_or(1));
+        let trials = options.trials.unwrap_or(options.repeat.unwrap_or(1)).saturating_add(u64::from(options.bisect.is_some()) * 8);
         let work = per_trial.saturating_mul(u32::try_from(trials).unwrap_or(u32::MAX));
-        let budget = work.saturating_add(Duration::from_secs(60));
+        let budget = work.saturating_add(Duration::from_secs(if options.bisect.is_some() { 3600 } else { 60 }));
         let _watchdog = Watchdog::arm(budget);
         std::mem::forget(_watchdog);
     }

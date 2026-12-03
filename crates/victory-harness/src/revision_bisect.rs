@@ -119,6 +119,9 @@ fn check_revision(
         }
     }
     log.push(format!("step          {revision} {verdict} ({})", if bad { "bad" } else { "good" }));
+    if worktree.join(".git").exists() {
+        std::fs::remove_dir_all(worktree.join("target"))?;
+    }
     remove_worktree(root, &worktree)?;
     if expect_good && bad {
         bail!("--bisect good revision {revision} is not good: {verdict}; see {}", out.display());
