@@ -35,6 +35,7 @@ pub mod instance;
 pub mod loader;
 pub mod mirror;
 pub mod depth_stencil;
+pub mod dynamic;
 pub mod pipeline;
 pub mod present;
 pub mod png;
@@ -59,6 +60,8 @@ pub mod translate;
 
 #[cfg(test)]
 mod command_tests;
+#[cfg(test)]
+mod dynamic_tests;
 #[cfg(test)]
 mod descriptor_tests;
 #[cfg(test)]

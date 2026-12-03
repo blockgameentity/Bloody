@@ -161,6 +161,9 @@ pub enum Command {
     /// Sets the stencil reference (`OMSetStencilRef`). Re-applied whenever a
     /// pass opens, so a pipeline that tests the stencil never meets it unset.
     SetStencilReference(u32),
+    /// A dynamic-state call (`docs/vulkan-dynamic-state.md`, step 2): cull,
+    /// topology, depth/stencil, blend, vertex input. Pure state.
+    Dynamic(crate::dynamic::DynamicState),
     /// Binds vertex buffers, starting at binding `first`.
     BindVertexBuffers {
         /// The first binding index.
@@ -979,6 +982,7 @@ impl Command {
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
             Command::SetStencilReference(reference) => commands.set_stencil_reference(*reference),
+            Command::Dynamic(state) => state.record(commands)?,
             Command::BindVertexBuffers { first, buffers } => {
                 commands.bind_vertex_buffers(*first, buffers);
             }
@@ -1146,6 +1150,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::SetViewport(_) => "set_viewport",
         Command::SetScissor(_) => "set_scissor",
         Command::SetStencilReference(_) => "set_stencil_reference",
+        Command::Dynamic(state) => state.name(),
         Command::BindVertexBuffers { .. } => "bind_vertex_buffers",
         Command::BindIndexBuffer { .. } => "bind_index_buffer",
         Command::Draw { .. } => "draw",

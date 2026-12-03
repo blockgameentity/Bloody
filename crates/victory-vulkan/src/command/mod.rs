@@ -53,6 +53,7 @@ pub const ALL_READS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
 /// made that the driver would reject.
 pub const PUSH_CONSTANT_BYTES: u32 = 128;
 
+mod dynamic;
 mod indirect;
 pub mod issued;
 mod owned;
