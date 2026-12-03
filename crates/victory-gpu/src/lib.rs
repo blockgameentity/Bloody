@@ -168,6 +168,7 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod remap;
+pub mod present_timeline;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;

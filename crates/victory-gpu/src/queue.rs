@@ -1422,6 +1422,7 @@ extern "win64" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::present_timeline::presented();
     // The picture this present shows, when the run asked for one.
     //
     // `VICTORY_SCREENSHOT` is the harness's `--screenshot` and

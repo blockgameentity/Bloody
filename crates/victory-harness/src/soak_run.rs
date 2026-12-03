@@ -66,6 +66,15 @@ pub fn soak_with_env(
         .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_else(|| "1".to_owned());
 
+    let timeline_path = options.timeline.as_ref().map(|path| {
+        if path.is_absolute() {
+            path.clone()
+        } else {
+            options.out.join(path)
+        }
+    });
+    let _ = timeline_path.as_ref().map(|path| std::fs::remove_file(path));
+
     let frame_dump_path = options.frame_dump.then(|| {
         let p = options.out.join("frame-dump.txt");
         let _ = std::fs::remove_file(&p);
@@ -83,6 +92,7 @@ pub fn soak_with_env(
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_LOG_FILE", &log_file)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
+        .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
             options
                 .scenario
@@ -340,8 +350,7 @@ pub fn soak_with_env(
         .max(cost_last.rss);
     let rss_end = if rss_peak > 0 { rss_peak } else { rss_start };
     let cost = cost_last.since(&cost_start);
-    let frames = options
-        .timeline
+    let frames = timeline_path
         .as_deref()
         .map(sample::Frames::load)
         .unwrap_or_default();
