@@ -194,16 +194,16 @@ impl Timeline {
     /// (the usual case, so the wait covers the work) names the timeline in
     /// `Device::submit_timeline` below.
     pub fn signal(&self, device: &Device, value: u64) -> Result<(), String> {
-        let timeline = vk::TimelineSemaphoreSubmitInfo::default()
-            .signal_semaphore_values(std::slice::from_ref(&value));
-        let mut submit = vk::SubmitInfo::default()
-            .signal_semaphores(std::slice::from_ref(&self.semaphore));
-        submit.p_next = std::ptr::from_ref(&timeline).cast::<std::ffi::c_void>();
-        // SAFETY: the queue is the device's, and the semaphore and value are
-        // a pair `vkQueueSubmit` is allowed to signal.
+        // The semaphore and value are a pair the queue is allowed to signal.
         let _queue = device.queue_access();
-        unsafe { device.device().queue_submit(device.queue(), &[submit], vk::Fence::null()) }
-            .map_err(|e| format!("vkQueueSubmit (signal): {e}"))?;
+        crate::submit2::submit(
+            device,
+            &[],
+            &[],
+            &[crate::submit2::Sem::timeline(self.semaphore, value)],
+            vk::Fence::null(),
+        )
+        .map_err(|e| format!("{e} (signal)"))?;
         self.next.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }

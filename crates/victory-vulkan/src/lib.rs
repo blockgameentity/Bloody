@@ -46,6 +46,7 @@ pub mod robust;
 pub mod signature;
 pub mod stats;
 pub mod stream;
+pub mod submit2;
 pub mod surface;
 pub mod upload;
 pub mod sync;

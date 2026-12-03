@@ -69,6 +69,7 @@ pub use transfer::{buffer_image_copy, whole_image};
 use ash::vk;
 
 use crate::device::Device;
+use crate::submit2::{self, Sem};
 
 impl Device {
     /// A command pool on this device's one queue family.
@@ -95,24 +96,13 @@ impl Device {
         signal: &[vk::Semaphore],
         fence: vk::Fence,
     ) -> Result<(), String> {
-        let buffers = [buffer.raw()];
-        // Vulkan wants one destination stage per wait semaphore; it is
-        // empty when nothing is waited on, and a mismatched length is what
-        // turns into a validation error on a driver that checks.
-        let stages: Vec<vk::PipelineStageFlags> =
-            vec![vk::PipelineStageFlags::ALL_COMMANDS; wait.len()];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(wait)
-            .wait_dst_stage_mask(&stages)
-            .command_buffers(&buffers)
-            .signal_semaphores(signal);
-        // SAFETY: the queue is this device's, the buffer was recorded from
-        // `begin` to `end` before it got here, the semaphores and the fence
-        // belong to the caller and are not being used by a second thread
-        // during this call.
+        let waits: Vec<Sem> = wait.iter().map(|s| Sem::binary(*s)).collect();
+        let signals: Vec<Sem> = signal.iter().map(|s| Sem::binary(*s)).collect();
+        // The buffer was recorded from `begin` to `end` before it got here,
+        // and the semaphores and the fence belong to the caller, who is not
+        // using them from a second thread during this call.
         let _queue = self.queue_access();
-        unsafe { self.device().queue_submit(self.queue(), &[submit], fence) }
-            .map_err(|e| format!("vkQueueSubmit: {e}"))
+        submit2::submit(self, &[buffer.raw()], &waits, &signals, fence)
     }
 
     /// Submits `buffers` in order, waiting on and signalling timeline
@@ -131,32 +121,12 @@ impl Device {
         if buffers.is_empty() {
             return Err("a submission needs at least one command buffer".to_owned());
         }
-        let semaphores = [timeline.handle()];
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let mut wait_semaphores: &[vk::Semaphore] = &[];
-        let mut wait_stages: &[vk::PipelineStageFlags] = &[];
-        if wait_value.is_some() {
-            wait_semaphores = &semaphores;
-            wait_stages = &stages;
-        }
-        let values: Vec<u64> = match wait_value {
-            Some(wait) => vec![wait, signal_value],
-            None => vec![signal_value],
-        };
-        let timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&values[..values.len() - 1])
-            .signal_semaphore_values(&values[values.len() - 1..]);
-        let mut submit = vk::SubmitInfo::default()
-            .wait_semaphores(wait_semaphores)
-            .wait_dst_stage_mask(wait_stages)
-            .command_buffers(buffers)
-            .signal_semaphores(&semaphores);
-        submit.p_next = std::ptr::from_ref(&timeline_info).cast::<std::ffi::c_void>();
-        // SAFETY: every buffer was recorded before it got here, `values` is a
-        // local that outlives the call, and the queue is this device's.
+        let handle = timeline.handle();
+        let waits: Vec<Sem> = wait_value.map(|v| Sem::timeline(handle, v)).into_iter().collect();
+        let signals = [Sem::timeline(handle, signal_value)];
         let _queue = self.queue_access();
-        unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
-            .map_err(|e| format!("vkQueueSubmit (timeline, {} buffers): {e}", buffers.len()))
+        submit2::submit(self, buffers, &waits, &signals, vk::Fence::null())
+            .map_err(|e| format!("{e} (timeline, {} buffers)", buffers.len()))
     }
 
     /// Submits one buffer, waiting on and signalling timeline values.
@@ -173,33 +143,11 @@ impl Device {
         wait_value: Option<u64>,
         signal_value: u64,
     ) -> Result<(), String> {
-        let buffers = [buffer.raw()];
-        let semaphores = [timeline.handle()];
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let mut wait_semaphores: &[vk::Semaphore] = &[];
-        let mut wait_stages: &[vk::PipelineStageFlags] = &[];
-        if wait_value.is_some() {
-            wait_semaphores = &semaphores;
-            wait_stages = &stages;
-        }
-        let values: Vec<u64> = match wait_value {
-            Some(wait) => vec![wait, signal_value],
-            None => vec![signal_value],
-        };
-        let timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&values[..values.len() - 1])
-            .signal_semaphore_values(&values[values.len() - 1..]);
-        let mut submit = vk::SubmitInfo::default()
-            .wait_semaphores(wait_semaphores)
-            .wait_dst_stage_mask(wait_stages)
-            .command_buffers(&buffers)
-            .signal_semaphores(&semaphores);
-        submit.p_next = std::ptr::from_ref(&timeline_info).cast::<std::ffi::c_void>();
-        // SAFETY: the buffer was recorded before it got here, every value in
-        // `values` is a local that outlives the call, and the queue is this
-        // device's.
+        let handle = timeline.handle();
+        let waits: Vec<Sem> = wait_value.map(|v| Sem::timeline(handle, v)).into_iter().collect();
+        let signals = [Sem::timeline(handle, signal_value)];
         let _queue = self.queue_access();
-        unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
-            .map_err(|e| format!("vkQueueSubmit (timeline): {e}"))
+        submit2::submit(self, &[buffer.raw()], &waits, &signals, vk::Fence::null())
+            .map_err(|e| format!("{e} (timeline)"))
     }
 }

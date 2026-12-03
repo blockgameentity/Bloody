@@ -707,6 +707,16 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    VUIDs with `VK_LAYER_KHRONOS_validation` (sync validation if available),
    frames and picture identical, timeline waits unchanged
    (`timeline waits Nx` in `--repeat`).
+   **[measured, done]** `submit2.rs` (`Sem`, `submit`; v1 fallback without
+   `synchronization2`) now backs `command/mod.rs` (`submit`,
+   `submit_timeline{,_many}`) and `Timeline::signal`; waits stay `ALL_COMMANDS`
+   (the title's fence waits cross queues, no narrower stage can be vouched
+   for) and signals are after `ALL_COMMANDS`. Validation run
+   (`target/loop/s6-vuid`): the same 3 pre-existing VUID lines
+   (`08742`), 0 new; plain `--repeat 3 --parallel 2` (`s6-plain`): same
+   outcome 3 of 3, 34 pipelines, 0 null binds, 0 timeline waits. Syncval was
+   not available/checked. *Not converted:* the two `presenter.rs` submits
+   (window-only, unmeasurable here, see step 4).
 
 7. **Presentation pacing.** `present_id2`/`present_wait2` in `presenter.rs` plus
    a frames-in-flight bound; expose the D3D12 waitable object through it; try
