@@ -1,0 +1,223 @@
+//! LDS reads and writes, byte addressed.
+//!
+//! The address a `ds_*` instruction names is a *byte* address: the lane's
+//! VGPR plus the instruction's immediate offset, in bytes. One `Workgroup`
+//! array of dwords holds the memory, so a dword access indexes it by the
+//! address over four, and a byte or half access reads or writes its part of
+//! that dword (a write is two atomics, an `and` that clears the field and an
+//! `or` that sets it, so neighbouring bytes written by other lanes survive).
+//!
+//! The offset of a single-address instruction is the 16 bits of `offset1:offset0`;
+//! the two-address forms (`read2`, `write2`) read them as two 8-bit offsets in
+//! units of the element size (and, for `st64`, of 64 elements).
+
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Reg};
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+use victory_spirv::module::Id;
+
+use super::lds_rmw::ds_rmw;
+use super::names::{ReadValue, dwords};
+use super::{Emitter, unsupported};
+use crate::Error;
+
+/// `Scope::Workgroup`.
+const WORKGROUP: u32 = 2;
+
+impl<'a> Emitter<'a> {
+    /// The lane's byte address: its address register plus `offset`.
+    fn lds_byte_address(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: Option<Operand>,
+        offset: u32,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let mut at = b.constant_u32(offset);
+        if let Some(Operand::Vector { reg, .. }) = addr {
+            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
+                return Err(unsupported(inst));
+            };
+            let value = b.bitcast(u32_, value);
+            at = b.iadd(u32_, value, at);
+        }
+        Ok(at)
+    }
+
+    /// A pointer to the LDS dword holding byte address `byte`, `extra` dwords on.
+    fn lds_dword(&mut self, b: &mut Builder, byte: Id, extra: u32) -> Id {
+        let u32_ = self.types.u32_;
+        let shared = self.shared_memory(b);
+        let two = b.constant_u32(2);
+        let mut index = b.shift_right_logical(u32_, byte, two);
+        if extra != 0 {
+            let step = b.constant_u32(extra);
+            index = b.iadd(u32_, index, step);
+        }
+        let ptr_ty = b.pointer(StorageClass::Workgroup, u32_);
+        b.access_chain(ptr_ty, shared, &[index])
+    }
+
+    /// The `u32` a VGPR holds.
+    fn vgpr_u32(&mut self, b: &mut Builder, inst: &Inst, reg: u8) -> Result<Id, Error> {
+        let value = self.load_i32(b, self.read_value(inst, Reg::V(reg)));
+        let value = value.ok_or_else(|| unsupported(inst))?;
+        Ok(b.bitcast(self.types.u32_, value))
+    }
+
+    fn vgpr_of(operand: Option<Operand>, inst: &Inst) -> Result<u8, Error> {
+        match operand {
+            Some(Operand::Vector { reg, .. }) => Ok(reg),
+            _ => Err(unsupported(inst)),
+        }
+    }
+
+    /// Every LDS instruction but the cross-lane shuffles.
+    pub(super) fn ds_memory(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Ds { dst, addr, data, offset0, offset1, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        // Vulkan's `Workgroup` storage class belongs to compute (and mesh and
+        // task) stages: a vertex-stage program (a merged NGG stage) that
+        // shares data between its lanes through LDS has no form here, and a
+        // private copy per lane would be the wrong answer.
+        if self.stage() != super::Stage::Compute {
+            return Err(Error::Unsupported {
+                offset: inst.machine.offset,
+                what: "LDS in a stage that is not compute",
+            });
+        }
+        let name = inst.name();
+        let (dst, addr) = (*dst, *addr);
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let wide_offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+        // `read2` / `write2`: two elements at their own offsets.
+        if name.starts_with("ds_read2") || name.starts_with("ds_write2") {
+            let element: u32 = if name.ends_with("_b64") { 8 } else { 4 };
+            let scale = element * if name.contains("st64") { 64 } else { 1 };
+            let base = self.lds_byte_address(b, inst, addr, 0)?;
+            let per = element / 4;
+            for (k, offset) in [*offset0, *offset1].into_iter().enumerate() {
+                let at = b.constant_u32(u32::from(offset) * scale);
+                let byte = b.iadd(u32_, base, at);
+                for d in 0..per {
+                    let ptr = self.lds_dword(b, byte, d);
+                    if name.starts_with("ds_read2") {
+                        let reg = Self::vgpr_of(dst, inst)?;
+                        let value = b.load(u32_, ptr);
+                        let bits = b.bitcast(i32_, value);
+                        let slot = (k as u32 * per + d) as u8;
+                        self.store_i32(b, Reg::V(reg.wrapping_add(slot)), bits);
+                    } else {
+                        let reg = Self::vgpr_of(data.get(k).copied(), inst)?;
+                        let value = self.vgpr_u32(b, inst, reg.wrapping_add(d as u8))?;
+                        b.store(ptr, value);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // `ds_cmpst_[rtn_]b32 vdst, vaddr, data0, data1` (RDNA2 ISA):
+        // `tmp = MEM[addr]; MEM[addr] = (tmp == data0) ? data1 : tmp;
+        // vdst = tmp`: `OpAtomicCompareExchange` with `data0` the comparator
+        // and `data1` the new value, returning the old content either way.
+        if matches!(name, "ds_cmpst_rtn_b32" | "ds_cmpst_b32") {
+            let (Some(Operand::Vector { reg: compare, .. }), Some(Operand::Vector { reg: new, .. })) =
+                (data.first().copied(), data.get(1).copied())
+            else {
+                return Err(unsupported(inst));
+            };
+            let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
+            let ptr = self.lds_dword(b, byte, 0);
+            let compare = self.vgpr_u32(b, inst, compare)?;
+            let new = self.vgpr_u32(b, inst, new)?;
+            let scope = b.constant_u32(WORKGROUP).0;
+            let relaxed = b.constant_u32(0).0;
+            let old = b.atomic_compare_exchange(u32_, ptr, scope, relaxed, relaxed, new, compare);
+            if let Some(Operand::Vector { reg, .. }) = dst {
+                let bits = b.bitcast(i32_, old);
+                self.store_i32(b, Reg::V(reg), bits);
+            }
+            return Ok(());
+        }
+        // The read-modify-writes.
+        if let Some((operation, returns)) = ds_rmw(name) {
+            let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
+            let ptr = self.lds_dword(b, byte, 0);
+            let wanted = if operation.two_operands() { 2 } else { 1 };
+            let mut values = Vec::with_capacity(wanted);
+            for k in 0..wanted {
+                let reg = Self::vgpr_of(data.get(k).copied(), inst)?;
+                values.push(self.vgpr_u32(b, inst, reg)?);
+            }
+            let old = self.ds_atomic(b, operation, ptr, &values);
+            if returns {
+                let reg = Self::vgpr_of(dst, inst)?;
+                let bits = b.bitcast(i32_, old);
+                self.store_i32(b, Reg::V(reg), bits);
+            }
+            return Ok(());
+        }
+        // Bytes and halves of a dword.
+        let sub = match name {
+            "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => Some(8),
+            "ds_read_u16" | "ds_read_i16" | "ds_write_b16" => Some(16),
+            _ => None,
+        };
+        if let Some(bits) = sub {
+            let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
+            let ptr = self.lds_dword(b, byte, 0);
+            // The field's place in its dword: the address within the dword,
+            // in bits (a half is two-byte aligned).
+            let within = b.constant_u32(if bits == 8 { 3 } else { 2 });
+            let lane_bits = b.bitwise_and(u32_, byte, within);
+            let eight = b.constant_u32(8);
+            let shift = b.imul(u32_, lane_bits, eight);
+            let mask = b.constant_u32(if bits == 8 { 0xFF } else { 0xFFFF });
+            if name.starts_with("ds_write") {
+                let reg = Self::vgpr_of(data.first().copied(), inst)?;
+                let value = self.vgpr_u32(b, inst, reg)?;
+                let field = b.bitwise_and(u32_, value, mask);
+                let placed = b.shift_left(u32_, field, shift);
+                let field_mask = b.shift_left(u32_, mask, shift);
+                let clear = b.bitwise_not(u32_, field_mask);
+                let scope = b.constant_u32(WORKGROUP).0;
+                let relaxed = b.constant_u32(0).0;
+                b.atomic_and(u32_, ptr, scope, relaxed, clear);
+                b.atomic_or(u32_, ptr, scope, relaxed, placed);
+                return Ok(());
+            }
+            let reg = Self::vgpr_of(dst, inst)?;
+            let word = b.load(u32_, ptr);
+            let moved = b.shift_right_logical(u32_, word, shift);
+            let field = b.bitwise_and(u32_, moved, mask);
+            let mut value = b.bitcast(i32_, field);
+            if name.contains("_i") {
+                value = self.sign_extend(b, value, bits);
+            }
+            self.store_i32(b, Reg::V(reg), value);
+            return Ok(());
+        }
+        // Whole dwords: `b32` to `b128`.
+        let storing = name.starts_with("ds_write");
+        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
+        let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
+        for k in 0..u32::from(n) {
+            let ptr = self.lds_dword(b, byte, k);
+            if storing {
+                let reg = Self::vgpr_of(data.first().copied(), inst)?;
+                let value = self.vgpr_u32(b, inst, reg.wrapping_add(k as u8))?;
+                b.store(ptr, value);
+            } else {
+                let reg = Self::vgpr_of(dst, inst)?;
+                let value = b.load(u32_, ptr);
+                let bits = b.bitcast(i32_, value);
+                self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), bits);
+            }
+        }
+        Ok(())
+    }
+}

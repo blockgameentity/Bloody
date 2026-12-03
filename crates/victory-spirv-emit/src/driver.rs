@@ -213,3 +213,23 @@ fn assemble<'a>(
     });
     (spirv, emitter)
 }
+
+/// The module of `program` (the nested form, no validator) and the function
+/// variable that holds each register, for the tests that run it
+/// (`emitter::sim`).
+#[cfg(test)]
+pub(crate) fn translate_with_registers(
+    program: &NativeProgram,
+) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, program)?;
+    let st = st?;
+    let (spirv, emitter) = assemble(program, &p, &st, &io, &res, false);
+    if let Some(gap) = &emitter.gap {
+        return Err(gap_error(gap));
+    }
+    let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();
+    Ok((spirv, registers))
+}

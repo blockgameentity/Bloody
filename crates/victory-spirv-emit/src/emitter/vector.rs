@@ -137,21 +137,6 @@ impl<'a> Emitter<'a> {
                 let a = self.src_bits(b, inst, &v, 0);
                 b.bitwise_not(i32_, a)
             }
-            // `v_pack_b32_f16`: two f32 rounded to half and packed into one
-            // dword, the first source in the low half. This is exactly
-            // GLSL's `PackHalf2x16`, which is the only rounding to a half
-            // SPIR-V offers without the `Float16` capability and a half
-            // register file this emitter does not have.
-            "v_pack_b32_f16" | "v_cvt_pk_f16_f32" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let c = match v.src.get(1).copied() {
-                    Some(second) => self.float_of(b, inst, second, Some(&v), 1)?,
-                    None => b.constant_f32(0.0),
-                };
-                let pair = b.composite_construct(self.types.f32_2, &[a, c]);
-                let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair]);
-                b.bitcast(i32_, packed)
-            }
             // `v_permlanex16_b32`: the same permutation as `v_permlane_b32`,
             // but reaching across the whole wave. The console's `perm` operand
             // names a lane the same way a DPP selector does, and the low five
@@ -230,11 +215,6 @@ impl<'a> Emitter<'a> {
                 let shifted = b.shift_left(u32_, mask, offset);
                 b.bitcast(i32_, shifted)
             }
-            // `v_cubeid_f32` / `v_cubesc_f32` / `v_cubema_f32`: the face, the
-            // coordinate within it and the major axis of a direction, which is
-            // `GLSL.std.450`'s `CubeFaceIndex` (the face) plus the arithmetic
-            // HLSL's `cube` intrinsics do. The face is the one instruction;
-            // the others are refused by name until a title needs them.
             "v_bcnt_u32_b32" => {
                 let a = self.src_bits(b, inst, &v, 0);
                 b.bit_count(i32_, a)
@@ -326,22 +306,15 @@ impl<'a> Emitter<'a> {
             "v_mac_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                let d = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                // `D = S0 * S1 + D`: the accumulator is the destination's own
+                // old value (the second operand's own value was `S0` here).
+                let d = match inst.read(dst).and_then(|value| self.load_f32(b, value)) {
+                    Some(float) => float,
+                    None => b.constant_f32(0.0),
+                };
                 let sum = b.fmul(f32_, a, c);
                 let out = b.fadd(f32_, sum, d);
                 self.output_modifier(b, out, &v)?
-            }
-            // `a * b + c` on the f16 pairs, mixed with f32 operands: the
-            // console selects each operand's half, and the result is a f32
-            // dword, so it is the f32 form.
-            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                let Some(third) = v.src.get(2).copied() else {
-                    return Err(unsupported(inst));
-                };
-                let d = self.float_of(b, inst, third, Some(&v), 2)?;
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
             }
             // `1 / x`, with the hardware's approximation off: SPIR-V's
             // `OpFDiv` is the exact divide, and the console's `iflag` form
@@ -352,24 +325,6 @@ impl<'a> Emitter<'a> {
                 let c = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let out = b.fdiv(f32_, one, c);
                 self.output_modifier(b, out, &v)?
-            }
-            // f16 <-> f32. The register file this emitter builds is f32 all
-            // the way down (a console f16 pair is two halves in one dword,
-            // and its consumers are widened here), so a narrowing to f16 and a
-            // widening from it are both the identity on the value the shader
-            // computes with. `spirv-val` never sees a half.
-            "v_cvt_f16_f32" | "v_cvt_f16_f32_d16" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let bits = b.bitcast(self.types.i32_, a);
-                self.output_modifier(b, bits, &v)?
-            }
-            "v_cvt_f32_f16" => {
-                // The console stores f16 pairs; the host's registers are
-                // f32, so a widening is the identity on the exact value.
-                // `OpFConvert` from f16 would need the f16 type, which a
-                // register file of f32 never has.
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                a
             }
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same
             // `OpIAdd`, since the console's carry flag has no reader here.
@@ -461,7 +416,7 @@ impl<'a> Emitter<'a> {
                 let wrapped = b.ult(bool_, partial, a);
                 let wrapped_again = b.ult(bool_, sum, partial);
                 let out = b.logical_or(bool_, wrapped, wrapped_again);
-                self.store_bit(b, Reg::Scc, out);
+                self.store_carry(b, &v, out);
                 sum
             }
             "v_add3_u32" => {
@@ -545,7 +500,7 @@ impl<'a> Emitter<'a> {
                 let condition = self.compare(b, inst, name, &v)?;
                 b.select(i32_, condition, one, zero)
             }
-            _ => return Err(unsupported(inst)),
+            _ => self.vector_more(b, inst, &v, dst)?,
         };
         // A register variable holds `i32`, so a float-producing arm's result
         // is bitcast back before the store (`spirv-val`: "pointer's type

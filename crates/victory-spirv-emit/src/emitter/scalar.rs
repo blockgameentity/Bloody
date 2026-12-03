@@ -323,7 +323,7 @@ impl<'a> Emitter<'a> {
             // The 64-bit compares: the console's `s[code:code+1]` pair against
             // another pair, unsigned. Two dwords each, so the comparison is
             // lexicographic: the high halves decide unless they are equal.
-            "s_cmp_eq_u64" | "s_cmp_ne_u64" | "s_cmp_lt_u64" | "s_cmp_le_u64"
+            "s_cmp_eq_u64" | "s_cmp_ne_u64" | "s_cmp_lg_u64" | "s_cmp_lt_u64" | "s_cmp_le_u64"
             | "s_cmp_gt_u64" | "s_cmp_ge_u64" => {
                 let bool_ = self.types.bool_;
                 let u32_ = self.types.u32_;
@@ -366,7 +366,7 @@ impl<'a> Emitter<'a> {
                 let greater = b.logical_or(bool_, above, same_and_above);
                 let condition = match name {
                     "s_cmp_eq_u64" => equal,
-                    "s_cmp_ne_u64" => b.logical_not(bool_, equal),
+                    "s_cmp_ne_u64" | "s_cmp_lg_u64" => b.logical_not(bool_, equal),
                     "s_cmp_lt_u64" => less,
                     "s_cmp_ge_u64" => b.logical_not(bool_, less),
                     "s_cmp_gt_u64" => greater,
