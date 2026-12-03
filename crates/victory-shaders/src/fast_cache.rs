@@ -15,6 +15,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Probe env vars that alter emitted SPIR-V; cache is bypassed when any is set.
 const PROBE_VARS: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
+    "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_VERTEX_TEST",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
@@ -131,7 +132,12 @@ pub fn translate_or_cached(
     if let Some(hit) = load_spirv(hash) {
         return Ok((hit, true));
     }
-    let t = victory_spirv_emit::translate(container)?;
+    // Named while it is translated, as the host path names it
+    // (`victory_shader::emit::with_program`): traces and the one-program
+    // probes (`VICTORY_FRAGMENT_TEST_ONLY`) read it.
+    let t = victory_shader::emit::with_program(&hash[..hash.len().min(16)], || {
+        victory_spirv_emit::translate(container)
+    })?;
     let entry = CachedSpirv {
         spirv: t.spirv,
         vertex_inputs: t.vertex_inputs,

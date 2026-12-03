@@ -36,6 +36,10 @@ fn dump_path() -> Option<&'static PathBuf> {
 struct PipelineMeta {
     label: String,
     topology: u32,
+    /// The title state it was built with (blend, depth/stencil words),
+    /// printed beside the topology: a draw that paints nothing over black
+    /// is often a blend, and this is where it shows.
+    state: String,
     stages: Vec<(String, String, Vec<u8>)>,
 }
 
@@ -66,6 +70,7 @@ pub(crate) fn pipeline_label(pipeline_raw: u64) -> Option<String> {
 pub(crate) fn register_pipeline(
     pipeline_raw: u64,
     topology: u32,
+    state: String,
     stages: Vec<(String, String, Vec<u8>)>,
 ) {
     let label = stages
@@ -82,6 +87,7 @@ pub(crate) fn register_pipeline(
         PipelineMeta {
             label,
             topology,
+            state,
             stages,
         },
     );
@@ -101,7 +107,7 @@ pub(crate) fn last_pass_targets() -> Vec<usize> {
 }
 
 /// Queues a compact VB/CBV input preview for one `DrawIndexed` call when
-/// `VICTORY_FRAME_DUMP` is active (at most 24 draws per frame). The title can
+/// `VICTORY_FRAME_DUMP` is active (at most 64 draws per frame). The title can
 /// still be filling the buffers here, so the bytes are read at submission.
 pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
     if dump_path().is_none() {
@@ -109,26 +115,26 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
     }
     let mut st = state().lock();
     let key = (indices, first, base);
-    if st.queued_draw_inputs.len() >= 24
+    if st.queued_draw_inputs.len() >= 64
         || st.draw_inputs.contains_key(&key)
-        || st.queued_draw_inputs.contains(&key)
+        || st.queued_draw_inputs.iter().any(|(k, _)| *k == key)
     {
         return;
     }
-    st.queued_draw_inputs.push(key);
+    st.queued_draw_inputs.push((key, crate::list::views::captured_draw_bind()));
 }
 
 /// Reads the queued previews now that the title has submitted their draws.
 fn capture_draw_inputs(st: &mut FrameState) {
     let queued = std::mem::take(&mut st.queued_draw_inputs);
-    for key in queued {
-        let summary = preview_draw_inputs(key.1, key.2);
+    for (key, bind) in queued {
+        let summary = preview_draw_inputs(key.0, key.1, key.2, bind);
         st.draw_inputs.insert(key, summary);
     }
 }
 
-fn preview_draw_inputs(first: u32, base: i32) -> String {
-    let (vb, ib, stride) = crate::list::views::captured_draw_bind().unwrap_or((0, 0, 0));
+fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64, u32)>) -> String {
+    let (vb, ib, stride) = bind.unwrap_or((0, 0, 0));
     let root0 = crate::list::roots::parameters(false)
         .into_iter()
         .find(|(s, _)| *s == 0)
@@ -153,8 +159,18 @@ fn preview_draw_inputs(first: u32, base: i32) -> String {
         &[0, 0, 0, 0]
     };
     let batch = (v_words[1] & 0xff) as u64;
+    // The vertices the draw's indices span (16-bit indices, as `idx0`): a
+    // draw whose glyphs are missing shows which part of the buffer it reads.
+    let span = if ib >= 0x10000 && count > 0 {
+        // SAFETY: the title's bound index buffer holds `first + count` indices.
+        let indices = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize) };
+        let (lo, hi) = indices.iter().fold((u16::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
+        format!(" verts={lo}..={hi}")
+    } else {
+        String::new()
+    };
     let mut summary = format!(
-        "stride={stride} idx0={idx0} v0=[{:08x} {:08x} ({:.1},{:.1})]",
+        "vb={vb:#x} ib={ib:#x} stride={stride} idx0={idx0}{span} v0=[{:08x} {:08x} ({:.1},{:.1})]",
         v_words[0],
         v_words[1],
         f32::from_bits(v_words[2]),
@@ -207,7 +223,10 @@ struct FrameState {
     last_written: Option<Instant>,
     written_shaders: BTreeSet<String>,
     draw_inputs: HashMap<(u32, u32, i32), String>,
-    queued_draw_inputs: Vec<(u32, u32, i32)>,
+    /// Each queued draw with the vertex/index binding it was recorded under
+    /// (`list::views::captured_draw_bind`): read at submission, the global
+    /// "last bind" made every draw of a frame show the last draw's buffers.
+    queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
     last_pass_targets: Vec<usize>,
 }
 
@@ -439,7 +458,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         for (k, (times, off)) in grouped {
             let pipe_str = pipes
                 .get(&k.pipeline_raw)
-                .map(|m| format!("{} topo={}", m.label, m.topology))
+                .map(|m| format!("{} topo={} {}", m.label, m.topology, m.state))
                 .unwrap_or_else(|| format!("pipe:{:#x}", k.pipeline_raw));
             let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
             let range = if k.kind == "draw_indexed" {

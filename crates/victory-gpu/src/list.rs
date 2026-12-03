@@ -1480,6 +1480,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         crate::pipeline::vulkan::set_input_elements(crate::pipeline::input_elements_of(pipeline));
         crate::pipeline::vulkan::set_blend(crate::pipeline::blend_of(pipeline));
         crate::pipeline::vulkan::set_depth_stencil(crate::pipeline::depth_of(pipeline));
+        crate::pipeline::vulkan::note_list_bind(this as usize, &shaders);
         let command = crate::pipeline::vulkan::bind_command(&shaders).filter(|_| !skipped);
         if let Some(command) = command {
             // Kept as state as well: a draw on another list has to re-emit it.

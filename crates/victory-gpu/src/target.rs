@@ -113,6 +113,8 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     tracing::info!(
         resources = made,
+        key = format_args!("{key:#x}"),
+        gpu_writable = desc.gpu_writable(),
         width = description.width,
         height = description.height,
         format = ?description.format,

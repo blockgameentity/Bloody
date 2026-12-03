@@ -82,10 +82,14 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// keeps the list and the code in step.
 pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS";
 
-/// The program being translated: one slot, so [`with_program`] and
-/// [`program`] see the same one. A function-local `static` would give each
-/// its own, which is a mistake this module made once.
-static PROGRAM: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The program being translated, per thread: one slot, so [`with_program`]
+/// and [`program`] see the same one (a function-local `static` would give
+/// each its own, which is a mistake this module made once). Per thread
+/// because pipelines are translated on several at once, and a probe that
+/// names one program (`VICTORY_FRAGMENT_TEST_ONLY`) must not read another's.
+thread_local! {
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 
 /// Runs `f` with `hash` as the program being translated, for a trace.
 ///
@@ -95,24 +99,17 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
-            if let Ok(mut held) = PROGRAM.lock() {
-                held.clear();
-            }
+            PROGRAM.with_borrow_mut(String::clear);
         }
     }
-    if let Ok(mut held) = PROGRAM.lock() {
-        hash.clone_into(&mut held);
-    }
+    PROGRAM.with_borrow_mut(|held| hash.clone_into(held));
     let _clear = Clear;
     f()
 }
 
 /// The program being translated, if [`with_program`] named one.
 pub fn program() -> String {
-    PROGRAM
-        .lock()
-        .map(|held| held.clone())
-        .unwrap_or_default()
+    PROGRAM.with_borrow(Clone::clone)
 }
 
 /// Reads a switch as a number, `default` when it is unset or unparseable.

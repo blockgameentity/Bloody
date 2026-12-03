@@ -60,6 +60,8 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
             resource = format_args!("{resource:#x}"),
             slot,
             shader_read_only,
+            at = format_args!("{:#x}", now.map_or(0, |(p, _)| p)),
+            desc = ?now.map(|(_, d)| d),
             "bound real title texture into Descriptor Set 1"
         );
     }

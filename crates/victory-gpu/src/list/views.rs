@@ -183,6 +183,7 @@ pub(crate) extern "win64" fn vertex_buffers(
             && let Some((_, shaders)) = crate::pipeline::vulkan::current_bind()
             && let Some(command) = crate::pipeline::vulkan::bind_command(&shaders)
         {
+            crate::pipeline::vulkan::crossed(this as usize, &shaders);
             crate::pipeline::vulkan::remember_bind(&shaders, command.clone());
             if let Some(mut list) = super::vulkan(this) {
                 list.stream_mut().push(command);

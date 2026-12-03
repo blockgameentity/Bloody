@@ -56,8 +56,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// three read `[40, 7f, bf, ff]`: the forced colour was asked for, and the
 /// cache answered with the module translated before the switch was set. A
 /// diagnostic that is served a stale module measures the previous run.
-const PROBES: [&str; 4] = [
+const PROBES: [&str; 5] = [
     "VICTORY_FRAGMENT_TEST",
+    "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_VERTEX_TEST",
     "VICTORY_SCOPE_TEST",
     "VICTORY_EMIT_DUMP",

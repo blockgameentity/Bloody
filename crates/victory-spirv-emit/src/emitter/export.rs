@@ -106,7 +106,16 @@ impl<'a> Emitter<'a> {
         // the one `VICTORY_CLEAR_TEST` cannot: the pass, the pipeline and the
         // draw all work -- the frame is red -- and the pixel shader's own
         // values are zero, or it is not and the raster path is at fault.
-        let painted: Option<[f32; 4]> = if row.builtin.is_none()
+        // `VICTORY_FRAGMENT_TEST_ONLY=<hash>[,<hash>]`: paint only those
+        // programs, so a draw that adds nothing to a frame whose last pass is a
+        // full-screen blit (red everywhere) shows where its own fragments land.
+        let only = std::env::var("VICTORY_FRAGMENT_TEST_ONLY").ok().filter(|v| !v.is_empty());
+        let chosen = only.as_deref().is_none_or(|list| {
+            let program = victory_shader::emit::program();
+            !program.is_empty() && list.split(',').any(|h| program.starts_with(h.trim()))
+        });
+        let painted: Option<[f32; 4]> = if chosen
+            && row.builtin.is_none()
             && matches!(export.target, victory_shader::io::Target::Color(0))
         {
             std::env::var("VICTORY_FRAGMENT_TEST").ok().and_then(|v| {

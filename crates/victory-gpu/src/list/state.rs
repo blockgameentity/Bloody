@@ -378,6 +378,7 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
     let Some((_, shaders)) = crate::pipeline::vulkan::current_bind() else {
         return;
     };
+    crate::pipeline::vulkan::crossed(this as usize, &shaders);
     // Made before the list is locked, as `set_pipeline` does: making one
     // takes the queue's lock.
     let Some(command) = crate::pipeline::vulkan::bind_command(&shaders) else {

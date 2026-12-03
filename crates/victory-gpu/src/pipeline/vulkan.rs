@@ -108,6 +108,43 @@ pub(crate) fn remember_bind(shaders: &[Arc<Shader>], command: Command) {
     *LAST_BIND.lock() = Some((command, shaders.to_vec()));
 }
 
+/// The pipeline (its shader hashes) each command list last bound itself: what
+/// [`crossed`] holds a re-bind from the process-wide [`current_bind`] against.
+static LIST_BINDS: Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> = Mutex::new(None);
+
+/// Notes the pipeline `list` bound.
+pub(crate) fn note_list_bind(list: usize, shaders: &[Arc<Shader>]) {
+    let hashes = shaders.iter().map(|s| s.hash().to_owned()).collect();
+    LIST_BINDS.lock().get_or_insert_with(Default::default).insert(list, hashes);
+}
+
+/// Whether re-binding `shaders` on `list` (a topology or stride change takes
+/// the bind in force process-wide) re-binds a pipeline another list bound,
+/// not `list`'s own: counted, the first few named with their thread.
+pub(crate) fn crossed(list: usize, shaders: &[Arc<Shader>]) -> bool {
+    let own = LIST_BINDS.lock().as_ref().and_then(|m| m.get(&list).cloned());
+    let Some(own) = own else {
+        return false;
+    };
+    let these: Vec<String> = shaders.iter().map(|s| s.hash().to_owned()).collect();
+    if own == these {
+        return false;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            list = format_args!("{list:#x}"),
+            own = ?own,
+            rebinding = ?these,
+            thread = ?std::thread::current().name(),
+            "a re-bind takes another list's pipeline (the bind in force is process-wide)"
+        );
+    }
+    true
+}
+
 /// The bind in force and its shaders, if a title pipeline has been made one.
 pub(crate) fn current_bind() -> Option<(Command, Vec<Arc<Shader>>)> {
     LAST_BIND.lock().clone()
@@ -617,6 +654,10 @@ fn make(
         }
     };
     let began = std::time::Instant::now();
+    // Read once, before the call: a guard taken inside the `match` scrutinee
+    // lives to the end of the whole `match`, and taking it again in an arm
+    // deadlocked every run (parking_lot is not re-entrant).
+    let (title_blend, title_depth) = (*BLEND.lock(), *DEPTH_STENCIL.lock());
     match Pipeline::graphics(
         device,
         layout,
@@ -646,12 +687,12 @@ fn make(
             },
             // The title's own depth and stencil when its description named
             // them (`VICTORY_DEPTH_TEST=off` still wins: no depth at all).
-            depth_stencil: (*DEPTH_STENCIL.lock())
+            depth_stencil: title_depth
                 .map(victory_vulkan::depth_stencil::DepthStencil::from_words),
             // The title's own blend when its description named one: a guess by
             // vertex stride (alpha blending at 16 bytes, none otherwise) drew
             // Scaleform's 20-byte text vertices opaque, every glyph a box.
-            blend: match *BLEND.lock() {
+            blend: match title_blend {
                 Some(control) => victory_vulkan::translate::gfx10_blend(control),
                 None if stride == 16 => Some(victory_vulkan::pipeline::Blend {
                     src: victory_vulkan::translate::blend_factor(5).unwrap(),
@@ -669,6 +710,12 @@ fn make(
             crate::frame_dump::register_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 topology,
+                format!(
+                    "blend={} z={}",
+                    title_blend.map_or_else(|| "-".to_owned(), |b| format!("{b:08x}")),
+                    title_depth
+                        .map_or_else(|| "-".to_owned(), |[d, s, m]| format!("{d:08x}.{s:x}.{m:08x}")),
+                ),
                 dump_stages,
             );
             let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
