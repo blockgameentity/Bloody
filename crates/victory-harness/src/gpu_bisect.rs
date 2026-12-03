@@ -67,7 +67,7 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
         first_bad.get_or_insert(found);
     }
     if first_bad.is_none() {
-        let result = trial(options, budget, "all:all", Some("all:0..0"))?;
+        let result = trial(options, budget, "all:all", Some("all:all"))?;
         log.push(line(&result));
         if !result.bad {
             log.push("verdict       NON-GPU: removing the whole submission clears the failure; inspect CPU-side command recording or resource lifetime".to_owned());

@@ -111,6 +111,8 @@ pub struct Options {
     pub screenshot: Option<String>,
     /// Where those PNGs land (`--screenshot-dir`), or beside the report.
     pub screenshot_dir: Option<String>,
+    /// Child working directory (used by isolated revision bisection).
+    pub cwd: Option<PathBuf>,
     /// A picture the run must produce (`--assert-picture drawn|not-blank`):
     /// the bring-up goal as a gate rather than a line to read.
     pub assert_picture: Option<String>,
@@ -197,6 +199,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         // and a soak that is not being looked at should not pay for either.
         screenshot: None,
         screenshot_dir: None,
+        cwd: None,
         assert_picture: None,
         fail_on_vuid: false,
         min_frames: None,
@@ -274,6 +277,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--patch" => options.patch = Some(value("--patch")?),
             "--screenshot" => options.screenshot = Some(value("--screenshot")?),
             "--screenshot-dir" => options.screenshot_dir = Some(value("--screenshot-dir")?),
+            "--cwd" => options.cwd = Some(PathBuf::from(value("--cwd")?)),
             "--assert-picture" => options.assert_picture = Some(value("--assert-picture")?),
             "--fail-on-vuid" => options.fail_on_vuid = true,
             "--min-frames" => {
@@ -329,6 +333,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] \
+                     [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank] \
                      -- COMMAND [ARGS...]"
                 );
                 std::process::exit(EXIT_OK);

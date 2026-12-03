@@ -831,7 +831,9 @@ impl Command {
                     depth_view = Some((*view, crate::target_layout::load_op(from)));
                     crate::target_layout::set(*image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 }
-                commands.barrier(&barriers);
+                if crate::bisect::barriers_enabled() {
+                    commands.barrier(&barriers);
+                }
                 // One clear per attachment. A depth attachment takes the
                 // last one, and its `clear_value` is read as a depth/stencil
                 // struct, not as `float32` -- so the depth target is cleared

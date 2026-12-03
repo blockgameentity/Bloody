@@ -2,7 +2,7 @@
 //! `--watch` memory targets, and captures stall stacks before killing.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -74,6 +74,7 @@ pub fn soak_with_env(
 
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
+        .current_dir(options.cwd.as_deref().unwrap_or_else(|| Path::new(".")))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("RUST_BACKTRACE", "1")

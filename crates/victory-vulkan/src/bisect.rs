@@ -53,11 +53,13 @@ impl Filter {
         let group = Group::parse(group)?;
         let indices = if range == "all" {
             None
-        } else {
-            let (first, last) = range.split_once("..")?;
+        } else if let Some((first, last)) = range.split_once("..") {
             let first = first.parse().ok()?;
             let last = last.parse().ok()?;
             Some((first <= last).then_some(first..=last)?)
+        } else {
+            let at = range.parse().ok()?;
+            Some(at..=at)
         };
         Some(Self { group, indices })
     }
@@ -88,6 +90,10 @@ pub fn active_spec() -> Option<String> {
 
 /// Whether the command at `index` is replayed. Every variant, including
 /// future state commands, remains enabled under draw/clear/barrier filters.
+pub fn barriers_enabled() -> bool {
+    !matches!(active(), Some(filter) if filter.group == Group::Barriers)
+}
+
 pub fn enabled(command: &Command, index: usize) -> bool {
     let Some(filter) = active() else { return true };
     if !filter.contains(index) {
@@ -127,5 +133,8 @@ mod tests {
         assert!(Filter::parse("draws:4..2").is_none());
         assert!(Filter::parse("unknown:all").is_none());
         assert!(Filter::parse("draws").is_none());
+        assert_eq!(Filter::parse("all:all").unwrap().indices, None);
+        assert_eq!(Filter::parse("all:0..0").unwrap().spec(), "all:0..0");
+        assert_eq!(Filter::parse("all:0").unwrap().spec(), "all:0..0");
     }
 }

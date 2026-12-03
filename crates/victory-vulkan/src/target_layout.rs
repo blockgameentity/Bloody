@@ -97,7 +97,9 @@ impl OpenPass {
             })
             .collect();
         self.depth = None;
-        commands.barrier(&barriers);
+        if crate::bisect::barriers_enabled() {
+            commands.barrier(&barriers);
+        }
     }
 }
 
@@ -151,16 +153,18 @@ pub fn record_clear(
         return;
     }
     let before = get(image);
-    commands.barrier(&[crate::command::Barrier::Image {
-        image,
-        aspect: crate::format::aspect(format),
-        from: before,
-        to: vk::ImageLayout::GENERAL,
-        src: vk::PipelineStageFlags2::ALL_COMMANDS,
-        dst: vk::PipelineStageFlags2::ALL_TRANSFER,
-        src_access: vk::AccessFlags2::MEMORY_WRITE,
-        dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-    }]);
+    if crate::bisect::barriers_enabled() {
+        commands.barrier(&[crate::command::Barrier::Image {
+            image,
+            aspect: crate::format::aspect(format),
+            from: before,
+            to: vk::ImageLayout::GENERAL,
+            src: vk::PipelineStageFlags2::ALL_COMMANDS,
+            dst: vk::PipelineStageFlags2::ALL_TRANSFER,
+            src_access: vk::AccessFlags2::MEMORY_WRITE,
+            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+        }]);
+    }
     match value {
         ClearValue::Color(color) => commands.clear_color_image(image, vk::ImageLayout::GENERAL, color),
         ClearValue::DepthStencil { depth, stencil } => {

@@ -95,6 +95,7 @@ fn check_revision(
     options.build = false;
     options.command = map_command(&base.command, root, &worktree);
     std::fs::create_dir_all(&options.out)?;
+    options.cwd = Some(worktree.clone());
     let built = Command::new(worktree.join("scripts/shell"))
         .args(["cargo", "build", "-p", "victory", "-p", "victory-harness"])
         .current_dir(&worktree)
