@@ -316,6 +316,22 @@ impl Recorder {
                 self.slots
             ));
         }
+        // `VICTORY_FAULT_TEST=1`: loses the device on the first submission by a
+        // store through `0xdead0000`, to see what `VK_EXT_device_fault` reports.
+        static FAULT_TEST: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os("VICTORY_FAULT_TEST").is_some_and(|v| v == "1") {
+            FAULT_TEST.call_once(|| {
+                let waited = self.ring.device().provoke_fault();
+                tracing::warn!(?waited, "VICTORY_FAULT_TEST: the device was lost on purpose");
+                self.lost = true;
+                self.ring.device().log_fault();
+            });
+            if self.lost {
+                let value = self.next + 1;
+                self.next = value;
+                return Ok(value);
+            }
+        }
         let value = self.next + 1;
         for (slot, stream) in streams.iter().enumerate() {
             // The buffer is not recorded into again until the submission that
@@ -334,6 +350,7 @@ impl Recorder {
             // "The logical device has been lost"), so the test is the word.
             if e.to_lowercase().contains("lost") {
                 self.lost = true;
+                self.ring.device().log_fault();
                 tracing::warn!(%e, "the device was lost: later submissions advance the fence and send nothing");
             }
             return Err(e);

@@ -87,6 +87,8 @@ pub fn soak_with_env(
     let _ = std::fs::remove_file(&pipeline_stats);
     let gpu_stats_path = options.out.join(format!("gpu-stats-{attempt_id}-{seq}.json"));
     let _ = std::fs::remove_file(&gpu_stats_path);
+    let fault_path = options.out.join(format!("device-fault-{attempt_id}-{seq}.txt"));
+    let _ = std::fs::remove_file(&fault_path);
 
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
@@ -100,6 +102,7 @@ pub fn soak_with_env(
         .env("VICTORY_LOG_FILE", &log_file)
         .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
         .env("VICTORY_GPU_STATS", &gpu_stats_path)
+        .env("VICTORY_DEVICE_FAULT", &fault_path)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
@@ -440,6 +443,9 @@ pub fn soak_with_env(
     );
 
     let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
+    let device_fault: Vec<String> = std::fs::read_to_string(&fault_path)
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
 
     let frame_dump = frame_dump_path
         .as_deref()
@@ -478,6 +484,7 @@ pub fn soak_with_env(
         frame_dump,
         pipelines,
         gpu_stats,
+        device_fault,
         revision: crate::revision::current(),
     })
 }

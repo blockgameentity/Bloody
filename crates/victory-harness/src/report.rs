@@ -135,6 +135,8 @@ pub struct Report {
     pub pipelines: Option<crate::report_pipelines::PipelineStats>,
     /// The GPU-side counters (`VICTORY_GPU_STATS`): slot reuse, slice wrap, barriers.
     pub gpu_stats: Option<crate::report_gpu::GpuStats>,
+    /// `VK_EXT_device_fault` lines the child wrote when the device was lost.
+    pub device_fault: Vec<String>,
     pub revision: crate::revision::Revision,
 }
 
@@ -173,6 +175,7 @@ impl Report {
             frame_dump: Vec::new(),
             pipelines: None,
             gpu_stats: None,
+            device_fault: Vec::new(),
             revision: crate::revision::Revision::default(),
         }
     }
@@ -267,6 +270,9 @@ impl Report {
         }
         if let Some(gpu) = &self.gpu {
             lines.push(format!("gpu           {}", gpu.line()));
+        }
+        for line in &self.device_fault {
+            lines.push(line.clone());
         }
         if let Some(lost) = self.lost.line() {
             lines.push(lost);
@@ -508,7 +514,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"device_fault\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -535,6 +541,7 @@ impl Report {
             self.gpu_stats
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_gpu::GpuStats::json),
+            json_list(&self.device_fault),
         )
     }
 

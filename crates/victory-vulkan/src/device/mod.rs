@@ -12,6 +12,7 @@
 mod create;
 mod dynamic_state;
 mod extras;
+mod fault;
 mod features;
 mod memory;
 mod queue;

@@ -638,6 +638,20 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    `record.rs`/`tdr.rs`. Proof: a deliberately faulted run (`VICTORY_VERTEX_TEST`
    with a bad address, or a `--patch` that stores through a garbage pointer)
    shows an address in `report.txt`; healthy runs are byte-identical.
+   **[measured, done]** `device/fault.rs`: `Device::fault_report`/`log_fault`
+   (called where `record.rs` sets `lost`), `Device::provoke_fault` (a compute
+   dispatch storing through `0xdead0000`; unit test
+   `a_store_to_garbage_names_itself`, and `VICTORY_FAULT_TEST=1` in a soak).
+   **NVIDIA does fill the addresses.** Output of the soak (`target/loop/s3-fault`):
+   `device fault: address 0xdead0000 (+/- 0x1000) type WRITE_INVALID` and
+   `address 0xdefdfeb950 (+/- 0x10) type INSTRUCTION_POINTER_FAULT`, printed
+   above the `BLIND (the device was lost 1x)` verdict and in `report.json`
+   `device_fault`; the description string is empty. The harness reads
+   `VICTORY_DEVICE_FAULT=<file>`. **Dropped:** `device_address_binding_report`
+   is only an opt-in (`VICTORY_ADDRESS_BINDING_REPORT=1`) feature enable with
+   no consumer: events arrive through a `VK_EXT_debug_utils` messenger, which
+   the instance code does not create; with the fault address already named it
+   is not worth a messenger now.
 
 4. **swapchain_maintenance1 and `robustImageAccess2`.** Present fences for image
    release (no `vkDeviceWaitIdle` on resize, `presenter.rs:509`), mode switch
@@ -731,7 +745,7 @@ Ranked by (value x certainty) / (risk x edit-conflict):
 * **[measured, step 1]** `frame=1985 draws=9658` is cumulative: a submission carries 83-124 slices at most (4.8 barriers and 2.2 pass opens on average, 0.4-0.7 MiB/s of host image copy).
 * **[measured, step 2]** `gpu-allocator` (0.27) cannot carry `VkMemoryPriorityAllocateInfoEXT`: `AllocationCreateDesc` has no priority field and `rg priority` in its `vulkan/mod.rs` finds nothing, so sub-allocations keep the driver default (0.5). Priority is set on the direct allocations instead (`heap.rs` 0.5, `image.rs` targets 1.0 / textures 0.5, parameter block and descriptor buffers 1.0). Original question: read the
   pinned version's `AllocationCreateDesc` (3.10).
-* NVIDIA's `VkDeviceFaultAddressInfoEXT` contents: provoke a fault (step 3).
+* **[measured, step 3]** NVIDIA's `VkDeviceFaultAddressInfoEXT` contents: it names the faulting address (`0xdead0000 +/- 0x1000 WRITE_INVALID`) and the instruction pointer; the description is empty.
 * A `refresh_mapped` share of CPU: `scripts/perf-boot` with the glyph screen.
 * Sampled linear `R8_UNORM` image support on a host-imported memory type:
   `vkGetPhysicalDeviceImageFormatProperties2` (3.4).
