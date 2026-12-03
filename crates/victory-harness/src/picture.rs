@@ -193,7 +193,7 @@ pub fn picture(path: &Path) -> Result<Picture, String> {
 }
 
 /// The PNG's 8-bit RGBA pixels, decoded via the `png` crate.
-fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("not a PNG".to_owned());
     }

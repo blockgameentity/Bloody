@@ -24,6 +24,7 @@ mod report_extra;
 mod run;
 mod sample;
 mod picture;
+mod picture_diff;
 mod picture_stats;
 mod report_diff;
 mod screenshot;
@@ -215,6 +216,12 @@ fn run() -> Result<()> {
         Vec::new()
     };
     report::write_report(&options.out, &report, &disasm, &calls)?;
+    // The captured frame as a display shows it (alpha ignored), half size.
+    if let Some(picture) = &report.picture
+        && let Err(why) = picture_diff::write_shown(&picture.path)
+    {
+        println!("picture       shown.png not written: {why}");
+    }
     for line in report_extra::terminal_lines(&options.command, &report, &disasm, &calls) {
         println!("{line}");
     }
@@ -228,6 +235,18 @@ fn run() -> Result<()> {
     let before = options.diff.as_deref().or(options.baseline.as_deref().and_then(|path| path.to_str()));
     if let Some(before) = before {
         for line in report_diff::against(std::path::Path::new(before), &report) {
+            println!("{line}");
+        }
+        // The two frames, as shown: the picture numbers alone did not move
+        // when half the menu text appeared.
+        if let Some(picture) = &report.picture {
+            let before = std::path::Path::new(before);
+            let dir = if before.is_dir() { before } else { before.parent().unwrap_or(before) };
+            let old = dir.join(picture.path.file_name().unwrap_or_default());
+            let line = match picture_diff::compare(&old, &picture.path, &options.out.join("picture-diff.png")) {
+                Ok(moved) => moved.line(&old),
+                Err(why) => format!("diff picture  not compared: {why}"),
+            };
             println!("{line}");
         }
     }

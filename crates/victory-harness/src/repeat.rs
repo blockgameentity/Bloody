@@ -16,7 +16,9 @@ use crate::run::EXIT_ERROR;
 use crate::sample::percentile;
 use crate::soak_run::soak;
 
+mod shots;
 mod wait;
+use shots::own_shots;
 use wait::timeline_waits;
 
 /// Runs the same command `times` times, `parallel` of them at a time.
@@ -31,7 +33,7 @@ fn batch(
         let mut out = Vec::with_capacity(usize::try_from(times).unwrap_or(0));
         for attempt in 1..=times {
             let place = budget::admit(budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
-            let report = soak(options, budget.max_rss << 20, attempt)?;
+            let report = soak(&own_shots(options, attempt), budget.max_rss << 20, attempt)?;
             drop(place);
             let failed = report.crashed || report.stalled;
             out.push((attempt, report));
@@ -75,7 +77,7 @@ fn batch(
                         break;
                     }
                 };
-                match soak(options, budget.max_rss << 20, attempt) {
+                match soak(&own_shots(options, attempt), budget.max_rss << 20, attempt) {
                     Ok(report) => {
                         if options.fail_fast && (report.crashed || report.stalled) {
                             fail_fast_hit.store(true, Ordering::Release);
@@ -119,6 +121,10 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
     let mut blank_runs = 0u64;
     let mut black_runs = 0u64;
     let mut pictured = 0u64;
+    // Runs grouped by their picture (its non-background pixel count): two
+    // groups is a picture that comes and goes, which one shared capture
+    // could not show (the copyright body drew in some runs only).
+    let mut frames: Vec<(usize, Vec<u64>)> = Vec::new();
     let mut losses = 0u64;
     let mut timeline_runs = 0u64;
     let mut timeline_worst_ms = 0u64;
@@ -172,6 +178,11 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         );
         if let Some(picture) = &report.picture {
             pictured += 1;
+            let key = picture.stats.non_common_pixels;
+            match frames.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, runs)) => runs.push(attempt),
+                None => frames.push((key, vec![attempt])),
+            }
             if picture.blank() {
                 blank_runs += 1;
             }
@@ -253,6 +264,13 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
             "picture       {pictured} of {times} runs captured one; {blank_runs} of {pictured} were \
              one flat colour, {black_runs} entirely black"
         ));
+        if frames.len() > 1 {
+            lines.push(format!("picture       {} different frames across the batch (per-run captures in shot-<n>/):", frames.len()));
+            for (key, runs) in &frames {
+                let runs: Vec<String> = runs.iter().map(u64::to_string).collect();
+                lines.push(format!("  {key} non-bg px in {} run(s): {}", runs.len(), runs.join(",")));
+            }
+        }
     }
     if losses > 0 {
         lines.push(format!(
