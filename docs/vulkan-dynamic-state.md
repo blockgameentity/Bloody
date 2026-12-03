@@ -339,7 +339,7 @@ Coordinate with the agents editing the listed files before starting.
    `victory-vulkan/src/pipeline.rs` (new `pipeline/library.rs` to stay under the
    line cap); key tables per library in `vulkan.rs`; fast-link on first use,
    background optimised relink with `RETAIN_LINK_TIME_OPTIMIZATION_INFO`;
-   `victory warm` builds libraries. Files: `device/create.rs` (extension),
+   `victory precompile` builds libraries. Files: `device/create.rs` (extension),
    `pipeline.rs`, `warm.rs`, `vulkan.rs`, `frame_dump.rs` (register the link).
    Proof: cold-cache first-boot worst frame time and pipelines compiled on the
    draw path (target: ~0 on the second boot, and fast-link under 1 ms);
@@ -355,9 +355,28 @@ Coordinate with the agents editing the listed files before starting.
    463-473 px from the baseline runs, which differ from each other by 936 px
    (an animated element). Compile time 428/896 ms vs 131/182 ms, but those
    were first-ever library compiles against a warm whole-pipeline cache, so
-   not a fair comparison. Not done: the second-boot / cold-cache measurement,
-   background optimised relink, `victory warm` building libraries, a
-   validation-layer run.
+   not a fair comparison.
+   **Since then (opt-in still):** `victory precompile` builds every
+   translation's parts into the cache file a run reads (`linked/precompile.rs`:
+   non-rect and rect pre-raster per VS, fragment per PS; a VS a run retypes for
+   integer inputs is not covered). Its whole-pipeline step writes that file
+   too (it used to write `pipelines/vulkan`, which no run read). A fast-linked
+   pipeline is relinked with link-time optimisation on a worker and bound in its
+   place (`vulkan/made.rs`, `VICTORY_GPL_RELINK=0` keeps the fast link). Every
+   part and link reports whether the cache answered
+   (`VK_EXT_pipeline_creation_feedback`), printed as `libraries` in the soak
+   report. Measured with `__GL_SHADER_DISK_CACHE=0`, so only our cache counts:
+   precompile 926+926 pre-raster and 2,106 fragment parts from 3,180
+   translations in 0.9 s (20 MB). A run after it: 17/17 pre-raster and 10/10
+   fragment parts from the cache, compile 56 ms in all vs 184 ms cold. A second
+   boot: 16/16, then 17/17 on the third with the cache written a second after
+   the last part (it was dropped when a run ended inside that second). Fast
+   links at most 10-65 us; optimised relinks 10-114 ms cold on the worker,
+   about 1 ms once cached. Pictures: at 60 s the baseline and GPL batches show
+   the same two frame classes, and the matching pair differs only in the band
+   where two baseline runs also differ. Validation layer, 30 s: `--fail-on-vuid`
+   PASSED with and without GPL (0 error lines), the same one
+   `pCode-08742` line in both.
 9. **Shader-object spike** behind `VICTORY_SHADER_OBJECTS=1`: bind VS/PS/GS,
    same state commands. Proof: draw-CPU per frame (`perf-boot`), frame time at
    `frame=...draws=9658`-scale loads, cold-start stalls. Decide keep or drop by

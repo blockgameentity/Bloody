@@ -1189,8 +1189,15 @@ pub(crate) mod dynamic;
 pub(crate) mod vertex_layout;
 #[cfg(not(windows))]
 pub(crate) mod vk_cache;
+/// The pipeline cache a run makes its pipelines against, kept on disk: what
+/// `victory precompile` fills for it.
+#[cfg(not(windows))]
+pub use vk_cache::cache as run_pipeline_cache;
 #[cfg(not(windows))]
 mod linked;
+/// `victory precompile`'s pipeline-library step.
+#[cfg(not(windows))]
+pub use linked::precompile as library_precompile;
 #[cfg(not(windows))]
 mod async_make;
 #[cfg(not(windows))]

@@ -123,6 +123,44 @@ pub fn save_spirv(hash: &str, entry: &CachedSpirv) {
     }
 }
 
+/// The hash of every translation in this translator's cache, sorted (what
+/// `victory precompile` makes pipeline parts from). Empty when the cache is
+/// off or not there yet.
+pub fn cached_hashes() -> Vec<String> {
+    let Some(dir) = spirv_cache_dir() else {
+        return Vec::new();
+    };
+    let mut hashes: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|prefix| prefix.file_type().is_ok_and(|t| t.is_dir()))
+        .flat_map(|prefix| std::fs::read_dir(prefix.path()).into_iter().flatten().filter_map(Result::ok))
+        .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".zst").map(str::to_owned))
+        .collect();
+    hashes.sort_unstable();
+    hashes
+}
+
+/// The execution model of `spirv`'s first entry point (`OpEntryPoint`): 0
+/// vertex, 3 geometry, 4 fragment, 5 compute. `None` when it has none.
+pub fn execution_model(spirv: &[u8]) -> Option<u32> {
+    const OP_ENTRY_POINT: u32 = 15;
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let mut at = 5; // the header
+    while let Some(&first) = words.get(at) {
+        let (count, opcode) = ((first >> 16) as usize, first & 0xffff);
+        if opcode == OP_ENTRY_POINT {
+            return words.get(at + 1).copied();
+        }
+        if count == 0 {
+            return None;
+        }
+        at += count;
+    }
+    None
+}
+
 /// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` if
 /// present, otherwise translates via `victory_spirv_emit::translate` and saves.
 pub fn translate_or_cached(
@@ -182,5 +220,16 @@ mod tests {
         let bytes = encode_zstd(&orig).expect("encode");
         let got: CachedSpirv = decode_zstd(&bytes).expect("decode");
         assert_eq!(got, orig);
+    }
+
+    #[test]
+    fn the_entry_point_names_the_stage() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        // Header, OpCapability Shader (2 words), OpEntryPoint Fragment %1 "m".
+        let fragment = words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1, 0x0004_000f, 4, 1, 0x6d]);
+        assert_eq!(execution_model(&fragment), Some(4));
+        assert_eq!(execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1])), None);
+        // A zero word count ends the walk rather than looping.
+        assert_eq!(execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0])), None);
     }
 }

@@ -1,0 +1,79 @@
+//! The shader parts of a linked pipeline, made from translations.
+//!
+//! Shared by a run (`super::make`) and `victory precompile`
+//! (`super::precompile`): a part precompile made is a pipeline-cache hit for a
+//! run only when both create it identically, so there is one way to create it.
+
+use victory_shaders::fast_cache::CachedSpirv;
+use victory_vulkan::device::Device;
+use victory_vulkan::pipeline::{Layout, Pipeline, Stage};
+use victory_vulkan::pipeline_library as library;
+
+/// One part, with the SPIR-V of its stages for the frame dump.
+pub(crate) struct Part {
+    pub(crate) pipeline: Pipeline,
+    pub(crate) stages: Vec<(String, String, Vec<u8>)>,
+    /// A pre-rasterization part's vertex attributes. A shader that is another
+    /// `Arc` with the same hash gets them from here when its part exists.
+    pub(crate) inputs: Vec<(u32, u8)>,
+}
+
+impl Part {
+    /// A part with no shader of its own (vertex input, fragment output).
+    pub(crate) fn bare(pipeline: Pipeline) -> Part {
+        Part { pipeline, stages: Vec::new(), inputs: Vec::new() }
+    }
+}
+
+/// The run's pipeline cache, or the null handle.
+macro_rules! cache {
+    ($device:expr) => {
+        crate::pipeline::vk_cache::cache($device)
+            .map_or_else(Default::default, victory_vulkan::cache::Cache::handle)
+    };
+}
+pub(crate) use cache;
+
+/// The pre-rasterization part of vertex shader `hash`: `translation` as it
+/// stands (a run has already retyped its integer attributes), and the stage
+/// that completes a rectangle list's fourth corner when `rects`.
+pub(crate) fn pre_raster(
+    device: &Device,
+    layout: &Layout,
+    hash: &str,
+    translation: &CachedSpirv,
+    rects: bool,
+) -> Result<Part, String> {
+    let module = device.shader_module(&translation.spirv)?;
+    let flags = victory_vulkan::warm::stage_of(0)?;
+    let mut stages = vec![("vertex".to_owned(), hash.to_owned(), translation.spirv.clone())];
+    let rect = if rects {
+        let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&translation.vertex_outputs);
+        let made = device.shader_module(&spirv)?;
+        stages.push(("rect".to_owned(), String::new(), spirv));
+        Some((victory_vulkan::warm::stage_of(4)?, made))
+    } else {
+        None
+    };
+    let mut infos = vec![Stage { stage: flags, module: &module }];
+    infos.extend(rect.iter().map(|(stage, module)| Stage { stage: *stage, module }));
+    let pipeline = library::pre_raster(device, layout, &infos, cache!(device))?;
+    Ok(Part { pipeline, stages, inputs: translation.vertex_inputs.clone() })
+}
+
+/// The fragment-shader part of pixel shader `hash`.
+pub(crate) fn fragment(
+    device: &Device,
+    layout: &Layout,
+    hash: &str,
+    translation: &CachedSpirv,
+) -> Result<Part, String> {
+    let module = device.shader_module(&translation.spirv)?;
+    let stage = Stage { stage: victory_vulkan::warm::stage_of(1)?, module: &module };
+    let pipeline = library::fragment_shader(device, layout, &stage, cache!(device))?;
+    Ok(Part {
+        pipeline,
+        stages: vec![("pixel".to_owned(), hash.to_owned(), translation.spirv.clone())],
+        inputs: Vec::new(),
+    })
+}

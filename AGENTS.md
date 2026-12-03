@@ -208,6 +208,13 @@ Already measured on this tree — don't repeat these:
   run (static, no shell): distinct pipeline state blocks, which word offsets
   vary and with what values, or how chosen offsets occur together. Where a
   register lives: `0x4005d8xx` block, 184/188/192 depth/stencil, 208 blend.
+- `VICTORY_GPL=1` (opt-in): title pipelines are linked from pipeline-library
+  parts, relinked optimised on a worker (`VICTORY_GPL_RELINK=0` off).
+  `victory precompile` (in `scripts/shell`) builds every translation's parts
+  into the cache file a run reads; the soak's `libraries` line says how many a
+  run found there (`N (M cached)`), and the log names each part it had to
+  compile. Measure cache effects with `__GL_SHADER_DISK_CACHE=0` and
+  `VICTORY_PIPELINE_CACHE_DIR=<dir>`, or NVIDIA's own cache hides them.
 - `scripts/perf-boot <secs> <title.exe>` — `perf` on the title inside a soak;
   samples per 250 ms by title / zlib / hash / other, plus busy guest threads.
   No call graphs (`perf_event_paranoid=2`). Boot-to-prompt = first log line →

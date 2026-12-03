@@ -20,7 +20,8 @@ mod run;
 mod shader;
 mod shader_find;
 mod translate;
-// The Vulkan half of the warm needs no Windows; only the D3D12 half does.
+// The Vulkan half of precompile: every host but Windows, which builds D3D12.
+#[cfg(not(windows))]
 mod warm_vulkan;
 #[cfg(windows)]
 mod warm;
@@ -550,7 +551,7 @@ fn precompile(options: args::Precompile) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = (options.again, options.used, options.these);
-        warm_vulkan::run_recorded(options.limit)
+        warm_vulkan::precompile(options.limit, jobs)
     }
 }
 

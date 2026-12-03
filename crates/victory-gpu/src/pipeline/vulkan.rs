@@ -46,13 +46,8 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 /// is built, so a compile blocks only the lookups of that same pipeline.
 type Made = Arc<Slot>;
 
-/// A pipeline's place in [`MADE`]: what it came to, and whether a worker has
-/// been started for it (`super::async_make`).
-#[derive(Default)]
-struct Slot {
-    cell: OnceLock<Option<Arc<Pipeline>>>,
-    started: std::sync::atomic::AtomicBool,
-}
+mod made;
+use made::{Built, Slot, made_ok, settle};
 
 /// The layout every emitted module is written against.
 static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
@@ -223,7 +218,7 @@ pub(crate) fn bind_for(
     let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
     if super::async_make::enabled() {
         return match slot.cell.get() {
-            Some(made) => made.as_ref().map(|pipeline| pipeline.bind_command()),
+            Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
             None => {
                 // The first bind starts the compile; every bind until it is
                 // done is a bind of no pipeline, and its draws wait a frame.
@@ -232,7 +227,7 @@ pub(crate) fn bind_for(
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     super::async_make::submit(Box::new(move || {
-                        let made = make(&shaders, &color, depth, topology, &elements);
+                        let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements));
                         let _ = slot.cell.set(made);
                         super::counters::publish();
                     }));
@@ -244,12 +239,11 @@ pub(crate) fn bind_for(
     // The slot is initialised once per key: that is the miss.
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
-        let made = make(shaders, color, depth, topology, &draw.elements);
+        let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements));
         super::counters::publish();
         made
-    })
-        .as_ref()
-        .map(|pipeline| pipeline.bind_command())
+    });
+    slot.current().map(|pipeline| pipeline.bind_command())
 }
 
 /// The bind for the pass `command` opens, when `command` says what its
@@ -368,7 +362,7 @@ fn make(
     depth: Option<i32>,
     topology: u32,
     elements: &[(u32, u32, u32)],
-) -> Option<Arc<Pipeline>> {
+) -> Option<Built> {
     let queue = crate::record::shared()?;
     let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
@@ -382,10 +376,11 @@ fn make(
     // part) falls through to the whole pipeline below.
     if super::linked::enabled() {
         let began = std::time::Instant::now();
-        if let Some((pipeline, stages)) =
+        if let Some((pipeline, linked)) =
             super::linked::make(device, layout, shaders, color, depth, &shape, elements)
         {
-            return Some(made_ok(pipeline, topology, stages, shaders, began));
+            let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, began);
+            return Some((pipeline, Some(linked)));
         }
     }
     for shader in shaders {
@@ -536,7 +531,7 @@ fn make(
         },
         super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
     ) {
-        Ok(pipeline) => Some(made_ok(pipeline, topology, dump_stages, shaders, began)),
+        Ok(pipeline) => Some((made_ok(pipeline, topology, dump_stages, shaders, began), None)),
         Err(e) => {
             refused(shaders, &e);
             None
@@ -544,35 +539,6 @@ fn make(
     }
 }
 
-/// A pipeline that was made: counted, timed, registered for the frame dump.
-fn made_ok(
-    pipeline: Pipeline,
-    topology: u32,
-    dump_stages: Vec<(String, String, Vec<u8>)>,
-    shaders: &[Arc<Shader>],
-    began: std::time::Instant,
-) -> Arc<Pipeline> {
-    let us = began.elapsed().as_micros() as u64;
-    MADE_US[0].fetch_add(us, Ordering::Relaxed);
-    MADE_US[1].fetch_max(us, Ordering::Relaxed);
-    super::vk_cache::save_soon();
-    crate::frame_dump::register_pipeline(
-        victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
-        topology,
-        "state=dynamic".to_owned(),
-        dump_stages,
-    );
-    let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 8 || n.is_power_of_two() {
-        tracing::info!(
-            pipelines = n,
-            stages = ?shaders,
-            ms = began.elapsed().as_secs_f64() * 1e3,
-            "a title pipeline is now a Vulkan pipeline"
-        );
-    }
-    Arc::new(pipeline)
-}
 
 /// What makes two binds the same host pipeline: the stages and their hashes,
 /// the pass's formats (a pipeline is fixed to them: two draws of one title

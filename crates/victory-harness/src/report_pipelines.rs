@@ -84,7 +84,36 @@ impl PipelineStats {
             g("keys_if_state_and_depth_dynamic"),
             g("vs_rect_variants"),
         ));
+        out.push(format!(
+            "  compile       {} ms in all, the slowest {} ms",
+            g("pipeline_ms_total"),
+            g("pipeline_ms_max"),
+        ));
+        if let Some(line) = self.libraries() {
+            out.push(format!("  libraries     {line}"));
+        }
         out
+    }
+
+    /// The pipeline-library counters (`VICTORY_GPL=1`) in one line, `None`
+    /// when the run made none.
+    pub fn libraries(&self) -> Option<String> {
+        let g = |n: &str| self.get(n);
+        (g("gpl_link") + g("gpl_optimized") > 0).then(|| {
+            format!(
+                "{} pre-raster ({} cached), {} fragment ({} cached), {} output, {} fast links \
+                 (slowest {} us), {} optimised (slowest {} ms)",
+                g("gpl_pre_raster"),
+                g("gpl_pre_raster_cached"),
+                g("gpl_fragment"),
+                g("gpl_fragment_cached"),
+                g("gpl_output"),
+                g("gpl_link"),
+                g("gpl_link_us_max"),
+                g("gpl_optimized"),
+                g("gpl_optimized_us_max") / 1000,
+            )
+        })
     }
 
     /// `"pipelines":{...}` for `report.json`: the counters and the null binds.

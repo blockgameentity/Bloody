@@ -103,7 +103,7 @@ pub(super) fn miss(
 fn json(s: &Seen) -> String {
     let (made, refused) = super::vulkan::counts();
     let lookups = LOOKUPS.load(Ordering::Relaxed);
-    let fields: [(&str, u64); 28] = [
+    let mut fields: Vec<(String, u64)> = [
         ("lookups", lookups),
         ("hits", lookups.saturating_sub(s.keys)),
         ("keys", s.keys),
@@ -129,10 +129,19 @@ fn json(s: &Seen) -> String {
         ("pipeline_ms_max", super::vulkan::made_ms().1),
         ("cache_saves", super::vk_cache::saves()),
         ("pending_binds", super::vulkan::pending()),
-        ("gpl_pre_raster", super::linked::made()[0]),
-        ("gpl_fragment", super::linked::made()[1]),
-        ("gpl_output", super::linked::made()[2]),
-    ];
+    ]
+    .into_iter()
+    .map(|(name, n)| (name.to_owned(), n))
+    .collect();
+    // Pipeline libraries (`VICTORY_GPL=1`, `victory_vulkan::pipeline_library`):
+    // per kind, made, of those found in the pipeline cache, and the slowest.
+    for kind in victory_vulkan::pipeline_library::Kind::ALL {
+        let c = victory_vulkan::pipeline_library::counts(kind);
+        let name = kind.name();
+        fields.push((format!("gpl_{name}"), c.made));
+        fields.push((format!("gpl_{name}_cached"), c.cache_hits));
+        fields.push((format!("gpl_{name}_us_max"), c.us_max));
+    }
     let body: Vec<String> = fields
         .iter()
         .map(|(name, n)| format!("\"{name}\":{n}"))

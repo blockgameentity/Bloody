@@ -9,32 +9,31 @@
 //!
 //! | part | depends on |
 //! |---|---|
-//! | vertex-input interface | nothing (one for the run) |
-//! | pre-rasterization shaders | the vertex shader, and whether a rectangle stage completes it |
+//! | vertex-input interface | the topology's class |
+//! | pre-rasterization shaders | the vertex shader, its integer attributes, and whether a rectangle stage completes it |
 //! | fragment shader | the pixel shader |
 //! | fragment-output interface | the pass's colour and depth formats |
+//!
+//! The shader parts depend on nothing a draw states, so `victory precompile`
+//! makes them ahead of a run ([`precompile`]) into the pipeline cache a run
+//! reads; the report's `gpl_*_cached` counters say how many a run found there.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHasher;
 use victory_vulkan::device::Device;
-use victory_vulkan::pipeline::{Layout, Pipeline, Stage};
+use victory_vulkan::pipeline::{Layout, Pipeline};
 use victory_vulkan::pipeline_library as library;
 
 use super::Shader;
 
-/// One part, with the SPIR-V of its stages for the frame dump.
-struct Part {
-    pipeline: Pipeline,
-    stages: Vec<(String, String, Vec<u8>)>,
-    /// A pre-rasterization part's vertex attributes. A shader that is another
-    /// `Arc` with the same hash gets them from here when its part exists.
-    inputs: Vec<(u32, u8)>,
-}
+mod parts;
+pub mod precompile;
+
+use parts::{Part, cache};
 
 type Slot = Arc<OnceLock<Option<Arc<Part>>>>;
 type Parts = Mutex<HashMap<String, Slot, BuildHasherDefault<FxHasher>>>;
@@ -45,40 +44,38 @@ static OUTPUT: OnceLock<Parts> = OnceLock::new();
 /// By the topology's class.
 static VERTEX_INPUT: OnceLock<Parts> = OnceLock::new();
 
-/// Parts made, by kind: pre-rasterization, fragment, output, vertex input.
-static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
 /// `VICTORY_GPL=1`.
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "1"))
 }
 
-/// How many parts of each kind exist: pre-rasterization, fragment, output, vertex input.
-pub(crate) fn made() -> [u64; 4] {
-    std::array::from_fn(|at| MADE[at].load(Ordering::Relaxed))
-}
-
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
     parts.get_or_init(Default::default).lock().entry(key).or_default().clone()
 }
 
-/// A shader as a module: its translation (a vertex shader's retyped for the
-/// integer attributes of `elements`, `super::integer_inputs`), and the module
-/// stage flags.
-fn staged(
-    device: &Device,
-    shader: &Shader,
-    elements: &[(u32, u32, u32)],
-) -> Option<(victory_vulkan::device::ShaderModule, u8, victory_shaders::fast_cache::CachedSpirv)> {
-    let stage = match shader.stage {
-        "vertex" => 0u8,
-        "pixel" => 1,
-        _ => return None,
-    };
+/// What a linked pipeline was made from: its parts, kept for an optimised
+/// relink of the same four, and their stages for the frame dump.
+pub(super) struct Linked {
+    pub(super) stages: Vec<(String, String, Vec<u8>)>,
+    parts: [Arc<Part>; 4],
+}
+
+impl Linked {
+    /// The same four parts linked again with link-time optimisation: the
+    /// pipeline the driver would have compiled whole.
+    pub(super) fn optimized(&self, device: &Device, layout: &Layout) -> Result<Pipeline, String> {
+        let parts = self.parts.each_ref().map(|part| &part.pipeline);
+        library::link(device, layout, &parts, true, cache!(device))
+    }
+}
+
+/// The translation of `shader`, a vertex shader's with the integer attributes
+/// of `elements` retyped (`super::integer_inputs`).
+fn translation(shader: &Shader, elements: &[(u32, u32, u32)]) -> Option<victory_shaders::fast_cache::CachedSpirv> {
     let (mut translation, _) =
         victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()).ok()?;
-    if stage == 0 {
+    if shader.stage == "vertex" {
         shader.set_inputs(&translation.vertex_inputs);
         if let Some((_, spirv)) =
             super::integer_inputs::retyped(elements, &translation.vertex_inputs, &translation.spirv)
@@ -86,61 +83,17 @@ fn staged(
             translation.spirv = spirv;
         }
     }
-    let module = device.shader_module(&translation.spirv).ok()?;
-    Some((module, stage, translation))
+    Some(translation)
 }
 
-fn pre_raster(
-    device: &Device,
-    layout: &Layout,
-    vs: &Shader,
-    rects: bool,
-    elements: &[(u32, u32, u32)],
-) -> Option<Arc<Part>> {
-    let (module, stage, translation) = staged(device, vs, elements)?;
-    let flags = victory_vulkan::warm::stage_of(stage).ok()?;
-    let mut stages = vec![(vs.stage.to_owned(), vs.hash().to_owned(), translation.spirv.clone())];
-    let rect_module = rects.then(|| {
-        let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&translation.vertex_outputs);
-        let made = device.shader_module(&spirv).ok()?;
-        let flags = victory_vulkan::warm::stage_of(4).ok()?;
-        Some((flags, made, spirv))
-    });
-    let mut infos = vec![Stage { stage: flags, module: &module }];
-    let rect = match &rect_module {
-        Some(Some((flags, made, spirv))) => {
-            stages.push(("rect".to_owned(), String::new(), spirv.clone()));
-            Some(Stage { stage: *flags, module: made })
-        }
-        Some(None) => return None,
-        None => None,
-    };
-    infos.extend(rect);
-    let cache = super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle);
-    match library::pre_raster(device, layout, &infos, cache) {
-        Ok(pipeline) => Some(Arc::new(Part { pipeline, stages, inputs: translation.vertex_inputs.clone() })),
-        Err(e) => {
-            tracing::warn!(%e, shader = vs.hash(), "a pre-rasterization library was refused");
-            None
-        }
+/// A part made by `make`, or `None` with the refusal logged. A shader part the
+/// pipeline cache did not hold is named: it is what `victory precompile` did
+/// not make (or made differently), compiled on the draw path instead.
+fn made(what: &str, shader: &str, part: Result<Part, String>) -> Option<Arc<Part>> {
+    if part.is_ok() && !shader.is_empty() && !library::last_was_cached() {
+        tracing::info!(shader, what, "a {what} part was compiled: it was not in the pipeline cache");
     }
-}
-
-fn fragment(device: &Device, layout: &Layout, ps: &Shader) -> Option<Arc<Part>> {
-    let (module, stage, translation) = staged(device, ps, &[])?;
-    let flags = victory_vulkan::warm::stage_of(stage).ok()?;
-    let cache = super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle);
-    match library::fragment_shader(device, layout, &Stage { stage: flags, module: &module }, cache) {
-        Ok(pipeline) => Some(Arc::new(Part {
-            pipeline,
-            stages: vec![(ps.stage.to_owned(), ps.hash().to_owned(), translation.spirv)],
-            inputs: Vec::new(),
-        })),
-        Err(e) => {
-            tracing::warn!(%e, shader = ps.hash(), "a fragment-shader library was refused");
-            None
-        }
-    }
+    part.map_err(|e| tracing::warn!(%e, shader, "a {what} library was refused")).ok().map(Arc::new)
 }
 
 /// The pipeline for `shaders` (one vertex and one pixel shader) in a pass with
@@ -154,7 +107,7 @@ pub(super) fn make(
     depth: Option<i32>,
     shape: &super::topology::Topology,
     elements: &[(u32, u32, u32)],
-) -> Option<(Pipeline, Vec<(String, String, Vec<u8>)>)> {
+) -> Option<(Pipeline, Linked)> {
     if !library::missing(device).is_empty() {
         return None;
     }
@@ -164,18 +117,11 @@ pub(super) fn make(
         return None;
     }
     let rects = shape.rects;
-    let cache = super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle);
     // The topology's class, as the whole pipeline names it (`vulkan::make`):
     // a rectangle list is a triangle list into the stage that completes it.
     let class = victory_vulkan::translate::topology(shape.vulkan).ok();
     let vertex_input = slot(&VERTEX_INPUT, format!("{class:?}"))
-        .get_or_init(|| {
-            MADE[3].fetch_add(1, Ordering::Relaxed);
-            library::vertex_input(device, class, cache)
-                .map_err(|e| tracing::warn!(%e, "a vertex-input library was refused"))
-                .ok()
-                .map(|pipeline| Arc::new(Part { pipeline, stages: Vec::new(), inputs: Vec::new() }))
-        })
+        .get_or_init(|| made("vertex-input", "", library::vertex_input(device, class, cache!(device)).map(Part::bare)))
         .clone()?;
     // Keyed like the whole pipeline on the integer attributes
     // (`vulkan::key_with_vertex`): a retyped module is another part.
@@ -183,34 +129,42 @@ pub(super) fn make(
     let count = if ints == 0 { 0 } else { elements.len() };
     let pre = slot(&PRE, format!("{}|{rects}|{ints:x}|{count}", vs.hash()))
         .get_or_init(|| {
-            MADE[0].fetch_add(1, Ordering::Relaxed);
-            pre_raster(device, layout, vs, rects, elements)
+            let translation = translation(vs, elements)?;
+            let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
+            made("pre-rasterization", &named, parts::pre_raster(device, layout, vs.hash(), &translation, rects))
         })
         .clone()?;
     // The vertex input a list states is read off the shader (`dynamic`).
     vs.set_inputs(&pre.inputs);
     let fragment = slot(&FRAGMENT, ps.hash().to_owned())
         .get_or_init(|| {
-            MADE[1].fetch_add(1, Ordering::Relaxed);
-            fragment(device, layout, ps)
+            let translation = translation(ps, &[])?;
+            made("fragment-shader", ps.hash(), parts::fragment(device, layout, ps.hash(), &translation))
         })
         .clone()?;
     let formats: Vec<_> = color.iter().map(|&bits| victory_vulkan::stream::handles::format(bits)).collect();
     let depth_format = depth.map(victory_vulkan::stream::handles::format);
     let output = slot(&OUTPUT, format!("{color:?}|{depth:?}"))
         .get_or_init(|| {
-            MADE[2].fetch_add(1, Ordering::Relaxed);
-            library::fragment_output(device, &formats, depth_format, cache).ok().map(|pipeline| Arc::new(Part { pipeline, stages: Vec::new(), inputs: Vec::new() }))
+            let part = library::fragment_output(device, &formats, depth_format, cache!(device));
+            made("fragment-output", "", part.map(Part::bare))
         })
         .clone()?;
-    let linked = library::link(
-        device,
-        layout,
-        &[&vertex_input.pipeline, &pre.pipeline, &fragment.pipeline, &output.pipeline],
-        cache,
-    )
-    .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
-    .ok()?;
-    let stages = pre.stages.iter().chain(&fragment.stages).cloned().collect();
-    Some((linked, stages))
+    let parts = [vertex_input, pre, fragment, output];
+    let optimized = library::optimized();
+    let pipeline = library::link(device, layout, &parts.each_ref().map(|p| &p.pipeline), optimized, cache!(device))
+        .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
+        .ok()?;
+    let stages = parts[1].stages.iter().chain(&parts[2].stages).cloned().collect();
+    Some((pipeline, Linked { stages, parts }))
+}
+
+/// Whether a fast-linked pipeline is linked again with link-time optimisation
+/// on a worker, and bound in its place once it is (`VICTORY_GPL_RELINK=0`
+/// keeps the fast link; `VICTORY_GPL_LTO=1` optimises up front instead).
+pub(super) fn relinks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !library::optimized() && !std::env::var_os("VICTORY_GPL_RELINK").is_some_and(|v| v == "0")
+    })
 }

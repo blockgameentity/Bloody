@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -43,7 +43,7 @@ fn wanted() -> bool {
 
 /// The cache pipelines are created against, `None` (no cache: pass the null
 /// handle) when there is none to use.
-pub(crate) fn cache(device: &Device) -> Option<&'static Cache> {
+pub fn cache(device: &Device) -> Option<&'static Cache> {
     CACHE
         .get_or_init(|| {
             if !wanted() {
@@ -72,14 +72,27 @@ pub(crate) fn cache(device: &Device) -> Option<&'static Cache> {
         .as_ref()
 }
 
-/// Writes the cache if it has been a second since it last was.
+/// Whether a write is already scheduled for when the second is up.
+static SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+/// Writes the cache if it has been a second since it last was, and otherwise
+/// once it has been: a pipeline made inside that second used to wait for the
+/// next one to be written, and a run killed before then lost it (measured: a
+/// second boot found 16 of the 17 parts the first made).
 pub(crate) fn save_soon() {
     let Some(Some(cache)) = CACHE.get() else {
         return;
     };
     {
         let mut last = LAST_SAVE.lock();
-        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+        if let Some(wait) = last.and_then(|at| Duration::from_secs(1).checked_sub(at.elapsed())) {
+            if !SCHEDULED.swap(true, Ordering::AcqRel) {
+                let _ = std::thread::Builder::new().name("pipeline-cache-save".into()).spawn(move || {
+                    std::thread::sleep(wait);
+                    SCHEDULED.store(false, Ordering::Release);
+                    save_soon();
+                });
+            }
             return;
         }
         *last = Some(Instant::now());

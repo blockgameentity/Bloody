@@ -13,6 +13,8 @@
 //! Every part is a [`Pipeline`] made with `LIBRARY`; the link is a pipeline
 //! whose `p_next` names them. All of them share the one [`Layout`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk;
 
 use crate::device::Device;
@@ -30,13 +32,84 @@ const LINK_TIME_OPTIMIZATION: vk::PipelineCreateFlags = vk::PipelineCreateFlags:
 /// what a link-time-optimised link needs.
 const RETAIN_LTO_INFO: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(0x0080_0000);
 
-/// Flags of a part: a library, keeping its link-time-optimisation info when
-/// `optimized` links will follow (`VICTORY_GPL_LTO=1`).
+/// Flags of a part: a library that keeps its link-time-optimisation info, so
+/// an optimised link can follow the fast one. Always the same flags: a part
+/// `victory precompile` made is a pipeline-cache hit for a run only when the
+/// two create it identically.
 fn part_flags() -> vk::PipelineCreateFlags {
-    if optimized() { LIBRARY | RETAIN_LTO_INFO } else { LIBRARY }
+    LIBRARY | RETAIN_LTO_INFO
 }
 
-/// `VICTORY_GPL_LTO=1`: every link is optimised (slow; the fast link is the default).
+/// What a `vkCreateGraphicsPipelines` made, for the counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    VertexInput,
+    PreRaster,
+    Fragment,
+    Output,
+    /// A fast link of four parts.
+    Link,
+    /// A link-time-optimised link.
+    Optimized,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] =
+        [Kind::VertexInput, Kind::PreRaster, Kind::Fragment, Kind::Output, Kind::Link, Kind::Optimized];
+
+    /// Its name in the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::VertexInput => "vertex_input",
+            Kind::PreRaster => "pre_raster",
+            Kind::Fragment => "fragment",
+            Kind::Output => "output",
+            Kind::Link => "link",
+            Kind::Optimized => "optimized",
+        }
+    }
+}
+
+/// Per [`Kind`]: made, of those answered from the pipeline cache
+/// (`VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT`),
+/// microseconds in total and the slowest.
+static MADE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static HITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static US_MAX: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// What was made of `kind` so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub made: u64,
+    pub cache_hits: u64,
+    pub us_total: u64,
+    pub us_max: u64,
+}
+
+thread_local! {
+    static LAST_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last part or link this thread made was answered from the
+/// pipeline cache.
+pub fn last_was_cached() -> bool {
+    LAST_HIT.get()
+}
+
+/// The counters of `kind`.
+pub fn counts(kind: Kind) -> Counts {
+    let at = kind as usize;
+    Counts {
+        made: MADE[at].load(Ordering::Relaxed),
+        cache_hits: HITS[at].load(Ordering::Relaxed),
+        us_total: US[at].load(Ordering::Relaxed),
+        us_max: US_MAX[at].load(Ordering::Relaxed),
+    }
+}
+
+/// `VICTORY_GPL_LTO=1`: every link is optimised up front (slow: the first
+/// draw waits for a whole compile; the fast link is the default).
 pub fn optimized() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPL_LTO").is_some_and(|v| v == "1"))
@@ -88,18 +161,41 @@ fn inline_modules<'a>(stages: &[Stage<'a>]) -> Vec<Option<vk::ShaderModuleCreate
 fn create(
     device: &Device,
     layout: vk::PipelineLayout,
-    info: vk::GraphicsPipelineCreateInfo<'_>,
+    mut info: vk::GraphicsPipelineCreateInfo<'_>,
     cache: vk::PipelineCache,
-    what: &str,
+    kind: Kind,
 ) -> Result<Pipeline, String> {
-    // SAFETY: every pointer inside `info` is a local of the caller that
-    // outlives this call; the layout belongs to this device.
+    // Whether the cache answered (core 1.3): what proves a part `victory
+    // precompile` made is the one a run gets. No per-stage feedback (a count
+    // of 0 is always valid; any other must equal the stage count).
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut asked = vk::PipelineCreationFeedbackCreateInfo::default();
+    asked.p_pipeline_creation_feedback = &raw mut feedback;
+    asked.p_next = info.p_next;
+    info.p_next = std::ptr::from_ref(&asked).cast();
+    let began = std::time::Instant::now();
+    // SAFETY: every pointer inside `info` is a local of the caller or of this
+    // function that outlives this call; the layout belongs to this device.
     let made = unsafe { device.device().create_graphics_pipelines(cache, &[info], None) };
+    let us = began.elapsed().as_micros() as u64;
+    let what = kind.name();
     match made {
-        Ok(pipelines) => pipelines
-            .first()
-            .map(|&raw| Pipeline::from_raw(device, raw, layout))
-            .ok_or_else(|| format!("vkCreateGraphicsPipelines made no {what}")),
+        Ok(pipelines) => {
+            let at = kind as usize;
+            MADE[at].fetch_add(1, Ordering::Relaxed);
+            US[at].fetch_add(us, Ordering::Relaxed);
+            US_MAX[at].fetch_max(us, Ordering::Relaxed);
+            let valid = feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
+            let hit = valid && feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+            LAST_HIT.set(hit);
+            if hit {
+                HITS[at].fetch_add(1, Ordering::Relaxed);
+            }
+            pipelines
+                .first()
+                .map(|&raw| Pipeline::from_raw(device, raw, layout))
+                .ok_or_else(|| format!("vkCreateGraphicsPipelines made no {what} library"))
+        }
         Err((_, e)) => Err(format!("vkCreateGraphicsPipelines ({what}): {e}")),
     }
 }
@@ -126,7 +222,7 @@ pub fn vertex_input(
         .input_assembly_state(&assembly)
         .dynamic_state(&dynamic_state);
     info.p_next = std::ptr::from_mut(&mut kind).cast();
-    create(device, vk::PipelineLayout::null(), info, cache, "vertex-input library")
+    create(device, vk::PipelineLayout::null(), info, cache, Kind::VertexInput)
 }
 
 /// The pre-rasterization shaders: `stages` are the vertex shader and, for a
@@ -167,7 +263,7 @@ pub fn pre_raster(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, "pre-rasterization library")
+    create(device, layout.handle(), info, cache, Kind::PreRaster)
 }
 
 /// The fragment shader. Its depth and stencil state is dynamic.
@@ -200,7 +296,7 @@ pub fn fragment_shader(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, "fragment-shader library")
+    create(device, layout.handle(), info, cache, Kind::Fragment)
 }
 
 /// The fragment-output interface: the attachment formats of the pass.
@@ -236,21 +332,23 @@ pub fn fragment_output(
         .dynamic_state(&dynamic_state)
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, vk::PipelineLayout::null(), info, cache, "fragment-output library")
+    create(device, vk::PipelineLayout::null(), info, cache, Kind::Output)
 }
 
-/// The pipeline that is these four parts linked, in any order. Fast-linked:
-/// the driver compiles nothing.
+/// The pipeline that is these four parts linked, in any order. Fast-linked
+/// (`optimized` false) the driver compiles nothing; optimised it compiles the
+/// whole pipeline again with the parts known together.
 pub fn link(
     device: &Device,
     layout: &Layout,
     parts: &[&Pipeline],
+    optimized: bool,
     cache: vk::PipelineCache,
 ) -> Result<Pipeline, String> {
     let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
     let libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-    let flags = if optimized() { LINK_TIME_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() };
+    let flags = if optimized { LINK_TIME_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() };
     let mut info = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(layout.handle());
     info.p_next = std::ptr::from_ref(&libraries).cast();
-    create(device, layout.handle(), info, cache, "linked pipeline")
+    create(device, layout.handle(), info, cache, if optimized { Kind::Optimized } else { Kind::Link })
 }

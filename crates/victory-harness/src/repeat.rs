@@ -178,10 +178,9 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         );
         if let Some(p) = &report.pipelines {
             println!(
-                "           pipelines {} made, {} (VS,PS) pairs, {} null binds",
-                p.made(),
-                p.get("vs_ps_pairs"),
-                p.null_binds.map_or_else(|| "?".to_owned(), |n| n.to_string())
+                "           pipelines {} made, {} (VS,PS) pairs, {} null binds, {} ms compiling{}",
+                p.made(), p.get("vs_ps_pairs"), p.null_binds.map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                p.get("pipeline_ms_total"), p.libraries().map_or_else(String::new, |l| format!("\n           libraries {l}"))
             );
         }
         if let Some(picture) = &report.picture {

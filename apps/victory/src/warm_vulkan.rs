@@ -1,17 +1,21 @@
-//! Warms the *Vulkan* pipeline cache: the backend this fork is for, on every
-//! host.
+//! Warms the *Vulkan* pipeline cache a run reads
+//! (`victory_gpu::pipeline::run_pipeline_cache`): `victory precompile`'s last
+//! step on every host but Windows.
 //!
-//! The recording is [`victory_gpu::pipeline::record`]'s — the same two files a
-//! Windows run writes — and what it becomes here is a `VkPipeline` against the
-//! run's pipeline cache, which persists the driver's compiled code across
-//! runs. A translation that fails is named and skipped, so one shader the
-//! emitter cannot handle costs one pipeline rather than the whole warm.
+//! Two things go in. First the pipeline-library parts of every translated
+//! shader (`victory_gpu::pipeline::library_precompile`): they depend on the
+//! shader alone, so they need no recording. Then, when a run has recorded the
+//! title's pipelines ([`victory_gpu::pipeline::record`], the same two files a
+//! Windows run writes), those as whole `VkPipeline`s. A translation that fails
+//! is named and skipped, so one shader the emitter cannot handle costs one
+//! pipeline rather than the whole warm.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use victory_gpu::pipeline::record::{Book, Recording};
+use victory_vulkan::device::Device;
 
 /// The folder the recording is in: the cache folder's `pipelines` neighbour,
 /// which is where `VICTORY_PIPELINE_BOOK=1` writes `known-shaders.bin` and
@@ -22,12 +26,12 @@ pub fn recording_folder() -> Result<PathBuf> {
     Ok(shaders.with_file_name("pipelines"))
 }
 
-/// Makes the recorded pipelines against a Vulkan device, and writes the
-/// driver's cache out.
+/// Makes the recorded pipelines on `device`, into the run's cache, and
+/// writes the cache out.
 ///
 /// `which` limits the work to those pipelines by their number in the book;
 /// `limit` caps how many are attempted at all.
-pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
+fn run(device: &Device, which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
     let folder = recording_folder()?;
     let mut book = Book::open(&folder);
     let recorded = book.pipelines();
@@ -43,16 +47,7 @@ pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
     // a second warm cheap, and it is the same folder a run uses.
     let shaders = cfg.cache_subdir("shaders").map_err(anyhow::Error::msg)?;
     victory_gpu::pipeline::record::use_translations(shaders);
-    let cache_dir = cfg
-        .cache_subdir("pipelines/vulkan")
-        .map_err(anyhow::Error::msg)?;
-    let Some(device) =
-        victory_vulkan::device::create(c"victory precompile", &[]).map_err(anyhow::Error::msg)?
-    else {
-        anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
-    };
-    let cache = victory_vulkan::warm::open_cache(&device, &cache_dir)
-        .map_err(anyhow::Error::msg)?;
+    let cache = run_cache(device)?;
     println!("recorded       {recorded} pipelines in {}", folder.display());
     let mut jobs = Vec::new();
     let mut skipped = Vec::new();
@@ -101,7 +96,7 @@ pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
             Err(why) => skipped.push(format!("{}: {why}", recording.key)),
         }
     }
-    let report = victory_vulkan::warm::warm(&device, cache.handle(), &jobs, |_, _| {});
+    let report = victory_vulkan::warm::warm(device, cache.handle(), &jobs, |_, _| {});
     let asked = report.asked;
     for line in report.lines() {
         println!("{line}");
@@ -114,7 +109,7 @@ pub fn run(which: Option<&[usize]>, limit: Option<usize>) -> Result<()> {
     let bytes = cache.data().map_err(anyhow::Error::msg)?.len();
     println!(
         "cache          {} ({bytes} bytes{})",
-        cache_dir.display(),
+        cache.path().map_or_else(|| "(no file)".into(), |p| p.display().to_string()),
         if written { ", written" } else { ", nothing to write" }
     );
     // `warm-bad.txt` is what a second warm (and a bug report) reads, so it
@@ -213,9 +208,28 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
     }
 }
 
-/// [`run`] as `precompile`'s last step: a machine where no run recorded its
-/// pipelines yet has nothing to build, which is a line, not a failure.
-pub fn run_recorded(limit: Option<usize>) -> Result<()> {
+/// The run's pipeline cache on `device`, or why there is none.
+fn run_cache(device: &Device) -> Result<&'static victory_vulkan::cache::Cache> {
+    victory_gpu::pipeline::run_pipeline_cache(device).context(
+        "no pipeline cache file to warm (VICTORY_PIPELINE_CACHE=0, or no cache folder configured)",
+    )
+}
+
+/// `precompile`'s Vulkan step: the library parts of every translated shader,
+/// then the recorded pipelines. A machine where no run recorded its pipelines
+/// yet has none of those to build, which is a line, not a failure; a device
+/// without pipeline libraries skips the first half the same way.
+pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
+    let Some(device) =
+        victory_vulkan::device::create(c"victory precompile", &[]).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
+    };
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    match victory_gpu::pipeline::library_precompile::libraries(&device, threads, limit) {
+        Ok(report) => report.lines().iter().for_each(|line| println!("{line}")),
+        Err(why) => println!("libraries      none made: {why}"),
+    }
     let folder = recording_folder()?;
     if Book::open(&folder).pipelines() == 0 {
         println!(
@@ -225,5 +239,5 @@ pub fn run_recorded(limit: Option<usize>) -> Result<()> {
         );
         return Ok(());
     }
-    run(None, limit)
+    run(&device, None, limit)
 }
