@@ -1155,6 +1155,9 @@ pub(crate) mod vulkan;
 pub(crate) mod topology;
 #[cfg(not(windows))]
 pub(crate) mod draw_state;
+/// What the pipeline key costs: distinct values per key field, per run.
+#[cfg(not(windows))]
+mod counters;
 #[cfg(not(windows))]
 pub(crate) mod inject;
 #[cfg(not(windows))]

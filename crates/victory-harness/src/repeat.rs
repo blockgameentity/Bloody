@@ -176,6 +176,14 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
             "run {attempt}/{times}  {reason}  {:.3}s",
             report.ran.as_secs_f64()
         );
+        if let Some(p) = &report.pipelines {
+            println!(
+                "           pipelines {} made, {} (VS,PS) pairs, {} null binds",
+                p.made(),
+                p.get("vs_ps_pairs"),
+                p.null_binds.map_or_else(|| "?".to_owned(), |n| n.to_string())
+            );
+        }
         if let Some(picture) = &report.picture {
             pictured += 1;
             let key = picture.stats.non_common_pixels;

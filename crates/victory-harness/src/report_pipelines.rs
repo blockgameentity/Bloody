@@ -1,0 +1,167 @@
+//! The pipeline counters of one run: what `victory-gpu` wrote to
+//! `VICTORY_PIPELINE_STATS` (every new pipeline key, so exact whenever the run
+//! was killed) and the null binds in the run's whole log.
+//!
+//! Neither can come from `Report::tail`: that keeps 2000 lines, a run logs far
+//! more, and a count of lines in it is a count of the tail (a "1,995 null
+//! binds" is that cap, not the run).
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+/// The line `victory-vulkan` logs for every bind of a null pipeline.
+const NULL_BIND: &[u8] = b"a null host pipeline was bound";
+
+#[derive(Clone, Debug, Default)]
+pub struct PipelineStats {
+    /// `name -> number`, in the order the child wrote them.
+    pub fields: Vec<(String, u64)>,
+    /// Binds of a null pipeline in the whole log (`None`: no log to read).
+    pub null_binds: Option<u64>,
+}
+
+impl PipelineStats {
+    /// Reads the counters file and counts null binds in `log`. `None` when the
+    /// run wrote no counters (it built no pipeline, or is not this target).
+    pub fn load(stats: &Path, log: Option<&Path>) -> Option<PipelineStats> {
+        let text = std::fs::read_to_string(stats).ok()?;
+        let fields = parse(&text);
+        if fields.is_empty() {
+            return None;
+        }
+        Some(PipelineStats {
+            fields,
+            null_binds: log.and_then(null_binds),
+        })
+    }
+
+    pub fn get(&self, name: &str) -> u64 {
+        self.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0, |(_, v)| *v)
+    }
+
+    /// Pipelines built: what `Report::pipelines_built` says when this exists.
+    pub fn made(&self) -> u64 {
+        self.get("made")
+    }
+
+    /// Lines for `report.txt`.
+    pub fn lines(&self) -> Vec<String> {
+        let g = |n| self.get(n);
+        let mut out = vec![format!(
+            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds",
+            g("keys"),
+            g("made"),
+            g("refused"),
+            g("waited_for_pass"),
+            g("lookups"),
+            self.null_binds
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        )];
+        out.push(format!(
+            "  shaders       {} vertex, {} pixel, {} (VS,PS) pairs, {} shader sets",
+            g("vertex_shaders"),
+            g("pixel_shaders"),
+            g("vs_ps_pairs"),
+            g("shader_sets"),
+        ));
+        out.push(format!(
+            "  key fields    {} pass shapes ({} colour, {} depth), {} topologies, {} strides, {} blends, {} depth/stencils, {} element layouts",
+            g("pass_shapes"),
+            g("colour_formats"),
+            g("depth_formats"),
+            g("topologies"),
+            g("strides"),
+            g("blends"),
+            g("depth_stencils"),
+            g("element_layouts"),
+        ));
+        out.push(format!(
+            "  if dynamic    {} keys with state dynamic, {} with the depth format too ({} VS x rect variants)",
+            g("keys_if_state_dynamic"),
+            g("keys_if_state_and_depth_dynamic"),
+            g("vs_rect_variants"),
+        ));
+        out
+    }
+
+    /// `"pipelines":{...}` for `report.json`: the counters and the null binds.
+    pub fn json(&self) -> String {
+        let mut body: Vec<String> = self
+            .fields
+            .iter()
+            .map(|(n, v)| format!("\"{n}\":{v}"))
+            .collect();
+        body.push(format!(
+            "\"null_binds\":{}",
+            self.null_binds
+                .map_or_else(|| "null".to_owned(), |n| n.to_string())
+        ));
+        format!("{{{}}}", body.join(","))
+    }
+}
+
+/// `{"name":1,"other":2}` into pairs; anything else is skipped.
+fn parse(text: &str) -> Vec<(String, u64)> {
+    text.trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(',')
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once(':')?;
+            Some((
+                name.trim().trim_matches('"').to_owned(),
+                value.trim().parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Lines of `log` that report a null bind, read in a stream: a log is
+/// hundreds of megabytes on a long run.
+fn null_binds(log: &Path) -> Option<u64> {
+    let mut reader = BufReader::new(std::fs::File::open(log).ok()?);
+    let (mut line, mut n) = (Vec::new(), 0u64);
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return Some(n),
+            Ok(_) => {
+                if line.windows(NULL_BIND.len()).any(|w| w == NULL_BIND) {
+                    n += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flat_object_of_numbers_reads_back() {
+        let fields = parse("{\"lookups\":10,\"keys\":3,\"hits\":7}");
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1], ("keys".to_owned(), 3));
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn null_binds_are_counted_in_the_whole_log() {
+        let dir = std::env::temp_dir().join(format!("victory-nullbinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("run.log");
+        let stats = dir.join("stats.json");
+        let line = "WARN victory_vulkan: a null host pipeline was bound: the bind is dropped\n";
+        std::fs::write(&log, format!("{}x\n", line.repeat(3000))).unwrap();
+        std::fs::write(&stats, "{\"keys\":2,\"made\":2}").unwrap();
+        let got = PipelineStats::load(&stats, Some(&log)).unwrap();
+        assert_eq!(got.null_binds, Some(3000));
+        assert_eq!(got.made(), 2);
+        assert!(got.json().ends_with("\"null_binds\":3000}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

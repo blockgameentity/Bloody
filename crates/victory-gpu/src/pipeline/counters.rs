@@ -1,0 +1,168 @@
+//! What the pipeline key costs, counted: how many pipelines a run builds and
+//! how many of them differ in only one key field.
+//!
+//! The key (`vulkan::key_with_vertex`) is a string of shaders, pass formats,
+//! topology, stride, blend, depth/stencil and input elements. A run's pipeline
+//! count says nothing about which of those fields multiplies it; the question
+//! behind `docs/vulkan-dynamic-state.md` is how many pipelines each field adds,
+//! and how many would remain with some of them dynamic. Every *new* key is a
+//! pipeline lookup that missed, so recording the fields at a miss sees every
+//! distinct value there is.
+//!
+//! The harness kills a run with SIGKILL, so there is no exit to log at. With
+//! `VICTORY_PIPELINE_STATS=<file>` the totals are rewritten at every miss (a
+//! few hundred times a run, each next to a pipeline compile), and the file is
+//! exact whenever the run ends. The same line goes to the log at each power of
+//! two. A flat JSON object of numbers: `victory-harness` reads it back.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+
+use super::Shader;
+use super::draw_state::Draw;
+
+/// Every lookup of a pipeline by key, hit or miss.
+static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+/// A bind asked for a pipeline.
+pub(super) fn lookup() {
+    LOOKUPS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct Seen {
+    keys: u64,
+    vertex: HashSet<String>,
+    pixel: HashSet<String>,
+    pairs: HashSet<(String, String)>,
+    shader_sets: HashSet<String>,
+    colour: HashSet<Vec<i32>>,
+    depth: HashSet<Option<i32>>,
+    passes: HashSet<(Vec<i32>, Option<i32>)>,
+    topologies: HashSet<u32>,
+    rect: HashSet<(String, bool)>,
+    strides: HashSet<u32>,
+    blends: HashSet<Option<u32>>,
+    depth_stencils: HashSet<Option<[u32; 3]>>,
+    elements: HashSet<Vec<(u32, u32, u32)>>,
+    /// Shaders + pass formats + rectangle-ness: the key with every state
+    /// field dynamic, the depth format kept.
+    dynamic: HashSet<(String, Vec<i32>, Option<i32>, bool)>,
+    /// The same with the depth format gone too.
+    dynamic_no_depth: HashSet<(String, Vec<i32>, bool)>,
+}
+
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+/// A key that has not been made before is about to be.
+pub(super) fn miss(
+    draw: &Draw,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+) {
+    let mut set = String::new();
+    let (mut vs, mut ps) = (String::new(), String::new());
+    for shader in shaders {
+        set.push_str(shader.stage);
+        set.push(':');
+        set.push_str(shader.hash());
+        set.push(';');
+        match shader.stage {
+            "vertex" => vs = shader.hash().to_owned(),
+            "pixel" => ps = shader.hash().to_owned(),
+            _ => {}
+        }
+    }
+    let rects = super::topology::of(topology).rects;
+    let mut guard = SEEN.lock();
+    let s = guard.get_or_insert_with(Seen::default);
+    s.keys += 1;
+    s.vertex.insert(vs.clone());
+    s.pixel.insert(ps.clone());
+    s.pairs.insert((vs.clone(), ps));
+    s.colour.insert(color.to_vec());
+    s.depth.insert(depth);
+    s.passes.insert((color.to_vec(), depth));
+    s.topologies.insert(topology);
+    s.rect.insert((vs, rects));
+    s.strides.insert(draw.stride.unwrap_or(0));
+    s.blends.insert(draw.blend);
+    s.depth_stencils.insert(draw.depth_stencil);
+    s.elements.insert(draw.elements.clone());
+    s.dynamic.insert((set.clone(), color.to_vec(), depth, rects));
+    s.dynamic_no_depth.insert((set.clone(), color.to_vec(), rects));
+    s.shader_sets.insert(set);
+}
+
+/// The totals as a flat JSON object. Field names are what the harness prints.
+fn json(s: &Seen) -> String {
+    let (made, refused) = super::vulkan::counts();
+    let lookups = LOOKUPS.load(Ordering::Relaxed);
+    let fields: [(&str, u64); 21] = [
+        ("lookups", lookups),
+        ("hits", lookups.saturating_sub(s.keys)),
+        ("keys", s.keys),
+        ("made", made),
+        ("refused", refused),
+        ("waited_for_pass", super::vulkan::waiting()),
+        ("vertex_shaders", s.vertex.len() as u64),
+        ("pixel_shaders", s.pixel.len() as u64),
+        ("vs_ps_pairs", s.pairs.len() as u64),
+        ("shader_sets", s.shader_sets.len() as u64),
+        ("colour_formats", s.colour.len() as u64),
+        ("depth_formats", s.depth.len() as u64),
+        ("pass_shapes", s.passes.len() as u64),
+        ("topologies", s.topologies.len() as u64),
+        ("vs_rect_variants", s.rect.len() as u64),
+        ("strides", s.strides.len() as u64),
+        ("blends", s.blends.len() as u64),
+        ("depth_stencils", s.depth_stencils.len() as u64),
+        ("element_layouts", s.elements.len() as u64),
+        ("keys_if_state_dynamic", s.dynamic.len() as u64),
+        ("keys_if_state_and_depth_dynamic", s.dynamic_no_depth.len() as u64),
+    ];
+    let body: Vec<String> = fields
+        .iter()
+        .map(|(name, n)| format!("\"{name}\":{n}"))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+/// Writes the totals where `VICTORY_PIPELINE_STATS` says, and to the log at
+/// each power of two keys. Called after the miss's pipeline is made, so
+/// `made` and `refused` are current.
+pub(super) fn publish() {
+    let guard = SEEN.lock();
+    let Some(s) = guard.as_ref() else { return };
+    let text = json(s);
+    if s.keys.is_power_of_two() {
+        tracing::info!(keys = s.keys, counters = %text, "pipeline key counters");
+    }
+    if let Some(path) = std::env::var_os("VICTORY_PIPELINE_STATS") {
+        // Written beside and renamed over, so a reader that arrives mid-write
+        // (or a SIGKILL during it) sees the previous complete file.
+        let path = std::path::PathBuf::from(path);
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_totals_are_a_flat_object_of_numbers() {
+        let text = json(&Seen::default());
+        assert!(text.starts_with("{\"lookups\":") && text.ends_with('}'));
+        assert!(text.contains("\"keys\":0,"));
+        assert!(!text.contains('['));
+    }
+}

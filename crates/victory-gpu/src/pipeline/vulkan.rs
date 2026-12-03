@@ -186,8 +186,15 @@ pub(crate) fn bind_for(
         topology,
         draw,
     );
+    super::counters::lookup();
     let slot = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock().entry(key).or_default().clone();
-    slot.get_or_init(|| make(draw, shaders, color, depth, topology))
+    // The slot is initialised once per key: that is the miss.
+    slot.get_or_init(|| {
+        super::counters::miss(draw, shaders, color, depth, topology);
+        let made = make(draw, shaders, color, depth, topology);
+        super::counters::publish();
+        made
+    })
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
 }

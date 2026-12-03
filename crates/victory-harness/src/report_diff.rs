@@ -79,6 +79,16 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
             after: report.pipelines_built().to_string(),
         },
         Moved {
+            what: "null binds",
+            before: number(&text, "\"null_binds\":")
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            after: report
+                .pipelines
+                .as_ref()
+                .and_then(|p| p.null_binds)
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        },
+        Moved {
             what: "shader refusals",
             before: number(&text, "\"shader_refusals\":")
                 .map_or_else(|| "?".to_owned(), |n| n.to_string()),

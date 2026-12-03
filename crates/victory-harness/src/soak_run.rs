@@ -81,6 +81,11 @@ pub fn soak_with_env(
         p
     });
 
+    // The pipeline key counters: the child rewrites this at every new pipeline,
+    // because the soak ends it with SIGKILL and there is no exit to log at.
+    let pipeline_stats = options.out.join(format!("pipelines-{attempt_id}-{seq}.json"));
+    let _ = std::fs::remove_file(&pipeline_stats);
+
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
         .current_dir(options.cwd.as_deref().unwrap_or_else(|| Path::new(".")))
@@ -91,6 +96,7 @@ pub fn soak_with_env(
         .envs(headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_LOG_FILE", &log_file)
+        .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
@@ -425,6 +431,11 @@ pub fn soak_with_env(
             }
         });
 
+    let pipelines = crate::report_pipelines::PipelineStats::load(
+        &pipeline_stats,
+        Some(std::path::Path::new(&log_file)),
+    );
+
     let frame_dump = frame_dump_path
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -460,6 +471,7 @@ pub fn soak_with_env(
         capture,
         overrides: crate::env_banner::collect(options),
         frame_dump,
+        pipelines,
         revision: crate::revision::current(),
     })
 }

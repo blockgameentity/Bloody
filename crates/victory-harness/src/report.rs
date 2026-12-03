@@ -131,6 +131,8 @@ pub struct Report {
     pub overrides: Vec<String>,
     /// One-frame pass/draw table from `--frame-dump`, when requested.
     pub frame_dump: Vec<String>,
+    /// The pipeline key counters (`VICTORY_PIPELINE_STATS`) and null binds.
+    pub pipelines: Option<crate::report_pipelines::PipelineStats>,
     pub revision: crate::revision::Revision,
 }
 
@@ -167,6 +169,7 @@ impl Report {
             capture: (None, 0, 0),
             overrides: Vec::new(),
             frame_dump: Vec::new(),
+            pipelines: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -275,6 +278,9 @@ impl Report {
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2)
         {
             lines.push(note);
+        }
+        if let Some(pipelines) = &self.pipelines {
+            lines.extend(pipelines.lines());
         }
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
@@ -496,7 +502,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -517,6 +523,9 @@ impl Report {
             self.capture.2,
             note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n)),
             crate::vram_proc::ProcessVram::json(self.vram.as_ref()),
+            self.pipelines
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_pipelines::PipelineStats::json),
         )
     }
 
@@ -651,6 +660,10 @@ impl Report {
 
     /// Highest `pipelines=<N>` reported by `victory_gpu::pipeline::vulkan`.
     pub fn pipelines_built(&self) -> u64 {
+        // The child's own count is exact; the log's is a power of two or less.
+        if let Some(pipelines) = &self.pipelines {
+            return pipelines.made();
+        }
         let mut max_p = 0u64;
         for raw in &self.tail {
             let line = strip_ansi(raw);
