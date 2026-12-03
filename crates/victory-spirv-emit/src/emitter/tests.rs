@@ -369,3 +369,158 @@ fn s_cmpk_eq_i32_compares_with_its_immediate() {
     assert!(text.contains("OpIEqual"), "no compare:\n{text}");
     assert!(text.contains("1024"), "the immediate is not the compared constant:\n{text}");
 }
+
+/// A compute program of `words`, translated to a module `spirv-val` accepts.
+fn compute_module(words: &[u32], vgprs: u16) -> Vec<u8> {
+    compute_module_with(words, vgprs, vec![])
+}
+
+fn compute_module_with(
+    words: &[u32],
+    vgprs: u16,
+    layout: Vec<victory_shader::native::RootParam>,
+) -> Vec<u8> {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs,
+        layout,
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("it translates");
+    if let Some(error) = validate(&translation.spirv) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+    translation.spirv
+}
+
+fn count(module: &[u8], op: Op) -> usize {
+    let instructions = parse(module).expect("it parses");
+    instructions.iter().filter(|i| i.op == op as u32).count()
+}
+
+/// `v_movreld_b32` and `v_movrels_b32` index the register file by M0: one
+/// selection per register of the range, and a valid module.
+#[test]
+fn m0_relative_vgpr_moves_select_over_the_register_range() {
+    let module = compute_module(
+        &[
+            0xBEFC_0382, // s_mov_b32 m0, 2
+            0x7E04_8501, // v_movreld_b32 v2, v1: v[2 + m0] = v1
+            0x7E00_8704, // v_movrels_b32 v0, v4: v0 = v[4 + m0]
+            0xBF81_0000, // s_endpgm
+        ],
+        8,
+    );
+    // movreld selects over v2..v7 (6), movrels over v4..v7 (4).
+    let selects = count(&module, Op::Select);
+    assert!(selects >= 10, "one select per register in range, got {selects}");
+}
+
+/// `ds_swizzle_b32` is a subgroup shuffle in both its modes.
+#[test]
+fn ds_swizzle_is_a_shuffle_in_quad_and_bitmask_mode() {
+    let module = compute_module(
+        &[
+            0xD8D4_8039, // ds_swizzle_b32 v1, v0 offset:0x8039 (quad: 1,2,3,0)
+            0x0100_0000,
+            0xD8D4_041F, // ds_swizzle_b32 v2, v0 offset:0x041f (bitmask: lane ^ 1)
+            0x0200_0000,
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+    );
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 2);
+    let instructions = parse(&module).expect("it parses");
+    let declared = instructions
+        .iter()
+        .any(|i| i.op == Op::Capability as u32 && i.operands[0] == 65);
+    assert!(declared, "GroupNonUniformShuffle is declared");
+}
+
+/// `ds_cmpst_rtn_b32 v3, v0, v1, v2` is one compare-exchange on LDS.
+#[test]
+fn ds_cmpst_rtn_is_an_lds_compare_exchange() {
+    let module = compute_module(
+        &[
+            0xD8C0_0000, // ds_cmpst_rtn_b32 v3, v0, v1, v2
+            0x0302_0100,
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+    );
+    assert_eq!(count(&module, Op::AtomicCompareExchange), 1);
+}
+
+/// `buffer_atomic_umin` through a descriptor loaded from a table is an
+/// `OpAtomicUMin` on the physical buffer, and `glc` takes the old value back.
+#[test]
+fn buffer_atomic_umin_is_an_atomic_on_the_physical_buffer() {
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let module = compute_module_with(
+        &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000,
+            0x7E02_0285, // v_mov_b32 v1, 5
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0D8_5000, // buffer_atomic_umin v1, v2, s[8:11], 0 offen glc
+            0x8002_0102,
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+        layout,
+    );
+    assert_eq!(count(&module, Op::AtomicUMin), 1);
+}
+
+/// `buffer_load_format_d16_xyzw` rounds four floats to two packed dwords of
+/// halves, and the store widens them back.
+#[test]
+fn buffer_format_d16_packs_and_unpacks_halves() {
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let module = compute_module_with(
+        &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000,
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE20C_1000, // buffer_load_format_d16_xyzw v[4:5], v2, s[8:11], 0 offen
+            0x8002_0402,
+            0xE21C_1000, // buffer_store_format_d16_xyzw v[4:5], v2, s[8:11], 0 offen
+            0x8002_0402,
+            0xBF81_0000, // s_endpgm
+        ],
+        8,
+        layout,
+    );
+    // One pack per register of the load; the store unpacks one per register
+    // it reads, per channel.
+    assert_eq!(count(&module, Op::ExtInst), 2 + 4);
+}

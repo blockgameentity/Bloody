@@ -49,6 +49,8 @@ pub enum Glsl {
     FindUMsb = 74,
     /// `vec2<f32>` → two halves in one `uint`: component 0 is the low half.
     PackHalf2x16 = 58,
+    /// One `uint` → `vec2<f32>` of its two halves; the low half is component 0.
+    UnpackHalf2x16 = 62,
     Fma = 50,
     Pow = 26,
     Atan2 = 25,

@@ -10,6 +10,8 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::buffer_atomic::Rmw;
+use super::d16::d16_channels;
 use super::names::{ReadValue, WHOLE_DWORD, dwords, typed_dwords};
 use super::typed::Packed;
 use super::{Emitter, unsupported};
@@ -153,6 +155,7 @@ impl<'a> Emitter<'a> {
             offen,
             idxen,
             format,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -160,6 +163,12 @@ impl<'a> Emitter<'a> {
         };
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
+        let d16 = if format.is_none() { d16_channels(name) } else { None };
+        let rmw = if name.starts_with("buffer_atomic_") {
+            Some(Rmw::of(name).ok_or_else(|| unsupported(inst))?)
+        } else {
+            None
+        };
         // A typed access reads its channels through the descriptor's data
         // format, which the instruction names by number. A format whose
         // channels share one dword is converted channel by channel out of that
@@ -168,6 +177,8 @@ impl<'a> Emitter<'a> {
         // refused naming the format, so the tally says what is left.
         let packed = format.and_then(Packed::of).filter(|_| !storing);
         let n = match (packed, *format) {
+            _ if rmw.is_some() => 1,
+            _ if d16.is_some() => d16.unwrap_or(1),
             // A packed format's value is `words()` dwords wide, and every
             // channel comes out of them.
             (Some(packed), _) => packed.words(),
@@ -236,6 +247,12 @@ impl<'a> Emitter<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };
+        if let Some(channels) = d16 {
+            return self.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing);
+        }
+        if let Some(rmw) = rmw {
+            return self.buffer_atomic(b, inst, rmw, (base_u64, offset), reg, cache.glc);
+        }
         // A packed format: the dword is read once and each channel converted
         // out of it, which is the console's per-channel conversion.
         if let Some(packed) = packed {
