@@ -14,6 +14,18 @@ use crate::Error;
 /// The `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// SPIR-V's `Scope` values: the set of lanes a barrier orders.
+const WORKGROUP: u32 = 2;
+const SUBGROUP: u32 = 3;
+
+/// `MemorySemantics`: a release and an acquire, and the memory they order.
+const ACQUIRE_RELEASE: u32 = 0x8;
+/// A graphics stage may not name workgroup memory in a barrier's semantics
+/// (`VUID-StandaloneSpirv-MemorySemantics-10870` lists the bits Vulkan allows),
+/// so its barrier orders the uniform and storage memory instead.
+const UNIFORM_MEMORY: u32 = 0x40;
+const WORKGROUP_MEMORY: u32 = 0x100;
+
 impl<'a> Emitter<'a> {
     /// One immediate-only instruction.
     pub(crate) fn immediate(
@@ -28,6 +40,27 @@ impl<'a> Emitter<'a> {
             | "s_wait_storecnt" | "s_wait_samplecnt" | "s_wait_bvhcnt" | "s_wait_kmcnt"
             | "s_wait_dscnt" | "s_wait_expcnt" | "s_wait_xcnt" | "s_inst_prefetch" | "s_sleep"
             | "s_setprio" | "s_sched_barrier" => Ok(()),
+            // `s_barrier`: every lane of the wave reaches this point before
+            // any continues.
+            //
+            // Which scope that is depends on the stage, and Vulkan enforces
+            // it: a graphics stage may only barrier its *subgroup* (a
+            // workgroup barrier in a fragment shader is
+            // VUID-StandaloneSpirv-None-04637), while a compute shader's
+            // console barrier is the workgroup's. The console's own barrier is
+            // per-wave in both, so subgroup scope is what it means; compute
+            // keeps the workgroup scope because its LDS is workgroup-wide.
+            "s_barrier" => {
+                let (scope, memory) = if self.stage() == super::Stage::Compute {
+                    (WORKGROUP, WORKGROUP_MEMORY)
+                } else {
+                    (SUBGROUP, UNIFORM_MEMORY)
+                };
+                let scope = b.constant_u32(scope);
+                let semantics = b.constant_u32(memory | ACQUIRE_RELEASE);
+                b.control_barrier(scope, scope, semantics);
+                Ok(())
+            }
             // The output allocation request of a merged stage: the host's
             // rasteriser allocates, so nothing is asked for.
             "s_sendmsg" if imm & 0xF == GS_ALLOC_REQ => Ok(()),

@@ -20,21 +20,30 @@
 //! shader either translates or says which instruction stopped it, so a gap
 //! can never render wrongly in silence.
 
+mod bitops;
 mod body;
+mod compare;
 mod diag;
+mod dpp;
 mod export;
 mod flow;
 mod guard;
 mod immediate;
 mod interp;
+mod lds;
+mod lds_rmw;
 mod lanes;
 mod machine;
+mod names;
+mod operands;
 mod memory;
 mod memory_guard;
 mod registers;
 mod scalar;
+mod sdwa;
 pub(crate) mod structure;
 mod trans;
+mod typed;
 mod vector;
 
 pub(crate) use body::{has_effect, operands, static_name, unsupported};

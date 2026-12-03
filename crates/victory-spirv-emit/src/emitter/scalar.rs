@@ -36,7 +36,7 @@ impl<'a> Emitter<'a> {
         // source; the widening only matters for lanes that do not run.
         if name == "s_wqm_b32" || name == "s_wqm_b64" {
             let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
-            let dst = super::vector::register_of(dst_operand);
+            let dst = super::operands::register_of(dst_operand);
             let a = match src.first() {
                 Some(operand) => self.scalar_operand(b, inst, *operand),
                 None => b.constant_i32(0),
@@ -44,14 +44,36 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, dst, a);
             return Ok(());
         }
+        // `s_addk_i32` / `s_mulk_i32`: the *destination* is the accumulator and
+        // the other operand is the embedded literal, so the instruction has no
+        // source field at all and reading one refused every shader that used
+        // one for a loop's step.
+        if matches!(name, "s_addk_i32" | "s_mulk_i32") {
+            let operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
+            let dst = super::operands::register_of(operand);
+            let old = {
+                let var = self.var_of(b, dst);
+                b.load(self.types.i32_, var)
+            };
+            let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
+            let out = if name == "s_addk_i32" {
+                b.iadd(self.types.i32_, old, literal)
+            } else {
+                b.imul(self.types.i32_, old, literal)
+            };
+            self.store_i32(b, dst, out);
+            return Ok(());
+        }
         let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
-        let dst = super::vector::register_of(dst_operand);
+        let dst = super::operands::register_of(dst_operand);
         let a_reg = src.first().copied().unwrap_or(dst_operand);
         let a = match src.first() {
             Some(operand) => self.scalar_operand(b, inst, *operand),
-            // `s_movk_i32` is a destination and a literal: it reads no
-            // source, so requiring one refused the whole shader for it.
-            None if name == "s_movk_i32" => b.constant_i32(0),
+            // `s_movk_i32` is a destination and a literal, and
+            // `s_getpc_b64` a destination alone: they read no source, so
+            // requiring one refused the whole shader for them -- including
+            // `s_getpc_b64`, whose own arm below was therefore unreachable.
+            None if matches!(name, "s_movk_i32" | "s_getpc_b64") => b.constant_i32(0),
             None => return Err(unsupported(inst)),
         };
         let i32_ = self.types.i32_;
@@ -78,6 +100,9 @@ impl<'a> Emitter<'a> {
                 b.bitwise_xor(i32_, a, c)
             }
             "s_not_b32" | "s_not_b64" => b.bitwise_not(i32_, a),
+            // `s_brev_b32`: the whole dword reversed, bit 0 to bit 31. The
+            // core instruction, not a loop of shifts: one opcode and exact.
+            "s_brev_b32" => b.bit_reverse(i32_, a),
             "s_mul_i32" | "s_mulk_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 b.imul(i32_, a, c)
@@ -224,6 +249,228 @@ impl<'a> Emitter<'a> {
             // cheaper than refusing. Instead the whole word is reversed by
             // shifting each bit: 32 shifts is *worse* than the refusal, so
             // this is refused with a reason that names the work.
+            // `s_and_saveexec_b64`: EXEC anded with the two sources, with the
+            // old mask saved first. The emitter keeps a mask's dword as data
+            // (per-lane execution is the guard, `guard.rs`), so this is the
+            // save and the recomputation, in that order.
+            "s_and_saveexec_b64" | "s_and_saveexec_b32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let exec = victory_shader::ir::EXEC;
+                let old = {
+                    let var = self.var_of(b, Reg::S(exec));
+                    b.load(self.types.i32_, var)
+                };
+                let narrowed = b.bitwise_and(i32_, a, c);
+                self.store_i32(b, Reg::S(exec), narrowed);
+                self.store_i32(b, dst, old);
+                return Ok(());
+            }
+            // `s_or_saveexec_b32/b64`: the same shape as `and_saveexec`, with
+            // the union instead of the intersection.
+            "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let exec = victory_shader::ir::EXEC;
+                let old = {
+                    let var = self.var_of(b, Reg::S(exec));
+                    b.load(self.types.i32_, var)
+                };
+                let widened = b.bitwise_or(i32_, a, c);
+                self.store_i32(b, Reg::S(exec), widened);
+                self.store_i32(b, dst, old);
+                return Ok(());
+            }
+            // `s_ff1_i32_b32`: the index of the least significant set bit, or
+            // -1 when there is none, which is `FindILsb` exactly.
+            "s_ff1_i32_b32" => self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]),
+            // `s_ff1_i32_b64`: the pair's lowest set bit, and -1 when neither
+            // dword has one. The high dword's index is 32 more than its own.
+            "s_ff1_i32_b64" => {
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let low = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]);
+                let high = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[c]);
+                let minus_one = b.constant_i32(-1);
+                let none_low = b.iequal(bool_, low, minus_one);
+                let thirty_two = b.constant_i32(32);
+                let placed = b.iadd(i32_, high, thirty_two);
+                let picked = b.select(i32_, none_low, placed, low);
+                // Neither dword set: the high's -1 + 32 would be 31, so the
+                // pair answers -1 explicitly.
+                let none_high = b.iequal(bool_, high, minus_one);
+                let both = b.logical_and(bool_, none_low, none_high);
+                b.select(i32_, both, minus_one, picked)
+            }
+            // `s_flbit_i32_b32`: 31 minus the most significant set bit, so a
+            // zero answers 32: `31 - FindUMsb`, which is -1 for zero.
+            "s_flbit_i32_b32" => {
+                let high = self.glsl(b, i32_, super::trans::Glsl::FindUMsb, &[a]);
+                let thirty_one = b.constant_i32(31);
+                b.isub(i32_, thirty_one, high)
+            }
+            // `s_andn2_wrexec_b32/b64`: `a & ~b`, narrowed by EXEC -- which the
+            // guard already is, so the value is the and-not and EXEC is
+            // rewritten to it, as the console does.
+            "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let not = b.bitwise_not(i32_, c);
+                let out = b.bitwise_and(i32_, a, not);
+                self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out);
+                out
+            }
+            // The 64-bit compares: the console's `s[code:code+1]` pair against
+            // another pair, unsigned. Two dwords each, so the comparison is
+            // lexicographic: the high halves decide unless they are equal.
+            "s_cmp_eq_u64" | "s_cmp_ne_u64" | "s_cmp_lt_u64" | "s_cmp_le_u64"
+            | "s_cmp_gt_u64" | "s_cmp_ge_u64" => {
+                let bool_ = self.types.bool_;
+                let u32_ = self.types.u32_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                // The second dword of each pair, read through the same
+                // register map the first came from.
+                let high_of = |this: &mut Self, b: &mut Builder, first: Id, operand: victory_shader::gfx10::Operand| {
+                    match operand {
+                        victory_shader::gfx10::Operand::Scalar { code, .. } => {
+                            let reg = super::operands::register_of(operand);
+                            let next = match reg {
+                                Reg::S(code) => Reg::S(code.wrapping_add(1)),
+                                other => other,
+                            };
+                            match inst.read(next).and_then(|v| this.load_i32(b, v)) {
+                                Some(id) => id,
+                                None => b.constant_i32(0),
+                            }
+                        }
+                        _ => b.constant_i32(0),
+                    }
+                };
+                let a_high = high_of(self, b, a, src[0]);
+                let c_high = high_of(self, b, c, src.get(1).copied().unwrap_or(a_reg));
+                let low_a = b.bitcast(u32_, a);
+                let low_c = b.bitcast(u32_, c);
+                let high_a = b.bitcast(u32_, a_high);
+                let high_c = b.bitcast(u32_, c_high);
+                let same_high = b.iequal(bool_, high_a, high_c);
+                let above = b.ugt(bool_, high_a, high_c);
+                let below = b.ult(bool_, high_a, high_c);
+                let low_above = b.ugt(bool_, low_a, low_c);
+                let low_below = b.ult(bool_, low_a, low_c);
+                let low_same = b.iequal(bool_, low_a, low_c);
+                let equal = b.logical_and(bool_, same_high, low_same);
+                // Less, as `high <` or `high ==` and `low <`.
+                let same_and_below = b.logical_and(bool_, same_high, low_below);
+                let less = b.logical_or(bool_, below, same_and_below);
+                let same_and_above = b.logical_and(bool_, same_high, low_above);
+                let greater = b.logical_or(bool_, above, same_and_above);
+                let condition = match name {
+                    "s_cmp_eq_u64" => equal,
+                    "s_cmp_ne_u64" => b.logical_not(bool_, equal),
+                    "s_cmp_lt_u64" => less,
+                    "s_cmp_ge_u64" => b.logical_not(bool_, less),
+                    "s_cmp_gt_u64" => greater,
+                    _ => b.logical_not(bool_, greater),
+                };
+                self.bool_value(b, condition)
+            }
+            // `s_bcnt1_i32_b32`: the number of set bits, one instruction.
+            // `s_bcnt1_i32_b32` / `s_bcnt1_i32_b64`: the number of set bits.
+            // The 64-bit form counts the pair, and `OpBitCount` of the two
+            // dwords summed is the same number.
+            "s_bcnt1_i32_b32" => b.bit_count(i32_, a),
+            "s_bcnt1_i32_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let low = b.bit_count(i32_, a);
+                let high = b.bit_count(i32_, c);
+                b.iadd(i32_, low, high)
+            }
+            // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
+            // carry in, and SCC set to the carry out (a wrap) or the borrow
+            // (the subtrahend was above the minuend).
+            "s_addc_u32" | "s_subb_u32" => {
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let scc = self.load_bit_scc(b);
+                let carry = self.bool_value(b, scc);
+                let (out, carried) = if name == "s_addc_u32" {
+                    let partial = b.iadd(i32_, a, c);
+                    let sum = b.iadd(i32_, partial, carry);
+                    let wrapped = b.ult(bool_, partial, a);
+                    let again = b.ult(bool_, sum, partial);
+                    (sum, b.logical_or(bool_, wrapped, again))
+                } else {
+                    let partial = b.isub(i32_, a, c);
+                    let out = b.isub(i32_, partial, carry);
+                    let under = b.ult(bool_, a, c);
+                    // The carry-in can borrow too: `a - c` was exact and zero.
+                    let exact_zero = b.iequal(bool_, partial, a);
+                    let more = b.logical_and(bool_, exact_zero, scc);
+                    (out, b.logical_or(bool_, under, more))
+                };
+                self.store_bit(b, Reg::Scc, carried);
+                out
+            }
+            // `s_cmpk_*`: the register against the embedded literal, which is
+            // sign-extended. SCC is the result, as with any other compare.
+            "s_cmpk_eq_u32" | "s_cmpk_lg_u32" | "s_cmpk_gt_u32" | "s_cmpk_ge_u32"
+            | "s_cmpk_lt_u32" | "s_cmpk_le_u32" | "s_cmpk_eq_i32" | "s_cmpk_lg_i32"
+            | "s_cmpk_gt_i32" | "s_cmpk_ge_i32" | "s_cmpk_lt_i32" | "s_cmpk_le_i32" => {
+                let bool_ = self.types.bool_;
+                let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
+                // `lg` is the console's "not equal" in both families, and the
+                // signed family differs only in which comparisons are signed.
+                let signed = name.ends_with("_i32");
+                let condition = match name.get(7..9) {
+                    Some("eq") => b.iequal(bool_, a, literal),
+                    Some("lg") => b.inotequal(bool_, a, literal),
+                    Some("gt") if signed => b.sgt(bool_, a, literal),
+                    Some("ge") if signed => b.sge(bool_, a, literal),
+                    Some("lt") if signed => b.slt(bool_, a, literal),
+                    Some("le") if signed => b.sle(bool_, a, literal),
+                    Some("gt") => b.ugt(bool_, a, literal),
+                    Some("ge") => b.uge(bool_, a, literal),
+                    Some("lt") => b.ult(bool_, a, literal),
+                    _ => b.ule(bool_, a, literal),
+                };
+                self.bool_value(b, condition)
+            }
+            // `s_bfm_b32`: a mask of `size` bits starting at `offset`, each
+            // taken from the low five bits of its operand. A size of 0 makes
+            // the whole mask 0, which the shift-then-mask pair cannot say on
+            // its own (a 32-bit shift is undefined in SPIR-V).
+            "s_bfm_b32" => {
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let thirty_one = b.constant_u32(31);
+                let a_bits = b.bitcast(u32_, a);
+                let c_bits = b.bitcast(u32_, c);
+                let size = b.bitwise_and(u32_, a_bits, thirty_one);
+                let offset = b.bitwise_and(u32_, c_bits, thirty_one);
+                let zero = b.constant_u32(0);
+                let empty = b.iequal(bool_, size, zero);
+                let all = b.constant_u32(!0u32);
+                let thirty_two = b.constant_u32(32);
+                let below = b.isub(u32_, thirty_two, size);
+                let reach = b.shift_right_logical(u32_, all, below);
+                let near_full = b.bitwise_or(u32_, reach, all);
+                let mask = b.select(u32_, empty, zero, near_full);
+                let shifted = b.shift_left(u32_, mask, offset);
+                b.bitcast(i32_, shifted)
+            }
+            // `s_bitset0_b32` / `s_bitset1_b32`: clear or set one bit, chosen
+            // by the low five bits of the source.
+            "s_bitset0_b32" | "s_bitset1_b32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let thirty_one = b.constant_i32(31);
+                let at = b.bitwise_and(i32_, c, thirty_one);
+                let one = b.constant_i32(1);
+                let bit = b.shift_left(i32_, one, at);
+                if name == "s_bitset1_b32" {
+                    b.bitwise_or(i32_, a, bit)
+                } else {
+                    let clear = b.bitwise_not(i32_, bit);
+                    b.bitwise_and(i32_, a, clear)
+                }
+            }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
@@ -267,7 +514,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A `bool` as the dword `s_cmp_*` leaves behind: 1 or 0.
-    fn bool_value(&mut self, b: &mut Builder, condition: Id) -> Id {
+    pub(crate) fn bool_value(&mut self, b: &mut Builder, condition: Id) -> Id {
         let one = b.constant_i32(1);
         let zero = b.constant_i32(0);
         b.select(self.types.i32_, condition, one, zero)
@@ -295,7 +542,6 @@ impl<'a> Emitter<'a> {
         let width = b.select(u32_, is_zero, thirty_two, width);
         // The field: `(value >> offset)` masked to `width` bits.
         let field = b.shift_right_logical(i32_, value, offset);
-        let one = b.constant_u32(1);
         let bits = b.isub(u32_, thirty_two, width);
         let all = b.constant_u32(!0u32);
         let reach = b.shift_right_arithmetic(u32_, all, bits);
@@ -328,10 +574,10 @@ impl<'a> Emitter<'a> {
         match operand {
             victory_shader::gfx10::Operand::Literal(value) => b.constant_i32(value as i32),
             victory_shader::gfx10::Operand::Const(code) => {
-                b.constant_i32(super::vector::const_value(code))
+                b.constant_i32(super::operands::const_value(code))
             }
             other => {
-                let reg = super::vector::register_of(other);
+                let reg = super::operands::register_of(other);
                 let value = inst.read(reg);
                 match value.and_then(|v| self.load_i32(b, v)) {
                     Some(id) => id,

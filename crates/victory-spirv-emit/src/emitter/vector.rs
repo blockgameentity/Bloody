@@ -10,11 +10,13 @@
 //! than approximated: a wrong lane permutation or byte selection is a wrong
 //! picture with no error anywhere.
 
-use victory_shader::gfx10::{Fields, Operand, Valu};
+use victory_shader::gfx10::Fields;
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
+use super::compare::is_compare;
+use super::operands::register_of;
 use super::trans::Glsl;
 use super::{Emitter, unsupported};
 use crate::Error;
@@ -25,10 +27,44 @@ impl<'a> Emitter<'a> {
         let Fields::Valu(v) = inst.fields.clone() else {
             return Err(unsupported(inst));
         };
-        if v.dpp.is_some() || v.sdwa.is_some() {
+        // A DPP operand is a cross-lane permutation within the wave, which
+        // nothing here does yet. An SDWA one is a bit move within the dword,
+        // and `sdwa.rs` does both halves of it — unless the same operand is
+        // named twice with two different selections, which a single read of
+        // "the operand's bits" cannot express.
+        let refused = match v.dpp {
+            // A DPP16 control the emitter can express as a lane index is
+            // handled by `src_bits`; anything else is refused rather than
+            // guessed, because a wrong permutation is a wrong picture.
+            Some(victory_shader::gfx10::Dpp::Row {
+                ctrl,
+                row_mask: _,
+                bank_mask: _,
+                bound_ctrl: _,
+                ..
+            }) if super::dpp::known(ctrl) => None,
+            // Any other DPP16 control (an unknown shape) is refused by name.
+            Some(victory_shader::gfx10::Dpp::Row {
+                ctrl,
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                ..
+            }) => Some(format!(
+                "{} with DPP ctrl={ctrl:#05x} row={row_mask} bank={bank_mask} bound={bound_ctrl}",
+                inst.name()
+            )),
+            // A DPP8 selector is a lane index too, and `src_bits` computes it.
+            Some(victory_shader::gfx10::Dpp::Lanes { .. }) => None,
+            None if v.sdwa.is_some_and(|s| s.dst_sel == 7) => {
+                Some(format!("{} with a reserved SDWA dst_sel", inst.name()))
+            }
+            None => None,
+        };
+        if let Some(what) = refused {
             return Err(Error::Unsupported {
                 offset: inst.machine.offset,
-                what: "a DPP or SDWA vector operand",
+                what: super::body::static_name(&what),
             });
         }
         let dst = match v.dst {
@@ -47,7 +83,7 @@ impl<'a> Emitter<'a> {
         let one = b.constant_i32(1);
 
         let result: Id = match name {
-            "v_mov_b32" => self.bits_of(b, inst, v.src[0]),
+            "v_mov_b32" => self.src_bits(b, inst, &v, 0),
             "v_add_u32" | "v_add_i32" => {
                 let a = self.signed_of(b, inst, v.src[0], &v, 0);
                 let c = self.signed_of(b, inst, v.src[1], &v, 1);
@@ -67,50 +103,152 @@ impl<'a> Emitter<'a> {
             // all -- `v_mul_lo_u32 has no SPIR-V form` refused the first two
             // pipelines a bound list asked for.
             "v_mul_lo_u32" | "v_mul_lo_i32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.imul(i32_, a, c)
             }
             // The high half of the unsigned product: `OpUMulExtended` gives
             // both halves as a struct, and the second member is the one this
             // keeps.
             "v_mul_hi_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 self.mul_hi_u32(b, a, c)
             }
             "v_and_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_and(i32_, a, c)
             }
             "v_or_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_or(i32_, a, c)
             }
             "v_xor_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_xor(i32_, a, c)
             }
             "v_not_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
+                let a = self.src_bits(b, inst, &v, 0);
                 b.bitwise_not(i32_, a)
             }
+            // `v_pack_b32_f16`: two f32 rounded to half and packed into one
+            // dword, the first source in the low half. This is exactly
+            // GLSL's `PackHalf2x16`, which is the only rounding to a half
+            // SPIR-V offers without the `Float16` capability and a half
+            // register file this emitter does not have.
+            "v_pack_b32_f16" | "v_cvt_pk_f16_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = match v.src.get(1).copied() {
+                    Some(second) => self.float_of(b, inst, second, Some(&v), 1)?,
+                    None => b.constant_f32(0.0),
+                };
+                let pair = b.composite_construct(self.types.f32_2, &[a, c]);
+                let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair]);
+                b.bitcast(i32_, packed)
+            }
+            // `v_permlanex16_b32`: the same permutation as `v_permlane_b32`,
+            // but reaching across the whole wave. The console's `perm` operand
+            // names a lane the same way a DPP selector does, and the low five
+            // bits give the index the shuffle takes.
+            "v_permlanex16_b32" => {
+                let value = self.src_bits(b, inst, &v, 1);
+                let control = self.src_bits(b, inst, &v, 2);
+                let u32_ = self.types.u32_;
+                let thirty_one = b.constant_u32(31);
+                let control_bits = b.bitcast(u32_, control);
+                let index = b.bitwise_and(u32_, control_bits, thirty_one);
+                let group = b.constant_u32(super::dpp::SUBGROUP);
+                b.group_shuffle(i32_, group, value, index)
+            }
+            // `v_cvt_pk_u8_f32`: one f32 clamped to `0.0..=1.0`, scaled to
+            // 0..=255 and placed in byte `i` of the destination, which keeps
+            // the other bytes. One instruction, four steps.
+            "v_cvt_pk_u8_f32" => {
+                let f32_ = self.types.f32_;
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let byte = self.src_bits(b, inst, &v, 1);
+                let previous = self.src_bits(b, inst, &v, 2);
+                let zero = b.constant_f32(0.0);
+                let one = b.constant_f32(1.0);
+                let below = b.ford_less_than(bool_, value, zero);
+                let above = b.ford_greater_than(bool_, value, one);
+                let clamped = b.select(f32_, below, zero, value);
+                let clamped = b.select(f32_, above, one, clamped);
+                let scale = b.constant_f32(255.0);
+                let scaled = b.fmul(f32_, clamped, scale);
+                // Round to nearest before the convert, as the conversion
+                // instruction says it does.
+                let rounded = self.glsl(b, f32_, Glsl::RoundEven, &[scaled]);
+                let number = b.convert_f_to_u(u32_, rounded);
+                let mask = b.constant_u32(0xFF);
+                let bits = b.bitwise_and(u32_, number, mask);
+                // The byte index is scaled to a bit position in its own
+                // dword, and masked to the low five bits of the operand.
+                let seven = b.constant_u32(7);
+                let byte_bits = b.bitcast(u32_, byte);
+                let at = b.bitwise_and(u32_, byte_bits, seven);
+                let three = b.constant_u32(3);
+                let by = b.imul(u32_, at, three);
+                let placed = b.shift_left(u32_, bits, by);
+                let full = b.constant_u32(0xFF);
+                let clear = b.shift_left(u32_, full, by);
+                let keep = b.bitwise_not(u32_, clear);
+                let previous_bits = b.bitcast(u32_, previous);
+                let old = b.bitwise_and(u32_, previous_bits, keep);
+                let out = b.bitwise_or(u32_, old, placed);
+                b.bitcast(i32_, out)
+            }
+            // `v_bcnt_u32_b32`: the number of set bits, `OpBitCount`.
+            // `v_bfm_b32`: a mask of `size` bits at `offset`, the vector twin
+            // of `s_bfm_b32`.
+            "v_bfm_b32" => {
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let size = self.src_bits(b, inst, &v, 0);
+                let offset = self.src_bits(b, inst, &v, 1);
+                let thirty_one = b.constant_u32(31);
+                let size_bits = b.bitcast(u32_, size);
+                let offset_bits = b.bitcast(u32_, offset);
+                let size = b.bitwise_and(u32_, size_bits, thirty_one);
+                let offset = b.bitwise_and(u32_, offset_bits, thirty_one);
+                let zero = b.constant_u32(0);
+                let empty = b.iequal(bool_, size, zero);
+                let all = b.constant_u32(!0u32);
+                let thirty_two = b.constant_u32(32);
+                let below = b.isub(u32_, thirty_two, size);
+                let reach = b.shift_right_logical(u32_, all, below);
+                let near_full = b.bitwise_or(u32_, reach, all);
+                let mask = b.select(u32_, empty, zero, near_full);
+                let shifted = b.shift_left(u32_, mask, offset);
+                b.bitcast(i32_, shifted)
+            }
+            // `v_cubeid_f32` / `v_cubesc_f32` / `v_cubema_f32`: the face, the
+            // coordinate within it and the major axis of a direction, which is
+            // `GLSL.std.450`'s `CubeFaceIndex` (the face) plus the arithmetic
+            // HLSL's `cube` intrinsics do. The face is the one instruction;
+            // the others are refused by name until a title needs them.
+            "v_bcnt_u32_b32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                b.bit_count(i32_, a)
+            }
             "v_lshlrev_b32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_left(i32_, value, shift)
             }
             "v_lshrrev_b32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_logical(i32_, value, shift)
             }
             "v_ashrrev_i32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_arithmetic(i32_, value, shift)
             }
             "v_add_f32" => {
@@ -212,8 +350,16 @@ impl<'a> Emitter<'a> {
                 let out = b.fdiv(f32_, one, c);
                 self.output_modifier(b, out, &v)?
             }
-            // A f16 value widened to f32: the console stores f16 pairs, and
-            // the host's inputs and registers are f32.
+            // f16 <-> f32. The register file this emitter builds is f32 all
+            // the way down (a console f16 pair is two halves in one dword,
+            // and its consumers are widened here), so a narrowing to f16 and a
+            // widening from it are both the identity on the value the shader
+            // computes with. `spirv-val` never sees a half.
+            "v_cvt_f16_f32" | "v_cvt_f16_f32_d16" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let bits = b.bitcast(self.types.i32_, a);
+                self.output_modifier(b, bits, &v)?
+            }
             "v_cvt_f32_f16" => {
                 // The console stores f16 pairs; the host's registers are
                 // f32, so a widening is the identity on the exact value.
@@ -225,8 +371,8 @@ impl<'a> Emitter<'a> {
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same
             // `OpIAdd`, since the console's carry flag has no reader here.
             "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 match name {
                     "v_add_nc_u32" => b.iadd(i32_, a, c),
                     "v_sub_nc_u32" => b.isub(i32_, a, c),
@@ -237,32 +383,119 @@ impl<'a> Emitter<'a> {
             // lane's. A per-lane write is what the state machine's register
             // file already is, so with no cross-lane exchange this stores the
             // source in every lane's copy of the destination.
-            "v_writelane_b32" => self.bits_of(b, inst, v.src[0]),
+            "v_writelane_b32" => self.src_bits(b, inst, &v, 0),
             // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from
             // `b` or `c` -- `copysign(1.0, x)` is `v_bfi_b32 0x7fffffff, 1.0, x`.
             "v_bfi_b32" => {
-                let mask = self.bits_of(b, inst, v.src[0]);
-                let from = self.bits_of(b, inst, v.src[1]);
-                let rest = self.bits_of(b, inst, v.src[2]);
+                let mask = self.src_bits(b, inst, &v, 0);
+                let from = self.src_bits(b, inst, &v, 1);
+                let rest = self.src_bits(b, inst, &v, 2);
                 let kept = b.bitwise_and(i32_, mask, from);
                 let inverse = b.bitwise_not(i32_, mask);
                 let other = b.bitwise_and(i32_, inverse, rest);
                 b.bitwise_or(i32_, kept, other)
             }
+            // A 64-bit shift of a register pair: `v_lshlrev_b64` and its
+            // rightward forms. The pair is one 64-bit value, so the shift is
+            // SPIR-V's own.
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_b64" => {
+                self.shift64(b, inst, &v, name)?;
+                return Ok(());
+            }
+            // `v_mul_u32_u24`: `S0[23:0] * S1[23:0]`, the offset arithmetic.
+            "v_mul_u32_u24" => self.mul_u24(b, inst, &v)?,
+            // `v_xad_u32`: `a ^ b + c`, one instruction on the console.
+            "v_xad_u32" => self.xad(b, inst, &v)?,
+            // `v_add_co_u32` / `v_subrev_co_u32`: the add or reverse subtract
+            // with SCC set to the carry or borrow out.
+            "v_add_co_u32" | "v_subrev_co_u32" => self.add_co(b, inst, &v, name)?,
+            // `v_alignbit_b32` / `v_alignbyte_b32`: the 64-bit `{src1:src0}`
+            // shifted right by the third source's low bits, keeping the low
+            // dword. A shift of 32 or more is the other dword, so the two
+            // candidates are shifted and chosen rather than one shift of an
+            // amount SPIR-V leaves undefined.
+            "v_alignbit_b32" | "v_alignbyte_b32" => self.align(b, inst, &v, name)?,
+            // The three-input forms: `a | b | c`, and `a + b + c`. Both are
+            // two of the instruction the name says.
+            "v_or3_b32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
+                let first = b.bitwise_or(i32_, a, c);
+                b.bitwise_or(i32_, first, d)
+            }
+            // `v_bfrev_b32`: the dword reversed, bit 0 to bit 31.
+            "v_bfrev_b32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                b.bit_reverse(i32_, a)
+            }
+            // `v_ffbl_b32`: the index of the least significant set bit, or -1
+            // when there is none, which is exactly `FindILsb`.
+            "v_ffbl_b32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                self.glsl(b, i32_, Glsl::FindILsb, &[a])
+            }
+            // `v_add_lshl_u32`: `(a + b) << c`, an address in one instruction.
+            "v_add_lshl_u32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let shift = self.src_bits(b, inst, &v, 2);
+                let sum = b.iadd(i32_, a, c);
+                b.shift_left(i32_, sum, shift)
+            }
+            // `v_add_co_ci_u32`: `a + b + carry_in`, with SCC set to the carry
+            // out. The carry in is the SCC dword, which [`Self::load_bit`]
+            // reads as 1 or 0; the carry out is a wrap, which is one compare
+            // per add.
+            "v_add_co_ci_u32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                // The carry in is the third source's low bit, read as data.
+                let carry_bits = self.src_bits(b, inst, &v, 2);
+                let carry = b.bitwise_and(i32_, carry_bits, one);
+                let partial = b.iadd(i32_, a, c);
+                let sum = b.iadd(i32_, partial, carry);
+                let wrapped = b.ult(bool_, partial, a);
+                let wrapped_again = b.ult(bool_, sum, partial);
+                let out = b.logical_or(bool_, wrapped, wrapped_again);
+                self.store_bit(b, Reg::Scc, out);
+                sum
+            }
+            "v_add3_u32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
+                let first = b.iadd(i32_, a, c);
+                b.iadd(i32_, first, d)
+            }
+            // `v_mad_legacy_f32`: `a * b + c` as the console rounds it, which
+            // for every finite input is the fused form.
+            "v_mad_legacy_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let d = match v.src.get(2).copied() {
+                    Some(third) => self.float_of(b, inst, third, Some(&v), 2)?,
+                    None => {
+                        let zero = b.constant_f32(0.0);
+                        zero
+                    }
+                };
+                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+            }
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
-                let d = self.bits_of(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
                 let and = b.bitwise_and(i32_, a, c);
                 b.bitwise_or(i32_, and, d)
             }
             // `b << (a + c)`, one instruction on the console: an add then a
             // shift, which is what the hardware's shifter does.
             "v_lshl_add_u32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
-                let extra = self.bits_of(b, inst, v.src[2]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
+                let extra = self.src_bits(b, inst, &v, 2);
                 let sum = b.iadd(i32_, value, extra);
                 b.shift_left(i32_, sum, shift)
             }
@@ -279,13 +512,20 @@ impl<'a> Emitter<'a> {
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 b.fmul(f32_, a, c)
             }
-            // `f32(a << 8)`: a byte widened by a shift, then converted.
-            "v_cvt_f32_ubyte0" => {
-                let a = self.unsigned_of(b, inst, v.src[0]);
-                let eight = b.constant_u32(8);
-                let shifted = b.shift_right_logical(self.types.u32_, a, eight);
-                b.convert_u_to_f(self.types.f32_, shifted)
+            // `f32(byte n)` of a dword: bits 7:0, 15:8, 23:16, 31:24.
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
+            | "v_cvt_f32_ubyte3" => {
+                let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+                self.cvt_ubyte(b, inst, &v, byte)
             }
+            // `(S0 << S1[4:0]) | S2`, an address built in two.
+            "v_lshl_or_b32" => self.lshl_or(b, inst, &v)?,
+            // `S0[23:0] * S1[23:0] + S2`, the offset arithmetic.
+            "v_mad_u32_u24" => self.mad_u24(b, inst, &v)?,
+            // `v_bfe_u32`: the `width`-bit field at `offset`.
+            "v_bfe_u32" | "v_bfe_i32" => self.bfe(b, inst, &v, name == "v_bfe_i32")?,
+            // `v_perm_b32`: four bytes picked out of `{src1:src0}`.
+            "v_perm_b32" => self.permute(b, inst, &v)?,
             // The lane's index within its wave: the console's
             // `v_mbcnt_lo_u32_b32` counts the set bits below it, which is
             // `SubgroupLocalInvocationId`.
@@ -310,256 +550,18 @@ impl<'a> Emitter<'a> {
         } else {
             result
         };
+        // An SDWA destination selects which bytes of the dword receive the
+        // result and what the rest hold, so the dword is assembled before the
+        // store rather than after it.
+        let result = if v.sdwa.is_some() {
+            let previous = inst.read(dst).and_then(|value| self.load_i32(b, value));
+            self.sdwa_destination(b, &v, previous, result)
+        } else {
+            result
+        };
         self.store_i32(b, dst, result);
         let _ = zero;
         Ok(())
     }
 
-    /// The lane's index within its wave, as a dword.
-    ///
-    /// Every wave is one subgroup, so the console's lane index is Vulkan's
-    /// `SubgroupLocalInvocationId`. The `v_mbcnt_*` forms compute the same
-    /// number by counting the set bits of a mask, but the mask is always
-    /// read-only EXEC-like state the hardware sets up, so the built-in is
-    /// exact and cheaper.
-    fn lane_index(&mut self, b: &mut Builder) -> Result<Id, Error> {
-        let u32_ = self.types.u32_;
-        if let Some(id) = self.subgroup_lane {
-            return Ok(id);
-        }
-        let Some(variable) = self.interface.subgroup_lane() else {
-            return Err(Error::Unsupported {
-                offset: 0,
-                what: "a lane index with no built-in to read",
-            });
-        };
-        let id = b.load(u32_, variable);
-        self.subgroup_lane = Some(id);
-        // A register variable is `i32`: the built-in is `u32`, so the same
-        // bits go in under the register file's type (`spirv-val`:
-        // "pointer's type does not match object's type").
-        Ok(b.bitcast(self.types.i32_, id))
-    }
-
-    /// Every lane's copy of the first active lane's value.
-    fn first_lane(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
-        let i32_ = self.types.i32_;
-        let group = b.constant_u32(3);
-        let value = self.bits_of(b, inst, v.src[0]);
-        // A scalar operand is already every lane's copy; a vector one is the
-        // broadcast.
-        if let Operand::Vector { .. } = v.src[0] {
-            return Ok(b.group_broadcast_first(i32_, group, value));
-        }
-        Ok(value)
-    }
-
-    /// Applies a VOP3 output modifier and clamp to a float result.
-    fn output_modifier(&mut self, b: &mut Builder, value: Id, v: &Valu) -> Result<Id, Error> {
-        let f32_ = self.types.f32_;
-        let mut out = value;
-        // 1: ×2, 2: ×4, 3: ÷2.
-        let factor = match v.omod {
-            0 => None,
-            1 => Some(2.0),
-            2 => Some(4.0),
-            3 => Some(0.5),
-            _ => unreachable!("omod is two bits"),
-        };
-        if let Some(factor) = factor {
-            let scale = b.constant_f32(factor);
-            out = b.fmul(f32_, out, scale);
-        }
-        if v.clamp {
-            let zero = b.constant_f32(0.0);
-            let one = b.constant_f32(1.0);
-            let below = b.ford_less_than(self.types.bool_, out, zero);
-            let above = b.ford_greater_than(self.types.bool_, out, one);
-            out = b.select(f32_, below, zero, out);
-            out = b.select(f32_, above, one, out);
-        }
-        Ok(out)
-    }
-
-    /// An operand's `u32`, for the arms that read the dword unsigned.
-    fn unsigned_of(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
-        let bits = self.bits_of(b, inst, operand);
-        b.bitcast(self.types.u32_, bits)
-    }
-
-    /// An operand's `i32` bits, with the VOP3 integer negation if the
-    /// instruction negates it.
-    fn signed_of(
-        &mut self,
-        b: &mut Builder,
-        inst: &Inst,
-        operand: Operand,
-        v: &Valu,
-        at: usize,
-    ) -> Id {
-        let bits = self.bits_of(b, inst, operand);
-        if v.neg >> at & 1 == 0 {
-            return bits;
-        }
-        // No `OpINegate`: zero minus the value is one instruction and exact
-        // for two's complement.
-        let zero = b.constant_i32(0);
-        b.isub(self.types.i32_, zero, bits)
-    }
-
-    /// An operand's `i32` bits, with the operand's absolute value if the
-    /// instruction takes one.
-    pub(crate) fn bits_of(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
-        let i32_ = self.types.i32_;
-        match operand {
-            Operand::Literal(value) => b.constant_i32(value as i32),
-            Operand::Const(code) => b.constant_i32(const_value(code)),
-            other => {
-                let reg = register_of(other);
-                let value = inst.read(reg);
-                match value.and_then(|v| self.load_i32(b, v)) {
-                    Some(id) => id,
-                    // A register the instruction reads that the IR did not
-                    // record holds nothing: an undefined dword.
-                    None => b.undef(i32_),
-                }
-            }
-        }
-    }
-
-    /// An operand's `f32`, with its negate and absolute modifiers.
-    pub(crate) fn float_of(
-        &mut self,
-        b: &mut Builder,
-        inst: &Inst,
-        operand: Operand,
-        v: Option<&Valu>,
-        at: usize,
-    ) -> Result<Id, Error> {
-        let f32_ = self.types.f32_;
-        let bits = self.bits_of(b, inst, operand);
-        let mut out = b.bitcast(f32_, bits);
-        // An image instruction has no VALU modifiers, so a caller with none
-        // passes `None` and every modifier is zero.
-        let negate = v.is_some_and(|m| m.neg >> at & 1 != 0);
-        let absolute = v.is_some_and(|m| m.abs >> at & 1 != 0);
-        if negate {
-            out = b.fnegate(f32_, out);
-        }
-        if absolute {
-            // `|x|` is `max(x, -x)`, which is a select on the comparison.
-            let negated = b.fnegate(f32_, out);
-            let condition = b.ford_greater_than(self.types.bool_, out, negated);
-            out = b.select(f32_, condition, out, negated);
-        }
-        Ok(out)
-    }
-
-    /// A compare's per-lane condition.
-    fn compare(&mut self, b: &mut Builder, inst: &Inst, name: &str, v: &Valu) -> Result<Id, Error> {
-        let bool_ = self.types.bool_;
-        // `v_cmpx_*` is a compare that only narrows EXEC: its dword is the
-        // per-lane condition either way, which is what `v_cmp_*` writes to
-        // VCC, so the two forms share an arm.
-        let plain = name.replace("v_cmpx_", "v_cmp_");
-        let name = plain.as_str();
-        let float = name.contains("_f32");
-        if float {
-            let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-            let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-            let condition = match name {
-                "v_cmp_eq_f32" => b.ford_equal(bool_, a, c),
-                "v_cmp_lt_f32" => b.ford_less_than(bool_, a, c),
-                "v_cmp_le_f32" => b.ford_less_than_equal(bool_, a, c),
-                "v_cmp_gt_f32" => b.ford_greater_than(bool_, a, c),
-                "v_cmp_ge_f32" => b.ford_greater_than_equal(bool_, a, c),
-                "v_cmp_lg_f32" => b.ford_not_equal(bool_, a, c),
-                // The `n` forms are the negations, so true when unordered.
-                "v_cmp_neq_f32" => b.funord_not_equal(bool_, a, c),
-                "v_cmp_nlg_f32" => b.funord_equal(bool_, a, c),
-                "v_cmp_nlt_f32" => b.funord_greater_than_equal(bool_, a, c),
-                "v_cmp_nle_f32" => b.funord_greater_than(bool_, a, c),
-                "v_cmp_ngt_f32" => b.funord_less_than_equal(bool_, a, c),
-                "v_cmp_nge_f32" => b.funord_less_than(bool_, a, c),
-                "v_cmp_o_f32" | "v_cmp_u_f32" => {
-                    let a_nan = b.isnan(bool_, a);
-                    let c_nan = b.isnan(bool_, c);
-                    let either = b.logical_or(bool_, a_nan, c_nan);
-                    if name == "v_cmp_u_f32" {
-                        either
-                    } else {
-                        b.logical_not(bool_, either)
-                    }
-                }
-                "v_cmp_f_f32" => b.constant_bool(false),
-                "v_cmp_tru_f32" | "v_cmp_t_f32" => b.constant_bool(true),
-                other => return Err(unsupported_name(inst, other)),
-            };
-            return Ok(condition);
-        }
-        let a = self.bits_of(b, inst, v.src[0]);
-        let c = self.bits_of(b, inst, v.src[1]);
-        let condition = match name {
-            "v_cmp_eq_i32" | "v_cmp_eq_u32" => b.iequal(bool_, a, c),
-            "v_cmp_ne_i32" | "v_cmp_ne_u32" => b.inotequal(bool_, a, c),
-            "v_cmp_lt_i32" => b.slt(bool_, a, c),
-            "v_cmp_gt_i32" => b.sgt(bool_, a, c),
-            "v_cmp_le_i32" => b.sle(bool_, a, c),
-            "v_cmp_ge_i32" => b.sge(bool_, a, c),
-            "v_cmp_lt_u32" => b.ult(bool_, a, c),
-            "v_cmp_gt_u32" => b.ugt(bool_, a, c),
-            "v_cmp_le_u32" => b.ule(bool_, a, c),
-            "v_cmp_ge_u32" => b.uge(bool_, a, c),
-            other => return Err(unsupported_name(inst, other)),
-        };
-        Ok(condition)
-    }
-}
-
-/// Whether an instruction name is a compare.
-fn is_compare(name: &str) -> bool {
-    name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")
-}
-
-/// The register an operand names.
-pub(crate) fn register_of(operand: Operand) -> Reg {
-    match operand {
-        Operand::Vector { reg, .. } => Reg::V(reg),
-        Operand::Scalar { code, .. } => match code {
-            106 | 107 => Reg::S(victory_shader::ir::VCC),
-            126 | 127 => Reg::S(victory_shader::ir::EXEC),
-            124 => Reg::S(victory_shader::ir::M0),
-            code => Reg::S(code),
-        },
-        other => {
-            let _ = other;
-            Reg::S(125)
-        }
-    }
-}
-
-/// An inline-constant operand's 32-bit value (integers 0..=64, -1..=-16,
-/// and the GFX10 inline float constants 0.5, -0.5, 1.0, -1.0, 2.0, -2.0,
-/// 4.0, -4.0, 1/(2*pi)).
-pub(crate) fn const_value(code: u8) -> i32 {
-    match code {
-        128..=192 => i32::from(code - 128),
-        193..=208 => -i32::from(code - 192),
-        240 => 0.5f32.to_bits() as i32,
-        241 => (-0.5f32).to_bits() as i32,
-        242 => 1.0f32.to_bits() as i32,
-        243 => (-1.0f32).to_bits() as i32,
-        244 => 2.0f32.to_bits() as i32,
-        245 => (-2.0f32).to_bits() as i32,
-        246 => 4.0f32.to_bits() as i32,
-        247 => (-4.0f32).to_bits() as i32,
-        248 => 0x3E22_F983_u32 as i32,
-        _ => 0,
-    }
-}
-
-/// An error naming a compare the emitter does not translate.
-fn unsupported_name(inst: &Inst, name: &str) -> Error {
-    let _ = name;
-    unsupported(inst)
 }

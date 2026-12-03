@@ -13,7 +13,7 @@ use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::vector::register_of;
+use super::operands::register_of;
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -43,6 +43,12 @@ pub enum Glsl {
     Log2 = 30,
     Sqrt = 31,
     InverseSqrt = 32,
+    /// The 0-based index of the least significant set bit, or -1.
+    FindILsb = 73,
+    /// The 0-based index of the most significant set bit, or -1.
+    FindUMsb = 74,
+    /// `vec2<f32>` → two halves in one `uint`: component 0 is the low half.
+    PackHalf2x16 = 58,
     Fma = 50,
     Pow = 26,
     Atan2 = 25,

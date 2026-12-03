@@ -10,6 +10,8 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::names::{ReadValue, WHOLE_DWORD, dwords, typed_dwords};
+use super::typed::Packed;
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -20,6 +22,10 @@ const DWORD: u32 = 4;
 /// (`victory-gpu`'s `resource::import_at`): the largest byte offset a
 /// dereference can name and still land somewhere the device has memory.
 const IMPORT_SPAN: u64 = 64 << 20;
+
+/// The console's LDS, in dwords: 64 KiB of scratch per workgroup. A fixed
+/// length because Vulkan does not allow a variable of a runtime array.
+const LDS_DWORDS: u32 = 16_384;
 
 /// Dwords a push constant block may hold: Vulkan's guaranteed 128 bytes.
 pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;
@@ -146,6 +152,7 @@ impl<'a> Emitter<'a> {
             offset: constant,
             offen,
             idxen,
+            format,
             ..
         } = &inst.fields
         else {
@@ -153,7 +160,37 @@ impl<'a> Emitter<'a> {
         };
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
-        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
+        // A typed access reads its channels through the descriptor's data
+        // format, which the instruction names by number. A format whose
+        // channels share one dword is converted channel by channel out of that
+        // dword ([`super::typed`]); one whose channels are whole dwords needs
+        // no conversion and is the plain dword access; anything else is
+        // refused naming the format, so the tally says what is left.
+        let packed = format.and_then(Packed::of).filter(|_| !storing);
+        let n = match (packed, *format) {
+            // A packed format's value is `words()` dwords wide, and every
+            // channel comes out of them.
+            (Some(packed), _) => packed.words(),
+            (None, Some(format)) => match typed_dwords(name, format) {
+                Some(n) => n,
+                None => {
+                    return Err(Error::Unsupported {
+                        offset: inst.machine.offset,
+                        what: super::body::static_name(&format!("{name}, format {format}")),
+                    });
+                }
+            },
+            // MUBUF's typed loads carry no format at all: the descriptor's
+            // data format converts them, and every `Buffer<T>` this title
+            // declares is a buffer of 32-bit elements, so the register holds
+            // the buffer's own dword and the access is the dword one. A
+            // `T` that is not a dword would need the conversion the MTBUF
+            // forms are refused for, and this path cannot tell the two apart.
+            (None, None) if name.contains("format_") => {
+                typed_dwords(name, WHOLE_DWORD).ok_or_else(|| unsupported(inst))?
+            }
+            (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
+        };
         let (base_u64, mut offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
                 let base_u64 = self.base_address(b, address)?;
@@ -178,7 +215,9 @@ impl<'a> Emitter<'a> {
             };
             let idx = b.bitcast(self.types.u32_, value);
             // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, not a
-            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`).
+            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`), so
+            // it is scaled by the element's own size — one dword for a packed
+            // format.
             let stride = b.constant_u32(u32::from(n) * DWORD);
             let scaled = b.imul(self.types.u32_, idx, stride);
             offset = b.iadd(self.types.u32_, offset, scaled);
@@ -197,6 +236,23 @@ impl<'a> Emitter<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };
+        // A packed format: the dword is read once and each channel converted
+        // out of it, which is the console's per-channel conversion.
+        if let Some(packed) = packed {
+            self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))?;
+            let mut raw = Vec::with_capacity(usize::from(n));
+            for k in 0..n {
+                let value = self.read_value(inst, Reg::V(reg.wrapping_add(k)));
+                let bits = self.load_i32(b, value).ok_or_else(|| unsupported(inst))?;
+                let bits = b.bitcast(self.types.u32_, bits);
+                raw.push(bits);
+            }
+            for k in 0..packed.count() {
+                let channel = self.packed_channel(b, &raw, &packed, k);
+                self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
+            }
+            return Ok(());
+        }
         if storing {
             let mut vals = Vec::with_capacity(usize::from(n));
             for k in 0..n {
@@ -210,71 +266,6 @@ impl<'a> Emitter<'a> {
         } else {
             self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
-    }
-
-    /// LDS: the workgroup's shared memory, one `Workgroup` variable.
-    ///
-    /// The console's LDS is a byte-addressed scratch space per workgroup.
-    /// Vulkan's `Workgroup` storage class is exactly that, so the variable is
-    /// a runtime array of dwords and an access indexes it by the address's
-    /// dword index.
-    fn ds(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Ds {
-            dst,
-            addr,
-            data,
-            offset0,
-            ..
-        } = &inst.fields
-        else {
-            return Err(unsupported(inst));
-        };
-        let name = inst.name();
-        let storing = name.starts_with("ds_write")
-            || name.starts_with("ds_add")
-            || name.starts_with("ds_sub");
-        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
-        let shared = self.shared_memory(b);
-        // The address is a dword offset: `offset0` plus what the lane
-        // computed.
-        let mut at = b.constant_i32(i32::from(*offset0));
-        if let Some(Operand::Vector { reg, .. }) = *addr {
-            let value = self.load_i32(b, self.read_value(inst, Reg::V(reg)));
-            let Some(value) = value else {
-                return Err(unsupported(inst));
-            };
-            at = b.iadd(self.types.i32_, value, at);
-        }
-        let at = b.uconvert(self.types.u32_, at);
-        let ptr_ty = b.pointer(StorageClass::Workgroup, self.types.u32_);
-        for k in 0..n {
-            let index = if k == 0 {
-                at
-            } else {
-                let step = b.constant_u32(u32::from(k));
-                b.iadd(self.types.u32_, at, step)
-            };
-            let ptr = b.access_chain(ptr_ty, shared, &[index]);
-            if storing {
-                let Some(Operand::Vector { reg, .. }) = data.first().copied() else {
-                    return Err(unsupported(inst));
-                };
-                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
-                let Some(value) = value else {
-                    return Err(unsupported(inst));
-                };
-                let bits = b.bitcast(self.types.u32_, value);
-                b.store(ptr, bits);
-            } else {
-                let Some(Operand::Vector { reg, .. }) = *dst else {
-                    return Err(unsupported(inst));
-                };
-                let value = b.load(self.types.u32_, ptr);
-                let bits = b.bitcast(self.types.i32_, value);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
-            }
-        }
-        Ok(())
     }
 
     /// The address the tracer found for the instruction being emitted.
@@ -527,11 +518,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// The workgroup's shared memory, made once.
-    fn shared_memory(&mut self, b: &mut Builder) -> Id {
+    ///
+    /// A fixed array, not a runtime one: Vulkan allows `OpTypeRuntimeArray`
+    /// only as the last member of a struct, so a variable of it is refused
+    /// (VUID-StandaloneSpirv-OpTypeRuntimeArray-04680) and every compute
+    /// shader that used LDS was one `spirv-val` error away from translating.
+    /// The console's LDS is 64 KiB, which is [`LDS_DWORDS`] dwords; an access
+    /// past the end is the title's own bug and reads whatever the host's
+    /// array has there, as the console would read its own scratch.
+    pub(crate) fn shared_memory(&mut self, b: &mut Builder) -> Id {
         if let Some(id) = self.shared {
             return id;
         }
-        let array = b.runtime_array(self.types.u32_);
+        let array = b.array(self.types.u32_, LDS_DWORDS);
         let id = b.variable(array, StorageClass::Workgroup, None);
         self.shared = Some(id);
         id
@@ -558,47 +557,3 @@ fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<Acce
     })
 }
 
-/// The dwords a load or store reads or writes, from its mnemonic.
-///
-/// The suffix is the hardware's own vocabulary (`dword`, `dwordx4`,
-/// `ubyte`, `short`), so the count is a property of the name and not of the
-/// encoding.
-fn dwords(name: &str) -> Option<u8> {
-    let rest = name
-        .strip_prefix("s_load_")
-        .or_else(|| name.strip_prefix("s_buffer_load_"))
-        .or_else(|| name.strip_prefix("s_store_"))
-        .or_else(|| name.strip_prefix("s_buffer_store_"))
-        .or_else(|| name.strip_prefix("global_load_"))
-        .or_else(|| name.strip_prefix("global_store_"))
-        .or_else(|| name.strip_prefix("flat_load_"))
-        .or_else(|| name.strip_prefix("flat_store_"))
-        // A typed buffer read is the same dword count by the same suffix:
-        // `buffer_load_dwordx3` reads the three dwords `s_buffer_load_dwordx3`
-        // does, and refusing it left every shader that loads a struct through
-        // a descriptor untranslated.
-        .or_else(|| name.strip_prefix("buffer_load_"))
-        .or_else(|| name.strip_prefix("buffer_store_"))
-        .or_else(|| name.strip_prefix("ds_read_"))
-        .or_else(|| name.strip_prefix("ds_write_"))?;
-    Some(match rest {
-        "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "u8" | "i8" | "b32" => 1,
-        "dwordx2" | "b64" => 2,
-        "dwordx3" | "b96" => 3,
-        "dwordx4" | "b128" => 4,
-        "dwordx8" | "b256" => 8,
-        "dwordx16" | "b512" => 16,
-        _ => return None,
-    })
-}
-
-/// The value `inst` reads from `reg`.
-trait ReadValue {
-    fn read_value(&self, inst: &Inst, reg: Reg) -> Value;
-}
-
-impl ReadValue for Emitter<'_> {
-    fn read_value(&self, inst: &Inst, reg: Reg) -> Value {
-        inst.read(reg).unwrap_or(Value(u32::MAX))
-    }
-}

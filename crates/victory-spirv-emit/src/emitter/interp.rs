@@ -71,10 +71,10 @@ impl<'a> Emitter<'a> {
 /// The register an interpolation writes.
 fn dst_of(inst: &Inst) -> Option<Reg> {
     match &inst.fields {
-        Fields::Vintrp { dst, .. } => Some(super::vector::register_of(*dst)),
+        Fields::Vintrp { dst, .. } => Some(super::operands::register_of(*dst)),
         Fields::Valu(v) => match v.dst {
             Some(Operand::Vector { reg, .. }) => Some(Reg::V(reg)),
-            Some(other) => Some(super::vector::register_of(other)),
+            Some(other) => Some(super::operands::register_of(other)),
             None => None,
         },
         _ => None,

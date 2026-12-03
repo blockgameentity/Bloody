@@ -68,8 +68,8 @@ gate          --min-frames 5: PASSED (11601 presented)
 ### What is next
 - **The game is never asked to start**: the front-end loop (`+0x21b7530`) leaves only when a start request (`+0x7134ab8` / `+0x7134ab0`) is set, and the only writer is a user-state event handler (`+0x2206150`) that saw one event, state 0, at 1.5 s, and nothing after. What feeds the title's user/profile state machine (XUser change callbacks the HLE never calls, a profile or save load) is the open question.
 - **Frame rate**: 16,121 → 11,601 frames in 20 s since the stream blend change; profile before it grows.
-- **Draw state edges**: a list with no pipeline of its own still inherits the previous list's (warned, counted); a pass with no recorded bind at its opening falls back to the list's final state.
-- **Render loop parked during loading**: the render thread's frame loop (`+0x1e95040`) waits on a lock another thread holds for the whole run; the `frame-sync` boot patch works around its cost.
+- **Draw state edges**: a list with no pipeline of its own still inherits the previous list's (warned, counted); a pass with no recorded bind at its opening falls back to the list's final state. Giving such a list no pipeline (`9ea96a42`, reverted) left the legal screen's lower-left light panel black: something draws through the inherited state.
+- **Render loop parked during loading**: it is the title's audio engine (`+0x1e95040`). Our `CoCreateInstance(MMDeviceEnumerator)` fails, and a worker then leaks the queue lock on its no-stream early-out (`+0x5267cfb`), so title-main's per-frame 100 ms wait times out (the `frame-sync` boot patch hides the cost). Needs an audio endpoint with `ISpatialAudioClient`; see the AGENTS.md row.
 - **PC-grade UX (planned)**: a native video settings menu and the controller-to-keyboard texture remapper (`victory-remap`).
 
 ## Architecture & workspace layout

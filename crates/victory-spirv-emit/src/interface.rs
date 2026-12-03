@@ -431,5 +431,15 @@ pub fn writes_color(stage: HwStage) -> bool {
 /// `spirv-val` refused the module ("Entry-point has conflicting input
 /// location assignment at location 3, component 0"). A row is one location.
 fn attribute_location(row: u8) -> u32 {
-    u32::from(row)
+    // Above the colour targets, because the two share one namespace: a
+    // fragment stage writes colours at 0-7 (D3D's eight render targets) and a
+    // vertex stage writes its interpolators out, so an interpolator at row 0
+    // and colour target 0 were the same `Location` and `spirv-val` refused
+    // the module — "Entry-point has conflicting output location assignment at
+    // location 0, component 0" — for every pipeline that exported both.
+    PARAM_BASE + u32::from(row)
 }
+
+/// The first `Location` an interpolated attribute takes: after the eight
+/// colour targets a fragment stage can write.
+const PARAM_BASE: u32 = 8;

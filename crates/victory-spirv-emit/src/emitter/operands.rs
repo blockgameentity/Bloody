@@ -1,0 +1,236 @@
+//! Reading an operand: a source's dword, its float, its modifiers, and the
+//! register it names.
+//!
+//! Every instruction arm asks the same questions of an operand — where its
+//! value is, whether the instruction negates or absolute-values it, which
+//! register the result goes to — and none of the answers depends on which
+//! instruction is asking. They live here rather than at the end of
+//! `vector.rs`, which is at the line cap.
+
+use victory_shader::gfx10::{Operand, Valu};
+use victory_shader::ir::{Inst, Reg};
+use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
+
+use super::Emitter;
+use crate::Error;
+
+impl<'a> Emitter<'a> {
+    /// The lane's index within its wave, as a dword.
+    ///
+    /// Every wave is one subgroup, so the console's lane index is Vulkan's
+    /// `SubgroupLocalInvocationId`. The `v_mbcnt_*` forms compute the same
+    /// number by counting the set bits of a mask, but the mask is always
+    /// read-only EXEC-like state the hardware sets up, so the built-in is
+    /// exact and cheaper.
+    pub(crate) fn lane_index(&mut self, b: &mut Builder) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        if let Some(id) = self.subgroup_lane {
+            return Ok(id);
+        }
+        let Some(variable) = self.interface.subgroup_lane() else {
+            return Err(Error::Unsupported {
+                offset: 0,
+                what: "a lane index with no built-in to read",
+            });
+        };
+        let id = b.load(u32_, variable);
+        self.subgroup_lane = Some(id);
+        // A register variable is `i32`: the built-in is `u32`, so the same
+        // bits go in under the register file's type (`spirv-val`:
+        // "pointer's type does not match object's type").
+        Ok(b.bitcast(self.types.i32_, id))
+    }
+
+    /// Every lane's copy of the first active lane's value.
+    pub(crate) fn first_lane(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let group = b.constant_u32(3);
+        let value = self.bits_of(b, inst, v.src[0]);
+        // A scalar operand is already every lane's copy; a vector one is the
+        // broadcast.
+        if let Operand::Vector { .. } = v.src[0] {
+            return Ok(b.group_broadcast_first(i32_, group, value));
+        }
+        Ok(value)
+    }
+
+    /// Applies a VOP3 output modifier and clamp to a float result.
+    pub(crate) fn output_modifier(&mut self, b: &mut Builder, value: Id, v: &Valu) -> Result<Id, Error> {
+        let f32_ = self.types.f32_;
+        let mut out = value;
+        // 1: ×2, 2: ×4, 3: ÷2.
+        let factor = match v.omod {
+            0 => None,
+            1 => Some(2.0),
+            2 => Some(4.0),
+            3 => Some(0.5),
+            _ => unreachable!("omod is two bits"),
+        };
+        if let Some(factor) = factor {
+            let scale = b.constant_f32(factor);
+            out = b.fmul(f32_, out, scale);
+        }
+        if v.clamp {
+            let zero = b.constant_f32(0.0);
+            let one = b.constant_f32(1.0);
+            let below = b.ford_less_than(self.types.bool_, out, zero);
+            let above = b.ford_greater_than(self.types.bool_, out, one);
+            out = b.select(f32_, below, zero, out);
+            out = b.select(f32_, above, one, out);
+        }
+        Ok(out)
+    }
+
+
+    /// An operand's `i32` bits, with the VOP3 integer negation if the
+    /// instruction negates it.
+    pub(crate) fn signed_of(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        operand: Operand,
+        v: &Valu,
+        at: usize,
+    ) -> Id {
+        let _ = operand;
+        let bits = self.src_bits(b, inst, v, at);
+        if v.neg >> at & 1 == 0 {
+            return bits;
+        }
+        // No `OpINegate`: zero minus the value is one instruction and exact
+        // for two's complement.
+        let zero = b.constant_i32(0);
+        b.isub(self.types.i32_, zero, bits)
+    }
+
+    /// The dword source `at` contributes, with its SDWA selection applied.
+    ///
+    /// SDWA narrows each source separately, so the selection only means
+    /// anything for the source's own index — which is why this takes one and
+    /// [`Self::bits_of`] does not.
+    pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
+        let raw = self.bits_of(b, inst, v.src[at]);
+        // DPP permutes source 0 across the lanes of the wave, so every lane's
+        // copy is the value the lane it reads from holds.
+        if at == 0
+            && let Ok(lane) = self.lane_index(b)
+        {
+            let index = match v.dpp {
+                Some(victory_shader::gfx10::Dpp::Row { ctrl, .. }) if super::dpp::known(ctrl) => {
+                    self.dpp_index(b, ctrl, lane)
+                }
+                Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => {
+                    Some(self.dpp8_index(b, sel, lane))
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                let group = b.constant_u32(super::dpp::SUBGROUP);
+                return b.group_shuffle(self.types.i32_, group, raw, index);
+            }
+        }
+        let Some(sdwa) = v.sdwa else {
+            return raw;
+        };
+        if at > 1 || sdwa.src_sel[at] >= 6 {
+            return raw;
+        }
+        let sext = sdwa.sext >> at & 1 != 0;
+        self.sdwa_source(b, raw, sdwa.src_sel[at], sext)
+    }
+
+    /// An operand's `i32` bits, with the operand's absolute value if the
+    /// instruction takes one.
+    pub(crate) fn bits_of(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
+        let i32_ = self.types.i32_;
+        match operand {
+            Operand::Literal(value) => b.constant_i32(value as i32),
+            Operand::Const(code) => b.constant_i32(const_value(code)),
+            other => {
+                let reg = register_of(other);
+                let value = inst.read(reg);
+                match value.and_then(|v| self.load_i32(b, v)) {
+                    Some(id) => id,
+                    // A register the instruction reads that the IR did not
+                    // record holds nothing: an undefined dword.
+                    None => b.undef(i32_),
+                }
+            }
+        }
+    }
+
+    /// An operand's `f32`, with its negate and absolute modifiers.
+    pub(crate) fn float_of(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        operand: Operand,
+        v: Option<&Valu>,
+        at: usize,
+    ) -> Result<Id, Error> {
+        let f32_ = self.types.f32_;
+        let bits = match v {
+            // A VALU operand carries an SDWA selection, which narrows the
+            // source before the float modifiers apply.
+            Some(v) => self.src_bits(b, inst, v, at),
+            None => self.bits_of(b, inst, operand),
+        };
+        // `src_bits` reads `v.src[at]`, which is this operand for every
+        // caller that passes a `Valu`.
+        let mut out = b.bitcast(f32_, bits);
+        // An image instruction has no VALU modifiers, so a caller with none
+        // passes `None` and every modifier is zero.
+        let negate = v.is_some_and(|m| m.neg >> at & 1 != 0);
+        let absolute = v.is_some_and(|m| m.abs >> at & 1 != 0);
+        if negate {
+            out = b.fnegate(f32_, out);
+        }
+        if absolute {
+            // `|x|` is `max(x, -x)`, which is a select on the comparison.
+            let negated = b.fnegate(f32_, out);
+            let condition = b.ford_greater_than(self.types.bool_, out, negated);
+            out = b.select(f32_, condition, out, negated);
+        }
+        Ok(out)
+    }
+
+}
+
+/// The register an operand names.
+pub(crate) fn register_of(operand: Operand) -> Reg {
+    match operand {
+        Operand::Vector { reg, .. } => Reg::V(reg),
+        Operand::Scalar { code, .. } => match code {
+            106 | 107 => Reg::S(victory_shader::ir::VCC),
+            126 | 127 => Reg::S(victory_shader::ir::EXEC),
+            124 => Reg::S(victory_shader::ir::M0),
+            code => Reg::S(code),
+        },
+        other => {
+            let _ = other;
+            Reg::S(125)
+        }
+    }
+}
+
+/// An inline-constant operand's 32-bit value (integers 0..=64, -1..=-16,
+/// and the GFX10 inline float constants 0.5, -0.5, 1.0, -1.0, 2.0, -2.0,
+/// 4.0, -4.0, 1/(2*pi)).
+pub(crate) fn const_value(code: u8) -> i32 {
+    match code {
+        128..=192 => i32::from(code - 128),
+        193..=208 => -i32::from(code - 192),
+        240 => 0.5f32.to_bits() as i32,
+        241 => (-0.5f32).to_bits() as i32,
+        242 => 1.0f32.to_bits() as i32,
+        243 => (-1.0f32).to_bits() as i32,
+        244 => 2.0f32.to_bits() as i32,
+        245 => (-2.0f32).to_bits() as i32,
+        246 => 4.0f32.to_bits() as i32,
+        247 => (-4.0f32).to_bits() as i32,
+        248 => 0x3E22_F983_u32 as i32,
+        _ => 0,
+    }
+}
+

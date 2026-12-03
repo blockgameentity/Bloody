@@ -173,6 +173,11 @@ impl Module {
         self.builder.capability(Capability::GroupNonUniform);
         // `v_readfirstlane` is `OpGroupNonUniformBroadcastFirst`, a ballot op.
         self.builder.capability(Capability::GroupNonUniformBallot);
+        // `OpGroupNonUniformShuffle` is a separate capability from the ballot
+        // one: a module using a DPP or a swizzle needs both declared, or
+        // `spirv-val` answers "Opcode GroupNonUniformShuffle requires one of
+        // these capabilities: GroupNonUniformShuffle".
+        self.builder.capability(Capability::GroupNonUniformShuffle);
     }
 
     /// The console's thread group: the workgroup a compute shader runs in.

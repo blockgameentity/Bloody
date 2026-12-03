@@ -146,6 +146,20 @@ fn main() -> Result<()> {
             let shown_cache = victory_shaders::fast_cache::spirv_cache_dir()
                 .unwrap_or_else(|| cache_dir.clone());
             println!("  cache: {}", shown_cache.display());
+            // What to implement next, in order. A refusal count says a build
+            // is not done; this says which instruction, so the top line is
+            // the job rather than a search.
+            let gaps = victory_shaders::gaps::ranked();
+            if !gaps.is_empty() {
+                let shown = gaps.len().min(20);
+                println!("  {} distinct reason(s), most frequent first:", gaps.len());
+                for (reason, count) in gaps.iter().take(shown) {
+                    println!("    {count:>7}  {reason}");
+                }
+                if gaps.len() > shown {
+                    println!("    {} more", gaps.len() - shown);
+                }
+            }
             if let Some(path) = report {
                 let manifest = victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
                 let refused: Vec<_> = manifest
@@ -169,6 +183,13 @@ fn main() -> Result<()> {
                     "read_bytes": stats.read_bytes,
                     "hit_rate": stats.hit_rate(),
                     "refusals": refused,
+                    "gaps": victory_shaders::gaps::ranked()
+                        .into_iter()
+                        .map(|(reason, count)| serde_json::json!({
+                            "reason": reason,
+                            "count": count,
+                        }))
+                        .collect::<Vec<_>>(),
                 });
                 std::fs::write(&path, serde_json::to_vec_pretty(&out)?)
                     .with_context(|| format!("writing {}", path.display()))?;

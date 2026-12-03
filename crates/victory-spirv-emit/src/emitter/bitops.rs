@@ -1,0 +1,401 @@
+//! The bit-manipulation instructions: field extracts, byte permutes, the
+//! byte-to-float conversions, the shift-and-or address forms, and the float
+//! class compare.
+//!
+//! Each is a handful of SPIR-V instructions and none of them needs the
+//! emitter's own state beyond the operand reads, which is why they live here
+//! rather than in `vector.rs`: an instruction that is four `Op`s of bit
+//! arithmetic reads better on its own than as another arm of a hundred-arm
+//! match, and `vector.rs` was at the line cap.
+//!
+//! Two statements per result, never one nested expression: each `Builder`
+//! method borrows the module mutably, so `b.a(b.b(..))` does not compile.
+
+use victory_shader::gfx10::{Operand, Valu};
+use victory_shader::ir::{Inst, Reg};
+use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
+
+use super::{Emitter, unsupported};
+use crate::Error;
+
+impl<'a> Emitter<'a> {
+    /// `v_cvt_f32_ubyte<n>`: `f32(bits [8n+7 : 8n])`.
+    ///
+    /// The byte is masked, not just shifted: the console converts eight
+    /// unsigned bits, and a shift with no mask converts more of the dword,
+    /// which is what the one form that existed did for byte 0.
+    pub(crate) fn cvt_ubyte(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, byte: u32) -> Id {
+        let u32_ = self.types.u32_;
+        let value = self.unsigned_bits(b, inst, v.src[0]);
+        let mut out = value;
+        if byte != 0 {
+            let shift = b.constant_u32(byte * 8);
+            out = b.shift_right_logical(u32_, value, shift);
+        }
+        let mask = b.constant_u32(0xff);
+        let masked = b.bitwise_and(u32_, out, mask);
+        b.convert_u_to_f(self.types.f32_, masked)
+    }
+
+    /// `v_lshl_or_b32`: `(S0 << S1[4:0]) | S2`.
+    pub(crate) fn lshl_or(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let value = self.bits_of(b, inst, v.src[0]);
+        let shift = self.bits_of(b, inst, v.src[1]);
+        let extra = self.bits_of(b, inst, v.src[2]);
+        let shifted = b.shift_left(i32_, value, shift);
+        Ok(b.bitwise_or(i32_, shifted, extra))
+    }
+
+    /// `v_mad_u32_u24`: `S0[23:0] * S1[23:0] + S2`.
+    ///
+    /// Both multiplicands are masked to 24 bits, because the product of the
+    /// full dwords is a different number: the console multiplies exactly the
+    /// low three bytes of each.
+    pub(crate) fn mad_u24(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let reach = b.constant_u32(0x00ff_ffff);
+        let a = self.unsigned_bits(b, inst, v.src[0]);
+        let c = self.unsigned_bits(b, inst, v.src[1]);
+        let a = b.bitwise_and(u32_, a, reach);
+        let c = b.bitwise_and(u32_, c, reach);
+        let product = b.imul(u32_, a, c);
+        let extra = self.unsigned_bits(b, inst, v.src[2]);
+        Ok(b.iadd(u32_, product, extra))
+    }
+
+    /// `v_bfe_u32` / `v_bfe_i32`: the `width`-bit field at `offset`.
+    ///
+    /// The offset is the low five bits of `S1`, the width the low five bits of
+    /// `S2`, and a width of zero means 32 — the encoding's own rule, which a
+    /// plain shift would get wrong for the whole-register case. The signed
+    /// form replicates the field's top bit, which is a shift pair.
+    pub(crate) fn bfe(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        signed: bool,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let value = self.bits_of(b, inst, v.src[0]);
+        let offset = self.bits_of(b, inst, v.src[1]);
+        let width = self.bits_of(b, inst, v.src[2]);
+        let thirty_one = b.constant_u32(31);
+        let offset_bits = b.bitcast(u32_, offset);
+        let width_bits = b.bitcast(u32_, width);
+        let offset = b.bitwise_and(u32_, offset_bits, thirty_one);
+        let width = b.bitwise_and(u32_, width_bits, thirty_one);
+        let zero = b.constant_u32(0);
+        let thirty_two = b.constant_u32(32);
+        let is_zero = b.iequal(bool_, width, zero);
+        let width = b.select(u32_, is_zero, thirty_two, width);
+        let all = b.constant_u32(!0u32);
+        let bits = b.isub(u32_, thirty_two, width);
+        let reach = b.shift_right_logical(u32_, all, bits);
+        let value = b.bitcast(u32_, value);
+        let field = b.shift_right_logical(u32_, value, offset);
+        let masked = b.bitwise_and(u32_, field, reach);
+        if !signed {
+            return Ok(masked);
+        }
+        let shifted = b.shift_left(u32_, masked, bits);
+        Ok(b.shift_right_arithmetic(u32_, shifted, bits))
+    }
+
+    /// `v_perm_b32`: four output bytes, each one selector byte's choice.
+    ///
+    /// Bits 0-2 of the selector name the byte (0-3 from `src0`, 4-7 from
+    /// `src1`) and bit 3 asks for that byte's sign bit spread over the whole
+    /// output byte. Both sources are shifted by the same amount and the choice
+    /// is a select, so no shift is ever by 32 or more, which SPIR-V leaves
+    /// undefined.
+    pub(crate) fn permute(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let low = self.bits_of(b, inst, v.src[0]);
+        let high = self.bits_of(b, inst, v.src[1]);
+        let selector = self.bits_of(b, inst, v.src[2]);
+        let low = b.bitcast(u32_, low);
+        let high = b.bitcast(u32_, high);
+        let selector = b.bitcast(u32_, selector);
+        let mask = b.constant_u32(0xff);
+        let three = b.constant_u32(3);
+        let four = b.constant_u32(4);
+        let eight = b.constant_u32(8);
+        let zero_byte = b.constant_u32(0);
+        let full_byte = b.constant_u32(0xff);
+        let sign_bit = b.constant_u32(0x80);
+        let mut out = zero_byte;
+        for i in 0u32..4 {
+            let at = b.constant_u32(i * 8);
+            let sel = b.shift_right_logical(u32_, selector, at);
+            let sel = b.bitwise_and(u32_, sel, mask);
+            let which = b.bitwise_and(u32_, sel, three);
+            let in_low = b.ult(bool_, sel, four);
+            let shift = b.imul(u32_, which, eight);
+            let from_low = b.shift_right_logical(u32_, low, shift);
+            let from_high = b.shift_right_logical(u32_, high, shift);
+            let source = b.select(u32_, in_low, from_low, from_high);
+            let byte = b.bitwise_and(u32_, source, mask);
+            // Bit 3 of the selector: the byte's own sign, repeated.
+            let asked = b.bitwise_and(u32_, sel, eight);
+            let replicate = b.inotequal(bool_, asked, zero_byte);
+            let keep = b.bitwise_and(u32_, byte, sign_bit);
+            let negative = b.inotequal(bool_, keep, zero_byte);
+            let spread = b.select(u32_, negative, full_byte, zero_byte);
+            let picked = b.select(u32_, replicate, spread, byte);
+            let placed = b.shift_left(u32_, picked, at);
+            out = b.bitwise_or(u32_, out, placed);
+        }
+        Ok(out)
+    }
+
+    /// `v_cmp_class_f32`: whether the first source's value is in any of the
+    /// classes the second source names.
+    ///
+    /// The mask's ten bits are the console's own order — negative infinity,
+    /// negative normal, negative subnormal, negative zero, positive zero,
+    /// positive subnormal, positive normal, positive infinity, negative NaN,
+    /// positive NaN — so it is built from the value's sign, exponent and
+    /// mantissa rather than from a chain of float comparisons, which cannot
+    /// tell a zero from a subnormal or one NaN from another.
+    pub(crate) fn compare_class(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let bits = self.bits_of(b, inst, v.src[0]);
+        let mask = self.bits_of(b, inst, v.src[1]);
+        let bits = b.bitcast(u32_, bits);
+        let mask = b.bitcast(u32_, mask);
+        let zero = b.constant_u32(0);
+        let one = b.constant_u32(1);
+        let thirty_one = b.constant_u32(31);
+        let twenty_three = b.constant_u32(23);
+        let exponent_mask = b.constant_u32(0xff);
+        let mantissa_mask = b.constant_u32(0x007f_ffff);
+        let sign = b.shift_right_logical(u32_, bits, thirty_one);
+        let negative = b.iequal(bool_, sign, one);
+        let positive = b.logical_not(bool_, negative);
+        let exponent = b.shift_right_logical(u32_, bits, twenty_three);
+        let exponent = b.bitwise_and(u32_, exponent, exponent_mask);
+        let mantissa = b.bitwise_and(u32_, bits, mantissa_mask);
+        let mantissa_zero = b.iequal(bool_, mantissa, zero);
+        let has_mantissa = b.logical_not(bool_, mantissa_zero);
+        let exponent_zero = b.iequal(bool_, exponent, zero);
+        let exponent_full = b.iequal(bool_, exponent, exponent_mask);
+        let is_zero = b.logical_and(bool_, exponent_zero, mantissa_zero);
+        let is_subnormal = b.logical_and(bool_, exponent_zero, has_mantissa);
+        let is_nan = b.logical_and(bool_, exponent_full, has_mantissa);
+        let is_infinity = b.logical_and(bool_, exponent_full, mantissa_zero);
+        let has_exponent = b.logical_not(bool_, exponent_zero);
+        let finite = b.logical_not(bool_, exponent_full);
+        let is_normal = b.logical_and(bool_, has_exponent, finite);
+        // (bit, class, sign) in the mask's order.
+        let classes = [
+            (0u32, is_infinity, negative),
+            (1, is_normal, negative),
+            (2, is_subnormal, negative),
+            (3, is_zero, negative),
+            (4, is_zero, positive),
+            (5, is_subnormal, positive),
+            (6, is_normal, positive),
+            (7, is_infinity, positive),
+            (8, is_nan, negative),
+            (9, is_nan, positive),
+        ];
+        let mut hit = b.constant_bool(false);
+        for (bit, class, side) in classes {
+            let at = b.constant_u32(bit);
+            let shifted = b.shift_right_logical(u32_, mask, at);
+            let named = b.bitwise_and(u32_, shifted, one);
+            let asked = b.iequal(bool_, named, one);
+            let in_class = b.logical_and(bool_, class, side);
+            let both = b.logical_and(bool_, in_class, asked);
+            hit = b.logical_or(bool_, hit, both);
+        }
+        Ok(hit)
+    }
+
+    /// `v_mul_u32_u24`: `S0[23:0] * S1[23:0]`, the low 24 bits of each.
+    pub(crate) fn mul_u24(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let reach = b.constant_u32(0x00ff_ffff);
+        let a = self.unsigned_bits(b, inst, v.src[0]);
+        let c = self.unsigned_bits(b, inst, v.src[1]);
+        let a = b.bitwise_and(u32_, a, reach);
+        let c = b.bitwise_and(u32_, c, reach);
+        Ok(b.imul(u32_, a, c))
+    }
+
+    /// `v_xad_u32`: `(a ^ b) + c`.
+    pub(crate) fn xad(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let a = self.bits_of(b, inst, v.src[0]);
+        let c = self.bits_of(b, inst, v.src[1]);
+        let d = self.bits_of(b, inst, v.src[2]);
+        let xored = b.bitwise_xor(i32_, a, c);
+        Ok(b.iadd(i32_, xored, d))
+    }
+
+    /// `v_add_co_u32` / `v_subrev_co_u32`: the add or reverse subtract, with
+    /// SCC set to the carry or borrow out.
+    pub(crate) fn add_co(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let a = self.bits_of(b, inst, v.src[0]);
+        let c = self.bits_of(b, inst, v.src[1]);
+        let (out, out_of_range) = if name == "v_add_co_u32" {
+            let sum = b.iadd(i32_, a, c);
+            // A carry is the sum being below either addend.
+            let below = b.ult(bool_, sum, a);
+            (sum, below)
+        } else {
+            let out = b.isub(i32_, c, a);
+            let borrow = b.ult(bool_, c, a);
+            (out, borrow)
+        };
+        self.store_bit(b, Reg::Scc, out_of_range);
+        Ok(out)
+    }
+
+    /// `v_alignbit_b32` / `v_alignbyte_b32`: the low dword of the 64-bit
+    /// `{src1:src0}` shifted right by the third source's low bits (6 bits for
+    /// the bit form, which is why the amount can be 32 or more).
+    ///
+    /// Both are shifted by the *same* amount and the choice is a compare, so
+    /// no shift is by 32 or more, which SPIR-V leaves undefined. The byte form
+    /// counts in bytes on the console, so its amount is scaled by eight.
+    pub(crate) fn align(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let low = self.unsigned_bits(b, inst, v.src[0]);
+        let high = self.unsigned_bits(b, inst, v.src[1]);
+        let amount = self.unsigned_bits(b, inst, v.src[2]);
+        let amount = if name == "v_alignbyte_b32" {
+            let eight = b.constant_u32(8);
+            b.imul(u32_, amount, eight)
+        } else {
+            amount
+        };
+        let thirty_two = b.constant_u32(32);
+        let under = b.ult(bool_, amount, thirty_two);
+        let over = b.isub(u32_, amount, thirty_two);
+        let low_by = b.select(u32_, under, amount, over);
+        let high_by = b.select(u32_, under, over, amount);
+        let from_low = b.shift_right_logical(u32_, low, low_by);
+        let from_high = b.shift_right_logical(u32_, high, high_by);
+        Ok(b.select(u32_, under, from_low, from_high))
+    }
+
+    /// `v_lshlrev_b64` / `v_lshrrev_b64` / `v_ashrrev_b64`: a 64-bit pair
+    /// shifted by a dword.
+    ///
+    /// Done as one 64-bit shift, not two 32-bit ones: a shift of 32 or more
+    /// moves bits between the halves, and a pair of dword shifts can only say
+    /// that by selecting between two forms. `Int64` is declared already (a
+    /// device address is 64 bits wide) and SPIR-V's own 64-bit shift is exact,
+    /// with the shift amount masked to six bits as the hardware's shifter does.
+    pub(crate) fn shift64(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let u64_ = b.int(64, false);
+        let i64_ = b.int(64, true);
+        let u32_ = self.types.u32_;
+        let (low, high) = self.pair(b, inst, v.src[0]);
+        let joined = self.combine(b, low, high);
+        let whole = b.bitcast(u64_, joined);
+        let amount = self.unsigned_bits(b, inst, v.src[1]);
+        let sixty_three = b.constant_u32(63);
+        let amount32 = b.bitwise_and(u32_, amount, sixty_three);
+        let amount = b.uconvert(u64_, amount32);
+        let shifted = match name {
+            "v_lshlrev_b64" => b.shift_left(u64_, whole, amount),
+            "v_lshrrev_b64" => b.shift_right_logical(u64_, whole, amount),
+            _ => {
+                let signed = b.bitcast(i64_, whole);
+                let shifted = b.shift_right_arithmetic(i64_, signed, amount);
+                b.bitcast(u64_, shifted)
+            }
+        };
+        let out_low = b.uconvert(u32_, shifted);
+        let literal = b.constant_u32(32);
+        let thirty_two = b.uconvert(u64_, literal);
+        let dropped = b.shift_right_logical(u64_, shifted, thirty_two);
+        let out_high = b.uconvert(u32_, dropped);
+        let out_low = b.bitcast(self.types.i32_, out_low);
+        let out_high = b.bitcast(self.types.i32_, out_high);
+        // The pair's low dword is the destination and the high one the next
+        // register, which is how the console addresses a `b64`.
+        let Some(dst) = v.dst else {
+            return Err(unsupported(inst));
+        };
+        let reg = super::operands::register_of(dst);
+        self.store_i32(b, reg, out_low);
+        self.store_i32(b, next_dword(reg), out_high);
+        Ok(out_low)
+    }
+
+    /// An operand's 64-bit pair as `(low, high)` dwords.
+    fn pair(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> (Id, Id) {
+        let low = self.bits_of(b, inst, operand);
+        let reg = super::operands::register_of(operand);
+        let high = match inst.read(next_dword(reg)) {
+            Some(value) => self.load_i32(b, value),
+            None => None,
+        };
+        let high = high.unwrap_or_else(|| b.constant_i32(0));
+        (low, high)
+    }
+
+    /// `{high:low}` as one 64-bit integer value.
+    fn combine(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+        let u64_ = b.int(64, false);
+        let u32_ = self.types.u32_;
+        let low = b.bitcast(u32_, low);
+        let high = b.bitcast(u32_, high);
+        let low = b.uconvert(u64_, low);
+        let high = b.uconvert(u64_, high);
+        let literal = b.constant_u32(32);
+        let thirty_two = b.uconvert(u64_, literal);
+        let placed = b.shift_left(u64_, high, thirty_two);
+        b.bitwise_or(u64_, low, placed)
+    }
+
+    /// An operand's `u32` bits, for the arms that read the dword unsigned.
+    fn unsigned_bits(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
+        let bits = self.bits_of(b, inst, operand);
+        b.bitcast(self.types.u32_, bits)
+    }
+}
+
+/// The register holding the second dword of the pair at `reg`.
+fn next_dword(reg: Reg) -> Reg {
+    match reg {
+        Reg::V(code) => Reg::V(code.wrapping_add(1)),
+        Reg::S(code) => Reg::S(code.wrapping_add(1)),
+        other => other,
+    }
+}
