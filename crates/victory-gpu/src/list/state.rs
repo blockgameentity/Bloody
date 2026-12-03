@@ -132,7 +132,27 @@ pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
 // is what the console's single-pass form is.
 pub(super) use super::draw_ignored as dispatch_mesh;
 pub(super) use super::draw_ignored as dispatch_mesh_x;
-pub(super) use super::ignored_state as blend_factor;
+/// `OMSetBlendFactor`: the constants a blend that names a constant colour
+/// reads. Dynamic state (`crate::pipeline::dynamic`); null is D3D12's default,
+/// all ones.
+pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    // SAFETY: the title passes four floats or null.
+    let factor = unsafe { factor.as_ref() }.copied();
+    let changed = crate::pipeline::draw_state::edit(this, |d| {
+        let changed = d.blend_factor != factor;
+        d.blend_factor = factor;
+        changed
+    });
+    if !changed {
+        return;
+    }
+    let state = crate::pipeline::dynamic::delta(this);
+    if !state.is_empty()
+        && let Some(mut list) = super::vulkan(this)
+    {
+        list.stream_mut().extend(state);
+    }
+}
 pub(super) use super::ignored_state as compute_constant;
 pub(super) use super::ignored_state as compute_constants;
 pub(super) use super::ignored_state as compute_table;

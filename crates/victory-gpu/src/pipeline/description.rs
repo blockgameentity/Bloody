@@ -370,3 +370,21 @@ pub(super) fn depth_stencil(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) ->
     let words = [word(0), word(1), word(2)];
     (words[0] & 0x3f00_0000 == 0).then_some(words)
 }
+
+/// Targets 1..7's `CB_BLENDn_CONTROL` from the same block as [`blend`], at
+/// bytes 212..240 (the title's state blocks repeat target 0's word in every
+/// slot, measured over 1,131 blocks, so this differs from [`blend`] only
+/// where a title blends its extra targets on its own).
+pub(super) fn blend_rest(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> std::sync::Arc<[u32]> {
+    const AT: usize = 212;
+    let Some(block) = blocks.iter().find(|b| {
+        b.len >= AT + 28 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
+    }) else {
+        return std::sync::Arc::default();
+    };
+    let mut bytes = [0u8; 28];
+    if !read(block.at + AT, &mut bytes) {
+        return std::sync::Arc::default();
+    }
+    bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
+}

@@ -16,7 +16,7 @@ use super::draw_state::{self, State};
 use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
-/// blend enable, blend equation, then the eight of depth and stencil.
+/// blend enable, blend equation, the eight of depth and stencil, blend constants.
 pub(crate) type Block = Arc<[DynamicState]>;
 
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
@@ -86,19 +86,19 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
     // for real when the pass opens (`inject`): the block is the list's either way.
     let (_, shaders) = state.bind.as_ref()?;
     let blend = blend_of(state);
-    let mut calls: Vec<DynamicState> = Vec::with_capacity(12);
+    // Targets 1..7: the title's own words where its description named them.
+    let blend_at = |at: usize| match at {
+        0 => blend,
+        _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+    };
+    let mut calls: Vec<DynamicState> = Vec::with_capacity(13);
     calls.push(DynamicState::topology_of(super::topology::of(state.topology.unwrap_or(super::topology::DEFAULT)).vulkan));
     calls.push(vertex_input(state, shaders));
-    // The first target carries the title's blend, and any further target
-    // writes opaquely: a console state block describes one blend.
-    calls.push(DynamicState::ColorBlendEnable { first: 0, enable: (0..colors).map(|at| at == 0 && blend.is_some()).collect() });
+    calls.push(DynamicState::ColorBlendEnable { first: 0, enable: (0..colors).map(|at| blend_at(at).is_some()).collect() });
     calls.push(DynamicState::ColorBlendEquation {
         first: 0,
         equations: (0..colors)
-            .map(|at| match blend {
-                Some(blend) if at == 0 => blend.equation(),
-                _ => BlendEquation::opaque(),
-            })
+            .map(|at| blend_at(at).map_or_else(BlendEquation::opaque, |b| b.equation()))
             .collect(),
     });
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
@@ -106,6 +106,8 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
     // inside the clip volume passes against a far-plane clear.
     let default_op = victory_vulkan::translate::compare(0).unwrap_or_default();
     calls.extend(victory_vulkan::dynamic::depth_stencil_states(own, has_depth && !depth_forced_off(), default_op));
+    // D3D12's blend factor is all ones until the title sets one.
+    calls.push(DynamicState::BlendConstants(state.blend_factor.unwrap_or([1.0; 4])));
     Some(calls.into())
 }
 
@@ -116,14 +118,14 @@ pub(crate) fn block(state: &State) -> Option<Block> {
 }
 
 /// Every call of `block`, as stream commands.
-pub(crate) fn commands(block: &Block) -> SmallVec<[Command; 12]> {
+pub(crate) fn commands(block: &Block) -> SmallVec<[Command; 16]> {
     block.iter().cloned().map(Command::Dynamic).collect()
 }
 
 /// What list `this`'s stream still needs after a change of state: the calls of
 /// its block that differ from what it was last sent, and the block is then
 /// what it was sent.
-pub(crate) fn delta(this: This) -> SmallVec<[Command; 12]> {
+pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
     let draw = draw_state::snapshot(this);
     let Some(now) = block(&draw) else {
         return SmallVec::new();
@@ -155,11 +157,11 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_twelve_calls_in_a_fixed_order() {
+    fn a_block_is_thirteen_calls_in_a_fixed_order() {
         let block = block_in(&with_bind(), 2, true).expect("a bound list");
         let names: Vec<_> = block.iter().map(DynamicState::name).collect();
         assert_eq!(&names[..4], ["set_primitive_topology", "set_vertex_input", "set_color_blend_enable", "set_color_blend_equation"]);
-        assert_eq!(block.len(), 12);
+        assert_eq!(block.len(), 13);
         match &block[2] {
             DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
             other => panic!("{other:?}"),
@@ -173,6 +175,19 @@ mod tests {
         let off = block_in(&state, 1, false).unwrap();
         assert_eq!(off[4], DynamicState::DepthTest(false));
         assert_ne!(on[7], off[7], "the stencil test follows the attachment");
+    }
+
+    #[test]
+    fn blend_constants_default_to_ones_and_extra_targets_blend_on_their_own_words() {
+        let state = State { blend_rest: Arc::from([0xe5010504, 0x80000000]), ..with_bind() };
+        let block = block_in(&state, 3, false).unwrap();
+        assert_eq!(block[12], DynamicState::BlendConstants([1.0; 4]));
+        match &block[2] {
+            DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, true, false]),
+            other => panic!("{other:?}"),
+        }
+        let set = State { blend_factor: Some([0.0, 0.5, 0.0, 1.0]), ..state };
+        assert_eq!(block_in(&set, 3, false).unwrap()[12], DynamicState::BlendConstants([0.0, 0.5, 0.0, 1.0]));
     }
 
     #[test]

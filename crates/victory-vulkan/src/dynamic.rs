@@ -222,7 +222,7 @@ impl DynamicState {
 
 /// The dynamic states every graphics pipeline declares: what the recorder
 /// sets before a draw (`docs/vulkan-dynamic-state.md`, step 3).
-pub const PIPELINE_STATES: [vk::DynamicState; 14] = [
+pub const PIPELINE_STATES: [vk::DynamicState; 15] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
@@ -237,6 +237,7 @@ pub const PIPELINE_STATES: [vk::DynamicState; 14] = [
     vk::DynamicState::STENCIL_COMPARE_MASK,
     vk::DynamicState::STENCIL_WRITE_MASK,
     vk::DynamicState::STENCIL_REFERENCE,
+    vk::DynamicState::BLEND_CONSTANTS,
 ];
 
 /// What a device lacks of the state [`PIPELINE_STATES`] needs, by name.

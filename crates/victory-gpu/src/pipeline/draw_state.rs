@@ -50,6 +50,12 @@ pub(crate) struct State {
     /// Which of `elements` are integer-typed, a bit each: the part of the input
     /// layout a vertex shader module can depend on (`vertex_layout::integer_inputs`).
     pub(crate) int_inputs: u32,
+    /// `OMSetBlendFactor`: the constant colour blend factors read. D3D12's
+    /// default, before the title sets one, is all ones.
+    pub(crate) blend_factor: Option<[f32; 4]>,
+    /// Targets 1..7's `CB_BLENDn_CONTROL`, when the bound pipeline's description
+    /// named them (`description::blends`); target 0 is [`Self::blend`].
+    pub(crate) blend_rest: Arc<[u32]>,
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,

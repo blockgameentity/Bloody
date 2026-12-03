@@ -528,6 +528,8 @@ struct Pipeline {
     /// Target 0's `CB_BLEND0_CONTROL`, from a console description's state
     /// block (`description::blend`); `None` where nothing described it.
     blend: Option<u32>,
+    /// Targets 1..7's blend controls from the same block, when it named them.
+    blend_rest: Arc<[u32]>,
     /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK` from the
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
@@ -595,6 +597,14 @@ pub(crate) fn bound(this: This) {
             return None;
         }
         pipeline(this).blend
+    }
+
+    /// Targets 1..7's blend controls this pipeline was described with.
+    pub(crate) fn blend_rest_of(this: This) -> Arc<[u32]> {
+        if this.is_null() {
+            return Arc::default();
+        }
+        pipeline(this).blend_rest.clone()
     }
 
     /// The depth and stencil words this pipeline was described with, if any.
@@ -767,6 +777,7 @@ fn hand_out(
         Vec::new(),
         None,
         None,
+        Arc::default(),
         #[cfg(windows)]
         graphics,
         iid,
@@ -779,6 +790,7 @@ fn hand_out_with_elements(
     input_elements: Vec<(u32, u32, u32)>,
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
+    blend_rest: Arc<[u32]>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
@@ -812,6 +824,7 @@ fn hand_out_with_elements(
         bound: std::sync::atomic::AtomicBool::new(false),
         input_elements: input_elements.into(),
         blend,
+        blend_rest,
         depth,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -937,7 +950,7 @@ pub(crate) extern "win64" fn create_described(
                     }
                     let blend = description::blend(&blocks, read);
                     let depth = description::depth_stencil(&blocks, read);
-                    return hand_out_with_elements(shaders, Vec::new(), blend, depth, iid, out);
+                    return hand_out_with_elements(shaders, Vec::new(), blend, depth, description::blend_rest(&blocks, read), iid, out);
                 }
             }
             if calls <= 4 || calls.is_power_of_two() {
@@ -1133,6 +1146,7 @@ pub(crate) extern "win64" fn create_stream(
         input_elements,
         stream_blend,
         stream_depth,
+        Arc::default(),
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,
