@@ -1,0 +1,148 @@
+//! A D3D12 pipeline stream's blend and depth-stencil subobjects, as the
+//! register words a console description carries (`CB_BLEND0_CONTROL`,
+//! `DB_DEPTH_CONTROL` / `DB_STENCIL_CONTROL` / `DB_STENCILREFMASK`), so one
+//! decoder (`victory_vulkan::translate::gfx10_blend`,
+//! `victory_vulkan::depth_stencil`) serves both kinds of pipeline.
+//!
+//! On Linux a stream's state was never read: its pipelines drew opaque with a
+//! fixed depth test. The legal screen's vignette overlay (pixel
+//! `c68fe7ddd58938cd`, 5 draws, `blend=-` in the frame dump) is such a
+//! pipeline, and drawn opaque it replaced the background under it with its
+//! own nearly transparent black.
+
+/// `D3D12_BLEND` as the hardware's blend factor.
+fn factor(d3d: u32) -> Option<u32> {
+    Some(match d3d {
+        1..=11 => d3d - 1,
+        14 => 13, // BLEND_FACTOR: constant colour
+        15 => 14,
+        16..=19 => d3d - 1, // SRC1_COLOR .. INV_SRC1_ALPHA
+        _ => return None,
+    })
+}
+
+/// `D3D12_BLEND_OP` as the hardware's combine function.
+fn combine(d3d: u32) -> Option<u32> {
+    Some(match d3d {
+        1 => 0, // ADD
+        2 => 1, // SUBTRACT
+        3 => 4, // REV_SUBTRACT
+        4 => 2, // MIN
+        5 => 3, // MAX
+        _ => return None,
+    })
+}
+
+/// Target 0 of a `D3D12_BLEND_DESC` at `data` as `CB_BLEND0_CONTROL`:
+/// `0x8000_0000` (off) when blending is off, `None` for a factor or
+/// operation with no hardware equal.
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_BLEND_DESC` (2 + 8 x 10 words).
+pub(super) unsafe fn blend(data: *const u8) -> Option<u32> {
+    // SAFETY: the caller vouches for the description; target 0 is words 2..12.
+    let rt: [u32; 10] = unsafe { data.add(8).cast::<[u32; 10]>().read_unaligned() };
+    if rt[0] == 0 {
+        return Some(0x8000_0000);
+    }
+    let [_, _, src, dst, op, src_a, dst_a, op_a, _, _] = rt;
+    Some(
+        0x8000_0000 // DISABLE_ROP3
+            | 1 << 30 // ENABLE
+            | 1 << 29 // SEPARATE_ALPHA_BLEND
+            | factor(src)?
+            | combine(op)? << 5
+            | factor(dst)? << 8
+            | factor(src_a)? << 16
+            | combine(op_a)? << 21
+            | factor(dst_a)? << 24,
+    )
+}
+
+/// `D3D12_STENCIL_OP` as the hardware's stencil op.
+fn stencil_op(d3d: u32) -> u32 {
+    match d3d {
+        2 => 1, // ZERO
+        3 => 3, // REPLACE (the test value)
+        4 => 5, // INCR_SAT
+        5 => 6, // DECR_SAT
+        6 => 7, // INVERT
+        7 => 8, // INCR (wraps)
+        8 => 9, // DECR (wraps)
+        _ => 0, // KEEP
+    }
+}
+
+/// A `D3D12_DEPTH_STENCIL_DESC` (`with_bounds`: the `..DESC1` of subobject 21,
+/// one more word) at `data` as `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL,
+/// DB_STENCILREFMASK]`.
+///
+/// # Safety
+///
+/// `data` must point at a whole description of that kind.
+pub(super) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+    // SAFETY: the caller vouches for the description: DepthEnable,
+    // DepthWriteMask, DepthFunc, StencilEnable, read and write masks (bytes),
+    // then two faces of four words each.
+    let w: [u32; 4] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
+    let masks: [u8; 2] = unsafe { data.add(16).cast::<[u8; 2]>().read_unaligned() };
+    let faces: [u32; 8] = unsafe { data.add(20).cast::<[u32; 8]>().read_unaligned() };
+    let func = |d3d: u32| d3d.saturating_sub(1).min(7);
+    let [depth_on, write, depth_func, stencil_on] = w;
+    let (front, back) = (&faces[..4], &faces[4..]);
+    let control = u32::from(stencil_on != 0)
+        | u32::from(depth_on != 0) << 1
+        | u32::from(write != 0) << 2
+        | func(depth_func) << 4
+        | 1 << 7 // BACKFACE_ENABLE: the back face has its own function
+        | func(front[3]) << 8
+        | func(back[3]) << 20;
+    let ops = |f: &[u32]| stencil_op(f[0]) | stencil_op(f[2]) << 4 | stencil_op(f[1]) << 8;
+    let stencil = ops(front) | ops(back) << 12;
+    let refmask = u32::from(masks[0]) << 8 | u32::from(masks[1]) << 16 | 1 << 24;
+    [control, stencil, refmask]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Straight alpha blending is the console's `0xe5010504` word.
+    #[test]
+    fn alpha_blending_is_scaleforms_word() {
+        let mut desc = [0u32; 82];
+        desc[2..12].copy_from_slice(&[1, 0, 5, 6, 1, 2, 6, 1, 0, 0xf]);
+        // SAFETY: a whole description.
+        let word = unsafe { blend(desc.as_ptr().cast()) };
+        assert_eq!(word, Some(0xe501_0504));
+        desc[2] = 0;
+        assert_eq!(unsafe { blend(desc.as_ptr().cast()) }, Some(0x8000_0000));
+    }
+
+    /// Depth off, stencil off, everything ALWAYS is the UI's `0x007007f0`;
+    /// a stencil EQUAL increment is the mask writer's.
+    #[test]
+    fn depth_stencil_words() {
+        let mut bytes = [0u8; 52];
+        let put = |b: &mut [u8; 52], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut bytes, 8, 8); // DepthFunc ALWAYS
+        for face in [20, 36] {
+            put(&mut bytes, face, 1);
+            put(&mut bytes, face + 4, 1);
+            put(&mut bytes, face + 8, 1);
+            put(&mut bytes, face + 12, 8);
+        }
+        // SAFETY: a whole description.
+        assert_eq!(unsafe { depth_stencil(bytes.as_ptr()) }[0], 0x0070_07f0);
+        put(&mut bytes, 12, 1); // StencilEnable
+        bytes[16] = 0xff;
+        bytes[17] = 0xff;
+        for face in [20, 36] {
+            put(&mut bytes, face + 8, 7); // pass: INCR
+            put(&mut bytes, face + 12, 3); // EQUAL
+        }
+        let [d, s, m] = unsafe { depth_stencil(bytes.as_ptr()) };
+        assert_eq!((d, s, m), (0x0020_02f1, 0x0008_0080, 0x01ff_ff00));
+    }
+}

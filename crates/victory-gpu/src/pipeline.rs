@@ -996,6 +996,7 @@ pub(crate) extern "win64" fn create_stream(
     }
     let mut shaders = Vec::new();
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
+    let (mut stream_blend, mut stream_depth) = (None, None);
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
@@ -1090,13 +1091,24 @@ pub(crate) extern "win64" fn create_stream(
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
+        // The blend and depth-stencil state, as the console description's
+        // register words (`stream_state`): payload at +4, as `host::read`.
+        if at + size <= desc.size {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            let data = unsafe { desc.stream.add(at + 4) };
+            match kind {
+                8 => stream_blend = unsafe { stream_state::blend(data) },
+                11 | 21 => stream_depth = Some(unsafe { stream_state::depth_stencil(data) }),
+                _ => {}
+            }
+        }
         at += size;
     }
     hand_out_with_elements(
         shaders,
         input_elements,
-        None,
-        None,
+        stream_blend,
+        stream_depth,
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,
@@ -1122,6 +1134,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 pub(crate) mod description;
+mod stream_state;
 
 #[cfg(windows)]
 pub(crate) mod host;
