@@ -44,7 +44,15 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 
 /// One pipeline's slot: the map is locked to find or add it and not while it
 /// is built, so a compile blocks only the lookups of that same pipeline.
-type Made = Arc<OnceLock<Option<Arc<Pipeline>>>>;
+type Made = Arc<Slot>;
+
+/// A pipeline's place in [`MADE`]: what it came to, and whether a worker has
+/// been started for it (`super::async_make`).
+#[derive(Default)]
+struct Slot {
+    cell: OnceLock<Option<Arc<Pipeline>>>,
+    started: std::sync::atomic::AtomicBool,
+}
 
 /// The layout every emitted module is written against.
 static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
@@ -75,6 +83,14 @@ static MADE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `(total, longest)` milliseconds of pipeline creation.
 pub(crate) fn made_ms() -> (u64, u64) {
     (MADE_US[0].load(Ordering::Relaxed) / 1000, MADE_US[1].load(Ordering::Relaxed) / 1000)
+}
+
+/// Binds answered "not yet" because a worker was still making the pipeline.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// How many binds waited for a worker's pipeline (`VICTORY_ASYNC_PIPELINES=1`).
+pub(crate) fn pending() -> u64 {
+    PENDING.load(Ordering::Relaxed)
 }
 
 /// How many binds arrived before a pass existed, so a report can say the
@@ -205,8 +221,28 @@ pub(crate) fn bind_for(
     );
     super::counters::lookup();
     let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    if super::async_make::enabled() {
+        return match slot.cell.get() {
+            Some(made) => made.as_ref().map(|pipeline| pipeline.bind_command()),
+            None => {
+                // The first bind starts the compile; every bind until it is
+                // done is a bind of no pipeline, and its draws wait a frame.
+                PENDING.fetch_add(1, Ordering::Relaxed);
+                if !slot.started.swap(true, Ordering::AcqRel) {
+                    super::counters::miss(draw, shaders, color, depth, topology);
+                    let (shaders, color) = (shaders.to_vec(), color.to_vec());
+                    super::async_make::submit(Box::new(move || {
+                        let made = make(&shaders, &color, depth, topology);
+                        let _ = slot.cell.set(made);
+                        super::counters::publish();
+                    }));
+                }
+                None
+            }
+        };
+    }
     // The slot is initialised once per key: that is the miss.
-    slot.get_or_init(|| {
+    slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let made = make(shaders, color, depth, topology);
         super::counters::publish();
