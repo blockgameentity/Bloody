@@ -659,6 +659,24 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    chain. Files: `presenter.rs`, `swapchain/*`, `device/create.rs`. Proof: resize
    stress (`--repeat` with window resize) shows no stall >N ms; `--diff`
    identical; 0 VUIDs.
+   **[measured]** *Done:* `VK_EXT_swapchain_maintenance1` is enabled with its
+   instance half (`VK_EXT_surface_maintenance1` + `get_surface_capabilities2`;
+   `device extras: ... swapchain_maintenance1=yes` in the log) and
+   `robustImageAccess2` is in the robustness chain (`robust_image_access2=yes`),
+   both in the step-2 commit (`device/extras.rs`): 0 new VUIDs
+   (3 pre-existing both ways), pictures within the run-to-run spread.
+   *Dropped:* the present-fence code (per-image `SwapchainPresentFenceInfoEXT`,
+   waiting for a retired swapchain's presents instead of an idle device) was
+   written and reverted, because it cannot be proven here: **the swapchain
+   cannot be created without a window on this driver**. A headless test
+   (`VK_EXT_headless_surface`, instance extension accepted by the loader)
+   fails in `vkGetPhysicalDeviceSurfaceFormatsKHR` with `Extension specified
+   does not exist`: the NVIDIA ICD has no headless surface, and every soak is
+   headless (no swapchain at all), so only an interactive Wayland/X11 run
+   exercises `Presenter`. Shipping an unmeasured change to the present path
+   was judged worse than leaving it. The resize stall, present-mode switching
+   without a recreate, and step 7's `present_id2`/`present_wait2` all need
+   that same interactive run.
 
 5. **Widen set 1; fix the slot rings.** `SAMPLED_COUNT` to 65,536 (the limit is
    1,048,576), allocate by a free-list keyed on the submission's timeline value
