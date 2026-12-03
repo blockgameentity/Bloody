@@ -724,6 +724,12 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    becomes a real switch). Proof: `frames.durations_ms` p50/p99 and the present
    timeline vs the `mailbox` baseline; `frames_presented` falls *by design*:
    record the cap as the new baseline.
+   **[not done]** Blocked by the same fact as step 4: every soak is headless
+   and presents no swapchain (and `VK_EXT_headless_surface` does not work on
+   this ICD), so `present_id2`/`present_wait2`, the waitable object and
+   `fifo_latest_ready` have nothing to be measured on; frame time and latency
+   need an interactive window run (state it out loud per AGENTS.md). Nothing
+   was written, rather than shipping an unmeasured change to the present path.
 
 8. **Root block as a BDA push constant** (3.2). Emitter reads the block through a
    push-constant pointer; `Layout` loses set 0 and gets one 8-byte range; the

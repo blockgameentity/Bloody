@@ -10,7 +10,7 @@ use std::ffi::CStr;
 use ash::vk;
 
 use super::dynamic_state;
-use super::extras::{self, Extras};
+use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
 use super::queue;
 
@@ -161,13 +161,8 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     {
         wanted.push(surface);
     }
-    // The swapchain-maintenance pair and the binding report's debug utils
-    // (`device/extras.rs`), each only when the loader lists them.
-    let listed = crate::instance::instance_extensions().unwrap_or_default();
-    for name in extras::instance_extensions(&listed) {
-        if !wanted.contains(&name) {
-            wanted.push(name);
-        }
+    for name in extras::instance_extensions().into_iter().filter(|n| !wanted.contains(n)).collect::<Vec<_>>() {
+        wanted.push(name); // the swapchain maintenance pair (`device/extras.rs`)
     }
     // Vulkan wants the extension names as a slice of raw pointers.
     let extensions: Vec<*const std::os::raw::c_char> =
@@ -404,11 +399,7 @@ fn open(
     // the adapter reports its extension and its feature bit.
     let dynamic_offered = dynamic_state::query(instance, chosen.physical, &available);
     enabled.extend(dynamic_offered.extensions());
-    let listed = crate::instance::instance_extensions().unwrap_or_default();
-    let instance_enabled = extras::instance_extensions(&listed);
-    let mut extras_offered = extras::query(instance, chosen.physical, &available, &instance_enabled);
-    extras_offered.robust_image_access2 = extras::robust_image_access2(instance, chosen.physical)
-        && enabled.contains(&ROBUSTNESS_2_NAME);
+    let extras_offered = extras::plan(instance, chosen.physical, &available, enabled.contains(&ROBUSTNESS_2_NAME));
     enabled.extend(extras_offered.extensions());
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
@@ -586,8 +577,7 @@ fn open(
         pipeline_robustness: offered.pipeline_robustness,
         ..Extensions::default()
     }
-    .with_dynamic(&dynamic_offered)
-    .with_extras(Extras { robust_image_access2: extras_offered.robust_image_access2 && want_robust, ..extras_offered });
+    .with_dynamic(&dynamic_offered).with_extras(extras_offered);
     if !extensions.swapchain {
         // A device that cannot present is not one this backend can use; say
         // it here rather than panicking inside the first swapchain call.

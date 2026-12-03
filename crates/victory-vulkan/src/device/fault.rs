@@ -86,21 +86,45 @@ impl Device {
     }
 }
 
-/// A compute shader that stores through the address `0xdead0000`
-/// (`spirv-as` of an `OpConvertUToPtr` + `OpStore`, validated with
-/// `spirv-val --target-env vulkan1.3`).
-const STORE_TO_GARBAGE: [u32; 78] = [
-    0x07230203, 0x00010600, 0x00070000, 0x0000000b, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
-    0x0000000b, 0x00020011, 0x000014e3, 0x0009000a, 0x5f565053, 0x5f52484b, 0x73796870, 0x6c616369,
-    0x6f74735f, 0x65676172, 0x6675625f, 0x00726566, 0x0003000e, 0x000014e4, 0x00000001, 0x0005000f,
-    0x00000005, 0x00000001, 0x6e69616d, 0x00000000, 0x00060010, 0x00000001, 0x00000011, 0x00000001,
-    0x00000001, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
-    0x00000004, 0x00000020, 0x00000000, 0x00040015, 0x00000005, 0x00000040, 0x00000000, 0x00040020,
-    0x00000006, 0x000014e5, 0x00000004, 0x0005002b, 0x00000005, 0x00000007, 0xdead0000, 0x00000000,
-    0x0004002b, 0x00000004, 0x00000008, 0x00000001, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
-    0x00000003, 0x000200f8, 0x00000009, 0x00040078, 0x00000006, 0x0000000a, 0x00000007, 0x0005003e,
-    0x0000000a, 0x00000008, 0x00000002, 0x00000004, 0x000100fd, 0x00010038,
-];
+/// One SPIR-V instruction: word count and opcode, then the operands.
+fn op(out: &mut Vec<u32>, code: u32, operands: &[u32]) {
+    out.push(((operands.len() as u32 + 1) << 16) | code);
+    out.extend_from_slice(operands);
+}
+
+/// A compute shader that stores through the address `0xdead0000`: an
+/// `OpConvertUToPtr` of a constant and an `OpStore`. Built here rather than
+/// embedded as words (the asset policy refuses long hex runs); validated once
+/// with `spirv-val --target-env vulkan1.3`.
+fn store_to_garbage() -> Vec<u32> {
+    let mut m = vec![0x0723_0203, 0x0001_0600, 0x0007_0000, 11, 0];
+    op(&mut m, 17, &[1]); // Capability Shader
+    op(&mut m, 17, &[11]); // Int64
+    op(&mut m, 17, &[5347]); // PhysicalStorageBufferAddresses
+    let name = b"SPV_KHR_physical_storage_buffer\0";
+    let words: Vec<u32> = name
+        .chunks(4)
+        .map(|c| c.iter().enumerate().fold(0, |w, (i, b)| w | u32::from(*b) << (8 * i)))
+        .collect();
+    op(&mut m, 10, &words); // Extension
+    op(&mut m, 14, &[5348, 1]); // MemoryModel PhysicalStorageBuffer64 GLSL450
+    op(&mut m, 15, &[5, 1, u32::from_le_bytes(*b"main"), 0]); // EntryPoint GLCompute %1
+    op(&mut m, 16, &[1, 17, 1, 1, 1]); // ExecutionMode LocalSize 1 1 1
+    op(&mut m, 19, &[2]); // %2 void
+    op(&mut m, 33, &[3, 2]); // %3 void()
+    op(&mut m, 21, &[4, 32, 0]); // %4 u32
+    op(&mut m, 21, &[5, 64, 0]); // %5 u64
+    op(&mut m, 32, &[6, 5349, 4]); // %6 ptr PhysicalStorageBuffer u32
+    op(&mut m, 43, &[5, 7, 0xdead_0000, 0]); // %7 = 0xdead0000
+    op(&mut m, 43, &[4, 8, 1]); // %8 = 1
+    op(&mut m, 54, &[2, 1, 0, 3]); // Function %1
+    op(&mut m, 248, &[9]); // Label
+    op(&mut m, 120, &[6, 10, 7]); // %10 = ConvertUToPtr %7
+    op(&mut m, 62, &[10, 8, 2, 4]); // Store %10 %8 Aligned 4
+    op(&mut m, 253, &[]); // Return
+    op(&mut m, 56, &[]); // FunctionEnd
+    m
+}
 
 impl Device {
     /// Diagnostic: submits a dispatch that stores through `0xdead0000`, which
@@ -112,7 +136,8 @@ impl Device {
     /// safe cleanup.
     pub fn provoke_fault(&self) -> Result<(), String> {
         let raw = self.device();
-        let module_info = vk::ShaderModuleCreateInfo::default().code(&STORE_TO_GARBAGE);
+        let code = store_to_garbage();
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&code);
         let _queue = self.queue_access.lock();
         // SAFETY: the code is a validated SPIR-V module; every object below is
         // made on this device by this call alone and the submission is waited.

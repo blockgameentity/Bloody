@@ -52,7 +52,7 @@ impl Extras {
 
 /// The instance extensions `VK_EXT_swapchain_maintenance1` depends on and the
 /// binding report's debug messenger needs, when the loader lists them.
-pub(super) fn instance_extensions(available: &[String]) -> Vec<&'static CStr> {
+fn instance_extensions_in(available: &[String]) -> Vec<&'static CStr> {
     let has = |name: &CStr| available.iter().any(|a| name.to_string_lossy() == *a);
     let mut out = Vec::new();
     if has(vk::EXT_SURFACE_MAINTENANCE1_NAME) && has(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME) {
@@ -63,6 +63,24 @@ pub(super) fn instance_extensions(available: &[String]) -> Vec<&'static CStr> {
         out.push(vk::EXT_DEBUG_UTILS_NAME);
     }
     out
+}
+
+/// The instance extensions to enable, from what the loader lists.
+pub(super) fn instance_extensions() -> Vec<&'static CStr> {
+    instance_extensions_in(&crate::instance::instance_extensions().unwrap_or_default())
+}
+
+/// What the adapter offers of this group, with `robustImageAccess2` decided
+/// (it also needs `VK_EXT_robustness2` enabled: `robustness2`).
+pub(super) fn plan(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    available: &[String],
+    robustness2: bool,
+) -> Extras {
+    let mut offered = query(instance, physical, available, &instance_extensions());
+    offered.robust_image_access2 = robustness2 && robust_image_access2(instance, physical);
+    offered
 }
 
 /// `VICTORY_ADDRESS_BINDING_REPORT=1`.
