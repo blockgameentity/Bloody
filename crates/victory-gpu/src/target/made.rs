@@ -149,9 +149,9 @@ pub(crate) fn retire(key: usize) {
 /// into its glyph cache).
 static MAPPED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
-/// What a mapped texture's image was made from: `(start, bytes, frame last
+/// What a mapped texture's image was made from: `(start, bytes, when last
 /// compared)`.
-static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, u64)>>> = Mutex::new(None);
+static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> = Mutex::new(None);
 
 /// Notes that the title mapped the texture `key`.
 pub(crate) fn note_mapped(key: usize) {
@@ -169,11 +169,32 @@ fn keep_shadow(key: usize, start: u64, len: u64) {
     SHADOWS
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(key, (start, bytes, crate::frame::current()));
+        .insert(key, (start, bytes, std::time::Instant::now()));
+}
+
+/// The first and last byte at which `now` and `then` differ, or `None` if
+/// they are equal. Compared a block at a time with `memcmp`: the per-frame
+/// check of a 2048x2048 glyph cache is nearly always "unchanged", and a byte
+/// by byte `zip` over its 4 MiB took over half of a run's CPU.
+fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
+    const BLOCK: usize = 4096;
+    let len = now.len().min(then.len());
+    let (now, then) = (&now[..len], &then[..len]);
+    if now == then {
+        return None;
+    }
+    let first_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).position(|(a, b)| a != b)?;
+    let last_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).rposition(|(a, b)| a != b)?;
+    let within = |block: usize| (block * BLOCK, ((block + 1) * BLOCK).min(len));
+    let (lo, hi) = within(first_block);
+    let first = lo + now[lo..hi].iter().zip(&then[lo..hi]).position(|(a, b)| a != b)?;
+    let (lo, hi) = within(last_block);
+    let last = lo + now[lo..hi].iter().zip(&then[lo..hi]).rposition(|(a, b)| a != b)?;
+    Some((first, last))
 }
 
 /// Brings the image of a mapped texture up to date with what the CPU wrote
-/// into its memory since: compared at most once a frame (a `memcmp` of the
+/// into its memory since: compared at most every 4 ms (a `memcmp` of the
 /// texture, 0.2 ms for a 2048x2048 glyph cache), and the band of rows that
 /// differ is copied into the image where it is (`vkCopyMemoryToImage`). A
 /// texture never mapped returns at once.
@@ -202,19 +223,22 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         let Some((start, bytes, checked)) = shadows.as_mut().and_then(|s| s.get_mut(&key)) else {
             return;
         };
-        let frame = crate::frame::current();
-        if *checked == frame {
+        // At most once per `CHECK_EVERY`: an uncapped run presents ~600
+        // frames a second and the compare reads the whole texture, so one
+        // per frame was a quarter of the run's CPU. A title at 60 Hz still
+        // gets one per frame.
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(4);
+        if checked.elapsed() < CHECK_EVERY {
             return;
         }
-        *checked = frame;
+        *checked = std::time::Instant::now();
         // SAFETY: the memory of a resource a descriptor names this frame,
         // which the title keeps alive while it is in use; the length is the
         // one it was uploaded with.
         let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
-        let Some(first) = now.iter().zip(bytes.iter()).position(|(a, b)| a != b) else {
+        let Some((first, last)) = changed_span(now, bytes) else {
             return;
         };
-        let last = now.iter().zip(bytes.iter()).rposition(|(a, b)| a != b).unwrap_or(first);
         // What is copied is what the shadow then says was: the CPU may go
         // on writing the memory meanwhile.
         (now.to_vec(), first, last)
@@ -273,6 +297,22 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The span of changed bytes is exact across block edges, and an equal
+    /// pair has none.
+    #[test]
+    fn the_changed_span_is_the_first_and_last_differing_byte() {
+        let then = vec![7u8; 10_000];
+        assert_eq!(changed_span(&then, &then), None);
+        let mut now = then.clone();
+        now[5000] = 1;
+        assert_eq!(changed_span(&now, &then), Some((5000, 5000)));
+        now[4095] = 1;
+        now[9999] = 1;
+        assert_eq!(changed_span(&now, &then), Some((4095, 9999)));
+        now[0] = 1;
+        assert_eq!(changed_span(&now, &then), Some((0, 9999)));
+    }
 
     /// A change to memory an image was made from marks it once; a change
     /// beside it does not; a retired key is forgotten.
