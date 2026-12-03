@@ -103,7 +103,7 @@ pub(super) fn miss(
 fn json(s: &Seen) -> String {
     let (made, refused) = super::vulkan::counts();
     let lookups = LOOKUPS.load(Ordering::Relaxed);
-    let fields: [(&str, u64); 21] = [
+    let fields: [(&str, u64); 24] = [
         ("lookups", lookups),
         ("hits", lookups.saturating_sub(s.keys)),
         ("keys", s.keys),
@@ -125,6 +125,9 @@ fn json(s: &Seen) -> String {
         ("element_layouts", s.elements.len() as u64),
         ("keys_if_state_dynamic", s.dynamic.len() as u64),
         ("keys_if_state_and_depth_dynamic", s.dynamic_no_depth.len() as u64),
+        ("pipeline_ms_total", super::vulkan::made_ms().0),
+        ("pipeline_ms_max", super::vulkan::made_ms().1),
+        ("cache_saves", super::vk_cache::saves()),
     ];
     let body: Vec<String> = fields
         .iter()

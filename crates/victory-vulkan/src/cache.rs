@@ -192,7 +192,7 @@ impl Cache {
         // has only handles, and a cache file has to match the adapter that
         // will read it back.
         let fingerprint = self.fingerprint;
-        let temporary = path.with_extension("cache.new");
+        let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
         {
             let file = fs::File::create(&temporary)
                 .map_err(|e| format!("creating {temporary:?}: {e}"))?;

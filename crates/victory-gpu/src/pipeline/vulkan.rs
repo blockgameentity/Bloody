@@ -68,6 +68,15 @@ static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// pipelines either. A report distinguishes the two.
 static WITHOUT_FORMATS: AtomicU64 = AtomicU64::new(0);
 
+/// Microseconds spent making pipelines, in all and the longest one: what a
+/// report says a cold driver cache costs.
+static MADE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `(total, longest)` milliseconds of pipeline creation.
+pub(crate) fn made_ms() -> (u64, u64) {
+    (MADE_US[0].load(Ordering::Relaxed) / 1000, MADE_US[1].load(Ordering::Relaxed) / 1000)
+}
+
 /// How many binds arrived before a pass existed, so a report can say the
 /// difference between "refused" and "not yet".
 pub(crate) fn waiting() -> u64 {
@@ -455,9 +464,13 @@ fn make(
             topology: victory_vulkan::translate::topology(shape.vulkan).ok(),
             ..Default::default()
         },
-        Default::default(),
+        super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
     ) {
         Ok(pipeline) => {
+            let us = began.elapsed().as_micros() as u64;
+            MADE_US[0].fetch_add(us, Ordering::Relaxed);
+            MADE_US[1].fetch_max(us, Ordering::Relaxed);
+            super::vk_cache::save_soon();
             crate::frame_dump::register_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 topology,
