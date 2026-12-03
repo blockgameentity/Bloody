@@ -59,6 +59,9 @@ pub struct Cache {
     from_disk: bool,
     /// Bytes the cache held when it was opened, for a report.
     loaded: usize,
+    /// The driver's byte count at the last write (or at open): a cache only
+    /// grows, so the same length means nothing new and `save` writes nothing.
+    saved_len: std::sync::atomic::AtomicUsize,
 }
 
 /// What identifies the program that wrote a cache file.
@@ -103,6 +106,7 @@ impl Cache {
             path: None,
             from_disk: false,
             loaded: 0,
+            saved_len: 0.into(),
         })
     }
 
@@ -137,6 +141,7 @@ impl Cache {
         if let Err(e) = fs::create_dir_all(directory) {
             tracing::warn!(?directory, %e, "the pipeline cache directory could not be made");
         }
+        remove_orphans(directory);
         Ok(Cache {
             device: device.device().clone(),
             cache,
@@ -144,6 +149,7 @@ impl Cache {
             path: Some(path),
             from_disk: loaded > 0,
             loaded,
+            saved_len: loaded.into(),
         })
     }
 
@@ -185,7 +191,7 @@ impl Cache {
             return Ok(false);
         };
         let data = self.data()?;
-        if data.is_empty() {
+        if data.is_empty() || data.len() == self.saved_len.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(false);
         }
         // The same fingerprint `open` checked, not a fresh one: `save`
@@ -193,7 +199,7 @@ impl Cache {
         // will read it back.
         let fingerprint = self.fingerprint;
         let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
-        {
+        let written = (|| {
             let file = fs::File::create(&temporary)
                 .map_err(|e| format!("creating {temporary:?}: {e}"))?;
             let mut file = std::io::BufWriter::new(file);
@@ -206,9 +212,17 @@ impl Cache {
             // The rename below is what makes the write atomic; the flush is
             // what makes the bytes reach the file before it happens.
             file.flush()
-                .map_err(|e| format!("flushing {temporary:?}: {e}"))?;
+                .map_err(|e| format!("flushing {temporary:?}: {e}"))
+        })();
+        let renamed = written.and_then(|()| {
+            fs::rename(&temporary, path).map_err(|e| format!("renaming into {path:?}: {e}"))
+        });
+        if let Err(e) = renamed {
+            // A temporary left behind is a whole cache's worth of disk.
+            let _ = fs::remove_file(&temporary);
+            return Err(e);
         }
-        fs::rename(&temporary, path).map_err(|e| format!("renaming into {path:?}: {e}"))?;
+        self.saved_len.store(data.len(), std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(?path, bytes = data.len(), "pipeline cache written");
         Ok(true)
     }
@@ -224,6 +238,29 @@ impl Drop for Cache {
         // SAFETY: this object created the cache on this device and holds the
         // clone that keeps the device alive until after this call.
         unsafe { self.device.destroy_pipeline_cache(self.cache, None) };
+    }
+}
+
+/// Deletes `pipeline.cache.<pid>.new` files whose writer is gone: a run killed
+/// mid-write leaves one, and each is as big as the cache (measured: two of
+/// 810-830 MB beside the 845 MB cache). Linux only: `/proc` is how a dead pid
+/// is told from a live one.
+fn remove_orphans(directory: &Path) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let pid = name.strip_prefix("pipeline.cache.").and_then(|r| r.strip_suffix(".new"));
+        if let Some(pid) = pid.and_then(|p| p.parse::<u32>().ok())
+            && !Path::new(&format!("/proc/{pid}")).exists()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

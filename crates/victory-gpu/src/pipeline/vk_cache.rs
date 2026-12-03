@@ -25,7 +25,8 @@ use victory_vulkan::device::Device;
 static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 
 /// When it was last written, and how many times.
-static LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+/// (Started, and how long that write took.)
+static LAST_SAVE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 static SAVES: AtomicU64 = AtomicU64::new(0);
 
 /// Where the file lives: `VICTORY_PIPELINE_CACHE_DIR`, else `<cache>/vulkan-pipelines`
@@ -85,7 +86,11 @@ pub(crate) fn save_soon() {
     };
     {
         let mut last = LAST_SAVE.lock();
-        if let Some(wait) = last.and_then(|at| Duration::from_secs(1).checked_sub(at.elapsed())) {
+        // At least a second apart, and 20 times the last write's duration: the
+        // file is the whole cache (845 MB), so a write per second was 16 GB
+        // in 38 s; this keeps the writer under ~5% of the time.
+        let gap = |cost: Duration| Duration::from_secs(1).max(cost * 20);
+        if let Some(wait) = last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed())) {
             if !SCHEDULED.swap(true, Ordering::AcqRel) {
                 let _ = std::thread::Builder::new().name("pipeline-cache-save".into()).spawn(move || {
                     std::thread::sleep(wait);
@@ -95,9 +100,15 @@ pub(crate) fn save_soon() {
             }
             return;
         }
-        *last = Some(Instant::now());
+        *last = Some((Instant::now(), last.map_or(Duration::ZERO, |(_, cost)| cost)));
     }
-    match cache.save() {
+    let began = Instant::now();
+    let result = cache.save();
+    if matches!(result, Ok(true)) {
+        let mut last = LAST_SAVE.lock();
+        *last = last.map(|(at, _)| (at, began.elapsed()));
+    }
+    match result {
         Ok(true) => {
             SAVES.fetch_add(1, Ordering::Relaxed);
         }
