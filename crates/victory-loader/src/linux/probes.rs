@@ -64,6 +64,13 @@ static PENDING: [PendingSlot; MAX_PENDING] = [const { PendingSlot::empty() }; MA
 /// left 20 of them to read, none with a time or a thread.
 static HITS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Opens the hits file once, for probes and watchpoints alike.
+pub(super) fn ensure_hits_file() {
+    if HITS_FD.load(Ordering::Acquire) < 0 {
+        open_hits_file();
+    }
+}
+
 fn open_hits_file() {
     let Some(log) = std::env::var_os("VICTORY_LOG_FILE") else {
         return;
@@ -83,9 +90,7 @@ pub fn install(base: usize, image_size: usize) {
     let Ok(spec) = std::env::var("VICTORY_BREAK_RVA") else {
         return;
     };
-    if HITS_FD.load(Ordering::Acquire) < 0 {
-        open_hits_file();
-    }
+    ensure_hits_file();
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
     let mut installed = PROBE_COUNT.load(Ordering::Relaxed);
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -183,7 +188,7 @@ pub(crate) fn on_single_step(uc: &mut libc::ucontext_t) -> bool {
     true
 }
 
-fn current_tid() -> u64 {
+pub(super) fn current_tid() -> u64 {
     // SAFETY: `gettid` syscall has no side effects and is async-signal-safe.
     unsafe { libc::syscall(libc::SYS_gettid) as u64 }
 }
@@ -215,9 +220,15 @@ fn take_pending(tid: u64) -> Option<usize> {
     None
 }
 
-struct Buf {
-    data: [u8; 768],
-    len: usize,
+pub(super) struct Buf {
+    pub(super) data: [u8; 768],
+    pub(super) len: usize,
+}
+
+impl Buf {
+    pub(super) const fn new() -> Self {
+        Self { data: [0; 768], len: 0 }
+    }
 }
 
 impl std::fmt::Write for Buf {
@@ -229,7 +240,7 @@ impl std::fmt::Write for Buf {
     }
 }
 
-fn reg_value(g: &[libc::greg_t; 23], idx: u64) -> Option<u64> {
+pub(super) fn reg_value(g:&[libc::greg_t; 23], idx: u64) -> Option<u64> {
     let reg = match idx {
         0 => libc::REG_RAX,
         1 => libc::REG_RCX,
@@ -266,10 +277,7 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
     let r14 = g[libc::REG_R14 as usize] as u64;
     let r15 = g[libc::REG_R15 as usize] as u64;
 
-    let mut line = Buf {
-        data: [0; 768],
-        len: 0,
-    };
+    let mut line = Buf::new();
     let _ = write!(
         line,
         "VIctory: probe +{rva:#x} #{hit_num} rCX={rcx:#x} rDX={rdx:#x} r8={r8:#x} r9={r9:#x} rAX={rax:#x} rSI={rsi:#x} rDI={rdi:#x} r12={r12:#x} r13={r13:#x} r14={r14:#x} r15={r15:#x}"
@@ -286,6 +294,12 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
         }
     }
     let _ = writeln!(line);
+    emit(&line);
+}
+
+/// Writes a finished `VIctory: ...` line to stderr and, with the wall-clock
+/// time and thread in front, to the hits file. Async-signal-safe.
+pub(super) fn emit(line: &Buf) {
     // SAFETY: async-signal-safe write to stderr.
     unsafe { libc::write(2, line.data.as_ptr().cast(), line.len) };
     let fd = HITS_FD.load(Ordering::Acquire);
@@ -296,7 +310,7 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
         let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: writes the timespec on our stack.
         unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
-        let mut head = Buf { data: [0; 768], len: 0 };
+        let mut head = Buf::new();
         let secs_of_day = now.tv_sec.rem_euclid(86_400);
         let _ = write!(
             head,

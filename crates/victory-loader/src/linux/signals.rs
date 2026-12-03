@@ -454,6 +454,9 @@ extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, raw: *mut libc:
         return;
     }
     let trap = g[libc::REG_TRAPNO as usize] as u64;
+    if signal == libc::SIGTRAP && super::watchpoints::on_trap(si, uc) {
+        return;
+    }
     if signal == libc::SIGTRAP && trap == 3 && super::probes::on_int3(uc) {
         return;
     }

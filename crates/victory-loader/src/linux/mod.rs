@@ -9,6 +9,7 @@
 //!   [`signals`] faults to exceptions).
 //! - [`vm`]: the region table behind `VirtualAlloc` and friends.
 //! - [`watch`]: write watching for the GPU side's copies of title memory.
+//! - [`watchpoints`]: `VICTORY_WATCH_WRITE` hardware write watchpoints (diagnostics).
 //! - `stacks`: `VICTORY_STACKS` (diagnostics builds).
 
 pub(crate) mod asm;
@@ -29,3 +30,4 @@ pub mod tls;
 pub mod unwind;
 pub mod vm;
 pub mod watch;
+pub mod watchpoints;

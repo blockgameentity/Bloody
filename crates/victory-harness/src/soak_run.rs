@@ -105,6 +105,7 @@ pub fn soak_with_env(
                 .as_ref()
                 .map(|v| ("VICTORY_BREAK_RVA", v)),
         )
+        .envs(options.watch_write.as_ref().map(|v| ("VICTORY_WATCH_WRITE", v)))
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
         .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
         .envs(options.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))

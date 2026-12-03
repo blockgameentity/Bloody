@@ -958,6 +958,7 @@ pub fn run(
         apply_frame_rate(image.base(), image.info().size_of_image as usize);
     }
     victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
+    victory_loader::linux::watchpoints::install(image.base(), image.info().size_of_image as usize);
     drop(mapped);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);

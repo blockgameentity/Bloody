@@ -83,6 +83,8 @@ pub struct Options {
     pub parallel: u64,
     pub disasm: bool,
     pub break_rva: Option<String>,
+    /// `--watch-write`: hardware write watchpoints (`VICTORY_WATCH_WRITE`).
+    pub watch_write: Option<String>,
     pub hle_ret: Option<String>,
     pub patch: Option<String>,
     pub build: bool,
@@ -197,6 +199,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         baseline: None,
         disasm: true,
         break_rva: None,
+        watch_write: None,
         hle_ret: None,
         patch: None,
         build: false,
@@ -279,6 +282,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--disasm" => options.disasm = true,
             "--no-disasm" => options.disasm = false,
             "--break" => options.break_rva = Some(value("--break")?),
+            "--watch-write" => options.watch_write = Some(value("--watch-write")?),
             "--hle-ret" => options.hle_ret = Some(value("--hle-ret")?),
             "--patch" => options.patch = Some(value("--patch")?),
             "--screenshot" => options.screenshot = Some(value("--screenshot")?),
@@ -342,7 +346,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--help" | "-h" => {
                 println!(
                     "victory-soak --for SECONDS --stall SECONDS --out DIR [--repeat N] [--parallel N] \
-                     [--baseline PATH] [--watch ADDR|+RVA[,...]] [--cpu | --no-cpu] [--heap] \
+                     [--baseline PATH] [--watch ADDR|+RVA[,...]] [--watch-write [*]ADDR|+RVA[+OFF][:LEN[:N]],...] [--cpu | --no-cpu] [--heap] \
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \

@@ -68,6 +68,9 @@ pub fn collect_from(
     if let Some(brk) = options.break_rva.as_deref() {
         out.push(format!("--break={brk}"));
     }
+    if let Some(w) = options.watch_write.as_deref() {
+        out.push(format!("--watch-write={w}"));
+    }
     if let Some(n) = options.until_frame {
         out.push(format!("--until-frame={n}"));
     }
