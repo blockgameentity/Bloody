@@ -69,9 +69,11 @@ impl<'a> Emitter<'a> {
         let a_reg = src.first().copied().unwrap_or(dst_operand);
         let a = match src.first() {
             Some(operand) => self.scalar_operand(b, inst, *operand),
-            // `s_movk_i32` is a destination and a literal: it reads no
-            // source, so requiring one refused the whole shader for it.
-            None if name == "s_movk_i32" => b.constant_i32(0),
+            // `s_movk_i32` is a destination and a literal, and
+            // `s_getpc_b64` a destination alone: they read no source, so
+            // requiring one refused the whole shader for them -- including
+            // `s_getpc_b64`, whose own arm below was therefore unreachable.
+            None if matches!(name, "s_movk_i32" | "s_getpc_b64") => b.constant_i32(0),
             None => return Err(unsupported(inst)),
         };
         let i32_ = self.types.i32_;
@@ -285,6 +287,80 @@ impl<'a> Emitter<'a> {
                 self.store_i32(b, Reg::S(exec), widened);
                 self.store_i32(b, dst, old);
                 return Ok(());
+            }
+            // `s_ff1_i32_b32`: the index of the least significant set bit, or
+            // -1 when there is none, which is `FindILsb` exactly.
+            "s_ff1_i32_b32" => self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]),
+            // `s_flbit_i32_b32`: 31 minus the most significant set bit, so a
+            // zero answers 32: `31 - FindUMsb`, which is -1 for zero.
+            "s_flbit_i32_b32" => {
+                let high = self.glsl(b, i32_, super::trans::Glsl::FindUMsb, &[a]);
+                let thirty_one = b.constant_i32(31);
+                b.isub(i32_, thirty_one, high)
+            }
+            // `s_andn2_wrexec_b32/b64`: `a & ~b`, narrowed by EXEC -- which the
+            // guard already is, so the value is the and-not and EXEC is
+            // rewritten to it, as the console does.
+            "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let not = b.bitwise_not(i32_, c);
+                let out = b.bitwise_and(i32_, a, not);
+                self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out);
+                out
+            }
+            // The 64-bit compares: the console's `s[code:code+1]` pair against
+            // another pair, unsigned. Two dwords each, so the comparison is
+            // lexicographic: the high halves decide unless they are equal.
+            "s_cmp_eq_u64" | "s_cmp_ne_u64" | "s_cmp_lt_u64" | "s_cmp_le_u64"
+            | "s_cmp_gt_u64" | "s_cmp_ge_u64" => {
+                let bool_ = self.types.bool_;
+                let u32_ = self.types.u32_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                // The second dword of each pair, read through the same
+                // register map the first came from.
+                let high_of = |this: &mut Self, b: &mut Builder, first: Id, operand: victory_shader::gfx10::Operand| {
+                    match operand {
+                        victory_shader::gfx10::Operand::Scalar { code, .. } => {
+                            let reg = super::vector::register_of(operand);
+                            let next = match reg {
+                                Reg::S(code) => Reg::S(code.wrapping_add(1)),
+                                other => other,
+                            };
+                            match inst.read(next).and_then(|v| this.load_i32(b, v)) {
+                                Some(id) => id,
+                                None => b.constant_i32(0),
+                            }
+                        }
+                        _ => b.constant_i32(0),
+                    }
+                };
+                let a_high = high_of(self, b, a, src[0]);
+                let c_high = high_of(self, b, c, src.get(1).copied().unwrap_or(a_reg));
+                let low_a = b.bitcast(u32_, a);
+                let low_c = b.bitcast(u32_, c);
+                let high_a = b.bitcast(u32_, a_high);
+                let high_c = b.bitcast(u32_, c_high);
+                let same_high = b.iequal(bool_, high_a, high_c);
+                let above = b.ugt(bool_, high_a, high_c);
+                let below = b.ult(bool_, high_a, high_c);
+                let low_above = b.ugt(bool_, low_a, low_c);
+                let low_below = b.ult(bool_, low_a, low_c);
+                let low_same = b.iequal(bool_, low_a, low_c);
+                let equal = b.logical_and(bool_, same_high, low_same);
+                // Less, as `high <` or `high ==` and `low <`.
+                let same_and_below = b.logical_and(bool_, same_high, low_below);
+                let less = b.logical_or(bool_, below, same_and_below);
+                let same_and_above = b.logical_and(bool_, same_high, low_above);
+                let greater = b.logical_or(bool_, above, same_and_above);
+                let condition = match name {
+                    "s_cmp_eq_u64" => equal,
+                    "s_cmp_ne_u64" => b.logical_not(bool_, equal),
+                    "s_cmp_lt_u64" => less,
+                    "s_cmp_ge_u64" => b.logical_not(bool_, less),
+                    "s_cmp_gt_u64" => greater,
+                    _ => b.logical_not(bool_, greater),
+                };
+                self.bool_value(b, condition)
             }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
