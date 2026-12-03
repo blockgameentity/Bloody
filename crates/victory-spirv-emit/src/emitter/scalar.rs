@@ -414,6 +414,45 @@ impl<'a> Emitter<'a> {
                 };
                 self.bool_value(b, condition)
             }
+            // `s_bfm_b32`: a mask of `size` bits starting at `offset`, each
+            // taken from the low five bits of its operand. A size of 0 makes
+            // the whole mask 0, which the shift-then-mask pair cannot say on
+            // its own (a 32-bit shift is undefined in SPIR-V).
+            "s_bfm_b32" => {
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let thirty_one = b.constant_u32(31);
+                let a_bits = b.bitcast(u32_, a);
+                let c_bits = b.bitcast(u32_, c);
+                let size = b.bitwise_and(u32_, a_bits, thirty_one);
+                let offset = b.bitwise_and(u32_, c_bits, thirty_one);
+                let zero = b.constant_u32(0);
+                let empty = b.iequal(bool_, size, zero);
+                let all = b.constant_u32(!0u32);
+                let thirty_two = b.constant_u32(32);
+                let below = b.isub(u32_, thirty_two, size);
+                let reach = b.shift_right_logical(u32_, all, below);
+                let near_full = b.bitwise_or(u32_, reach, all);
+                let mask = b.select(u32_, empty, zero, near_full);
+                let shifted = b.shift_left(u32_, mask, offset);
+                b.bitcast(i32_, shifted)
+            }
+            // `s_bitset0_b32` / `s_bitset1_b32`: clear or set one bit, chosen
+            // by the low five bits of the source.
+            "s_bitset0_b32" | "s_bitset1_b32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let thirty_one = b.constant_i32(31);
+                let at = b.bitwise_and(i32_, c, thirty_one);
+                let one = b.constant_i32(1);
+                let bit = b.shift_left(i32_, one, at);
+                if name == "s_bitset1_b32" {
+                    b.bitwise_or(i32_, a, bit)
+                } else {
+                    let clear = b.bitwise_not(i32_, bit);
+                    b.bitwise_and(i32_, a, clear)
+                }
+            }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));

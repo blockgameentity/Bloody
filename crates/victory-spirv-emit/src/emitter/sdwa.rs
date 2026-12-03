@@ -33,26 +33,6 @@ fn field(sel: u8) -> Option<(u32, u32)> {
     }
 }
 
-/// Whether one operand is named twice with two different selections, which a
-/// read of "the operand's bits" cannot express.
-pub(crate) fn conflicting(v: &Valu) -> bool {
-    let Some(sdwa) = v.sdwa else {
-        return false;
-    };
-    for i in 0..v.src.len().min(2) {
-        for j in i + 1..v.src.len().min(2) {
-            if v.src[i] == v.src[j] {
-                let (a, b) = (sdwa.src_sel[i], sdwa.src_sel[j]);
-                let (sa, sb) = (sdwa.sext >> i & 1, sdwa.sext >> j & 1);
-                if a != b || sa != sb {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 impl Emitter<'_> {
     /// The value an SDWA source contributes, given its whole dword.
     pub(crate) fn sdwa_source(

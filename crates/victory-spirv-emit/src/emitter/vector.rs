@@ -27,13 +27,31 @@ impl<'a> Emitter<'a> {
         let Fields::Valu(v) = inst.fields.clone() else {
             return Err(unsupported(inst));
         };
-        // A DPP operand is a cross-lane permutation, which nothing here does
-        // yet. An SDWA one is a bit move within the dword, and `sdwa.rs` does
-        // both halves of it — unless the same operand is named twice with two
-        // different selections, which a single read of "the operand's bits"
-        // cannot express.
-        if v.dpp.is_some() || super::sdwa::conflicting(&v) || v.sdwa.is_some_and(|s| s.dst_sel == 7) {
-            let what = format!("{} with a DPP operand", inst.name());
+        // A DPP operand is a cross-lane permutation within the wave, which
+        // nothing here does yet. An SDWA one is a bit move within the dword,
+        // and `sdwa.rs` does both halves of it — unless the same operand is
+        // named twice with two different selections, which a single read of
+        // "the operand's bits" cannot express.
+        let refused = match v.dpp {
+            Some(victory_shader::gfx10::Dpp::Row {
+                ctrl,
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                ..
+            }) => Some(format!(
+                "{} with DPP ctrl={ctrl:#05x} row={row_mask} bank={bank_mask} bound={bound_ctrl}",
+                inst.name()
+            )),
+            Some(victory_shader::gfx10::Dpp::Lanes { sel, fi }) => {
+                Some(format!("{} with DPP8 sel={sel:#010x} fi={fi}", inst.name()))
+            }
+            None if v.sdwa.is_some_and(|s| s.dst_sel == 7) => {
+                Some(format!("{} with a reserved SDWA dst_sel", inst.name()))
+            }
+            None => None,
+        };
+        if let Some(what) = refused {
             return Err(Error::Unsupported {
                 offset: inst.machine.offset,
                 what: super::body::static_name(&what),
