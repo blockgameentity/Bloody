@@ -16,7 +16,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::lds_rmw::ds_rmw;
-use super::memory::{ReadValue, dwords};
+use super::names::{ReadValue, dwords};
 use super::{Emitter, unsupported};
 use crate::Error;
 

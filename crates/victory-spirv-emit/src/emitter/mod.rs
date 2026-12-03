@@ -33,6 +33,7 @@ mod lds;
 mod lds_rmw;
 mod lanes;
 mod machine;
+mod names;
 mod memory;
 mod memory_guard;
 mod registers;
