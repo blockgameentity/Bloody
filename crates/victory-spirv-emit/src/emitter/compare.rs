@@ -31,10 +31,25 @@ impl<'a> Emitter<'a> {
         // VCC, so the two forms share an arm.
         let plain = name.replace("v_cmpx_", "v_cmp_");
         let name = plain.as_str();
+        // The half and 16-bit forms compare the widened operands exactly as the
+        // 32-bit forms do, so they take the 32-bit form's name.
+        let half = name.ends_with("_f16");
+        let short = name.ends_with("_u16") || name.ends_with("_i16");
+        if half && name.contains("_class_") {
+            return Err(unsupported(inst));
+        }
+        let wide = name.replace("_f16", "_f32").replace("_u16", "_u32").replace("_i16", "_i32");
+        let name = wide.as_str();
         let float = name.contains("_f32");
         if float {
-            let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-            let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+            let (a, c) = if half {
+                (self.half_f32(b, inst, v, 0)?, self.half_f32(b, inst, v, 1)?)
+            } else {
+                (
+                    self.float_of(b, inst, v.src[0], Some(&v), 0)?,
+                    self.float_of(b, inst, v.src[1], Some(&v), 1)?,
+                )
+            };
             let condition = match name {
                 "v_cmp_eq_f32" => b.ford_equal(bool_, a, c),
                 "v_cmp_lt_f32" => b.ford_less_than(bool_, a, c),
@@ -69,8 +84,16 @@ impl<'a> Emitter<'a> {
         if name.ends_with("_u64") {
             return self.compare_u64(b, inst, &v, name);
         }
-        let a = self.src_bits(b, inst, v, 0);
-        let c = self.src_bits(b, inst, v, 1);
+        let (a, c) = if short {
+            let signed = name.ends_with("_i32");
+            let first = self.half_field(b, inst, v, 0, v.opsel & 1 != 0);
+            let second = self.half_field(b, inst, v, 1, v.opsel >> 1 & 1 != 0);
+            let a = self.widen16(b, first, signed);
+            let c = self.widen16(b, second, signed);
+            (b.bitcast(self.types.i32_, a), b.bitcast(self.types.i32_, c))
+        } else {
+            (self.src_bits(b, inst, v, 0), self.src_bits(b, inst, v, 1))
+        };
         let condition = match name {
             "v_cmp_eq_i32" | "v_cmp_eq_u32" => b.iequal(bool_, a, c),
             "v_cmp_ne_i32" | "v_cmp_ne_u32" => b.inotequal(bool_, a, c),

@@ -23,16 +23,22 @@
 mod bitops;
 mod buffer_atomic;
 mod body;
+mod code_table;
 mod compare;
 mod d16;
 mod diag;
+mod double;
 mod dpp;
 mod export;
+mod flat;
 mod flow;
 mod guard;
+mod half;
+mod half_packed;
 mod immediate;
 mod interp;
 mod lds;
+mod lds_access;
 mod lds_rmw;
 mod lanes;
 mod machine;
@@ -47,6 +53,7 @@ mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod typed;
+mod valu_more;
 mod vector;
 
 pub(crate) use body::{has_effect, operands, static_name, unsupported};
@@ -54,7 +61,17 @@ pub(crate) use body::{has_effect, operands, static_name, unsupported};
 #[cfg(test)]
 mod blocks_probe;
 #[cfg(test)]
+mod sim;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_alu;
+#[cfg(test)]
+mod tests_half;
+#[cfg(test)]
+mod tests_lds;
+#[cfg(test)]
+mod tests_valu;
 
 use std::collections::HashMap;
 
@@ -66,13 +83,12 @@ use victory_shader::native::NativeProgram;
 use victory_shader::resource::Resources;
 use victory_shader::structure::Structured;
 use victory_spirv::builder::{Builder, Function};
-use victory_spirv::enums::Decoration;
+use victory_spirv::enums::{Decoration, StorageClass};
 
 /// How many sampled images set 1 declares: the number
 /// `victory_vulkan::pipeline::SAMPLED_COUNT` gives the layout, because an
 /// array shorter than the layout's would index past its own type.
 const SAMPLED_COUNT: u32 = 65_536;
-use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use crate::Error;
@@ -155,6 +171,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) parameters: Option<Id>,
     /// The workgroup's shared memory, made when an LDS access needs it.
     pub(crate) shared: Option<Id>,
+    /// The program's own code as a constant array (and its length in dwords),
+    /// made when an access reads the constant table the compiler appends to it.
+    pub(crate) code_table: Option<code_table::CodeTable>,
+    /// Whether the module declares `Float64` (a double was used).
+    pub(crate) float64: bool,
     /// The lane's index within its wave, loaded once.
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
@@ -238,6 +259,8 @@ impl<'a> Emitter<'a> {
             site: (0, 0),
             parameters: None,
             shared: None,
+            code_table: None,
+            float64: false,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
         }

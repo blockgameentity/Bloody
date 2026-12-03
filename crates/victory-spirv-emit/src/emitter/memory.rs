@@ -75,6 +75,15 @@ impl<'a> Emitter<'a> {
         let n = dwords(inst.name()).ok_or_else(|| unsupported(inst))?;
         let (base_u64, offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
+                // The constant table after the program's own code is read from
+                // the code itself.
+                if address.param == CODE {
+                    let mut offset = self.byte_offset(b, address)?;
+                    if inst.name().starts_with("s_buffer_") {
+                        offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
+                    }
+                    return self.code_read(b, offset, n, |k| Reg::S(code.wrapping_add(k)));
+                }
                 let base_u64 = self.base_address(b, address)?;
                 let mut offset = self.byte_offset(b, address)?;
                 if inst.name().starts_with("s_buffer_") {
@@ -90,53 +99,6 @@ impl<'a> Emitter<'a> {
             }
         };
         self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)))
-    }
-
-    /// A global (FLAT/GLOBAL) load or store, each lane at its own address:
-    /// `global_load_dword*` and its stores.
-    fn flat(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Flat { dst, data, .. } = &inst.fields else {
-            return Err(unsupported(inst));
-        };
-        let name = inst.name();
-        let storing = name.starts_with("global_store_") || name.starts_with("flat_store_");
-        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
-        let address = self.address(inst)?;
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let at = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if at <= 8 {
-                tracing::warn!(
-                    name,
-                    at = format_args!("{:#x}", inst.machine.offset),
-                    param = address.param,
-                    offset = format_args!("{:#x}", address.offset),
-                    dynamic = address.dynamic.is_some(),
-                    "a buffer access's base"
-                );
-            }
-        }
-        let offset = self.byte_offset(b, address)?;
-        if storing {
-            let Some(Operand::Vector { reg, .. }) = *data else {
-                return Err(unsupported(inst));
-            };
-            let mut vals = Vec::with_capacity(usize::from(n));
-            for k in 0..n {
-                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
-                let Some(value) = value else {
-                    return Err(unsupported(inst));
-                };
-                vals.push(b.bitcast(self.types.u32_, value));
-            }
-            self.guarded_store(b, address, offset, &vals)
-        } else {
-            let Some(Operand::Vector { reg, .. }) = *dst else {
-                return Err(unsupported(inst));
-            };
-            self.guarded_load(b, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
-        }
     }
 
     /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.
@@ -202,9 +164,12 @@ impl<'a> Emitter<'a> {
             }
             (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
         };
+        let mut in_code = false;
         let (base_u64, mut offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
-                let base_u64 = self.base_address(b, address)?;
+                // A buffer built around the program's own constant table.
+                in_code = address.param == CODE;
+                let base_u64 = if in_code { b.constant_u64(0) } else { self.base_address(b, address)? };
                 let offset = self.byte_offset(b, address)?;
                 (base_u64, offset)
             }
@@ -247,6 +212,15 @@ impl<'a> Emitter<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };
+        if in_code {
+            if storing || rmw.is_some() || d16.is_some() || packed.is_some() {
+                return Err(Error::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "a typed or atomic access to the program's own code",
+                });
+            }
+            return self.code_read(b, offset, n, |k| Reg::V(reg.wrapping_add(k)));
+        }
         if let Some(channels) = d16 {
             return self.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing);
         }
@@ -286,7 +260,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The address the tracer found for the instruction being emitted.
-    fn address(&self, inst: &Inst) -> Result<Address, Error> {
+    pub(super) fn address(&self, inst: &Inst) -> Result<Address, Error> {
         match self.access_base(inst)? {
             AccessBase::Direct(a) | AccessBase::Table(a) => Ok(a),
         }

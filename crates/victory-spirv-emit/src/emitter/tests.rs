@@ -11,7 +11,7 @@ use victory_spirv::parse::parse;
 /// Validates `module` with `spirv-val`, when the tool is installed. The
 /// tests that call it skip silently otherwise, so the suite runs on a
 /// machine without the SPIR-V tools.
-fn validate(module: &[u8]) -> Option<String> {
+pub(super) fn validate(module: &[u8]) -> Option<String> {
     let mut child = Command::new("spirv-val")
         .arg("-")
         .stdin(Stdio::piped())

@@ -136,7 +136,13 @@ impl<'a> Emitter<'a> {
             return raw;
         }
         let sext = sdwa.sext >> at & 1 != 0;
-        self.sdwa_source(b, raw, sdwa.src_sel[at], sext)
+        let selected = self.sdwa_source(b, raw, sdwa.src_sel[at], sext);
+        // A register is an `i32` everywhere (an `OpSelect` wants its objects
+        // of exactly its type), and the field's mask leaves a `u32`.
+        match b.type_of(selected) {
+            Some(ty) if ty != self.types.i32_ => b.bitcast(self.types.i32_, selected),
+            _ => selected,
+        }
     }
 
     /// An operand's `i32` bits, with the operand's absolute value if the

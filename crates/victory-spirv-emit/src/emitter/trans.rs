@@ -8,7 +8,6 @@
 //! in a dword, and a translated dword holds one f32 — so those are
 //! converted rather than approximated.
 
-use victory_shader::gfx10::Operand;
 use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
@@ -23,8 +22,9 @@ pub enum Glsl {
     Round = 1,
     RoundEven = 2,
     Trunc = 3,
-    Floor = 4,
-    Ceil = 8,
+    FAbs = 4,
+    Floor = 8,
+    Ceil = 9,
     Fract = 10,
     Radians = 11,
     Degrees = 12,
@@ -45,8 +45,16 @@ pub enum Glsl {
     InverseSqrt = 32,
     /// The 0-based index of the least significant set bit, or -1.
     FindILsb = 73,
-    /// The 0-based index of the most significant set bit, or -1.
-    FindUMsb = 74,
+    /// The 0-based index of the most significant set bit, or -1: for a signed
+    /// value the highest bit that differs from the sign.
+    FindSMsb = 74,
+    /// The 0-based index of the most significant set bit of an unsigned value,
+    /// or -1.
+    FindUMsb = 75,
+    /// `min`/`max` that answer the other operand when one is NaN (IEEE-754
+    /// `minNum`/`maxNum`, which is what the console's `v_min_f32` does).
+    NMin = 79,
+    NMax = 80,
     /// `vec2<f32>` → two halves in one `uint`: component 0 is the low half.
     PackHalf2x16 = 58,
     /// One `uint` → `vec2<f32>` of its two halves; the low half is component 0.
@@ -104,16 +112,11 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    /// The float an operand is, without modifiers (these forms take none).
-    fn plain_f32(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
-        let f32_ = self.types.f32_;
-        let bits = self.bits_of(b, inst, operand);
-        b.bitcast(f32_, bits)
-    }
-
-    /// The dword bits of an operand, unmodified.
-    fn plain_bits(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
-        self.bits_of(b, inst, operand)
+    /// A transcendental's input in turns (`v_sin_f32`, `v_cos_f32`) as the
+    /// radians `GLSL.std.450` takes: the console computes `sin(2 * pi * x)`.
+    pub(super) fn turns_to_radians(&mut self, b: &mut Builder, turns: Id) -> Id {
+        let tau = b.constant_f32(std::f32::consts::TAU);
+        b.fmul(self.types.f32_, turns, tau)
     }
 
     /// One instruction of the families above.
@@ -133,11 +136,11 @@ impl<'a> Emitter<'a> {
         // `v_cndmask_b32` is a select on SCC, which is the one form here
         // that reads a boolean rather than a dword.
         if name == "v_cndmask_b32" {
-            let bits = self.plain_bits(b, inst, v.src[2]);
+            let bits = self.src_bits(b, inst, &v, 2);
             let zero = b.constant_i32(0);
             let condition = b.inotequal(self.types.bool_, bits, zero);
-            let a = self.plain_bits(b, inst, v.src[0]);
-            let c = self.plain_bits(b, inst, v.src[1]);
+            let a = self.src_bits(b, inst, &v, 0);
+            let c = self.src_bits(b, inst, &v, 1);
             let picked = b.select(i32_, condition, a, c);
             self.store_i32(b, dst, picked);
             return Ok(());
@@ -147,19 +150,19 @@ impl<'a> Emitter<'a> {
         // the whole range, so no rounding fix-up is needed).
         let result: Id = match name {
             "v_cvt_f32_i32" => {
-                let bits = self.plain_bits(b, inst, v.src[0]);
+                let bits = self.src_bits(b, inst, &v, 0);
                 b.convert_s_to_f(f32_, bits)
             }
             "v_cvt_f32_u32" => {
-                let bits = self.plain_bits(b, inst, v.src[0]);
+                let bits = self.src_bits(b, inst, &v, 0);
                 b.convert_u_to_f(f32_, bits)
             }
             "v_cvt_i32_f32" => {
-                let value = self.plain_f32(b, inst, v.src[0]);
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 b.convert_f_to_s(i32_, value)
             }
             "v_cvt_u32_f32" => {
-                let value = self.plain_f32(b, inst, v.src[0]);
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 // The result type of `OpConvertFToU` must be unsigned;
                 // passing the signed type is what `spirv-val` reports as
                 // "expected unsigned int scalar or vector type". This is a
@@ -170,89 +173,92 @@ impl<'a> Emitter<'a> {
             // what these two mnemonics mean and what a plain convert does
             // not do.
             "v_cvt_flr_i32_f32" => {
-                let value = self.plain_f32(b, inst, v.src[0]);
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let floored = b.ext_inst(f32_, self.glsl_set, Glsl::Floor as u32, &[value]);
                 b.convert_f_to_s(i32_, floored)
             }
             "v_cvt_rpi_i32_f32" => {
-                let value = self.plain_f32(b, inst, v.src[0]);
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let rounded = b.ext_inst(f32_, self.glsl_set, Glsl::RoundEven as u32, &[value]);
                 b.convert_f_to_s(i32_, rounded)
             }
             "v_sqrt_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Sqrt, &[a])
             }
             "v_rsq_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::InverseSqrt, &[a])
             }
             // `1/x` is a division; `v_rcp_iflag_f32` differs only in the
             // flush it does for denormals, which SPIR-V leaves to the
             // implementation.
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let one = b.constant_f32(1.0);
                 b.fdiv(f32_, one, a)
             }
             "v_sin_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                // The input is in turns: `sin(2 * pi * x)`.
+                let a = self.turns_to_radians(b, a);
                 self.glsl(b, f32_, Glsl::Sin, &[a])
             }
             "v_cos_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let a = self.turns_to_radians(b, a);
                 self.glsl(b, f32_, Glsl::Cos, &[a])
             }
             "v_exp_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Exp2, &[a])
             }
             "v_log_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Log2, &[a])
             }
             "v_floor_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Floor, &[a])
             }
             "v_ceil_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Ceil, &[a])
             }
             "v_trunc_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Trunc, &[a])
             }
             "v_rndne_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::RoundEven, &[a])
             }
             "v_fract_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 self.glsl(b, f32_, Glsl::Fract, &[a])
             }
             "v_fma_f32" | "v_mad_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
-                let c = self.plain_f32(b, inst, v.src[1]);
-                let d = self.plain_f32(b, inst, v.src[2]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
                 self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
             }
             "v_min3_f32" | "v_max3_f32" | "v_med3_f32" => {
-                let a = self.plain_f32(b, inst, v.src[0]);
-                let c = self.plain_f32(b, inst, v.src[1]);
-                let d = self.plain_f32(b, inst, v.src[2]);
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
                 self.three(b, name, a, c, d, true)
             }
             "v_min3_i32" | "v_max3_i32" | "v_med3_i32" | "v_min3_u32" | "v_max3_u32"
             | "v_med3_u32" => {
-                let a = self.plain_bits(b, inst, v.src[0]);
-                let c = self.plain_bits(b, inst, v.src[1]);
-                let d = self.plain_bits(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
                 self.three(b, name, a, c, d, false)
             }
             "v_min_i32" | "v_max_i32" | "v_min_u32" | "v_max_u32" => {
-                let a = self.plain_bits(b, inst, v.src[0]);
-                let c = self.plain_bits(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 let signed = name.ends_with("i32");
                 let less = match (name.starts_with("v_min"), signed) {
                     (true, true) => b.slt(bool_, a, c),
@@ -274,7 +280,15 @@ impl<'a> Emitter<'a> {
         // storing `float` into an `int` variable is what `spirv-val`
         // reports as "pointer's type does not match object's type".
         let result = if Self::produces_float(name) {
-            b.bitcast(i32_, result)
+            // The VOP3 output modifier and clamp belong to float results.
+            let modified = self.output_modifier(b, result, &v)?;
+            b.bitcast(i32_, modified)
+        } else {
+            result
+        };
+        let result = if v.sdwa.is_some() {
+            let previous = inst.read(dst).and_then(|value| self.load_i32(b, value));
+            self.sdwa_destination(b, &v, previous, result)
         } else {
             result
         };
@@ -311,7 +325,7 @@ impl<'a> Emitter<'a> {
     /// the extended set's three-input forms are not in the subset every
     /// driver validates. `med3` is the median, which is `max(min(a, c),
     /// min(max(a, c), d))`.
-    fn three(&mut self, b: &mut Builder, name: &str, a: Id, c: Id, d: Id, float: bool) -> Id {
+    pub(super) fn three(&mut self, b: &mut Builder, name: &str, a: Id, c: Id, d: Id, float: bool) -> Id {
         let bool_ = self.types.bool_;
         let ty = if float {
             self.types.f32_

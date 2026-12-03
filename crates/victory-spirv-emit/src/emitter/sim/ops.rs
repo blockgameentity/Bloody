@@ -1,0 +1,286 @@
+//! The value-producing instructions of the test interpreter.
+
+use std::collections::HashMap;
+
+use super::{Ty, Val, f16_to_f32, f32_to_f16};
+
+type Result2 = Option<(u32, Val)>;
+
+fn int(v: u32) -> Val {
+    Val::Int(v)
+}
+
+fn read(vars: &HashMap<u32, Val>, pointer: &Val) -> Val {
+    let Val::Ptr(var, path) = pointer else { panic!("a pointer") };
+    let mut at = &vars[var];
+    for k in path {
+        let Val::Comp(parts) = at else { panic!("indexing a scalar") };
+        at = &parts[*k];
+    }
+    at.clone()
+}
+
+fn write(vars: &mut HashMap<u32, Val>, pointer: &Val, value: Val) {
+    let Val::Ptr(var, path) = pointer else { panic!("a pointer") };
+    super::store(vars.get_mut(var).expect("a variable"), path, value);
+}
+
+/// `GLSL.std.450` instruction `which` over `a`.
+fn glsl(which: u32, a: &[Val]) -> Val {
+    if let Val::Double(_) = a[0] {
+        return glsl_double(which, a);
+    }
+    let f = |k: usize| a[k].f();
+    let float = |v: f32| Val::Float(v);
+    match which {
+        1 => float(f(0).round()),
+        2 => float(f(0).round_ties_even()),
+        3 => float(f(0).trunc()),
+        4 => float(f(0).abs()),
+        8 => float(f(0).floor()),
+        9 => float(f(0).ceil()),
+        10 => float(f(0) - f(0).floor()),
+        13 => float(f(0).sin()),
+        14 => float(f(0).cos()),
+        29 => float(f(0).exp2()),
+        30 => float(f(0).log2()),
+        31 => float(f(0).sqrt()),
+        32 => float(1.0 / f(0).sqrt()),
+        37 | 79 => float(if f(0).is_nan() { f(1) } else if f(1).is_nan() { f(0) } else { f(0).min(f(1)) }),
+        40 | 80 => float(if f(0).is_nan() { f(1) } else if f(1).is_nan() { f(0) } else { f(0).max(f(1)) }),
+        50 => float(f(0).mul_add(f(1), f(2))),
+        58 => {
+            let Val::Comp(parts) = &a[0] else { panic!("a vec2") };
+            int(f32_to_f16(parts[0].f()) | f32_to_f16(parts[1].f()) << 16)
+        }
+        62 => {
+            let bits = a[0].u();
+            Val::Comp(vec![Val::Float(f16_to_f32(bits & 0xFFFF)), Val::Float(f16_to_f32(bits >> 16))])
+        }
+        73 => int(if a[0].u() == 0 { u32::MAX } else { a[0].u().trailing_zeros() }),
+        // The highest bit that differs from the sign.
+        74 => {
+            let v = a[0].u() as i32;
+            let x = if v < 0 { !v } else { v } as u32;
+            int(if x == 0 { u32::MAX } else { 31 - x.leading_zeros() })
+        }
+        75 => int(if a[0].u() == 0 { u32::MAX } else { 31 - a[0].u().leading_zeros() }),
+        other => panic!("GLSL.std.450 instruction {other} is not simulated"),
+    }
+}
+
+pub(super) fn exec(
+    types: &HashMap<u32, Ty>,
+    vals: &HashMap<u32, Val>,
+    glsl_sets: &[u32],
+    vars: &mut HashMap<u32, Val>,
+    op: u32,
+    o: &[u32],
+) -> Result2 {
+    let v = |k: usize| -> Val { vals.get(&o[k]).unwrap_or_else(|| panic!("no value %{}", o[k])).clone() };
+    let id = o.get(1).copied().unwrap_or(0);
+    let ty = o.first().copied().unwrap_or(0);
+    let signed = |k: usize| v(k).u() as i32;
+    let out = |val: Val| Some((id, val));
+    let bool_ = |b: bool| Some((id, Val::Bool(b)));
+    let shift = |k: usize| v(k).u() & 31;
+    match op {
+        1 => out(match &types[&ty] {
+            Ty::Float => Val::Float(0.0),
+            _ => int(0),
+        }),
+        12 => {
+            assert!(glsl_sets.contains(&o[2]), "an extended set that is not GLSL.std.450");
+            let args: Vec<Val> = o[4..].iter().map(|a| vals[a].clone()).collect();
+            out(glsl(o[3], &args))
+        }
+        80 => out(Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect())),
+        81 => {
+            let mut at = v(2);
+            for k in &o[3..] {
+                let Val::Comp(parts) = at else { panic!("extract from a scalar") };
+                at = parts[*k as usize].clone();
+            }
+            out(at)
+        }
+        83 => out(v(2)),
+        124 => out(match (&types[&ty], v(2)) {
+            (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
+            (Ty::Int(64), Val::Double(d)) => Val::Long(d.to_bits()),
+            (Ty::Float, Val::Int(b)) => Val::Float(f32::from_bits(b)),
+            (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
+            (Ty::Int(32), Val::Int(b)) => int(b),
+            (other, value) => panic!("bitcast of {value:?} to {other:?}"),
+        }),
+        109 | 110 => {
+            let f = match v(2) {
+                Val::Double(d) => d,
+                other => f64::from(other.f()),
+            };
+            out(int(if op == 109 { f as u32 } else { f as i32 as u32 }))
+        }
+        111 => out(match &types[&ty] {
+            Ty::Double => Val::Double(f64::from(signed(2))),
+            _ => Val::Float(signed(2) as f32),
+        }),
+        112 => out(match &types[&ty] {
+            Ty::Double => Val::Double(f64::from(v(2).u())),
+            _ => Val::Float(v(2).u() as f32),
+        }),
+        113 => out(match v(2) {
+            Val::Int(b) => Val::Long(u64::from(b)),
+            Val::Long(l) => int(l as u32),
+            other => panic!("UConvert of {other:?}"),
+        }),
+        126 => out(int(signed(2).wrapping_neg() as u32)),
+        127 => out(match v(2) {
+            Val::Double(d) => Val::Double(-d),
+            other => Val::Float(-other.f()),
+        }),
+        115 => out(match (&types[&ty], v(2)) {
+            (Ty::Double, Val::Float(f)) => Val::Double(f64::from(f)),
+            (Ty::Float, Val::Double(d)) => Val::Float(d as f32),
+            (other, value) => panic!("FConvert of {value:?} to {other:?}"),
+        }),
+        128 => out(match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_add(b)),
+            (a, b) => int(a.u().wrapping_add(b.u())),
+        }),
+        130 => out(int(v(2).u().wrapping_sub(v(3).u()))),
+        132 => out(int(v(2).u().wrapping_mul(v(3).u()))),
+        134 => out(int(v(2).u() / v(3).u())),
+        135 => out(int((signed(2).wrapping_div(signed(3))) as u32)),
+        137 => out(int(v(2).u() % v(3).u())),
+        129 | 131 | 133 | 136 => out(match (v(2), v(3)) {
+            (Val::Double(a), Val::Double(b)) => Val::Double(match op {
+                129 => a + b,
+                131 => a - b,
+                133 => a * b,
+                _ => a / b,
+            }),
+            (a, b) => Val::Float(match op {
+                129 => a.f() + b.f(),
+                131 => a.f() - b.f(),
+                133 => a.f() * b.f(),
+                _ => a.f() / b.f(),
+            }),
+        }),
+        151 => {
+            let wide = u64::from(v(2).u()) * u64::from(v(3).u());
+            out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
+        }
+        156 => bool_(v(2).f().is_nan()),
+        164 => bool_(v(2).b() == v(3).b()),
+        165 => bool_(v(2).b() != v(3).b()),
+        166 => bool_(v(2).b() || v(3).b()),
+        167 => bool_(v(2).b() && v(3).b()),
+        168 => bool_(!v(2).b()),
+        169 => out(if v(2).b() { v(3) } else { v(4) }),
+        170 => bool_(v(2).u() == v(3).u()),
+        171 => bool_(v(2).u() != v(3).u()),
+        172 => bool_(v(2).u() > v(3).u()),
+        173 => bool_(signed(2) > signed(3)),
+        174 => bool_(v(2).u() >= v(3).u()),
+        175 => bool_(signed(2) >= signed(3)),
+        176 => bool_(v(2).u() < v(3).u()),
+        177 => bool_(signed(2) < signed(3)),
+        178 => bool_(v(2).u() <= v(3).u()),
+        179 => bool_(signed(2) <= signed(3)),
+        180..=191 => {
+            let (a, b) = (v(2).f(), v(3).f());
+            let unordered = a.is_nan() || b.is_nan();
+            let (ordered_result, is_unord) = match op {
+                180 | 181 => (a == b, op == 181),
+                182 | 183 => (a != b, op == 183),
+                184 | 185 => (a < b, op == 185),
+                186 | 187 => (a > b, op == 187),
+                188 | 189 => (a <= b, op == 189),
+                _ => (a >= b, op == 191),
+            };
+            bool_(if unordered { is_unord } else { ordered_result })
+        }
+        194 => out(match v(2) {
+            Val::Long(l) => Val::Long(l >> (v(3).u() & 63)),
+            a => int(a.u() >> shift(3)),
+        }),
+        195 => out(int((signed(2) >> shift(3)) as u32)),
+        196 => out(match v(2) {
+            Val::Long(l) => Val::Long(l << (v(3).u() & 63)),
+            a => int(a.u() << shift(3)),
+        }),
+        197 => out(match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => Val::Long(a | b),
+            (a, b) => int(a.u() | b.u()),
+        }),
+        198 => out(int(v(2).u() ^ v(3).u())),
+        199 => out(int(v(2).u() & v(3).u())),
+        200 => out(int(!v(2).u())),
+        204 => out(int(v(2).u().reverse_bits())),
+        205 => out(int(v(2).u().count_ones())),
+        // Atomics on one invocation are plain read-modify-writes.
+        227 => out(read(vars, &v(2))),
+        228 => {
+            write(vars, &v(0), v(3));
+            None
+        }
+        229..=242 => {
+            let pointer = v(2);
+            let old = read(vars, &pointer);
+            let (o_u, o_s) = (old.u(), old.u() as i32);
+            let new = match op {
+                229 => v(5).u(),
+                230 => {
+                    if o_u == v(7).u() { v(6).u() } else { o_u }
+                }
+                232 => o_u.wrapping_add(1),
+                233 => o_u.wrapping_sub(1),
+                234 => o_u.wrapping_add(v(5).u()),
+                235 => o_u.wrapping_sub(v(5).u()),
+                236 => o_s.min(signed(5)) as u32,
+                237 => o_u.min(v(5).u()),
+                238 => o_s.max(signed(5)) as u32,
+                239 => o_u.max(v(5).u()),
+                240 => o_u & v(5).u(),
+                241 => o_u | v(5).u(),
+                _ => o_u ^ v(5).u(),
+            };
+            write(vars, &pointer, int(new));
+            out(old)
+        }
+        // Subgroup operations: this invocation is the whole subgroup.
+        333 | 338 => out(v(3)),
+        345 => out(v(3)),
+        224 | 225 => None,
+        other => panic!("SPIR-V instruction {other} is not simulated"),
+    }
+}
+
+/// `GLSL.std.450` instruction `which` over doubles.
+fn glsl_double(which: u32, a: &[Val]) -> Val {
+    let d = |k: usize| match a[k] {
+        Val::Double(v) => v,
+        ref other => panic!("not a double: {other:?}"),
+    };
+    let nan_aware = |x: f64, y: f64, pick: fn(f64, f64) -> f64| {
+        if x.is_nan() {
+            y
+        } else if y.is_nan() {
+            x
+        } else {
+            pick(x, y)
+        }
+    };
+    Val::Double(match which {
+        2 => d(0).round_ties_even(),
+        3 => d(0).trunc(),
+        4 => d(0).abs(),
+        8 => d(0).floor(),
+        9 => d(0).ceil(),
+        31 => d(0).sqrt(),
+        32 => 1.0 / d(0).sqrt(),
+        50 => d(0).mul_add(d(1), d(2)),
+        79 => nan_aware(d(0), d(1), f64::min),
+        80 => nan_aware(d(0), d(1), f64::max),
+        other => panic!("GLSL.std.450 instruction {other} on doubles is not simulated"),
+    })
+}

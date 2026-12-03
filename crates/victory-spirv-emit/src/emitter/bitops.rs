@@ -267,7 +267,7 @@ impl<'a> Emitter<'a> {
             let borrow = b.ult(bool_, c, a);
             (out, borrow)
         };
-        self.store_bit(b, Reg::Scc, out_of_range);
+        self.store_carry(b, v, out_of_range);
         Ok(out)
     }
 
