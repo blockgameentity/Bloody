@@ -83,7 +83,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--hle-ret <Sym=hex,...>` | override an import's return value (`VICTORY_HLE_RET`) |
 | `--patch <rva:old:new,...>` | patch guest code at load (`VICTORY_TITLE_PATCH`) |
 | `--build` | rebuild first; otherwise it warns when the binary is older than any `.rs` |
-| `--repeat N --parallel N --baseline <prev-out>` | batch boots, tally fault sites, diff gone/new/still-there; writes `repeat.json`, `faults.txt` |
+| `--repeat N --parallel N --baseline <prev-out>` | batch boots, tally fault sites, diff gone/new/still-there; writes `repeat.json`, `faults.txt`. With `--screenshot`, each run captures into `<out>/shot-<n>/` and the batch prints `N different frames` grouped by non-bg px -- **how to measure a picture that comes and goes** |
 | `--stop-on <substr>` / `--fail-fast` | exit `PASSED` on a milestone line / abort `--repeat` on first crash or stall |
 | `--watch +0xRVA,0xADDR` | sample mappings and distinct 64-bit values live |
 | `--speed N` | scale the title's clock (`VICTORY_SPEED`, 1..=1000, default 1): QPC/QPF, `GetTickCount64`, `Sleep` (`w32_base.rs`). Host waits and GPU work stay real-time |
@@ -91,7 +91,8 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `VICTORY_PAD=<t:BUTTON,...>` (env) | scripted pad on Linux. **On by default** (`DEFAULT_PAD`, `modules/gameinput.rs`: A every 1.2 s from 2.8 s): a plain run walks past the prompt to the legal screen. `VICTORY_PAD=off` keeps a run on the prompt -- what the "Already measured" baselines below were taken with. |
 | `--frozen-after S` | default 8 (0 = off): a GPU timeline stuck on one value ends the run as `GPU TIMELINE FROZEN` |
 | `--cpu` | profile the *harness* with `hotpath` (off by default) |
-| `--diff <report.json>` | before/after of verdict, device lost, picture colours, etc. — use it for commit messages |
+| `--diff <report.json>` | before/after of verdict, device lost, picture colours, etc. — use it for commit messages. With captures on both sides it also prints `diff picture  N px moved ... bbox` (RGB as shown, alpha ignored) and writes `picture-diff.png` (moves in magenta) |
+| `--bisect-hidden default\|VAR=v;VAR=v` | the ladder for content that is drawn but missing: baseline, a second baseline (the run's own noise), one run per switch (default `DEPTH_TEST=off`, `SCISSOR_TEST=full`, `BARRIER_TEST=skip`, `HEAP_SYNC=0`), `--parallel` at a time; each diffed against the baseline; verdict in `bisect-hidden.txt`. `INCONCLUSIVE` = two plain runs already differ: measure the flake with `--repeat` first |
 
 - **Stalls** are classified `DEADLOCK (0% CPU)` / `SPIN-LOOP` / `BUSY` from a
   150 ms CPU/disk sample; thread stacks (`.pdata`-resolved, host frames via
@@ -104,8 +105,10 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
   flight when the card went away" with handles — that names the faulting
   command when no validation layer does.
 - `report.txt` starts with an **`overrides`** banner (every `VICTORY_*` probe,
-  `VK_*` layer, non-default flag, or `none (plain run)`), dedupes `last output`
-  with `(xN)`, and ends with **`message classes`** — WARN/ERROR lines collapsed
+  `VK_*` layer, non-default flag, or `none (plain run)`), collapses `last output`
+  by shape (numbers dropped, last 40 distinct, `(xN)`; the whole log is
+  `run-*.log`), quotes a `kernel Xid` only from the run's own time window
+  (`none during the run` otherwise), and ends with **`message classes`** — WARN/ERROR lines collapsed
   to shapes. Scan that before reading the tail.
 - **`BLIND`** verdict = the device was lost; it outranks the stop reason.
 - `--parallel N` reserves `--vram`/`--ram` budget per run in flight and warns
@@ -122,6 +125,11 @@ Whenever the question is visual, capture:
 - The harness reports `picture` (64x64 colour sample) and `picture stats`
   (full scan: non-bg pixel count + bbox) in `report.txt`/`report.json` — you
   don't need to open the PNG to know if it's blank.
+  Those numbers can stay the same while text appears (non-bg 7,928,230
+  before and after the glyph fix): compare pictures with `--diff`, not stats.
+- **Look at `shown.png`, not `current.png`**: the capture keeps the title's
+  alpha (the legal screen's background is `#00000000`, a transparent sheet in
+  a viewer); `shown.png` beside it is the frame as a display shows it, half size.
 - `--frame-dump` (`VICTORY_FRAME_DUMP`): every pass/draw/dispatch of the
   presented frame to `<out>/frame-dump.txt`, `[PRESENTED]` table in
   `report.txt`, `.spv` of the pipelines that touched it in `<out>/frame-shaders/`.
@@ -163,6 +171,10 @@ Already measured on this tree — don't repeat these:
 |---|---|
 | `--screenshot last --frame-dump --fail-on-vuid` (HEAD) | 532 frames/20 s, 0 VUIDs, 0 lost devices; 4K loading UI (`#2c2020ff` bg, bottom-right prompt, `(Y)` icon, spinner; 20,243 non-bg px, bbox (2461,2044)..(3761,2104)) |
 | `VICTORY_DEPTH_TEST=off` | unchanged — depth rejection isn't why bottom-right glyphs fill black |
+| legal screen, `VICTORY_DEPTH_TEST=off` (before `3c55039`) | COPYRIGHT body appears -> Scaleform stencil mask; fixed by the title's depth/stencil state (`victory_vulkan::depth_stencil`) |
+| legal screen, mapped glyph cache (before `3f4b83d`) | menu glyphs missing; fixed by in-place row refresh (`target::refresh_mapped`, `VICTORY_GLYPH_REFRESH=0` turns it off) |
+| `--repeat 6 --parallel 3 --screenshot last` (`b0c0a99`) | COPYRIGHT body draws in 5 of 6 runs (7,930,433 vs 7,928,230 non-bg px): an open flake; one plain run is not a measurement of it |
+| `--bisect-hidden default` (`e8b48b7`) | INCONCLUSIVE: baseline was a body-less run, the second baseline moved the same 66,083 px |
 | `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; painting draw reads a slice published hundreds of writes back |
 | `queue.rs::refresh_offsets` (current slice for dynamic offsets) | frame stops drawing → recorded offsets aren't stale; reverted |
 | `VICTORY_SKIP_PIPELINES=5983e7a1cb6cacb2` | validation-layer stall moves frame 170 → 380; that pixel shader's draws bound it |
