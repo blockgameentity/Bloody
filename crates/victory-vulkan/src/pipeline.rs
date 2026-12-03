@@ -48,7 +48,7 @@ pub const SAMPLED_SET: u32 = 1;
 pub const SAMPLED_BINDING: u32 = 0;
 
 /// How many sampled images a set offers: the largest index a shader can name.
-pub const SAMPLED_COUNT: u32 = 256;
+pub const SAMPLED_COUNT: u32 = 65_536;
 
 /// The bindings a pipeline layout offers: the parameter block, and the
 /// sampled-image array a shader that samples a texture reads.
@@ -374,7 +374,7 @@ impl Sets {
             .image_view(image)
             .sampler(sampler)
             .image_layout(layout);
-        let info = [one; SAMPLED_COUNT as usize];
+        let info = vec![one; SAMPLED_COUNT as usize];
         let write = [vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(SAMPLED_BINDING)

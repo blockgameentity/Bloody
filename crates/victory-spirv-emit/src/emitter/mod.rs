@@ -59,7 +59,7 @@ use victory_spirv::enums::Decoration;
 /// How many sampled images set 1 declares: the number
 /// `victory_vulkan::pipeline::SAMPLED_COUNT` gives the layout, because an
 /// array shorter than the layout's would index past its own type.
-const SAMPLED_COUNT: u32 = 256;
+const SAMPLED_COUNT: u32 = 65_536;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 

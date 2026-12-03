@@ -686,6 +686,20 @@ Ranked by (value x certainty) / (risk x edit-conflict):
    and `--diff` identical on the legal screen; a title scene with >255 textures
    (the world) no longer shows a texture swap on screen (`--diff` to a
    pre-change capture, which is the evidence for a wrap).
+   **[measured, done]** `SAMPLED_COUNT` 256 -> 65,536 (also in the emitter's
+   own `SAMPLED_COUNT`, so the SPIR-V array matches the layout), and the two
+   rings are now disjoint halves (`1..32768` ordinary, `32768..` placed)
+   instead of a free-list: step 1's counter showed 22-43 binds per run, so
+   reuse in flight needs 32k distinct textures between two submissions and the
+   counter stays as the tripwire (`slot_reuse_inflight` 0 in 12 of 12 runs).
+   The placeholder write is a heap `Vec` now (65,536 x 24 B would be a 1.5 MiB
+   stack array). ABAB `--for 30 --repeat 3 --parallel 2` (`s5-narrow-*`,
+   `s5-wide-*`; the machine is shared, so noisy): submissions 34-55k narrow vs
+   31-56k wide, median 48k vs 38k, i.e. possibly a 10-20% lower loading-screen
+   throughput from the wider array (boot-time placeholder write); pictures in
+   the usual spread, 0 null binds, 34 pipelines both. Not measured: a world
+   scene with >255 textures (the title never leaves the loading art here), and
+   pool memory (the 1M-entry test was not run; 65,536 allocates fine).
 
 6. **`vkQueueSubmit2`.** `SubmitInfo2` with per-semaphore stage masks, timeline
    values in `SemaphoreSubmitInfo`; `ALL_COMMANDS` only where it was a

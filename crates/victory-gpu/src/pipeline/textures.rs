@@ -8,8 +8,15 @@ use parking_lot::Mutex;
 
 use super::vulkan::BOUND;
 
+/// Set 1 is split in two disjoint rings: ordinary textures take `1..PLACED_BASE`,
+/// `View::Placed` ones `PLACED_BASE..SAMPLED_COUNT`. They used to overlap on
+/// 128..255 and wrap onto slots a recorded draw still named once more than
+/// 255 textures were bound between submissions (`docs/vulkan-1.4.md` step 5;
+/// `victory_vulkan::stats` counts any reuse in flight).
+const PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
+
 /// Binds a real title texture (`resource`) into Descriptor Set 1 and returns
-/// its Set 1 slot index (`1..=255`), or `0` (stand-in white texture) if the
+/// its Set 1 slot index (`1..PLACED_BASE`), or `0` (stand-in white texture) if the
 /// resource cannot be bound.
 pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     if resource == 0 {
@@ -49,7 +56,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
         return 0;
     };
     let raw_slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let slot = 1 + ((raw_slot - 1) % (victory_vulkan::pipeline::SAMPLED_COUNT - 1));
+    let slot = 1 + ((raw_slot - 1) % (PLACED_BASE - 1));
     crate::target::probe_dump(resource);
     victory_vulkan::stats::slot_rebound(slot);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
@@ -71,7 +78,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
 }
 
 /// Binds a `View::Placed` 2D texture at `addr` into Descriptor Set 1 via
-/// Vulkan 1.4 `hostImageCopy` and returns its slot (`1..=255`), or `0`.
+/// Vulkan 1.4 `hostImageCopy` and returns its slot (`PLACED_BASE..`), or `0`.
 pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
     if addr < 0x10000 {
         return 0;
@@ -80,7 +87,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
     // where one was, and maps other pages under the same one (`target::stale`).
     static PLACED_SLOTS: Mutex<Option<HashMap<u64, (u32, crate::resource::ResourceDesc)>>> =
         Mutex::new(None);
-    static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(128);
+    static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
     {
         let map = PLACED_SLOTS.lock();
         if let Some(&(slot, then)) = map.as_ref().and_then(|m| m.get(&addr)) {
@@ -103,7 +110,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
         return 0;
     };
     let raw_slot = NEXT_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let slot = 128 + ((raw_slot - 128) % (victory_vulkan::pipeline::SAMPLED_COUNT - 128));
+    let slot = PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE));
     victory_vulkan::stats::slot_rebound(slot);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
     PLACED_SLOTS
