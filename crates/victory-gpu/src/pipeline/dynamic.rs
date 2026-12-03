@@ -25,6 +25,17 @@ fn depth_forced_off() -> bool {
     *OFF.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off"))
 }
 
+/// Whether a draw under `state` touches the depth or stencil attachment: the
+/// pipeline then names its format, and otherwise the format is not part of its
+/// key (`dynamicRenderingUnusedAttachments`, doc step 5). No description, no
+/// title state: the default, which tests and writes.
+pub(crate) fn uses_depth(state: &State) -> bool {
+    !depth_forced_off()
+        && state
+            .depth_stencil
+            .is_none_or(|words| victory_vulkan::depth_stencil::DepthStencil::from_words(words).uses_attachment())
+}
+
 /// The title's blend for `state`: its own description's, or alpha blending for
 /// a 16-byte vertex that described none (Scaleform's text and fills).
 fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend> {

@@ -183,6 +183,11 @@ pub(crate) fn bind_for(
     if shaders.is_empty() || super::skipped_among(shaders).is_some() {
         return None;
     }
+    // The depth format is part of the pipeline only when a draw under this
+    // state touches the attachment: with the test and the stencil off the
+    // pipeline is made without one and runs in a pass with or without depth
+    // (`dynamicRenderingUnusedAttachments`).
+    let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
     let key = key_with_vertex(
         shaders,
         color,

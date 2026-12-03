@@ -52,6 +52,15 @@ impl DepthStencil {
             .max_depth_bounds(1.0)
     }
 
+    /// Whether a draw under this state reads or writes the depth or stencil
+    /// attachment at all: the test, or the stencil. (A depth write needs the
+    /// test on, `DB_DEPTH_CONTROL` bit 2 under bit 1.) A pipeline whose draws
+    /// do neither need not name the attachment's format
+    /// (`dynamicRenderingUnusedAttachments`).
+    pub fn uses_attachment(&self) -> bool {
+        self.depth & 0b11 != 0
+    }
+
     /// The same state as eight dynamic calls, in the order
     /// [`crate::dynamic::depth_stencil_states`] documents. The reference is
     /// not among them: it is the title's `OMSetStencilRef`.
@@ -122,6 +131,13 @@ mod tests {
     use super::*;
 
     /// The three states the title's Scaleform uses, as measured.
+    #[test]
+    fn only_a_test_or_a_stencil_uses_the_attachment() {
+        assert!(!DepthStencil::from_words([0x007007f0, 0, 0x0100ff00]).uses_attachment());
+        assert!(DepthStencil::from_words([0x002002f1, 0x00080080, 0x01ffff00]).uses_attachment());
+        assert!(DepthStencil::from_words([0x007007f2, 0, 0]).uses_attachment());
+    }
+
     #[test]
     fn scaleform_masks_decode() {
         let off = DepthStencil::from_words([0x007007f0, 0, 0x0100ff00]).state();
