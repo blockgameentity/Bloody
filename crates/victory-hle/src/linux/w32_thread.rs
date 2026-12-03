@@ -164,6 +164,15 @@ pub unsafe extern "win64" fn CreateThread(
                     while record.suspended.load(Ordering::Acquire) > 0 {
                         std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
+                    // Said once per thread: which host thread id is which title
+                    // thread, since the title's own locks name their owner by it.
+                    tracing::info!(
+                        name = %format!("guest-{started}"),
+                        // SAFETY: plain query.
+                        tid = unsafe { libc::gettid() },
+                        start = %victory_loader::linux::seh::locate(start as usize),
+                        "a title thread runs"
+                    );
                     if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
                         eprintln!(
                             "VIctory: guest thread {handle:#x} running start={}",
