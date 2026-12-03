@@ -27,10 +27,41 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         if v.dpp.is_some() || v.sdwa.is_some() {
-            return Err(Error::Unsupported {
-                offset: inst.machine.offset,
-                what: "a DPP or SDWA vector operand",
-            });
+            // A sub-dword addressing mode that names the whole dword for the
+            // destination and for every source is the instruction itself: the
+            // compiler emits it whenever it has the encoding to hand, so
+            // `v_and_b32` with `dst_sel=6, src_sel=6/6` is a plain and. Any
+            // other selection really does move bytes, and a wrong selection is
+            // a wrong picture with no error anywhere, so those are refused.
+            if let Some(sdwa) = v.sdwa
+                && sdwa.dst_sel == 6
+                && sdwa.sext == 0
+                && sdwa.src_sel.iter().all(|sel| *sel >= 6)
+            {
+                // Nothing to do: fall through to the instruction's own arm.
+            } else {
+                // Named, not lumped: which instruction wants the permutation
+                // decides whether one implementation covers it or twenty do.
+                // The selectors go in the name: which sub-dword selection a
+                // title actually uses is the whole question, and one line per
+                // distinct answer is a work list while "a SDWA operand" is not.
+                let what = match v.sdwa {
+                    Some(sdwa) => format!(
+                        "{} with SDWA dst={} src={}/{} unused={} sext={:#x}",
+                        inst.name(),
+                        sdwa.dst_sel,
+                        sdwa.src_sel[0],
+                        sdwa.src_sel[1],
+                        sdwa.dst_unused,
+                        sdwa.sext
+                    ),
+                    None => format!("{} with a DPP operand", inst.name()),
+                };
+                return Err(Error::Unsupported {
+                    offset: inst.machine.offset,
+                    what: super::body::static_name(&what),
+                });
+            }
         }
         let dst = match v.dst {
             // GFX10 `v_cmpx_*` writes EXEC and nothing else, whatever its

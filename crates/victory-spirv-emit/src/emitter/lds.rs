@@ -33,12 +33,28 @@ impl<'a> Emitter<'a> {
             addr,
             data,
             offset0,
+            offset1,
             ..
         } = &inst.fields
         else {
             return Err(unsupported(inst));
         };
         let name = inst.name();
+        // `ds_swizzle_b32` permutes lanes by a pattern the *immediate* carries,
+        // and the three encodings of that pattern (quad, row and full perm)
+        // select different bits of it. Naming the value is what makes the
+        // tally a work list: the handful of patterns a title actually uses
+        // are visible in it, and every one of them has to be right, because a
+        // wrong permutation is a wrong picture with no error anywhere.
+        if name == "ds_swizzle_b32" {
+            return Err(Error::Unsupported {
+                offset: inst.machine.offset,
+                what: super::body::static_name(&format!(
+                    "ds_swizzle_b32 with pattern {:#06x}",
+                    u16::from(*offset0) | u16::from(*offset1) << 8
+                )),
+            });
+        }
         // `ds_write2_b32` / `ds_write2st64_b32`: two dwords, at `offset0` and
         // `offset1`, each written by its own store. The `st64` form expresses
         // both offsets in units of 64 dwords.
