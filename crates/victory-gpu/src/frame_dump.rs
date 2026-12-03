@@ -122,13 +122,38 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
         return;
     }
     st.queued_draw_inputs.push((key, crate::list::views::captured_draw_bind()));
+    st.queued_roots.push(roots_summary());
+}
+
+/// The root arguments in force at record time: per root its first descriptor's
+/// eight words, then each of the next seven 32-byte slots as `tag:texslot`.
+fn roots_summary() -> String {
+    let mut out = String::new();
+    for (slot, at) in crate::list::roots::parameters(false) {
+        if at < 0x10000 {
+            continue;
+        }
+        let rd = |off: u64| -> u32 {
+            // SAFETY: a root argument addresses title memory that holds at
+            // least a few descriptors; only a dump reads it.
+            unsafe { ((at + off) as *const u32).read_unaligned() }
+        };
+        let w: Vec<String> = (0..8).map(|i| format!("{:x}", rd(i * 4))).collect();
+        let rest: Vec<String> = (1..8u64)
+            .map(|i| format!("{:x}:{}", rd(i * 32), rd(i * 32 + 24)))
+            .collect();
+        out.push_str(&format!(" r{slot}@{at:#x}=[{}|{}]", w.join(" "), rest.join(" ")));
+    }
+    out
 }
 
 /// Reads the queued previews now that the title has submitted their draws.
 fn capture_draw_inputs(st: &mut FrameState) {
     let queued = std::mem::take(&mut st.queued_draw_inputs);
-    for (key, bind) in queued {
-        let summary = preview_draw_inputs(key.0, key.1, key.2, bind);
+    let roots = std::mem::take(&mut st.queued_roots);
+    for ((key, bind), roots) in queued.into_iter().zip(roots) {
+        let mut summary = preview_draw_inputs(key.0, key.1, key.2, bind);
+        summary.push_str(&roots);
         st.draw_inputs.insert(key, summary);
     }
 }
@@ -227,6 +252,7 @@ struct FrameState {
     /// (`list::views::captured_draw_bind`): read at submission, the global
     /// "last bind" made every draw of a frame show the last draw's buffers.
     queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
+    queued_roots: Vec<String>,
     last_pass_targets: Vec<usize>,
 }
 
@@ -239,6 +265,7 @@ impl FrameState {
             written_shaders: BTreeSet::new(),
             draw_inputs: HashMap::new(),
             queued_draw_inputs: Vec::new(),
+            queued_roots: Vec::new(),
             last_pass_targets: Vec::new(),
         }
     }

@@ -94,6 +94,17 @@ pub(super) extern "win64" fn draw_indexed(
 ) {
     count_draw();
     crate::frame_dump::record_draw_inputs(indices, first, base);
+    // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
+    // index counts, to learn which draw paints which part of a picture.
+    static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_DRAW")
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    });
+    if skip.contains(&indices) {
+        return;
+    }
     record_call::draw_indexed(this, indices, instances, first, base, first_instance);
 }
 pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
