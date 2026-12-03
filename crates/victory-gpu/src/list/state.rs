@@ -219,6 +219,8 @@ pub(super) extern "win64" fn targets(
     one_range: i32,
     depth: *const u64,
 ) {
+    #[cfg(not(windows))]
+    crate::pipeline::probe::enter(this as usize);
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -366,6 +368,8 @@ pub(super) use super::ignored_state as depth_bounds;
 /// in force here -- the one made for the new primitive (a rectangle list gets
 /// its completing geometry stage, a strip its strip).
 pub(super) extern "win64" fn topology(this: This, topology: u32) {
+    #[cfg(not(windows))]
+    crate::pipeline::probe::enter(this as usize);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;

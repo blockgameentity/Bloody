@@ -1154,6 +1154,8 @@ pub(crate) mod vulkan;
 #[cfg(not(windows))]
 pub(crate) mod topology;
 #[cfg(not(windows))]
+pub(crate) mod probe;
+#[cfg(not(windows))]
 mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]

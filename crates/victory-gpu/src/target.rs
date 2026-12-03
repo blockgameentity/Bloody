@@ -437,6 +437,7 @@ static FORMATS: Mutex<Option<(Vec<i32>, Option<i32>)>> = Mutex::new(None);
 
 /// Records the formats of the pass a new target set opens.
 pub(crate) fn set_formats(color: Vec<i32>, depth: Option<i32>) {
+    crate::pipeline::probe::wrote(6);
     *FORMATS.lock() = Some((color, depth));
 }
 

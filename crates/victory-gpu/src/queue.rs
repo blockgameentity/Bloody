@@ -853,6 +853,7 @@ fn submit_to_vulkan(lists: &[This]) {
     // than where the title set them: a console bind is title-wide and a list
     // here becomes its own command buffer, so the submission is the last place
     // that can still put the arguments in force into the block a frame reads.
+    crate::pipeline::probe::submitting();
     let published = crate::list::roots::publish();
     measure_offsets(&streams, published);
     // Whether the submission's own bind is injected at all: the `None` arm

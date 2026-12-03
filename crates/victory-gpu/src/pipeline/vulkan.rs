@@ -104,6 +104,7 @@ static LAST_TOPOLOGY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// Remembers `command` as the bind in force for later lists, and the shaders
 /// it was made from.
 pub(crate) fn remember_bind(shaders: &[Arc<Shader>], command: Command) {
+    super::probe::wrote(0);
     LAST_TOPOLOGY.store(super::topology::current(), Ordering::Relaxed);
     *LAST_BIND.lock() = Some((command, shaders.to_vec()));
 }
@@ -210,6 +211,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
+    super::probe::reading("bind_command");
     bind_for(shaders, &color, depth, super::topology::current())
 }
 
@@ -361,6 +363,7 @@ pub(crate) fn set_stride(bytes: u32) -> bool {
         return false;
     }
     let mut cur = STRIDE.lock();
+    super::probe::wrote(1);
     let changed = *cur != Some(bytes);
     *cur = Some(bytes);
     changed
@@ -378,6 +381,7 @@ static BLEND: Mutex<Option<u32>> = Mutex::new(None);
 
 /// Records the blend the pipeline being bound was described with.
 pub(crate) fn set_blend(blend: Option<u32>) {
+    super::probe::wrote(3);
     *BLEND.lock() = blend;
 }
 
@@ -388,11 +392,13 @@ static DEPTH_STENCIL: Mutex<Option<[u32; 3]>> = Mutex::new(None);
 /// Records the depth and stencil state the pipeline being bound was
 /// described with.
 pub(crate) fn set_depth_stencil(words: Option<[u32; 3]>) {
+    super::probe::wrote(4);
     *DEPTH_STENCIL.lock() = words;
 }
 
 /// Records the currently bound pipeline's input layout.
 pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
+    super::probe::wrote(2);
     *ELEMENTS.lock() = elements;
 }
 

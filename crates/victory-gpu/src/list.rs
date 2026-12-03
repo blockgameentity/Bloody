@@ -1436,6 +1436,8 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "win64" fn set_pipeline(this: This, pipeline: This) {
+    #[cfg(not(windows))]
+    crate::pipeline::probe::enter(this as usize);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_binding(this, |state| state.set_pipeline(pipeline));

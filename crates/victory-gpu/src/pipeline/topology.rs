@@ -29,6 +29,7 @@ pub(crate) fn current() -> u32 {
 /// Records the title's topology, answering whether the class a pipeline is
 /// built for changed (and so the pipeline in force needs re-binding).
 pub(crate) fn set(topology: u32) -> bool {
+    super::probe::wrote(5);
     normal(TOPOLOGY.swap(topology, Ordering::Relaxed)) != normal(topology)
 }
 

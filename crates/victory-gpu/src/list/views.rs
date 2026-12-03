@@ -113,6 +113,8 @@ pub(crate) extern "win64" fn vertex_buffers(
     if views.is_null() || count == 0 {
         return;
     }
+    #[cfg(not(windows))]
+    crate::pipeline::probe::enter(this as usize);
     // SAFETY: the title passes `count` views.
     let views = unsafe { std::slice::from_raw_parts(views, count as usize) };
     let mut buffers = Vec::with_capacity(views.len());
