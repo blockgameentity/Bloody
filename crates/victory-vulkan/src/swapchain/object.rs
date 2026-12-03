@@ -56,6 +56,16 @@ pub struct Swapchain {
     views: Vec<vk::ImageView>,
     format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
+    mode: vk::PresentModeKHR,
+}
+
+/// What a caller wants of a swapchain beyond the defaults.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// A `UNORM` format over an `SRGB` one, and images that take a transfer
+    /// destination: the title's frames are already display-encoded, and a
+    /// blit into an `_SRGB` image would encode them twice.
+    pub blit: bool,
 }
 
 impl Swapchain {
@@ -73,6 +83,27 @@ impl Swapchain {
         surface: Surface,
         old: Option<vk::SwapchainKHR>,
     ) -> Result<Swapchain, String> {
+        Swapchain::with_options(
+            instance,
+            surface_loader,
+            device,
+            physical,
+            surface,
+            old,
+            Options::default(),
+        )
+    }
+
+    /// [`Swapchain::new`] with [`Options`].
+    pub fn with_options(
+        instance: &ash::Instance,
+        surface_loader: &ash::khr::surface::Instance,
+        device: &ash::Device,
+        physical: vk::PhysicalDevice,
+        surface: Surface,
+        old: Option<vk::SwapchainKHR>,
+        options: Options,
+    ) -> Result<Swapchain, String> {
         let Surface {
             handle: surface,
             width,
@@ -82,7 +113,11 @@ impl Swapchain {
         let formats =
             unsafe { surface_loader.get_physical_device_surface_formats(physical, surface) }
                 .map_err(|e| format!("surface formats: {e}"))?;
-        let format = choose_format(&formats);
+        let format = if options.blit {
+            super::choose_blit_format(&formats)
+        } else {
+            choose_format(&formats)
+        };
 
         // SAFETY: as above.
         let modes =
@@ -104,6 +139,16 @@ impl Swapchain {
         }
         let images = image_count(caps.min_image_count, caps.max_image_count);
 
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if options.blit {
+            if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                return Err(
+                    "the surface does not allow TRANSFER_DST images, so a frame cannot be blitted into it"
+                        .to_owned(),
+                );
+            }
+            usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        }
         let create = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(images)
@@ -111,7 +156,7 @@ impl Swapchain {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(composite_alpha(caps.supported_composite_alpha))
@@ -145,7 +190,13 @@ impl Swapchain {
             views,
             format,
             extent,
+            mode: present_mode,
         })
+    }
+
+    /// The present mode the swapchain was created with.
+    pub fn present_mode(&self) -> vk::PresentModeKHR {
+        self.mode
     }
 
     /// The swapchain handle, for a present.

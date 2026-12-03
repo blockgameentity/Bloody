@@ -62,7 +62,29 @@ fn instance_extensions_in(available: &[String]) -> Vec<&'static CStr> {
     if binding_report_asked() && has(vk::EXT_DEBUG_UTILS_NAME) {
         out.push(vk::EXT_DEBUG_UTILS_NAME);
     }
+    // A window's surface: the platform extension of whichever display server
+    // winit ends up on. Not in a headless run (no window), where they would
+    // only be loaded to be unused. Without them `vkCreate*SurfaceKHR` is an
+    // unresolved ash entry point and a panic, not an error (measured:
+    // `victory frames` aborted with "Unable to load create_wayland_surface_khr").
+    if !crate::surface::headless() {
+        for name in platform_surface_extensions() {
+            if has(name) {
+                out.push(name);
+            }
+        }
+    }
     out
+}
+
+/// The window-system surface extensions a build can make a surface with.
+pub(super) fn platform_surface_extensions() -> [&'static CStr; 4] {
+    [
+        vk::KHR_WAYLAND_SURFACE_NAME,
+        vk::KHR_XCB_SURFACE_NAME,
+        vk::KHR_XLIB_SURFACE_NAME,
+        vk::KHR_WIN32_SURFACE_NAME,
+    ]
 }
 
 /// The instance extensions to enable, from what the loader lists.

@@ -149,3 +149,25 @@ pub fn enclosing_extent(
         height: clamp(height, min.height, max.height),
     }
 }
+
+/// The surface format for a swapchain a frame is blitted into: `UNORM`, not
+/// `SRGB`, because the title's frames are already display-encoded and an
+/// `_SRGB` destination would encode them a second time (a blit converts
+/// through the format's transfer function). Falls back to [`choose_format`].
+pub fn choose_blit_format(available: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR {
+    for wanted in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] {
+        if let Some(found) = available
+            .iter()
+            .find(|f| f.format == wanted && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+        {
+            return *found;
+        }
+    }
+    if available.is_empty() || available.iter().any(|f| f.format == vk::Format::UNDEFINED) {
+        return vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+    }
+    choose_format(available)
+}
