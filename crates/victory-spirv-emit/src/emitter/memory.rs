@@ -50,6 +50,7 @@ impl<'a> Emitter<'a> {
             // An image access needs a descriptor, a sampler and a format,
             // none of which this emitter can state yet; refusing is the only
             // honest answer.
+            Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => self.image_bvh(b, inst),
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
