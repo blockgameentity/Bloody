@@ -261,6 +261,15 @@ Already measured on this tree — don't repeat these:
   `perf-loop.context` (handover brief) and `perf-loop.checkpoint` (fault,
   what's ruled out, next hypothesis).
 
+- Shader refusals left (`victory precompile --limit 1`, main e1cf9958 + ops
+  commit: 21,668 translate / 4,317 do not): `v_cubema_f32` 2,061, "program's
+  own constant table" 516, `v_cmp*_f16`/`v_mul_f16` (~700), computed-barycentric
+  interpolation 207, `v_ffbh_u32` 63, `v_lshrrev_b16` 58, `v_mul_hi_i32` 45.
+  `ds_*` RMW in `lds.rs` is a plain load/op/store (racy across lanes hitting one
+  address); only `ds_cmpst` is atomic. Data dirs for soaks must be outside the
+  repo (policy error otherwise). Unmeasured at run level: the 60 s saved-profile
+  run logged 8 "no Vulkan pipeline" lines vs 10 before; it did not reach compute.
+
 ## Commits and README Status
 
 **Commit as soon as a change measurably moves a number** the report prints
