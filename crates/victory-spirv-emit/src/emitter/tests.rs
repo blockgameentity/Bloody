@@ -375,7 +375,7 @@ fn compute_module(words: &[u32], vgprs: u16) -> Vec<u8> {
     compute_module_with(words, vgprs, vec![])
 }
 
-fn compute_module_with(
+pub(super) fn compute_module_with(
     words: &[u32],
     vgprs: u16,
     layout: Vec<victory_shader::native::RootParam>,

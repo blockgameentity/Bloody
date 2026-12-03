@@ -43,6 +43,10 @@ pub const VIEW_SIGNED: u32 = 1;
 /// A view of an unsigned integer format.
 pub const VIEW_INTEGER: u32 = 2;
 
+/// The slot (of the 64 in a parameter slice) that carries the base of the
+/// resource descriptor heap, which the root signature gives no slot of its own.
+pub const RESOURCE_HEAP_SLOT: u32 = 60;
+
 /// Title memory's slot in the view table: which table entry a translated
 /// shader reads a title address through.
 pub const SLOT_MEMORY: u32 = 0;

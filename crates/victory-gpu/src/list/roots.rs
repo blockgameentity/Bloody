@@ -112,7 +112,6 @@ fn set_roots(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
 /// starting at `table_host`, so shaders with `Source::Loaded` descriptors can
 /// dereference the underlying buffer directly on the GPU.
 fn stamp_table_slots(table_host: u64) {
-    use crate::descriptor::View;
     if table_host < 0x10000 {
         return;
     }
@@ -123,9 +122,17 @@ fn stamp_table_slots(table_host: u64) {
         return;
     }
     for i in 0..16u64 {
-        let slot_addr = table_host + i * 32;
+        stamp_slot(table_host + i * 32);
+    }
+}
+
+/// Stamps one 32-byte descriptor slot (see [`stamp_table_slots`]); whether it
+/// carries a device address now.
+pub(super) fn stamp_slot(slot_addr: u64) -> bool {
+    use crate::descriptor::View;
+    {
         let Some(view) = crate::descriptor::view(slot_addr) else {
-            continue;
+            return false;
         };
         let target_host = match view {
             View::Constant(buf, _) => Some(buf),
@@ -203,6 +210,7 @@ fn stamp_table_slots(table_host: u64) {
                 }
             }
         }
+        dev_addr != 0
     }
 }
 
@@ -349,7 +357,7 @@ pub(crate) fn compute_offset() -> u32 {
 
 /// The root arguments in force as the device addresses a shader reads.
 fn device_words(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
-    set_roots(compute)
+    let mut words: smallvec::SmallVec<[(u32, u64); 16]> = set_roots(compute)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
         .map(|(slot, at)| {
@@ -358,5 +366,7 @@ fn device_words(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
             crate::resource::note_published(slot, at, imported);
             (slot, crate::resource::device_address_of(at))
         })
-        .collect()
+        .collect();
+    words.extend(super::heap_roots::word());
+    words
 }

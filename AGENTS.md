@@ -320,3 +320,24 @@ pure black frame, 0 of 6 with it off (`VICTORY_COPY_MEMORY` unset); `VICTORY_DIS
 `VICTORY_COPY_MEMORY_PART=gpu` runs were not black, `host`/`VICTORY_COPY_NO_TILE=1` were still black sometimes; cause
 not found (suspects: the host half on the submitting thread, imports of source memory). Watchdog crash
 (+0x23cf683) time with it on/off: 52.3/66.3 s vs 48.5/63.5 s, no difference outside noise.
+
+## GPU freeze on the first meshlet-culling submission: RESOLVED (resource-heap root slot)
+
+(`target/loop/frz-*`, saved-profile copies, default pad, `--max-rss 16384`.) The "Next blocker" of the watchdog row
+(`GPU TIMELINE FROZEN`, Xid 109 then Xid 31, first submission using `682e3ecc7c05a276` meshlet culling) was
+**not** a loop and not barriers: `VICTORY_BARRIER_TEST=skip` + `HEAP_SYNC=0` and a validation-layer run
+(0 VUIDs) still froze. Every Xid 31 fault address had the form `0x1813f?_00xxxxxx`: a base plus an offset
+below 32 MiB. Cause: shaders with a `ResourceHeap` root param (SM 6.6 bindless, `s_load ... [s8:s9]+idx<<5`)
+have layout `slot 0`, the same slot as the title's table, so the emitter read block[0] (the table pointer)
+and added `idx*32` (clamped to 64 MiB) -- past the 64 MiB import window, so the GPU faulted.
+`SetDescriptorHeaps` was ignored on Linux; the heap base was never published. Fix: `list/heap_roots.rs`
+(captures the view heap in `heaps`, publishes its device address at block slot
+`victory_shader::emit::RESOURCE_HEAP_SLOT` = 60, the emitter reads that slot for `ResourceHeap`) and stamps
+the heap's descriptors (1,245,184 x 32 B here) like a table's: from `descriptor::record`/`copy_simple`
+(`heap_roots::wrote`) plus an 8192-slot round-robin for raw byte copies; a full scan per publish costs 5-7 ms
+(debug) and starved the title (200 frames in 70 s), so it is only done once per heap.
+Measured: before 4 of 4 `GPU TIMELINE FROZEN` at 35-48 s (Xid 31); after 6 of 6 runs (70/100/200 s) no Xid,
+no timeline wait, `ran past --for`. **New state:** the title then loads slowly (dstorage decode) and presents only
+~5.6k frames, then stops presenting (5857 frames at 200 s, 5600 at 100 s); the frame is black (0 non-bg px) --
+next blocker, not looked at (`frz-l1`, `frz-l2`). Stamped views from raw copies without a create call are only
+covered by the round-robin.

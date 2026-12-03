@@ -1825,6 +1825,7 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    crate::list::heap_roots::wrote(handle, 1);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2068,6 +2069,7 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
         return;
     };
     let len = u64::from(count) * step;
+    crate::list::heap_roots::wrote(dst, count);
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
@@ -2731,4 +2733,16 @@ mod audit_regressions {
         mirror_range(start, 3, 32);
         assert_eq!(take(), expected);
     }
+}
+
+/// The shader-visible view heap `this` is, as `(first descriptor, count,
+/// bytes per descriptor)`; `None` for a sampler heap or one shaders cannot see.
+pub(crate) fn view_heap_of(this: This) -> Option<(u64, u32, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let heap = heap(this);
+    let visible = heap.desc.flags & SHADER_VISIBLE != 0 && heap.desc.kind == VIEWS_KIND;
+    let step = increment(heap.desc.kind)?;
+    visible.then_some((heap.start, heap.desc.count, u64::from(step)))
 }

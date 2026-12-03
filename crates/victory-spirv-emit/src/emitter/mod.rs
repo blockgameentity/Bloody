@@ -70,6 +70,8 @@ mod tests_alu;
 #[cfg(test)]
 mod tests_half;
 #[cfg(test)]
+mod tests_heap;
+#[cfg(test)]
 mod tests_lds;
 #[cfg(test)]
 mod tests_valu;

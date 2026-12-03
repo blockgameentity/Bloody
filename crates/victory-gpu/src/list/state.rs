@@ -161,7 +161,15 @@ pub(super) use super::ignored_state as graphics_constant;
 pub(super) use super::ignored_state as graphics_constants;
 pub(super) use super::ignored_state as graphics_table;
 pub(super) use super::ignored_state as graphics_view;
-pub(super) use super::ignored_state as heaps;
+/// `SetDescriptorHeaps`: the view heap is the base of what a bindless shader
+/// indexes ([`super::heap_roots`]).
+pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
+    if heaps.is_null() || count == 0 || count > 2 {
+        return;
+    }
+    // SAFETY: the title passes `count` heap pointers.
+    super::heap_roots::set(unsafe { std::slice::from_raw_parts(heaps, count as usize) });
+}
 
 /// One root argument, recorded and published: `(slot, address)` becomes part
 /// of the block a translated shader reads its addresses from.

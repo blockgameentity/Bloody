@@ -407,6 +407,10 @@ impl<'a> Emitter<'a> {
         // by `param` instead of `entry.slot` read unset slots (e.g. 22) as 0.
         let layout_entry = self.program.layout.get(param);
         let slot = match layout_entry {
+            // The heap has no root-signature slot: its base has one of its own.
+            Some(entry) if entry.root == victory_shader::RootType::ResourceHeap => {
+                victory_shader::emit::RESOURCE_HEAP_SLOT
+            }
             Some(entry) => u32::from(entry.slot),
             None => u32::try_from(param).map_err(|_| Error::Unsupported {
                 offset: 0,

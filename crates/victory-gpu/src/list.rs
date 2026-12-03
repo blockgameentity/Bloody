@@ -18,6 +18,7 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod heap_roots;
 pub(crate) mod roots;
 pub(crate) mod views;
 
