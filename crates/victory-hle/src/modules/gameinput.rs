@@ -66,6 +66,9 @@ const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
 const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
+/// The first of `VICTORY_PAD`'s stick and trigger bits (above every button):
+/// left stick up, down, left, right, the right stick's four, LT, RT.
+const STICK: u32 = 1 << 20;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -849,6 +852,20 @@ fn host() -> Box<dyn Source> {
                 "DOWN" => DOWN,
                 "LEFT" => LEFT,
                 "RIGHT" => RIGHT,
+                "LB" => LEFT_SHOULDER,
+                "RB" => RIGHT_SHOULDER,
+                // Not buttons: a stick pushed to its end, a trigger pulled
+                // (`STICK` bits, turned into axes when the state is read).
+                "LS_UP" => STICK,
+                "LS_DOWN" => STICK << 1,
+                "LS_LEFT" => STICK << 2,
+                "LS_RIGHT" => STICK << 3,
+                "RS_UP" => STICK << 4,
+                "RS_DOWN" => STICK << 5,
+                "RS_LEFT" => STICK << 6,
+                "RS_RIGHT" => STICK << 7,
+                "LT" => STICK << 8,
+                "RT" => STICK << 9,
                 _ => continue,
             };
             let parse_t = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
@@ -878,7 +895,17 @@ fn host() -> Box<dyn Source> {
                             buttons |= bit;
                         }
                     }
-                    Some(PadState { buttons, ..Default::default() })
+                    let on = |n: u32| buttons & (STICK << n) != 0;
+                    let axis = |plus: u32, minus: u32| f32::from(u8::from(on(plus))) - f32::from(u8::from(on(minus)));
+                    Some(PadState {
+                        buttons: buttons & (STICK - 1),
+                        left_y: axis(0, 1),
+                        left_x: axis(3, 2),
+                        right_y: axis(4, 5),
+                        right_x: axis(7, 6),
+                        left_trigger: f32::from(u8::from(on(8))),
+                        right_trigger: f32::from(u8::from(on(9))),
+                    })
                 }
                 fn keys(&mut self) -> Vec<KeyState> {
                     Vec::new()

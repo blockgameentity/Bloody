@@ -250,14 +250,73 @@ extern "win64" fn token_result(
 /// The user never changes, and its devices are its from the start, so
 /// these callbacks are never called.
 extern "win64" fn register(
-    _: This,
-    _queue: *const c_void,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    this: This,
+    queue: *const c_void,
+    context: *mut c_void,
+    callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    tracing::info!(
+        object = format_args!("{this:p}"),
+        queue = format_args!("{queue:p}"),
+        context = format_args!("{context:p}"),
+        callback = format_args!("{callback:p}"),
+        "the title registers for a user or device change event (never raised)"
+    );
     put(out, token())
 }
+
+/// The user change event registration (`XUserRegisterForChangeEvent`): its
+/// callback is `(context, XUserLocalId, XUserChangeEvent)`.
+///
+/// `VICTORY_XUSER_EVENT=<event>@<ms>` (an experiment): raise that event
+/// (0 `SignedInAgain`, 2 `SignedOut`, 5 `Privileges`, ...) for the user on
+/// the title's queue `ms` after it registers.
+extern "win64" fn register_user(
+    this: This,
+    queue: *const c_void,
+    context: *mut c_void,
+    callback: *const c_void,
+    out: *mut u64,
+) -> HRESULT {
+    let result = register(this, queue, context, callback, out);
+    let asked = std::env::var("VICTORY_XUSER_EVENT").ok().and_then(|v| {
+        let (event, ms) = v.split_once('@').unwrap_or((v.as_str(), "0"));
+        Some((event.trim().parse::<u32>().ok()?, ms.trim().parse::<u32>().ok()?))
+    });
+    if let Some((event, ms)) = asked
+        && !callback.is_null()
+    {
+        /// The title's callback with what it is told, carried through the
+        /// queue's `(context, canceled)` call.
+        struct Raised {
+            callback: usize,
+            context: usize,
+            event: u32,
+        }
+        extern "win64" fn raise(raised: *mut c_void, canceled: bool) {
+            // SAFETY: boxed below and handed over once.
+            let raised = unsafe { Box::from_raw(raised.cast::<Raised>()) };
+            if canceled {
+                return;
+            }
+            type Change = extern "win64" fn(*mut c_void, u64, u32);
+            // SAFETY: the callback the title registered, with its signature.
+            let callback: Change = unsafe { std::mem::transmute(raised.callback) };
+            tracing::info!(event = raised.event, "a user change event is raised");
+            callback(raised.context as *mut c_void, LOCAL_ID, raised.event);
+        }
+        let raised = Box::into_raw(Box::new(Raised {
+            callback: callback as usize,
+            context: context as usize,
+            event,
+        }));
+        let submitted = xasync::submit_completion(queue, ms, raised.cast(), raise);
+        tracing::info!(event, ms, submitted, "a user change event will be raised (VICTORY_XUSER_EVENT)");
+    }
+    result
+}
+
 extern "win64" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
@@ -308,7 +367,7 @@ static VTABLE: Methods<35> = Methods([
     missing::<30> as *const (),            // 0xf0 result
     missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
     missing::<32> as *const (),            // 0x100 result
-    register as *const (),                 // 0x108 change event
+    register_user as *const (),            // 0x108 change event
     unregister as *const (),               // 0x110
 ]);
 

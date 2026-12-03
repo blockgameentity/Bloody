@@ -375,6 +375,17 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     }
 }
 
+/// Runs `callback(context, canceled)` on `queue`'s completion port after
+/// `delay_ms`: how a runtime event (a user change) reaches a title.
+pub fn submit_completion(
+    queue: *const c_void,
+    delay_ms: u32,
+    context: *mut c_void,
+    callback: extern "win64" fn(*mut c_void, bool),
+) -> HRESULT {
+    XTaskQueueSubmitDelayedCallback(queue.cast(), COMPLETION, delay_ms, context, Some(callback))
+}
+
 pub fn XTaskQueueSubmitDelayedCallback(
     handle: *const Queue,
     port: u32,
