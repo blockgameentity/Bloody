@@ -151,11 +151,15 @@ is used with many blend/depth/stride/topology/format combinations. The win from
 (b) and (c) is in the compile unit: one shader compiled once, not once per
 combination it appears in.
 
-Run-wide: `pipelines=N` is only logged for N <= 8 and powers of two
-(`vulkan.rs:615`), and 39 runs under `target/loop` logged `pipelines=128` but
-none `256`, so a 20 s run makes **128-255** pipelines **[measured]**; the exact
-count and the distinct (VS,PS) count are not in any log **[unknown]**. Step 0
-below adds both.
+Run-wide **[measured, phase 1, `--repeat 3`; 6 of 6 runs identical]**: a 20 s
+legal-screen run makes **48 pipelines** from **13 distinct (VS,PS)** pairs
+(13 VS, 13 PS, 14 shader sets, 18 VS x rect-list variants). The older
+`pipelines=128` log lines, and the "128-255" estimate drawn from them, came from
+earlier trees, before the key lost fields. Key fields in that run: 4 pass
+shapes (3 colour, 2 depth formats), 3 topologies, 5 strides, 4 blends, 2
+depth/stencils, 4 element layouts. All-dynamic state takes it from 48 to **26
+keys, 23 with the depth format dropped** too; the 12 -> 9 in the table above was
+a single frame, not the run.
 
 The title creates **84,000** pipelines while loading and draws with ~2,000
 (`pipeline/known.rs:3-7`); the shader archive holds 25,758 programs and a
@@ -279,8 +283,10 @@ Coordinate with the agents editing the listed files before starting.
    counts at exit (not just at powers of two); count null binds. Files:
    `victory-gpu/src/pipeline/vulkan.rs`, `victory-harness/src/report.rs`
    (`pipelines_built`). Proof: baseline table for the legal screen,
-   `--repeat 3` (today 128-255 pipelines, 1,995 null binds at
-   `next-legalxml`).
+   `--repeat 3`. **Done** (`d500ebfa`): 48 pipelines, 13 (VS,PS), 0 null binds.
+   The old "1,995 null binds" was the report's 2,000-line tail cap, not a
+   count: they ran about one per presented frame (5k-11k per run) and are 0
+   since `6eda30d1`.
 1. **Enable and plumb features.** Chain `ExtendedDynamicState{,2,3}Features`
    with the bits in section 2, `VertexInputDynamicState`,
    `DynamicRenderingUnusedAttachments`; add `Extensions` flags and
@@ -302,7 +308,7 @@ Coordinate with the agents editing the listed files before starting.
    (1141-1305), `victory-gpu/src/pipeline/vulkan.rs` (key 634-690, `make`),
    `pipeline/draw_state.rs`, `list.rs:1441-1520`, `list/state.rs:395-420`,
    `list/views.rs:136-160`. Proof: `pipelines=` count on the legal screen
-   (12 -> <=12; in a longer run, the drop), topology/stride re-bind paths
+   (48 -> 26, what the report's `if dynamic` line predicts), topology/stride re-bind paths
    removed (grep count 0), frames and `--assert-picture drawn` unchanged,
    `--diff` identical.
 4. **Fix the latent state with the new knobs.** Wire the title's cull
@@ -314,8 +320,9 @@ Coordinate with the agents editing the listed files before starting.
    (the legal screen's `d130` passes): `dynamicRenderingUnusedAttachments`
    removes `VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`
    (`inject.rs:41-44`). Files: `vulkan.rs` key, `pipeline.rs`. Proof:
-   `bind_in` no longer needs `command`; pipelines per frame 12 -> 10 on the
-   readme frame; VUID count stays 0.
+   `bind_in` no longer needs `command`; keys 26 -> 23 on the 20 s legal-screen
+   run (the `if dynamic` line predicts it); VUID count stays 0 with the
+   validation layer.
 6. **Simplify injection.** `inject::passes` injects only
    `{pipeline, sets, vertex, index}` from the opening-time snapshot;
    delete `bind_topology`, `stride`, `elements`, `blend`, `depth_stencil` from
