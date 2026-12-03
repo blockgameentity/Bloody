@@ -159,3 +159,37 @@ impl<'a> Emitter<'a> {
 pub(crate) fn is_compare(name: &str) -> bool {
     name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")
 }
+
+impl<'a> Emitter<'a> {
+    /// `s_cmpk_*` (SOPK): register `a` against the 16-bit immediate, sign
+    /// extended for the `_i32` forms and zero extended for `_u32`. The
+    /// caller stores the result in SCC.
+    pub(crate) fn compare_k(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        name: &str,
+        a: Id,
+        imm: Option<u16>,
+    ) -> Result<Id, Error> {
+        let signed = name.ends_with("_i32");
+        let raw = imm.unwrap_or(0);
+        let value = if signed { i32::from(raw as i16) } else { i32::from(raw) };
+        let c = b.constant_i32(value);
+        let bool_ = self.types.bool_;
+        let condition = match (&name["s_cmpk_".len()..name.len() - 4], signed) {
+            ("eq", _) => b.iequal(bool_, a, c),
+            ("lg", _) => b.inotequal(bool_, a, c),
+            ("gt", true) => b.sgt(bool_, a, c),
+            ("ge", true) => b.sge(bool_, a, c),
+            ("lt", true) => b.slt(bool_, a, c),
+            ("le", true) => b.sle(bool_, a, c),
+            ("gt", false) => b.ugt(bool_, a, c),
+            ("ge", false) => b.uge(bool_, a, c),
+            ("lt", false) => b.ult(bool_, a, c),
+            ("le", false) => b.ule(bool_, a, c),
+            _ => return Err(unsupported(inst)),
+        };
+        Ok(self.bool_value(b, condition))
+    }
+}

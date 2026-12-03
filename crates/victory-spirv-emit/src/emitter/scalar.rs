@@ -239,27 +239,7 @@ impl<'a> Emitter<'a> {
             }
             // `s_cmpk_*` (SOPK): the register against a 16-bit immediate, sign
             // extended for the `_i32` forms and zero extended for `_u32`.
-            n if n.starts_with("s_cmpk_") => {
-                let signed = n.ends_with("_i32");
-                let raw = imm.unwrap_or(0);
-                let value = if signed { i32::from(raw as i16) } else { i32::from(raw) };
-                let c = b.constant_i32(value);
-                let bool_ = self.types.bool_;
-                let condition = match (&n["s_cmpk_".len()..n.len() - 4], signed) {
-                    ("eq", _) => b.iequal(bool_, a, c),
-                    ("lg", _) => b.inotequal(bool_, a, c),
-                    ("gt", true) => b.sgt(bool_, a, c),
-                    ("ge", true) => b.sge(bool_, a, c),
-                    ("lt", true) => b.slt(bool_, a, c),
-                    ("le", true) => b.sle(bool_, a, c),
-                    ("gt", false) => b.ugt(bool_, a, c),
-                    ("ge", false) => b.uge(bool_, a, c),
-                    ("lt", false) => b.ult(bool_, a, c),
-                    ("le", false) => b.ule(bool_, a, c),
-                    _ => return Err(unsupported(inst)),
-                };
-                self.bool_value(b, condition)
-            }
+            n if n.starts_with("s_cmpk_") => self.compare_k(b, inst, n, a, *imm)?,
             // `s_cselect_b32`: SCC picks between the two operands.
             "s_cselect_b32" | "s_cselect_b64" | "s_cselect_f32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
