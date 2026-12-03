@@ -117,6 +117,9 @@ pub(crate) fn mapping_of(pid: u32, address: u64) -> Option<String> {
     None
 }
 
+/// How long to wait for the child's own all-threads stack dump.
+const STACK_DUMP_WAIT: Duration = Duration::from_secs(8);
+
 /// Captures thread stacks from a stalled child before `SIGKILL`.
 ///
 /// 1. Samples GP registers via parent-side `ptrace` first (non-destructive,
@@ -138,7 +141,10 @@ pub(crate) fn capture_stall_stacks(
             libc::kill(pid as i32, libc::SIGUSR2);
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(350);
+    // The child dumper signals each thread in turn and waits up to 200 ms for an
+    // answer, so ~60 threads need seconds, not 350 ms; the loop ends as soon as
+    // "stacks done" arrives.
+    let deadline = Instant::now() + STACK_DUMP_WAIT;
     while Instant::now() < deadline {
         {
             let t = tail.lock();
@@ -190,7 +196,6 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
         .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
         .collect();
     tids.sort();
-    tids.truncate(16);
 
     let mut out = Vec::new();
     for tid in tids {
