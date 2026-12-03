@@ -107,7 +107,7 @@ pub(super) extern "win64" fn draw_indexed(
     first_instance: u32,
 ) {
     count_draw();
-    crate::frame_dump::record_draw_inputs(indices, first, base);
+    crate::frame_dump::record_draw_inputs(indices, first, base, crate::pipeline::draw_state::snapshot(this).stride);
     // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
     // index counts, to learn which draw paints which part of a picture.
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -335,6 +335,11 @@ pub(super) extern "win64" fn targets(
     use victory_vulkan::stream::{Command, handles};
     // One pass at a time: a title that sets its targets again closes the one
     // it had, and `end_rendering` refuses a second close.
+    // What the list has bound as this pass opens: the title binds its pipeline
+    // and vertex buffers, *then* sets the targets and draws, so the state a
+    // submission injects at the top of the pass is this one, not the list's
+    // final state (`pipeline::inject::passes`).
+    crate::pipeline::draw_state::note_pass_open(this);
     list.stream_mut().push(Command::EndRendering);
     list.stream_mut().push(Command::BeginTarget {
         color: color

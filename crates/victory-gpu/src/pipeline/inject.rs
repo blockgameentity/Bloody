@@ -24,9 +24,24 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
         return stream;
     }
     let mut with = Stream::new();
+    // The state at each opening, when this list recorded one per opening: a
+    // title binds its pipeline and vertex buffers and *then* opens the pass it
+    // draws them in, so the list's final state (the last draw's) is the wrong
+    // one for the first draws of every pass. Measured: the cached-glyph rect
+    // draws (vertex stride 20) ran under the composite's pipeline and vertex
+    // buffer (stride 24) and drew nothing.
+    let openings = stream.commands().iter().filter(|c| opens_pass(c)).count();
+    let per_open = draw.opens.len() == openings;
+    let mut opened = 0usize;
     for command in stream.commands() {
         with.push(command.clone());
         if opens_pass(command) {
+            let at = per_open.then(|| &draw.opens[opened]).filter(|at| at.bind.is_some());
+            opened += 1;
+            let draw = at.unwrap_or(draw);
+            let Some((bind, shaders)) = &draw.bind else {
+                continue;
+            };
             // The pipeline is fixed to the attachment formats of the pass it
             // was made for, so the bind this list needs is the one for *this*
             // pass -- the remembered command is right only when the formats

@@ -109,7 +109,7 @@ pub(crate) fn last_pass_targets() -> Vec<usize> {
 /// Queues a compact VB/CBV input preview for one `DrawIndexed` call when
 /// `VICTORY_FRAME_DUMP` is active (at most 64 draws per frame). The title can
 /// still be filling the buffers here, so the bytes are read at submission.
-pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
+pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
     if dump_path().is_none() {
         return;
     }
@@ -122,7 +122,7 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
         return;
     }
     st.queued_draw_inputs.push((key, Some(crate::list::views::live_draw_bind())));
-    st.queued_roots.push(roots_summary());
+    st.queued_roots.push(format!(" list_stride={list_stride:?}{}", roots_summary()));
 }
 
 /// The root arguments in force at record time: per root its first descriptor's

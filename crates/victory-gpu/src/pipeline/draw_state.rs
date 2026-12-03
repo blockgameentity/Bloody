@@ -41,6 +41,18 @@ pub(crate) struct Draw {
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,
+    /// The state at each pass this list opened, in order (each with no
+    /// `opens` of its own).
+    pub(crate) opens: Vec<Draw>,
+}
+
+/// Records list `this`'s state as a pass opens.
+pub(crate) fn note_pass_open(this: crate::object::This) {
+    edit(this, |d| {
+        let mut at = d.clone();
+        at.opens.clear();
+        d.opens.push(at);
+    });
 }
 
 impl Draw {

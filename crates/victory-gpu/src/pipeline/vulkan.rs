@@ -531,7 +531,7 @@ fn make(
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if !described.is_empty() && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+        if !described.is_empty() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
             tracing::warn!(
                 stages = ?shaders,
                 stride,
@@ -604,7 +604,7 @@ fn make(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 topology,
                 format!(
-                    "blend={} z={}",
+                    "blend={} z={} s={stride}",
                     title_blend.map_or_else(|| "-".to_owned(), |b| format!("{b:08x}")),
                     title_depth
                         .map_or_else(|| "-".to_owned(), |[d, s, m]| format!("{d:08x}.{s:x}.{m:08x}")),
