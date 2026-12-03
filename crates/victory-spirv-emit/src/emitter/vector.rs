@@ -149,7 +149,89 @@ impl<'a> Emitter<'a> {
                 let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair]);
                 b.bitcast(i32_, packed)
             }
+            // `v_permlanex16_b32`: the same permutation as `v_permlane_b32`,
+            // but reaching across the whole wave. The console's `perm` operand
+            // names a lane the same way a DPP selector does, and the low five
+            // bits give the index the shuffle takes.
+            "v_permlanex16_b32" => {
+                let value = self.src_bits(b, inst, &v, 1);
+                let control = self.src_bits(b, inst, &v, 2);
+                let u32_ = self.types.u32_;
+                let thirty_one = b.constant_u32(31);
+                let control_bits = b.bitcast(u32_, control);
+                let index = b.bitwise_and(u32_, control_bits, thirty_one);
+                let group = b.constant_u32(super::dpp::SUBGROUP);
+                b.group_shuffle(i32_, group, value, index)
+            }
+            // `v_cvt_pk_u8_f32`: one f32 clamped to `0.0..=1.0`, scaled to
+            // 0..=255 and placed in byte `i` of the destination, which keeps
+            // the other bytes. One instruction, four steps.
+            "v_cvt_pk_u8_f32" => {
+                let f32_ = self.types.f32_;
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let byte = self.src_bits(b, inst, &v, 1);
+                let previous = self.src_bits(b, inst, &v, 2);
+                let zero = b.constant_f32(0.0);
+                let one = b.constant_f32(1.0);
+                let below = b.ford_less_than(bool_, value, zero);
+                let above = b.ford_greater_than(bool_, value, one);
+                let clamped = b.select(f32_, below, zero, value);
+                let clamped = b.select(f32_, above, one, clamped);
+                let scale = b.constant_f32(255.0);
+                let scaled = b.fmul(f32_, clamped, scale);
+                // Round to nearest before the convert, as the conversion
+                // instruction says it does.
+                let rounded = self.glsl(b, f32_, Glsl::RoundEven, &[scaled]);
+                let number = b.convert_f_to_u(u32_, rounded);
+                let mask = b.constant_u32(0xFF);
+                let bits = b.bitwise_and(u32_, number, mask);
+                // The byte index is scaled to a bit position in its own
+                // dword, and masked to the low five bits of the operand.
+                let seven = b.constant_u32(7);
+                let byte_bits = b.bitcast(u32_, byte);
+                let at = b.bitwise_and(u32_, byte_bits, seven);
+                let three = b.constant_u32(3);
+                let by = b.imul(u32_, at, three);
+                let placed = b.shift_left(u32_, bits, by);
+                let full = b.constant_u32(0xFF);
+                let clear = b.shift_left(u32_, full, by);
+                let keep = b.bitwise_not(u32_, clear);
+                let previous_bits = b.bitcast(u32_, previous);
+                let old = b.bitwise_and(u32_, previous_bits, keep);
+                let out = b.bitwise_or(u32_, old, placed);
+                b.bitcast(i32_, out)
+            }
             // `v_bcnt_u32_b32`: the number of set bits, `OpBitCount`.
+            // `v_bfm_b32`: a mask of `size` bits at `offset`, the vector twin
+            // of `s_bfm_b32`.
+            "v_bfm_b32" => {
+                let u32_ = self.types.u32_;
+                let bool_ = self.types.bool_;
+                let size = self.src_bits(b, inst, &v, 0);
+                let offset = self.src_bits(b, inst, &v, 1);
+                let thirty_one = b.constant_u32(31);
+                let size_bits = b.bitcast(u32_, size);
+                let offset_bits = b.bitcast(u32_, offset);
+                let size = b.bitwise_and(u32_, size_bits, thirty_one);
+                let offset = b.bitwise_and(u32_, offset_bits, thirty_one);
+                let zero = b.constant_u32(0);
+                let empty = b.iequal(bool_, size, zero);
+                let all = b.constant_u32(!0u32);
+                let thirty_two = b.constant_u32(32);
+                let below = b.isub(u32_, thirty_two, size);
+                let reach = b.shift_right_logical(u32_, all, below);
+                let near_full = b.bitwise_or(u32_, reach, all);
+                let mask = b.select(u32_, empty, zero, near_full);
+                let shifted = b.shift_left(u32_, mask, offset);
+                b.bitcast(i32_, shifted)
+            }
+            // `v_cubeid_f32` / `v_cubesc_f32` / `v_cubema_f32`: the face, the
+            // coordinate within it and the major axis of a direction, which is
+            // `GLSL.std.450`'s `CubeFaceIndex` (the face) plus the arithmetic
+            // HLSL's `cube` intrinsics do. The face is the one instruction;
+            // the others are refused by name until a title needs them.
             "v_bcnt_u32_b32" => {
                 let a = self.src_bits(b, inst, &v, 0);
                 b.bit_count(i32_, a)

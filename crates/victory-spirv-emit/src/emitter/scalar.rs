@@ -103,15 +103,6 @@ impl<'a> Emitter<'a> {
             // `s_brev_b32`: the whole dword reversed, bit 0 to bit 31. The
             // core instruction, not a loop of shifts: one opcode and exact.
             "s_brev_b32" => b.bit_reverse(i32_, a),
-            // `s_bitset1_b32`: `a | (1 << b[4:0])`.
-            "s_bitset1_b32" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let thirty_one = b.constant_i32(31);
-                let at = b.bitwise_and(i32_, c, thirty_one);
-                let one = b.constant_i32(1);
-                let bit = b.shift_left(i32_, one, at);
-                b.bitwise_or(i32_, a, bit)
-            }
             "s_mul_i32" | "s_mulk_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 b.imul(i32_, a, c)
@@ -291,6 +282,24 @@ impl<'a> Emitter<'a> {
             // `s_ff1_i32_b32`: the index of the least significant set bit, or
             // -1 when there is none, which is `FindILsb` exactly.
             "s_ff1_i32_b32" => self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]),
+            // `s_ff1_i32_b64`: the pair's lowest set bit, and -1 when neither
+            // dword has one. The high dword's index is 32 more than its own.
+            "s_ff1_i32_b64" => {
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let low = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]);
+                let high = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[c]);
+                let minus_one = b.constant_i32(-1);
+                let none_low = b.iequal(bool_, low, minus_one);
+                let thirty_two = b.constant_i32(32);
+                let placed = b.iadd(i32_, high, thirty_two);
+                let picked = b.select(i32_, none_low, placed, low);
+                // Neither dword set: the high's -1 + 32 would be 31, so the
+                // pair answers -1 explicitly.
+                let none_high = b.iequal(bool_, high, minus_one);
+                let both = b.logical_and(bool_, none_low, none_high);
+                b.select(i32_, both, minus_one, picked)
+            }
             // `s_flbit_i32_b32`: 31 minus the most significant set bit, so a
             // zero answers 32: `31 - FindUMsb`, which is -1 for zero.
             "s_flbit_i32_b32" => {
@@ -363,7 +372,16 @@ impl<'a> Emitter<'a> {
                 self.bool_value(b, condition)
             }
             // `s_bcnt1_i32_b32`: the number of set bits, one instruction.
+            // `s_bcnt1_i32_b32` / `s_bcnt1_i32_b64`: the number of set bits.
+            // The 64-bit form counts the pair, and `OpBitCount` of the two
+            // dwords summed is the same number.
             "s_bcnt1_i32_b32" => b.bit_count(i32_, a),
+            "s_bcnt1_i32_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let low = b.bit_count(i32_, a);
+                let high = b.bit_count(i32_, c);
+                b.iadd(i32_, low, high)
+            }
             // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
             // carry in, and SCC set to the carry out (a wrap) or the borrow
             // (the subtrahend was above the minuend).
