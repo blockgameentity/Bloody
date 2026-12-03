@@ -33,8 +33,6 @@ pub(crate) type Formats = (Vec<i32>, Option<i32>);
 pub(crate) struct State {
     /// The graphics bind in force, and the shaders it was made from.
     pub(crate) bind: Option<(Command, Shaders)>,
-    /// The topology class `bind` was made for.
-    pub(crate) bind_topology: Option<u32>,
     /// `IASetPrimitiveTopology`, as stated.
     pub(crate) topology: Option<u32>,
     /// The vertex stride last stated.

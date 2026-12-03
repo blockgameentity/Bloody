@@ -97,7 +97,6 @@ pub(crate) fn counts() -> (u64, u64) {
 /// does not.
 pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, command: Command) {
     super::draw_state::edit(this, |d| {
-        d.bind_topology = Some(d.topology_class());
         d.bind = Some((command, Arc::clone(shaders)));
     });
 }
@@ -227,7 +226,7 @@ pub(crate) fn bind_in(draw: &State, shaders: &[Arc<Shader>], command: &Command) 
         shaders,
         &color,
         depth.map(|(_, _, format)| format.as_raw()),
-        draw.bind_topology.unwrap_or(draw.topology_class()),
+        draw.topology_class(),
     )
 }
 
