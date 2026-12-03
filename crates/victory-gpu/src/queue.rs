@@ -872,38 +872,21 @@ fn submit_to_vulkan(lists: &[This]) {
         }
     }
     // Every submitted list gets *its own* pipeline state, the one it set
-    // between its `Reset` and now. A list that set no pipeline runs with the
-    // one the list before it in this submission ended on (counted: D3D12
-    // itself would run it with none).
-    let streams: Vec<victory_vulkan::stream::Stream> = {
-        let mut carried: Option<crate::pipeline::draw_state::Draw> = None;
-        let mut inherited = 0u32;
-        let out = streams
-            .into_iter()
-            .zip(lists.iter().copied())
-            .map(|(stream, list)| {
-                let own = crate::pipeline::draw_state::snapshot(list);
-                let draw = if own.bind.is_some() {
-                    carried = Some(own.clone());
-                    own
-                } else if let Some(before) = &carried {
-                    inherited += 1;
-                    before.clone()
-                } else {
-                    return stream;
-                };
-                crate::pipeline::inject::passes(stream, &draw)
-            })
-            .collect();
-        if inherited > 0 {
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let n = SAID.fetch_add(inherited.into(), Ordering::Relaxed) + u64::from(inherited);
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(n, "lists submitted without a pipeline of their own ran with the previous list's");
+    // between its `Reset` and now. A list that set none has none (D3D12: a
+    // fresh list has no pipeline): its draws are refused at recording and
+    // counted (`inject::edges`), never run under another list's pipeline.
+    let streams: Vec<victory_vulkan::stream::Stream> = streams
+        .into_iter()
+        .zip(lists.iter().copied())
+        .map(|(stream, list)| {
+            let own = crate::pipeline::draw_state::snapshot(list);
+            if own.bind.is_none() {
+                crate::pipeline::inject::edges::list_without_pipeline(&stream);
+                return stream;
             }
-        }
-        out
-    };
+            crate::pipeline::inject::passes(stream, &own)
+        })
+        .collect();
     let Some(queue) = crate::record::shared() else {
         return;
     };

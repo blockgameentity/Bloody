@@ -83,7 +83,7 @@ pub(crate) fn made_ms() -> (u64, u64) {
 /// Binds answered "not yet" because a worker was still making the pipeline.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
-/// How many binds waited for a worker's pipeline (`VICTORY_ASYNC_PIPELINES=1`).
+/// How many binds waited for a worker's pipeline (async compiling, the default).
 pub(crate) fn pending() -> u64 {
     PENDING.load(Ordering::Relaxed)
 }
