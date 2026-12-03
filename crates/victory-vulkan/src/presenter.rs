@@ -272,6 +272,7 @@ impl Presenter {
                 .present(self.device.queue(), index as u32, self.rendered[index])?;
         drop(queue);
         self.stats.frame(began, std::time::Duration::ZERO);
+        self.stats.publish(self.size);
         self.last = status;
         Ok(status)
     }

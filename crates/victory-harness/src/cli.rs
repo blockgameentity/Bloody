@@ -102,6 +102,10 @@ pub struct Options {
     /// (`VICTORY_SPEED`): 2 reaches a title's later states in half the
     /// wall-clock time. `None` is 1, the title's real speed.
     pub speed: Option<f64>,
+    /// `--window`: the child is not told `VICTORY_HEADLESS`, so it opens a
+    /// window and a swapchain, and the report gains the present statistics.
+    /// One window at a time: refused with `--parallel` above 1.
+    pub window: bool,
     /// Which frames to write as PNGs (`--screenshot <N|all|every:N>`).
     /// Passed to the child as `VICTORY_SCREENSHOT`.
     ///
@@ -229,6 +233,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         // behaviour, `--skip-movie 1` for the intros only.
         skip_movie: Some("all".to_owned()),
         speed: None,
+        window: false,
     };
     let mut argv = argv.peekable();
     while let Some(arg) = argv.next() {
@@ -278,6 +283,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--vram" => options.vram = Some(value("--vram")?.parse()?),
             "--no-vram" => options.vram = None,
             "--cpu" => options.cpu = true,
+            "--window" => options.window = true,
             "--no-cpu" => options.cpu = false,
             "--disasm" => options.disasm = true,
             "--no-disasm" => options.disasm = false,
@@ -350,7 +356,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
-                     [--skip-movie 1|all | --no-skip-movie] [--speed N] \
+                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--window] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );
@@ -358,6 +364,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             other => anyhow::bail!("unknown argument {other}: see --help"),
         }
+    }
+    if options.window && options.parallel > 1 {
+        anyhow::bail!(
+            "--window opens a real window on the desktop: one at a time, so --parallel stays 1 (got {})",
+            options.parallel
+        );
     }
     let modes = usize::from(options.bisect_blank)
         + usize::from(options.bisect_hidden.is_some())
@@ -402,6 +414,23 @@ mod tests {
             Some(0x140000100)
         );
         assert_eq!(WatchSpec::Rva(0x100).resolve(None), None);
+    }
+
+    #[test]
+    fn a_window_run_is_one_at_a_time() {
+        let args = |extra: &[&str]| {
+            extra
+                .iter()
+                .chain(["--", "true"].iter())
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(parse(args(&["--window"])).unwrap().window);
+        assert!(!parse(args(&[])).unwrap().window);
+        assert!(parse(args(&["--window", "--parallel", "1"])).is_ok());
+        let refused = parse(args(&["--window", "--parallel", "2"])).err().unwrap();
+        assert!(refused.to_string().contains("one at a time"), "{refused}");
     }
 
     #[test]

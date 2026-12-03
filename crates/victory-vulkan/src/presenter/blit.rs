@@ -152,6 +152,7 @@ impl Presenter {
         }
         self.last = status;
         self.stats.frame(began, blocked);
+        self.stats.publish(self.size);
         Ok(status)
     }
 

@@ -62,8 +62,10 @@ pub fn present_for(for_seconds: f64, clear: [f32; 4]) -> Result<Frames, String> 
     };
     victory_window::run(event_loop, &mut run)
         .map_err(|e| format!("the event loop stopped: {e}"))?;
-    if let Some(presenter) = run.presenter.as_ref() {
-        print!("present stats  {}", presenter.stats.json(presenter.size()));
+    if let Some(presenter) = run.presenter.as_mut() {
+        let size = presenter.size();
+        presenter.stats.flush(size);
+        print!("present stats  {}", presenter.stats.json(size));
     }
     Ok(run.frames)
 }

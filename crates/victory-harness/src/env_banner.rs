@@ -19,6 +19,7 @@ const INTERNAL_VARS: &[&str] = &[
     "VICTORY_SKIP_MOVIE",
     "VICTORY_SPEED",
     "VICTORY_TRACE_FILE",
+    "VICTORY_WINDOW_STATS",
     "VICTORY_FRAME_DUMP",
 ];
 
@@ -79,6 +80,9 @@ pub fn collect_from(
     }
     if options.dump_passes {
         out.push("--dump-passes".to_owned());
+    }
+    if options.window {
+        out.push("--window".to_owned());
     }
     out.sort();
     out.dedup();

@@ -1,10 +1,11 @@
 //! What a window's presents did: the numbers a windowed soak reports.
 //!
 //! Frame duration is the gap between the ends of two consecutive presents (the
-//! title's cadence as the screen is given it), and `blocked` is how long the
-//! presenting thread sat in the acquire: with FIFO that is the pacing, and a
-//! `blocked` near zero with a short duration means nothing is holding the title
-//! to the display.
+//! title's cadence as the screen is given it); `call` is the whole present call
+//! and `blocked` the part of it spent in the acquire. On this NVIDIA driver the
+//! FIFO pacing shows up in `call` (the queue present blocks), not in the
+//! acquire, so `blocked` near zero with a `call` of one refresh interval is a
+//! paced run, and a `call` far under the gap is a title that is slow itself.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ pub struct Stats {
     work_ms: Vec<f32>,
     started: Instant,
     last: Option<Instant>,
+    published: Option<Instant>,
 }
 
 /// Percentiles of one series.
@@ -84,6 +86,7 @@ impl Stats {
             work_ms: Vec::new(),
             started: Instant::now(),
             last: None,
+            published: None,
         }
     }
 
@@ -106,6 +109,26 @@ impl Stats {
         self.resize_waits_ms.push(waited.as_secs_f64() * 1000.0);
     }
 
+    /// Writes [`Stats::json`] to `VICTORY_WINDOW_STATS` when that names a file,
+    /// at most once a second (the soak ends a run with SIGKILL, so there is no
+    /// exit to write at: the same convention as `VICTORY_GPU_STATS`).
+    pub fn publish(&mut self, size: (u32, u32)) {
+        let Some(path) = std::env::var_os("VICTORY_WINDOW_STATS") else {
+            return;
+        };
+        if self.published.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.published = Some(Instant::now());
+        let _ = std::fs::write(path, self.json(size));
+    }
+
+    /// [`Stats::publish`] now, whatever the clock says: the last write of a run.
+    pub fn flush(&mut self, size: (u32, u32)) {
+        self.published = None;
+        self.publish(size);
+    }
+
     /// Frame-to-frame gap summary, in ms.
     pub fn durations(&self) -> Summary {
         Summary::of(&self.durations_ms)
@@ -125,11 +148,11 @@ impl Stats {
         let fps = if d.mean > 0.0 { 1000.0 / d.mean } else { 0.0 };
         format!(
             "{{\"present_mode\":\"{}\",\"frames\":{},\"ran_s\":{:.3},\"fps\":{:.2},\
-             \"duration_ms\":{{\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3},\"mean\":{:.3}}},\
-             \"blocked_ms\":{{\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\
-             \"call_ms\":{{\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\
-             \"recreations\":{},\"out_of_date\":{},\"suboptimal\":{},\
-             \"resize_wait_ms_max\":{:.3},\"width\":{},\"height\":{}}}\n",
+             \"duration_p50_ms\":{:.3},\"duration_p99_ms\":{:.3},\"duration_max_ms\":{:.3},\
+             \"duration_mean_ms\":{:.3},\"blocked_p50_ms\":{:.3},\"blocked_p99_ms\":{:.3},\
+             \"blocked_max_ms\":{:.3},\"call_p50_ms\":{:.3},\"call_p99_ms\":{:.3},\
+             \"call_max_ms\":{:.3},\"recreations\":{},\"out_of_date\":{},\"suboptimal\":{},\
+             \"resize_wait_max_ms\":{:.3},\"width\":{},\"height\":{}}}\n",
             self.mode, self.frames, ran, fps, d.p50, d.p99, d.max, d.mean, b.p50, b.p99, b.max,
             w.p50, w.p99, w.max, self.recreations, self.out_of_date, self.suboptimal,
             self.worst_resize_wait_ms(), size.0, size.1,
