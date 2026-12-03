@@ -136,7 +136,7 @@ fn notify(h: Hinternet, status: u32, info: usize, len: u32) {
     let Some((cb, mask, ctx)) = with_request(h, |r| (r.callback, r.notifications, r.context)) else {
         return;
     };
-    tracing::info!(h, status = format_args!("{status:#x}"), cb = format_args!("{cb:#x}"), mask = format_args!("{mask:#x}"), "fake WinHTTP notify");
+    tracing::debug!(h, status = format_args!("{status:#x}"), cb = format_args!("{cb:#x}"), mask = format_args!("{mask:#x}"), "fake WinHTTP notify");
     if cb == 0 || mask & status == 0 {
         return;
     }
@@ -333,7 +333,7 @@ pub fn read(h: Hinternet, buffer: *mut c_void, len: u32, out: *mut u32) -> i32 {
 
 pub fn set_option(h: Hinternet, option: u32, buffer: *const c_void, len: u32) -> Option<i32> {
     if owns(h) {
-        tracing::info!(h, option, len, "fake WinHTTP set option");
+        tracing::debug!(h, option, len, "fake WinHTTP set option");
     }
     with_request(h, |r| {
         if option == OPTION_CONTEXT_VALUE && !buffer.is_null() && len as usize >= 8 {

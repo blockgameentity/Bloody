@@ -53,6 +53,30 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 /// frame is scanned for a word that names the title's image -- the same shape
 /// as the `_exit` capture stub's scan, narrowed to words `locate` can name.
 #[inline(never)]
+/// `VICTORY_WATCH_HANDLE=<hex>[,<hex>...]`: a signal on one of these handles
+/// is logged with the thread and the title frame that sent it (who is meant
+/// to wake a thread that waits forever).
+fn watched(handle: usize, what: &str) {
+    static LIST: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_WATCH_HANDLE")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|p| usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if list.contains(&handle) {
+        let thread = std::thread::current();
+        tracing::info!(
+            "{what}({handle:#x}) by {} in {}",
+            thread.name().unwrap_or("unnamed"),
+            title_frame()
+        );
+    }
+}
+
 fn title_frame() -> String {
     let mut here = 0usize;
     // SAFETY: reads this thread's own stack pointer; nothing is written.
@@ -320,7 +344,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
         }
         if !said && began.elapsed() > Duration::from_secs(3) {
             said = true;
-            if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+            if std::env::var_os("VICTORY_HLE_TRACE").is_some() || std::env::var_os("VICTORY_WAIT_TRACE").is_some() {
                 // The thread matters and a return address here does not: the
                 // line used to print `caller 0x0`, because `[rsp]` inside this
                 // frame is not the title's return address at all. A title that
@@ -394,6 +418,7 @@ pub extern "win64" fn CreateEventExW(
 
 /// `SetEvent`: signalled, and a manual-reset event stays so.
 pub extern "win64" fn SetEvent(handle: usize) -> i32 {
+    watched(handle, "SetEvent");
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -519,6 +544,7 @@ pub extern "win64" fn ReleaseSemaphore(
         return 0;
     };
     let release = u32::try_from(release).unwrap_or(0);
+    watched(handle, "ReleaseSemaphore");
     let mut state = object.state.lock();
     if let Some(had) = release.checked_add(state.count).filter(|sum| *sum <= state.max) {
         if !previous.is_null() {
