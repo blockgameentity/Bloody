@@ -85,6 +85,8 @@ pub fn soak_with_env(
     // because the soak ends it with SIGKILL and there is no exit to log at.
     let pipeline_stats = options.out.join(format!("pipelines-{attempt_id}-{seq}.json"));
     let _ = std::fs::remove_file(&pipeline_stats);
+    let gpu_stats_path = options.out.join(format!("gpu-stats-{attempt_id}-{seq}.json"));
+    let _ = std::fs::remove_file(&gpu_stats_path);
 
     let mut cmd = Command::new(&options.command[0]);
     cmd.args(&options.command[1..])
@@ -97,6 +99,7 @@ pub fn soak_with_env(
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_LOG_FILE", &log_file)
         .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
+        .env("VICTORY_GPU_STATS", &gpu_stats_path)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
@@ -436,6 +439,8 @@ pub fn soak_with_env(
         Some(std::path::Path::new(&log_file)),
     );
 
+    let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
+
     let frame_dump = frame_dump_path
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -472,6 +477,7 @@ pub fn soak_with_env(
         overrides: crate::env_banner::collect(options),
         frame_dump,
         pipelines,
+        gpu_stats,
         revision: crate::revision::current(),
     })
 }

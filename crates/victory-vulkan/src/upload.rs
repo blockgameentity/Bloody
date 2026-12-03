@@ -251,6 +251,7 @@ fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), Strin
     // synchronous host copy; the image is in `SHADER_READ_ONLY_OPTIMAL`.
     unsafe { device.device().copy_memory_to_image(&info) }
         .map_err(|e| format!("vkCopyMemoryToImage: {e}"))?;
+    crate::stats::host_copy(bytes.len() as u64);
     tracing::debug!(
         width = description.width,
         height = description.height,
@@ -323,7 +324,9 @@ pub unsafe fn refresh_region(
     // SAFETY: the rows read lie in mip 0 (checked against the extent above
     // and vouched for by the caller); the image is in the layout named.
     unsafe { device.device().copy_memory_to_image(&info) }
-        .map_err(|e| format!("vkCopyMemoryToImage (region): {e}"))
+        .map_err(|e| format!("vkCopyMemoryToImage (region): {e}"))?;
+    crate::stats::host_copy(u64::from(height.div_ceil(block_h)) * u64::from(width.div_ceil(block_w)) * element);
+    Ok(())
 }
 
 #[cfg(test)]

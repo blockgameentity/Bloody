@@ -365,6 +365,7 @@ impl CommandBuffer<'_> {
             tracing::warn!("a barrier was skipped: the device has no synchronization2");
             return;
         }
+        crate::stats::barrier();
         let memory: Vec<vk::MemoryBarrier2<'_>> =
             barriers.iter().filter_map(|b| b.memory()).collect();
         let images: Vec<vk::ImageMemoryBarrier2<'_>> =

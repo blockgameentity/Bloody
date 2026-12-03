@@ -1,0 +1,229 @@
+//! What the hand-made rings and descriptor slots cost, counted: the numbers
+//! `docs/vulkan-1.4.md` step 1 asks for.
+//!
+//! Three questions, none answerable from a log line: does a recorded draw's
+//! Set 1 slot get rebound before the submission that carries it has run
+//! (`slot_reuse_inflight`), does the 4,096-slice root-parameter ring wrap onto
+//! a slice a submission in flight still reads (`slice_overwrites_inflight`),
+//! and how big is a submission (slices, texture binds, barriers, pass opens).
+//!
+//! "In flight" needs two numbers the recorder owns: the timeline value the
+//! *next* submission will carry ([`issued`], bumped by the queue) and the value
+//! the GPU has reached ([`watch`] registers the timeline). A draw recorded now
+//! is carried by `issued + 1`; what it named is safe to overwrite once the GPU
+//! has reached that value.
+//!
+//! The harness ends a run with SIGKILL, so with `VICTORY_GPU_STATS=<file>`
+//! the totals are rewritten (at most every 200 ms, at a submission) beside and
+//! renamed over the old file: exact to within 200 ms whenever the run ends.
+//! A flat JSON object of numbers, read back by `victory-harness`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use crate::pipeline::PARAMETERS_SLICES;
+use crate::sync::Timeline;
+
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TIMELINE: Mutex<Option<Arc<Timeline>>> = Mutex::new(None);
+
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-submission accumulator: the total, and the largest single submission.
+struct Gauge {
+    now: AtomicU64,
+    max: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Gauge {
+    const fn new() -> Gauge {
+        Gauge {
+            now: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
+    fn add(&self, n: u64) {
+        self.now.fetch_add(n, Relaxed);
+        self.total.fetch_add(n, Relaxed);
+    }
+    /// Closes the submission: its size joins the maximum.
+    fn close(&self) {
+        self.max.fetch_max(self.now.swap(0, Relaxed), Relaxed);
+    }
+}
+
+static SLICES: Gauge = Gauge::new();
+static BINDS: Gauge = Gauge::new();
+static BARRIERS: Gauge = Gauge::new();
+static PASSES: Gauge = Gauge::new();
+
+static SLICE_OVERWRITES_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static SLICE_STAMPS: [AtomicU64; PARAMETERS_SLICES as usize] =
+    [const { AtomicU64::new(0) }; PARAMETERS_SLICES as usize];
+
+static SLOT_REBINDS: AtomicU64 = AtomicU64::new(0);
+static SLOT_REUSE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+/// Per slot: the value of the submission that last carried a draw naming it.
+static SLOT_NAMED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+static HOST_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static HOST_COPIES: AtomicU64 = AtomicU64::new(0);
+
+static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Registers the timeline the GPU's progress is read from.
+pub fn watch(timeline: Arc<Timeline>) {
+    *TIMELINE.lock() = Some(timeline);
+    STARTED.lock().get_or_insert_with(Instant::now);
+}
+
+/// The value a draw recorded now is carried by.
+fn carrier() -> u64 {
+    ISSUED.load(Relaxed) + 1
+}
+
+/// Whether the GPU has reached `value`, reading the timeline only when the
+/// cached answer says no.
+fn reached(value: u64) -> bool {
+    if value <= DONE.load(Relaxed) {
+        return true;
+    }
+    let now = TIMELINE.lock().as_ref().and_then(|t| t.value().ok());
+    if let Some(now) = now {
+        DONE.fetch_max(now, Relaxed);
+    }
+    value <= DONE.load(Relaxed)
+}
+
+/// A submission with timeline `value` went to the queue: closes the
+/// per-submission gauges and, at most every 200 ms, rewrites the file.
+pub fn issued(value: u64) {
+    ISSUED.fetch_max(value, Relaxed);
+    SUBMISSIONS.fetch_add(1, Relaxed);
+    for gauge in [&SLICES, &BINDS, &BARRIERS, &PASSES] {
+        gauge.close();
+    }
+    publish();
+}
+
+/// A root-parameter slice `idx` was written for a draw: counts it, and notes
+/// when it overwrites a slice a submission that has not run still reads.
+pub fn slice_written(idx: u64) {
+    SLICES.add(1);
+    let then = SLICE_STAMPS[idx as usize].swap(carrier(), Relaxed);
+    if then != 0 && !reached(then) {
+        SLICE_OVERWRITES_INFLIGHT.fetch_add(1, Relaxed);
+    }
+}
+
+/// A draw names Set 1 `slot` (a bind or a cache hit).
+pub fn slot_named(slot: u32) {
+    let mut named = SLOT_NAMED.lock();
+    if named.len() <= slot as usize {
+        named.resize(slot as usize + 1, 0);
+    }
+    named[slot as usize] = carrier();
+}
+
+/// `slot` is about to hold another view. It was occupied if a draw ever named it:
+/// counts a rebind, and one the carrying submission has not run for.
+pub fn slot_rebound(slot: u32) {
+    BINDS.add(1);
+    let then = SLOT_NAMED.lock().get(slot as usize).copied().unwrap_or(0);
+    if then != 0 {
+        SLOT_REBINDS.fetch_add(1, Relaxed);
+        if !reached(then) {
+            SLOT_REUSE_INFLIGHT.fetch_add(1, Relaxed);
+        }
+    }
+    slot_named(slot);
+}
+
+/// One `vkCmdPipelineBarrier2` was recorded.
+pub fn barrier() {
+    BARRIERS.add(1);
+}
+
+/// One `vkCmdBeginRendering` was recorded (a `BeginTarget` or a reopen).
+pub fn pass_opened() {
+    PASSES.add(1);
+}
+
+/// `bytes` went to an image by `vkCopyMemoryToImage`.
+pub fn host_copy(bytes: u64) {
+    HOST_COPIES.fetch_add(1, Relaxed);
+    HOST_COPY_BYTES.fetch_add(bytes, Relaxed);
+}
+
+fn json() -> String {
+    let uptime = STARTED.lock().map_or(0, |t| t.elapsed().as_millis() as u64);
+    let fields: Vec<(&str, u64)> = vec![
+        ("uptime_ms", uptime),
+        ("submissions", SUBMISSIONS.load(Relaxed)),
+        ("slices_total", SLICES.total.load(Relaxed)),
+        ("slices_max_per_submission", SLICES.max.load(Relaxed)),
+        ("slice_ring", PARAMETERS_SLICES),
+        ("slice_overwrites_inflight", SLICE_OVERWRITES_INFLIGHT.load(Relaxed)),
+        ("texture_binds", BINDS.total.load(Relaxed)),
+        ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
+        ("slot_rebinds", SLOT_REBINDS.load(Relaxed)),
+        ("slot_reuse_inflight", SLOT_REUSE_INFLIGHT.load(Relaxed)),
+        ("barriers_total", BARRIERS.total.load(Relaxed)),
+        ("barriers_max_per_submission", BARRIERS.max.load(Relaxed)),
+        ("passes_total", PASSES.total.load(Relaxed)),
+        ("passes_max_per_submission", PASSES.max.load(Relaxed)),
+        ("host_copies", HOST_COPIES.load(Relaxed)),
+        ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
+        ("issued", ISSUED.load(Relaxed)),
+    ];
+    let body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
+    format!("{{{}}}", body.join(","))
+}
+
+fn publish() {
+    let Some(path) = std::env::var_os("VICTORY_GPU_STATS") else {
+        return;
+    };
+    {
+        let mut last = LAST_WRITE.lock();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let path = std::path::PathBuf::from(path);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, json()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_totals_are_a_flat_object_of_numbers() {
+        let text = json();
+        assert!(text.starts_with("{\"uptime_ms\":") && text.ends_with('}'));
+        assert!(!text.contains('['));
+    }
+
+    #[test]
+    fn a_gauge_keeps_the_largest_submission() {
+        let g = Gauge::new();
+        g.add(3);
+        g.close();
+        g.add(2);
+        g.close();
+        assert_eq!(g.max.load(Relaxed), 3);
+        assert_eq!(g.total.load(Relaxed), 5);
+    }
+}

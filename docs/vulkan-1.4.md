@@ -713,9 +713,9 @@ Ranked by (value x certainty) / (risk x edit-conflict):
 
 ## 7. Left [unknown], with how to settle each
 
-* Whether a title run wraps set 1's 255 slots or the 4,096-slice ring in flight:
+* **[measured, step 1]** Whether a title run wraps set 1's 255 slots or the 4,096-slice ring in flight: it does not, on the legal screen or the legal walk. Counters: 30-43 texture binds in a whole 30-70 s run (8 max per submission), 0 rebinds of a named slot, 0 slices overwritten in flight, 124 slices max per submission (ring 4,096). Steps 5 and 8 stay optimisations plus headroom for the world, not bug fixes. `target/loop/s1-legal`, `s1-walk`. Caveat: a draw is stamped with the value of the *next* submission, so a list executed in a later one is under-counted (never over-counted).
   step 1 counters (`VICTORY_SLICE_STAMP=1` already detects the second).
-* `frame=1985 draws=9658` per-frame or cumulative: step 1 (draws per submission).
+* **[measured, step 1]** `frame=1985 draws=9658` is cumulative: a submission carries 83-124 slices at most (4.8 barriers and 2.2 pass opens on average, 0.4-0.7 MiB/s of host image copy).
 * `gpu-allocator`'s ability to carry `VkMemoryPriorityAllocateInfoEXT`: read the
   pinned version's `AllocationCreateDesc` (3.10).
 * NVIDIA's `VkDeviceFaultAddressInfoEXT` contents: provoke a fault (step 3).

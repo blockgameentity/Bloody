@@ -510,10 +510,8 @@ pub struct Bound {
 /// every address a shader converts from the block is zero, which is a vertex
 /// with no position and no fragment at all.
 ///
-/// A `std::sync::Mutex` here because this crate has no `parking_lot`
-/// dependency; the lock is taken for one u64 write and never held across a
-/// call, so there is nothing for a panic to poison.
-static PARAMETERS: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+/// The lock is taken for one u64 read/write and never held across a call.
+static PARAMETERS: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
 
 /// Whether the parameters block's memory is `HOST_COHERENT`. `Class::Upload`
 /// asks for it; the memory type the driver picks is the answer, and a host write
@@ -620,7 +618,7 @@ static PUBLISH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 fn write_slice(words: &[(u32, u64)]) -> u32 {
     let serial = PUBLISH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let Some(base) = *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some(base) = *PARAMETERS.lock() else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
@@ -632,6 +630,7 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
     let idx = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PARAMETERS_SLICES;
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
     let seq_index = u64::from(idx);
+    crate::stats::slice_written(seq_index);
     // SAFETY: the ring buffer is mapped for the process's life with size
     // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
     unsafe {
@@ -771,7 +770,7 @@ impl Bound {
             // reads or writes them.
             Ok(pointer) => {
                 unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) };
-                *PARAMETERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(pointer as usize);
+                *PARAMETERS.lock() = Some(pointer as usize);
             }
             Err(e) => {
                 // SAFETY: as above, in the reverse order of creation.

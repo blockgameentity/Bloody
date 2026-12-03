@@ -105,6 +105,7 @@ impl CommandBuffer<'_> {
         // views they name borrow for the duration of the call, and the
         // device was created with dynamic rendering enabled.
         unsafe { device.cmd_begin_rendering(self.raw(), &info) };
+        crate::stats::pass_opened();
         self.pass_open.set(true);
         // The pass's whole area, as viewport 0 and scissor 0.
         //
@@ -163,6 +164,7 @@ impl CommandBuffer<'_> {
         }
         // SAFETY: as `begin_rendering`.
         unsafe { self.device().cmd_begin_rendering(self.raw(), &info) };
+        crate::stats::pass_opened();
         self.pass_open.set(true);
         self.set_viewport(&[viewport_of(extent)]);
         self.set_scissor(&[scissor_of(extent)]);

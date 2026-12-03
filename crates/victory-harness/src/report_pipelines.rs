@@ -104,7 +104,7 @@ impl PipelineStats {
 }
 
 /// `{"name":1,"other":2}` into pairs; anything else is skipped.
-fn parse(text: &str) -> Vec<(String, u64)> {
+pub(crate) fn parse(text: &str) -> Vec<(String, u64)> {
     text.trim()
         .trim_start_matches('{')
         .trim_end_matches('}')

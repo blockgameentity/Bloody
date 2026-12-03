@@ -181,6 +181,7 @@ impl Recorder {
         }
         let ring = Ring::new(device, slots)?;
         let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
+        victory_vulkan::stats::watch(std::sync::Arc::clone(&timeline));
         Ok(Recorder {
             timeline,
             ring,
@@ -276,6 +277,7 @@ impl Recorder {
         self.ring
             .submit(&slots, &self.timeline, None, value)?;
         self.next = value;
+        victory_vulkan::stats::issued(value);
         Ok(value)
     }
 
@@ -345,6 +347,7 @@ impl Recorder {
         }
         self.last_submit = Some((value, describe(streams)));
         self.next = value;
+        victory_vulkan::stats::issued(value);
         Ok(value)
     }
 

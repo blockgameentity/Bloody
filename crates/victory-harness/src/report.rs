@@ -133,6 +133,8 @@ pub struct Report {
     pub frame_dump: Vec<String>,
     /// The pipeline key counters (`VICTORY_PIPELINE_STATS`) and null binds.
     pub pipelines: Option<crate::report_pipelines::PipelineStats>,
+    /// The GPU-side counters (`VICTORY_GPU_STATS`): slot reuse, slice wrap, barriers.
+    pub gpu_stats: Option<crate::report_gpu::GpuStats>,
     pub revision: crate::revision::Revision,
 }
 
@@ -170,6 +172,7 @@ impl Report {
             overrides: Vec::new(),
             frame_dump: Vec::new(),
             pipelines: None,
+            gpu_stats: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -281,6 +284,9 @@ impl Report {
         }
         if let Some(pipelines) = &self.pipelines {
             lines.extend(pipelines.lines());
+        }
+        if let Some(gpu) = &self.gpu_stats {
+            lines.extend(gpu.lines());
         }
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
@@ -502,7 +508,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -526,6 +532,9 @@ impl Report {
             self.pipelines
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_pipelines::PipelineStats::json),
+            self.gpu_stats
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_gpu::GpuStats::json),
         )
     }
 

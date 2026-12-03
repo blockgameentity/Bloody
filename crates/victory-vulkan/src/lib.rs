@@ -43,6 +43,7 @@ pub mod query;
 pub mod resource;
 pub mod robust;
 pub mod signature;
+pub mod stats;
 pub mod stream;
 pub mod surface;
 pub mod upload;

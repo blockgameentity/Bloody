@@ -31,6 +31,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
                 if let Some(recorder) = crate::record::shared() {
                     crate::target::refresh_mapped(recorder.device(), resource);
                 }
+                victory_vulkan::stats::slot_named(slot);
                 return slot;
             }
             crate::target::retire(resource);
@@ -50,6 +51,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     let raw_slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot = 1 + ((raw_slot - 1) % (victory_vulkan::pipeline::SAMPLED_COUNT - 1));
     crate::target::probe_dump(resource);
+    victory_vulkan::stats::slot_rebound(slot);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
     SLOTS
         .lock()
@@ -83,6 +85,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
         let map = PLACED_SLOTS.lock();
         if let Some(&(slot, then)) = map.as_ref().and_then(|m| m.get(&addr)) {
             if then == *desc && !crate::target::stale(addr as usize) {
+                victory_vulkan::stats::slot_named(slot);
                 return slot;
             }
             crate::target::retire(addr as usize);
@@ -101,6 +104,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
     };
     let raw_slot = NEXT_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot = 128 + ((raw_slot - 128) % (victory_vulkan::pipeline::SAMPLED_COUNT - 128));
+    victory_vulkan::stats::slot_rebound(slot);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
     PLACED_SLOTS
         .lock()
