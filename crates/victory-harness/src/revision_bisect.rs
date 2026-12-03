@@ -15,7 +15,7 @@ use crate::cli::Options;
 use crate::report::{json_list, json_quoted};
 use crate::gpu_bisect::failed;
 
-pub fn run(options: &Options, budget: &Budget, good: &str) -> Result<()> {
+pub fn run(options: &Options, budget: &Budget, good: &str, bad: &str) -> Result<()> {
     let root = workspace_root()?;
     ensure_clean(&root)?;
     let mut options = options.clone();
@@ -26,7 +26,7 @@ pub fn run(options: &Options, budget: &Budget, good: &str) -> Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let mut log = Vec::new();
     check_revision(&options, budget, &root, good, "known-good", true, now, &mut log)?;
-    let revisions = revisions(&root, good)?;
+    let revisions = revisions(&root, good, bad)?;
     if revisions.is_empty() {
         bail!("--bisect {good}: there are no commits between it and HEAD");
     }
@@ -142,8 +142,8 @@ fn ensure_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn revisions(root: &Path, good: &str) -> Result<Vec<String>> {
-    let output = git(root, &["rev-list", "--reverse", &format!("{good}..HEAD")]).output()?;
+fn revisions(root: &Path, good: &str, bad: &str) -> Result<Vec<String>> {
+    let output = git(root, &["rev-list", "--reverse", &format!("{good}..{bad}")]).output()?;
     let output = success(output)?;
     Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
 }

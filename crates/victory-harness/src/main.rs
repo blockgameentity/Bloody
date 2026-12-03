@@ -173,7 +173,7 @@ fn run() -> Result<()> {
 
     if let Some(good) = options.bisect.as_deref() {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
-        let res = revision_bisect::run(&options, &budget, good);
+        let res = revision_bisect::run(&options, &budget, good, &options.bisect_bad);
         drop(place);
         return res;
     }

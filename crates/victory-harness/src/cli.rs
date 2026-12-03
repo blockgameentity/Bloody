@@ -134,6 +134,8 @@ pub struct Options {
     pub bisect_blank: bool,
     /// Find the first bad commit after this known-good revision.
     pub bisect: Option<String>,
+    /// Historical bad revision; defaults to HEAD when omitted.
+    pub bisect_bad: String,
     /// Isolate the GPU commands whose removal clears a failing run.
     pub bisect_gpu: bool,
     /// Stop cleanly as soon as the title presents frame N (`--until-frame N`).
@@ -203,6 +205,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         frame_dump: false,
         bisect_blank: false,
         bisect: None,
+        bisect_bad: "HEAD".to_owned(),
         bisect_gpu: false,
         until_frame: None,
         draw_limit: None,
@@ -283,6 +286,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--frame-dump" => options.frame_dump = true,
             "--bisect-blank" => options.bisect_blank = true,
             "--bisect" => options.bisect = Some(value("--bisect")?),
+            "--bisect-bad" => options.bisect_bad = value("--bisect-bad")?,
             "--bisect-gpu" => options.bisect_gpu = true,
             "--until-frame" => {
                 let n = value("--until-frame")?;
