@@ -266,3 +266,49 @@ fn exec_narrowed_in_a_block_guards_each_half() {
         panic!("the module is not valid SPIR-V: {error}");
     }
 }
+
+/// A compute program of `words` (the last an `s_endpgm`), translated and,
+/// with `spirv-val` installed, validated.
+fn translate_and_validate(words: &[u32]) {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("it translates");
+    if let Some(error) = validate(&translation.spirv) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+}
+
+/// `OpUMulExtended` takes two unsigned operands and returns a struct of two
+/// unsigned halves. The registers are `i32`, so the scalar high-multiply
+/// used to hand it `i32` operands (`Expected both operands to be of Result
+/// Type member type`, about 70 shaders in `victory precompile`).
+#[test]
+fn s_mul_hi_u32_is_valid_spirv() {
+    translate_and_validate(&[
+        0x9A82_0100, // s_mul_hi_u32 s2, s0, s1
+        0xBF81_0000, // s_endpgm
+    ]);
+}
+
+/// The vector form built its result struct from `i32` members, which the
+/// validator refuses (`Expected Result Type struct member types to be
+/// unsigned integer scalar or vector`).
+#[test]
+fn v_mul_hi_u32_is_valid_spirv() {
+    translate_and_validate(&[
+        0xD56A_0003, // v_mul_hi_u32 v3, v0, v1
+        0x0002_0300,
+        0xBF81_0000, // s_endpgm
+    ]);
+}
