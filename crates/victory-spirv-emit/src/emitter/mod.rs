@@ -37,6 +37,7 @@ mod registers;
 mod scalar;
 pub(crate) mod structure;
 mod trans;
+mod typed;
 mod vector;
 
 pub(crate) use body::{has_effect, operands, static_name, unsupported};

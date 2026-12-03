@@ -10,6 +10,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::typed::Packed;
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -159,12 +160,17 @@ impl<'a> Emitter<'a> {
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
         // A typed access reads its channels through the descriptor's data
-        // format, which the instruction names by number. A channel that is a
-        // whole dword needs no conversion, so it is the plain dword access a
-        // `buffer_load_dwordx4` is; anything narrower or wider does, and
-        // refusing names the format so the tally says which ones are left.
-        let n = match *format {
-            Some(format) => match typed_dwords(name, format) {
+        // format, which the instruction names by number. A format whose
+        // channels share one dword is converted channel by channel out of that
+        // dword ([`super::typed`]); one whose channels are whole dwords needs
+        // no conversion and is the plain dword access; anything else is
+        // refused naming the format, so the tally says what is left.
+        let packed = format.and_then(Packed::of).filter(|_| !storing);
+        let n = match (packed, *format) {
+            // One dword holds every channel of a packed format, so the access
+            // reads one and the channels come out of it.
+            (Some(_), _) => 1,
+            (None, Some(format)) => match typed_dwords(name, format) {
                 Some(n) => n,
                 None => {
                     return Err(Error::Unsupported {
@@ -179,10 +185,10 @@ impl<'a> Emitter<'a> {
             // the buffer's own dword and the access is the dword one. A
             // `T` that is not a dword would need the conversion the MTBUF
             // forms are refused for, and this path cannot tell the two apart.
-            None if name.contains("format_") => typed_dwords(name, WHOLE_DWORD).ok_or_else(|| {
-                unsupported(inst)
-            })?,
-            None => dwords(name).ok_or_else(|| unsupported(inst))?,
+            (None, None) if name.contains("format_") => {
+                typed_dwords(name, WHOLE_DWORD).ok_or_else(|| unsupported(inst))?
+            }
+            (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
         };
         let (base_u64, mut offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
@@ -208,7 +214,9 @@ impl<'a> Emitter<'a> {
             };
             let idx = b.bitcast(self.types.u32_, value);
             // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, not a
-            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`).
+            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`), so
+            // it is scaled by the element's own size — one dword for a packed
+            // format.
             let stride = b.constant_u32(u32::from(n) * DWORD);
             let scaled = b.imul(self.types.u32_, idx, stride);
             offset = b.iadd(self.types.u32_, offset, scaled);
@@ -227,6 +235,20 @@ impl<'a> Emitter<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };
+        // A packed format: the dword is read once and each channel converted
+        // out of it, which is the console's per-channel conversion.
+        if let Some(packed) = packed {
+            self.guarded_load_u64(b, base_u64, offset, 1, |_| Reg::V(reg))?;
+            let raw = {
+                let value = self.read_value(inst, Reg::V(reg));
+                self.load_i32(b, value).ok_or_else(|| unsupported(inst))?
+            };
+            for k in 0..packed.count() {
+                let channel = self.packed_channel(b, raw, &packed, k);
+                self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
+            }
+            return Ok(());
+        }
         if storing {
             let mut vals = Vec::with_capacity(usize::from(n));
             for k in 0..n {
