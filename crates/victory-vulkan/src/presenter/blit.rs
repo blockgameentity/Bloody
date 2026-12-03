@@ -127,6 +127,9 @@ impl Presenter {
         // SAFETY: the buffer is ours and its last submission completed.
         unsafe { device.reset_command_buffer(buffer, vk::CommandBufferResetFlags::empty()) }
             .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.write();
+        }
         self.record_blit(buffer, index, source, filter)?;
 
         let queue = self.device.queue_access();
@@ -158,13 +161,14 @@ impl Presenter {
 
     /// Records the copy of `source` into swapchain image `index`.
     fn record_blit(
-        &self,
+        &mut self,
         buffer: vk::CommandBuffer,
         index: usize,
         source: Source,
         filter: vk::Filter,
     ) -> Result<(), String> {
-        let device = self.device.device();
+        let shared = std::sync::Arc::clone(&self.device);
+        let device = self.device.device().clone();
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the buffer is ours, reset and not recording.
@@ -295,14 +299,39 @@ impl Presenter {
                 vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
             )],
         );
+        // The window's own image, copied out once a second when asked.
+        let mut dst_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let mut dst_access = vk::AccessFlags::TRANSFER_WRITE;
+        let bgra = matches!(
+            self.swapchain.format().format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        if let Some(capture) = self.capture.as_mut().filter(|c| c.due()) {
+            pipe(
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                &[barrier(
+                    dst,
+                    dst_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_access,
+                    vk::AccessFlags::TRANSFER_READ,
+                )],
+            );
+            dst_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            dst_access = vk::AccessFlags::TRANSFER_READ;
+            if let Err(why) = capture.record(&shared, buffer, dst, self.swapchain.extent(), bgra) {
+                tracing::warn!(%why, "the window's image cannot be copied");
+            }
+        }
         pipe(
             vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
             &[barrier(
                 dst,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_layout,
                 vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::AccessFlags::TRANSFER_WRITE,
+                dst_access,
                 vk::AccessFlags::empty(),
             )],
         );

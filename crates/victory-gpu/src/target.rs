@@ -48,6 +48,8 @@ static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
 mod made;
+mod shown;
+pub(crate) use shown::source as shown_source;
 pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
 use made::{linear_mip0, span, uploaded};
 

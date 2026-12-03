@@ -65,6 +65,7 @@ impl Handles {
 }
 
 pub mod progress;
+pub mod title;
 
 /// The event loop, with nothing of ours on top of it.
 pub use winit::event_loop::EventLoop;

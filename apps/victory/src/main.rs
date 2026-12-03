@@ -17,6 +17,7 @@ mod descriptions;
 mod frames;
 mod inspect;
 mod run;
+mod windowed;
 mod shader;
 mod shader_find;
 mod translate;

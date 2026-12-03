@@ -148,6 +148,10 @@ impl Swapchain {
                 );
             }
             usage |= vk::ImageUsageFlags::TRANSFER_DST;
+            // So `VICTORY_WINDOW_CAPTURE` can read the image back, when it is allowed.
+            if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
         }
         let create = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)

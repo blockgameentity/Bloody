@@ -138,6 +138,14 @@ pub fn soak_with_env(
                 .as_ref()
                 .map(|_| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
         )
+        // A windowed run with a capture also keeps what the window was given
+        // (`window.png`, once a second), next to the title's own `current.png`.
+        .envs((options.window && options.screenshot.is_some()).then(|| {
+            (
+                "VICTORY_WINDOW_CAPTURE",
+                PathBuf::from(screenshot_dir(options)).join("window.png"),
+            )
+        }))
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
         .envs(
