@@ -362,6 +362,50 @@ impl<'a> Emitter<'a> {
                 };
                 self.bool_value(b, condition)
             }
+            // `s_bcnt1_i32_b32`: the number of set bits, one instruction.
+            "s_bcnt1_i32_b32" => b.bit_count(i32_, a),
+            // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
+            // carry in, and SCC set to the carry out (a wrap) or the borrow
+            // (the subtrahend was above the minuend).
+            "s_addc_u32" | "s_subb_u32" => {
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let scc = self.load_bit_scc(b);
+                let carry = self.bool_value(b, scc);
+                let (out, carried) = if name == "s_addc_u32" {
+                    let partial = b.iadd(i32_, a, c);
+                    let sum = b.iadd(i32_, partial, carry);
+                    let wrapped = b.ult(bool_, partial, a);
+                    let again = b.ult(bool_, sum, partial);
+                    (sum, b.logical_or(bool_, wrapped, again))
+                } else {
+                    let partial = b.isub(i32_, a, c);
+                    let out = b.isub(i32_, partial, carry);
+                    let under = b.ult(bool_, a, c);
+                    // The carry-in can borrow too: `a - c` was exact and zero.
+                    let exact_zero = b.iequal(bool_, partial, a);
+                    let more = b.logical_and(bool_, exact_zero, scc);
+                    (out, b.logical_or(bool_, under, more))
+                };
+                self.store_bit(b, Reg::Scc, carried);
+                out
+            }
+            // `s_cmpk_*`: the register against the embedded literal, which is
+            // sign-extended. SCC is the result, as with any other compare.
+            "s_cmpk_eq_u32" | "s_cmpk_lg_u32" | "s_cmpk_gt_u32" | "s_cmpk_ge_u32"
+            | "s_cmpk_lt_u32" | "s_cmpk_le_u32" => {
+                let bool_ = self.types.bool_;
+                let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
+                let condition = match name {
+                    "s_cmpk_eq_u32" => b.iequal(bool_, a, literal),
+                    "s_cmpk_lg_u32" => b.inotequal(bool_, a, literal),
+                    "s_cmpk_gt_u32" => b.ugt(bool_, a, literal),
+                    "s_cmpk_ge_u32" => b.uge(bool_, a, literal),
+                    "s_cmpk_lt_u32" => b.ult(bool_, a, literal),
+                    _ => b.ule(bool_, a, literal),
+                };
+                self.bool_value(b, condition)
+            }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));

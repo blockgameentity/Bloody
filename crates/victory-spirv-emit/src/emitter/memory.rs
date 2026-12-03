@@ -154,17 +154,32 @@ impl<'a> Emitter<'a> {
         };
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
-        // A typed buffer access converts its dwords with the format its
-        // descriptor names, and the encoding carries that format number; the
-        // conversion is not implemented, so the refusal names the format. The
-        // tally then says which ones to implement rather than "many".
-        if let Some(format) = *format {
-            return Err(Error::Unsupported {
-                offset: inst.machine.offset,
-                what: super::body::static_name(&format!("{name}, format {format}")),
-            });
-        }
-        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
+        // A typed access reads its channels through the descriptor's data
+        // format, which the instruction names by number. A channel that is a
+        // whole dword needs no conversion, so it is the plain dword access a
+        // `buffer_load_dwordx4` is; anything narrower or wider does, and
+        // refusing names the format so the tally says which ones are left.
+        let n = match *format {
+            Some(format) => match typed_dwords(name, format) {
+                Some(n) => n,
+                None => {
+                    return Err(Error::Unsupported {
+                        offset: inst.machine.offset,
+                        what: super::body::static_name(&format!("{name}, format {format}")),
+                    });
+                }
+            },
+            // MUBUF's typed loads carry no format at all: the descriptor's
+            // data format converts them, and every `Buffer<T>` this title
+            // declares is a buffer of 32-bit elements, so the register holds
+            // the buffer's own dword and the access is the dword one. A
+            // `T` that is not a dword would need the conversion the MTBUF
+            // forms are refused for, and this path cannot tell the two apart.
+            None if name.contains("format_") => typed_dwords(name, WHOLE_DWORD).ok_or_else(|| {
+                unsupported(inst)
+            })?,
+            None => dwords(name).ok_or_else(|| unsupported(inst))?,
+        };
         let (base_u64, mut offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
                 let base_u64 = self.base_address(b, address)?;
@@ -569,6 +584,51 @@ fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<Acce
     })
 }
 
+/// The dwords a typed (`*_format_*`) access reads, when its format needs no
+/// conversion.
+///
+/// MTBUF's `format` field selects a per-channel conversion, and carries the
+/// descriptor's data format as a number. Three formats are a whole dword wide
+/// (`32_UINT`, `32_SINT`, `32_FLOAT`) and for those the register holds exactly
+/// the bits the buffer holds, so the access is the plain dword one and what
+/// the shader then treats the dword as is its own business. Every other format
+/// converts (sign extension, unorm scaling, half packing), which is not
+/// implemented, so this answers `None` and the caller refuses naming the
+/// format.
+/// `32_UINT`, `32_SINT` and `32_FLOAT` in GFX10's buffer data formats — the
+/// one family a channel of which is a whole dword.
+const WHOLE_DWORD: u8 = 20;
+
+fn typed_dwords(name: &str, format: u8) -> Option<u8> {
+    // The table's `32_*` families, whose indices `sp3::buffer_format` names.
+    // An 8-, 16- or packed format converts (unorm scaling, sign extension, a
+    // dword holding four bytes), which is not implemented.
+    const DWORD_FORMATS: [u8; 12] = [
+        20, 21, 22, // 32_UINT, 32_SINT, 32_FLOAT
+        62, 63, 64, // 32_32_*
+        72, 73, 74, // 32_32_32_*
+        75, 76, 77, // 32_32_32_32_*
+    ];
+    // `format` here is a *format index* from the encoding, not a class: the
+    // MUBUF case passes one of the whole-dword ones because it has none.
+    if !DWORD_FORMATS.contains(&format) {
+        return None;
+    }
+    let (_, channels) = name.rsplit_once("format_")?;
+    // A `d16` form packs two halves into a dword, which a whole-dword format
+    // is not.
+    if channels.starts_with("d16") {
+        return None;
+    }
+    match channels {
+        "x" => Some(1),
+        "xy" => Some(2),
+        "xyz" => Some(3),
+        "xyzw" => Some(4),
+        _ => None,
+    }
+}
+
 /// The dwords a load or store reads or writes, from its mnemonic.
 ///
 /// The suffix is the hardware's own vocabulary (`dword`, `dwordx4`,
@@ -592,21 +652,8 @@ fn dwords(name: &str) -> Option<u8> {
         .or_else(|| name.strip_prefix("buffer_store_"))
         .or_else(|| name.strip_prefix("ds_read_"))
         .or_else(|| name.strip_prefix("ds_write_"))?;
-    // A typed (`*_format_*`) access reads the descriptor's data format, which
-    // no part of the encoding or the root signature states. What HLSL calls
-    // `Buffer<T>` is a buffer of 32-bit elements, so the format these carry is
-    // the dword: `buffer_load_format_xy` is `buffer_load_dwordx2` over the
-    // traced address. The d16 forms pack two halves per dword, so their count
-    // is half the channel count, rounded up.
-    let rest = match rest.strip_prefix("format_") {
-        Some(rest) => rest,
-        None => rest,
-    };
+
     Some(match rest {
-        "x" | "d16_x" => 1,
-        "xy" | "d16_xy" => 1,
-        "xyz" | "d16_xyz" => 2,
-        "xyzw" | "d16_xyzw" => 2,
         "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "u8" | "i8" | "b32" => 1,
         "dwordx2" | "b64" => 2,
         "dwordx3" | "b96" => 3,
