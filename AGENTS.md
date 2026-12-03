@@ -175,6 +175,10 @@ Already measured on this tree — don't repeat these:
 | legal screen, mapped glyph cache (before `3f4b83d`) | menu glyphs missing; fixed by in-place row refresh (`target::refresh_mapped`, `VICTORY_GLYPH_REFRESH=0` turns it off) |
 | `--repeat 6 --parallel 3 --screenshot last` (`b0c0a99`) | COPYRIGHT body draws in 5 of 6 runs (7,930,433 vs 7,928,230 non-bg px): an open flake; one plain run is not a measurement of it |
 | `--bisect-hidden default` (`e8b48b7`) | INCONCLUSIVE: baseline was a body-less run, the second baseline moved the same 66,083 px |
+| legal screen background (before `d100681`) | black, alpha 0..0.11: D3D12 *stream* pipelines (overlay `c68fe7ddd58938cd`) drew opaque, their blend/depth subobjects unread; now a magenta-to-plum gradient |
+| `VICTORY_SKIP_PIPELINES` (before `e30131a`) | did not skip on Linux: topology/stride/queue re-binds restored the pipeline. Results with it from before that commit are void |
+| copyright body letters: who draws what | visible letters = vector meshes, pixel `971d2a2e56a8536e` (`VICTORY_FRAGMENT_TEST_ONLY` paints them); missing letters = exactly the glyphs in the 2048x2048 A8 cache, drawn through rect lists in pass #3 |
+| copyright body letters: ruled out | cache image stale (full re-upload every frame), depth/stencil (`DEPTH_TEST=off`), A8 sampled black (views forced to `(1,1,1,a)`), placed views aliasing the cache, SRV component mappings, rect-list right-angle corner chosen by geometry (2 of 3 runs went black; reverted) |
 | `VICTORY_VERTEX_TEST=slice` + `VICTORY_SLICE_STAMP=1` | block bound, slot 0 non-zero; painting draw reads a slice published hundreds of writes back |
 | `queue.rs::refresh_offsets` (current slice for dynamic offsets) | frame stops drawing → recorded offsets aren't stale; reverted |
 | `VICTORY_SKIP_PIPELINES=5983e7a1cb6cacb2` | validation-layer stall moves frame 170 → 380; that pixel shader's draws bound it |
