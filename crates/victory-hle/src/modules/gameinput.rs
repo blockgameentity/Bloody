@@ -818,26 +818,30 @@ fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
-/// What a Linux run presses when `VICTORY_PAD` is unset: A every 1.2 s from
-/// 2.8 s to 14.8 s, from the moment the title creates its input object
-/// (~0.1 s into a run). The press-to-continue prompt is up at ~2.4 s; the
-/// presses walk the first-run flow -- the SUBTITLES settings carousel,
-/// BRIGHTNESS, FINISH SETUP? -- to the legal screen in ~8.8 s, which takes
-/// only B and so ignores the presses after it. Later presses cover a
-/// slower boot (`--parallel`, a cold cache): an A that lands early is
-/// dropped, and the next one does the step. There is no host gamepad on
-/// Linux, so a run without a script could not leave the prompt at all.
-pub const DEFAULT_PAD: &str =
-    "2.8:A,4:A,5.2:A,6.4:A,7.6:A,8.8:A,10:A,11.2:A,12.4:A,13.6:A,14.8:A";
+/// What a Linux run presses when `VICTORY_PAD` is unset: A every 0.7 s from
+/// 2.8 s to 24.5 s, from the moment the title creates its input object
+/// (~0.1 s into a run). The press-to-continue prompt is up at ~2.4-5.4 s
+/// (load dependent); the presses walk the first-run flow -- NAVIGATION,
+/// UI TEXT SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP? -- to the legal
+/// screen (~8 s alone, later on a loaded machine), which takes only B and so
+/// ignores the presses after it. An A that lands while a screen is still
+/// fading in is dropped, so the spacing is short (a press is held 0.25 s):
+/// a 1.2 s spacing ending at 14.8 s left slow boots on BRIGHTNESS. There is
+/// no host gamepad on Linux, so a run without a script could not leave the
+/// prompt at all.
+pub const DEFAULT_PAD: &str = "2.8:A,3.5:A,4.2:A,4.9:A,5.6:A,6.3:A,7.0:A,7.7:A,8.4:A,9.1:A,9.8:A,10.5:A,\
+     11.2:A,11.9:A,12.6:A,13.3:A,14.0:A,14.7:A,15.4:A,16.1:A,16.8:A,17.5:A,18.2:A,18.9:A,19.6:A,20.3:A,\
+     21.0:A,21.7:A,22.4:A,23.1:A,23.8:A,24.5:A";
 
-/// [`DEFAULT_PAD`] plus LEGAL NOTICES (arrives at ~12 s) and the Terms &
-/// Policies screen after it, to the loading art. Legal Notices holds a
-/// countdown: a page change locks the other page and Next for ~7 s and
-/// input is ignored meanwhile, so the walk is DOWN (page 2, lock starts),
-/// wait it out, DOWN (onto Next), A. The 17.2 s DOWN covers an arrival after
-/// 16 s (the lock ignores it otherwise). Terms: A ticks Privacy, DOWN, A
-/// ticks Service, DOWN, A is Confirm. `VICTORY_PAD=legal`.
-pub const LEGAL_PAD: &str = "2.8:A,4:A,5.2:A,6.4:A,7.6:A,8.8:A,10:A,11.2:A,12.4:A,13.6:A,14.8:A,\
+/// [`DEFAULT_PAD`] (to 14.7 s) plus LEGAL NOTICES (arrives at ~8-12 s) and
+/// the Terms & Policies screen after it, to the loading art. Legal Notices
+/// holds a countdown: a page change locks the other page and Next for ~7 s
+/// and input is ignored meanwhile, so the walk is DOWN (page 2, lock
+/// starts), wait it out, DOWN (onto Next), A. The 17.2 s DOWN covers an
+/// arrival after 16 s (the lock ignores it otherwise). Terms: A ticks
+/// Privacy, DOWN, A ticks Service, DOWN, A is Confirm. `VICTORY_PAD=legal`.
+pub const LEGAL_PAD: &str = "2.8:A,3.5:A,4.2:A,4.9:A,5.6:A,6.3:A,7.0:A,7.7:A,8.4:A,9.1:A,9.8:A,10.5:A,\
+     11.2:A,11.9:A,12.6:A,13.3:A,14.0:A,14.7:A,\
      16:DOWN,17.2:DOWN,26:DOWN,27.4:A,32:A,33.2:DOWN,34.4:A,35.6:DOWN,36.8:A,38:A";
 
 /// The script `VICTORY_PAD` (`value`) asks for: unset is [`DEFAULT_PAD`];
