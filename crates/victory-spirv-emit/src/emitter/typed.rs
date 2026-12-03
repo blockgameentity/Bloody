@@ -5,17 +5,22 @@
 //! file holds one dword per channel. The formats whose channels are whole
 //! dwords need no conversion at all (a register holds the buffer's own bits),
 //! which `memory.rs` handles as the plain dword access. The rest pack several
-//! channels into one dword — four bytes, two halves, or the 10-bit fields of a
-//! packed colour — and each channel is extracted and scaled out of the dword
-//! here, because only formats those can be stated exactly are worth
-//! translating: an approximation would be a wrong picture with no error.
+//! channels into fewer dwords — four bytes, two halves, or the 10-bit fields of
+//! a packed colour — and each channel is extracted and scaled out of the dword
+//! here.
+//!
+//! AMD names a format from its most significant component to its least, so
+//! `10_10_10_2` puts R in the high bits and `2_10_10_10` puts A there. Both are
+//! spelled out below as bit offsets of channel 0 (R), which is what a shader
+//! reads as `x`; the two layouts are different and only an explicit offset
+//! gets them right.
 
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::Emitter;
 
-/// How one channel of a data format is stored.
+/// How one channel is stored.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// Unsigned, scaled to `0.0..=1.0`.
@@ -28,107 +33,157 @@ enum Kind {
     Sint,
 }
 
-/// One channel: where it sits in the dword and how it converts.
+/// One channel: which dword of the value it is in, where in that dword, and
+/// how it converts.
 #[derive(Clone, Copy)]
 struct Field {
+    dword: u8,
     offset: u32,
     bits: u32,
     kind: Kind,
 }
 
-/// A data format whose channels share one dword.
+/// A data format whose channels share their dwords.
 #[derive(Clone, Copy)]
 pub(crate) struct Packed {
     fields: [Field; 4],
     count: u8,
+    /// The dwords the whole value occupies, which is what the access reads.
+    words: u8,
+}
+
+/// A field at `bit` of the value, counted from channel 0's least significant
+/// bit across the value's dwords.
+fn field(bit: u32, bits: u32, kind: Kind) -> Field {
+    Field {
+        dword: (bit / 32) as u8,
+        offset: bit % 32,
+        bits,
+        kind,
+    }
+}
+
+/// Four channels of `bits` each, laid end to end from bit 0.
+fn even(bits: u32, kind: Kind) -> Packed {
+    Packed {
+        fields: [
+            field(0, bits, kind),
+            field(bits, bits, kind),
+            field(bits * 2, bits, kind),
+            field(bits * 3, bits, kind),
+        ],
+        count: 4,
+        words: (bits * 4).div_ceil(32) as u8,
+    }
+}
+
+/// Two channels of `bits` each: `16_16_*`.
+fn pair(bits: u32, kind: Kind) -> Packed {
+    Packed {
+        fields: [
+            field(0, bits, kind),
+            field(bits, bits, kind),
+            field(0, 0, kind),
+            field(0, 0, kind),
+        ],
+        count: 2,
+        words: 1,
+    }
+}
+
+/// A 32-bit packed colour whose three 10-bit channels and 2-bit alpha are
+/// laid out with `alpha_low` saying which end the alpha is at.
+fn colour(alpha_low: bool, kind: Kind) -> Packed {
+    // `10_10_10_2`: R is the most significant, so it starts at bit 2 and the
+    // alpha is the low two bits. `2_10_10_10`: R starts at bit 0 and the alpha
+    // is the top two bits.
+    let base = if alpha_low { 2 } else { 0 };
+    let alpha = if alpha_low { 0 } else { 30 };
+    Packed {
+        fields: [
+            field(base, 10, kind),
+            field(base + 10, 10, kind),
+            field(base + 20, 10, kind),
+            field(alpha, 2, kind),
+        ],
+        count: 4,
+        words: 1,
+    }
 }
 
 impl Packed {
-    /// The format, when its channels fit in one dword and every one of them
-    /// converts to something a register can hold exactly.
+    /// The format, when its channels are exactly convertible and it reads one
+    /// or two dwords.
+    ///
+    /// A format is left out when its conversion is not stated here — the
+    /// `USCALED`/`SSCALED` ones convert without scaling, `8_24_*` and `8_8_8`
+    /// need a different stride — and the caller then refuses naming the
+    /// format, so the tally keeps being a work list.
     pub(crate) fn of(format: u8) -> Option<Packed> {
-        let field = |offset: u32, bits: u32, kind: Kind| Field { offset, bits, kind };
-        let four_bytes = |kind: Kind| Packed {
-            fields: [
-                field(0, 8, kind),
-                field(8, 8, kind),
-                field(16, 8, kind),
-                field(24, 8, kind),
-            ],
-            count: 4,
-        };
-        let two_halves = |kind: Kind| Packed {
-            fields: [field(0, 16, kind), field(16, 16, kind), field(0, 0, kind), field(0, 0, kind)],
-            count: 2,
-        };
-        // The console names a packed colour from its most significant field to
-        // its least, so `2_10_10_10` is a 2-bit alpha above three 10-bit
-        // channels and `10_10_10_2` the other way round. In both, channel 0 is
-        // the *low* bits, which is the layout DXGI gives R10G10B10A2 and the
-        // one the title reads back as `x`.
-        let packed_colour = |wide_bits: [u32; 3], narrow: u32, kind: Kind| Packed {
-            fields: [
-                field(0, wide_bits[0], kind),
-                field(wide_bits[0], wide_bits[1], kind),
-                field(wide_bits[0] + wide_bits[1], wide_bits[2], kind),
-                field(wide_bits[0] + wide_bits[1] + wide_bits[2], narrow, kind),
-            ],
-            count: 4,
-        };
         Some(match format {
-            56 => four_bytes(Kind::Unorm),       // 8_8_8_8_UNORM
-            57 => four_bytes(Kind::Snorm),       // 8_8_8_8_SNORM
-            60 => four_bytes(Kind::Uint),        // 8_8_8_8_UINT
-            61 => four_bytes(Kind::Sint),        // 8_8_8_8_SINT
-            23 => two_halves(Kind::Unorm),       // 16_16_UNORM
-            24 => two_halves(Kind::Snorm),       // 16_16_SNORM
-            27 => two_halves(Kind::Uint),        // 16_16_UINT
-            28 => two_halves(Kind::Sint),        // 16_16_SINT
-            50 => packed_colour([10, 10, 10], 2, Kind::Unorm), // 2_10_10_10_UNORM
-            51 => packed_colour([10, 10, 10], 2, Kind::Snorm), // 2_10_10_10_SNORM
-            54 => packed_colour([10, 10, 10], 2, Kind::Uint),  // 2_10_10_10_UINT
-            55 => packed_colour([10, 10, 10], 2, Kind::Sint),  // 2_10_10_10_SINT
-            44 => packed_colour([10, 10, 10], 2, Kind::Unorm), // 10_10_10_2_UNORM
-            45 => packed_colour([10, 10, 10], 2, Kind::Snorm), // 10_10_10_2_SNORM
-            48 => packed_colour([10, 10, 10], 2, Kind::Uint),  // 10_10_10_2_UINT
-            49 => packed_colour([10, 10, 10], 2, Kind::Sint),  // 10_10_10_2_SINT
+            56 => even(8, Kind::Unorm),          // 8_8_8_8_UNORM
+            57 => even(8, Kind::Snorm),          // 8_8_8_8_SNORM
+            60 => even(8, Kind::Uint),           // 8_8_8_8_UINT
+            61 => even(8, Kind::Sint),           // 8_8_8_8_SINT
+            23 => pair(16, Kind::Unorm),         // 16_16_UNORM
+            24 => pair(16, Kind::Snorm),         // 16_16_SNORM
+            27 => pair(16, Kind::Uint),          // 16_16_UINT
+            28 => pair(16, Kind::Sint),          // 16_16_SINT
+            69 => even(16, Kind::Uint),          // 16_16_16_16_UINT
+            70 => even(16, Kind::Sint),          // 16_16_16_16_SINT
+            // `16_16_16_16_FLOAT` is half floats, which this emitter's f32
+            // register model cannot hold without a real conversion, so it is
+            // refused rather than read as integers.
+            44 => colour(true, Kind::Unorm),     // 10_10_10_2_UNORM
+            45 => colour(true, Kind::Snorm),     // 10_10_10_2_SNORM
+            48 => colour(true, Kind::Uint),      // 10_10_10_2_UINT
+            49 => colour(true, Kind::Sint),      // 10_10_10_2_SINT
+            50 => colour(false, Kind::Unorm),    // 2_10_10_10_UNORM
+            51 => colour(false, Kind::Snorm),    // 2_10_10_10_SNORM
+            54 => colour(false, Kind::Uint),     // 2_10_10_10_UINT
+            55 => colour(false, Kind::Sint),     // 2_10_10_10_SINT
             _ => return None,
         })
     }
 
-    /// The channels this format holds in the dword.
+    /// The channels this format holds.
     pub(crate) fn count(&self) -> u8 {
         self.count
+    }
+
+    /// The dwords the value occupies, so the caller reads that many.
+    pub(crate) fn words(&self) -> u8 {
+        self.words
     }
 }
 
 impl Emitter<'_> {
-    /// Channel `k` of the dword `raw`, as the register value the shader reads.
+    /// Channel `k` of the dwords `raw`, as the register value a shader reads.
     ///
     /// Each kind is exact: `unorm` divides by the field's maximum, `snorm`
     /// sign-extends and divides by the signed maximum (clamped at -1, which is
-    /// what the console does to -32768/-512), and the integer kinds convert
+    /// what the console does to -32768 and -512), and the integer kinds convert
     /// without scaling.
     pub(crate) fn packed_channel(
         &mut self,
         b: &mut Builder,
-        raw: Id,
+        raw: &[Id],
         packed: &Packed,
         k: u8,
     ) -> Id {
         let u32_ = self.types.u32_;
         let f32_ = self.types.f32_;
         let field = packed.fields[usize::from(k).min(3)];
+        let source = raw.get(usize::from(field.dword)).copied().unwrap_or(raw[0]);
         let mask_bits = if field.bits >= 32 { !0u32 } else { (1u32 << field.bits) - 1 };
-        let raw = b.bitcast(u32_, raw);
-        let shifted = if field.offset == 0 {
-            raw
+        let value = if field.offset == 0 {
+            source
         } else {
             let by = b.constant_u32(field.offset);
-            b.shift_right_logical(u32_, raw, by)
+            b.shift_right_logical(u32_, source, by)
         };
         let mask = b.constant_u32(mask_bits);
-        let value = b.bitwise_and(u32_, shifted, mask);
+        let value = b.bitwise_and(u32_, value, mask);
         match field.kind {
             Kind::Uint => b.convert_u_to_f(f32_, value),
             Kind::Unorm => {
@@ -138,15 +193,15 @@ impl Emitter<'_> {
                 b.fdiv(f32_, float, divisor)
             }
             Kind::Sint => {
-                let signed = sign_extend(self, b, value, field.bits);
+                let signed = self.sign_extend(b, value, field.bits);
                 b.convert_s_to_f(f32_, signed)
             }
             Kind::Snorm => {
-                let signed = sign_extend(self, b, value, field.bits);
+                let signed = self.sign_extend(b, value, field.bits);
                 let float = b.convert_s_to_f(f32_, signed);
                 // The console divides by the signed maximum (127, 32767, 511)
                 // and clamps the one value that would exceed -1.
-                let max = (1i64 << (field.bits - 1)) - 1;
+                let max = (1u32 << (field.bits - 1)) - 1;
                 let divisor = b.constant_f32(max as f32);
                 let scaled = b.fdiv(f32_, float, divisor);
                 let minus_one = b.constant_f32(-1.0);
@@ -155,12 +210,12 @@ impl Emitter<'_> {
             }
         }
     }
-}
 
-/// `value`'s `bits`-wide field as a signed dword.
-fn sign_extend(emitter: &mut Emitter<'_>, b: &mut Builder, value: Id, bits: u32) -> Id {
-    let i32_ = emitter.types.i32_;
-    let shift = b.constant_u32(32 - bits);
-    let left = b.shift_left(i32_, value, shift);
-    b.shift_right_arithmetic(i32_, left, shift)
+    /// `value`'s `bits`-wide field as a signed dword.
+    fn sign_extend(&mut self, b: &mut Builder, value: Id, bits: u32) -> Id {
+        let i32_ = self.types.i32_;
+        let shift = b.constant_u32(32 - bits);
+        let left = b.shift_left(i32_, value, shift);
+        b.shift_right_arithmetic(i32_, left, shift)
+    }
 }

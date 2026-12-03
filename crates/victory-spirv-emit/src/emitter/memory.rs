@@ -167,9 +167,9 @@ impl<'a> Emitter<'a> {
         // refused naming the format, so the tally says what is left.
         let packed = format.and_then(Packed::of).filter(|_| !storing);
         let n = match (packed, *format) {
-            // One dword holds every channel of a packed format, so the access
-            // reads one and the channels come out of it.
-            (Some(_), _) => 1,
+            // A packed format's value is `words()` dwords wide, and every
+            // channel comes out of them.
+            (Some(packed), _) => packed.words(),
             (None, Some(format)) => match typed_dwords(name, format) {
                 Some(n) => n,
                 None => {
@@ -238,13 +238,16 @@ impl<'a> Emitter<'a> {
         // A packed format: the dword is read once and each channel converted
         // out of it, which is the console's per-channel conversion.
         if let Some(packed) = packed {
-            self.guarded_load_u64(b, base_u64, offset, 1, |_| Reg::V(reg))?;
-            let raw = {
-                let value = self.read_value(inst, Reg::V(reg));
-                self.load_i32(b, value).ok_or_else(|| unsupported(inst))?
-            };
+            self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))?;
+            let mut raw = Vec::with_capacity(usize::from(n));
+            for k in 0..n {
+                let value = self.read_value(inst, Reg::V(reg.wrapping_add(k)));
+                let bits = self.load_i32(b, value).ok_or_else(|| unsupported(inst))?;
+                let bits = b.bitcast(self.types.u32_, bits);
+                raw.push(bits);
+            }
             for k in 0..packed.count() {
-                let channel = self.packed_channel(b, raw, &packed, k);
+                let channel = self.packed_channel(b, &raw, &packed, k);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
             }
             return Ok(());
