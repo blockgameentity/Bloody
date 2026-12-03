@@ -208,8 +208,10 @@ Already measured on this tree — don't repeat these:
   run (static, no shell): distinct pipeline state blocks, which word offsets
   vary and with what values, or how chosen offsets occur together. Where a
   register lives: `0x4005d8xx` block, 184/188/192 depth/stencil, 208 blend.
-- `VICTORY_GPL=1` (opt-in): title pipelines are linked from pipeline-library
-  parts, relinked optimised on a worker (`VICTORY_GPL_RELINK=0` off).
+- **GPL is the default** (`VICTORY_GPL=0` makes pipelines whole, the old way):
+  title pipelines are linked from pipeline-library parts, relinked optimised on
+  a worker (`VICTORY_GPL_RELINK=0` off). A run that compares against the old
+  path says so in its `overrides` banner.
   `victory precompile` (in `scripts/shell`) builds every translation's parts
   into the cache file a run reads; the soak's `libraries` line says how many a
   run found there (`N (M cached)`), and the log names each part it had to

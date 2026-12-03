@@ -370,7 +370,7 @@ fn make(
     let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
     let shape = super::topology::of(topology);
-    // Linked libraries (`VICTORY_GPL=1`): the vertex and pixel shader are each
+    // Linked libraries (the default, `VICTORY_GPL=0` off): the vertex and pixel shader are each
     // compiled once however many keys they appear in, and the pipeline is the
     // link. A shape it cannot take (a stage other than VS and PS, a refused
     // part) falls through to the whole pipeline below.

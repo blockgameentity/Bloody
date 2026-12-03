@@ -133,7 +133,7 @@ fn json(s: &Seen) -> String {
     .into_iter()
     .map(|(name, n)| (name.to_owned(), n))
     .collect();
-    // Pipeline libraries (`VICTORY_GPL=1`, `victory_vulkan::pipeline_library`):
+    // Pipeline libraries (default on, `victory_vulkan::pipeline_library`):
     // per kind, made, of those found in the pipeline cache, and the slowest.
     for kind in victory_vulkan::pipeline_library::Kind::ALL {
         let c = victory_vulkan::pipeline_library::counts(kind);

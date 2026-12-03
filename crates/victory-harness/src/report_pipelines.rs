@@ -95,7 +95,7 @@ impl PipelineStats {
         out
     }
 
-    /// The pipeline-library counters (`VICTORY_GPL=1`) in one line, `None`
+    /// The pipeline-library counters (the default, `VICTORY_GPL=0` off) in one line, `None`
     /// when the run made none.
     pub fn libraries(&self) -> Option<String> {
         let g = |n: &str| self.get(n);

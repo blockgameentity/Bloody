@@ -1,4 +1,4 @@
-//! Pipelines made as linked libraries (`VICTORY_GPL=1`,
+//! Pipelines made as linked libraries (the default; `VICTORY_GPL=0` off,
 //! `docs/vulkan-dynamic-state.md`, step 8).
 //!
 //! The monolithic pipeline of `vulkan::make` compiles a vertex shader and a
@@ -44,10 +44,11 @@ static OUTPUT: OnceLock<Parts> = OnceLock::new();
 /// By the topology's class.
 static VERTEX_INPUT: OnceLock<Parts> = OnceLock::new();
 
-/// `VICTORY_GPL=1`.
+/// On by default: `VICTORY_GPL=0` makes every pipeline whole, the old way. A
+/// device without the extension makes them whole anyway (`make`).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "0"))
 }
 
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {

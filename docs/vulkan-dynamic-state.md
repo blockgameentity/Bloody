@@ -356,7 +356,8 @@ Coordinate with the agents editing the listed files before starting.
    (an animated element). Compile time 428/896 ms vs 131/182 ms, but those
    were first-ever library compiles against a warm whole-pipeline cache, so
    not a fair comparison.
-   **Since then (opt-in still):** `victory precompile` builds every
+   **The default now** (`VICTORY_GPL=0` off; it was opt-in for the
+   measurements below, taken with `VICTORY_GPL=1`). **Since then:** `victory precompile` builds every
    translation's parts into the cache file a run reads (`linked/precompile.rs`:
    non-rect and rect pre-raster per VS, fragment per PS; a VS a run retypes for
    integer inputs is not covered). Its whole-pipeline step writes that file
