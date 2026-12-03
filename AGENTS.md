@@ -169,6 +169,11 @@ with a zero-rebuild switch rather than reading code: `VICTORY_BARRIER_TEST=skip`
 `VICTORY_HEAP_SYNC=0`, `VICTORY_SCISSOR_TEST=full`, `VICTORY_DEPTH_TEST=off`,
 `VICTORY_SKIP_PIPELINES=<hash>`.
 
+**Runs that load the game need `--max-rss 16384`.** Past the key art the
+title's RSS is ~9 GB at 38 s (`target/loop/past-freeze2`); the soak's default
+8 GiB ceiling stops it at ~20 s as `STOPPED (past its RSS ceiling)`
+(`past-freeze`), which is not a crash.
+
 **Every baseline below needs an empty data dir.** The title writes a profile
 save (`<data>/<title>/saves/...`: `Player~`, `SettingsProfileSettings~`) when
 its first-run flow completes; with it present the next boot skips the flow and
