@@ -232,6 +232,12 @@ Already measured on this tree — don't repeat these:
   title pipelines are linked from pipeline-library parts, relinked optimised on
   a worker (`VICTORY_GPL_RELINK=0` off). A run that compares against the old
   path says so in its `overrides` banner.
+  **Async compiling is the default too** (`VICTORY_ASYNC_PIPELINES=0` = the
+  binding thread waits for the compiler): a bind whose pipeline is not made
+  yet starts it on a worker and binds nothing, so its draws are dropped until
+  it is ready -- a picture missing a draw for the first frames after a new
+  pipeline appears is that, not a bug. Compare pictures after the pipelines
+  settled, or A/B with `=0`.
   `victory precompile` (in `scripts/shell`) builds every translation's parts
   into the cache file a run reads; the soak's `libraries` line says how many a
   run found there (`N (M cached)`), and the log names each part it had to
