@@ -219,8 +219,6 @@ pub(super) extern "win64" fn targets(
     one_range: i32,
     depth: *const u64,
 ) {
-    #[cfg(not(windows))]
-    crate::pipeline::probe::enter(this as usize);
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -300,7 +298,7 @@ pub(super) extern "win64" fn targets(
     if color.is_empty() && depth_pair.is_none() {
         return;
     }
-    crate::target::set_formats(color_formats, depth_format);
+    crate::pipeline::draw_state::edit(this, |d| d.formats = Some((color_formats, depth_format)));
     // The frame's colour target, which is what a `Present` shows: the first of
     // the pass's colour attachments is the one a screenshot reads back.
     if let Some(resource) = first_color {
@@ -368,27 +366,25 @@ pub(super) use super::ignored_state as depth_bounds;
 /// in force here -- the one made for the new primitive (a rectangle list gets
 /// its completing geometry stage, a strip its strip).
 pub(super) extern "win64" fn topology(this: This, topology: u32) {
-    #[cfg(not(windows))]
-    crate::pipeline::probe::enter(this as usize);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::info!(topology, "the title states a primitive topology");
     }
-    if !crate::pipeline::topology::set(topology) {
+    if !crate::pipeline::topology::set(this, topology) {
         return;
     }
-    let Some((_, shaders)) = crate::pipeline::vulkan::current_bind() else {
+    let draw = crate::pipeline::draw_state::snapshot(this);
+    let Some((_, shaders)) = draw.bind.clone() else {
         return;
     };
-    crate::pipeline::vulkan::crossed(this as usize, &shaders);
     // Made before the list is locked, as `set_pipeline` does: making one
     // takes the queue's lock.
-    let Some(command) = crate::pipeline::vulkan::bind_command(&shaders) else {
+    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, &shaders) else {
         return;
     };
-    crate::pipeline::vulkan::remember_bind(&shaders, command.clone());
+    crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
     if let Some(mut list) = super::vulkan(this) {
         list.stream_mut().push(command);
         if let Some(sets) = crate::pipeline::vulkan::sets_command() {

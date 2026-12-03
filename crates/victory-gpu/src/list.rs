@@ -830,6 +830,9 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     // SAFETY: as above; the title neither records into the list nor submits
     // it during its reset.
     unsafe { (*this.cast::<List>()).vulkan.lock().reset() };
+    // And with it what the list had set: D3D12 state does not outlive a reset.
+    #[cfg(not(windows))]
+    crate::pipeline::draw_state::reset(this);
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -1436,8 +1439,6 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "win64" fn set_pipeline(this: This, pipeline: This) {
-    #[cfg(not(windows))]
-    crate::pipeline::probe::enter(this as usize);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_binding(this, |state| state.set_pipeline(pipeline));
@@ -1479,14 +1480,17 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             state::saw_pipeline();
             return;
         }
-        crate::pipeline::vulkan::set_input_elements(crate::pipeline::input_elements_of(pipeline));
-        crate::pipeline::vulkan::set_blend(crate::pipeline::blend_of(pipeline));
-        crate::pipeline::vulkan::set_depth_stencil(crate::pipeline::depth_of(pipeline));
-        crate::pipeline::vulkan::note_list_bind(this as usize, &shaders);
-        let command = crate::pipeline::vulkan::bind_command(&shaders).filter(|_| !skipped);
+        crate::pipeline::draw_state::edit(this, |d| {
+            d.elements = crate::pipeline::input_elements_of(pipeline);
+            d.blend = crate::pipeline::blend_of(pipeline);
+            d.depth_stencil = crate::pipeline::depth_of(pipeline);
+        });
+        let draw = crate::pipeline::draw_state::snapshot(this);
+        let command = crate::pipeline::vulkan::bind_command(&draw, &shaders).filter(|_| !skipped);
         if let Some(command) = command {
-            // Kept as state as well: a draw on another list has to re-emit it.
-            crate::pipeline::vulkan::remember_bind(&crate::pipeline::shaders_of(pipeline), command.clone());
+            // Kept as the list's state as well: its submission re-emits it
+            // into each pass.
+            crate::pipeline::vulkan::remember_bind(this, &crate::pipeline::shaders_of(pipeline), command.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
@@ -1506,7 +1510,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             let none = victory_vulkan::stream::Command::unbind(
                 victory_vulkan::stream::handles::graphics(),
             );
-            crate::pipeline::vulkan::remember_bind(&shaders, none.clone());
+            crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(none);
             }

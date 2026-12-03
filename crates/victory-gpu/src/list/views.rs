@@ -14,18 +14,6 @@ use parking_lot::Mutex;
 
 use super::This;
 
-/// The vertex bind in force, and the index bind in force.
-///
-/// A console title's `IASetVertexBuffers` is title-wide; Vulkan's is per
-/// command buffer, and every list here becomes its own buffer. The lists that
-/// draw therefore need the bind re-inserted into them, exactly as
-/// `pipeline::vulkan::current_bind` is for the pipeline -- without it a draw
-/// is `VUID-vkCmdDraw-None-04007` ("vertex input binding was not bound") in
-/// every list but the one the title called it on.
-static LAST: std::sync::LazyLock<
-    arc_swap::ArcSwapOption<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)>,
-> = std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
-
 /// Host addresses and stride of the most recent VB/IB binds (for `--frame-dump`).
 pub(crate) static LAST_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static LAST_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -40,30 +28,6 @@ pub(crate) static DRAW_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic:
 
 /// The addresses of the bind in force, kept for `--frame-dump` only.
 static DRAW_BINDS: Mutex<Option<(u64, u64, u32)>> = Mutex::new(None);
-
-/// The vertex and index binds in force, for a list that draws (wait-free read).
-pub(crate) fn current_bind()
--> Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)> {
-    LAST.load().as_deref().cloned()
-}
-
-/// Remembers a vertex bind as the one in force.
-fn remember_vertex(command: victory_vulkan::stream::Command) {
-    let index = LAST.load().as_deref().and_then(|(_, index)| index.clone());
-    LAST.store(Some(std::sync::Arc::new((command, index))));
-}
-
-/// Remembers an index bind as the one in force.
-fn remember_index(command: victory_vulkan::stream::Command) {
-    let vertex = LAST.load().as_deref().map(|(vertex, _)| vertex.clone());
-    let next = match vertex {
-        Some(vertex) => (vertex, Some(command)),
-        // An index bind with no vertex bind yet: kept on its own so the pair is
-        // still what a later list gets.
-        None => (command.clone(), Some(command)),
-    };
-    LAST.store(Some(std::sync::Arc::new(next)));
-}
 
 /// A `D3D12_VERTEX_BUFFER_VIEW`: an address, a size and a stride.
 #[repr(C)]
@@ -113,8 +77,6 @@ pub(crate) extern "win64" fn vertex_buffers(
     if views.is_null() || count == 0 {
         return;
     }
-    #[cfg(not(windows))]
-    crate::pipeline::probe::enter(this as usize);
     // SAFETY: the title passes `count` views.
     let views = unsafe { std::slice::from_raw_parts(views, count as usize) };
     let mut buffers = Vec::with_capacity(views.len());
@@ -180,13 +142,18 @@ pub(crate) extern "win64" fn vertex_buffers(
         DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
         DRAW_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
         LAST_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
-        let stride_changed = crate::pipeline::vulkan::set_stride(view.stride);
+        let stride_changed = view.stride != 0
+            && crate::pipeline::draw_state::edit(this, |d| {
+                let changed = d.stride != Some(view.stride);
+                d.stride = Some(view.stride);
+                changed
+            });
+        let draw = crate::pipeline::draw_state::snapshot(this);
         if stride_changed
-            && let Some((_, shaders)) = crate::pipeline::vulkan::current_bind()
-            && let Some(command) = crate::pipeline::vulkan::bind_command(&shaders)
+            && let Some((_, shaders)) = draw.bind.clone()
+            && let Some(command) = crate::pipeline::vulkan::bind_command(&draw, &shaders)
         {
-            crate::pipeline::vulkan::crossed(this as usize, &shaders);
-            crate::pipeline::vulkan::remember_bind(&shaders, command.clone());
+            crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             if let Some(mut list) = super::vulkan(this) {
                 list.stream_mut().push(command);
                 if let Some(sets) = crate::pipeline::vulkan::sets_command() {
@@ -254,7 +221,7 @@ pub(crate) extern "win64" fn vertex_buffers(
         }
     }
     let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers };
-    remember_vertex(command.clone());
+    crate::pipeline::draw_state::edit(this, |d| d.vertex = Some(command.clone()));
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
@@ -288,7 +255,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
             index_type,
             size: u64::from(view.size),
         };
-        remember_index(command.clone());
+        crate::pipeline::draw_state::edit(this, |d| d.index = Some(command.clone()));
         if let Some(mut list) = super::vulkan(this) {
             list.stream_mut().push(command);
         }

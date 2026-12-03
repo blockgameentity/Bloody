@@ -32,6 +32,8 @@ use victory_vulkan::stream::Command;
 use victory_vulkan::stream::handles::Point;
 
 use super::Shader;
+use super::draw_state::Draw;
+use crate::object::This;
 
 /// Every pipeline made so far, by the stages and hashes it is built from.
 /// An entry with `None` is a pipeline that was asked for and refused, kept so
@@ -74,81 +76,24 @@ pub(crate) fn counts() -> (u64, u64) {
     )
 }
 
-/// The bind command for the pipeline the title last set, whatever list it was
-/// set on.
+/// Remembers `command` as the bind in force on list `this`, and the shaders it
+/// was made from.
 ///
-/// A console title's pipeline state is *title-wide*; Vulkan's is per command
-/// buffer, and `Record::execute_streams` gives each list its own buffer. The
-/// stream dump makes the consequence plain: the lists that draw read
-/// `end_rendering,begin_target,draw` with **no bind at all**, because the bind
-/// went to whichever list `SetPipelineState` was called on. Replaying a bind
-/// differently inside one stream cannot bridge two buffers.
-///
-/// So the bind is kept as state and re-emitted into each list as it is
-/// submitted, which is the only place that can still change the buffer.
-///
-/// Keyed by nothing on purpose: an earlier version keyed it by the title
-/// pipeline's address and never matched (`have_command=false`), because an
-/// interface query can hand back a different pointer for the same object.
-/// The shaders travel with it, not just the command: a pipeline is fixed to the
-/// attachment formats of the pass it was made for under dynamic rendering, and
-/// a pass with a depth attachment will not take one made without it
-/// (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`). The list a bind
-/// is re-inserted into knows those formats; the remembered command does not.
-static LAST_BIND: Mutex<Option<(Command, Vec<Arc<Shader>>)>> = Mutex::new(None);
-
-/// The topology class [`LAST_BIND`] was made for, so a list it is re-inserted
-/// into gets the pipeline of the same primitive (`super::topology`).
-static LAST_TOPOLOGY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
-
-/// Remembers `command` as the bind in force for later lists, and the shaders
-/// it was made from.
-pub(crate) fn remember_bind(shaders: &[Arc<Shader>], command: Command) {
-    super::probe::wrote(0);
-    LAST_TOPOLOGY.store(super::topology::current(), Ordering::Relaxed);
-    *LAST_BIND.lock() = Some((command, shaders.to_vec()));
-}
-
-/// The pipeline (its shader hashes) each command list last bound itself: what
-/// [`crossed`] holds a re-bind from the process-wide [`current_bind`] against.
-static LIST_BINDS: Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> = Mutex::new(None);
-
-/// Notes the pipeline `list` bound.
-pub(crate) fn note_list_bind(list: usize, shaders: &[Arc<Shader>]) {
-    let hashes = shaders.iter().map(|s| s.hash().to_owned()).collect();
-    LIST_BINDS.lock().get_or_insert_with(Default::default).insert(list, hashes);
-}
-
-/// Whether re-binding `shaders` on `list` (a topology or stride change takes
-/// the bind in force process-wide) re-binds a pipeline another list bound,
-/// not `list`'s own: counted, the first few named with their thread.
-pub(crate) fn crossed(list: usize, shaders: &[Arc<Shader>]) -> bool {
-    let own = LIST_BINDS.lock().as_ref().and_then(|m| m.get(&list).cloned());
-    let Some(own) = own else {
-        return false;
-    };
-    let these: Vec<String> = shaders.iter().map(|s| s.hash().to_owned()).collect();
-    if own == these {
-        return false;
-    }
-    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 8 || n.is_power_of_two() {
-        tracing::warn!(
-            n,
-            list = format_args!("{list:#x}"),
-            own = ?own,
-            rebinding = ?these,
-            thread = ?std::thread::current().name(),
-            "a re-bind takes another list's pipeline (the bind in force is process-wide)"
-        );
-    }
-    true
-}
-
-/// The bind in force and its shaders, if a title pipeline has been made one.
-pub(crate) fn current_bind() -> Option<(Command, Vec<Arc<Shader>>)> {
-    LAST_BIND.lock().clone()
+/// A console title's pipeline state belongs to the list it was set on, and each
+/// list here becomes its own Vulkan command buffer. The bind is kept as that
+/// list's state ([`super::draw_state`]) and re-emitted into the list's passes
+/// when it is submitted, which is the only place that can still change the
+/// buffer. The shaders travel with it, not just the command: a pipeline is
+/// fixed to the attachment formats of the pass it was made for under dynamic
+/// rendering, and a pass with a depth attachment will not take one made
+/// without it (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`). The
+/// list a bind is re-inserted into knows those formats; the remembered command
+/// does not.
+pub(crate) fn remember_bind(this: This, shaders: &[Arc<Shader>], command: Command) {
+    super::draw_state::edit(this, |d| {
+        d.bind_topology = Some(d.topology_class());
+        d.bind = Some((command, shaders.to_vec()));
+    });
 }
 
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
@@ -175,7 +120,7 @@ pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
 /// attachment formats are checked against the pass it is drawn in, so the
 /// formats the title's last `OMSetRenderTargets` named are what this builds
 /// it for, and two passes with different formats are two pipelines.
-pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
+pub(crate) fn bind_command(draw: &Draw, shaders: &[Arc<Shader>]) -> Option<Command> {
     if shaders.is_empty() {
         return None;
     }
@@ -202,7 +147,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     // first version did. The answer is neither: refuse *now* and let the next
     // bind that arrives after a pass opens build it, which is what `MADE`'s
     // "refused" entry has to stop being.
-    let Some((color, depth)) = crate::target::formats() else {
+    let Some((color, depth)) = draw.formats.clone() else {
         // Not remembered as a refusal: this one is expected, and the same
         // pipeline is made on the next bind once a pass exists.
         if std::env::var_os("VICTORY_PIPELINE_WAIT").is_some() {
@@ -211,8 +156,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    super::probe::reading("bind_command");
-    bind_for(shaders, &color, depth, super::topology::current())
+    bind_for(draw, shaders, &color, depth, draw.topology_class())
 }
 
 /// The stream command that binds the pipeline standing for `shaders` **in a
@@ -222,6 +166,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
 /// caller that is inserting a bind into a list knows which pass it is inserting
 /// into. Two passes of one title pipeline are two host pipelines.
 pub(crate) fn bind_for(
+    draw: &Draw,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -235,12 +180,11 @@ pub(crate) fn bind_for(
         color,
         depth,
         topology,
-        STRIDE.lock().unwrap_or(0),
-        &input_elements(),
+        draw,
     );
     let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     made.entry(key)
-        .or_insert_with(|| make(shaders, color, depth, topology))
+        .or_insert_with(|| make(draw, shaders, color, depth, topology))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
 }
@@ -252,7 +196,7 @@ pub(crate) fn bind_for(
 /// views only. A caller inserting a bind into a list has the opening command in
 /// hand and this is the whole of what it can say about which pipeline is legal
 /// there.
-pub(crate) fn bind_in(shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
+pub(crate) fn bind_in(draw: &Draw, shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
     let Command::BeginTarget { color, depth, .. } = command else {
         return None;
     };
@@ -260,10 +204,11 @@ pub(crate) fn bind_in(shaders: &[Arc<Shader>], command: &Command) -> Option<Comm
     // format is a word here for the same reason it is one in `key`.
     let color: Vec<i32> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
     bind_for(
+        draw,
         shaders,
         &color,
         depth.map(|(_, _, format)| format.as_raw()),
-        LAST_TOPOLOGY.load(Ordering::Relaxed),
+        draw.bind_topology.unwrap_or(draw.topology_class()),
     )
 }
 
@@ -351,64 +296,9 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
         .clone()
 }
 
-/// The stride of the vertex buffer the title last bound, and how many
-/// distinct strides it has stated.
-///
-/// A pipeline's vertex input binding description carries the stride, so the
-/// pipeline cannot be made before the title has bound a vertex buffer -- which
-/// it does, before it draws (`IASetVertexBuffers` at `0x180`). `None` until
-/// then: a pipeline made without it would read every vertex from offset zero.
-pub(crate) fn set_stride(bytes: u32) -> bool {
-    if bytes == 0 {
-        return false;
-    }
-    let mut cur = STRIDE.lock();
-    super::probe::wrote(1);
-    let changed = *cur != Some(bytes);
-    *cur = Some(bytes);
-    changed
-}
-
-static STRIDE: Mutex<Option<u32>> = Mutex::new(None);
-
-/// The input elements the title last described: `(DXGI_FORMAT, byte offset,
-/// input slot)` per attribute, in the order it listed them.
-static ELEMENTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
-
-/// The bound pipeline's `CB_BLEND0_CONTROL`, when a console description named
-/// it ([`set_blend`]).
-static BLEND: Mutex<Option<u32>> = Mutex::new(None);
-
-/// Records the blend the pipeline being bound was described with.
-pub(crate) fn set_blend(blend: Option<u32>) {
-    super::probe::wrote(3);
-    *BLEND.lock() = blend;
-}
-
-/// The bound pipeline's depth and stencil words, when a console
-/// description named them ([`set_depth_stencil`]).
-static DEPTH_STENCIL: Mutex<Option<[u32; 3]>> = Mutex::new(None);
-
-/// Records the depth and stencil state the pipeline being bound was
-/// described with.
-pub(crate) fn set_depth_stencil(words: Option<[u32; 3]>) {
-    super::probe::wrote(4);
-    *DEPTH_STENCIL.lock() = words;
-}
-
-/// Records the currently bound pipeline's input layout.
-pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
-    super::probe::wrote(2);
-    *ELEMENTS.lock() = elements;
-}
-
-/// The input layout in force, if the currently bound pipeline described one.
-pub(crate) fn input_elements() -> Vec<(u32, u32, u32)> {
-    ELEMENTS.lock().clone()
-}
-
 /// The pipeline a title pipeline's containers make, or `None`.
 fn make(
+    draw: &Draw,
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -538,12 +428,12 @@ fn make(
     let depth = depth.map(format);
     // The stride the title stated for its vertex buffer. No stride, no vertex
     // input: a binding of zero stride reads every vertex from one address.
-    let stride = STRIDE.lock().unwrap_or(0);
+    let stride = draw.stride.unwrap_or(0);
     // The title's own layout, when it stated one: each element's format and
     // byte offset for the location its row became. A location with no element
     // keeps the `vec4` the emitter declared, which is what an interpolated
     // attribute without a declared input would be.
-    let elements = input_elements();
+    let elements = draw.elements.clone();
     // Said once per process: a vertex pipeline with no attributes at all is
     // the shape that says the whole vertex input is a decoy, and it is worth
     // one line rather than a guess.
@@ -660,10 +550,7 @@ fn make(
         }
     };
     let began = std::time::Instant::now();
-    // Read once, before the call: a guard taken inside the `match` scrutinee
-    // lives to the end of the whole `match`, and taking it again in an arm
-    // deadlocked every run (parking_lot is not re-entrant).
-    let (title_blend, title_depth) = (*BLEND.lock(), *DEPTH_STENCIL.lock());
+    let (title_blend, title_depth) = (draw.blend, draw.depth_stencil);
     match Pipeline::graphics(
         device,
         layout,
@@ -749,18 +636,17 @@ fn key_with_vertex(
     color: &[i32],
     depth: Option<i32>,
     topology: u32,
-    stride: u32,
-    elements: &[(u32, u32, u32)],
+    draw: &Draw,
 ) -> String {
     let mut k = key(shaders, color, depth, topology);
-    k.push_str(&format!("@s{stride}"));
-    if let Some(blend) = *BLEND.lock() {
+    k.push_str(&format!("@s{}", draw.stride.unwrap_or(0)));
+    if let Some(blend) = draw.blend {
         k.push_str(&format!("@b{blend:x}"));
     }
-    if let Some([d, s, m]) = *DEPTH_STENCIL.lock() {
+    if let Some([d, s, m]) = draw.depth_stencil {
         k.push_str(&format!("@z{d:x}.{s:x}.{m:x}"));
     }
-    for &(fmt, off, slot) in elements {
+    for &(fmt, off, slot) in &draw.elements {
         k.push_str(&format!(",{fmt}:{off}:{slot}"));
     }
     k
@@ -807,6 +693,6 @@ mod tests {
 
     #[test]
     fn a_bind_needs_a_shader() {
-        assert!(bind_command(&[]).is_none());
+        assert!(bind_command(&Draw::default(), &[]).is_none());
     }
 }

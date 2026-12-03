@@ -12,28 +12,26 @@
 //! half of every full-screen pass. A pipeline built for it gets a geometry
 //! stage that completes the fourth corner ([`victory_spirv_emit::rect_gs`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 /// The console's rectangle list.
 pub(crate) const RECTANGLES: u32 = 17;
 
-/// The title's topology in force; the console's default is a triangle list.
-static TOPOLOGY: AtomicU32 = AtomicU32::new(4);
+/// The console's default topology: a triangle list.
+pub(crate) const DEFAULT: u32 = 4;
 
-/// The topology in force, as the class a pipeline is built for: one Vulkan
-/// knows (1-5), the rectangle list, or a triangle list for anything else.
-pub(crate) fn current() -> u32 {
-    normal(TOPOLOGY.load(Ordering::Relaxed))
+/// Records the title's topology on list `this`, answering whether the class a
+/// pipeline is built for changed (and so the pipeline in force needs
+/// re-binding).
+pub(crate) fn set(this: crate::object::This, topology: u32) -> bool {
+    super::draw_state::edit(this, |d| {
+        let before = d.topology_class();
+        d.topology = Some(topology);
+        before != d.topology_class()
+    })
 }
 
-/// Records the title's topology, answering whether the class a pipeline is
-/// built for changed (and so the pipeline in force needs re-binding).
-pub(crate) fn set(topology: u32) -> bool {
-    super::probe::wrote(5);
-    normal(TOPOLOGY.swap(topology, Ordering::Relaxed)) != normal(topology)
-}
-
-fn normal(topology: u32) -> u32 {
+/// The class a pipeline is built for: one Vulkan knows (1-5), the rectangle
+/// list, or a triangle list for anything else.
+pub(crate) fn normal(topology: u32) -> u32 {
     match topology {
         1..=5 | RECTANGLES => topology,
         _ => 4,

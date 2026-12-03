@@ -853,7 +853,6 @@ fn submit_to_vulkan(lists: &[This]) {
     // than where the title set them: a console bind is title-wide and a list
     // here becomes its own command buffer, so the submission is the last place
     // that can still put the arguments in force into the block a frame reads.
-    crate::pipeline::probe::submitting();
     let published = crate::list::roots::publish();
     measure_offsets(&streams, published);
     // Whether the submission's own bind is injected at all: the `None` arm
@@ -867,66 +866,44 @@ fn submit_to_vulkan(lists: &[This]) {
         if n <= 8 || n.is_multiple_of(64) {
             tracing::warn!(
                 submission = n,
-                injected = crate::pipeline::vulkan::current_bind().is_some(),
+                injected = lists.iter().any(|&l| crate::pipeline::draw_state::snapshot(l).bind.is_some()),
                 "whether this submission replaces a list's recorded bind"
             );
         }
     }
-    let streams: Vec<victory_vulkan::stream::Stream> =
-        match crate::pipeline::vulkan::current_bind() {
-            None => streams,
-            Some((bind, shaders)) => streams
-                .into_iter()
-                .map(|stream| {
-                    let mut stream = stream;
-                    if stream
-                        .commands()
-                        .iter()
-                        .any(|c| c.name() == "begin_target" || c.name() == "begin_rendering")
-                    {
-                        let mut with = victory_vulkan::stream::Stream::new();
-                        // A pass that is already open when this list starts
-                        // gets its bind after that opening command, not before.
-                        for command in stream.commands() {
-                            with.push(command.clone());
-                            if command.name() == "begin_target" || command.name() == "begin_rendering" {
-                                // The pipeline is fixed to the attachment
-                                // formats of the pass it was made for, so the
-                                // bind this list needs is the one for *this*
-                                // pass -- the remembered command is right only
-                                // when the formats agree
-                                // (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`).
-                                with.push(
-                                    crate::pipeline::vulkan::bind_in(&shaders, command)
-                                        .unwrap_or_else(|| bind.clone()),
-                                );
-                                // And the descriptor sets that bind belongs with:
-                                // a pipeline without them is `-08600` here as
-                                // much as in the list that recorded the bind.
-                                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
-                                    with.push(sets);
-                                }
-                                // A console title's vertex and index binds are
-                                // title-wide and Vulkan's are per command
-                                // buffer: without this the list that draws is
-                                // `VUID-vkCmdDraw-None-04007` ("vertex input
-                                // binding was not bound").
-                                if let Some((vertex, index)) =
-                                    crate::list::views::current_bind()
-                                {
-                                    with.push(vertex);
-                                    if let Some(index) = index {
-                                        with.push(index);
-                                    }
-                                }
-                            }
-                        }
-                        stream = with;
-                    }
-                    stream
-                })
-                .collect(),
-        };
+    // Every submitted list gets *its own* pipeline state, the one it set
+    // between its `Reset` and now. A list that set no pipeline runs with the
+    // one the list before it in this submission ended on (counted: D3D12
+    // itself would run it with none).
+    let streams: Vec<victory_vulkan::stream::Stream> = {
+        let mut carried: Option<crate::pipeline::draw_state::Draw> = None;
+        let mut inherited = 0u32;
+        let out = streams
+            .into_iter()
+            .zip(lists.iter().copied())
+            .map(|(stream, list)| {
+                let own = crate::pipeline::draw_state::snapshot(list);
+                let draw = if own.bind.is_some() {
+                    carried = Some(own.clone());
+                    own
+                } else if let Some(before) = &carried {
+                    inherited += 1;
+                    before.clone()
+                } else {
+                    return stream;
+                };
+                crate::pipeline::inject::passes(stream, &draw)
+            })
+            .collect();
+        if inherited > 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(inherited.into(), Ordering::Relaxed) + u64::from(inherited);
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(n, "lists submitted without a pipeline of their own ran with the previous list's");
+            }
+        }
+        out
+    };
     let Some(queue) = crate::record::shared() else {
         return;
     };
