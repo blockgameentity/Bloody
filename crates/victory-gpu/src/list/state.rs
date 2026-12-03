@@ -190,12 +190,6 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
         crate::target::missed(view);
         return;
     };
-    let Some(desc) = crate::resource::description_of(record.resource) else {
-        return;
-    };
-    if crate::target::image(recorder.device(), record.resource, &desc).is_none() {
-        return;
-    }
     let Some((image, _, format, _, _)) = crate::target::handles(record.resource) else {
         return;
     };

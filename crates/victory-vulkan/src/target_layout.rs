@@ -40,7 +40,7 @@ pub fn forget(image: vk::Image) {
 /// What a pass does with an attachment found in `layout`: keep it, or clear
 /// one that holds nothing yet.
 pub fn load_op(layout: vk::ImageLayout) -> vk::AttachmentLoadOp {
-    if layout == vk::ImageLayout::UNDEFINED { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD }
+    if layout == vk::ImageLayout::GENERAL { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR }
 }
 
 /// What a title clear writes.
