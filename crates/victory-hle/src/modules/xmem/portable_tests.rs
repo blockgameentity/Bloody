@@ -74,6 +74,25 @@ mod tests {
         assert!(information.base_address.is_null(), "released");
     }
 
+    /// A reservation with no address asked for starts on a 64 KiB boundary,
+    /// as Windows' allocation granularity promises: the title's pool
+    /// allocator finds a page's header at `address & !0xffff`.
+    #[test]
+    fn a_virtual_alloc_is_on_the_64k_granularity() {
+        for size in [4096usize, 8192, 3 << 16, (1 << 20) + 4096] {
+            // SAFETY: a fresh reservation, released below.
+            let base = unsafe {
+                XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE)
+            };
+            assert!(!base.is_null());
+            assert_eq!(base as usize % (64 << 10), 0, "size {size}");
+            // SAFETY: the whole of what was asked is mapped.
+            unsafe { (base as *mut u8).add(size - 1).write(1) };
+            // SAFETY: releasing what this module mapped.
+            assert_eq!(unsafe { XMemVirtualFree(base, 0, MEM_RELEASE) }, 1);
+        }
+    }
+
     /// Physical pages allocate sparse memfd-backed 64 KiB pages with 16-aligned frame numbers.
     #[test]
     fn physical_pages_allocate_and_free() {

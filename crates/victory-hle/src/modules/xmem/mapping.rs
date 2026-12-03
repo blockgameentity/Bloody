@@ -10,6 +10,38 @@
 
 use super::*;
 
+/// The allocation granularity: Windows places every reservation on a 64 KiB
+/// boundary, and a title's own pool allocator (`+0x209e230`) takes its pages
+/// as `address & !0xffff`: a base that is only 4 KiB aligned puts every page
+/// header 4-60 KiB before the page it describes (a free-list node whose
+/// "header" is zeros: the allocator fault at `+0x209e606`).
+const GRANULARITY: usize = 64 << 10;
+
+/// `mmap` of `size` bytes anywhere, on a [`GRANULARITY`] boundary: mapped
+/// larger, then the head and tail the boundary leaves are given back.
+unsafe fn mmap_aligned(size: usize, protection: libc::c_int, flags: libc::c_int) -> *mut c_void {
+    let Some(total) = size.checked_add(GRANULARITY) else {
+        return libc::MAP_FAILED;
+    };
+    // SAFETY: an anonymous mapping request, as the caller's own.
+    let raw = unsafe { libc::mmap(std::ptr::null_mut(), total, protection, flags, -1, 0) };
+    if raw == libc::MAP_FAILED {
+        return raw;
+    }
+    let start = (raw as usize).next_multiple_of(GRANULARITY);
+    let (head, tail) = (start - raw as usize, raw as usize + total - (start + size));
+    // SAFETY: pieces of the mapping made above, which nothing has seen yet.
+    unsafe {
+        if head > 0 {
+            libc::munmap(raw, head);
+        }
+        if tail > 0 {
+            libc::munmap((start + size) as *mut c_void, tail);
+        }
+    }
+    start as *mut c_void
+}
+
 /// `XMemVirtualAlloc`: reserve and commit, or reserve alone.
 ///
 /// The result is `mmap`ped read-write and recorded, so
@@ -146,7 +178,15 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         libc::PROT_NONE
     };
     // SAFETY: a mapping request with a null fd, which `MAP_ANONYMOUS` allows.
-    let mut mapped = unsafe { libc::mmap(address, size, protection_bits, flags, -1, 0) };
+    // With no address asked for, the base lands on the 64 KiB granularity the
+    // console guarantees (see [`GRANULARITY`]).
+    let mut mapped = unsafe {
+        if address.is_null() {
+            mmap_aligned(size, protection_bits, flags)
+        } else {
+            libc::mmap(address, size, protection_bits, flags, -1, 0)
+        }
+    };
     // A reservation is address *space*, and this host has 128 TiB of it shared
     // with everything else — a title that asks for a 116 TiB arena (which the
     // console grants) is asking for a gap no Linux process has. The guest only
@@ -165,7 +205,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                 break;
             }
             // SAFETY: as above, for a smaller range.
-            mapped = unsafe { libc::mmap(address, try_size, protection_bits, flags, -1, 0) };
+            mapped = unsafe { mmap_aligned(try_size, protection_bits, flags) };
             if mapped != libc::MAP_FAILED {
                 tracing::warn!(
                     asked = size,
