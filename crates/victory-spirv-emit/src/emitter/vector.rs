@@ -10,7 +10,7 @@
 //! than approximated: a wrong lane permutation or byte selection is a wrong
 //! picture with no error anywhere.
 
-use victory_shader::gfx10::{Fields, Operand, Valu};
+use victory_shader::gfx10::Fields;
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
@@ -123,6 +123,21 @@ impl<'a> Emitter<'a> {
             "v_not_b32" => {
                 let a = self.src_bits(b, inst, &v, 0);
                 b.bitwise_not(i32_, a)
+            }
+            // `v_pack_b32_f16`: two f32 rounded to half and packed into one
+            // dword, the first source in the low half. This is exactly
+            // GLSL's `PackHalf2x16`, which is the only rounding to a half
+            // SPIR-V offers without the `Float16` capability and a half
+            // register file this emitter does not have.
+            "v_pack_b32_f16" | "v_cvt_pk_f16_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = match v.src.get(1).copied() {
+                    Some(second) => self.float_of(b, inst, second, Some(&v), 1)?,
+                    None => b.constant_f32(0.0),
+                };
+                let pair = b.composite_construct(self.types.f32_2, &[a, c]);
+                let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair]);
+                b.bitcast(i32_, packed)
             }
             // `v_bcnt_u32_b32`: the number of set bits, `OpBitCount`.
             "v_bcnt_u32_b32" => {

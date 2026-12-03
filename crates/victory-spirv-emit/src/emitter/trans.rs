@@ -47,6 +47,8 @@ pub enum Glsl {
     FindILsb = 73,
     /// The 0-based index of the most significant set bit, or -1.
     FindUMsb = 74,
+    /// `vec2<f32>` → two halves in one `uint`: component 0 is the low half.
+    PackHalf2x16 = 58,
     Fma = 50,
     Pow = 26,
     Atan2 = 25,
