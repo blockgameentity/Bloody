@@ -63,3 +63,23 @@ fn a_device_is_created_and_dropped() {
         Err(e) => panic!("a second device failed after a clean drop: {e}"),
     }
 }
+
+/// What the migration plan needs is on wherever a driver offers it: a device
+/// that reports a group as enabled also describes it so, and the
+/// `extended_dynamic_state3` count is the number of bits that were enabled.
+#[test]
+fn the_dynamic_state_groups_are_recorded_and_described() {
+    let _serial = serial();
+    let Ok(Some(device)) = create(c"victory test", &[]) else {
+        return;
+    };
+    let e = device.extensions;
+    let text = e.describe();
+    assert!(text.contains(&format!("extended_dynamic_state3={}/10", e.eds3.count())));
+    assert_eq!(text.contains("shader_object=yes"), e.shader_object);
+    assert_eq!(text.contains("graphics_pipeline_library=yes"), e.graphics_pipeline_library);
+    // A fast link is only offered on a device that has libraries.
+    assert!(!e.gpl_fast_linking || e.graphics_pipeline_library);
+    // `vkCmdSetDepthClipEnableEXT` needs the feature behind it as well.
+    assert!(!e.eds3.depth_clip_enable || e.depth_clip_enable);
+}

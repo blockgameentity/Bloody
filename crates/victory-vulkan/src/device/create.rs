@@ -9,6 +9,7 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+use super::dynamic_state;
 use super::features::{Extensions, available_extensions, available_features};
 use super::queue;
 
@@ -385,11 +386,15 @@ fn open(
     // The KHR one is kept: the emitter declares the promoted
     // `SPV_KHR_physical_storage_buffer`, whose requirement is the 1.2
     // `bufferDeviceAddress` bit rather than the EXT feature.
-    let enabled: Vec<&'static CStr> = wanted
+    let mut enabled: Vec<&'static CStr> = wanted
         .into_iter()
         .filter(|name| available.iter().any(|a| name.to_string_lossy() == *a))
         .filter(|name| *name != vk::EXT_BUFFER_DEVICE_ADDRESS_NAME)
         .collect();
+    // Dynamic state, pipeline libraries, shader objects: each group only when
+    // the adapter reports its extension and its feature bit.
+    let dynamic_offered = dynamic_state::query(instance, chosen.physical, &available);
+    enabled.extend(dynamic_offered.extensions());
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
 
@@ -516,6 +521,8 @@ fn open(
         sync2.p_next = chain;
         chain = std::ptr::from_mut(&mut sync2).cast::<std::ffi::c_void>();
     }
+    let mut dynamic_chain = dynamic_state::Chain::default();
+    chain = dynamic_chain.link(&dynamic_offered, chain);
     create_info.p_next = chain;
 
     // SAFETY: `create_info` names one family that exists on this adapter, a
@@ -559,7 +566,9 @@ fn open(
         vertex_attribute_instance_rate_divisor: offered.vertex_attribute_instance_rate_divisor,
         shader_subgroup_rotate: offered.shader_subgroup_rotate,
         pipeline_robustness: offered.pipeline_robustness,
-    };
+        ..Extensions::default()
+    }
+    .with_dynamic(&dynamic_offered);
     if !extensions.swapchain {
         // A device that cannot present is not one this backend can use; say
         // it here rather than panicking inside the first swapchain call.
@@ -574,25 +583,7 @@ fn open(
         unsafe { device.destroy_device(None) };
         return Err("the adapter does not offer dynamic rendering (Vulkan 1.3)".to_owned());
     }
-    // The two extension bits decide whether a heap can carry an address and
-    // whether a descriptor heap can live in a buffer, so which way they went
-    // is the first thing to look at when a title's pointer model misbehaves.
-    tracing::info!(
-        buffer_device_address = extensions.buffer_device_address,
-        descriptor_buffer = extensions.descriptor_buffer,
-        multi_draw = extensions.multi_draw,
-        conditional_rendering = extensions.conditional_rendering,
-        robustness2 = extensions.robustness2,
-        descriptor_indexing = extensions.descriptor_indexing,
-        dma_buf = extensions.dma_buf,
-        vulkan_1_4 = extensions.vulkan_1_4,
-        push_descriptor = extensions.push_descriptor,
-        host_image_copy = extensions.host_image_copy,
-        dynamic_rendering_local_read = extensions.dynamic_rendering_local_read,
-        maintenance5 = extensions.maintenance5,
-        maintenance6 = extensions.maintenance6,
-        "device created"
-    );
+    extensions.log();
     // SAFETY: the queue belongs to a device this function just created, and
     // index 0 was asked for by its only queue create info.
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };

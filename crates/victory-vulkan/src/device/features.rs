@@ -5,6 +5,9 @@
 
 use ash::vk;
 
+use super::dynamic_state;
+pub use super::dynamic_state::Eds3;
+
 /// Which optional device extensions and core version features the backend got,
 /// so a caller can tell a fast path from the fallback rather than assuming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +66,116 @@ pub struct Extensions {
     pub shader_subgroup_rotate: bool,
     /// Vulkan 1.4 `pipelineRobustness`.
     pub pipeline_robustness: bool,
+    /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
+    /// depth and stencil state, vertex strides as commands.
+    pub extended_dynamic_state: bool,
+    /// `VK_EXT_extended_dynamic_state2`: depth bias enable, primitive restart.
+    pub extended_dynamic_state2: bool,
+    /// ... and its `vkCmdSetLogicOpEXT`.
+    pub extended_dynamic_state2_logic_op: bool,
+    /// `VK_EXT_extended_dynamic_state3`: which of the ten bits the plan needs
+    /// were enabled (blend enable/equation, write mask, polygon mode, ...).
+    pub eds3: Eds3,
+    /// `VK_EXT_vertex_input_dynamic_state`: `vkCmdSetVertexInputEXT`.
+    pub vertex_input_dynamic_state: bool,
+    /// `VK_EXT_dynamic_rendering_unused_attachments`: a pipeline need not name
+    /// the formats of attachments it does not write.
+    pub dynamic_rendering_unused_attachments: bool,
+    /// `VK_EXT_graphics_pipeline_library` (with `VK_KHR_pipeline_library`).
+    pub graphics_pipeline_library: bool,
+    /// `graphicsPipelineLibraryFastLinking`: linking libraries is cheap.
+    pub gpl_fast_linking: bool,
+    /// `graphicsPipelineLibraryIndependentInterpolationDecoration`.
+    pub gpl_independent_interpolation_decoration: bool,
+    /// `VK_EXT_shader_object`.
+    pub shader_object: bool,
+    /// `VK_EXT_depth_clip_enable`.
+    pub depth_clip_enable: bool,
+    /// Core 1.3 `pipelineCreationCacheControl`.
+    pub pipeline_creation_cache_control: bool,
+    /// EDS3 `dynamicPrimitiveTopologyUnrestricted`.
+    pub dynamic_primitive_topology_unrestricted: bool,
+}
+
+impl Extensions {
+    /// Records the dynamic-state groups that were enabled.
+    pub(super) fn with_dynamic(mut self, o: &dynamic_state::Offered) -> Self {
+        self.extended_dynamic_state = o.extended_dynamic_state;
+        self.extended_dynamic_state2 = o.extended_dynamic_state2;
+        self.extended_dynamic_state2_logic_op = o.extended_dynamic_state2_logic_op;
+        self.eds3 = o.eds3;
+        self.vertex_input_dynamic_state = o.vertex_input_dynamic_state;
+        self.dynamic_rendering_unused_attachments = o.dynamic_rendering_unused_attachments;
+        self.graphics_pipeline_library = o.graphics_pipeline_library;
+        self.gpl_fast_linking = o.gpl_fast_linking;
+        self.gpl_independent_interpolation_decoration =
+            o.gpl_independent_interpolation_decoration;
+        self.shader_object = o.shader_object;
+        self.depth_clip_enable = o.depth_clip_enable;
+        self.pipeline_creation_cache_control = o.pipeline_creation_cache_control;
+        self.dynamic_primitive_topology_unrestricted = o.dynamic_primitive_topology_unrestricted;
+        self
+    }
+
+    /// One line on the dynamic-state side of the device: what a later step may
+    /// rely on, and what the adapter did not offer.
+    pub fn describe(&self) -> String {
+        let flag = |on: bool| if on { "yes" } else { "NO" };
+        let off: Vec<&str> = self
+            .eds3
+            .bits()
+            .iter()
+            .filter(|(_, on)| !on)
+            .map(|(name, _)| *name)
+            .collect();
+        format!(
+            "extended_dynamic_state={} extended_dynamic_state2={} (logic_op={}) \
+             extended_dynamic_state3={}/10 (missing: {}) vertex_input_dynamic_state={} \
+             dynamic_rendering_unused_attachments={} graphics_pipeline_library={} \
+             (fast_linking={}, independent_interpolation={}) shader_object={} \
+             depth_clip_enable={} pipeline_creation_cache_control={} \
+             dynamic_primitive_topology_unrestricted={}",
+            flag(self.extended_dynamic_state),
+            flag(self.extended_dynamic_state2),
+            flag(self.extended_dynamic_state2_logic_op),
+            self.eds3.count(),
+            if off.is_empty() { "none".to_owned() } else { off.join(",") },
+            flag(self.vertex_input_dynamic_state),
+            flag(self.dynamic_rendering_unused_attachments),
+            flag(self.graphics_pipeline_library),
+            flag(self.gpl_fast_linking),
+            flag(self.gpl_independent_interpolation_decoration),
+            flag(self.shader_object),
+            flag(self.depth_clip_enable),
+            flag(self.pipeline_creation_cache_control),
+            flag(self.dynamic_primitive_topology_unrestricted),
+        )
+    }
+
+    /// The two log lines every device logs: the backend's own bits, and the
+    /// dynamic-state side (`describe`).
+    pub(super) fn log(&self) {
+        // The two extension bits decide whether a heap can carry an address
+        // and whether a descriptor heap can live in a buffer, so which way
+        // they went is the first thing to look at when a pointer model misbehaves.
+        tracing::info!(
+            buffer_device_address = self.buffer_device_address,
+            descriptor_buffer = self.descriptor_buffer,
+            multi_draw = self.multi_draw,
+            conditional_rendering = self.conditional_rendering,
+            robustness2 = self.robustness2,
+            descriptor_indexing = self.descriptor_indexing,
+            dma_buf = self.dma_buf,
+            vulkan_1_4 = self.vulkan_1_4,
+            push_descriptor = self.push_descriptor,
+            host_image_copy = self.host_image_copy,
+            dynamic_rendering_local_read = self.dynamic_rendering_local_read,
+            maintenance5 = self.maintenance5,
+            maintenance6 = self.maintenance6,
+            "device created"
+        );
+        tracing::info!("device dynamic state: {}", self.describe());
+    }
 }
 
 /// The features this adapter offers, queried once.

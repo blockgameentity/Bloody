@@ -10,6 +10,7 @@
 //! cleanly on a machine with no Vulkan at all.
 
 mod create;
+mod dynamic_state;
 mod features;
 mod memory;
 mod queue;
@@ -18,7 +19,7 @@ mod shader;
 pub use shader::ShaderModule;
 
 pub use create::{Device, create};
-pub use features::Extensions;
+pub use features::{Eds3, Extensions};
 pub use queue::{PRIORITY, family, wanted};
 
 #[cfg(test)]
