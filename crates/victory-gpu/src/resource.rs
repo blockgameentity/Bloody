@@ -1503,33 +1503,7 @@ pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
 /// allocation is often several `/proc/self/maps` lines). `None` when the
 /// address is not in a readable mapping.
 pub(crate) fn readable_end(address: u64) -> Option<u64> {
-    use std::io::BufRead;
-    let file = std::fs::File::open("/proc/self/maps").ok()?;
-    let mut end: Option<u64> = None;
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.ok()?;
-        let mut fields = line.split(' ');
-        let (range, perms) = (fields.next()?, fields.next()?);
-        let (lo, hi) = range.split_once('-')?;
-        let (lo, hi) = (
-            u64::from_str_radix(lo, 16).ok()?,
-            u64::from_str_radix(hi, 16).ok()?,
-        );
-        let readable = perms.starts_with('r');
-        match end {
-            None if address >= lo && address < hi => {
-                if !readable {
-                    return None;
-                }
-                end = Some(hi);
-            }
-            None if lo > address => return None,
-            None => {}
-            Some(e) if lo == e && readable => end = Some(hi),
-            Some(_) => break,
-        }
-    }
-    end
+    crate::maps::readable_end(address)
 }
 
 /// The buffer and offset a console address names, or `None` when the address

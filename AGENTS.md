@@ -341,3 +341,32 @@ no timeline wait, `ran past --for`. **New state:** the title then loads slowly (
 ~5.6k frames, then stops presenting (5857 frames at 200 s, 5600 at 100 s); the frame is black (0 non-bg px) --
 next blocker, not looked at (`frz-l1`, `frz-l2`). Stamped views from raw copies without a create call are only
 covered by the round-robin.
+
+### After the heap-root fix: presents stop at ~5.5k frames, black frame (`target/loop/pr-*`, saved-profile copies, default pad, `--max-rss 16384`)
+
+**Presents: it is our cost, on the stamping path, not a title wait.** Frame counter vs time (`pr-a`, 100 s): 5084 frames at 9 s,
+5315 at 24 s, 5986 at 37 s, 6001 at 90 s, while submissions go on (12,001 in 98 s): the title is not parked, it is *slow*. Stack
+dumps every 3 s (`pr-d`, `pr-l`, `--stacks-at`) show the same two threads each time: the record thread `guest-20` inside
+`heap_roots::word` -> `Heap::look` -> `stamp_slot` -> `bind_placed_texture` -> `sampled_placed_view` -> `linear_mip0` /
+`readable_end` (a title texture becoming a Vulkan image, one per streamed texture, 20k+ images), and the render thread `guest-19`
+**blocked on the `HEAP` mutex in `heap_roots::set`** (`SetDescriptorHeaps` of every list) behind it in 11 of 11 samples. Per-thread
+CPU over 20 s at ~30 s: guest-20 51 %, guest-19 47 %, nothing else above 4 %. Instrumented (`dirty_us` in the "descriptors stamped"
+line; lines over 100 ms are logged): the publishes that stamp new textures take 5-200 ms each and one took **3.06 s for 545 stamps**
+(`pr-m`), all in the dirty-range part (descriptors the title just created), not in the 8192-slot round-robin (~40 us when idle).
+Two costs inside a stamp: `resource::readable_end` re-read and parsed `/proc/self/maps` (tens of thousands of lines) for every
+texture; now a 20 ms snapshot (`maps.rs`, unit-tested): the same burst took 2.03 s for 1858 stamps (`pr-n`). The rest is image
+creation (tiled read of mip 0, debug build ~1 ms each) while holding the heap lock.
+Not a fix: turning heap textures off (`stamp_slot(.., textures=false)`: VRAM 7.2 GB -> 0.5-0.8 GB, but frames the same 5.4-6.0k in 90 s,
+and 3 of 6 such runs ended `GPU TIMELINE FROZEN` with Xid 31 at `0x1813f?_00xxxx` again, vs 0 of 8 with stamping on; so the freeze fix
+needs the texture stamps or is timing-dependent -- not understood, reverted). Next: do the texture binds off the lock and off the
+record thread (collect indices under the lock, bind outside it, or a worker with the slot written when ready), or a per-publish time
+budget; check a release build first (`cargo build --release` soak) to see how much of the 1 ms/texture is debug.
+**Black frame: the title's composite draws it, nothing is dropped.** `pr-p` (`--frame-dump`): the presented frame is pass #2, one
+full-screen draw (pixel `331104cb50a9654b`, vertex `26de5b61e0038b84`, 4K, 0 non-bg px); `VICTORY_FRAGMENT_TEST=1,0,0,1` +
+`VICTORY_FRAGMENT_TEST_ONLY=331104cb50a9654b` (`pr-s`) paints the whole frame red, so the draw covers every pixel and the
+screenshot path is right (`--bisect-blank` says READBACK MISMATCH because that last pass overwrites its own clear: invalid here).
+`..._ONLY=7ab8b6968e97cdd5` (the pass #1 draw, `pr-r`): frame stays black, so the composite's result does not depend on that pass's
+pixels. The shader samples one texture (index from an 8-word block it reads through a pointer, slot 0) times an interpolant colour:
+black = a black/stand-in texture or a zero fade factor. Not told apart; "loading screen faded to black" is still the likeliest
+reading (the title is still streaming 20k textures). Next: dump the composite's sampled texture (`VICTORY_TEXTURE_DUMP`) and its colour
+interpolant, and look at it again once presents are not starved.

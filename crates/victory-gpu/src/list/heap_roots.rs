@@ -123,6 +123,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let began = std::time::Instant::now();
     let mut stamped = 0u32;
     let mut looked = 0usize;
+    let mut dirty_us = 0u64;
     if std::mem::take(&mut heap.rescan) {
         heap.dirty.clear();
         for i in 0..count {
@@ -138,6 +139,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
                 looked += 1;
             }
         }
+        dirty_us = began.elapsed().as_micros() as u64;
         let from = heap.cursor;
         for k in 0..WINDOW.min(count) {
             stamped += u32::from(heap.look((from + k) % count));
@@ -148,13 +150,14 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 4 || n.is_power_of_two() {
+        if n <= 4 || n.is_power_of_two() || began.elapsed().as_millis() >= 100 {
             tracing::info!(
                 n,
                 count,
                 looked,
                 stamped,
                 us = began.elapsed().as_micros() as u64,
+                dirty_us,
                 imported = imported.is_some(),
                 "the resource heap's descriptors stamped"
             );
