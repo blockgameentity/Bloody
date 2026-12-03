@@ -1203,6 +1203,12 @@ mod copies;
 #[cfg(not(windows))]
 mod copy_images;
 #[cfg(not(windows))]
+mod copy_memory;
+#[cfg(not(windows))]
+pub(crate) mod copy_plan;
+#[cfg(not(windows))]
+mod copy_readback;
+#[cfg(not(windows))]
 mod copy_vulkan;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
 pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};

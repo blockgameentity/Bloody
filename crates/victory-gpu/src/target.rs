@@ -47,8 +47,12 @@ static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+#[cfg(not(windows))]
+mod level;
 mod made;
 mod shown;
+#[cfg(not(windows))]
+pub(crate) use level::{Level, refresh as refresh_level};
 pub(crate) use shown::source as shown_source;
 pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
 use made::{linear_mip0, span, uploaded};
@@ -549,3 +553,11 @@ pub(crate) fn probe_dump(resource: usize) {
     });
 }
 
+
+/// Whether the image kept for `resource` was made from title memory (a
+/// sampled bind did): its content is a copy of what the memory held, not what
+/// the GPU drew.
+#[cfg(not(windows))]
+pub(crate) fn made_from_memory(resource: This) -> bool {
+    UPLOADED.lock().as_ref().is_some_and(|set| set.contains(&(resource as usize)))
+}

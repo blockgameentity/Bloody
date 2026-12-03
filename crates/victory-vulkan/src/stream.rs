@@ -321,6 +321,10 @@ pub enum Command {
     /// they are in; the replay closes an open pass around it
     /// ([`crate::copy_region`]).
     CopyImageRegion(crate::copy_region::ImageRegion),
+    /// Bytes of one range of title memory into another ([`crate::copy_memory`]).
+    CopyMemory(crate::copy_memory::MemoryCopy),
+    /// A rectangle of an image subresource into a title buffer: a read back.
+    CopyImageToBuffer(crate::copy_memory::ImageToBuffer),
     /// Clears an image to one colour.
     ClearColorImage {
         /// The image.
@@ -672,6 +676,7 @@ impl Stream {
         };
         let mut draws_in_pass: usize = 0;
         let mut stencil_reference = 0u32;
+        let mut run: Vec<&crate::copy_memory::MemoryCopy> = Vec::new();
         for (command_index, command) in self.commands.iter().enumerate() {
             if !crate::bisect::enabled(command, command_index) {
                 continue;
@@ -719,13 +724,31 @@ impl Stream {
                 }
                 continue;
             }
+            // A title's compressor copies dozens of mips in a row, between
+            // draws of a pass it has set. They are gathered, and recorded as one
+            // run (one barrier on each side) once no pass is open: closing the
+            // pass around each copy would end it, load it again (its depth and
+            // stencil cleared with it) and re-bind, dozens of times a frame.
+            // A copy waits only for the pass to close and for the next dispatch
+            // (which may write what it copies), both handled below.
+            if let Command::CopyMemory(copy) = command {
+                run.push(copy);
+                continue;
+            }
+            if !run.is_empty() && !commands.pass_is_open() {
+                crate::copy_memory::record_run(commands, &run);
+                run.clear();
+            }
             // A dispatch or an image copy cannot be inside a rendering pass: the
             // pass is closed (attachments to GENERAL), the command runs, and the pass is
             // opened again over the same targets, loading them, with the
             // graphics bind and sets a closed pass loses.
             if matches!(
                 command,
-                Command::Dispatch { .. } | Command::DispatchIndirect { .. } | Command::CopyImageRegion(_)
+                Command::Dispatch { .. }
+                    | Command::DispatchIndirect { .. }
+                    | Command::CopyImageRegion(_)
+                    | Command::CopyImageToBuffer(_)
             )
                 && commands.pass_is_open()
                 && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
@@ -733,6 +756,9 @@ impl Stream {
             {
                 commands.end_rendering();
                 open.close(commands);
+                // What the copies gathered so far copy is what ran before this.
+                crate::copy_memory::record_run(commands, &run);
+                run.clear();
                 command.record(commands)?;
                 begin.record(commands)?;
                 if let Command::BeginTarget { color, depth, extent, .. } = begin {
@@ -817,6 +843,12 @@ impl Stream {
                 commands.end_rendering();
             }
             open.close(commands);
+        }
+        if !run.is_empty() {
+            if commands.pass_is_open() {
+                commands.end_rendering();
+            }
+            crate::copy_memory::record_run(commands, &run);
         }
         Ok(())
     }
@@ -1117,6 +1149,9 @@ impl Command {
             }
             Command::CopyImage { from, to, extent } => commands.copy_image(*from, *to, *extent),
             Command::CopyImageRegion(region) => crate::copy_region::record(commands, region),
+            // Alone, with a barrier on each side; `Stream::record` gathers runs.
+            Command::CopyMemory(copy) => crate::copy_memory::record_run(commands, &[copy]),
+            Command::CopyImageToBuffer(copy) => crate::copy_memory::record_to_buffer(commands, copy),
             Command::ClearColorImage {
                 image,
                 layout,
@@ -1168,6 +1203,8 @@ impl Command {
                 | Command::CopyBufferToImage { .. }
                 | Command::CopyImage { .. }
                 | Command::CopyImageRegion(_)
+                | Command::CopyMemory(_)
+                | Command::CopyImageToBuffer(_)
                 | Command::ClearColorImage { .. }
         )
     }
@@ -1206,6 +1243,8 @@ fn name_of(command: &Command) -> &'static str {
         Command::CopyBufferToImage { .. } => "copy_buffer_to_image",
         Command::CopyImage { .. } => "copy_image",
         Command::CopyImageRegion(_) => "copy_image_region",
+        Command::CopyMemory(_) => "copy_memory",
+        Command::CopyImageToBuffer(_) => "copy_image_to_buffer",
         Command::ClearColorImage { .. } => "clear_color_image",
         Command::BeginConditional { .. } => "begin_conditional",
         Command::EndConditional => "end_conditional",

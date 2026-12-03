@@ -14,11 +14,15 @@
 //! source rows are the ones the title wrote before recording, which is the
 //! only order a title can rely on for an upload buffer it fills itself.
 //!
-//! Only a buffer (placed footprint) to subresource 0 is done here; a texture
-//! to texture copy is a stream command (`copy_images`); a read back is
-//! counted and left out.
+//! A buffer (placed footprint) to subresource 0 is done here; a texture to
+//! texture copy is a stream command (`copy_images`, or `copy_memory` when the
+//! source's texels are in console memory); a read back is a stream command
+//! too (`copy_readback`). Every call is counted by what became of it
+//! ([`Tally`]), and the counts are logged as the calls come.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+
+use parking_lot::Mutex;
 
 use super::copies::CopyLocation;
 use crate::object::This;
@@ -27,9 +31,51 @@ use crate::object::This;
 const SUBRESOURCE: u32 = 0;
 const FOOTPRINT: u32 = 1;
 
-/// Copies done, and copies left out (by why, the first few).
-static DONE: AtomicU64 = AtomicU64::new(0);
-static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// What became of the calls so far: by path for those done, by reason for
+/// those left out.
+#[derive(Default)]
+struct Tally {
+    done: BTreeMap<&'static str, u64>,
+    left_out: BTreeMap<&'static str, u64>,
+}
+
+impl Tally {
+    fn total(&self) -> u64 {
+        self.done.values().chain(self.left_out.values()).sum()
+    }
+
+    fn line(&self) -> String {
+        let part = |m: &BTreeMap<&'static str, u64>| {
+            m.iter().map(|(k, n)| format!("{k}: {n}")).collect::<Vec<_>>().join("; ")
+        };
+        format!(
+            "done {} ({}); left out {} ({})",
+            self.done.values().sum::<u64>(),
+            part(&self.done),
+            self.left_out.values().sum::<u64>(),
+            part(&self.left_out)
+        )
+    }
+}
+
+static TALLY: Mutex<Tally> = Mutex::new(Tally { done: BTreeMap::new(), left_out: BTreeMap::new() });
+
+/// Counts one call's outcome, and says the tally for the first few calls and
+/// then every 256th.
+fn count(outcome: Result<&'static str, &'static str>) {
+    let line = {
+        let mut tally = TALLY.lock();
+        match outcome {
+            Ok(path) => *tally.done.entry(path).or_default() += 1,
+            Err(why) => *tally.left_out.entry(why).or_default() += 1,
+        }
+        let n = tally.total();
+        (n <= 8 || n.is_multiple_of(64)).then(|| tally.line())
+    };
+    if let Some(line) = line {
+        tracing::info!(tally = %line, "texture copies so far");
+    }
+}
 
 /// `CopyTextureRegion` for the Vulkan host.
 pub(super) fn copy_texture_region(
@@ -49,16 +95,28 @@ pub(super) fn copy_texture_region(
     };
     let done = match (dst.kind, src.kind) {
         (SUBRESOURCE, SUBRESOURCE) => super::copy_images::texture_to_texture(this, dst, (x, y, z), src, source_box),
-        (SUBRESOURCE, FOOTPRINT) => buffer_to_texture(dst, (x, y, z), src, source_box),
-        (FOOTPRINT, _) => Err("a read back (texture to buffer)"),
+        (SUBRESOURCE, FOOTPRINT) => buffer_to_texture(dst, (x, y, z), src, source_box).map(|()| "buffer to texture"),
+        (FOOTPRINT, SUBRESOURCE) => {
+            super::copy_readback::record(this, dst, (x, y, z), src, source_box).map(|()| "texture to buffer (read back)")
+        }
+        (FOOTPRINT, _) => Err("a buffer to buffer copy through CopyTextureRegion"),
         _ => Err("an unknown copy location type"),
     };
     if let Err(why) = done {
-        let n = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
+        static SAID: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+        let n = {
+            let mut said = SAID.lock();
+            let n = said.entry(why).or_default();
+            *n += 1;
+            *n
+        };
+        // Each reason says itself with its first copies, then at powers of two.
+        if n <= 3 || n.is_power_of_two() {
             tracing::warn!(
                 n,
                 why,
+                at = ?(x, y, z),
+                source_box = ?source_box,
                 destination_kind = dst.kind,
                 source_kind = src.kind,
                 destination = crate::resource::summary(dst.resource),
@@ -68,12 +126,8 @@ pub(super) fn copy_texture_region(
                 "a texture copy left out"
             );
         }
-        return;
     }
-    let n = DONE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 4 || n.is_power_of_two() {
-        tracing::info!(n, "buffer to texture copies done");
-    }
+    count(done);
 }
 
 /// The copy, or why it is not done.
@@ -145,4 +199,13 @@ fn buffer_to_texture(
         tracing::warn!(%why, "a copied rectangle did not reach its image");
     }
     Ok(())
+}
+
+/// `VICTORY_COPY_MEMORY=1` turns on the snapshot copies between texture
+/// memory ranges and the reads back. Off by default: 7 of 12 runs with it on
+/// ended on a black frame at 40 s against 0 of 6 with it off (cause not found,
+/// see AGENTS.md), so it is not on until that is understood.
+pub(super) fn memory_copies_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_MEMORY").is_some_and(|v| v == "1"))
 }

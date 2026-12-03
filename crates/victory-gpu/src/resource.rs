@@ -4482,8 +4482,8 @@ pub(crate) fn summary(this: This) -> String {
     }
     let d = resource(this).desc;
     format!(
-        "dim {} {}x{}x{} mips {} fmt {} flags {:#x} samples {}",
-        d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.sample_count
+        "dim {} {}x{}x{} mips {} fmt {} flags {:#x} layout {:#x} samples {}",
+        d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.layout, d.sample_count
     )
 }
 
