@@ -129,9 +129,40 @@ fn wide_of(path: &Path) -> Vec<u16> {
     path.to_string_lossy().encode_utf16().collect()
 }
 
+/// The title's `settings:` device (`settings:\settings.xml`, written when the
+/// first-run flow is confirmed): a name, not a drive letter, so it is a
+/// folder of its own next to the title's storage. Unmapped it lands as a file
+/// literally called `settings:\settings.xml` in the working directory.
+fn settings_root(path: &[u16]) -> Option<Vec<u16>> {
+    const NAME: &str = "settings:";
+    let head = path.get(..NAME.len())?;
+    let named = head
+        .iter()
+        .zip(NAME.bytes())
+        .all(|(&c, n)| u8::try_from(c).is_ok_and(|c| c.eq_ignore_ascii_case(&n)));
+    if !named {
+        return None;
+    }
+    let storage = crate::runtime::title().storage;
+    if storage.as_os_str().is_empty() {
+        return None;
+    }
+    let mut out = root_wide(&storage.with_file_name("settings"));
+    let tail = &path[NAME.len()..];
+    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    out.extend_from_slice(tail);
+    out.push(0);
+    Some(host_separators(out))
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    if let Some(out) = settings_root(path) {
+        return Some(out);
+    }
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -441,6 +472,24 @@ mod tests {
         // A drive nothing is mounted on is not ours, so it is not a path.
         let other = r"Q:\x";
         assert!(path_of(&w(other)[..other.encode_utf16().count()]).is_none());
+    }
+
+    /// `settings:\x.xml` is a folder next to the title's storage, not a file
+    /// called `settings:\x.xml` in the working directory.
+    #[test]
+    fn the_settings_device_is_a_folder_next_to_storage() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        crate::runtime::set_title(crate::runtime::Title {
+            storage: dir.path().join("storage"),
+            ..Default::default()
+        });
+        let path = r"Settings:\settings.xml";
+        let host = path_of(&w(path)[..path.encode_utf16().count()]).expect("mapped");
+        assert_eq!(host, dir.path().join("settings").join("settings.xml"));
+        let bare = "settings:";
+        let host = path_of(&w(bare)[..bare.len()]).expect("mapped");
+        assert_eq!(host, dir.path().join("settings"));
     }
 
     /// A host path goes back as a wide, NUL-terminated path a title can
