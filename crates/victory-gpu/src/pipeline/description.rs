@@ -346,3 +346,27 @@ pub(super) fn blend(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -
     let control = u32::from_le_bytes(word);
     (control >> 31 == 1).then_some(control)
 }
+
+/// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL` and `DB_STENCILREFMASK` from the
+/// same graphics-state block as [`blend`], at bytes 184, 188 and 192.
+///
+/// Measured over 4,958 of the title's state blocks: `0x007007f0` (no depth,
+/// no stencil, every compare ALWAYS, back faces on) for most of its UI;
+/// `0x002002f1` with stencil control `0x00080080` (z-pass ADD_WRAP) and
+/// write mask `0xff` for Scaleform's mask shapes; `0x003003f1` (stencil
+/// LEQUAL, keep) for what draws inside a mask -- the copyright text of the
+/// legal screen, which with no stencil here a fixed depth test rejected.
+/// Told apart by bits no `DB_DEPTH_CONTROL` sets (24-29) being clear.
+pub(super) fn depth_stencil(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<[u32; 3]> {
+    const AT: usize = 184;
+    let block = blocks.iter().find(|b| {
+        b.len >= AT + 12 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
+    })?;
+    let mut bytes = [0u8; 12];
+    if !read(block.at + AT, &mut bytes) {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+    let words = [word(0), word(1), word(2)];
+    (words[0] & 0x3f00_0000 == 0).then_some(words)
+}

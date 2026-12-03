@@ -369,6 +369,7 @@ impl State {
             depth: self.depth,
             blend: self.blend,
             cull: self.cull,
+            depth_stencil: None,
         }
     }
 }

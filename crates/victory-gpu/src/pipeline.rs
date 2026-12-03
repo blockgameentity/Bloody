@@ -512,6 +512,10 @@ struct Pipeline {
     /// Target 0's `CB_BLEND0_CONTROL`, from a console description's state
     /// block (`description::blend`); `None` where nothing described it.
     blend: Option<u32>,
+    /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK` from the
+    /// same block (`description::depth_stencil`); `None` where nothing
+    /// described them.
+    depth: Option<[u32; 3]>,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -575,6 +579,14 @@ pub(crate) fn bound(this: This) {
             return None;
         }
         pipeline(this).blend
+    }
+
+    /// The depth and stencil words this pipeline was described with, if any.
+    pub(crate) fn depth_of(this: This) -> Option<[u32; 3]> {
+        if this.is_null() {
+            return None;
+        }
+        pipeline(this).depth
     }
 
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -730,6 +742,7 @@ fn hand_out(
         shaders,
         Vec::new(),
         None,
+        None,
         #[cfg(windows)]
         graphics,
         iid,
@@ -741,6 +754,7 @@ fn hand_out_with_elements(
     shaders: Vec<Arc<Shader>>,
     input_elements: Vec<(u32, u32, u32)>,
     blend: Option<u32>,
+    depth: Option<[u32; 3]>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
@@ -774,6 +788,7 @@ fn hand_out_with_elements(
         bound: std::sync::atomic::AtomicBool::new(false),
         input_elements,
         blend,
+        depth,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -897,7 +912,8 @@ pub(crate) extern "win64" fn create_described(
                         tracing::info!(calls, ?stages, "a console pipeline description built from the shader archive");
                     }
                     let blend = description::blend(&blocks, read);
-                    return hand_out_with_elements(shaders, Vec::new(), blend, iid, out);
+                    let depth = description::depth_stencil(&blocks, read);
+                    return hand_out_with_elements(shaders, Vec::new(), blend, depth, iid, out);
                 }
             }
             if calls <= 4 || calls.is_power_of_two() {
@@ -1079,6 +1095,7 @@ pub(crate) extern "win64" fn create_stream(
     hand_out_with_elements(
         shaders,
         input_elements,
+        None,
         None,
         #[cfg(windows)]
         Some(Box::new(graphics)),

@@ -207,6 +207,9 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
             .then(|| translate::compare(state.depth_func).ok())
             .flatten(),
         blend,
+        // Not recorded with the pipeline yet: a warmed pipeline of a
+        // described depth state is made again by the run.
+        depth_stencil: None,
     }
 }
 

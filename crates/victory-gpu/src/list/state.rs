@@ -350,7 +350,13 @@ pub(super) extern "win64" fn targets(
     }
     pushed_pass();
 }
-pub(super) use super::ignored_state as stencil_ref;
+/// `OMSetStencilRef`: the reference the pipelines that test the stencil
+/// compare with (Scaleform's mask level), recorded where the title set it.
+pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
+    if let Some(mut list) = super::vulkan(this) {
+        list.stream_mut().push(victory_vulkan::stream::Command::SetStencilReference(reference));
+    }
+}
 pub(super) use super::ignored_state as depth_bounds;
 /// `IASetPrimitiveTopology`: the console's topology.
 ///

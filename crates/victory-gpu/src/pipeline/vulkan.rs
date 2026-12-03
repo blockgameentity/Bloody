@@ -344,6 +344,16 @@ pub(crate) fn set_blend(blend: Option<u32>) {
     *BLEND.lock() = blend;
 }
 
+/// The bound pipeline's depth and stencil words, when a console
+/// description named them ([`set_depth_stencil`]).
+static DEPTH_STENCIL: Mutex<Option<[u32; 3]>> = Mutex::new(None);
+
+/// Records the depth and stencil state the pipeline being bound was
+/// described with.
+pub(crate) fn set_depth_stencil(words: Option<[u32; 3]>) {
+    *DEPTH_STENCIL.lock() = words;
+}
+
 /// Records the currently bound pipeline's input layout.
 pub(crate) fn set_input_elements(elements: Vec<(u32, u32, u32)>) {
     *ELEMENTS.lock() = elements;
@@ -634,6 +644,10 @@ fn make(
                 // clear.
                 depth.map(|_| victory_vulkan::translate::compare(0).unwrap_or_default())
             },
+            // The title's own depth and stencil when its description named
+            // them (`VICTORY_DEPTH_TEST=off` still wins: no depth at all).
+            depth_stencil: (*DEPTH_STENCIL.lock())
+                .map(victory_vulkan::depth_stencil::DepthStencil::from_words),
             // The title's own blend when its description named one: a guess by
             // vertex stride (alpha blending at 16 bytes, none otherwise) drew
             // Scaleform's 20-byte text vertices opaque, every glyph a box.
@@ -689,6 +703,9 @@ fn key_with_vertex(
     k.push_str(&format!("@s{stride}"));
     if let Some(blend) = *BLEND.lock() {
         k.push_str(&format!("@b{blend:x}"));
+    }
+    if let Some([d, s, m]) = *DEPTH_STENCIL.lock() {
+        k.push_str(&format!("@z{d:x}.{s:x}.{m:x}"));
     }
     for &(fmt, off, slot) in elements {
         k.push_str(&format!(",{fmt}:{off}:{slot}"));

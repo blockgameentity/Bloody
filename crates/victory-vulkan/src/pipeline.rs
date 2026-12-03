@@ -974,6 +974,10 @@ pub struct Graphics {
     pub topology: Option<vk::PrimitiveTopology>,
     /// The depth comparison, `None` when the target has no depth attachment.
     pub depth: Option<vk::CompareOp>,
+    /// The title's own depth and stencil state, when its description
+    /// named one: it replaces the default test of [`Self::depth`] (which
+    /// still says whether there is a depth attachment at all).
+    pub depth_stencil: Option<crate::depth_stencil::DepthStencil>,
     /// How the first colour target blends, already translated from the
     /// console's numbering ([`crate::translate::blends`]). `None` writes the
     /// target opaquely, which is what a title's default state block says.
@@ -1091,6 +1095,9 @@ impl Graphics {
     /// A pipeline with a depth attachment tests and writes it; one without
     /// says so, which is what a pass over a colour target alone requires.
     pub fn depth_stencil(&self) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
+        if let (Some(_), Some(own)) = (self.depth, self.depth_stencil) {
+            return own.state();
+        }
         match self.depth {
             Some(op) => vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
@@ -1207,8 +1214,15 @@ impl Pipeline {
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
-        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        // The stencil reference is the title's `OMSetStencilRef`, set per
+        // pass and per call (`Command::SetStencilReference`).
+        let stencil = depth.is_some() && state.depth_stencil.is_some_and(|d| d.stencil());
+        let dynamic: &[vk::DynamicState] = if stencil {
+            &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE]
+        } else {
+            &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]
+        };
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
         // Culling is the console's: a title that culls back faces gets the
         // same winding rule it was compiled for, and one that culls nothing
         // (the default here) draws every triangle.
@@ -1241,7 +1255,15 @@ impl Pipeline {
         // structs that way). `rendering` outlives the create call below.
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(color)
-            .depth_attachment_format(depth.unwrap_or(vk::Format::UNDEFINED));
+            .depth_attachment_format(depth.unwrap_or(vk::Format::UNDEFINED))
+            // A combined depth-stencil target is the stencil attachment too
+            // (`Command::BeginTarget`), and a pipeline must say so for its
+            // stencil test to run.
+            .stencil_attachment_format(
+                depth
+                    .filter(|f| crate::format::aspect(*f).contains(vk::ImageAspectFlags::STENCIL))
+                    .unwrap_or(vk::Format::UNDEFINED),
+            );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&infos)
             .vertex_input_state(&vertex_input)

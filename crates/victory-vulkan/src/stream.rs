@@ -158,6 +158,9 @@ pub enum Command {
     SetViewport(Vec<vk::Viewport>),
     /// Sets scissor rectangles, from index 0.
     SetScissor(Vec<vk::Rect2D>),
+    /// Sets the stencil reference (`OMSetStencilRef`). Re-applied whenever a
+    /// pass opens, so a pipeline that tests the stencil never meets it unset.
+    SetStencilReference(u32),
     /// Binds vertex buffers, starting at binding `first`.
     BindVertexBuffers {
         /// The first binding index.
@@ -645,6 +648,7 @@ impl Stream {
             })
         };
         let mut draws_in_pass: usize = 0;
+        let mut stencil_reference = 0u32;
         for (command_index, command) in self.commands.iter().enumerate() {
             if !crate::bisect::enabled(command, command_index) {
                 continue;
@@ -704,7 +708,13 @@ impl Stream {
                 | Command::PushDescriptorBuffer { point: vk::PipelineBindPoint::GRAPHICS, .. } => last_sets = Some(command),
                 _ => {}
             }
+            if let Command::SetStencilReference(reference) = command {
+                stencil_reference = *reference;
+            }
             command.record(commands)?;
+            if opens {
+                commands.set_stencil_reference(stencil_reference);
+            }
             if matches!(command, Command::EndRendering) {
                 open.close(commands);
                 last_begin = None;
@@ -720,12 +730,16 @@ impl Stream {
             match command {
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::GRAPHICS,
+                    pipeline,
                     ..
                 } => {
                     // If the pass was already open the bind above took effect
                     // and there is nothing to hold; outside one it did not.
+                    // A null pipeline is an explicit unbind, not a real one.
                     if commands.pass_is_open() {
-                        commands.bind_graphics(true);
+                        commands.bind_graphics(*pipeline != vk::Pipeline::null());
+                    } else if *pipeline == vk::Pipeline::null() {
+                        held = None;
                     } else {
                         held = Some(command);
                     }
@@ -828,7 +842,11 @@ impl Command {
                         dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                             | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     });
-                    depth_view = Some((*view, crate::target_layout::load_op(from)));
+                    depth_view = Some((
+                        *view,
+                        crate::target_layout::load_op(from),
+                        crate::format::aspect(*format).contains(vk::ImageAspectFlags::STENCIL),
+                    ));
                     crate::target_layout::set(*image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 }
                 if crate::bisect::barriers_enabled() {
@@ -949,6 +967,7 @@ impl Command {
             }
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
+            Command::SetStencilReference(reference) => commands.set_stencil_reference(*reference),
             Command::BindVertexBuffers { first, buffers } => {
                 commands.bind_vertex_buffers(*first, buffers);
             }
@@ -1115,6 +1134,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::PushDescriptorBuffer { .. } => "push_descriptor_buffer",
         Command::SetViewport(_) => "set_viewport",
         Command::SetScissor(_) => "set_scissor",
+        Command::SetStencilReference(_) => "set_stencil_reference",
         Command::BindVertexBuffers { .. } => "bind_vertex_buffers",
         Command::BindIndexBuffer { .. } => "bind_index_buffer",
         Command::Draw { .. } => "draw",

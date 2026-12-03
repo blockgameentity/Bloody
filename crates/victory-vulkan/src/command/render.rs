@@ -124,7 +124,7 @@ impl CommandBuffer<'_> {
     pub fn begin_rendering_loads(
         &self,
         color: &[(vk::ImageView, vk::AttachmentLoadOp)],
-        depth: Option<(vk::ImageView, vk::AttachmentLoadOp)>,
+        depth: Option<(vk::ImageView, vk::AttachmentLoadOp, bool)>,
         extent: vk::Extent2D,
         clears: &[vk::ClearValue],
     ) {
@@ -140,7 +140,7 @@ impl CommandBuffer<'_> {
                 )
             })
             .collect();
-        let depth_attachment = depth.map(|(view, load)| {
+        let depth_attachment = depth.map(|(view, load, _)| {
             attachment_with(
                 view,
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -154,6 +154,12 @@ impl CommandBuffer<'_> {
             .color_attachments(&color_attachments);
         if let Some(ref depth_attachment) = depth_attachment {
             info = info.depth_attachment(depth_attachment);
+            // A depth-stencil target is both attachments, as its pipelines
+            // declare (`crate::pipeline`): the stencil plane keeps a mask
+            // across the pass.
+            if depth.is_some_and(|(_, _, stencil)| stencil) {
+                info = info.stencil_attachment(depth_attachment);
+            }
         }
         // SAFETY: as `begin_rendering`.
         unsafe { self.device().cmd_begin_rendering(self.raw(), &info) };
@@ -227,6 +233,16 @@ impl CommandBuffer<'_> {
     }
 
     /// Sets scissor rectangles, from index 0.
+    /// Sets the stencil reference of both faces (`vkCmdSetStencilReference`):
+    /// a title's `OMSetStencilRef`, for the pipelines that test it.
+    pub fn set_stencil_reference(&self, reference: u32) {
+        // SAFETY: recording is open; this is state, legal in or out of a pass.
+        unsafe {
+            self.device()
+                .cmd_set_stencil_reference(self.raw(), vk::StencilFaceFlags::FRONT_AND_BACK, reference)
+        };
+    }
+
     pub fn set_scissor(&self, scissors: &[vk::Rect2D]) {
         {
             use std::sync::atomic::{AtomicU64, Ordering};

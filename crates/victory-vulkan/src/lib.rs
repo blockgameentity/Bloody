@@ -33,6 +33,7 @@ pub mod image;
 pub mod instance;
 pub mod loader;
 pub mod mirror;
+pub mod depth_stencil;
 pub mod pipeline;
 pub mod present;
 pub mod png;
