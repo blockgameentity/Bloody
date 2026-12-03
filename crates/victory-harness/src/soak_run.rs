@@ -147,6 +147,9 @@ pub fn soak_with_env(
         "movies         VICTORY_SKIP_MOVIE={}",
         options.skip_movie.as_deref().unwrap_or("(unset: the title's own)")
     );
+    if let Some(line) = crate::data_dir::warning() {
+        println!("{line}");
+    }
     println!(
         "speed          VICTORY_SPEED={}",
         options.speed_setting().unwrap_or_else(|| "1 (real time)".to_owned())

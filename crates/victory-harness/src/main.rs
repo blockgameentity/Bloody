@@ -15,6 +15,7 @@ mod revision_bisect;
 mod budget;
 mod cli;
 mod collector;
+mod data_dir;
 mod env_banner;
 mod gpu_lines;
 mod revision;

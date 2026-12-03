@@ -166,6 +166,18 @@ with a zero-rebuild switch rather than reading code: `VICTORY_BARRIER_TEST=skip`
 `VICTORY_HEAP_SYNC=0`, `VICTORY_SCISSOR_TEST=full`, `VICTORY_DEPTH_TEST=off`,
 `VICTORY_SKIP_PIPELINES=<hash>`.
 
+**Every baseline below needs an empty data dir.** The title writes a profile
+save (`<data>/<title>/saves/...`: `Player~`, `SettingsProfileSettings~`) when
+its first-run flow completes; with it present the next boot skips the flow and
+the default pad walks into the post-setup wipe (white-to-purple panels, dark
+bars, 0.7-4.8M non-bg px) instead of LEGAL NOTICES (7.94M). Measured at
+`6960b6f3`, 60 s (`target/loop/reg-*`): shared `~/.cache/victory/data` with saves
+= wipe frames; the same copy with `saves/` deleted = legal, 7,941,973 px;
+fresh `VICTORY_DATA_DIR` x2 = legal, 7,941,973 px both; with only
+`settings.xml` seeded = legal (or Brightness when lagging). The soak prints a
+`data dir ... holds saves` line when it sees this. Use
+`VICTORY_DATA_DIR=<empty dir outside the repo>` (one per parallel run).
+
 Already measured on this tree — don't repeat these:
 
 | experiment | result |
