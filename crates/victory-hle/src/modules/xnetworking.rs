@@ -139,8 +139,21 @@ extern "win64" fn verify_certificate(
     UNREACHABLE
 }
 
+/// `VICTORY_NET_LEVEL=<0..4>` overrides the hint's level (0 unknown, 1 none,
+/// 2 local, 3 internet, 4 constrained internet).
+fn level() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_NET_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|l| *l <= 4)
+            .unwrap_or(OFFLINE.level)
+    })
+}
+
 extern "win64" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
-    put(out, OFFLINE)
+    put(out, ConnectivityHint { level: level(), ..OFFLINE })
 }
 
 /// The hint and preferred port never change offline, so callbacks never run.
