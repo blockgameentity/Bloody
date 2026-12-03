@@ -490,14 +490,16 @@ impl<'a> Emitter<'a> {
                 let and = b.bitwise_and(i32_, a, c);
                 b.bitwise_or(i32_, and, d)
             }
-            // `b << (a + c)`, one instruction on the console: an add then a
-            // shift, which is what the hardware's shifter does.
+            // `(a << b) + c`: the first source shifts by the second, then the
+            // third is added (RDNA `V_LSHL_ADD_U32`). It was `(b + c) << a`,
+            // which made a vertex shader's `idx * 6` into `((idx << 1) + 2) << idx`
+            // and sent every glyph quad of a string but one off the screen.
             "v_lshl_add_u32" => {
-                let shift = self.src_bits(b, inst, &v, 0);
-                let value = self.src_bits(b, inst, &v, 1);
+                let value = self.src_bits(b, inst, &v, 0);
+                let shift = self.src_bits(b, inst, &v, 1);
                 let extra = self.src_bits(b, inst, &v, 2);
-                let sum = b.iadd(i32_, value, extra);
-                b.shift_left(i32_, sum, shift)
+                let shifted = b.shift_left(i32_, value, shift);
+                b.iadd(i32_, shifted, extra)
             }
             // The legacy multiply ignores denormal flushing and has no
             // output modifier; for every finite input it is `OpFMul`.

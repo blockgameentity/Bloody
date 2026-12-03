@@ -27,6 +27,8 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+#[cfg(any(not(windows), test))]
+mod pad_file;
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -848,7 +850,9 @@ fn host() -> Box<dyn Source> {
     if let Some(recorded) = Recorded::from_environment() {
         return Box::new(recorded);
     }
-    if let Some(raw) = pad_script(std::env::var("VICTORY_PAD").ok().as_deref()) {
+    // `VICTORY_PAD_FILE` (steered live, see `pad_file`) also needs the scripted pad.
+    let from_file = std::env::var_os("VICTORY_PAD_FILE").is_some();
+    if let Some(raw) = pad_script(std::env::var("VICTORY_PAD").ok().as_deref()).or(from_file.then(String::new)) {
         let mut events: Vec<(Duration, Duration, u32)> = Vec::new();
         for entry in raw.split(',') {
             let Some((at, btn)) = entry.trim().split_once(':') else { continue };
@@ -888,7 +892,7 @@ fn host() -> Box<dyn Source> {
             };
             events.push((from, to, bit));
         }
-        if !events.is_empty() {
+        if !events.is_empty() || from_file {
             tracing::info!(count = events.len(), raw = %raw, "scripted gamepad active (VICTORY_PAD)");
             struct ScriptedPad {
                 start: Instant,
@@ -906,6 +910,7 @@ fn host() -> Box<dyn Source> {
                             buttons |= bit;
                         }
                     }
+                    buttons |= pad_file::buttons();
                     let on = |n: u32| buttons & (STICK << n) != 0;
                     let axis = |plus: u32, minus: u32| f32::from(u8::from(on(plus))) - f32::from(u8::from(on(minus)));
                     Some(PadState {
