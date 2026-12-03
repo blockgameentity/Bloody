@@ -10,6 +10,8 @@
 
 use super::*;
 
+mod range;
+
 /// The allocation granularity: Windows places every reservation on a 64 KiB
 /// boundary, and a title's own pool allocator (`+0x209e230`) takes its pages
 /// as `address & !0xffff`: a base that is only 4 KiB aligned puts every page
@@ -182,7 +184,10 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     // console guarantees (see [`GRANULARITY`]).
     let mut mapped = unsafe {
         if address.is_null() {
-            mmap_aligned(size, protection_bits, flags)
+            // Inside the range the attributes allow (below 2^40 by default),
+            // else anywhere.
+            range::mmap_in_range(size, attributes, protection_bits, flags)
+                .unwrap_or_else(|| mmap_aligned(size, protection_bits, flags))
         } else {
             libc::mmap(address, size, protection_bits, flags, -1, 0)
         }
