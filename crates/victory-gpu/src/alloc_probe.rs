@@ -72,13 +72,46 @@ mod imp {
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static SITES: Mutex<Vec<&'static Site>> = Mutex::new(Vec::new());
 
+    /// `VICTORY_ALLOC_SAMPLE=N`: every Nth allocation is attributed to the
+    /// innermost `victory_*` frames of its stack (0 or unset: none), which
+    /// says where the allocations outside every [`probe!`] come from.
+    static SAMPLE_EVERY: AtomicU64 = AtomicU64::new(0);
+    static SAMPLES: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+    thread_local! {
+        static SAMPLING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn sample() {
+        if SAMPLING.try_with(|s| s.replace(true)).unwrap_or(true) {
+            return;
+        }
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        // The innermost source locations in this repository's crates: what
+        // called, however many `Vec::push`es and iterators sit in between.
+        let places: Vec<&str> = stack
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("at "))
+            .filter(|p| p.contains("/crates/") && !p.contains("alloc_probe"))
+            .map(|p| p.rsplit("/crates/").next().unwrap_or(p))
+            .take(3)
+            .collect();
+        let key = places.join(" < ");
+        *SAMPLES.lock().get_or_insert_with(Default::default).entry(key).or_default() += 1;
+        let _ = SAMPLING.try_with(|s| s.set(false));
+    }
+
     fn note(size: usize) {
-        ALLOCS.fetch_add(1, Relaxed);
+        let n = ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(size as u64, Relaxed);
         let _ = MINE.try_with(|m| {
             let (n, b) = m.get();
             m.set((n + 1, b + size as u64));
         });
+        let every = SAMPLE_EVERY.load(Relaxed);
+        if every != 0 && n % every == 0 {
+            sample();
+        }
     }
 
     /// The program's allocator, counting.
@@ -116,6 +149,8 @@ mod imp {
         if !site.listed.swap(true, Relaxed) {
             let mut sites = SITES.lock();
             if sites.is_empty() {
+                let every = std::env::var("VICTORY_ALLOC_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                SAMPLE_EVERY.store(every, Relaxed);
                 let _ = std::thread::Builder::new().name("alloc-probe".into()).spawn(report_loop);
             }
             sites.push(site);
@@ -133,6 +168,8 @@ mod imp {
     }
 
     fn report_loop() {
+        // This thread allocates while it holds `SAMPLES`: never sample it.
+        let _ = SAMPLING.try_with(|s| s.set(true));
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let mut line = format!("process allocs={} bytes={}", ALLOCS.load(Relaxed), BYTES.load(Relaxed));
@@ -146,6 +183,12 @@ mod imp {
                 );
             }
             tracing::info!("alloc-probe {line}");
+            let mut top: Vec<(String, u64)> =
+                SAMPLES.lock().as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            for (frames, n) in top.iter().take(25) {
+                tracing::info!("alloc-sample {n} {frames}");
+            }
         }
     }
 }
