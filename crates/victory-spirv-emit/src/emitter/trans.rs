@@ -43,6 +43,8 @@ pub enum Glsl {
     Log2 = 30,
     Sqrt = 31,
     InverseSqrt = 32,
+    /// The 0-based index of the least significant set bit, or -1.
+    FindILsb = 73,
     Fma = 50,
     Pow = 26,
     Atan2 = 25,

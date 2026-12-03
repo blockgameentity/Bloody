@@ -27,6 +27,7 @@
 
 pub mod emitter;
 pub mod fast_cache;
+pub mod gaps;
 pub mod sources;
 mod manifest;
 pub mod store;

@@ -44,6 +44,26 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, dst, a);
             return Ok(());
         }
+        // `s_addk_i32` / `s_mulk_i32`: the *destination* is the accumulator and
+        // the other operand is the embedded literal, so the instruction has no
+        // source field at all and reading one refused every shader that used
+        // one for a loop's step.
+        if matches!(name, "s_addk_i32" | "s_mulk_i32") {
+            let operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
+            let dst = super::vector::register_of(operand);
+            let old = {
+                let var = self.var_of(b, dst);
+                b.load(self.types.i32_, var)
+            };
+            let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
+            let out = if name == "s_addk_i32" {
+                b.iadd(self.types.i32_, old, literal)
+            } else {
+                b.imul(self.types.i32_, old, literal)
+            };
+            self.store_i32(b, dst, out);
+            return Ok(());
+        }
         let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
         let dst = super::vector::register_of(dst_operand);
         let a_reg = src.first().copied().unwrap_or(dst_operand);
@@ -78,6 +98,18 @@ impl<'a> Emitter<'a> {
                 b.bitwise_xor(i32_, a, c)
             }
             "s_not_b32" | "s_not_b64" => b.bitwise_not(i32_, a),
+            // `s_brev_b32`: the whole dword reversed, bit 0 to bit 31. The
+            // core instruction, not a loop of shifts: one opcode and exact.
+            "s_brev_b32" => b.bit_reverse(i32_, a),
+            // `s_bitset1_b32`: `a | (1 << b[4:0])`.
+            "s_bitset1_b32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let thirty_one = b.constant_i32(31);
+                let at = b.bitwise_and(i32_, c, thirty_one);
+                let one = b.constant_i32(1);
+                let bit = b.shift_left(i32_, one, at);
+                b.bitwise_or(i32_, a, bit)
+            }
             "s_mul_i32" | "s_mulk_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 b.imul(i32_, a, c)
@@ -224,6 +256,36 @@ impl<'a> Emitter<'a> {
             // cheaper than refusing. Instead the whole word is reversed by
             // shifting each bit: 32 shifts is *worse* than the refusal, so
             // this is refused with a reason that names the work.
+            // `s_and_saveexec_b64`: EXEC anded with the two sources, with the
+            // old mask saved first. The emitter keeps a mask's dword as data
+            // (per-lane execution is the guard, `guard.rs`), so this is the
+            // save and the recomputation, in that order.
+            "s_and_saveexec_b64" | "s_and_saveexec_b32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let exec = victory_shader::ir::EXEC;
+                let old = {
+                    let var = self.var_of(b, Reg::S(exec));
+                    b.load(self.types.i32_, var)
+                };
+                let narrowed = b.bitwise_and(i32_, a, c);
+                self.store_i32(b, Reg::S(exec), narrowed);
+                self.store_i32(b, dst, old);
+                return Ok(());
+            }
+            // `s_or_saveexec_b32/b64`: the same shape as `and_saveexec`, with
+            // the union instead of the intersection.
+            "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let exec = victory_shader::ir::EXEC;
+                let old = {
+                    let var = self.var_of(b, Reg::S(exec));
+                    b.load(self.types.i32_, var)
+                };
+                let widened = b.bitwise_or(i32_, a, c);
+                self.store_i32(b, Reg::S(exec), widened);
+                self.store_i32(b, dst, old);
+                return Ok(());
+            }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
@@ -267,7 +329,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A `bool` as the dword `s_cmp_*` leaves behind: 1 or 0.
-    fn bool_value(&mut self, b: &mut Builder, condition: Id) -> Id {
+    pub(crate) fn bool_value(&mut self, b: &mut Builder, condition: Id) -> Id {
         let one = b.constant_i32(1);
         let zero = b.constant_i32(0);
         b.select(self.types.i32_, condition, one, zero)
@@ -295,7 +357,6 @@ impl<'a> Emitter<'a> {
         let width = b.select(u32_, is_zero, thirty_two, width);
         // The field: `(value >> offset)` masked to `width` bits.
         let field = b.shift_right_logical(i32_, value, offset);
-        let one = b.constant_u32(1);
         let bits = b.isub(u32_, thirty_two, width);
         let all = b.constant_u32(!0u32);
         let reach = b.shift_right_arithmetic(u32_, all, bits);

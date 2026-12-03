@@ -146,6 +146,7 @@ impl<'a> Emitter<'a> {
             offset: constant,
             offen,
             idxen,
+            format,
             ..
         } = &inst.fields
         else {
@@ -153,6 +154,16 @@ impl<'a> Emitter<'a> {
         };
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
+        // A typed buffer access converts its dwords with the format its
+        // descriptor names, and the encoding carries that format number; the
+        // conversion is not implemented, so the refusal names the format. The
+        // tally then says which ones to implement rather than "many".
+        if let Some(format) = *format {
+            return Err(Error::Unsupported {
+                offset: inst.machine.offset,
+                what: super::body::static_name(&format!("{name}, format {format}")),
+            });
+        }
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let (base_u64, mut offset) = match self.access_base(inst)? {
             AccessBase::Direct(address) => {
@@ -581,7 +592,21 @@ fn dwords(name: &str) -> Option<u8> {
         .or_else(|| name.strip_prefix("buffer_store_"))
         .or_else(|| name.strip_prefix("ds_read_"))
         .or_else(|| name.strip_prefix("ds_write_"))?;
+    // A typed (`*_format_*`) access reads the descriptor's data format, which
+    // no part of the encoding or the root signature states. What HLSL calls
+    // `Buffer<T>` is a buffer of 32-bit elements, so the format these carry is
+    // the dword: `buffer_load_format_xy` is `buffer_load_dwordx2` over the
+    // traced address. The d16 forms pack two halves per dword, so their count
+    // is half the channel count, rounded up.
+    let rest = match rest.strip_prefix("format_") {
+        Some(rest) => rest,
+        None => rest,
+    };
     Some(match rest {
+        "x" | "d16_x" => 1,
+        "xy" | "d16_xy" => 1,
+        "xyz" | "d16_xyz" => 2,
+        "xyzw" | "d16_xyzw" => 2,
         "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "u8" | "i8" | "b32" => 1,
         "dwordx2" | "b64" => 2,
         "dwordx3" | "b96" => 3,

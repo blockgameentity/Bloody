@@ -249,6 +249,73 @@ impl<'a> Emitter<'a> {
                 let other = b.bitwise_and(i32_, inverse, rest);
                 b.bitwise_or(i32_, kept, other)
             }
+            // The three-input forms: `a | b | c`, and `a + b + c`. Both are
+            // two of the instruction the name says.
+            "v_or3_b32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                let d = self.bits_of(b, inst, v.src[2]);
+                let first = b.bitwise_or(i32_, a, c);
+                b.bitwise_or(i32_, first, d)
+            }
+            // `v_bfrev_b32`: the dword reversed, bit 0 to bit 31.
+            "v_bfrev_b32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                b.bit_reverse(i32_, a)
+            }
+            // `v_ffbl_b32`: the index of the least significant set bit, or -1
+            // when there is none, which is exactly `FindILsb`.
+            "v_ffbl_b32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                self.glsl(b, i32_, Glsl::FindILsb, &[a])
+            }
+            // `v_add_lshl_u32`: `(a + b) << c`, an address in one instruction.
+            "v_add_lshl_u32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                let shift = self.bits_of(b, inst, v.src[2]);
+                let sum = b.iadd(i32_, a, c);
+                b.shift_left(i32_, sum, shift)
+            }
+            // `v_add_co_ci_u32`: `a + b + carry_in`, with SCC set to the carry
+            // out. The carry in is the SCC dword, which [`Self::load_bit`]
+            // reads as 1 or 0; the carry out is a wrap, which is one compare
+            // per add.
+            "v_add_co_ci_u32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                // The carry in is the third source's low bit, read as data.
+                let carry_bits = self.bits_of(b, inst, v.src[2]);
+                let carry = b.bitwise_and(i32_, carry_bits, one);
+                let partial = b.iadd(i32_, a, c);
+                let sum = b.iadd(i32_, partial, carry);
+                let wrapped = b.ult(bool_, partial, a);
+                let wrapped_again = b.ult(bool_, sum, partial);
+                let out = b.logical_or(bool_, wrapped, wrapped_again);
+                self.store_bit(b, Reg::Scc, out);
+                sum
+            }
+            "v_add3_u32" => {
+                let a = self.bits_of(b, inst, v.src[0]);
+                let c = self.bits_of(b, inst, v.src[1]);
+                let d = self.bits_of(b, inst, v.src[2]);
+                let first = b.iadd(i32_, a, c);
+                b.iadd(i32_, first, d)
+            }
+            // `v_mad_legacy_f32`: `a * b + c` as the console rounds it, which
+            // for every finite input is the fused form.
+            "v_mad_legacy_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
+                let d = match v.src.get(2).copied() {
+                    Some(third) => self.float_of(b, inst, third, Some(&v), 2)?,
+                    None => {
+                        let zero = b.constant_f32(0.0);
+                        zero
+                    }
+                };
+                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+            }
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {
                 let a = self.bits_of(b, inst, v.src[0]);
@@ -279,13 +346,20 @@ impl<'a> Emitter<'a> {
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 b.fmul(f32_, a, c)
             }
-            // `f32(a << 8)`: a byte widened by a shift, then converted.
-            "v_cvt_f32_ubyte0" => {
-                let a = self.unsigned_of(b, inst, v.src[0]);
-                let eight = b.constant_u32(8);
-                let shifted = b.shift_right_logical(self.types.u32_, a, eight);
-                b.convert_u_to_f(self.types.f32_, shifted)
+            // `f32(byte n)` of a dword: bits 7:0, 15:8, 23:16, 31:24.
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
+            | "v_cvt_f32_ubyte3" => {
+                let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+                self.cvt_ubyte(b, inst, &v, byte)
             }
+            // `(S0 << S1[4:0]) | S2`, an address built in two.
+            "v_lshl_or_b32" => self.lshl_or(b, inst, &v)?,
+            // `S0[23:0] * S1[23:0] + S2`, the offset arithmetic.
+            "v_mad_u32_u24" => self.mad_u24(b, inst, &v)?,
+            // `v_bfe_u32`: the `width`-bit field at `offset`.
+            "v_bfe_u32" | "v_bfe_i32" => self.bfe(b, inst, &v, name == "v_bfe_i32")?,
+            // `v_perm_b32`: four bytes picked out of `{src1:src0}`.
+            "v_perm_b32" => self.permute(b, inst, &v)?,
             // The lane's index within its wave: the console's
             // `v_mbcnt_lo_u32_b32` counts the set bits below it, which is
             // `SubgroupLocalInvocationId`.
@@ -381,11 +455,6 @@ impl<'a> Emitter<'a> {
         Ok(out)
     }
 
-    /// An operand's `u32`, for the arms that read the dword unsigned.
-    fn unsigned_of(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
-        let bits = self.bits_of(b, inst, operand);
-        b.bitcast(self.types.u32_, bits)
-    }
 
     /// An operand's `i32` bits, with the VOP3 integer negation if the
     /// instruction negates it.
@@ -493,6 +562,7 @@ impl<'a> Emitter<'a> {
                 }
                 "v_cmp_f_f32" => b.constant_bool(false),
                 "v_cmp_tru_f32" | "v_cmp_t_f32" => b.constant_bool(true),
+                "v_cmp_class_f32" => return self.compare_class(b, inst, &v),
                 other => return Err(unsupported_name(inst, other)),
             };
             return Ok(condition);

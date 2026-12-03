@@ -20,6 +20,7 @@
 //! shader either translates or says which instruction stopped it, so a gap
 //! can never render wrongly in silence.
 
+mod bitops;
 mod body;
 mod diag;
 mod export;

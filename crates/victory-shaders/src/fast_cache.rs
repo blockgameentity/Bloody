@@ -199,7 +199,12 @@ pub fn precompile_container(container: &[u8]) -> Result<bool, String> {
 /// exact `<cache>/spirv-<translator>/<prefix>/<hash>.zst` store the runtime reads.
 pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, bool), String> {
     let hash = victory_core::hash::hash(container).to_hex()[..16].to_owned();
-    let (_, hit) = translate_or_cached(&hash, container).map_err(|e| e.to_string())?;
+    let (_, hit) = translate_or_cached(&hash, container).map_err(|e| {
+        // The registered path for a packed container, so this is where most
+        // refusals are counted.
+        crate::gaps::note(&e);
+        e.to_string()
+    })?;
     let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))
 }

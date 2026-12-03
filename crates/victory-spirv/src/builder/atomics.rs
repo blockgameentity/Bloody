@@ -77,12 +77,17 @@ impl Builder {
     }
 
     /// `OpControlBarrier` across `execution_scope`.
-    pub fn control_barrier(&mut self, execution_scope: u32, memory_scope: u32, semantics: u32) {
+    ///
+    /// The three operands are *ids* of 32-bit integer constants, not literals:
+    /// a bare number there is read as an id, and `2` is the module's `bool`
+    /// type, which `spirv-val` reports as "Operand '2[%bool]' cannot be a
+    /// type". So the caller makes the constants and passes them.
+    pub fn control_barrier(&mut self, execution_scope: Id, memory_scope: Id, semantics: Id) {
         self.module.op(
             Op::ControlBarrier,
             None,
             None,
-            &[execution_scope, memory_scope, semantics],
+            &[execution_scope.0, memory_scope.0, semantics.0],
         );
     }
 

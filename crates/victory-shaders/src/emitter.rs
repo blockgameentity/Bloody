@@ -151,11 +151,23 @@ pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<
 /// The emitter's reason for a program it could not translate, in words a reader
 /// can act on: the instruction and its offset, or the validator's finding.
 fn reason(error: Error) -> String {
-    match error {
+    // Every refusal passes through here, so this is the one place a tally of
+    // *why* can be complete: `--strict` reports how many, and `--report` can
+    // now say which instruction, with how many containers it stopped.
+    crate::gaps::note(&error);
+    match &error {
         Error::Unsupported { offset, what } => format!("{what} at {offset:#x} has no SPIR-V form"),
         Error::Invalid(why) => format!("spirv-val: {why}"),
         Error::Shader(e) => e.to_string(),
     }
+}
+
+/// A refusal at the container level, counted under its reason's head so a
+/// message that names a parse error is still one line in the tally.
+fn refused(reason: String) -> String {
+    let head = reason.split(':').next().unwrap_or("").trim();
+    crate::gaps::record(if head.is_empty() { &reason } else { head });
+    reason
 }
 
 /// Answers whether a DXBC header's total size is usable.
@@ -264,14 +276,14 @@ impl Translator for Emitter {
         }
         let parsed = match Container::parse(container) {
             Ok(p) => p,
-            Err(e) => return Some(Err(format!("malformed container: {e}"))),
+            Err(e) => return Some(Err(refused(format!("malformed container: {e}")))),
         };
         let Some(part) = parsed.parts.iter().find(|p| p.fourcc == FourCC::DXIL) else {
-            return Some(Err("a container with no DXIL part".to_owned()));
+            return Some(Err(refused("a container with no DXIL part".to_owned())));
         };
         let programs = match native_programs(part.data) {
             Ok(p) => p,
-            Err(e) => return Some(Err(format!("native programs: {e}"))),
+            Err(e) => return Some(Err(refused(format!("native programs: {e}")))),
         };
         if programs.is_empty() {
             return Some(Ok((0, None)));
