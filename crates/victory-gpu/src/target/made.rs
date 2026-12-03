@@ -172,32 +172,102 @@ fn keep_shadow(key: usize, start: u64, len: u64) {
         .insert(key, (start, bytes, crate::frame::current()));
 }
 
-/// Whether a mapped texture's memory differs from what its image was made
-/// from: compared at most once a frame (a `memcmp` of the texture, 0.2 ms
-/// for a 2048x2048 glyph cache). A texture never mapped answers no at once.
-pub(crate) fn cpu_changed(key: usize) -> bool {
-    // Off unless asked for: remaking a mapped texture retires the image every
-    // list in flight names, and a run with it on drew a black frame (measured:
-    // 93.86% of the frame non-background without it, 0% with). `VICTORY_GLYPH_REFRESH=1`
-    // turns it on for the white-box glyph question.
+/// Brings the image of a mapped texture up to date with what the CPU wrote
+/// into its memory since: compared at most once a frame (a `memcmp` of the
+/// texture, 0.2 ms for a 2048x2048 glyph cache), and the band of rows that
+/// differ is copied into the image where it is (`vkCopyMemoryToImage`). A
+/// texture never mapped returns at once.
+///
+/// Scaleform rasterises each new glyph straight into its mapped glyph cache,
+/// and the cache's image was made once, at its first bind, so every glyph
+/// added later never drew ("N t" for "Notices"). Making the image again
+/// instead retired the one every list in flight named, and a run with that
+/// drew a black frame (93.86% of the frame non-background without it, 0%
+/// with): here the image stays, and the same slot keeps naming it.
+///
+/// shortcut: the rows are written while lists in flight may still sample the
+/// image. A glyph cache only writes cells nothing draws from yet; a texture
+/// rewritten in place would show a torn frame. Linear textures only (a tiled
+/// one keeps its first image). `VICTORY_GLYPH_REFRESH=0` turns it off.
+///
+/// Takes [`SHADOWS`] and [`TARGETS`] one after the other, never together:
+/// [`super::sampled_view`] takes the second inside the first.
+pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_GLYPH_REFRESH").is_some_and(|v| v == "1")) {
-        return false;
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_GLYPH_REFRESH").is_none_or(|v| v != "0")) {
+        return;
     }
-    let mut shadows = SHADOWS.lock();
-    let Some((start, bytes, checked)) = shadows.as_mut().and_then(|s| s.get_mut(&key)) else {
-        return false;
+    let (snapshot, first, last) = {
+        let mut shadows = SHADOWS.lock();
+        let Some((start, bytes, checked)) = shadows.as_mut().and_then(|s| s.get_mut(&key)) else {
+            return;
+        };
+        let frame = crate::frame::current();
+        if *checked == frame {
+            return;
+        }
+        *checked = frame;
+        // SAFETY: the memory of a resource a descriptor names this frame,
+        // which the title keeps alive while it is in use; the length is the
+        // one it was uploaded with.
+        let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
+        let Some(first) = now.iter().zip(bytes.iter()).position(|(a, b)| a != b) else {
+            return;
+        };
+        let last = now.iter().zip(bytes.iter()).rposition(|(a, b)| a != b).unwrap_or(first);
+        // What is copied is what the shadow then says was: the CPU may go
+        // on writing the memory meanwhile.
+        (now.to_vec(), first, last)
     };
-    let frame = crate::frame::current();
-    if *checked == frame {
-        return false;
+    let linear = crate::resource::texture_memory(key as crate::object::This).is_some_and(|(_, desc)| {
+        crate::resource::texture_layout(&desc).is_none_or(|t| {
+            t.planes
+                .first()
+                .is_none_or(|p| p.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR)
+        })
+    });
+    if !linear {
+        return;
     }
-    *checked = frame;
-    // SAFETY: the memory of a resource a descriptor names this frame, which
-    // the title keeps alive while it is in use; the length is the one it
-    // was uploaded with.
-    let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
-    now != bytes.as_slice()
+    let result = {
+        let targets = TARGETS.lock();
+        let Some(image) = targets.as_ref().and_then(|t| t.get(&key)).map(|t| &t.image) else {
+            return;
+        };
+        let d = image.description();
+        let (Some(row), Some(whole)) = (
+            victory_vulkan::upload::byte_size(d.format, d.width, 1),
+            victory_vulkan::upload::byte_size(d.format, d.width, d.height),
+        ) else {
+            return;
+        };
+        if row == 0 || whole as usize > snapshot.len() || last as u64 >= whole {
+            return;
+        }
+        // In rows of blocks, then in texels: a compressed row is 4 texels high.
+        let block_h = d.height.div_ceil((whole / row) as u32).max(1);
+        let (top, bottom) = (first as u64 / row, last as u64 / row + 1);
+        let y = top as u32 * block_h;
+        let rect = (0, y, d.width, ((bottom - top) as u32 * block_h).min(d.height - y));
+        // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
+        unsafe { victory_vulkan::upload::refresh_region(device, image, snapshot.as_ptr(), rect) }
+            .map(|()| (rect.1, rect.1 + rect.3))
+    };
+    match result {
+        Ok(rows) => {
+            if let Some((_, bytes, _)) = SHADOWS.lock().as_mut().and_then(|s| s.get_mut(&key)) {
+                bytes.copy_from_slice(&snapshot);
+            }
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(n, key = format_args!("{key:#x}"), ?rows, "a mapped texture's written rows reached its image");
+            }
+        }
+        Err(why) => {
+            tracing::warn!(key = format_args!("{key:#x}"), %why, "a mapped texture's written rows did not reach its image");
+        }
+    }
 }
 
 #[cfg(test)]

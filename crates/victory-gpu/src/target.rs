@@ -48,7 +48,7 @@ static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
 mod made;
-pub(crate) use made::{cpu_changed, memory_changed, note_mapped, retire, stale};
+pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
 use made::{linear_mip0, span, uploaded};
 
 /// How many were made and how many could not be, for a run's report: a

@@ -5042,7 +5042,7 @@ extern "win64" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     // A texture the CPU can write: its image is checked against its memory
-    // (`target::cpu_changed`), since no call says when the title writes it.
+    // (`target::refresh_mapped`), since no call says when the title writes it.
     #[cfg(not(windows))]
     if resource(this).desc.dimension != BUFFER {
         crate::target::note_mapped(this as usize);

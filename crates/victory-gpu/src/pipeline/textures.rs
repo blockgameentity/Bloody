@@ -24,9 +24,13 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     let now = crate::resource::texture_memory(resource as crate::object::This)
         .map(|(ptr, desc)| (ptr as usize, desc));
     {
-        let map = SLOTS.lock();
-        if let Some(&(slot, then)) = map.as_ref().and_then(|m| m.get(&resource)) {
-            if then == now && !crate::target::stale(resource) && !crate::target::cpu_changed(resource) {
+        let kept = SLOTS.lock().as_ref().and_then(|m| m.get(&resource)).copied();
+        if let Some((slot, then)) = kept {
+            if then == now && !crate::target::stale(resource) {
+                // Glyphs the CPU wrote since go into the same image.
+                if let Some(recorder) = crate::record::shared() {
+                    crate::target::refresh_mapped(recorder.lock().device(), resource);
+                }
                 return slot;
             }
             crate::target::retire(resource);
