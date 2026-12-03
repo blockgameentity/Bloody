@@ -104,6 +104,7 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                guest_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(false),
@@ -166,7 +167,10 @@ impl Pool {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
+            std::thread::spawn(move || {
+                guest_thread();
+                self.work()
+            });
         } else {
             self.ready.notify_one();
         }
@@ -235,6 +239,7 @@ impl Queue {
         }
         let queue = self.clone();
         std::thread::spawn(move || {
+            guest_thread();
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
@@ -255,6 +260,17 @@ impl Queue {
             callback(context as *mut c_void, Arc::as_ptr(self), port);
         }
     }
+}
+
+/// Gives the calling host thread its own TEB and stack bounds before it runs
+/// title code. A thread started with `std::thread::spawn` inherits its
+/// creator's GS base: the title's `__chkstk` then probes the *creator's*
+/// `StackLimit` from the wrong stack and faults (libHttpClient's `DoWork`
+/// worker, `libHttpClient.GDK.dll+0x6ece7`). Windows threads are native, so
+/// only the Linux loader has anything to do.
+pub(crate) fn guest_thread() {
+    #[cfg(target_os = "linux")]
+    victory_loader::linux::thread::attach_current();
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -877,6 +893,7 @@ pub fn pending_with(
                 let work = state.lock().0.take();
                 let block = data.block as usize;
                 std::thread::spawn(move || {
+                    guest_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),

@@ -84,6 +84,7 @@ pub unsafe extern "win64" fn SubmitThreadpoolWork(handle: *mut c_void) {
     let _ = std::thread::Builder::new()
         .name("tp-work".into())
         .spawn(move || {
+            victory_loader::linux::thread::attach_current();
             callback(at as *mut c_void, parameter as *mut c_void);
             // SAFETY: `at` is a leaked box this module made.
             unsafe { (*(at as *const Work)).requested.store(false, Ordering::SeqCst) };
@@ -199,6 +200,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(handle: *mut c_void, due: *const
     let _ = std::thread::Builder::new()
         .name("tp-timer".into())
         .spawn(move || {
+            victory_loader::linux::thread::attach_current();
             std::thread::sleep(wait);
             loop {
                 // SAFETY: `at` is a leaked box this module made.
