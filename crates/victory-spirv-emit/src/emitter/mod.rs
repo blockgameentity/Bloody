@@ -27,6 +27,7 @@ mod code_table;
 mod compare;
 mod d16;
 mod diag;
+mod double;
 mod dpp;
 mod export;
 mod flat;
@@ -173,6 +174,8 @@ pub(crate) struct Emitter<'a> {
     /// The program's own code as a constant array (and its length in dwords),
     /// made when an access reads the constant table the compiler appends to it.
     pub(crate) code_table: Option<code_table::CodeTable>,
+    /// Whether the module declares `Float64` (a double was used).
+    pub(crate) float64: bool,
     /// The lane's index within its wave, loaded once.
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
@@ -257,6 +260,7 @@ impl<'a> Emitter<'a> {
             parameters: None,
             shared: None,
             code_table: None,
+            float64: false,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
         }

@@ -28,6 +28,9 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let name = inst.name();
         let i32_ = self.types.i32_;
+        if super::double::is_double(name) {
+            return self.double(b, inst, v, dst);
+        }
         if super::half::is_half(name) {
             return self.half(b, inst, v, dst);
         }

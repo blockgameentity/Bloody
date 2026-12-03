@@ -168,6 +168,31 @@ fn a_scalar_load_from_the_programs_own_table_reads_the_code() {
     assert_eq!(r.get(Reg::S(4)), 0x1111_2222);
 }
 
+/// Doubles live in register pairs, low dword first.
+#[test]
+fn double_arithmetic_works_on_register_pairs() {
+    let pair = |reg: u32, value: f64| {
+        let bits = value.to_bits();
+        vec![mov(reg, bits as u32), mov(reg + 1, (bits >> 32) as u32)].concat()
+    };
+    let r = run(&[
+        pair(0, 1.5),
+        pair(2, 2.25),
+        vop3(0x164, 4, [V0, V2, 128]), // v_add_f64 v[4:5], v[0:1], v[2:3]
+        vop3(0x165, 6, [V0, V2, 128]), // v_mul_f64 v[6:7]
+        vop3m(0x164, 8, [V0, V2, 128], Mods { neg: 0b10, ..Mods::default() }), // 1.5 - 2.25
+        vop1(0x0F, 10, 256 + 4),       // v_cvt_f32_f64 v10, v[4:5]
+        vop1(0x03, 11, 256 + 4),       // v_cvt_i32_f64 v11, v[4:5]
+        vop1(0x10, 12, 244),           // v_cvt_f64_f32 v[12:13], 2.0
+    ]);
+    let double = |lo: u8| f64::from_bits(u64::from(r.v(lo)) | u64::from(r.v(lo + 1)) << 32);
+    assert_eq!(double(4), 3.75);
+    assert_eq!(double(6), 1.5 * 2.25);
+    assert_eq!(double(8), 1.5 - 2.25);
+    assert_eq!(r.f(10), 3.75);
+    assert_eq!(r.v(11), 3);
+}
+
 /// A 64-bit add and subtract through VCC: the carry out of the low dword is
 /// the carry into the high one (it used to be written to SCC and read from
 /// VCC).

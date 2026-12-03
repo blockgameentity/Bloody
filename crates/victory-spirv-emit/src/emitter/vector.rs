@@ -320,7 +320,7 @@ impl<'a> Emitter<'a> {
             // `OpFDiv` is the exact divide, and the console's `iflag` form
             // only promises a reciprocal, so the exact one is at least as
             // good.
-            "v_rcp_iflag_f32" | "v_rcp_f32" | "v_rcp_f64" => {
+            "v_rcp_iflag_f32" | "v_rcp_f32" => {
                 let one = b.constant_f32(1.0);
                 let c = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let out = b.fdiv(f32_, one, c);

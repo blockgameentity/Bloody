@@ -161,8 +161,13 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         }
-        // Bytes and halves of a dword.
-        let sub = match name {
+        // Bytes and halves of a dword. The `_d16` reads put the field in a half
+        // of the register and keep the other (`_hi`: the upper); the `_d16_hi`
+        // writes take their data from the upper half of the register.
+        let hi = name.ends_with("_d16_hi");
+        let d16 = hi || name.ends_with("_d16");
+        let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
+        let sub = match base {
             "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => Some(8),
             "ds_read_u16" | "ds_read_i16" | "ds_write_b16" => Some(16),
             _ => None,
@@ -180,6 +185,12 @@ impl<'a> Emitter<'a> {
             if name.starts_with("ds_write") {
                 let reg = Self::vgpr_of(data.first().copied(), inst)?;
                 let value = self.vgpr_u32(b, inst, reg)?;
+                let value = if hi {
+                    let sixteen = b.constant_u32(16);
+                    b.shift_right_logical(u32_, value, sixteen)
+                } else {
+                    value
+                };
                 let field = b.bitwise_and(u32_, value, mask);
                 let placed = b.shift_left(u32_, field, shift);
                 let field_mask = b.shift_left(u32_, mask, shift);
@@ -195,8 +206,24 @@ impl<'a> Emitter<'a> {
             let moved = b.shift_right_logical(u32_, word, shift);
             let field = b.bitwise_and(u32_, moved, mask);
             let mut value = b.bitcast(i32_, field);
-            if name.contains("_i") {
+            if base.contains("_i") {
                 value = self.sign_extend(b, value, bits);
+            }
+            if d16 {
+                let half = b.constant_i32(0xFFFF);
+                let field = b.bitwise_and(i32_, value, half);
+                let old = inst.read(Reg::V(reg)).and_then(|v| self.load_i32(b, v));
+                let old = old.unwrap_or_else(|| b.constant_i32(0));
+                value = if hi {
+                    let sixteen = b.constant_u32(16);
+                    let placed = b.shift_left(i32_, field, sixteen);
+                    let kept = b.bitwise_and(i32_, old, half);
+                    b.bitwise_or(i32_, placed, kept)
+                } else {
+                    let high = b.constant_i32(0xFFFF_0000_u32 as i32);
+                    let kept = b.bitwise_and(i32_, old, high);
+                    b.bitwise_or(i32_, field, kept)
+                };
             }
             self.store_i32(b, Reg::V(reg), value);
             return Ok(());

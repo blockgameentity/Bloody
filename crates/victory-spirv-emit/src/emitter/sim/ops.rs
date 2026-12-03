@@ -27,6 +27,9 @@ fn write(vars: &mut HashMap<u32, Val>, pointer: &Val, value: Val) {
 
 /// `GLSL.std.450` instruction `which` over `a`.
 fn glsl(which: u32, a: &[Val]) -> Val {
+    if let Val::Double(_) = a[0] {
+        return glsl_double(which, a);
+    }
     let f = |k: usize| a[k].f();
     let float = |v: f32| Val::Float(v);
     match which {
@@ -102,24 +105,43 @@ pub(super) fn exec(
         }
         83 => out(v(2)),
         124 => out(match (&types[&ty], v(2)) {
+            (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
+            (Ty::Int(64), Val::Double(d)) => Val::Long(d.to_bits()),
             (Ty::Float, Val::Int(b)) => Val::Float(f32::from_bits(b)),
             (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
             (Ty::Int(32), Val::Int(b)) => int(b),
             (other, value) => panic!("bitcast of {value:?} to {other:?}"),
         }),
         109 | 110 => {
-            let f = v(2).f();
+            let f = match v(2) {
+                Val::Double(d) => d,
+                other => f64::from(other.f()),
+            };
             out(int(if op == 109 { f as u32 } else { f as i32 as u32 }))
         }
-        111 => out(Val::Float(signed(2) as f32)),
-        112 => out(Val::Float(v(2).u() as f32)),
+        111 => out(match &types[&ty] {
+            Ty::Double => Val::Double(f64::from(signed(2))),
+            _ => Val::Float(signed(2) as f32),
+        }),
+        112 => out(match &types[&ty] {
+            Ty::Double => Val::Double(f64::from(v(2).u())),
+            _ => Val::Float(v(2).u() as f32),
+        }),
         113 => out(match v(2) {
             Val::Int(b) => Val::Long(u64::from(b)),
             Val::Long(l) => int(l as u32),
             other => panic!("UConvert of {other:?}"),
         }),
         126 => out(int(signed(2).wrapping_neg() as u32)),
-        127 => out(Val::Float(-v(2).f())),
+        127 => out(match v(2) {
+            Val::Double(d) => Val::Double(-d),
+            other => Val::Float(-other.f()),
+        }),
+        115 => out(match (&types[&ty], v(2)) {
+            (Ty::Double, Val::Float(f)) => Val::Double(f64::from(f)),
+            (Ty::Float, Val::Double(d)) => Val::Float(d as f32),
+            (other, value) => panic!("FConvert of {value:?} to {other:?}"),
+        }),
         128 => out(match (v(2), v(3)) {
             (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_add(b)),
             (a, b) => int(a.u().wrapping_add(b.u())),
@@ -129,10 +151,20 @@ pub(super) fn exec(
         134 => out(int(v(2).u() / v(3).u())),
         135 => out(int((signed(2).wrapping_div(signed(3))) as u32)),
         137 => out(int(v(2).u() % v(3).u())),
-        129 => out(Val::Float(v(2).f() + v(3).f())),
-        131 => out(Val::Float(v(2).f() - v(3).f())),
-        133 => out(Val::Float(v(2).f() * v(3).f())),
-        136 => out(Val::Float(v(2).f() / v(3).f())),
+        129 | 131 | 133 | 136 => out(match (v(2), v(3)) {
+            (Val::Double(a), Val::Double(b)) => Val::Double(match op {
+                129 => a + b,
+                131 => a - b,
+                133 => a * b,
+                _ => a / b,
+            }),
+            (a, b) => Val::Float(match op {
+                129 => a.f() + b.f(),
+                131 => a.f() - b.f(),
+                133 => a.f() * b.f(),
+                _ => a.f() / b.f(),
+            }),
+        }),
         151 => {
             let wide = u64::from(v(2).u()) * u64::from(v(3).u());
             out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
@@ -167,7 +199,10 @@ pub(super) fn exec(
             };
             bool_(if unordered { is_unord } else { ordered_result })
         }
-        194 => out(int(v(2).u() >> shift(3))),
+        194 => out(match v(2) {
+            Val::Long(l) => Val::Long(l >> (v(3).u() & 63)),
+            a => int(a.u() >> shift(3)),
+        }),
         195 => out(int((signed(2) >> shift(3)) as u32)),
         196 => out(match v(2) {
             Val::Long(l) => Val::Long(l << (v(3).u() & 63)),
@@ -218,4 +253,34 @@ pub(super) fn exec(
         224 | 225 => None,
         other => panic!("SPIR-V instruction {other} is not simulated"),
     }
+}
+
+/// `GLSL.std.450` instruction `which` over doubles.
+fn glsl_double(which: u32, a: &[Val]) -> Val {
+    let d = |k: usize| match a[k] {
+        Val::Double(v) => v,
+        ref other => panic!("not a double: {other:?}"),
+    };
+    let nan_aware = |x: f64, y: f64, pick: fn(f64, f64) -> f64| {
+        if x.is_nan() {
+            y
+        } else if y.is_nan() {
+            x
+        } else {
+            pick(x, y)
+        }
+    };
+    Val::Double(match which {
+        2 => d(0).round_ties_even(),
+        3 => d(0).trunc(),
+        4 => d(0).abs(),
+        8 => d(0).floor(),
+        9 => d(0).ceil(),
+        31 => d(0).sqrt(),
+        32 => 1.0 / d(0).sqrt(),
+        50 => d(0).mul_add(d(1), d(2)),
+        79 => nan_aware(d(0), d(1), f64::min),
+        80 => nan_aware(d(0), d(1), f64::max),
+        other => panic!("GLSL.std.450 instruction {other} on doubles is not simulated"),
+    })
 }

@@ -140,3 +140,27 @@ fn read2_and_write2_scale_their_offsets_by_the_element() {
     assert_eq!((r.v(5), r.v(6)), (0x11, 0x22));
     assert_eq!((r.v(7), r.v(8)), (0x11, 0x22));
 }
+
+/// The `_d16` forms move a byte or half to or from half of a register and
+/// keep the rest of it.
+#[test]
+fn the_d16_forms_keep_the_other_half_of_the_register() {
+    let r = run(&[
+        mov(0, 8),
+        mov(1, 0x8081_8283),
+        ds(WRITE_B32, 0, 0, 1, 0, 0),
+        mov(2, 0xAAAA_BBBB),
+        mov(3, 0xAAAA_BBBB),
+        mov(4, 0xAAAA_BBBB),
+        ds(0xA2, 2, 0, 0, 0, 0), // ds_read_u8_d16: 0x83 into the low half
+        ds(0xA5, 3, 0, 0, 0, 1), // ds_read_i8_d16_hi of 0x82, sign extended
+        ds(0xA7, 4, 0, 0, 0, 2), // ds_read_u16_d16_hi: 0x8081
+        mov(5, 0x1234_5678),
+        ds(0xA1, 0, 0, 5, 0, 2), // ds_write_b16_d16_hi: 0x1234 at byte 10
+        ds(READ_B32, 6, 0, 0, 0, 0),
+    ]);
+    assert_eq!(r.v(2), 0xAAAA_0083);
+    assert_eq!(r.v(3), 0xFF82_BBBB);
+    assert_eq!(r.v(4), 0x8081_BBBB);
+    assert_eq!(r.v(6), 0x1234_8283);
+}

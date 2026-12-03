@@ -18,6 +18,7 @@ pub enum Val {
     Int(u32),
     Long(u64),
     Float(f32),
+    Double(f64),
     Comp(Vec<Val>),
     /// A variable and the indices into it.
     Ptr(u32, Vec<usize>),
@@ -28,6 +29,8 @@ impl Val {
         match self {
             Val::Int(v) => *v,
             Val::Bool(b) => u32::from(*b),
+            // A 64-bit shift amount or a truncating conversion.
+            Val::Long(l) => *l as u32,
             other => panic!("not an int: {other:?}"),
         }
     }
@@ -51,6 +54,7 @@ enum Ty {
     Bool,
     Int(u32),
     Float,
+    Double,
     Vector(u32, u32),
     Array(u32, u32),
     Struct(Vec<u32>),
@@ -118,7 +122,7 @@ pub fn run(module: &[u8]) -> Outcome {
                 types.insert(o[0], Ty::Int(o[1]));
             }
             22 => {
-                types.insert(o[0], Ty::Float);
+                types.insert(o[0], if o[1] == 64 { Ty::Double } else { Ty::Float });
             }
             23 => {
                 types.insert(o[0], Ty::Vector(o[1], o[2]));
@@ -149,6 +153,7 @@ pub fn run(module: &[u8]) -> Outcome {
                 let v = match &types[&o[0]] {
                     Ty::Int(64) => Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32),
                     Ty::Float => Val::Float(f32::from_bits(o[2])),
+                    Ty::Double => Val::Double(f64::from_bits(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32)),
                     _ => Val::Int(o[2]),
                 };
                 vals.insert(o[1], v);
@@ -268,6 +273,7 @@ fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
         Ty::Int(64) => Val::Long(0),
         Ty::Int(_) => Val::Int(0),
         Ty::Float => Val::Float(0.0),
+        Ty::Double => Val::Double(0.0),
         Ty::Vector(e, n) => Val::Comp((0..*n).map(|_| zero_of(types, *e)).collect()),
         // A runtime array has no length; a small stand-in is plenty for tests.
         Ty::Array(e, n) => Val::Comp((0..(*n).max(1)).map(|_| zero_of(types, *e)).collect()),

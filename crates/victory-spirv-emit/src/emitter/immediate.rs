@@ -14,6 +14,11 @@ use crate::Error;
 /// The `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// The `s_sendmsg` id a pixel shader sends when its ordered section is over
+/// (`MSG_ORDERED_PS_DONE`): the rasteriser already keeps primitives in order
+/// for everything a Vulkan pixel shader writes, so there is nothing to release.
+const ORDERED_PS_DONE: u16 = 7;
+
 /// SPIR-V's `Scope` values: the set of lanes a barrier orders.
 const WORKGROUP: u32 = 2;
 const SUBGROUP: u32 = 3;
@@ -63,7 +68,7 @@ impl<'a> Emitter<'a> {
             }
             // The output allocation request of a merged stage: the host's
             // rasteriser allocates, so nothing is asked for.
-            "s_sendmsg" if imm & 0xF == GS_ALLOC_REQ => Ok(()),
+            "s_sendmsg" if matches!(imm & 0xF, GS_ALLOC_REQ | ORDERED_PS_DONE) => Ok(()),
             "s_endpgm" => {
                 // In the state machine a block may not return: the return
                 // would leave the loop and the switch through an edge that
