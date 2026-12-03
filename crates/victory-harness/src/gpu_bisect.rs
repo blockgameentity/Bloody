@@ -135,12 +135,13 @@ fn trial(base: &Options, budget: &Budget, name: &str, filter: Option<&str>) -> R
     })
 }
 
-fn failed(report: &Report, options: &Options) -> bool {
+pub(crate) fn failed(report: &Report, options: &Options) -> bool {
     report.crashed
         || report.stalled
         || report.lost.any()
         || !report.gates_passed(options)
-        || report.status.is_none_or(|status| !status.success())
+        || (report.stopped != Some("ran past --for")
+            && report.status.is_none_or(|status| !status.success()))
 }
 
 fn command_count(submission: &str, group: Group) -> usize {
@@ -179,6 +180,7 @@ fn safe_name(name: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::process::Command;
 
     #[test]
     fn reads_the_first_nonempty_stuck_submission() {
@@ -193,6 +195,23 @@ mod tests {
         assert_eq!(command_count(&submission, Group::Clears), 1);
         assert_eq!(command_count(&submission, Group::Barriers), 0);
         assert_eq!(command_count("draw=2,draw_indexed=4", Group::Draws), 6);
+    }
+
+    #[test]
+    fn a_timeout_is_good_but_a_stall_or_crash_is_bad() {
+        let mut report = Report::empty_for_tests();
+        report.stopped = Some("ran past --for");
+        report.status = Command::new("false").status().ok();
+        let options = crate::cli::parse([
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("false"),
+        ].into_iter()).unwrap();
+        assert!(!failed(&report, &options));
+        report.stalled = true;
+        assert!(failed(&report, &options));
+        report.stalled = false;
+        report.crashed = true;
+        assert!(failed(&report, &options));
     }
 
     #[test]

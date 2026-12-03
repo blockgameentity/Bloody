@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::budget::Budget;
 use crate::cli::Options;
-use crate::report::{Report, json_list, json_quoted};
+use crate::report::{json_list, json_quoted};
+use crate::gpu_bisect::failed;
 
 pub fn run(options: &Options, budget: &Budget, good: &str) -> Result<()> {
     let root = workspace_root()?;
@@ -123,14 +124,6 @@ fn check_revision(
         bail!("--bisect good revision {revision} is not good: {verdict}; see {}", out.display());
     }
     Ok(bad)
-}
-
-fn failed(report: &Report, options: &Options) -> bool {
-    report.crashed
-        || report.stalled
-        || report.lost.any()
-        || !report.gates_passed(options)
-        || report.status.is_none_or(|status| !status.success())
 }
 
 fn workspace_root() -> Result<PathBuf> {
