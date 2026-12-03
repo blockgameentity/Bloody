@@ -24,6 +24,7 @@ mod bitops;
 mod body;
 mod compare;
 mod diag;
+mod dpp;
 mod export;
 mod flow;
 mod guard;

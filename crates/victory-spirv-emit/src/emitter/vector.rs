@@ -33,6 +33,17 @@ impl<'a> Emitter<'a> {
         // named twice with two different selections, which a single read of
         // "the operand's bits" cannot express.
         let refused = match v.dpp {
+            // A DPP16 control the emitter can express as a lane index is
+            // handled by `src_bits`; anything else is refused rather than
+            // guessed, because a wrong permutation is a wrong picture.
+            Some(victory_shader::gfx10::Dpp::Row {
+                ctrl,
+                row_mask: _,
+                bank_mask: _,
+                bound_ctrl: _,
+                ..
+            }) if super::dpp::known(ctrl) => None,
+            // Any other DPP16 control (an unknown shape) is refused by name.
             Some(victory_shader::gfx10::Dpp::Row {
                 ctrl,
                 row_mask,
@@ -43,9 +54,8 @@ impl<'a> Emitter<'a> {
                 "{} with DPP ctrl={ctrl:#05x} row={row_mask} bank={bank_mask} bound={bound_ctrl}",
                 inst.name()
             )),
-            Some(victory_shader::gfx10::Dpp::Lanes { sel, fi }) => {
-                Some(format!("{} with DPP8 sel={sel:#010x} fi={fi}", inst.name()))
-            }
+            // A DPP8 selector is a lane index too, and `src_bits` computes it.
+            Some(victory_shader::gfx10::Dpp::Lanes { .. }) => None,
             None if v.sdwa.is_some_and(|s| s.dst_sel == 7) => {
                 Some(format!("{} with a reserved SDWA dst_sel", inst.name()))
             }

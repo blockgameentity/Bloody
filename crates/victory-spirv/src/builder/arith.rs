@@ -205,6 +205,22 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniformShuffle`: the value the lane at `index` holds.
+    ///
+    /// `index` is a lane within the subgroup, which for a console wave is the
+    /// wave's own lane numbering, so a permutation *inside* one wave is this
+    /// one instruction with a computed index.
+    pub fn group_shuffle(&mut self, ty: Id, group: Id, value: Id, index: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(
+            Op::GroupNonUniformShuffle,
+            Some(ty),
+            Some(id),
+            &[group.0, value.0, index.0],
+        );
+        id
+    }
+
     /// `OpGroupNonUniformBroadcastFirst`: one lane's value, every lane.
     pub fn group_broadcast_first(&mut self, ty: Id, group: Id, value: Id) -> Id {
         let id = self.module.id();

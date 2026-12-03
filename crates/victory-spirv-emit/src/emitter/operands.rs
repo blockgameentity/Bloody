@@ -93,6 +93,7 @@ impl<'a> Emitter<'a> {
         v: &Valu,
         at: usize,
     ) -> Id {
+        let _ = operand;
         let bits = self.src_bits(b, inst, v, at);
         if v.neg >> at & 1 == 0 {
             return bits;
@@ -110,6 +111,25 @@ impl<'a> Emitter<'a> {
     /// [`Self::bits_of`] does not.
     pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
         let raw = self.bits_of(b, inst, v.src[at]);
+        // DPP permutes source 0 across the lanes of the wave, so every lane's
+        // copy is the value the lane it reads from holds.
+        if at == 0
+            && let Ok(lane) = self.lane_index(b)
+        {
+            let index = match v.dpp {
+                Some(victory_shader::gfx10::Dpp::Row { ctrl, .. }) if super::dpp::known(ctrl) => {
+                    self.dpp_index(b, ctrl, lane)
+                }
+                Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => {
+                    Some(self.dpp8_index(b, sel, lane))
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                let group = b.constant_u32(super::dpp::SUBGROUP);
+                return b.group_shuffle(self.types.i32_, group, raw, index);
+            }
+        }
         let Some(sdwa) = v.sdwa else {
             return raw;
         };

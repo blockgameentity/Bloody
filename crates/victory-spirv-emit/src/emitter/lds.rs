@@ -200,6 +200,10 @@ impl<'a> Emitter<'a> {
             };
             at = b.iadd(self.types.i32_, value, at);
         }
-        Ok(b.uconvert(self.types.u32_, at))
+        // The address was computed as `i32` and the array indexes it as `u32`:
+        // the same 32 bits, so this is a bitcast, not `OpUConvert` (which
+        // `spirv-val` refuses when its operand is the same width: "Expected
+        // input to have different bit width from Result Type: UConvert").
+        Ok(b.bitcast(self.types.u32_, at))
     }
 }
