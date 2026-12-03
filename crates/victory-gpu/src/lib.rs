@@ -170,6 +170,8 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod remap;
+#[cfg(not(windows))]
+mod texcopy;
 pub mod present_timeline;
 pub mod timeline;
 #[cfg(windows)]

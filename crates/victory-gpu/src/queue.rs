@@ -906,13 +906,19 @@ fn submit_to_vulkan(lists: &[This]) {
         tracing::warn!(%e, "a slot wait outside the queue lock failed; the submission waits under it");
     }
     let mut queue = queue.lock();
+    // The queue value the card has completed, for what waits on it after the
+    // locks are let go (`crate::texcopy`).
+    let mut completed = None;
     match queue.execute_streams(&streams) {
         Ok(value) => {
             // What a remap retired is freed once the GPU is past it
             // (`crate::remap`).
             crate::remap::note_issued(value);
+            #[cfg(not(windows))]
+            crate::texcopy::issued(value, &streams);
             if let Ok(done) = queue.completed() {
                 crate::remap::release(done);
+                completed = Some(done);
             }
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1054,6 +1060,16 @@ fn submit_to_vulkan(lists: &[This]) {
             );
         }
     }
+    // Levels the card finished writing are read into their images with the
+    // queue and the submission lock let go: a walk of a texture's memory.
+    drop(queue);
+    drop(_submitting);
+    #[cfg(not(windows))]
+    if let Some(done) = completed {
+        crate::texcopy::completed(done);
+    }
+    #[cfg(windows)]
+    let _ = completed;
 }
 
 /// Submission tagged with the frame it belongs to `(count, lists, frame

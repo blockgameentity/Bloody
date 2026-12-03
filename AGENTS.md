@@ -301,3 +301,21 @@ any non-emergency push:
    ("solid magenta", "half the screen black").
 4. Commit the README with the measurement in the message.
 5. Push.
+
+## Texture copies from console memory (`VICTORY_COPY_MEMORY=1`, off by default)
+
+Measured at 9c3a8403 + this branch (`target/loop/tc-*`, saved-profile data copies, `--max-rss 16384`):
+the dropped copies are two classes. (a) whole mips of a UAV `R32G32B32A32_UINT`/`R16G16B16A16_UINT`
+texture (layout `0x102` = `256B_D`) into a BC7/BC1 texture (layout 0 = `4KB_S`): the swizzles
+**differ**, so a byte copy is wrong; ~156-320 per run, now recorded as a GPU snapshot into a staging
+buffer (`CopyMemory`) plus host retile after the queue completes (`texcopy.rs`, `list/copy_plan.rs`).
+(b) ~480 per run: 330x330 `R16G16B16A16_UINT` into a 5808x5808 BC1 atlas at an offset ("a rectangle inside a
+larger mip"): still left out (rect tiling needs a per-element `Layout::offset` walk; too slow in debug).
+Every snapshot read back **all zero** (0 of 128 mips non-zero): UAV *texture* views stamp address 0 in
+`list/roots.rs` and `image_store` is emitted as `image_sample`, so the compressor writes nothing yet; no
+destination image existed at completion either (`NoImage`). Texture-to-buffer read backs (`copy_readback.rs`,
+unit/device-tested only) never occurred in 52 s. **Why off:** at `--for 40`, 7 of 12 runs with it on ended on a
+pure black frame, 0 of 6 with it off (`VICTORY_COPY_MEMORY` unset); `VICTORY_DISPATCH_REOPEN=0` and
+`VICTORY_COPY_MEMORY_PART=gpu` runs were not black, `host`/`VICTORY_COPY_NO_TILE=1` were still black sometimes; cause
+not found (suspects: the host half on the submitting thread, imports of source memory). Watchdog crash
+(+0x23cf683) time with it on/off: 52.3/66.3 s vs 48.5/63.5 s, no difference outside noise.

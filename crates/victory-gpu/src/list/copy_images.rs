@@ -26,7 +26,7 @@ pub(super) fn texture_to_texture(
     (x, y, z): (u32, u32, u32),
     src: &CopyLocation,
     source_box: Option<&[u32; 6]>,
-) -> Result<(), &'static str> {
+) -> Result<&'static str, &'static str> {
     if z != 0 {
         return Err("a texture copy into a slice of a volume");
     }
@@ -42,7 +42,9 @@ pub(super) fn texture_to_texture(
         return Err("an empty or outside source box");
     }
     if !crate::target::has(src.resource) {
-        return Err("the source has no Vulkan image: its texels are in console memory");
+        // Its texels are in console memory (a compute pass wrote them by
+        // address): the card copies the bytes, when they are the same bytes.
+        return super::copy_memory::record(list, dst, (x, y, z), src, source_box).map(|()| "texture to texture (memory)");
     }
     if !crate::target::has(dst.resource) {
         // The destination is made now, as the GPU's: it is not filled from
@@ -80,5 +82,5 @@ pub(super) fn texture_to_texture(
             "a texture to texture copy is recorded"
         );
     }
-    Ok(())
+    Ok("texture to texture (image)")
 }

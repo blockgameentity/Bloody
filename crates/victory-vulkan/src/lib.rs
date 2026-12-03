@@ -22,6 +22,7 @@ pub mod buffer;
 pub mod cache;
 pub mod bisect;
 pub mod command;
+pub mod copy_memory;
 pub mod copy_region;
 pub mod descriptor;
 pub mod device;
@@ -62,6 +63,8 @@ pub mod translate;
 
 #[cfg(test)]
 mod command_tests;
+#[cfg(test)]
+mod copy_memory_tests;
 #[cfg(test)]
 mod dynamic_tests;
 #[cfg(test)]
