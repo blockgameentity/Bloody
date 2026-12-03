@@ -32,6 +32,9 @@ use victory_loader::linux::teb;
 
 use crate::{HleModule, hle_export};
 
+mod diag;
+use diag::{title_frame, watched};
+
 /// `WAIT_OBJECT_0`: the wait took its object.
 const WAIT_OBJECT_0: u32 = 0;
 /// `WAIT_TIMEOUT`: it ran out of time without one.
@@ -44,60 +47,6 @@ const INFINITE: u32 = u32::MAX;
 /// stall is noticed and reported, large enough not to spin.
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
-/// The innermost *title* frame on this thread's stack: which of the title's
-/// routines is waiting.
-///
-/// Neither unwinder can answer it. The guest walker reads the title's
-/// `.pdata` and stops at the first frame in our code; the host walker carries
-/// DWARF and stops at the title's. So the stack between here and the title's
-/// frame is scanned for a word that names the title's image -- the same shape
-/// as the `_exit` capture stub's scan, narrowed to words `locate` can name.
-#[inline(never)]
-/// `VICTORY_WATCH_HANDLE=<hex>[,<hex>...]`: a signal on one of these handles
-/// is logged with the thread and the title frame that sent it (who is meant
-/// to wake a thread that waits forever).
-fn watched(handle: usize, what: &str) {
-    static LIST: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| {
-        std::env::var("VICTORY_WATCH_HANDLE")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|p| usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    if list.contains(&handle) {
-        let thread = std::thread::current();
-        tracing::info!(
-            "{what}({handle:#x}) by {} in {}",
-            thread.name().unwrap_or("unnamed"),
-            title_frame()
-        );
-    }
-}
-
-fn title_frame() -> String {
-    let mut here = 0usize;
-    // SAFETY: reads this thread's own stack pointer; nothing is written.
-    unsafe { std::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, preserves_flags)) };
-    // SAFETY: the words above `here` are this thread's own stack, and the
-    // scan does not dereference what it finds -- `locate` only maps it.
-    let words = unsafe { std::slice::from_raw_parts(here as *const usize, 512) };
-    for word in words {
-        let found = victory_loader::linux::seh::locate(*word);
-        // A `.pdata` function, and not merely an address inside the image:
-        // the first version accepted any word the image owned and answered
-        // `+0x71bfd00` and `+0x9c3be30`, which `victory inspect` then said
-        // were `.data`, unbacked in the file -- pointers in a stack structure,
-        // not return addresses. `locate` prints the function only when the
-        // exception directory bounds the address, so that phrase is the test.
-        if found.starts_with("game_scarlett") && found.contains("(function ") {
-            return found;
-        }
-    }
-    "a title frame this scan could not name".to_owned()
-}
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_ALREADY_EXISTS`: what a named object creation reports.
@@ -137,6 +86,11 @@ struct State {
     /// `made_at` is a return address *into this module* -- `caller()` reads its
     /// own caller's slot -- so it names `victory+0x...` and never the title.
     made_in: String,
+    /// How many signals (`SetEvent`, `ReleaseSemaphore`) this object has had and
+    /// the thread of the last, for the blocked-wait line: a wait nobody ever
+    /// signalled and a wait whose signaller stopped are different bugs.
+    signals: u32,
+    last_by: String,
 }
 
 struct Waitable {
@@ -156,6 +110,8 @@ impl Waitable {
                 recursion: 0,
                 made_at: caller(),
                 made_in: String::new(),
+                signals: 0,
+                last_by: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -173,6 +129,8 @@ impl Waitable {
                 recursion: u32::from(owned),
                 made_at: caller(),
                 made_in: String::new(),
+                signals: 0,
+                last_by: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -189,6 +147,8 @@ impl Waitable {
                 recursion: 0,
                 made_at: caller(),
                 made_in: String::new(),
+                signals: 0,
+                last_by: String::new(),
             }),
             changed: Condvar::new(),
         }
@@ -229,6 +189,7 @@ impl Waitable {
                 state.owner, state.recursion
             ),
         };
+        let what = format!("{what}, signalled {}x (last by {})", state.signals, state.last_by);
         if state.made_at == 0 {
             what
         } else {
@@ -255,6 +216,14 @@ impl Waitable {
                 }
             }
         }
+    }
+}
+
+/// Counts a signal and remembers who sent it.
+fn note_signal(state: &mut State) {
+    state.signals = state.signals.saturating_add(1);
+    if state.signals <= 8 || state.signals.is_power_of_two() {
+        state.last_by = std::thread::current().name().unwrap_or("unnamed").to_owned();
     }
 }
 
@@ -354,8 +323,10 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
                 // to them.
                 let thread = std::thread::current();
                 let thread = thread.name().unwrap_or("unnamed");
-                eprintln!(
-                    "VIctory: {thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}, in {}",
+                // `tracing`, not `eprintln!`: the soak's `run-*.log` keeps the
+                // former and no wait line ever reached it.
+                tracing::info!(
+                    "{thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}, in {}",
                     Waitable::describe(&state),
                     began.elapsed(),
                     title_frame()
@@ -434,6 +405,7 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     {
         let mut state = object.state.lock();
         state.count = 1;
+        note_signal(&mut state);
         object.changed.notify_all();
     }
     1
@@ -552,6 +524,7 @@ pub extern "win64" fn ReleaseSemaphore(
             unsafe { previous.write_unaligned(state.count as i32) };
         }
         state.count = had;
+        note_signal(&mut state);
         object.changed.notify_all();
         return 1;
     }

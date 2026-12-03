@@ -864,7 +864,10 @@ extern "win64" fn submit(
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
     match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+        REGISTER_MESSAGES => {
+            state.mask |= word(0).unwrap_or(0);
+            tracing::info!(mask = state.mask, capacity = state.capacity, "coprocessor messages registered");
+        }
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
@@ -893,6 +896,11 @@ extern "win64" fn submit(
 }
 
 extern "win64" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+    static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if polls < 3 || polls.is_power_of_two() {
+        tracing::info!(polls, queued = state(this).messages.len(), "the title polls the coprocessor's messages");
+    }
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };
@@ -904,6 +912,11 @@ extern "win64" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
 }
 
 extern "win64" fn message_count(this: *mut Acp) -> u32 {
+    static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if polls < 3 || polls.is_power_of_two() {
+        tracing::info!(polls, "the title asks how many coprocessor messages are queued");
+    }
     state(this).messages.len() as u32
 }
 

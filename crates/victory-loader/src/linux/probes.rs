@@ -55,6 +55,9 @@ impl PendingSlot {
     }
 }
 
+/// The main image, for the stack scan a hit appends.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PROBE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROBES: [ProbeSlot; MAX_PROBES] = [const { ProbeSlot::empty() }; MAX_PROBES];
 static PENDING: [PendingSlot; MAX_PENDING] = [const { PendingSlot::empty() }; MAX_PENDING];
@@ -90,6 +93,8 @@ pub fn install(base: usize, image_size: usize) {
     let Ok(spec) = std::env::var("VICTORY_BREAK_RVA") else {
         return;
     };
+    IMAGE_BASE.store(base, Ordering::Relaxed);
+    IMAGE_SIZE.store(image_size, Ordering::Relaxed);
     ensure_hits_file();
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
     let mut installed = PROBE_COUNT.load(Ordering::Relaxed);
@@ -290,6 +295,25 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
         if (0x10000..0x0000_8000_0000_0000).contains(&addr) {
             if let (Some(w0), Some(w1)) = (asm::read64(addr), asm::read64(addr.wrapping_add(8))) {
                 let _ = write!(line, " *({addr:#x})={w0:#018x},{w1:#018x}");
+            }
+        }
+    }
+    // Image addresses on the stack, nearest first: the callers (unverified, a
+    // stale word reads like a return address), so a hit says who was running.
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let text = base + 0x1000..base + IMAGE_SIZE.load(Ordering::Relaxed);
+    let rsp = g[libc::REG_RSP as usize] as u64;
+    let _ = write!(line, " stack:");
+    let mut found = 0;
+    for k in 0..64u64 {
+        let Some(v) = asm::read64(rsp.wrapping_add(k * 8)) else {
+            break;
+        };
+        if text.contains(&(v as usize)) {
+            let _ = write!(line, " +{:#x}", v as usize - base);
+            found += 1;
+            if found == 8 {
+                break;
             }
         }
     }
