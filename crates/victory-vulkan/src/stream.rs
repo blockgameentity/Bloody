@@ -317,6 +317,10 @@ pub enum Command {
         /// The extent copied.
         extent: vk::Extent2D,
     },
+    /// One rectangle of one subresource into another, in whatever layouts
+    /// they are in; the replay closes an open pass around it
+    /// ([`crate::copy_region`]).
+    CopyImageRegion(crate::copy_region::ImageRegion),
     /// Clears an image to one colour.
     ClearColorImage {
         /// The image.
@@ -715,6 +719,34 @@ impl Stream {
                 }
                 continue;
             }
+            // A dispatch or an image copy cannot be inside a rendering pass: the
+            // pass is closed (attachments to GENERAL), the command runs, and the pass is
+            // opened again over the same targets, loading them, with the
+            // graphics bind and sets a closed pass loses.
+            if matches!(
+                command,
+                Command::Dispatch { .. } | Command::DispatchIndirect { .. } | Command::CopyImageRegion(_)
+            )
+                && commands.pass_is_open()
+                && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
+                && let Some(begin) = last_begin
+            {
+                commands.end_rendering();
+                open.close(commands);
+                command.record(commands)?;
+                begin.record(commands)?;
+                if let Command::BeginTarget { color, depth, extent, .. } = begin {
+                    open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
+                    open.depth = depth.map(|(i, _, f)| (i, f));
+                    open.extent = *extent;
+                }
+                commands.set_stencil_reference(stencil_reference);
+                for again in [last_bind, last_sets].into_iter().flatten() {
+                    again.record(commands)?;
+                }
+                commands.bind_graphics(last_bind.is_some());
+                continue;
+            }
             if let Command::BeginTarget { color, depth, extent, .. } = command {
                 open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
                 open.depth = depth.map(|(i, _, f)| (i, f));
@@ -1084,6 +1116,7 @@ impl Command {
                 commands.copy_buffer_to_image(*src, *src_offset, *image, *extent, &[region]);
             }
             Command::CopyImage { from, to, extent } => commands.copy_image(*from, *to, *extent),
+            Command::CopyImageRegion(region) => crate::copy_region::record(commands, region),
             Command::ClearColorImage {
                 image,
                 layout,
@@ -1134,6 +1167,7 @@ impl Command {
                 | Command::CopyBuffer { .. }
                 | Command::CopyBufferToImage { .. }
                 | Command::CopyImage { .. }
+                | Command::CopyImageRegion(_)
                 | Command::ClearColorImage { .. }
         )
     }
@@ -1171,6 +1205,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::CopyBuffer { .. } => "copy_buffer",
         Command::CopyBufferToImage { .. } => "copy_buffer_to_image",
         Command::CopyImage { .. } => "copy_image",
+        Command::CopyImageRegion(_) => "copy_image_region",
         Command::ClearColorImage { .. } => "clear_color_image",
         Command::BeginConditional { .. } => "begin_conditional",
         Command::EndConditional => "end_conditional",
@@ -1272,6 +1307,25 @@ mod tests {
         // Clearing then recording again is a list's reset, not a new list.
         stream.push(Command::EndRendering);
         assert_eq!(stream.len(), 1);
+    }
+
+    #[test]
+    fn an_image_region_copy_is_gpu_work_named_as_such() {
+        use ash::vk::Handle;
+        let mut stream = Stream::new();
+        stream.push(Command::CopyImageRegion(crate::copy_region::ImageRegion {
+            from: vk::Image::from_raw(1),
+            to: vk::Image::from_raw(2),
+            from_format: vk::Format::R8G8B8A8_UNORM,
+            to_format: vk::Format::R8G8B8A8_UNORM,
+            from_sub: (0, 0),
+            to_sub: (1, 0),
+            from_offset: (0, 0),
+            to_offset: (0, 0),
+            extent: (4, 4),
+        }));
+        assert!(stream.commands()[0].is_work());
+        assert_eq!(stream.counts().get("copy_image_region"), Some(&1));
     }
 
     #[test]

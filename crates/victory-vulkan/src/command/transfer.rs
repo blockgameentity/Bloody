@@ -180,6 +180,23 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// `vkCmdCopyImage` of explicit regions, both images in `GENERAL`.
+    pub fn copy_image_regions(&self, from: vk::Image, to: vk::Image, regions: &[vk::ImageCopy]) {
+        // SAFETY: recording is open outside a pass, both images were made by
+        // this device and are in `GENERAL` (the caller's barrier), and the
+        // regions borrow for the call.
+        unsafe {
+            self.device().cmd_copy_image(
+                self.raw(),
+                from,
+                vk::ImageLayout::GENERAL,
+                to,
+                vk::ImageLayout::GENERAL,
+                regions,
+            )
+        };
+    }
+
     /// Clears `image` to one colour, over its whole single-mip level.
     ///
     /// `layout` must be `TRANSFER_DST_OPTIMAL` or `GENERAL`; a clear is a

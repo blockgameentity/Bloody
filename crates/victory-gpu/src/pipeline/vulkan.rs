@@ -588,6 +588,27 @@ fn key_with_vertex(
     h.digest128()
 }
 
+/// What became of the host pipeline for `shaders` in a pass with `formats`
+/// under the state `draw`, for [`super::unbound`]: asked for and still being
+/// made by a worker, refused by the translation or the driver, or never asked
+/// for under these formats.
+pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str {
+    let Some(formats) = &draw.formats else {
+        return "no pass formats yet";
+    };
+    let depth = formats.1.filter(|_| super::dynamic::uses_depth(draw));
+    let key = key_with_vertex(shaders, &formats.0, depth, draw.topology_class(), draw);
+    let Some(slot) = MADE.get().and_then(|m| m.lock().get(&key).cloned()) else {
+        return "never asked for under this pass's formats";
+    };
+    match slot.cell.get() {
+        None if slot.started.load(Ordering::Acquire) => "still being made on a worker (async compiling)",
+        None => "asked for, compile not started",
+        Some(_) if slot.current().is_none() => "refused: translation or pipeline creation failed",
+        Some(_) => "made now (the bind that dropped it was earlier)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

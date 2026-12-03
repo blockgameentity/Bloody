@@ -15,7 +15,8 @@
 //! only order a title can rely on for an upload buffer it fills itself.
 //!
 //! Only a buffer (placed footprint) to subresource 0 is done here; a texture
-//! to texture copy and a read back are counted and left out, as before.
+//! to texture copy is a stream command (`copy_images`); a read back is
+//! counted and left out.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,14 +41,19 @@ pub(super) fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    let _ = this;
     // SAFETY: the title passes both locations (null is tolerated), and a box
     // when it copies part of the source.
     let (dst, src, source_box) = unsafe { (dst.as_ref(), src.as_ref(), source_box.as_ref()) };
     let (Some(dst), Some(src)) = (dst, src) else {
         return;
     };
-    if let Err(why) = buffer_to_texture(dst, (x, y, z), src, source_box) {
+    let done = match (dst.kind, src.kind) {
+        (SUBRESOURCE, SUBRESOURCE) => super::copy_images::texture_to_texture(this, dst, (x, y, z), src, source_box),
+        (SUBRESOURCE, FOOTPRINT) => buffer_to_texture(dst, (x, y, z), src, source_box),
+        (FOOTPRINT, _) => Err("a read back (texture to buffer)"),
+        _ => Err("an unknown copy location type"),
+    };
+    if let Err(why) = done {
         let n = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
             tracing::warn!(
@@ -55,6 +61,10 @@ pub(super) fn copy_texture_region(
                 why,
                 destination_kind = dst.kind,
                 source_kind = src.kind,
+                destination = crate::resource::summary(dst.resource),
+                source = crate::resource::summary(src.resource),
+                destination_image = crate::target::has(dst.resource),
+                source_image = crate::target::has(src.resource),
                 "a texture copy left out"
             );
         }
