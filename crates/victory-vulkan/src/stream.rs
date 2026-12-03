@@ -941,7 +941,7 @@ impl Command {
                     use std::sync::atomic::{AtomicU64, Ordering};
                     static SAID: AtomicU64 = AtomicU64::new(0);
                     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 8 || n.is_multiple_of(256) {
+                    if n <= 8 || n.is_power_of_two() {
                         tracing::info!(
                             set,
                             binding,

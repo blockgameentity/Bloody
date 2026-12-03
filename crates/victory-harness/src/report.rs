@@ -29,12 +29,22 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub fn from_output(tail: &VecDeque<String>, trace_file: Option<&Path>, ran: Duration, crashed: bool) -> Self {
+    pub fn from_output(
+        tail: &VecDeque<String>,
+        log: Option<&Path>,
+        trace_file: Option<&Path>,
+        ran: Duration,
+        crashed: bool,
+    ) -> Self {
         let mut imports_bound = 0u64;
+        let mut logged_imports = 0u64;
         let mut tls_callbacks = 0u64;
         for raw in tail {
             let line = strip_ansi(raw);
             let trimmed = line.trim();
+            if let Some(n) = crate::report_extra::imports_on_line(trimmed) {
+                logged_imports += n;
+            }
             if let Some(rest) = trimmed.strip_prefix("bound ") {
                 if let Some((_, counts)) = rest.split_once(':') {
                     for part in counts.split(',') {
@@ -51,6 +61,17 @@ impl Progress {
             if trimmed.contains("tls callback") && trimmed.contains("returned") {
                 tls_callbacks += 1;
             }
+        }
+        // The `bound <image>: N hle, N host, N title` lines (stdout) are the
+        // whole count; once a noisy run pushed them out of the 2,000-line
+        // tail the report said 0. Then the loader's `imports bound hle= host=`
+        // lines stand in, from the whole log (title-to-title imports are
+        // not in those).
+        if imports_bound == 0 {
+            imports_bound = match log {
+                Some(path) => crate::report_extra::imports_in_log(path),
+                None => logged_imports,
+            };
         }
         let hle_calls = trace_file
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -179,6 +200,12 @@ impl Report {
         })
     }
 
+    /// [`kernel_xid`] over this run: its length plus a margin, read when the
+    /// report is written, right after the run.
+    pub fn kernel_xid(&self) -> Option<String> {
+        kernel_xid(self.ran + Duration::from_secs(5))
+    }
+
     pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
         let mut lines = vec![
             crate::env_banner::line(&self.overrides),
@@ -187,7 +214,7 @@ impl Report {
                 self.revision.commit.as_deref().unwrap_or("unknown"),
                 if self.revision.dirty { " (dirty)" } else { "" },
             ),
-            format!("kernel Xid    {}", kernel_xid().as_deref().unwrap_or("none")),
+            format!("kernel Xid    {}", self.kernel_xid().as_deref().unwrap_or("none during the run")),
             format!("ran           {:.3}s", self.ran.as_secs_f64()),
             match (self.status, self.signal) {
                 (Some(status), _) => format!("exit          {status}"),
@@ -345,10 +372,25 @@ impl Report {
 
     pub fn lines(&self) -> Vec<String> {
         let mut lines = self.header_lines(false);
+        // Collapsed by shape (numbers dropped), the last 40 distinct ones: a
+        // probe that logs at 800 frames a second was the whole of this
+        // section (5,552 of 6,471 lines one of two shapes), and the line that
+        // said what the run was doing was not in it. The whole log is beside
+        // the report (`run-*.log`).
         if !self.tail.is_empty() {
-            lines.push("last output:".to_owned());
-            for line in &self.tail {
-                lines.push(format!("  {}", strip_ansi(line)));
+            let clean: Vec<String> = self
+                .tail
+                .iter()
+                .map(|l| strip_ansi(l))
+                .filter(|l| !crate::report_extra::is_startup_noise(l))
+                .collect();
+            let (kept, collapsed) = crate::report_extra::dedup_tail(&clean, 40);
+            lines.push(format!(
+                "last output ({} distinct, {collapsed} repeats and earlier lines collapsed; whole log in run-*.log):",
+                kept.len()
+            ));
+            for line in kept {
+                lines.push(format!("  {line}"));
             }
         }
         lines
@@ -404,7 +446,7 @@ impl Report {
                 .unwrap_or_else(|| "null".to_owned()),
             self.revision.commit.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
             self.revision.dirty,
-            kernel_xid().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+            self.kernel_xid().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
             self.stuck_submission().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
             gpu_json,
             json_list(&lines),
@@ -785,10 +827,14 @@ pub fn write_report(
     Ok(())
 }
 
-/// The most recent NVIDIA Xid line, when this user may read the kernel log.
-pub fn kernel_xid() -> Option<String> {
+/// The most recent NVIDIA Xid line of the last `within` (the run's own
+/// time), when this user may read the kernel log. Without the window, every
+/// report quoted the last Xid the machine ever had: an Xid 109 from 01:36,
+/// another process, headed each run of the next hour.
+pub fn kernel_xid(within: Duration) -> Option<String> {
+    let since = format!("-{}s", within.as_secs().max(1));
     let output = std::process::Command::new("journalctl")
-        .args(["-k", "-n", "20", "--no-pager"])
+        .args(["-k", "--since", &since, "--no-pager", "-q"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -868,7 +914,7 @@ mod tests {
         let mut tail = VecDeque::new();
         tail.push_back("bound          game.exe: 378 hle, 0 host, 12 title, 0 missing".into());
         tail.push_back("tls callback 0 returned".into());
-        let p = Progress::from_output(&tail, None, Duration::from_millis(180), true);
+        let p = Progress::from_output(&tail, None, None, Duration::from_millis(180), true);
         assert_eq!(p.imports_bound, 390);
         assert_eq!(p.tls_callbacks, 1);
         assert_eq!(p.time_to_fault_ms, Some(180));

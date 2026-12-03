@@ -599,7 +599,7 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_multiple_of(256) {
+        if n <= 8 || n.is_power_of_two() {
             tracing::info!(
                 serial = PUBLISH_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
                 offset = off,

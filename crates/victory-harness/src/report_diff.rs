@@ -109,7 +109,7 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         Moved {
             what: "kernel Xid",
             before: field(&text, "kernel_xid").unwrap_or_else(|| "none".to_owned()),
-            after: crate::report::kernel_xid().unwrap_or_else(|| "none".to_owned()),
+            after: report.kernel_xid().unwrap_or_else(|| "none".to_owned()),
         },
         Moved {
             what: "picture non-bg",

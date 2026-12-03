@@ -470,3 +470,55 @@ mod tests {
         assert!(kept[2].contains("(x50)"));
     }
 }
+
+/// HLE and host imports one `imports bound hle=N host=N missing=N` line of
+/// the loader names.
+pub(crate) fn imports_on_line(line: &str) -> Option<u64> {
+    let at = line.find("imports bound ")?;
+    let mut total = 0;
+    for token in line[at + 14..].split_whitespace() {
+        if let Some(n) = token.strip_prefix("hle=").or_else(|| token.strip_prefix("host=")) {
+            total += n.parse::<u64>().unwrap_or(0);
+        }
+    }
+    Some(total)
+}
+
+/// The imports every image of the run bound, from its whole log; the lines
+/// are in its first seconds, so reading stops 20,000 lines past the last one.
+pub(crate) fn imports_in_log(path: &Path) -> u64 {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let (mut total, mut since) = (0u64, 0usize);
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        if let Some(n) = imports_on_line(&line) {
+            total += n;
+            since = 0;
+        } else {
+            since += 1;
+            if total > 0 && since > 20_000 {
+                break;
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod import_tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+    use crate::report::Progress;
+    use super::*;
+
+    #[test]
+    fn counts_the_loaders_lines() {
+        let line = "2026-12-03T01:07:31Z  INFO victory_loader::linux::image: imports bound hle=41 host=2 missing=0";
+        assert_eq!(imports_on_line(line), Some(43));
+        let mut tail = VecDeque::new();
+        tail.push_back(line.to_owned());
+        assert_eq!(Progress::from_output(&tail, None, None, Duration::ZERO, false).imports_bound, 43);
+    }
+}

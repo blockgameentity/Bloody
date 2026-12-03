@@ -394,7 +394,13 @@ pub fn soak_with_env(
         .collect();
 
     let trace_opt = trace_file.exists().then_some(trace_file);
-    let progress = Progress::from_output(&tail, trace_opt.as_deref(), ran, crashed);
+    let progress = Progress::from_output(
+        &tail,
+        Some(std::path::Path::new(&log_file)),
+        trace_opt.as_deref(),
+        ran,
+        crashed,
+    );
     let gpu = GpuSummary::from_output(&tail);
     // A lost device and a blank picture are the two facts a run's frames and
     // exit code cannot state, and both are read from what the run left behind.
