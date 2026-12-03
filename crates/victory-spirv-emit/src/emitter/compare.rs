@@ -69,8 +69,8 @@ impl<'a> Emitter<'a> {
         if name.ends_with("_u64") {
             return self.compare_u64(b, inst, &v, name);
         }
-        let a = self.bits_of(b, inst, v.src[0]);
-        let c = self.bits_of(b, inst, v.src[1]);
+        let a = self.src_bits(b, inst, v, 0);
+        let c = self.src_bits(b, inst, v, 1);
         let condition = match name {
             "v_cmp_eq_i32" | "v_cmp_eq_u32" => b.iequal(bool_, a, c),
             "v_cmp_ne_i32" | "v_cmp_ne_u32" => b.inotequal(bool_, a, c),
@@ -110,8 +110,8 @@ impl<'a> Emitter<'a> {
         if name.contains("_t_u64") || name.contains("_tru_u64") {
             return Ok(b.constant_bool(true));
         }
-        let low_a = self.bits_of(b, inst, v.src[0]);
-        let low_c = self.bits_of(b, inst, v.src[1]);
+        let low_a = self.src_bits(b, inst, v, 0);
+        let low_c = self.src_bits(b, inst, v, 1);
         let high_a = self.high_dword(b, inst, v.src[0]);
         let high_c = self.high_dword(b, inst, v.src[1]);
         let low_a = b.bitcast(u32_, low_a);

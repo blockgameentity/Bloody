@@ -27,42 +27,17 @@ impl<'a> Emitter<'a> {
         let Fields::Valu(v) = inst.fields.clone() else {
             return Err(unsupported(inst));
         };
-        if v.dpp.is_some() || v.sdwa.is_some() {
-            // A sub-dword addressing mode that names the whole dword for the
-            // destination and for every source is the instruction itself: the
-            // compiler emits it whenever it has the encoding to hand, so
-            // `v_and_b32` with `dst_sel=6, src_sel=6/6` is a plain and. Any
-            // other selection really does move bytes, and a wrong selection is
-            // a wrong picture with no error anywhere, so those are refused.
-            if let Some(sdwa) = v.sdwa
-                && sdwa.dst_sel == 6
-                && sdwa.sext == 0
-                && sdwa.src_sel.iter().all(|sel| *sel >= 6)
-            {
-                // Nothing to do: fall through to the instruction's own arm.
-            } else {
-                // Named, not lumped: which instruction wants the permutation
-                // decides whether one implementation covers it or twenty do.
-                // The selectors go in the name: which sub-dword selection a
-                // title actually uses is the whole question, and one line per
-                // distinct answer is a work list while "a SDWA operand" is not.
-                let what = match v.sdwa {
-                    Some(sdwa) => format!(
-                        "{} with SDWA dst={} src={}/{} unused={} sext={:#x}",
-                        inst.name(),
-                        sdwa.dst_sel,
-                        sdwa.src_sel[0],
-                        sdwa.src_sel[1],
-                        sdwa.dst_unused,
-                        sdwa.sext
-                    ),
-                    None => format!("{} with a DPP operand", inst.name()),
-                };
-                return Err(Error::Unsupported {
-                    offset: inst.machine.offset,
-                    what: super::body::static_name(&what),
-                });
-            }
+        // A DPP operand is a cross-lane permutation, which nothing here does
+        // yet. An SDWA one is a bit move within the dword, and `sdwa.rs` does
+        // both halves of it — unless the same operand is named twice with two
+        // different selections, which a single read of "the operand's bits"
+        // cannot express.
+        if v.dpp.is_some() || super::sdwa::conflicting(&v) || v.sdwa.is_some_and(|s| s.dst_sel == 7) {
+            let what = format!("{} with a DPP operand", inst.name());
+            return Err(Error::Unsupported {
+                offset: inst.machine.offset,
+                what: super::body::static_name(&what),
+            });
         }
         let dst = match v.dst {
             // GFX10 `v_cmpx_*` writes EXEC and nothing else, whatever its
@@ -80,7 +55,7 @@ impl<'a> Emitter<'a> {
         let one = b.constant_i32(1);
 
         let result: Id = match name {
-            "v_mov_b32" => self.bits_of(b, inst, v.src[0]),
+            "v_mov_b32" => self.src_bits(b, inst, &v, 0),
             "v_add_u32" | "v_add_i32" => {
                 let a = self.signed_of(b, inst, v.src[0], &v, 0);
                 let c = self.signed_of(b, inst, v.src[1], &v, 1);
@@ -100,50 +75,55 @@ impl<'a> Emitter<'a> {
             // all -- `v_mul_lo_u32 has no SPIR-V form` refused the first two
             // pipelines a bound list asked for.
             "v_mul_lo_u32" | "v_mul_lo_i32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.imul(i32_, a, c)
             }
             // The high half of the unsigned product: `OpUMulExtended` gives
             // both halves as a struct, and the second member is the one this
             // keeps.
             "v_mul_hi_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 self.mul_hi_u32(b, a, c)
             }
             "v_and_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_and(i32_, a, c)
             }
             "v_or_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_or(i32_, a, c)
             }
             "v_xor_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 b.bitwise_xor(i32_, a, c)
             }
             "v_not_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
+                let a = self.src_bits(b, inst, &v, 0);
                 b.bitwise_not(i32_, a)
             }
+            // `v_bcnt_u32_b32`: the number of set bits, `OpBitCount`.
+            "v_bcnt_u32_b32" => {
+                let a = self.src_bits(b, inst, &v, 0);
+                b.bit_count(i32_, a)
+            }
             "v_lshlrev_b32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_left(i32_, value, shift)
             }
             "v_lshrrev_b32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_logical(i32_, value, shift)
             }
             "v_ashrrev_i32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_arithmetic(i32_, value, shift)
             }
             "v_add_f32" => {
@@ -266,8 +246,8 @@ impl<'a> Emitter<'a> {
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same
             // `OpIAdd`, since the console's carry flag has no reader here.
             "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 match name {
                     "v_add_nc_u32" => b.iadd(i32_, a, c),
                     "v_sub_nc_u32" => b.isub(i32_, a, c),
@@ -278,13 +258,13 @@ impl<'a> Emitter<'a> {
             // lane's. A per-lane write is what the state machine's register
             // file already is, so with no cross-lane exchange this stores the
             // source in every lane's copy of the destination.
-            "v_writelane_b32" => self.bits_of(b, inst, v.src[0]),
+            "v_writelane_b32" => self.src_bits(b, inst, &v, 0),
             // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from
             // `b` or `c` -- `copysign(1.0, x)` is `v_bfi_b32 0x7fffffff, 1.0, x`.
             "v_bfi_b32" => {
-                let mask = self.bits_of(b, inst, v.src[0]);
-                let from = self.bits_of(b, inst, v.src[1]);
-                let rest = self.bits_of(b, inst, v.src[2]);
+                let mask = self.src_bits(b, inst, &v, 0);
+                let from = self.src_bits(b, inst, &v, 1);
+                let rest = self.src_bits(b, inst, &v, 2);
                 let kept = b.bitwise_and(i32_, mask, from);
                 let inverse = b.bitwise_not(i32_, mask);
                 let other = b.bitwise_and(i32_, inverse, rest);
@@ -313,28 +293,28 @@ impl<'a> Emitter<'a> {
             // The three-input forms: `a | b | c`, and `a + b + c`. Both are
             // two of the instruction the name says.
             "v_or3_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
-                let d = self.bits_of(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
                 let first = b.bitwise_or(i32_, a, c);
                 b.bitwise_or(i32_, first, d)
             }
             // `v_bfrev_b32`: the dword reversed, bit 0 to bit 31.
             "v_bfrev_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
+                let a = self.src_bits(b, inst, &v, 0);
                 b.bit_reverse(i32_, a)
             }
             // `v_ffbl_b32`: the index of the least significant set bit, or -1
             // when there is none, which is exactly `FindILsb`.
             "v_ffbl_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
+                let a = self.src_bits(b, inst, &v, 0);
                 self.glsl(b, i32_, Glsl::FindILsb, &[a])
             }
             // `v_add_lshl_u32`: `(a + b) << c`, an address in one instruction.
             "v_add_lshl_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
-                let shift = self.bits_of(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let shift = self.src_bits(b, inst, &v, 2);
                 let sum = b.iadd(i32_, a, c);
                 b.shift_left(i32_, sum, shift)
             }
@@ -343,10 +323,10 @@ impl<'a> Emitter<'a> {
             // reads as 1 or 0; the carry out is a wrap, which is one compare
             // per add.
             "v_add_co_ci_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
                 // The carry in is the third source's low bit, read as data.
-                let carry_bits = self.bits_of(b, inst, v.src[2]);
+                let carry_bits = self.src_bits(b, inst, &v, 2);
                 let carry = b.bitwise_and(i32_, carry_bits, one);
                 let partial = b.iadd(i32_, a, c);
                 let sum = b.iadd(i32_, partial, carry);
@@ -357,9 +337,9 @@ impl<'a> Emitter<'a> {
                 sum
             }
             "v_add3_u32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
-                let d = self.bits_of(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
                 let first = b.iadd(i32_, a, c);
                 b.iadd(i32_, first, d)
             }
@@ -379,18 +359,18 @@ impl<'a> Emitter<'a> {
             }
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {
-                let a = self.bits_of(b, inst, v.src[0]);
-                let c = self.bits_of(b, inst, v.src[1]);
-                let d = self.bits_of(b, inst, v.src[2]);
+                let a = self.src_bits(b, inst, &v, 0);
+                let c = self.src_bits(b, inst, &v, 1);
+                let d = self.src_bits(b, inst, &v, 2);
                 let and = b.bitwise_and(i32_, a, c);
                 b.bitwise_or(i32_, and, d)
             }
             // `b << (a + c)`, one instruction on the console: an add then a
             // shift, which is what the hardware's shifter does.
             "v_lshl_add_u32" => {
-                let shift = self.bits_of(b, inst, v.src[0]);
-                let value = self.bits_of(b, inst, v.src[1]);
-                let extra = self.bits_of(b, inst, v.src[2]);
+                let shift = self.src_bits(b, inst, &v, 0);
+                let value = self.src_bits(b, inst, &v, 1);
+                let extra = self.src_bits(b, inst, &v, 2);
                 let sum = b.iadd(i32_, value, extra);
                 b.shift_left(i32_, sum, shift)
             }
@@ -442,6 +422,15 @@ impl<'a> Emitter<'a> {
         // does not match object's type").
         let result = if Self::produces_float(name) {
             b.bitcast(i32_, result)
+        } else {
+            result
+        };
+        // An SDWA destination selects which bytes of the dword receive the
+        // result and what the rest hold, so the dword is assembled before the
+        // store rather than after it.
+        let result = if v.sdwa.is_some() {
+            let previous = inst.read(dst).and_then(|value| self.load_i32(b, value));
+            self.sdwa_destination(b, &v, previous, result)
         } else {
             result
         };

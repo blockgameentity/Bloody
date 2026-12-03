@@ -93,7 +93,7 @@ impl<'a> Emitter<'a> {
         v: &Valu,
         at: usize,
     ) -> Id {
-        let bits = self.bits_of(b, inst, operand);
+        let bits = self.src_bits(b, inst, v, at);
         if v.neg >> at & 1 == 0 {
             return bits;
         }
@@ -101,6 +101,23 @@ impl<'a> Emitter<'a> {
         // for two's complement.
         let zero = b.constant_i32(0);
         b.isub(self.types.i32_, zero, bits)
+    }
+
+    /// The dword source `at` contributes, with its SDWA selection applied.
+    ///
+    /// SDWA narrows each source separately, so the selection only means
+    /// anything for the source's own index — which is why this takes one and
+    /// [`Self::bits_of`] does not.
+    pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
+        let raw = self.bits_of(b, inst, v.src[at]);
+        let Some(sdwa) = v.sdwa else {
+            return raw;
+        };
+        if at > 1 || sdwa.src_sel[at] >= 6 {
+            return raw;
+        }
+        let sext = sdwa.sext >> at & 1 != 0;
+        self.sdwa_source(b, raw, sdwa.src_sel[at], sext)
     }
 
     /// An operand's `i32` bits, with the operand's absolute value if the
@@ -133,7 +150,14 @@ impl<'a> Emitter<'a> {
         at: usize,
     ) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
-        let bits = self.bits_of(b, inst, operand);
+        let bits = match v {
+            // A VALU operand carries an SDWA selection, which narrows the
+            // source before the float modifiers apply.
+            Some(v) => self.src_bits(b, inst, v, at),
+            None => self.bits_of(b, inst, operand),
+        };
+        // `src_bits` reads `v.src[at]`, which is this operand for every
+        // caller that passes a `Valu`.
         let mut out = b.bitcast(f32_, bits);
         // An image instruction has no VALU modifiers, so a caller with none
         // passes `None` and every modifier is zero.

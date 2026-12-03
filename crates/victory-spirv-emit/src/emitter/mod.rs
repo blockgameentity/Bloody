@@ -39,6 +39,7 @@ mod memory;
 mod memory_guard;
 mod registers;
 mod scalar;
+mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod typed;

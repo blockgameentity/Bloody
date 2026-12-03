@@ -212,7 +212,7 @@ impl Emitter<'_> {
     }
 
     /// `value`'s `bits`-wide field as a signed dword.
-    fn sign_extend(&mut self, b: &mut Builder, value: Id, bits: u32) -> Id {
+    pub(crate) fn sign_extend(&mut self, b: &mut Builder, value: Id, bits: u32) -> Id {
         let i32_ = self.types.i32_;
         let shift = b.constant_u32(32 - bits);
         let left = b.shift_left(i32_, value, shift);
