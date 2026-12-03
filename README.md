@@ -12,7 +12,7 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `3c55039`.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `a6da596`.
 
 Command — a plain run, nothing set. On Linux `VICTORY_PAD` defaults to A every 1.2 s from 2.8 s to 14.8 s (`DEFAULT_PAD` in `crates/victory-hle/src/modules/gameinput.rs`), which walks the first-run flow headlessly; `VICTORY_PAD=off` leaves the title at its prompt, and any other value is a script of its own (`4.5:A,6:B,7-8:DOWN`):
 
@@ -30,40 +30,45 @@ scripts/shell ./target/debug/victory-soak \
 | How far the title gets | Through the first-run flow to the **LEGAL NOTICES** screen (prompt → SUBTITLES → BRIGHTNESS → FINISH SETUP? → legal), where it stays: it never asks to start the game (see What is next) |
 | Load time | Not re-measured this round; 2.39 s p50 boot to prompt at `be9c7f6` |
 | Frame graph (`--frame-dump`) | **5 render passes, 39 draws, 1 compute dispatch** in the presented frame |
-| Frames presented | **16,121 in 20 s** (uncapped; `--min-frames 5: PASSED`) |
-| Memory & stability | **3,986 MiB peak RSS**, **335 MiB peak VRAM** (this process, peak at 10.2 s), 0 crashes, 0 lost devices |
+| Frames presented | **11,601 in 20 s** (uncapped; `--min-frames 5: PASSED`). Down from 16,121: the drop came with drawing the title's own blend for stream pipelines (`d100681`); not yet profiled |
+| Determinism | `--repeat 6`: **6 of 6 final frames pixel-identical** (one SHA-256), 0 flat or black (was: body missing in 1 of 6, black frames in up to 4 of 6) |
+| Memory & stability | **3,965 MiB peak RSS**, **335 MiB peak VRAM** (this process, peak at 10.2 s), 0 crashes, 0 lost devices |
 | Validation | **0 VUIDs** (`--fail-on-vuid: PASSED`) |
-| Picture | **LEGAL NOTICES** drawn whole: menu (Copyright / Photosensitivity Health Warning / Next), COPYRIGHT panel with its © text block, the purple building illustration, `BACK (B)`. The copyright body is missing most lower-case letters. |
+| Picture | **LEGAL NOTICES drawn complete**: magenta-to-plum background, building illustration, menu (Copyright / Photosensitivity Health Warning / Next), COPYRIGHT panel with its full © text, `BACK (B)`; opaque everywhere (alpha 255) |
 
 ### The status picture
 
-![LEGAL NOTICES: menu text and the COPYRIGHT header draw in full; the copyright body below it is missing most lower-case letters](docs/status/legal-screen.png)
+![LEGAL NOTICES drawn complete: gradient background, building, menu and the full copyright text; the title stops here](docs/status/legal-screen.png)
 
-*The last frame of `target/loop/readme` (the 4K frame scaled to 1920x1080, alpha ignored as a display does). **What blocks here: the copyright body's lower-case letters.** "© 1997-2026 Rockstar Games..." reads "© 1997  2026 R  k t  G ...": `e`, `o`, `r`, `n`, `s`, `a`, `c`, `u`, `v` are not drawn while `T`, `h`, `i`, `t`, `d`, `g`, `k`, `p`, `y`, `l`, `f` are. The menu text on the left, from the same glyph cache, now draws in full. **The title never leaves this screen** either: only B (back) changes it.*
+*The last frame of `target/loop/readme` (the 4K frame scaled to 1920x1080, alpha ignored as a display does). The screen itself is now right; **what blocks is that the title never leaves it**: no A press or time moves it on, only B (back to FINISH SETUP?).*
 
 ```text
 overrides     none (plain run)
-revision      3c550398b692c0a3968f0c9e08a3a1249aefc11b
-ran           20.183s
-rss           8 MiB at start, 3986 MiB at end, 3986 MiB peak
+revision      a6da596f541c44623a501261288424a3a42d2613
+ran           20.138s
+rss           8 MiB at start, 3965 MiB at end, 3965 MiB peak
 vram          335 MiB at end, 335 MiB peak (at 10.2s) · this process tree, 19 of 20 samples on the card
-milestones    first draw yes · first capture frame 13110 · first VUID never · 16121 presented
-picture       3840x2160 drawn: 188 colours (#00000000 5%, #4c2e55ff 3%, #00000010 2%) of 4096 sampled pixels
-frame dump    frame=16212 passes=5 draws=39 dispatches=1
+progress      871 imports bound, 0 tls callbacks, 4096 traced calls
+milestones    first draw yes · first capture frame 10374 · first VUID never · 11601 presented
+picture       3840x2160 drawn: 538 colours (#915187ff 5%, #4c2e55ff 3%, #3e264bff 2%) of 4096 sampled pixels
+picture stats R[0..253] G[0..249] B[0..249] A[255..255] · 7941973 non-bg pixels (95.75%) bbox (0,0)..(3839,2159)
+frame dump    frame=11671 passes=5 draws=39 dispatches=1
 gate          --fail-on-vuid: PASSED (0 validation error line(s))
-gate          --min-frames 5: PASSED (16121 presented)
+gate          --min-frames 5: PASSED (11601 presented)
 ```
 
 ### What moved since the last Status
 
-1. **Passes load their targets (`7997f28`, `ab57f02`, `cd34a62`)**: a pass keeps what earlier passes drew instead of clearing from `UNDEFINED`, and title clears are recorded where the title made them. The legal screen's layers (background gradient, illustration, menu) now composite.
-2. **Glyph cache written in place (`3f4b83d`)**: Scaleform rasterises new glyphs straight into its mapped 2048x2048 `A8` cache; the image was made once at first bind, so later glyphs never drew ("Photosensiti ity", "N t"). Once a frame the rows that changed are copied into the same image (`VICTORY_GLYPH_REFRESH=0`: off).
-3. **The title's depth and stencil state (`3c55039`)**: `DB_DEPTH_CONTROL` / `DB_STENCIL_CONTROL` / `DB_STENCILREFMASK` are read from each pipeline description and built into the Vulkan pipeline, with a stencil attachment and `OMSetStencilRef`. Scaleform's stencil-masked panels (the COPYRIGHT body) draw; before, a fixed depth test rejected them.
-4. **Tools**: revision bisects in the harness (`253aa3b`..`5e3ca0c`), frame-time percentiles on Linux (`2c05fad`).
+1. **Background (`d100681`)**: a D3D12 pipeline *stream*'s blend and depth-stencil subobjects were never read on Linux, so those pipelines drew opaque; the legal screen's overlay wiped the background to transparent black. They are now translated into the console's register words and decoded as described pipelines are.
+2. **Draw state per command list (`89bbd8c`)**: the bound pipeline, topology, stride, blend, depth and pass formats were process-wide, so one list re-bound another's pipeline (~3% of re-binds; every submission injected the recorder's latest bind). Now kept per list and dropped at `Reset`: the copyright body flake and the black frames are gone.
+3. **Pass opens with the bind of that moment (`a6da596`)**: a pass re-inserted the list's *final* pipeline and vertex bind, so the cached-glyph draws (pixel `e075e00d08c6acfb`, stride 20) ran under the composite's pipeline (stride 24) and drew nothing -- the copyright body's lower-case letters. The state is now snapshotted at each pass open.
+4. **`VICTORY_SKIP_PIPELINES` really skips (`e30131a`)**: topology, stride and queue re-binds had restored a skipped pipeline.
+5. **Tools**: a readable `report.txt` (last output by shape, Xid of the run's own window), `shown.png`, picture diffs under `--diff`, per-run captures under `--repeat`, `--bisect-hidden`, `victory descriptions`, `VICTORY_FRAGMENT_TEST_ONLY`, per-draw binds and pipeline state in the frame dump, `VICTORY_SKIP_DRAW`.
 
 ### What is next
-- **Copyright body glyphs**: the body text is missing most lower-case letters, although the menu text drawn from the same cache is now whole.
 - **The game is never asked to start**: the front-end loop (`+0x21b7530`) leaves only when a start request (`+0x7134ab8` / `+0x7134ab0`) is set, and the only writer is a user-state event handler (`+0x2206150`) that saw one event, state 0, at 1.5 s, and nothing after. What feeds the title's user/profile state machine (XUser change callbacks the HLE never calls, a profile or save load) is the open question.
+- **Frame rate**: 16,121 → 11,601 frames in 20 s since the stream blend change; profile before it grows.
+- **Draw state edges**: a list with no pipeline of its own still inherits the previous list's (warned, counted); a pass with no recorded bind at its opening falls back to the list's final state.
 - **Render loop parked during loading**: the render thread's frame loop (`+0x1e95040`) waits on a lock another thread holds for the whole run; the `frame-sync` boot patch works around its cost.
 - **PC-grade UX (planned)**: a native video settings menu and the controller-to-keyboard texture remapper (`victory-remap`).
 
