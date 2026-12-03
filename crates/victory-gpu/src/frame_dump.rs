@@ -100,20 +100,35 @@ pub(crate) fn last_pass_targets() -> Vec<usize> {
     state().lock().last_pass_targets.clone()
 }
 
-/// Captures a compact VB/CBV input preview for one `DrawIndexed` call when
-/// `VICTORY_FRAME_DUMP` is active (at most 24 draws per frame).
+/// Queues a compact VB/CBV input preview for one `DrawIndexed` call when
+/// `VICTORY_FRAME_DUMP` is active (at most 24 draws per frame). The title can
+/// still be filling the buffers here, so the bytes are read at submission.
 pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
     if dump_path().is_none() {
         return;
     }
     let mut st = state().lock();
-    if st.draw_inputs.len() >= 24 {
+    let key = (indices, first, base);
+    if st.queued_draw_inputs.len() >= 24
+        || st.draw_inputs.contains_key(&key)
+        || st.queued_draw_inputs.contains(&key)
+    {
         return;
     }
-    use std::sync::atomic::Ordering;
-    let vb = crate::list::views::LAST_HOST_VB.load(Ordering::Relaxed);
-    let ib = crate::list::views::LAST_HOST_IB.load(Ordering::Relaxed);
-    let stride = crate::list::views::LAST_STRIDE.load(Ordering::Relaxed);
+    st.queued_draw_inputs.push(key);
+}
+
+/// Reads the queued previews now that the title has submitted their draws.
+fn capture_draw_inputs(st: &mut FrameState) {
+    let queued = std::mem::take(&mut st.queued_draw_inputs);
+    for key in queued {
+        let summary = preview_draw_inputs(key.1, key.2);
+        st.draw_inputs.insert(key, summary);
+    }
+}
+
+fn preview_draw_inputs(first: u32, base: i32) -> String {
+    let (vb, ib, stride) = crate::list::views::captured_draw_bind().unwrap_or((0, 0, 0));
     let root0 = crate::list::roots::parameters(false)
         .into_iter()
         .find(|(s, _)| *s == 0)
@@ -156,7 +171,7 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32) {
             cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7], cb[11], cb[15],
         ));
     }
-    st.draw_inputs.insert((indices, first, base), summary);
+    summary
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +207,7 @@ struct FrameState {
     last_written: Option<Instant>,
     written_shaders: BTreeSet<String>,
     draw_inputs: HashMap<(u32, u32, i32), String>,
+    queued_draw_inputs: Vec<(u32, u32, i32)>,
     last_pass_targets: Vec<usize>,
 }
 
@@ -203,6 +219,7 @@ impl FrameState {
             last_written: None,
             written_shaders: BTreeSet::new(),
             draw_inputs: HashMap::new(),
+            queued_draw_inputs: Vec::new(),
             last_pass_targets: Vec::new(),
         }
     }
@@ -220,6 +237,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
         return;
     }
     let mut st = state().lock();
+    capture_draw_inputs(&mut st);
     for stream in streams {
         let mut active_pipeline: u64 = 0;
         let mut active_param_offset: Option<u64> = None;

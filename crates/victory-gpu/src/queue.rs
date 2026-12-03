@@ -929,6 +929,7 @@ fn submit_to_vulkan(lists: &[This]) {
     let Some(queue) = crate::record::shared() else {
         return;
     };
+    crate::list::views::capture_draw_bind();
     crate::frame_dump::record_submission(&streams);
     crate::record::contention_line();
     // The GPU wait a ring slot needs is taken before the queue lock, so a

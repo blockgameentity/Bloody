@@ -31,6 +31,16 @@ pub(crate) static LAST_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub(crate) static LAST_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static LAST_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Host addresses and stride of the bind in force at the current draw. The
+/// `LAST_*` values above track calls on other lists too; these are updated
+/// only by the injected bind immediately before that list's own draw.
+pub(crate) static DRAW_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static DRAW_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static DRAW_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The addresses of the bind in force, kept for `--frame-dump` only.
+static DRAW_BINDS: Mutex<Option<(u64, u64, u32)>> = Mutex::new(None);
+
 /// The vertex and index binds in force, for a list that draws (wait-free read).
 pub(crate) fn current_bind()
 -> Option<(victory_vulkan::stream::Command, Option<victory_vulkan::stream::Command>)> {
@@ -71,6 +81,22 @@ pub(crate) struct IndexView {
     address: u64,
     size: u32,
     format: u32,
+}
+
+/// Captures the current title addresses at submission, after the title has
+/// finished writing the buffers. A bind from another list cannot overwrite it.
+pub(crate) fn capture_draw_bind() {
+    use std::sync::atomic::Ordering::Relaxed;
+    *DRAW_BINDS.lock() = Some((
+        DRAW_HOST_VB.load(Relaxed),
+        DRAW_HOST_IB.load(Relaxed),
+        DRAW_STRIDE.load(Relaxed),
+    ));
+}
+
+/// The title addresses saved by [`capture_draw_bind`].
+pub(crate) fn captured_draw_bind() -> Option<(u64, u64, u32)> {
+    *DRAW_BINDS.lock()
 }
 
 /// `IASetVertexBuffers`: each view's address as an offset into its heap.
@@ -149,6 +175,8 @@ pub(crate) extern "win64" fn vertex_buffers(
     // which is why this is state rather than an argument.
     if let Some(view) = views.first() {
         LAST_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+        DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+        DRAW_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
         LAST_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
         let stride_changed = crate::pipeline::vulkan::set_stride(view.stride);
         if stride_changed
@@ -237,6 +265,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
         return;
     };
     LAST_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+    DRAW_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
     let Some((buffer, offset)) = crate::resource::device_place(view.address) else {
         let Some(buffer) = crate::resource::import_at(view.address) else {
             crate::resource::unmirrored(view.address);
