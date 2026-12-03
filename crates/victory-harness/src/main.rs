@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use victory_core::scenario;
 
 mod bisect_blank;
+mod bisect_hidden;
 mod gpu_bisect;
 mod revision_bisect;
 mod budget;
@@ -183,6 +184,9 @@ fn run() -> Result<()> {
         let res = gpu_bisect::run(&options, &budget);
         drop(place);
         return res;
+    }
+    if options.bisect_hidden.is_some() {
+        return bisect_hidden::run(&options, budget.max_rss << 20);
     }
     if options.bisect_blank {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;

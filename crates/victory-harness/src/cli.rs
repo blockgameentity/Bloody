@@ -134,6 +134,11 @@ pub struct Options {
     pub frame_dump: bool,
     /// Run the automated 4-stage blank-screen bisect ladder (`--bisect-blank`).
     pub bisect_blank: bool,
+    /// Run the "content that is not drawn" ladder (`--bisect-hidden
+    /// [VAR=v;VAR=v...]`): a baseline, a second one for its own noise, and
+    /// one run per switch, each diffed against the baseline as shown.
+    /// `Some(empty)` takes the default switches.
+    pub bisect_hidden: Option<Vec<String>>,
     /// Find the first bad commit after this known-good revision.
     pub bisect: Option<String>,
     /// Historical bad revision; defaults to HEAD when omitted.
@@ -207,6 +212,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         stacks_at: Vec::new(),
         frame_dump: false,
         bisect_blank: false,
+        bisect_hidden: None,
         bisect: None,
         bisect_bad: "HEAD".to_owned(),
         bisect_gpu: false,
@@ -289,6 +295,14 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
             "--bisect-blank" => options.bisect_blank = true,
+            "--bisect-hidden" => {
+                let spec = value("--bisect-hidden")?;
+                options.bisect_hidden = Some(if spec == "default" {
+                    Vec::new()
+                } else {
+                    spec.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+                });
+            }
             "--bisect" => options.bisect = Some(value("--bisect")?),
             "--bisect-bad" => options.bisect_bad = value("--bisect-bad")?,
             "--bisect-gpu" => options.bisect_gpu = true,
@@ -333,7 +347,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] \
-                     [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank] \
+                     [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );
                 std::process::exit(EXIT_OK);
@@ -342,10 +356,11 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         }
     }
     let modes = usize::from(options.bisect_blank)
+        + usize::from(options.bisect_hidden.is_some())
         + usize::from(options.bisect.is_some())
         + usize::from(options.bisect_gpu);
     if modes > 1 {
-        anyhow::bail!("--bisect, --bisect-gpu and --bisect-blank are separate modes");
+        anyhow::bail!("--bisect, --bisect-gpu, --bisect-blank and --bisect-hidden are separate modes");
     }
     if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
         anyhow::bail!("bisection runs one command at a time, not --repeat or --trials");
