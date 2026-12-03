@@ -1427,9 +1427,8 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return None;
     }
     let queue = crate::record::shared()?;
-    let recorder = queue.lock();
     let (import, memory, buffer) = match victory_vulkan::mirror::import(
-        recorder.device(),
+        queue.device(),
         base as usize,
         span,
     ) {
@@ -1453,7 +1452,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // use-after-free the driver is entitled to report.
     hold_import(base, span, import.buffer, import.device_address);
     IMPORT_HELD.lock()
-        .insert(base, victory_vulkan::mirror::Held::new(recorder.device(), memory, buffer));
+        .insert(base, victory_vulkan::mirror::Held::new(queue.device(), memory, buffer));
     tracing::debug!(
         base = format_args!("{base:#x}"),
         buffer = format_args!("{:#x}", import.buffer),
@@ -1679,8 +1678,7 @@ impl Memory {
         let Some(queue) = crate::record::shared() else {
             return Err(E_OUTOFMEMORY);
         };
-        let recorder = queue.lock();
-        let mirror = victory_vulkan::mirror::Mirror::new(recorder.device(), info.size)
+        let mirror = victory_vulkan::mirror::Mirror::new(queue.device(), info.size)
             .map_err(|why| {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1761,8 +1759,7 @@ impl Memory {
             // them, and a `VkDeviceMemory` each would defeat the point of
             // the suballocator.
             crate::record::shared().and_then(|queue| {
-                let recorder = queue.lock();
-                victory_vulkan::mirror::Mirror::new(recorder.device(), info.size)
+                victory_vulkan::mirror::Mirror::new(queue.device(), info.size)
                     .map_err(|why| {
                         tracing::warn!(size = info.size, why, "a title heap is not mirrored to the device");
                         why

@@ -135,6 +135,8 @@ fn host_readback(
 ) -> Result<Vec<u8>, String> {
     // Wait for prior GPU writes on the queue before the host reads the image.
     // SAFETY: `device.queue()` belongs to `device.device()`.
+    // Held to the end: the host transition below needs the queue to stay idle.
+    let _queue = device.queue_access();
     unsafe { device.device().queue_wait_idle(device.queue()) }
         .map_err(|e| format!("vkQueueWaitIdle before host readback: {e}"))?;
     if current != vk::ImageLayout::GENERAL {

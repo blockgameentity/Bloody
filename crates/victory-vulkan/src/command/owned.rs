@@ -25,7 +25,7 @@ use crate::sync::Timeline;
 
 /// A device, its command pool, and `count` buffers recorded round-robin.
 pub struct Ring {
-    device: Device,
+    device: std::sync::Arc<Device>,
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
 }
@@ -33,7 +33,8 @@ pub struct Ring {
 impl Ring {
     /// `count` primary buffers on `device`'s one queue family, taking
     /// ownership of the device.
-    pub fn new(device: Device, count: u32) -> Result<Ring, String> {
+    pub fn new(device: impl Into<std::sync::Arc<Device>>, count: u32) -> Result<Ring, String> {
+        let device: std::sync::Arc<Device> = device.into();
         if count == 0 {
             return Err("a command ring needs at least one buffer".to_owned());
         }
@@ -68,6 +69,12 @@ impl Ring {
     /// The device the ring records on.
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// The same device as a shared handle, for a caller that needs it
+    /// without borrowing the ring (the device is immutable after creation).
+    pub fn shared_device(&self) -> std::sync::Arc<Device> {
+        std::sync::Arc::clone(&self.device)
     }
 
     /// How many buffers the ring holds.

@@ -205,6 +205,7 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
     // The staging memory is about to be freed and the copy reads it, so this
     // is the one place a wait is not optional.
     // SAFETY: the device is ours and idle is what a finished upload needs.
+    let _queue = device.queue_access();
     unsafe { device.device().device_wait_idle() }
         .map_err(|e| format!("vkDeviceWaitIdle after upload: {e}"))?;
     drop(staging);

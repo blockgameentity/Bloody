@@ -28,6 +28,7 @@ pub struct Device {
     physical: vk::PhysicalDevice,
     queue_family: u32,
     queue: vk::Queue,
+    pub(super) queue_access: parking_lot::Mutex<()>,
 }
 
 impl Device {
@@ -217,7 +218,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         device: logical,
         physical: chosen.physical,
         queue_family: chosen.family,
-        queue,
+        queue, queue_access: parking_lot::Mutex::new(()),
     }))
 }
 

@@ -38,7 +38,11 @@ use crate::object::This;
 /// Every pipeline made so far, by the stages and hashes it is built from.
 /// An entry with `None` is a pipeline that was asked for and refused, kept so
 /// that a title binding it every frame costs one lookup and no second warning.
-static MADE: OnceLock<Mutex<HashMap<String, Option<Arc<Pipeline>>>>> = OnceLock::new();
+static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
+
+/// One pipeline's slot: the map is locked to find or add it and not while it
+/// is built, so a compile blocks only the lookups of that same pipeline.
+type Made = Arc<OnceLock<Option<Arc<Pipeline>>>>;
 
 /// The layout every emitted module is written against.
 static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
@@ -182,9 +186,8 @@ pub(crate) fn bind_for(
         topology,
         draw,
     );
-    let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    made.entry(key)
-        .or_insert_with(|| make(draw, shaders, color, depth, topology))
+    let slot = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock().entry(key).or_default().clone();
+    slot.get_or_init(|| make(draw, shaders, color, depth, topology))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
 }
@@ -305,8 +308,7 @@ fn make(
     topology: u32,
 ) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
-    let recorder = queue.lock();
-    let device = recorder.device();
+    let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
     let mut modules = Vec::new();
     let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();

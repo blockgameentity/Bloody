@@ -116,8 +116,7 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
         return;
     };
     let result = {
-        let recorder = queue.lock();
-        let res = crate::target::write_png_of(recorder.device(), &path, shown);
+        let res = crate::target::write_png_of(queue.device(), &path, shown);
         if res.is_ok()
             && std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
         {
@@ -127,7 +126,7 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
                     continue;
                 }
                 let pass_path = dir.join(format!("pass-{idx}-{key:x}.png"));
-                if let Ok((w, h)) = crate::target::write_png_of(recorder.device(), &pass_path, Some(key)) {
+                if let Ok((w, h)) = crate::target::write_png_of(queue.device(), &pass_path, Some(key)) {
                     tracing::info!(
                         frame = number,
                         pass = idx,

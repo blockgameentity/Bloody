@@ -29,7 +29,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
             if then == now && !crate::target::stale(resource) {
                 // Glyphs the CPU wrote since go into the same image.
                 if let Some(recorder) = crate::record::shared() {
-                    crate::target::refresh_mapped(recorder.lock().device(), resource);
+                    crate::target::refresh_mapped(recorder.device(), resource);
                 }
                 return slot;
             }
@@ -43,7 +43,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
         return 0;
     };
     let Some((view_raw, shader_read_only)) =
-        crate::target::sampled_view(recorder.lock().device(), resource as crate::object::This)
+        crate::target::sampled_view(recorder.device(), resource as crate::object::This)
     else {
         return 0;
     };
@@ -95,7 +95,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
         return 0;
     };
     let Some((view_raw, shader_read_only)) =
-        crate::target::sampled_placed_view(recorder.lock().device(), addr, desc)
+        crate::target::sampled_placed_view(recorder.device(), addr, desc)
     else {
         return 0;
     };

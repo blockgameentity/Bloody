@@ -14,11 +14,20 @@
 //! wait and the submit. [`Shared::lock`] counts what is left: the time a
 //! thread spends blocked on the queue lock, reported by
 //! [`contention_line`].
+//!
+//! And the lock is taken by submissions only. The other threads asked it for
+//! the *device* (a pipeline build, a texture's image, a mirror, a screenshot)
+//! and held it, translation and `vkCreateGraphicsPipelines` included, for
+//! nothing: [`Shared::device`] answers without it. What the device does own
+//! that needs a host lock, the `VkQueue`, has its own
+//! (`Device::queue_access`), taken inside each call that submits, waits or
+//! presents.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use victory_vulkan::device::Device;
 use victory_vulkan::sync::Timeline;
 
 use super::Recorder;
@@ -31,24 +40,42 @@ pub(super) const SAMPLE: Duration = Duration::from_secs(2);
 pub static SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// The queue: a [`Recorder`] behind a lock that measures its own contention.
-pub struct Shared(parking_lot::Mutex<Recorder>);
+pub struct Shared {
+    recorder: parking_lot::Mutex<Recorder>,
+    device: Arc<Device>,
+}
 
 /// Blocked acquisitions of the queue lock: count, total and longest, in ns.
 static BLOCKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl Shared {
     pub(super) fn new(recorder: Recorder) -> Shared {
-        Shared(parking_lot::Mutex::new(recorder))
+        let device = recorder.ring.shared_device();
+        Shared { recorder: parking_lot::Mutex::new(recorder), device }
     }
 
-    /// The queue, locked. A lock that is free is taken at once and costs
-    /// nothing to count; one that is held is timed.
+    /// The device, without the queue lock.
+    ///
+    /// Almost everything that wants "the queue" wants this: a pipeline
+    /// build, an image, a mirror, a mapped-texture refresh. A `Device` is
+    /// immutable after creation and `ash`'s calls on it are thread-safe;
+    /// the one thing it owns that is not, the `VkQueue`, is guarded by
+    /// [`Device::queue_access`] inside every call that uses it. So reaching
+    /// the device never needs the recorder (the ring, the slot values, the
+    /// timeline), which is what [`lock`](Self::lock) is for.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// The recorder, locked: the ring, the slot values and the timeline,
+    /// which a submission changes. A lock that is free is taken at once and
+    /// costs nothing to count; one that is held is timed.
     pub fn lock(&self) -> parking_lot::MutexGuard<'_, Recorder> {
-        if let Some(guard) = self.0.try_lock() {
+        if let Some(guard) = self.recorder.try_lock() {
             return guard;
         }
         let started = Instant::now();
-        let guard = self.0.lock();
+        let guard = self.recorder.lock();
         let ns = started.elapsed().as_nanos() as u64;
         BLOCKED[0].fetch_add(1, Relaxed);
         BLOCKED[1].fetch_add(ns, Relaxed);
@@ -73,8 +100,7 @@ pub fn contention_line() {
     }
     *last = Some(Instant::now());
     let (blocked, total_ms, longest_ms) = contention();
-    tracing::info!(blocked, total_ms, longest_ms, "the queue lock so far");
-}
+    tracing::info!(blocked, total_ms, longest_ms, "the queue lock so far");}
 
 /// What a submission has to wait for before it may re-record its slots.
 pub struct SlotWait {

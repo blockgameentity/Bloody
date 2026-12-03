@@ -201,6 +201,7 @@ impl Timeline {
         submit.p_next = std::ptr::from_ref(&timeline).cast::<std::ffi::c_void>();
         // SAFETY: the queue is the device's, and the semaphore and value are
         // a pair `vkQueueSubmit` is allowed to signal.
+        let _queue = device.queue_access();
         unsafe { device.device().queue_submit(device.queue(), &[submit], vk::Fence::null()) }
             .map_err(|e| format!("vkQueueSubmit (signal): {e}"))?;
         self.next.fetch_max(value, std::sync::atomic::Ordering::Relaxed);

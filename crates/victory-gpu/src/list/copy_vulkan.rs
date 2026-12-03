@@ -126,11 +126,10 @@ fn buffer_to_texture(
     let Some(queue) = crate::record::shared() else {
         return Ok(());
     };
-    let recorder = queue.lock();
     let keys = [dst.resource as usize, texture as usize];
     // SAFETY: `texture` is readable for the whole of mip 0 (checked above).
     let refreshed = unsafe {
-        crate::target::refresh(recorder.device(), &keys, texture, (x, y, w, h))
+        crate::target::refresh(queue.device(), &keys, texture, (x, y, w, h))
     };
     if let Some(Err(why)) = refreshed {
         tracing::warn!(%why, "a copied rectangle did not reach its image");

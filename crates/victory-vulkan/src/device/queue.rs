@@ -35,3 +35,15 @@ pub fn create_info(queue_family: u32, priority: &[f32]) -> vk::DeviceQueueCreate
         .queue_family_index(queue_family)
         .queue_priorities(priority)
 }
+
+impl super::create::Device {
+    /// The queue's external-synchronisation lock. `VkQueue` is externally
+    /// synchronized (`vkQueueSubmit`, `vkQueueWaitIdle`, `vkQueuePresentKHR`
+    /// and `vkDeviceWaitIdle` all name it) and the device owns the one
+    /// queue, so the device owns the lock: every host call that touches the
+    /// queue holds it for that call and no longer. It is not re-entrant, so
+    /// nothing may hold it while calling a function that takes it.
+    pub fn queue_access(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.queue_access.lock()
+    }
+}

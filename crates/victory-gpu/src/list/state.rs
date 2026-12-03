@@ -210,7 +210,6 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
     let Some(queue) = crate::record::shared() else {
         return;
     };
-    let recorder = queue.lock();
     let Some(record) = crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view)) else {
         crate::target::missed(view);
         return;
@@ -218,7 +217,6 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
     let Some((image, _, format, _, _)) = crate::target::handles(record.resource) else {
         return;
     };
-    drop(recorder);
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
@@ -248,7 +246,6 @@ pub(super) extern "win64" fn targets(
     let Some(queue) = crate::record::shared() else {
         return;
     };
-    let recorder = queue.lock();
     // The handles a call names: with one range, the rest follow the first
     // at the render target view size (128 bytes), as on the host path.
     let views: Vec<u64> = if handles.is_null() {
@@ -291,7 +288,7 @@ pub(super) extern "win64" fn targets(
         let Some(desc) = crate::resource::description_of(record.resource) else {
             continue;
         };
-        if crate::target::image(recorder.device(), record.resource, &desc).is_none() {
+        if crate::target::image(queue.device(), record.resource, &desc).is_none() {
             continue;
         }
         let Some((image, handle, format, width, height)) =
@@ -315,7 +312,6 @@ pub(super) extern "win64" fn targets(
             color_formats.push(format);
         }
     }
-    drop(recorder);
     // The pass the frames are drawn in, recorded where the title asked for
     // it: the title sets its targets, binds its pipeline against them, and
     // draws. A call that names no target opens nothing, which is what a

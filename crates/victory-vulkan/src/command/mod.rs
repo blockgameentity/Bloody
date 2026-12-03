@@ -110,6 +110,7 @@ impl Device {
         // `begin` to `end` before it got here, the semaphores and the fence
         // belong to the caller and are not being used by a second thread
         // during this call.
+        let _queue = self.queue_access();
         unsafe { self.device().queue_submit(self.queue(), &[submit], fence) }
             .map_err(|e| format!("vkQueueSubmit: {e}"))
     }
@@ -153,6 +154,7 @@ impl Device {
         submit.p_next = std::ptr::from_ref(&timeline_info).cast::<std::ffi::c_void>();
         // SAFETY: every buffer was recorded before it got here, `values` is a
         // local that outlives the call, and the queue is this device's.
+        let _queue = self.queue_access();
         unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
             .map_err(|e| format!("vkQueueSubmit (timeline, {} buffers): {e}", buffers.len()))
     }
@@ -196,6 +198,7 @@ impl Device {
         // SAFETY: the buffer was recorded before it got here, every value in
         // `values` is a local that outlives the call, and the queue is this
         // device's.
+        let _queue = self.queue_access();
         unsafe { self.device().queue_submit(self.queue(), &[submit], vk::Fence::null()) }
             .map_err(|e| format!("vkQueueSubmit (timeline): {e}"))
     }

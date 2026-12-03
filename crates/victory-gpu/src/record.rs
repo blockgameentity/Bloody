@@ -506,9 +506,9 @@ impl Handoff {
 /// a machine with no Vulkan at all — a clean skip, logged once, which is
 /// what a title on such a machine gets instead of a queue.
 ///
-/// The `Mutex` is not contention: the title submits from one thread at a
-/// time (its own), and the lock is what makes that a safe assumption rather
-/// than a hope.
+/// The `Mutex` guards the recorder (ring, slot values, timeline) and is
+/// taken by submissions only; [`Shared::device`] reaches the device without
+/// it, and the queue itself is locked by the device (`Device::queue_access`).
 pub fn shared() -> Option<&'static Shared> {
     static QUEUE: std::sync::OnceLock<Option<Shared>> =
         std::sync::OnceLock::new();

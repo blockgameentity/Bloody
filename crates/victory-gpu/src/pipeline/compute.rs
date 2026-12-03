@@ -21,7 +21,11 @@ use victory_vulkan::stream::Command;
 use super::Shader;
 
 /// Every compute pipeline made so far, by shader hash; `None` is one refused.
-static MADE: OnceLock<Mutex<HashMap<String, Option<Arc<Pipeline>>>>> = OnceLock::new();
+static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
+
+/// One pipeline's slot: the map is locked to find or add it and not while it
+/// is built, so a compile blocks only the lookups of that same pipeline.
+type Made = Arc<OnceLock<Option<Arc<Pipeline>>>>;
 
 /// Whether `shaders` is a compute pipeline.
 pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
@@ -35,9 +39,13 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     if super::skipped_among(shaders).is_some() {
         return None;
     }
-    let mut made = MADE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    made.entry(shader.hash().to_string())
-        .or_insert_with(|| make(shaders, shader))
+    let slot = MADE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .entry(shader.hash().to_string())
+        .or_default()
+        .clone();
+    slot.get_or_init(|| make(shaders, shader))
         .as_ref()
         .map(|pipeline| pipeline.bind_command())
 }
@@ -50,8 +58,7 @@ pub(crate) fn sets_command(offset: u32) -> Option<Command> {
 
 fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     let queue = crate::record::shared()?;
-    let recorder = queue.lock();
-    let device = recorder.device();
+    let device = queue.device();
     let layout = super::vulkan::layout_with_sets(device, shaders)?;
     let hash = shader.hash();
     let (translation, _cached) =
