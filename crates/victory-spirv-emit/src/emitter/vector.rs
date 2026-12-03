@@ -250,6 +250,13 @@ impl<'a> Emitter<'a> {
                 let other = b.bitwise_and(i32_, inverse, rest);
                 b.bitwise_or(i32_, kept, other)
             }
+            // A 64-bit shift of a register pair: `v_lshlrev_b64` and its
+            // rightward forms. The pair is one 64-bit value, so the shift is
+            // SPIR-V's own.
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_b64" => {
+                self.shift64(b, inst, &v, name)?;
+                return Ok(());
+            }
             // `v_mul_u32_u24`: `S0[23:0] * S1[23:0]`, the offset arithmetic.
             "v_mul_u32_u24" => self.mul_u24(b, inst, &v)?,
             // `v_xad_u32`: `a ^ b + c`, one instruction on the console.

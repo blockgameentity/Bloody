@@ -393,15 +393,23 @@ impl<'a> Emitter<'a> {
             // `s_cmpk_*`: the register against the embedded literal, which is
             // sign-extended. SCC is the result, as with any other compare.
             "s_cmpk_eq_u32" | "s_cmpk_lg_u32" | "s_cmpk_gt_u32" | "s_cmpk_ge_u32"
-            | "s_cmpk_lt_u32" | "s_cmpk_le_u32" => {
+            | "s_cmpk_lt_u32" | "s_cmpk_le_u32" | "s_cmpk_eq_i32" | "s_cmpk_lg_i32"
+            | "s_cmpk_gt_i32" | "s_cmpk_ge_i32" | "s_cmpk_lt_i32" | "s_cmpk_le_i32" => {
                 let bool_ = self.types.bool_;
                 let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
-                let condition = match name {
-                    "s_cmpk_eq_u32" => b.iequal(bool_, a, literal),
-                    "s_cmpk_lg_u32" => b.inotequal(bool_, a, literal),
-                    "s_cmpk_gt_u32" => b.ugt(bool_, a, literal),
-                    "s_cmpk_ge_u32" => b.uge(bool_, a, literal),
-                    "s_cmpk_lt_u32" => b.ult(bool_, a, literal),
+                // `lg` is the console's "not equal" in both families, and the
+                // signed family differs only in which comparisons are signed.
+                let signed = name.ends_with("_i32");
+                let condition = match name.get(7..9) {
+                    Some("eq") => b.iequal(bool_, a, literal),
+                    Some("lg") => b.inotequal(bool_, a, literal),
+                    Some("gt") if signed => b.sgt(bool_, a, literal),
+                    Some("ge") if signed => b.sge(bool_, a, literal),
+                    Some("lt") if signed => b.slt(bool_, a, literal),
+                    Some("le") if signed => b.sle(bool_, a, literal),
+                    Some("gt") => b.ugt(bool_, a, literal),
+                    Some("ge") => b.uge(bool_, a, literal),
+                    Some("lt") => b.ult(bool_, a, literal),
                     _ => b.ule(bool_, a, literal),
                 };
                 self.bool_value(b, condition)

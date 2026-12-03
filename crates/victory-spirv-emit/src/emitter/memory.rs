@@ -264,71 +264,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// LDS: the workgroup's shared memory, one `Workgroup` variable.
-    ///
-    /// The console's LDS is a byte-addressed scratch space per workgroup.
-    /// Vulkan's `Workgroup` storage class is exactly that, so the variable is
-    /// a runtime array of dwords and an access indexes it by the address's
-    /// dword index.
-    fn ds(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Ds {
-            dst,
-            addr,
-            data,
-            offset0,
-            ..
-        } = &inst.fields
-        else {
-            return Err(unsupported(inst));
-        };
-        let name = inst.name();
-        let storing = name.starts_with("ds_write")
-            || name.starts_with("ds_add")
-            || name.starts_with("ds_sub");
-        let n = dwords(name).ok_or_else(|| unsupported(inst))?;
-        let shared = self.shared_memory(b);
-        // The address is a dword offset: `offset0` plus what the lane
-        // computed.
-        let mut at = b.constant_i32(i32::from(*offset0));
-        if let Some(Operand::Vector { reg, .. }) = *addr {
-            let value = self.load_i32(b, self.read_value(inst, Reg::V(reg)));
-            let Some(value) = value else {
-                return Err(unsupported(inst));
-            };
-            at = b.iadd(self.types.i32_, value, at);
-        }
-        let at = b.uconvert(self.types.u32_, at);
-        let ptr_ty = b.pointer(StorageClass::Workgroup, self.types.u32_);
-        for k in 0..n {
-            let index = if k == 0 {
-                at
-            } else {
-                let step = b.constant_u32(u32::from(k));
-                b.iadd(self.types.u32_, at, step)
-            };
-            let ptr = b.access_chain(ptr_ty, shared, &[index]);
-            if storing {
-                let Some(Operand::Vector { reg, .. }) = data.first().copied() else {
-                    return Err(unsupported(inst));
-                };
-                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
-                let Some(value) = value else {
-                    return Err(unsupported(inst));
-                };
-                let bits = b.bitcast(self.types.u32_, value);
-                b.store(ptr, bits);
-            } else {
-                let Some(Operand::Vector { reg, .. }) = *dst else {
-                    return Err(unsupported(inst));
-                };
-                let value = b.load(self.types.u32_, ptr);
-                let bits = b.bitcast(self.types.i32_, value);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), bits);
-            }
-        }
-        Ok(())
-    }
-
     /// The address the tracer found for the instruction being emitted.
     fn address(&self, inst: &Inst) -> Result<Address, Error> {
         match self.access_base(inst)? {
@@ -587,7 +522,7 @@ impl<'a> Emitter<'a> {
     /// The console's LDS is 64 KiB, which is [`LDS_DWORDS`] dwords; an access
     /// past the end is the title's own bug and reads whatever the host's
     /// array has there, as the console would read its own scratch.
-    fn shared_memory(&mut self, b: &mut Builder) -> Id {
+    pub(crate) fn shared_memory(&mut self, b: &mut Builder) -> Id {
         if let Some(id) = self.shared {
             return id;
         }
@@ -668,7 +603,7 @@ fn typed_dwords(name: &str, format: u8) -> Option<u8> {
 /// The suffix is the hardware's own vocabulary (`dword`, `dwordx4`,
 /// `ubyte`, `short`), so the count is a property of the name and not of the
 /// encoding.
-fn dwords(name: &str) -> Option<u8> {
+pub(crate) fn dwords(name: &str) -> Option<u8> {
     let rest = name
         .strip_prefix("s_load_")
         .or_else(|| name.strip_prefix("s_buffer_load_"))
@@ -699,7 +634,7 @@ fn dwords(name: &str) -> Option<u8> {
 }
 
 /// The value `inst` reads from `reg`.
-trait ReadValue {
+pub(crate) trait ReadValue {
     fn read_value(&self, inst: &Inst, reg: Reg) -> Value;
 }
 

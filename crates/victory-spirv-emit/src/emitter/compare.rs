@@ -9,7 +9,7 @@
 //! anywhere.
 
 use victory_shader::gfx10::Valu;
-use victory_shader::ir::Inst;
+use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
@@ -66,6 +66,9 @@ impl<'a> Emitter<'a> {
             };
             return Ok(condition);
         }
+        if name.ends_with("_u64") {
+            return self.compare_u64(b, inst, &v, name);
+        }
         let a = self.bits_of(b, inst, v.src[0]);
         let c = self.bits_of(b, inst, v.src[1]);
         let condition = match name {
@@ -82,6 +85,73 @@ impl<'a> Emitter<'a> {
             other => return Err(unsupported(inst)),
         };
         Ok(condition)
+    }
+}
+
+impl<'a> Emitter<'a> {
+    /// `v_cmp_*_u64`: two dwords against two dwords, unsigned.
+    ///
+    /// The comparison is lexicographic — the high halves decide unless they
+    /// are equal — because that is what a 64-bit unsigned compare is. `f` and
+    /// `t` are the always-false and always-true forms, and `ne` / `lg` the
+    /// negation of `eq`.
+    fn compare_u64(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let bool_ = self.types.bool_;
+        let u32_ = self.types.u32_;
+        if name.contains("_f_u64") {
+            return Ok(b.constant_bool(false));
+        }
+        if name.contains("_t_u64") || name.contains("_tru_u64") {
+            return Ok(b.constant_bool(true));
+        }
+        let low_a = self.bits_of(b, inst, v.src[0]);
+        let low_c = self.bits_of(b, inst, v.src[1]);
+        let high_a = self.high_dword(b, inst, v.src[0]);
+        let high_c = self.high_dword(b, inst, v.src[1]);
+        let low_a = b.bitcast(u32_, low_a);
+        let low_c = b.bitcast(u32_, low_c);
+        let high_a = b.bitcast(u32_, high_a);
+        let high_c = b.bitcast(u32_, high_c);
+        let same_high = b.iequal(bool_, high_a, high_c);
+        let above = b.ugt(bool_, high_a, high_c);
+        let below = b.ult(bool_, high_a, high_c);
+        let low_above = b.ugt(bool_, low_a, low_c);
+        let low_below = b.ult(bool_, low_a, low_c);
+        let low_same = b.iequal(bool_, low_a, low_c);
+        let same_and_below = b.logical_and(bool_, same_high, low_below);
+        let less = b.logical_or(bool_, below, same_and_below);
+        let same_and_above = b.logical_and(bool_, same_high, low_above);
+        let greater = b.logical_or(bool_, above, same_and_above);
+        let equal = b.logical_and(bool_, same_high, low_same);
+        Ok(match name.get(6..8) {
+            Some("eq") => equal,
+            Some("ne") | Some("lg") => b.logical_not(bool_, equal),
+            Some("lt") => less,
+            Some("le") => b.logical_not(bool_, greater),
+            Some("gt") => greater,
+            Some("ge") => b.logical_not(bool_, less),
+            _ => return Err(unsupported(inst)),
+        })
+    }
+
+    /// The second dword of the pair an operand names, read as `i32`.
+    fn high_dword(&mut self, b: &mut Builder, inst: &Inst, operand: victory_shader::gfx10::Operand) -> Id {
+        let reg = super::vector::register_of(operand);
+        let next = match reg {
+            Reg::V(code) => Reg::V(code.wrapping_add(1)),
+            Reg::S(code) => Reg::S(code.wrapping_add(1)),
+            other => other,
+        };
+        match inst.read(next).and_then(|v| self.load_i32(b, v)) {
+            Some(id) => id,
+            None => b.constant_i32(0),
+        }
     }
 }
 

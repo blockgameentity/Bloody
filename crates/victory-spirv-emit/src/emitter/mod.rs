@@ -29,6 +29,7 @@ mod flow;
 mod guard;
 mod immediate;
 mod interp;
+mod lds;
 mod lanes;
 mod machine;
 mod memory;

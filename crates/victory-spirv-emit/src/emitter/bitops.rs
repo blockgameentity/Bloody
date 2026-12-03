@@ -16,7 +16,7 @@ use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::Emitter;
+use super::{Emitter, unsupported};
 use crate::Error;
 
 impl<'a> Emitter<'a> {
@@ -306,9 +306,96 @@ impl<'a> Emitter<'a> {
         Ok(b.select(u32_, under, from_low, from_high))
     }
 
+    /// `v_lshlrev_b64` / `v_lshrrev_b64` / `v_ashrrev_b64`: a 64-bit pair
+    /// shifted by a dword.
+    ///
+    /// Done as one 64-bit shift, not two 32-bit ones: a shift of 32 or more
+    /// moves bits between the halves, and a pair of dword shifts can only say
+    /// that by selecting between two forms. `Int64` is declared already (a
+    /// device address is 64 bits wide) and SPIR-V's own 64-bit shift is exact,
+    /// with the shift amount masked to six bits as the hardware's shifter does.
+    pub(crate) fn shift64(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
+        let u64_ = b.int(64, false);
+        let i64_ = b.int(64, true);
+        let u32_ = self.types.u32_;
+        let (low, high) = self.pair(b, inst, v.src[0]);
+        let joined = self.combine(b, low, high);
+        let whole = b.bitcast(u64_, joined);
+        let amount = self.unsigned_bits(b, inst, v.src[1]);
+        let sixty_three = b.constant_u32(63);
+        let amount32 = b.bitwise_and(u32_, amount, sixty_three);
+        let amount = b.uconvert(u64_, amount32);
+        let shifted = match name {
+            "v_lshlrev_b64" => b.shift_left(u64_, whole, amount),
+            "v_lshrrev_b64" => b.shift_right_logical(u64_, whole, amount),
+            _ => {
+                let signed = b.bitcast(i64_, whole);
+                let shifted = b.shift_right_arithmetic(i64_, signed, amount);
+                b.bitcast(u64_, shifted)
+            }
+        };
+        let out_low = b.uconvert(u32_, shifted);
+        let literal = b.constant_u32(32);
+        let thirty_two = b.uconvert(u64_, literal);
+        let dropped = b.shift_right_logical(u64_, shifted, thirty_two);
+        let out_high = b.uconvert(u32_, dropped);
+        let out_low = b.bitcast(self.types.i32_, out_low);
+        let out_high = b.bitcast(self.types.i32_, out_high);
+        // The pair's low dword is the destination and the high one the next
+        // register, which is how the console addresses a `b64`.
+        let Some(dst) = v.dst else {
+            return Err(unsupported(inst));
+        };
+        let reg = super::vector::register_of(dst);
+        self.store_i32(b, reg, out_low);
+        self.store_i32(b, next_dword(reg), out_high);
+        Ok(out_low)
+    }
+
+    /// An operand's 64-bit pair as `(low, high)` dwords.
+    fn pair(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> (Id, Id) {
+        let low = self.bits_of(b, inst, operand);
+        let reg = super::vector::register_of(operand);
+        let high = match inst.read(next_dword(reg)) {
+            Some(value) => self.load_i32(b, value),
+            None => None,
+        };
+        let high = high.unwrap_or_else(|| b.constant_i32(0));
+        (low, high)
+    }
+
+    /// `{high:low}` as one 64-bit integer value.
+    fn combine(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+        let u64_ = b.int(64, false);
+        let u32_ = self.types.u32_;
+        let low = b.bitcast(u32_, low);
+        let high = b.bitcast(u32_, high);
+        let low = b.uconvert(u64_, low);
+        let high = b.uconvert(u64_, high);
+        let literal = b.constant_u32(32);
+        let thirty_two = b.uconvert(u64_, literal);
+        let placed = b.shift_left(u64_, high, thirty_two);
+        b.bitwise_or(u64_, low, placed)
+    }
+
     /// An operand's `u32` bits, for the arms that read the dword unsigned.
     fn unsigned_bits(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
         let bits = self.bits_of(b, inst, operand);
         b.bitcast(self.types.u32_, bits)
+    }
+}
+
+/// The register holding the second dword of the pair at `reg`.
+fn next_dword(reg: Reg) -> Reg {
+    match reg {
+        Reg::V(code) => Reg::V(code.wrapping_add(1)),
+        Reg::S(code) => Reg::S(code.wrapping_add(1)),
+        other => other,
     }
 }
