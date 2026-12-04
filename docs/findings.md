@@ -560,3 +560,22 @@ Remaining after it, 284: 195 `[Gs]` (a geometry stage, not a bug -- above), 38
 first-lane descriptors, 15 waterfall compares, 13 `s_setpc_b64`, 8 control-flow
 joins, 5 LDS outside compute, 4 phi addresses, 3 branch conditions, 3
 descriptors neither loaded nor built.
+
+
+### Ruled out: per-word descriptor joins (2026-12-04)
+
+Attempted and reverted: relaxing `Tracer::phi`'s `a descriptor joined in
+several blocks` so each of a descriptor's four dwords could join in its own
+block.
+
+**It was not a change.** The original check is `words.iter().filter_map(phi_of)
+.any(|(b, _)| b != block)` against the block of the *first* phi word -- it
+already permits every word that is not a phi, and the rewritten version
+(`blocks.len() != 1`) accepted exactly the same inputs. A no-op dressed as a
+fix; reverted, and the file is byte-identical to the commit before it.
+
+What the 8 actually need is different: a descriptor whose dwords join in
+**genuinely different blocks** (two phis, two blocks), which the per-block
+`Source::Phi { block, args }` cannot express -- it would need one `Source` per
+word rather than one per descriptor. That is a change to `Source`'s shape, not
+to this check, and it wants its own measurement.
