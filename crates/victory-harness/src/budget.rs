@@ -15,7 +15,9 @@
 //!   would be told the whole card was free.
 //! - **RAM.** A run that maps a title image and its DLLs has a floor of a
 //!   gigabyte or so before it draws anything, so the host's `MemAvailable`
-//!   must cover `runs x per-run` plus the reserve.
+//!   must cover `runs x per-run` plus the reserve. The reading is cached for
+//!   a second (`RAM_READING_TTL`) for the VRAM check's reason: it is a
+//!   syscall, and a search admits several runs a second.
 //! - **Slots.** Even with memory to spare, N concurrent runs on one GPU serialise
 //!   on its queue, so more than a handful buys nothing and costs scheduler
 //!   noise. The slot count is a ceiling, not a target.
@@ -29,6 +31,7 @@
 //! leave running.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// What a run may take, and how many may run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +125,36 @@ pub fn available_ram() -> Option<u64> {
     Some(kib / 1024)
 }
 
+/// How long a RAM reading is reused before `/proc/meminfo` is read again.
+///
+/// The same second as `vram::READING_TTL`, and for the same reason: the guard
+/// is a *safety* check on a machine that has been stable for a second, and
+/// `available_ram` is a syscall plus a parse that a search would otherwise pay
+/// on every trial -- 200 admissions cost 0.87 ms of `/proc/meminfo` alone. What
+/// is cached is the reading, never the comparison: each admission still checks
+/// its own numbers against it.
+pub const RAM_READING_TTL: Duration = Duration::from_secs(1);
+
+/// The last RAM reading, and when it was taken.
+static LAST_RAM: parking_lot::Mutex<Option<(Instant, Option<u64>)>> = parking_lot::Mutex::new(None);
+
+/// The host's available RAM, reading `/proc/meminfo` at most once per
+/// [`RAM_READING_TTL`].
+///
+/// This is what the guard uses. `available_ram` stays available for a caller
+/// that wants the number *this instant* -- a report's host line, or a test.
+pub fn cached_available_ram() -> Option<u64> {
+    let mut last = LAST_RAM.lock();
+    if let Some((at, reading)) = *last
+        && at.elapsed() < RAM_READING_TTL
+    {
+        return reading;
+    }
+    let reading = available_ram();
+    *last = Some((Instant::now(), reading));
+    reading
+}
+
 /// How many runs are in flight.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
@@ -208,7 +241,7 @@ pub fn admit(budget: &Budget) -> Result<Place, String> {
         return Err(why);
     }
     if budget.ram > 0
-        && let Some(free) = available_ram()
+        && let Some(free) = cached_available_ram()
         && free < budget.ram_per_run()
     {
         release();
