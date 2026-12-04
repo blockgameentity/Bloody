@@ -292,20 +292,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             )),
         _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
     };
-    // The barycentric kind and index of a register (`index` 0 is i, 1 is j):
-    // the value as loaded, or -- when the register was overwritten with
-    // scratch -- the place the hardware gives it.
-    let barycentric = |v: Option<Value>, reg: Option<u8>| match v.and_then(input_of) {
-        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
-        _ => ps_registers
-            .iter()
-            .find(|(r, _)| Some(*r) == reg)
-            .and_then(|(_, i)| match i {
-                Input::Barycentric { kind, index } => Some((*kind, *index)),
-                _ => None,
-            }),
-    };
-
     let mut io = Io {
         inputs: inputs.clone(),
         initialized_sgprs: match &native.io {
@@ -338,6 +324,48 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, phi)| (phi.value, (b, i)))
         })
         .collect();
+    // The barycentric a register carries, by its place: the hardware's map is
+    // the answer whether or not the register's live value is still the loaded
+    // input, which is the whole point (see above).
+    let place = |reg: Option<u8>| {
+        ps_registers
+            .iter()
+            .find(|(r, _)| Some(*r) == reg)
+            .and_then(|(_, i)| match i {
+                Input::Barycentric { kind, index } => Some((*kind, *index)),
+                _ => None,
+            })
+    };
+    // The barycentric kind and index a register carries: its place, whatever its
+    // live value is now; and for a register the hardware gave none, the
+    // barycentric a `v_mov_b32` copied into it (`PS_Weather_Particle` saves the
+    // pair in `v14` at 0x34 and interpolates through it at 0x170). A copy chain
+    // is followed a few links and no further: a mov loop would otherwise walk
+    // for ever, and four is more than a compiler emits for one operand.
+    let barycentric = |v: Option<Value>, reg: Option<u8>| -> Option<(Barycentric, u8)> {
+        if let Some(found) = place(reg) {
+            return Some(found);
+        }
+        let mut current = v;
+        for _ in 0..4 {
+            let Some(value) = current else { break };
+            if let Some(Input::Barycentric { kind, index }) = input_of(value) {
+                return Some((kind, index));
+            }
+            let Some(&(b, i)) = defs.get(&value) else { break };
+            let inst = &p.blocks[b].insts[i];
+            let Fields::Valu(f) = &inst.fields else { break };
+            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() {
+                break;
+            }
+            let Some(&Operand::Vector { reg: source, .. }) = f.src.first() else { break };
+            if let Some(found) = place(Some(source)) {
+                return Some(found);
+            }
+            current = inst.read(Reg::V(source));
+        }
+        None
+    };
     let halves = Halves {
         p,
         defs: &defs,
@@ -720,6 +748,32 @@ mod tests {
             &io.interps[..],
             [(
                 (0, 3),
+                Interp::Interpolated {
+                    barycentric: Barycentric::PerspectiveCenter,
+                    ..
+                }
+            )]
+        ));
+    }
+
+    #[test]
+    fn an_interpolation_through_a_register_copied_from_a_barycentric() {
+        // PS_Weather_Particle (PS_Weather_Particle_74a7a22c, #7b3a96abbf316680
+        // off 0x170): the shader copies the center i/j pair out of v0/v1 into
+        // v0-time scratch (`v_mov_b32 v14, v1` at 0x34) and interpolates
+        // through v14 -- which holds no loaded input, so its value names no
+        // barycentric and only the register it was copied *from* does.
+        let p = program(&[
+            0x7E1C_0301, // v_mov_b32 v14, v1
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_000E, // v_interp_p2_f32 v2, v14, attr0.x
+            S_ENDPGM,
+        ]);
+        let io = raise(&p, &pixel(vec![TEXCOORD], 1 << 1)).unwrap();
+        assert!(matches!(
+            &io.interps[..],
+            [(
+                (0, 2),
                 Interp::Interpolated {
                     barycentric: Barycentric::PerspectiveCenter,
                     ..
