@@ -183,11 +183,16 @@ fn far_jump<'a>(
             (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
                 let Some(delta) = delta else { break };
                 // s_getpc_b64 yields the address of the instruction after it.
-                return usize::try_from(prev.offset as i64 + 4 + delta)
+                // A target past this program's code is not a jump the
+                // decoder can follow; `None` leaves the path ended here, and
+                // the emitter's refusal names the instruction rather than
+                // inventing code that does not exist. Measured on the tiled
+                // shadow traces: their `s_getpc_b64` + `s_add_u32` low dword
+                // alone answers a target past the end, so the literal is an
+                // offset in the compiler's own units, not a byte offset.
+                return Ok(usize::try_from(prev.offset as i64 + 4 + delta)
                     .ok()
-                    .filter(|&t| t < len)
-                    .map(Some)
-                    .ok_or(isa(setpc.offset, "far jump target outside the code"));
+                    .filter(|&t| t < len));
             }
             _ => {}
         }

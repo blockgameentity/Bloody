@@ -173,14 +173,49 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         Ok(_) => None,
         Err(error) => Some(refusal_of(&error)),
     };
-    if disasm() {
+    if disasm() > 0 {
         if let Some(offset) = refusal.as_ref().and_then(|r| r.offset) {
             let wave64 = programs.iter().any(|p| p.wave64);
-            at_refusal = programs
-                .iter()
-                .flat_map(|p| decode(&p.code).unwrap_or_default())
-                .find(|i| i.offset == offset)
-                .map(|i| i.text(wave64));
+            // The program that holds the refusal, and its own instructions
+            // only: flattening every program's code together printed another
+            // program's neighbours and made the chain look impossible.
+            let mut owner = None;
+            for p in programs.iter() {
+                let code = decode(&p.code).unwrap_or_default();
+                if code.iter().any(|i| i.offset == offset) {
+                    owner = Some((p, code));
+                    break;
+                }
+            }
+            let all = owner.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+            // `VICTORY_RT_DISASM=2` also prints the instructions the decoder's
+            // far-jump resolution looks back over. An `s_setpc_b64` that follows
+            // `s_getpc_b64` plus an add is a jump the resolver should have
+            // followed; one that does not is a handover to code this container
+            // does not hold, which is a different problem entirely.
+            at_refusal = all.iter().find(|i| i.offset == offset).map(|i| {
+                let mut text = i.text(wave64);
+                if disasm() >= 2 {
+                    let before: Vec<String> = all
+                        .iter()
+                        .filter(|b| b.offset < i.offset)
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|b| format!("\n      {:#06x} {}", b.offset, b.text(wave64)))
+                        .collect();
+                    text.push_str(&before.concat());
+                    // How far the code this container holds runs, so a far
+                    // target can be compared with it: a target inside the
+                    // payload is another stage's code, one past it is code the
+                    // container does not hold at all.
+                    let len = owner.as_ref().map(|(p, _)| p.code.len()).unwrap_or(0);
+                    text.push_str(&format!("\n      code bytes: {len}"));
+                }
+                text
+            });
         }
     }
     Some(Survey {
@@ -194,9 +229,14 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
 /// Whether the survey also prints the instruction each refusal stops at
 /// (`VICTORY_RT_DISASM=1`). Off unless asked for: it decodes every program
 /// twice.
-fn disasm() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_DISASM").is_some_and(|v| v == "1"))
+fn disasm() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RT_DISASM")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// `(program, of)` for every program of a container whose decoded code calls a
