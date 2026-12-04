@@ -732,3 +732,29 @@ at a real entry point (a second entry point exists -- `s_cbranch_execnz` at
 happens to decode as `s_endpgm`. Deciding which wants the same measurement
 that resolved this: dump offset 0's word and check it against the first
 instruction of a program whose entry is known.
+
+
+**Correction to the entry above: the decoder is healthy; my test program was not.**
+
+Offset 0 of these programs is real code, not `s_endpgm`: the words are
+
+    program[0] d5807fc8 03ff5567 808ce8cd d58023f7
+
+and `0xd5807fc8` is VOP3 (`>>26 == 0x35`) with VOP1 opcode `0x180 >> 8 == 0x000`,
+which is `v_nop`. A small program starting with exactly those words decodes
+fine -- `[(0, "v_nop"), (12, "s_endpgm")]` -- so `decode` walks past a
+`v_nop` start as it should.
+
+So the earlier `decoded [(0, "s_endpgm")]` was **my 226 KB fixture being
+malformed**, not the pack's program: filling the rest with `S_ENDPGM` and
+placing the chain at 0x184 puts the start of the listing somewhere the
+decoder reaches before the chain, and the first word it reads was a filler.
+Six attempts at that fixture, each wrong for a reason in the fixture.
+
+**The real state of the 13 is therefore unchanged and still open:** decoding
+reaches 0x198 in the actual program (the survey prints the instruction
+there), and the emitter refuses the `s_setpc_b64` by name. Whether `far_jump`
+resolves it is not settled by anything tried here, and cannot be settled by a
+synthetic fixture I keep getting wrong -- it needs a debug print inside
+`far_jump` for that one program, which is a two-line change to the survey and
+no change to the decoder.
