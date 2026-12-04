@@ -127,7 +127,7 @@ pub fn image_mode(value: Option<&str>) -> MemoryMode {
 pub use instance::{
     Info, SURFACE_EXTENSION, available, instance_extensions, loader_version, probe,
 };
-pub use device::{Device, create};
+pub use device::{Caps, CapsMask, Device, MaskError, create};
 pub use presenter::Presenter;
 /// A present mode, for callers that do not depend on `ash`.
 pub use ash::vk::PresentModeKHR as PresentMode;

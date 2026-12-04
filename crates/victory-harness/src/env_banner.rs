@@ -26,6 +26,8 @@ const INTERNAL_VARS: &[&str] = &[
     // Stated by `probe_entry` instead: the raw value is a path, and the banner
     // names the switch rather than a temporary file.
     "VICTORY_RANGE_PROBE",
+    // The `caps_mask_entry` canonical form is what the banner states.
+    "VICTORY_CAPS_MASK",
 ];
 
 /// Non-`VICTORY_*` environment variables that materially alter GPU execution.
@@ -49,9 +51,16 @@ pub fn collect_from(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut probe: Option<String> = None;
+    let mut caps_mask: Option<String> = None;
     for (k, v) in env {
         if k == crate::report_range_probe::SWITCH {
             probe = Some(v);
+            continue;
+        }
+        // Stated by `caps_mask_entry` instead: the value as typed is not the
+        // value the run used.
+        if k == "VICTORY_CAPS_MASK" {
+            caps_mask = Some(v);
             continue;
         }
         if v.is_empty() {
@@ -76,6 +85,11 @@ pub fn collect_from(
     // that set it is not a plain run (PLAN §16 P10).
     let arena = std::env::var("VICTORY_ARENA_MAX").ok();
     if let Some(entry) = arena_entry(arena.as_deref()) {
+        out.push(entry);
+    }
+    // The mask is stated as the canonical value, not as typed: two runs that
+    // asked for the same fallbacks print one banner line.
+    if let Some(entry) = caps_mask_entry(caps_mask.as_deref()) {
         out.push(entry);
     }
     if options.skip_movie.as_deref() != Some("all") {
@@ -128,6 +142,24 @@ pub fn probe_entry(value: Option<&str>) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned());
     let shown = name.filter(|n| n != raw).unwrap_or_else(|| raw.to_owned());
     Some(format!("{}={shown}", crate::report_range_probe::SWITCH))
+}
+
+/// The `overrides` entry for `VICTORY_CAPS_MASK`, stating the mask *as applied*
+/// rather than as typed (PLAN §2.1 rule 3): `pascal` stays `pascal`, and a
+/// list is in the canonical order with its extension-name spellings resolved.
+///
+/// A value this build refuses is reported as typed, because that run still
+/// asked for it and the device refused to start -- a banner that dropped it
+/// would make the failure look unexplained.
+pub fn caps_mask_entry(value: Option<&str>) -> Option<String> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let shown = victory_vulkan::CapsMask::parse(raw)
+        .map(|mask| mask.describe())
+        .unwrap_or_else(|_| raw.to_owned());
+    Some(format!("VICTORY_CAPS_MASK={shown}"))
 }
 
 /// The `overrides` entry for a glibc arena cap, when one is in force.
@@ -240,6 +272,32 @@ mod tests {
             arena_entry(Some("100000")),
             Some("VICTORY_ARENA_MAX=1024".to_owned())
         );
+    }
+
+    #[test]
+    fn states_the_caps_mask_as_applied() {
+        // No value, an empty one: a plain run says nothing.
+        assert_eq!(caps_mask_entry(None), None);
+        assert_eq!(caps_mask_entry(Some("")), None);
+        assert_eq!(caps_mask_entry(Some("  ")), None);
+        // The preset keeps its name.
+        assert_eq!(caps_mask_entry(Some("pascal")), Some("VICTORY_CAPS_MASK=pascal".to_owned()));
+        // A list is canonicalised: case and extension spellings resolved, in
+        // the mask's own order.
+        assert_eq!(
+            caps_mask_entry(Some("RAY_QUERY, VK_EXT_host_image_copy")),
+            Some("VICTORY_CAPS_MASK=host_image_copy,ray_query".to_owned())
+        );
+        // A value this build refuses is still stated: that run asked for it.
+        assert_eq!(
+            caps_mask_entry(Some("nonsense")),
+            Some("VICTORY_CAPS_MASK=nonsense".to_owned())
+        );
+        // ... and it reaches the banner through `collect_from`.
+        let opts = default_opts();
+        let got = collect_from(&opts, vec![("VICTORY_CAPS_MASK".into(), "pascal".into())]);
+        assert_eq!(got, vec!["VICTORY_CAPS_MASK=pascal"]);
+        assert!(line(&got).contains("VICTORY_CAPS_MASK=pascal"));
     }
 
     #[test]

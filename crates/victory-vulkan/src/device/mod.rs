@@ -9,6 +9,7 @@
 //! the loader is missing or no adapter qualifies, so every test skips
 //! cleanly on a machine with no Vulkan at all.
 
+mod caps;
 mod create;
 mod dynamic_state;
 mod extras;
@@ -22,11 +23,12 @@ mod shader;
 
 pub use shader::ShaderModule;
 
+pub use caps::{Caps, CapsMask, Feature, MaskError, apply};
 pub use create::{Device, create};
 pub use extras::{Extras, binding_report_asked};
 pub use features::{Eds3, Extensions};
 pub use queue::{PRIORITY, family, wanted};
-pub use ray_tracing::{CapsMask, RayTracing};
+pub use ray_tracing::RayTracing;
 
 #[cfg(test)]
 mod tests;

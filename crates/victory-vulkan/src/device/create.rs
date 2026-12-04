@@ -9,6 +9,7 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+use super::caps::{self, CapsMask};
 use super::dynamic_state;
 use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
@@ -576,6 +577,23 @@ fn open(
         ..Extensions::default()
     }
     .with_dynamic(&dynamic_offered).with_extras(extras_offered);
+    // `VICTORY_CAPS_MASK` (§2.1 rule 3): the fast paths this run is told to do
+    // without, hidden from the one value every phase asks, here and once. A
+    // name this build does not know is loud rather than ignored -- a fallback
+    // run that silently masked nothing would read as a baseline. Nothing is
+    // created differently: a hidden feature is not *promised*, and the phase
+    // that would use it takes the table's fallback row.
+    let extensions = match CapsMask::from_env() {
+        Ok(mask) => {
+            tracing::info!(mask = %mask.describe(), "VICTORY_CAPS_MASK");
+            caps::hide(mask, extensions)
+        }
+        Err(e) => {
+            // SAFETY: the device was created above and nothing else holds it.
+            unsafe { device.destroy_device(None) };
+            return Err(e.to_string());
+        }
+    };
     if !extensions.swapchain {
         // A device that cannot present is not one this backend can use; say
         // it here rather than panicking inside the first swapchain call.

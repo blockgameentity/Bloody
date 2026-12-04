@@ -235,8 +235,9 @@ pub(super) struct Offered {
     pub(super) shader_float_controls2: bool,
     pub(super) shader_expect_assume: bool,
     pub(super) pipeline_robustness: bool,
-    /// `ray_tracing.rs`: the ray-tracing groups this adapter offers, with
-    /// `VICTORY_CAPS_MASK` already applied.
+    /// `ray_tracing.rs`: the ray-tracing groups this adapter offers. What the
+    /// adapter offers, not what a run may use: `VICTORY_CAPS_MASK` is applied
+    /// to the finished `Extensions` (`caps.rs`).
     pub(super) ray_tracing: super::ray_tracing::RayTracing,
 }
 
@@ -381,8 +382,8 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         shader_expect_assume: api_1_4 && fourteen.shader_expect_assume == vk::TRUE,
         pipeline_robustness: api_1_4 && fourteen.pipeline_robustness == vk::TRUE,
         // A new `p_next` chain of its own (`ray_tracing.rs`): the three
-        // ray-tracing structs are not in the 1.4 one above, and the mask has
-        // to be applied before anything is promised to a caller.
+        // ray-tracing structs are not in the 1.4 one above. What comes back is
+        // offered, not granted: `VICTORY_CAPS_MASK` hides it afterwards.
         ray_tracing: super::ray_tracing::query(
             instance,
             physical,

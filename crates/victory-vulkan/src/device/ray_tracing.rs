@@ -10,6 +10,8 @@ use std::ffi::{CStr, c_void};
 
 use ash::vk;
 
+use super::caps::{CapsMask, Feature};
+
 /// What came back, on [`super::Extensions`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RayTracing {
@@ -73,63 +75,25 @@ impl RayTracing {
         )
     }
 
-    /// Hides what `mask` names, and what depends on it.
-    fn hide(self, mask: CapsMask) -> Self {
-        let structure = self.acceleration_structure && !mask.ray_tracing;
+    /// Hides what `mask` names, and what depends on it (`caps.rs`).
+    pub(super) fn hide(self, mask: CapsMask) -> Self {
+        let tracing = !mask.hides(Feature::RayTracing);
+        let structure = self.acceleration_structure && tracing;
         Self {
             acceleration_structure: structure,
-            ray_tracing_pipeline: self.ray_tracing_pipeline && !mask.ray_tracing && structure,
+            ray_tracing_pipeline: self.ray_tracing_pipeline && tracing && structure,
             // A ray query traverses an acceleration structure, so it goes
             // with it: `ray_query` alone cannot survive a hidden structure.
-            ray_query: self.ray_query && !mask.ray_tracing && !mask.ray_query && structure,
+            ray_query: self.ray_query && tracing && !mask.hides(Feature::RayQuery) && structure,
             ..self
         }
     }
 }
 
-/// `VICTORY_CAPS_MASK`: the fast paths this run is told to do without, so the
-/// fallback runs on the card that offers them (PLAN §2.1).
-///
-/// Only the ray-tracing tokens are named today: `ray_tracing` hides the
-/// acceleration structure and the pipeline over it, `ray_query` hides the
-/// inline query alone. Any other token is ignored, so a mask may name a feature
-/// this build does not have instead of being an error.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CapsMask {
-    /// The `ray_tracing` token.
-    pub ray_tracing: bool,
-    /// The `ray_query` token.
-    pub ray_query: bool,
-}
-
-impl CapsMask {
-    /// The mask this run was started with.
-    pub fn from_env() -> Self {
-        Self::parse(&std::env::var("VICTORY_CAPS_MASK").unwrap_or_default())
-    }
-
-    /// `feature,feature`, separated by `,`, `;` or a space, case-insensitive.
-    pub fn parse(text: &str) -> Self {
-        let mut mask = Self::default();
-        for token in text
-            .split([',', ';', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            match token.to_ascii_lowercase().as_str() {
-                "ray_tracing" | "ray_tracing_pipeline" | "acceleration_structure" => {
-                    mask.ray_tracing = true;
-                }
-                "ray_query" => mask.ray_query = true,
-                _ => {}
-            }
-        }
-        mask
-    }
-}
-
 /// Asks the adapter, once. `available` is what `available_extensions` listed;
-/// `descriptor_indexing` is the group the update-after-bind bit rides on.
+/// `descriptor_indexing` is the group the update-after-bind bit rides on. What
+/// comes back is *offered*, not granted: `available_features` hides what
+/// `VICTORY_CAPS_MASK` names (`hide`).
 pub(super) fn query(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -166,7 +130,7 @@ pub(super) fn query(
     // is a local that outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut chain) };
     let on = |b: vk::Bool32| b == vk::TRUE;
-    let offered = RayTracing {
+    RayTracing {
         acceleration_structure: on(accel.acceleration_structure),
         acceleration_structure_capture_replay: on(accel.acceleration_structure_capture_replay),
         acceleration_structure_indirect_build: on(accel.acceleration_structure_indirect_build),
@@ -175,8 +139,7 @@ pub(super) fn query(
             && on(accel.descriptor_binding_acceleration_structure_update_after_bind),
         ray_query: query_ok && on(ray_query.ray_query),
         ray_tracing_pipeline: pipeline_ok && on(pipeline.ray_tracing_pipeline),
-    };
-    offered.hide(CapsMask::from_env())
+    }
 }
 
 /// The enabling structs, owned in one place so the `p_next` pointers into them
@@ -257,7 +220,8 @@ mod tests {
     }
 
     /// `VICTORY_CAPS_MASK` hides what it names, and the extension list shrinks
-    /// with it, which is what makes the fallback testable.
+    /// with it, which is what makes the fallback testable. The mask itself, and
+    /// why a name is refused, is `caps.rs`.
     #[test]
     fn the_mask_hides_what_it_names() {
         let all = RayTracing {
@@ -269,25 +233,26 @@ mod tests {
             ray_query: true,
             ray_tracing_pipeline: true,
         };
+        let mask = |text| CapsMask::parse(text).expect("a valid mask");
         // No mask: the whole group survives.
-        assert_eq!(all.hide(CapsMask::default()), all);
+        assert_eq!(all.hide(CapsMask::none()), all);
         assert_eq!(all.extensions().len(), 4);
         // `ray_tracing` takes the pipeline and the query with it.
-        let hidden = all.hide(CapsMask::parse("ray_tracing"));
+        let hidden = all.hide(mask("ray_tracing"));
         assert!(!hidden.acceleration_structure);
         assert!(!hidden.ray_tracing_pipeline);
         assert!(!hidden.ray_query);
         assert!(hidden.extensions().is_empty());
         // `ray_query` alone: the structure and its pipeline stay.
-        let hidden = all.hide(CapsMask::parse("RAY_QUERY"));
+        let hidden = all.hide(mask("RAY_QUERY"));
         assert!(!hidden.ray_query);
         assert!(hidden.acceleration_structure);
         assert!(hidden.ray_tracing_pipeline);
         assert_eq!(hidden.extensions().len(), 3);
-        // Unknown tokens, and no token at all, hide nothing.
-        assert_eq!(CapsMask::parse("pascal, whatever"), CapsMask::default());
-        assert_eq!(CapsMask::parse(""), CapsMask::default());
-        assert_eq!(CapsMask::parse(" , ; "), CapsMask::default());
+        // The `pascal` preset takes the whole group, and no token at all
+        // hides nothing.
+        assert_eq!(all.hide(mask("pascal")).extensions().len(), 0);
+        assert_eq!(all.hide(CapsMask::none()), all);
         // A structure alone names its own two extensions, never the query's.
         assert_eq!(
             RayTracing { acceleration_structure: true, ..Default::default() }.extensions(),
