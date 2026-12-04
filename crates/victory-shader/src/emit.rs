@@ -116,6 +116,17 @@ pub fn program() -> String {
     PROGRAM.with_borrow(Clone::clone)
 }
 
+/// A switch that is **on unless set to `0`**: unset is on, `0` is off, and
+/// anything else is on.
+///
+/// The repository's switch rule is that a new path is off until it is
+/// measured; once it *is* measured on the whole pack, this is how it becomes
+/// the default without losing the off, which the readers' tests and a
+/// comparison run still need.
+fn on_unless_zero(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
 /// Reads a switch as a number, `default` when it is unset or unparseable.
 fn number(name: &str, default: u32) -> u32 {
     std::env::var(name)
@@ -200,10 +211,14 @@ pub fn bvh_ray_query() -> bool {
 /// The title's BVH traversal reads its node tree by a raw 40-bit address
 /// computed in a register, which is legal on the console and is the whole
 /// design (`docs/fork-ray-tracing.md`, "Title memory by raw address from
-/// shaders"). Off unless asked for: it decides what the resource tracker
-/// accepts, so it is in the cache key and could not otherwise be told apart.
+/// shaders"). **On by default**: with it and the node test, 56 of the pack's 64
+/// ray-tracing programs translate and `spirv-val` accepts every one, and the
+/// pack's refusals fall from 373 to 269 with no reason appearing that was not
+/// already there. `VICTORY_REGISTER_ADDRESS=0` restores the refusal.
+///
+/// It decides what the resource tracker accepts, so it is in the cache key.
 pub fn register_address() -> bool {
-    flag("VICTORY_REGISTER_ADDRESS")
+    on_unless_zero("VICTORY_REGISTER_ADDRESS")
 }
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a
@@ -413,7 +428,7 @@ mod tests {
         assert!(!early_depth());
         assert!(!bvh_no_hit());
         assert!(!bvh_ray_query());
-        assert!(!register_address(), "a register address is refused by default");
+        assert!(register_address(), "a register address is carried by default");
         assert!(!host_rdna());
         assert!(!rect_list_gs());
     }

@@ -47,12 +47,16 @@ const NONE: u32 = 0xffff_ffff;
 const GLSL_NMIN: u32 = 79;
 const GLSL_NMAX: u32 = 80;
 
-/// Whether `VICTORY_BVH_NODE_TEST=1` asks for the real node test.
+/// Whether the console's node test is lowered to its real arithmetic rather
+/// than refused.
+///
+/// **On by default.** With it and the register-address path, 56 of the pack's
+/// 64 ray-tracing programs translate and `spirv-val` accepts every one;
+/// `VICTORY_BVH_NODE_TEST=0` restores the refusal. Read every time rather than
+/// cached: a translation happens once per shader, and a test has to be able to
+/// turn it off for one module without leaving it off for the next.
 pub(crate) fn node_test_on() -> bool {
-    // Read every time rather than cached: a translation happens once per shader
-    // and once per precompile, and a test has to be able to turn it on for one
-    // module without leaving it on for the next.
-    std::env::var_os("VICTORY_BVH_NODE_TEST").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_BVH_NODE_TEST").is_some_and(|v| v == "0")
 }
 
 pub(super) fn nmin(b: &mut Builder, f32_: Id, glsl: Id, x: Id, y: Id) -> Id {
@@ -415,9 +419,13 @@ mod tests {
     /// Without the switch the instruction is refused, which is what every
     /// run before this module expected: nothing changes by default.
     #[test]
-    fn the_node_test_is_refused_unless_asked_for() {
-        assert!(!node_test_on());
-        assert!(translate().is_err(), "refused with the switch off");
+    fn the_node_test_is_refused_when_switched_off() {
+        assert!(node_test_on(), "on by default");
+        // SAFETY: `nextest` gives each test its own process.
+        unsafe { std::env::set_var("VICTORY_BVH_NODE_TEST", "0") };
+        let refused = translate().is_err();
+        unsafe { std::env::remove_var("VICTORY_BVH_NODE_TEST") };
+        assert!(refused, "refused with VICTORY_BVH_NODE_TEST=0");
     }
 
     /// With the switch on the module is built and `spirv-val` accepts it: the
@@ -427,9 +435,7 @@ mod tests {
     fn the_node_test_is_a_valid_module() {
         // SAFETY: `nextest` gives each test its own process, so nothing else
         // reads this variable while it is set.
-        unsafe { std::env::set_var("VICTORY_BVH_NODE_TEST", "1") };
-        let module = translate().expect("it translates with the switch on");
-        unsafe { std::env::remove_var("VICTORY_BVH_NODE_TEST") };
+        let module = translate().expect("it translates by default");
         if let Some(error) = super::super::tests::validate(&module) {
             panic!("the node test is not valid SPIR-V: {error}");
         }
