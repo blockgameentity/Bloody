@@ -189,3 +189,47 @@ built.
 Caveat on the measurement: it is each program's *first* refusal, which is the
 right question for "what blocks this program" and the wrong one for "how
 many ops are missing". The second becomes answerable once the first is gone.
+
+## Correction, 2026-12-04: 24 translate, 40 do not
+
+The two commits above had the count backwards. The survey's own summary
+line is `40 of 64 RT program(s) refused`, and counting its per-program rows
+gives **24 translated, 40 refused**. Recorded here because a wrong number
+in a decision record is worse than no number: the git messages for
+`caba7f4` and `bee92d4` read the polarity the wrong way and cannot be
+edited, so this is where the right way round lives.
+
+What is true, measured with `VICTORY_REGISTER_ADDRESS=1`
+`VICTORY_BVH_NODE_TEST=1` and a fresh cache directory:
+
+| | refused | translated |
+|---|---:|---:|
+| neither switch | 64 | 0 |
+| `VICTORY_REGISTER_ADDRESS=1` only | 64 | 0 (first refusal moves to the node test) |
+| both | **40** | **24** |
+
+The 24 that translate: `CS_CollisionRaytraced`, `CS_DeferredGather_Mixed`
+and its `_Wave32` and `_Shared` siblings, `CS_PPR_Raytrace`, five
+`CS_ScreenProbes_TraceRays_*_ShaderBinning` programs, six
+`CS_IrradianceCache_*` and `CS_GatherAlphaVBuffer*` ones, two
+`CS_Primary_GatherVBuffer*`, `CS_TraceShadowRays_Full`, `_Fullres`,
+`CS_RaytraceShadows_Mixed`, and three `RayBinning_ShaderBinning` programs.
+
+The 40 that do not, and they are two causes rather than forty:
+
+- **`a descriptor that changes in a loop`** (35 of them) -- every
+  `rtdirectionalshadows` tiled and temporal shadow trace, plus
+  `CS_ComputeClosestDepth`, `CS_LaserLightShadowRaytracing`,
+  `CS_DeferredGather_Shared_Wave32`, `CS_RaytraceShadows_Shared` and three
+  `RayBinning_ShaderBinning` programs. The descriptor's registers are
+  redefined inside a loop, which the tracer refuses because it has no
+  per-iteration value for them.
+- **`a descriptor partly read from the first lane`** (5) --
+  `CS_RTDistantShadowTrace32_Tiled`, its `LeakPlug` sibling, and
+  `CS_TraceShadowRays_Checkerboard`, `_Eighth`, `_FullAdaptive`, `_Half`,
+  `_Quarter`. A waterfall loop reads some descriptor dwords uniformly and
+  others per lane.
+
+Neither is the node test, and neither is the address tracker. Both are the
+same class of problem the traversal's own code has: a descriptor the program
+rebuilds as it goes. Taking the loop one is worth 35 programs at once.
