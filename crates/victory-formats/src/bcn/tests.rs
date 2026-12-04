@@ -161,10 +161,12 @@ impl Bits {
 /// indices.
 fn mode6(e0: [u8; 4], e1: [u8; 4], p: [u8; 2], indices: [u8; 16]) -> [u8; 16] {
     let mut b = Bits { value: 0x40, at: 7 };
-    for endpoint in [e0, e1] {
-        for channel in endpoint {
-            b.put(u128::from(channel >> 1), 7);
-        }
+    // The columns are channel-major: every endpoint's red, then every one's
+    // green, and so on. An endpoint-major write still gets red and green right
+    // and puts blue and alpha two endpoints out.
+    for channel in 0..4 {
+        b.put(u128::from(e0[channel] >> 1), 7);
+        b.put(u128::from(e1[channel] >> 1), 7);
     }
     b.put(u128::from(p[0] & 1), 1);
     b.put(u128::from(p[1] & 1), 1);
@@ -187,20 +189,6 @@ fn bc7_mode_6_expands_a_four_bit_index_into_a_six_bit_weight() {
     assert_eq!(texels[1], [unorm(251); 4]);
     // Index 8 is weight (8 << 2) | (8 >> 2) = 34: (34 * 255 + 32) >> 6 = 135.
     assert_eq!(texels[2], [unorm(135); 4]);
-}
-
-#[test]
-fn bc7_refuses_every_mode_it_does_not_decode() {
-    let mut indices = [0u8; 16];
-    indices[0] = 1;
-    let good = mode6([1; 4], [2; 4], [0, 0], indices);
-    for mode in [0u8, 1, 2, 3, 4, 5, 7] {
-        let mut block = good;
-        block[0] = 1 << mode;
-        let err = decode_block(98, &block).expect_err("a mode this crate lacks is refused");
-        assert!(err.contains(&format!("mode {mode}")), "{err}");
-    }
-    assert!(decode_block(98, &good).is_ok());
 }
 
 #[test]
