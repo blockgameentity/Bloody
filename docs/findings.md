@@ -442,3 +442,22 @@ has run on the card. The boot's GPU guard refuses a GPU run (11 faults,
 limit 2), so the node test's operand map -- assumed from the open-source
 compiler's order, see `emitter/bvh_node.rs` -- is still unproven against the
 title's own output.
+
+### Measured: the loop shortcut does not apply (2026-12-04)
+
+Candidate answer (1) above -- hoist the loop-invariant part -- was written
+and measured rather than argued. `Tracer::loop_invariant` recognised a back
+edge whose phi hands every word back unchanged and, in that case, carried
+the words as they were before the loop instead of refusing.
+
+**It changed nothing.** With `VICTORY_REGISTER_ADDRESS=1`
+`VICTORY_BVH_NODE_TEST=1` `VICTORY_DESC_LOOP=1` and a fresh cache: still
+**40 of 64 refused, 24 translated** -- the same programs, at the same
+offsets. So every loop-phi descriptor in these programs really is rebuilt
+each iteration; there is no invariant part to hoist, and answer (1) is
+spent. The shortcut was reverted rather than left in as dead code.
+
+That leaves answer (2): emit the descriptor per iteration, reading its
+dwords through the loop the way `emitter/register_address.rs` already reads
+a buffer address it cannot fold. It is the general answer and the larger
+piece of work, and it is the only one left standing.
