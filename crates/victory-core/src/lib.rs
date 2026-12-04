@@ -8,7 +8,11 @@
 //!   hardware it was measured for.
 //! * [`publish`]: writing a derived file into a shared cache without two
 //!   copies of the runner truncating each other.
+//! * [`arena`]: the glibc malloc-arena cap a run can ask for
+//!   (`VICTORY_ARENA_MAX`, PLAN §16 P10).
 
+/// `VICTORY_ARENA_MAX`: how many glibc malloc arenas this process may make.
+pub mod arena;
 pub mod config;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
@@ -24,4 +28,5 @@ pub mod publish;
 pub mod tune;
 
 pub use config::Config;
+pub use arena::limit_arenas;
 pub use policy::{PolicyError, ensure_outside_repo};

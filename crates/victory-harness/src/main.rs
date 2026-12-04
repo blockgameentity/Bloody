@@ -69,6 +69,9 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    // Before the child exists: the run inherits this process's arena cap, and
+    // glibc hands an arena out on a thread's first allocation (PLAN §16 P10).
+    victory_core::limit_arenas();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

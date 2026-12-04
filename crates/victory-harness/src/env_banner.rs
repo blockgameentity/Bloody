@@ -61,6 +61,12 @@ pub fn collect_from(
     if let Some(ms) = options.frame_step {
         out.push(format!("--frame-step={ms}"));
     }
+    // The parent's own glibc arena cap is inherited by every child, so a run
+    // that set it is not a plain run (PLAN §16 P10).
+    let arena = std::env::var("VICTORY_ARENA_MAX").ok();
+    if let Some(entry) = arena_entry(arena.as_deref()) {
+        out.push(entry);
+    }
     if options.skip_movie.as_deref() != Some("all") {
         let val = options.skip_movie.as_deref().unwrap_or("none");
         out.push(format!("--skip-movie={val}"));
@@ -92,6 +98,11 @@ pub fn collect_from(
     out.sort();
     out.dedup();
     out
+}
+
+/// The `overrides` entry for a glibc arena cap, when one is in force.
+pub fn arena_entry(value: Option<&str>) -> Option<String> {
+    victory_core::arena::parse(value).map(|arenas| format!("VICTORY_ARENA_MAX={arenas}"))
 }
 
 /// Extracts `frame=<N>` from a `frame presented` or `a screenshot was written` line.
@@ -165,6 +176,20 @@ mod tests {
         );
         assert!(line(&got).contains("VICTORY_FRAGMENT_TEST=1,0,0,1"));
         assert_eq!(line(&[]), "overrides     none (plain run)");
+    }
+
+    #[test]
+    fn states_the_arena_cap_the_parent_applied() {
+        assert_eq!(arena_entry(Some("4")), Some("VICTORY_ARENA_MAX=4".to_owned()));
+        // A value the parent refused is not an override in force.
+        assert_eq!(arena_entry(None), None);
+        assert_eq!(arena_entry(Some("0")), None);
+        assert_eq!(arena_entry(Some("garbage")), None);
+        // The banner states what was applied, not what was asked for.
+        assert_eq!(
+            arena_entry(Some("100000")),
+            Some("VICTORY_ARENA_MAX=1024".to_owned())
+        );
     }
 
     #[test]

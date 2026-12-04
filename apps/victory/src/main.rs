@@ -417,7 +417,19 @@ fn pin_layout() {
 
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
+
     pin_layout();
+
+    // PLAN §16 P10: glibc gives each thread its own arena and the soak measured
+
+    // 25 of them holding 1.5 GiB (PLAN §3). `VICTORY_ARENA_MAX` caps that, and
+
+    // glibc hands an arena out on a thread's first allocation, so this has to
+
+    // be before the title's threads exist. Unset: nothing changes.
+
+    victory_core::limit_arenas();
+
     #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.
