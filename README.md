@@ -47,7 +47,7 @@ scripts/shell ./target/debug/victory-soak \
 2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
 3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
-
+### The tooling this session added
 
 Nothing here is a game-progress claim -- no GPU run was made, because
 `victory-soak gpu-check` reported one of this boot's two strikes already used.
