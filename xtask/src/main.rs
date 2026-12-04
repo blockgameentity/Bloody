@@ -102,6 +102,17 @@ fn main() -> Result<()> {
             if cold {
                 let _ = std::fs::remove_file(&manifest);
             }
+            // The title's names by hash, built here because every container is
+            // unpacked here anyway: what turns a refusal into an effect and a
+            // hash in a report into something a reader can act on.
+            if let Some(archive) = victory_shaders::names::archive_under(&roots) {
+                if let Some(table) = victory_shaders::names::install(
+                    victory_shaders::names::index_path(&cfg).ok(),
+                    &archive,
+                ) {
+                    println!("  {} shader names from {}", table.len(), archive.display());
+                }
+            }
             let cache = victory_pipeline::Cache::open(&cache_dir)?;
             let mut run = victory_shaders::Precompile::new(
                 roots.clone(),
@@ -158,6 +169,24 @@ fn main() -> Result<()> {
                 }
                 if gaps.len() > shown {
                     println!("    {} more", gaps.len() - shown);
+                }
+                // The same refusals by the effect the title names the shader
+                // with (`shader names`, PLAN §24 R2): "which effects are
+                // missing" is a table rather than a reversing job. Only the
+                // reasons whose containers the title named (empty until the
+                // table is loaded, so a run without `shaders.rpf` prints none).
+                let by_effect = victory_shaders::gaps::by_effect();
+                if !by_effect.is_empty() {
+                    println!("  by effect:");
+                    for (reason, effects) in by_effect.iter().take(10) {
+                        let total: usize = effects.iter().map(|(_, n)| n).sum();
+                        let top: Vec<String> = effects
+                            .iter()
+                            .take(4)
+                            .map(|(name, n)| format!("{name} {n}"))
+                            .collect();
+                        println!("    {total:>7}  {reason}: {}", top.join(", "));
+                    }
                 }
             }
             if let Some(path) = report {

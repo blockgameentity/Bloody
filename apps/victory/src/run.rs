@@ -923,6 +923,14 @@ pub fn run(
             folder.join("shaders.rpf"),
             cfg.cache_subdir("native-index").ok().map(|d| d.join("shaders.rpf.bin")),
         );
+        // The same archive, by name: every hash a log, a frame dump or a
+        // refusal prints is answered with the effect the title calls it
+        // (`shader names`, PLAN §24 R2). Off a thread of its own, so nothing
+        // in the run waits for 26,599 records to be unpacked.
+        victory_shaders::names::use_archive(
+            victory_shaders::names::index_path(&cfg).ok(),
+            folder.join("shaders.rpf"),
+        );
     }
     // Start Vulkan instance + device creation in the background so its ~200 ms
     // cost overlaps with PE mapping, DLL loading, and import binding.

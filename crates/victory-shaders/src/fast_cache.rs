@@ -201,9 +201,12 @@ pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, 
     let hash = victory_core::hash::hash(container).to_hex()[..16].to_owned();
     let (_, hit) = translate_or_cached(&hash, container).map_err(|e| {
         // The registered path for a packed container, so this is where most
-        // refusals are counted.
-        crate::gaps::note(&e);
-        e.to_string()
+        // refusals are counted -- and the one place that still holds the
+        // container, so the refusal can be filed under the title's name for
+        // the effect as well as under the instruction (`gaps::effect`).
+        let why = e.to_string();
+        crate::gaps::effect(crate::names::effect_of(container), &why);
+        why
     })?;
     let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))

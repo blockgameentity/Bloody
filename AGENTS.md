@@ -116,6 +116,14 @@ Only static `victory inspect|config|census|descriptions` are fine without it.
   precompile` (`victory_shaders::sources`: SGD5 records unpacked, others by
   magic; every shader here is packed in `shaders.rpf`). `victory precompile`
   translates each container as a run would and lists failures by reason.
+- **Every hash has a name when the title gave it one** (PLAN §24 R2):
+  `victory shader-names [rpf] [hash...]` builds the hash -> name table beside
+  the shader cache (`<cache>/shader-names/shaders.names`, stamped with the
+  archive's length and mtime) and answers for a hash. A run installs the same
+  table on a thread of its own, so a frame dump or a refusal prints
+  `5983e7a1cb6cacb2(PS_IntegrateEnvBRDF)` rather than bare digits, and
+  `cargo xtask shaders` prints its refusals a second time by effect. Until the
+  table loads (or without `shaders.rpf`) a log keeps the bare hash.
 - `cargo xtask tune` prints the allowed `-C target-cpu` (opt-in, never default).
   `cargo xtask keys dump|scan|verify` is the remapper's toolkit.
 

@@ -28,6 +28,8 @@
 pub mod emitter;
 pub mod fast_cache;
 pub mod gaps;
+/// The title's names for its shader containers, by hash (`PLAN` §24 R2).
+pub mod names;
 pub mod sources;
 mod manifest;
 pub mod store;

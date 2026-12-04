@@ -83,9 +83,11 @@ pub(crate) fn register_pipeline(
     state: String,
     stages: Vec<(String, String, Vec<u8>)>,
 ) {
+    // The title names its containers (`shader names`, PLAN §24 R2), so a pass
+    // and a pipeline read as an effect rather than as 16 hex digits.
     let label = stages
         .iter()
-        .map(|(st, hash, _)| format!("{st}:{hash}"))
+        .map(|(st, hash, _)| format!("{st}:{}", victory_shaders::names::label(hash)))
         .collect::<Vec<_>>()
         .join("+");
     label_pipeline(pipeline_raw, label.clone());

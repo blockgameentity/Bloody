@@ -20,6 +20,7 @@ mod run;
 mod windowed;
 mod shader;
 mod shader_find;
+mod shader_names;
 mod translate;
 // The Vulkan half of precompile: every host but Windows, which builds D3D12.
 #[cfg(not(windows))]
@@ -297,6 +298,17 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// The title's names for its shader containers, by the hash a run's log
+    /// prints (`PLAN` §24 R2). Builds (or reuses) the table beside the shader
+    /// cache, then answers for each hash given.
+    ShaderNames {
+        /// The title's `shaders.rpf` (default: found under the configured game
+        /// folder).
+        rpf: Option<PathBuf>,
+        /// Hashes (16 hex digits, a prefix of one, or a `hash=` line's value)
+        /// to name. None: build the table and print where it is.
+        hashes: Vec<String>,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -451,6 +463,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::ShaderNames { rpf, hashes } => shader_names::run(rpf, hashes),
         Command::Translate {
             paths,
             validate,

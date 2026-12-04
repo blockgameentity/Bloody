@@ -482,6 +482,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     println!("{indexed} native programs indexed by header in {}", index_dir.display());
+    // The title's names for those same containers, by hash, beside them
+    // (`PLAN` §24 R2): what turns a hash in a run's log into an effect.
+    if let Some(archive) = victory_shaders::names::archive_under(&paths)
+        && let Some(table) =
+            victory_shaders::names::install(victory_shaders::names::index_path(&cfg).ok(), &archive)
+    {
+        println!("{} shader names from {}", table.len(), archive.display());
+    }
     let failed = failed.into_inner();
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -490,7 +498,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
+        println!("  {n:>5}  {why}  (e.g. {})", victory_shaders::names::label(&hash));
     }
     Ok(())
 }
