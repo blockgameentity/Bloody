@@ -120,6 +120,11 @@ pub struct Survey {
     pub refusal: Option<Refusal>,
     /// The instruction at the refusal's offset (`VICTORY_RT_DISASM=1`).
     pub at_refusal: Option<String>,
+    /// The stages of the programs the container holds, e.g. `Ps` or `Es Vs`.
+    /// Carried so a refusal can be read beside the stages that produced it:
+    /// `a container without a vertex, pixel, compute or mesh program` and the
+    /// stage census have to agree, and they did not.
+    pub stages: String,
 }
 
 /// Surveys one container; `None` when it holds no console program at all (not
@@ -142,6 +147,7 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
             programs: Vec::new(),
             refusal: Some(Refusal { reason, offset }),
             at_refusal: None,
+            stages: String::new(),
         })
     };
     let parsed = match Container::parse(container) {
@@ -249,12 +255,22 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         programs: bvh_programs(&programs),
         refusal,
         at_refusal,
+        stages: stage_list(&programs),
     })
 }
 
 /// Whether the survey also prints the instruction each refusal stops at
 /// (`VICTORY_RT_DISASM=1`). Off unless asked for: it decodes every program
 /// twice.
+/// The stages of a container's programs, e.g. `Ps` or `Es Vs`.
+fn stage_list(programs: &[NativeProgram]) -> String {
+    let list: Vec<String> = programs
+        .iter()
+        .map(|p| format!("{:?}", p.stage))
+        .collect();
+    list.join(" ")
+}
+
 /// Whether the survey prints every container's program stages
 /// (`VICTORY_RT_STAGES=1`).
 fn stages() -> bool {
@@ -328,6 +344,8 @@ pub struct Row {
     /// was given the program's code (`VICTORY_RT_DISASM=1`). A refusal names
     /// an offset; which instruction that is decides what to do about it.
     at_refusal: Option<String>,
+    /// The stages of the container's programs, so a refusal reads beside them.
+    stages: String,
 }
 
 impl Row {
@@ -354,10 +372,10 @@ impl Row {
             None => String::new(),
             Some(r) => match r.offset {
                 Some(offset) => match &self.at_refusal {
-                    Some(text) => format!("@{offset:#x} {}\n      {text}", r.reason),
-                    None => format!("@{offset:#x} {}", r.reason),
+                    Some(text) => format!("@{offset:#x} {} [{}]\n      {text}", r.reason, self.stages),
+                    None => format!("@{offset:#x} {} [{}]", r.reason, self.stages),
                 },
-                None => r.reason.clone(),
+                None => format!("{} [{}]", r.reason, self.stages),
             },
         }
     }
@@ -443,6 +461,7 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                                 offset: None,
                             }),
                             at_refusal: None,
+                            stages: String::new(),
                         }),
                     };
                     if let Some(survey) = survey {
@@ -481,6 +500,7 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                 program,
                 refusal: survey.refusal.clone(),
                 at_refusal: survey.at_refusal.clone(),
+                stages: survey.stages.clone(),
             });
         }
     }
