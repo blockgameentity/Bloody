@@ -129,6 +129,10 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+// The switch and the device seam of a NaN/Inf range probe
+// (`VICTORY_RANGE_PROBE`); the classification and the report it feeds are
+// portable and live in `victory_formats::range_probe`. Nothing calls it.
+pub mod range_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
