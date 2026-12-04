@@ -461,3 +461,37 @@ That leaves answer (2): emit the descriptor per iteration, reading its
 dwords through the loop the way `emitter/register_address.rs` already reads
 a buffer address it cannot fold. It is the general answer and the larger
 piece of work, and it is the only one left standing.
+
+
+### Measured: 56 of 64, and the two refusals were not what they said (2026-12-04)
+
+`VICTORY_RT_DISASM=1` on `cargo xtask shaders --rt` prints the instruction
+each refusal stops at, and it disproved the entry above: **every one of the 35
+`a descriptor that changes in a loop` refusals was the node test itself**, not
+a descriptor the traversal rebuilds:
+
+    image_bvh_intersect_ray v[38:41], [v38,v25,v24,...], s[0:3] dmask:0xf ...
+
+The tracker resolved that instruction's description into a host binding and
+refused it for being a loop-phi. Nothing consumes that resolution: the node
+test reads its dwords as plain registers, because the traversal is the
+program's own code over raw addresses. A refusal over a descriptor nothing
+reads is a bug (`e4e13ac`).
+
+That exposed the next one, also mine: a typed or scalar access whose base is a
+register address. The console's memory is one address space, so such a
+descriptor names a place in title memory and not a Vulkan binding.
+
+| | refused | translated | invalid |
+|---|---:|---:|---:|
+| before | 40 | 24 | 0 |
+| after | **8** | **56** | **0** |
+
+The 8 are `s_setpc_b64` -- a handover to the next merged stage, which has no
+SPIR-V form. That is the last refusal in the pack's ray-tracing work, and it
+is its own piece of work.
+
+**The lesson worth keeping:** two thirds of what looked like a deep design
+problem (per-iteration descriptors) was two refusals firing over data nobody
+reads. Printing the offending instruction would have saved the whole
+`loop_invariant` attempt above; it is in the survey now.
