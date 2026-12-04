@@ -236,10 +236,20 @@ CPU test and committed on its own.
   the first five spiking frames. The child-side emission is a named TODO; no
   delta has been measured yet.
 
-Still open: BC6H (three attempts, all out of context before committing; the
-endpoint modes and the `unquantize` table are the work) and `v_permlane16/x16`'s
-`bound_ctrl`. The BC decode work also wants a game-load comparison before
-anything swaps the decoder the title's textures go through.
+- **BC6H: still refused, deliberately** (`14ee1fd`): three attempts
+  wrote the mode table and none reached a first test — the last could not reach
+  mode 1 or the two-subset codes above 9, and unquantized a delta endpoint at
+  the delta's width instead of endpoint 0's. Both are the silent-failure class
+  the module exists to refuse, so the unproven decoder is discarded. The module
+  now records what a fourth attempt needs first: the hand-worked fixture set
+  (one block per endpoint format), before any decoder.
+
+**The CPU-only stretch is finished.** Everything else it set out to do is
+landed and green: `cargo nextest run` over formats, harness, isa-ref,
+spirv-emit and hle is 628 tests, 628 passed, 6 skipped. What remains in this
+plan needs the card, and the card is in STOP from 07:24 today (Xid 154, PF FLR,
+same boot) — so the next step is a reboot, then `scripts/gpu gpu-check`, then
+gate G4.
 
 
 ## 1. Goals
