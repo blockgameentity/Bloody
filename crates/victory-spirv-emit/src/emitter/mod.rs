@@ -48,6 +48,7 @@ mod names;
 mod operands;
 mod memory;
 mod memory_guard;
+mod ptr_check;
 mod registers;
 mod relative;
 mod scalar;
@@ -66,6 +67,8 @@ mod blocks_probe;
 mod sim;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_alu;
 #[cfg(test)]
@@ -184,6 +187,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
     pub(crate) guards: guard::Guards,
+    /// The `VICTORY_PTR_CHECK` guard, when the switch is on ([`ptr_check`]).
+    /// `None` everywhere else: an unset switch emits no instruction at all.
+    pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
 }
 
 impl<'a> Emitter<'a> {
@@ -267,6 +273,7 @@ impl<'a> Emitter<'a> {
             float64: false,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
+            ptr_check: None,
         }
     }
 
@@ -344,6 +351,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.glsl_set = module.glsl();
+        self.declare_ptr_check(module);
     }
 
     /// Writes the whole shader into `function`.

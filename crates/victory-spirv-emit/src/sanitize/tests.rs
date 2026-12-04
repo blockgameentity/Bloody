@@ -352,12 +352,62 @@ fn the_table_stays_sorted_disjoint_and_maximal_under_any_insert() {
     assert_eq!(t.ranges(), expected, "the table is the union, exactly");
 }
 
-/// What `VICTORY_PTR_CHECK` must not change until the SPIR-V half exists: one
-/// program, one module, however many times it is emitted. Nothing in the crate
-/// reads the variable (`sanitize`'s doc comment says why), so the switch
-/// cannot move a word -- and when the emitter does start emitting the check,
-/// this is the test that pins the unset side: the table is empty and the two
-/// emissions have to stay identical.
+/// The switch off must move no word: the same program, emitted with
+/// `VICTORY_PTR_CHECK` unset and with it set, has to be the same module on the
+/// unset side -- every time, not just twice against itself.
+#[test]
+fn the_switch_unset_emits_the_words_it_always_did() {
+    use super::super::emitter::tests_ptr::{guarded_load_program, with_ptr_check};
+    let off = guarded_load_program();
+    let on = with_ptr_check(true, guarded_load_program);
+    assert_eq!(off, guarded_load_program(), "nothing reads the variable");
+    assert_eq!(off, with_ptr_check(false, guarded_load_program), "explicitly off");
+    assert_ne!(off, on, "the guard is emitted when the switch is set");
+    // The unset module declares no push constant: nothing can carry the
+    // table's address to it.
+    let words = victory_spirv::parse::parse(&off).expect("it parses");
+    let push_constant = victory_spirv::enums::StorageClass::PushConstant as u32;
+    assert!(
+        !words.iter().any(|i| i.op == victory_spirv::ops::Op::Variable as u32
+            && i.operands.get(2) == Some(&push_constant)),
+        "a module the switch did not touch declares no push constant"
+    );
+}
+
+/// The switch on adds exactly the check: a push constant carrying the table's
+/// address, one atomic increment of its refused-access counter, and no second
+/// push constant or descriptor the host would have to invent.
+#[test]
+fn the_switch_on_declares_the_table_and_counts_the_misses() {
+    use super::super::emitter::tests_ptr::{guarded_load_program, with_ptr_check};
+    let on = with_ptr_check(true, guarded_load_program);
+    let instructions = victory_spirv::parse::parse(&on).expect("it parses");
+    let push_constant = victory_spirv::enums::StorageClass::PushConstant as u32;
+    let carried = instructions
+        .iter()
+        .filter(|i| {
+            i.op == victory_spirv::ops::Op::Variable as u32
+                && i.operands.get(2) == Some(&push_constant)
+        })
+        .count();
+    assert_eq!(carried, 1, "one push constant: the table's address");
+    let counted = instructions
+        .iter()
+        .filter(|i| i.op == victory_spirv::ops::Op::AtomicIAdd as u32)
+        .count();
+    assert_eq!(counted, 1, "one counter increment per refused load");
+    // Each of the eight entries is compared, so the scan is the bounded one
+    // the module doc names and not a search with a path through it.
+    let compared = instructions
+        .iter()
+        .filter(|i| {
+            i.op == victory_spirv::ops::Op::ULessThanEqual as u32
+                || i.op == victory_spirv::ops::Op::UGreaterThanEqual as u32
+        })
+        .count();
+    assert!(compared >= 16, "two compares per entry, got {compared}");
+}
+
 #[test]
 fn one_program_emits_the_same_words_twice() {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};

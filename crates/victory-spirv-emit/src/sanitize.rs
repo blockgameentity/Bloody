@@ -18,21 +18,29 @@
 //! # The decision about `VICTORY_PTR_CHECK`
 //!
 //! This module is the CPU half of that switch: the table, its merge rules and
-//! its lookup, tested here without a device. The SPIR-V half is **not**
-//! emitted, and deliberately not half-emitted -- no code reads
-//! `VICTORY_PTR_CHECK`, so a module is byte-identical whether the variable is
-//! set or unset (there is nothing that could read it). What the emitted check
-//! needs, in the order it has to be built:
+//! its lookup, tested here without a device. The SPIR-V half is
+//! [`crate::emitter::ptr_check`], which emits the table as a
+//! push-constant-provided `PhysicalStorageBuffer` address (no descriptor set
+//! is invented for it), does the bounded linear scan of [`MAX_ENTRIES`], and
+//! increments a counter the host reads back. It is wired at **one** of the
+//! four sites -- `Emitter::guarded_load_u64` -- and the other three
+//! (`guarded_store_u64`, `buffer_atomic`, `d16`'s load) are named there as
+//! not yet wired, so the switch cannot read as done where it is not. With the
+//! variable unset nothing is declared and the module is byte-identical
+//! (`sanitize::tests`).
 //!
-//! 1. **The table in the shader's address space.** A host buffer holding these
-//!    ranges as `(base, span)` `u64` pairs, plus its count. No descriptor set
-//!    in `victory-vulkan`'s layout carries one (set 1 is 65,536 sampled
-//!    images), so the layout, the pool, the per-draw write and the pipeline
-//!    cache key all change with it.
-//! 2. **The counter.** `(instruction index, count)` dwords in a storage
-//!    buffer the host reads back. A private array inside the module would be
-//!    invisible to the host, which is not a counter.
-//! 3. **The insertion point.** `Emitter::guarded_load_u64`,
+//! What the remaining three need, in the order it has to be built:
+//!
+//! 1. **The store.** SPIR-V has no conditional store, so a refused
+//!    `guarded_store_u64` is an `OpSelect` per value it writes (or a scratch
+//!    slot per store) -- the cost that has to be measured on a device rather
+//!    than guessed.
+//! 2. **The read-modify-write.** `buffer_atomic` must not touch memory at all
+//!    on a miss, which is a selection around the whole atomic and a returned
+//!    zero, not a guarded address.
+//! 3. **The half-width read.** `d16`'s load has its own guarded selection
+//!    (`emitter::d16`) and would need the same admission test inside it.
+//! 4. **The insertion points, restated.** `Emitter::guarded_load_u64`,
 //!    `guarded_store_u64` (`emitter::memory_guard`), `buffer_atomic`
 //!    (`emitter::buffer_atomic`) and `d16`'s load each test an address
 //!    against zero and then convert it with `OpConvertUToPtr`. The check
@@ -44,11 +52,10 @@
 //!    selection, and that cost is why the shape has to be measured on a
 //!    device rather than guessed.
 //!
-//! Items 1 and 2 are host work this crate cannot do, and the shape in 3
-//! rewrites every physical access in the emitter. Neither can be proved
-//! without a run -- the only evidence that the emitted check reads zero where
-//! it should is a frame -- and this task is CPU-only. So this is the table
-//! alone, and `VICTORY_PTR_CHECK` stays unread until 1 and 2 exist.
+//! Items 1 and 2 rewrite a physical access's shape, and a refused *store* is
+//! where the shape is expensive. The one site that is wired ([`crate::emitter::ptr_check`])
+//! proves the table, the scan, the fallback and the counter under `spirv-val`;
+//! what it cannot prove is a frame, and that is a device run's job.
 
 /// One imported range: `base .. base + span`, half-open.
 ///
@@ -113,6 +120,11 @@ fn bounds(addr: u64, span: u64) -> Option<u64> {
     }
     addr.checked_add(span)
 }
+
+/// How many merged ranges the shader's copy of this reads: the table in the
+/// shader's address space is `MAX_ENTRIES` long whatever this table's length,
+/// and the lookup is a linear scan of those, not a search.
+pub const MAX_ENTRIES: usize = 8;
 
 /// The imported ranges, sorted by base, disjoint, and merged as far as they
 /// go: no two ranges in it overlap *or touch*.

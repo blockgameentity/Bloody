@@ -1,0 +1,246 @@
+//! `VICTORY_PTR_CHECK`: the guard a `PhysicalStorageBuffer` access takes when
+//! the console's memory rule has to be spelled out rather than trusted to the
+//! driver.
+//!
+//! `VK_EXT_robustness2`'s `robustBufferAccess2` bounds a device-address access
+//! by the *device's* address space, not by a buffer's range, so it is no
+//! argument for dropping a clamp: an address past every import is still
+//! device memory and takes the queue down with no validation message
+//! (`victory-vulkan/src/robust.rs`). With the variable set, an access is
+//! therefore checked against the host's imported-range table
+//! ([`crate::sanitize`]) before it is dereferenced.
+//!
+//! # The table, as the host lays it out
+//!
+//! The module declares exactly one push constant: a single `u64`, the device
+//! address of the 136-byte table buffer the host owns. No descriptor set
+//! is invented for it, so the switch needs no layout, pool or cache-key
+//! change; a host that sets nothing passes a zero address, the guard refuses
+//! every access and nothing is dereferenced.
+//!
+//! | bytes | holds |
+//! |---|---|
+//! | `0 .. 128` | eight `(base, span)` `u64` pairs: the [`MAX_RANGES`] merged ranges [`crate::sanitize::ImportTable`] holds |
+//! | `128` | the entry count, one `u32` (`ImportTable::len`) |
+//! | `132` | the counter, one `u32`: how many accesses the guard refused |
+//!
+//! The scan reads all eight entries and `OpSelect`s on `count > i`, so the
+//! reads stay inside the host's buffer whatever the count is: a linear scan
+//! of at most eight entries, not a binary search, because eight compares are
+//! bounded work and a binary search over a runtime array is control flow the
+//! emitter cannot prove it structured.
+//!
+//! # What is checked, and what is not yet
+//!
+//! One site is wired: `guarded_load_u64`, the read every flat and descriptor
+//! access goes through ([`super::memory_guard`]). It refuses an access whose
+//! `base + offset .. + 4n` is not wholly inside one range, and takes the
+//! console's fallback -- zero in the destination registers -- plus one
+//! increment of the counter.
+//!
+//! The other three named sites are **not** wired yet, by decision rather than
+//! omission: `guarded_store_u64` (a refused store needs an `OpSelect` over
+//! every value it writes or a scratch slot per store),
+//! `buffer_atomic` (a read-modify-write that must not happen at all), and
+//! `d16`'s load (which has its own guarded selection). Each still takes the
+//! null-address test and no table check; `sanitize`'s module doc says so too.
+//! A half-wired switch across four sites would read as done and be wrong at
+//! three.
+
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+use victory_spirv::module::Id;
+
+use super::Emitter;
+use crate::module::Module;
+
+/// Bytes of one entry: its `base` then its `span`, both `u64`.
+const ENTRY_BYTES: u32 = 16;
+
+/// How many ranges the scan reads: the bound the host's table is written to.
+pub const MAX_RANGES: u32 = crate::sanitize::MAX_ENTRIES as u32;
+
+/// Where the table's entry count is, one `u32`.
+const COUNT_AT: u32 = MAX_RANGES * ENTRY_BYTES;
+
+/// Where the refused-access counter is, one `u32`.
+const COUNTER_AT: u32 = COUNT_AT + 4;
+
+/// `Scope::Device`: a buffer access is visible to every workgroup.
+const DEVICE: u32 = 1;
+
+/// No memory-ordering semantics: the counter is a tally, not a handshake.
+const RELAXED: u32 = 0;
+
+/// The declared guard: the push constant holding the table's address.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PtrCheck {
+    /// The push constant block's one member: the table's device address.
+    table: Id,
+}
+
+/// Whether the guard was asked for: `VICTORY_PTR_CHECK` set to anything but
+/// `0` or the empty string, which is how a run's overrides banner spells a
+/// switch that is off.
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+impl<'a> Emitter<'a> {
+    /// Declares the guard into `module` when the switch is set, and leaves
+    /// the emitter without one when it is not.
+    pub(crate) fn declare_ptr_check(&mut self, module: &mut Module) {
+        if !enabled() {
+            self.ptr_check = None;
+            return;
+        }
+        let variable = module.pointer_check();
+        self.ptr_check = Some(PtrCheck { table: variable.id });
+    }
+
+    /// The table's device address, as the push constant carries it.
+    fn table_address(&self, b: &mut Builder, check: PtrCheck) -> Id {
+        let u64_ = b.int(64, false);
+        let ptr = b.pointer(StorageClass::PushConstant, u64_);
+        let zero = b.constant_u32(0);
+        let at = b.access_chain(ptr, check.table, &[zero]);
+        b.load_aligned(u64_, at, 8)
+    }
+
+    /// The `u64` at byte `at` of the table: two dwords of the physical
+    /// `u32[]` the module already declares, low then high.
+    ///
+    /// Dwords and not a `u64[]`: the builder caches one `u64[]` type, the
+    /// parameter block's, and decorating it a second time with its stride is
+    /// "decorated with ArrayStride multiple times".
+    fn word_at(&self, b: &mut Builder, dwords: Id, at: u32) -> Id {
+        let u64_ = b.int(64, false);
+        let offset = b.constant_u32(at);
+        let lo_ptr = self.dword_pointer(b, dwords, offset, 0);
+        let hi_ptr = self.dword_pointer(b, dwords, offset, 1);
+        let lo = b.load_aligned(self.types.u32_, lo_ptr, 4);
+        let hi = b.load_aligned(self.types.u32_, hi_ptr, 4);
+        let lo64 = b.uconvert(u64_, lo);
+        let hi64 = b.uconvert(u64_, hi);
+        let shift = b.constant_u64(32);
+        let high = b.shift_left(u64_, hi64, shift);
+        b.bitwise_or(u64_, lo64, high)
+    }
+
+    /// Whether `span` bytes at `base + offset` lie wholly inside one of the
+    /// table's ranges: the check a guarded access takes before it is
+    /// dereferenced.
+    ///
+    /// Answers true when the host pushed no table address, because then there
+    /// is nothing to compare against and the caller's own null test is what
+    /// refuses the access -- reading the entries of a null table would be the
+    /// fault this exists to prevent, so they are not read at all.
+    pub(crate) fn ptr_check_admits(
+        &mut self,
+        b: &mut Builder,
+        check: PtrCheck,
+        base: Id,
+        offset: Id,
+        span: u64,
+    ) -> Id {
+        let bool_ = self.types.bool_;
+        let count_ty = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let table = self.table_address(b, check);
+        let null = b.constant_u64(0);
+        let live = b.inotequal(bool_, table, null);
+        // The answer lives in a variable so the scan can be a selection: a
+        // null table makes it false without reading a byte of it.
+        let admitted = self.new_variable(b, bool_);
+        let no = b.constant_bool(false);
+        b.store(admitted, no);
+        let then_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(live, then_block, merge_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let dwords = b.convert_u_to_ptr(dwords_ptr, table);
+        let count_at = b.constant_u32(COUNT_AT);
+        let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
+        let count = b.load_aligned(count_ty, count_ptr, 4);
+        let addr = b.uconvert(u64_, offset);
+        let addr = b.iadd(u64_, base, addr);
+        let width = b.constant_u64(span);
+        let end = b.iadd(u64_, addr, width);
+        // An access whose end wrapped past the top of the address space has no
+        // end to bound, so it is refused whatever the table says.
+        let wrapped = b.ult(bool_, end, addr);
+        let mut inside = None;
+        for i in 0..MAX_RANGES {
+            let at = i * ENTRY_BYTES;
+            let entry = self.word_at(b, dwords, at);
+            let entry_span = self.word_at(b, dwords, at + 8);
+            let ceil = b.iadd(u64_, entry, entry_span);
+            let above = b.uge(bool_, addr, entry);
+            let below = b.ule(bool_, end, ceil);
+            let index = b.constant_u32(i);
+            let used = b.ugt(bool_, count, index);
+            let bounded = b.logical_and(bool_, above, below);
+            let holds = b.logical_and(bool_, bounded, used);
+            inside = Some(match inside {
+                None => holds,
+                Some(seen) => b.logical_or(bool_, seen, holds),
+            });
+        }
+        let inside = inside.unwrap_or_else(|| b.constant_bool(false));
+        let finite = b.logical_not(bool_, wrapped);
+        let holds = b.logical_and(bool_, inside, finite);
+        b.store(admitted, holds);
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        b.load(bool_, admitted)
+    }
+
+    /// Adds one to the table's refused-access counter.
+    ///
+    /// A null table has no counter to bump, and dereferencing its address to
+    /// find one is the fault the guard exists to prevent, so the increment is
+    /// itself guarded. `OpAtomicIAdd` and not a load-add-store: several
+    /// invocations of one wave refuse at once and a plain read-modify-write
+    /// would lose all but one of them, leaving the host a counter that
+    /// under-reports the case it is meant to explain.
+    /// `live` says the access was not refused for a null base: an unbound
+    /// descriptor is not a range the table is missing, and counting it would
+    /// bury the accesses the switch exists to report.
+    pub(crate) fn ptr_check_refused(&mut self, b: &mut Builder, check: PtrCheck, live: Id) {
+        let bool_ = self.types.bool_;
+        let u32_ = self.types.u32_;
+        let table = self.table_address(b, check);
+        let null = b.constant_u64(0);
+        let present = b.inotequal(bool_, table, null);
+        let live = b.logical_and(bool_, present, live);
+        let then_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(live, then_block, merge_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let dwords = b.convert_u_to_ptr(ptr, table);
+        let counter_at = b.constant_u32(COUNTER_AT);
+        let at = self.dword_pointer(b, dwords, counter_at, 0);
+        let scope = b.constant_u32(DEVICE).0;
+        let relaxed = b.constant_u32(RELAXED).0;
+        let one = b.constant_u32(1);
+        b.atomic_iadd(u32_, at, scope, relaxed, one);
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+    }
+}

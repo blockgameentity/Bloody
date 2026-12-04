@@ -82,6 +82,9 @@ pub struct Module {
     subgroup: bool,
     /// The sampled-image array, made once (see [`Module::sampled_images`]).
     sampled: Option<Variable>,
+    /// The `VICTORY_PTR_CHECK` push constant, made once (see
+    /// [`Module::pointer_check`]).
+    pointer_check: Option<Variable>,
 }
 
 impl Module {
@@ -158,6 +161,7 @@ impl Module {
             local_size: None,
             subgroup: false,
             sampled: None,
+            pointer_check: None,
             interface: Vec::new(),
             void,
         }
@@ -351,6 +355,39 @@ impl Module {
             ty: block,
             space: StorageClass::StorageBuffer,
         }
+    }
+
+    /// The `VICTORY_PTR_CHECK` table's push constant: one `u64`, the device
+    /// address of the imported-range table the host owns
+    /// ([`crate::emitter::ptr_check`]).
+    ///
+    /// A push constant, not a storage buffer, because the check must invent no
+    /// binding: `victory-vulkan`'s layout carries none for it, and the
+    /// push-constant range is already the host's to declare. A *pointer* and
+    /// not the table itself, because the table is one 136-byte buffer the host
+    /// keeps and a copy in every pipeline would need writing per draw.
+    ///
+    /// Answers the variable; `OpConvertUToPtr` on its member is the pointer
+    /// the entries are read through.
+    pub fn pointer_check(&mut self) -> Variable {
+        if let Some(existing) = self.pointer_check {
+            return existing;
+        }
+        let u64_ty = self.builder.int(64, false);
+        // A push constant must be typed as a struct
+        // (VUID-StandaloneSpirv-PushConstant-06808), so the one address is
+        // member 0 of a one-member block.
+        let block = self.builder.struct_of(&[u64_ty]);
+        self.builder.decorate(block, Decoration::Block, &[]);
+        self.builder.decorate_offset(block, 0, 0);
+        let id = self.builder.variable(block, StorageClass::PushConstant, None);
+        let variable = Variable {
+            id,
+            ty: block,
+            space: StorageClass::PushConstant,
+        };
+        self.pointer_check = Some(variable);
+        variable
     }
 
     /// A module-scope variable of `ty` in `space` (a register file, a user

@@ -233,7 +233,21 @@ impl<'a> Emitter<'a> {
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
         let zero64 = b.constant_u64(0);
-        let ok = b.inotequal(self.types.bool_, base_u64, zero64);
+        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        // `VICTORY_PTR_CHECK`: the address must also lie inside one of the
+        // host's imported ranges ([`super::ptr_check`]). Vulkan does not bound
+        // a `PhysicalStorageBuffer` access by a buffer -- `robustBufferAccess2`
+        // bounds it by the device's address space -- so with the switch unset
+        // the null test is all there is and the module is the words it has
+        // always been.
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let span = u64::from(n) * u64::from(DWORD);
+                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let else_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
@@ -261,6 +275,10 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_i32(0);
         for k in 0..n {
             self.store_i32(b, dst(k), zero);
+        }
+        // The miss is the one the host has to be able to see.
+        if let Some(check) = self.ptr_check {
+            self.ptr_check_refused(b, check, live);
         }
         b.branch(merge_block);
 
