@@ -641,3 +641,19 @@ not that -- their words are not constants behind a move at all. Reverted;
 Two cheap hypotheses for two buckets, both wrong, both measured. That is the
 useful outcome even though no count moved: the 3 remaining in that bucket and
 the 38 above are not classification mistakes.
+
+
+### The phi addresses are the default now: 305 -> 281 (2026-12-04)
+
+`VICTORY_ADDRESS_PHI` is **on by default**. Measured with no switch set at
+all, fresh cache: `an address from a phi` **4**, pack **281 refusals**, eight
+reasons where there were nine. `VICTORY_ADDRESS_PHI=0` restores the refusal,
+and two tests hold the line that an edge naming a root parameter, the program
+counter, a scalar load or an undefined register is still refused.
+
+The pack has gone 373 -> 281 in this stretch. Both switches that closed the gap
+are now defaults, both with a measured off path.
+
+Remaining 281: 195 `[Gs]` (a geometry stage), 38 first-lane descriptors, 15
+waterfall, 13 `s_setpc_b64`, 8 control-flow joins, 5 LDS in merged stages, 4
+phi addresses, 3 unloaded descriptors.
