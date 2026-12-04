@@ -1037,11 +1037,35 @@ Each is a translation from D3D12/console state to Vulkan with a table test:
 - **Refused compute ops** (`v_movrels/movreld`, `ds_swizzle` patterns,
   `buffer_atomic_umin`, `ds_cmpst_rtn`, `ds_min_u32`): R2 names which effects
   they are.
-- **Ray tracing (DXR, `XboxBvhBuilder.dll`):** no Vulkan RT path; RT
-  shadows/reflections/AO fall back or are missing. The report lists effects
-  whose pipelines need RT, so their absence is not chased as a bug (later:
-  SPIR-V node-test emulation, see memory "correctness/perf over progression").
+- **Ray tracing (DXR, `XboxBvhBuilder.dll`): STARTED, CPU side only.**
+  The console's one hardware instruction, `image_bvh(64)_intersect_ray`, now
+  has a real SPIR-V lowering (`emitter/bvh_node.rs`, `71d2e97`): the slab
+  tests and sorting network for a box node, the watertight ray/triangle test
+  for a triangle node, kinds 6/7 as all ones, and the node read once through
+  the guarded physical address. Behind `VICTORY_BVH_NODE_TEST=1`; off, the
+  instruction is refused exactly as before. It validates with `spirv-val`
+  from a program shaped like the title's own; it has **not** run on the card.
+  Before it can be on by default it needs two things:
+  1. **The operand map is assumed.** Which address dword is the pointer, the
+     extent, the origin, the direction and its reciprocal is taken from the
+     open-source Vulkan compiler's operand order for this instruction (11
+     dwords, the count `gfx10::fields::names` gives it). An R3 pass dump of one
+     of the 64 traversal programs settles it.
+  2. **The other refusals in those programs.** `docs/decisions/0008` lists
+     `buffer_load_format_x`, `s_and_saveexec_*`, `v_bfrev_b32`,
+     `v_add_lshl_u32`, `s_mulk_i32` and `v_perm_b32` ahead of the node test
+     for the programs that carry it, so the node test is not what blocks them.
 
+  The Vulkan side is asked for rather than assumed: `device/ray_tracing.rs`
+  (`8038209`) enables `VK_KHR_acceleration_structure`, `VK_KHR_ray_query` and
+  `VK_KHR_ray_tracing_pipeline` only when the extension is listed *and* its
+  feature bit is true, names them in the device line and the report, and
+  `VICTORY_CAPS_MASK=ray_tracing` (or `ray_query`) hides them so the fallback
+  is measurable on this card. `VICTORY_BVH_RAY_QUERY` -- in
+  `victory-shader`'s emit switches, in the shader cache key, and on the panel
+  beside RAY TRACING -- is the switch a ray-query lowering will sit behind;
+  it changes no translation yet. RT shadows, reflections and AO are still
+  missing, so the report keeps listing the effects whose pipelines need RT.
 ### R8. Shader safety nets (keep the 4090 alive while all of the above runs)
 - **`--gpu-av`:** Khronos validation with GPU-assisted validation
   (`VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT`, buffer-device-address
