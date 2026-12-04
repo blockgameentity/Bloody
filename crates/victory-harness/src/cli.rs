@@ -141,6 +141,12 @@ pub struct Options {
     /// Dump one presented frame's render passes, draws, and presented shaders
     /// (`--frame-dump`, child `VICTORY_FRAME_DUMP=<out>/frame-dump.txt`).
     pub frame_dump: bool,
+    /// Trace the deltas the title derived its frame times from (`--trace-dt`,
+    /// PLAN §24 Physics), child `VICTORY_TRACE_DT=<out>/trace-dt-<n>.txt`: one
+    /// `<frame> <dt_ns>` line per frame, summarised in the report. A frame the
+    /// title barely advanced reads as a stall of the title's own clock, which
+    /// no host-side sample can tell from a slow one.
+    pub trace_dt: bool,
     /// Run the automated 4-stage blank-screen bisect ladder (`--bisect-blank`).
     pub bisect_blank: bool,
     /// Run the "content that is not drawn" ladder (`--bisect-hidden
@@ -222,6 +228,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         stacks_at: Vec::new(),
         frame_dump: false,
         bisect_blank: false,
+        trace_dt: false,
         bisect_hidden: None,
         bisect: None,
         bisect_bad: "HEAD".to_owned(),
@@ -308,6 +315,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
+            "--trace-dt" => options.trace_dt = true,
             "--bisect-blank" => options.bisect_blank = true,
             "--bisect-hidden" => {
                 let spec = value("--bisect-hidden")?;
@@ -366,7 +374,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
-                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] \
+                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );

@@ -23,6 +23,9 @@ const INTERNAL_VARS: &[&str] = &[
     "VICTORY_WINDOW_STATS",
     "VICTORY_WINDOW_CAPTURE",
     "VICTORY_FRAME_DUMP",
+    // Stated by `trace_dt_entry` instead: the value is the per-run path the
+    // harness handed the child, not a switch a user set.
+    "VICTORY_TRACE_DT",
     // Stated by `probe_entry` instead: the raw value is a path, and the banner
     // names the switch rather than a temporary file.
     "VICTORY_RANGE_PROBE",
@@ -162,6 +165,22 @@ pub fn caps_mask_entry(value: Option<&str>) -> Option<String> {
     Some(format!("VICTORY_CAPS_MASK={shown}"))
 }
 
+/// The `overrides` entry for `--trace-dt`, naming the per-run file the child
+/// is told to write (`VICTORY_TRACE_DT`, PLAN §24 Physics).
+///
+/// Like the range probe's, the value is a path this harness chose; unlike it,
+/// the path *is* the answer a reader wants, because the trace is a file they
+/// read by hand when the summary leaves a question. So it is shown as the child
+/// got it, and only for a run that asked.
+pub fn trace_dt_entry(path: Option<&std::path::Path>) -> Option<String> {
+    let path = path?;
+    Some(format!(
+        "{}={}",
+        crate::report_trace_dt::SWITCH,
+        path.display()
+    ))
+}
+
 /// The `overrides` entry for a glibc arena cap, when one is in force.
 pub fn arena_entry(value: Option<&str>) -> Option<String> {
     victory_core::arena::parse(value).map(|arenas| format!("VICTORY_ARENA_MAX={arenas}"))
@@ -258,6 +277,16 @@ mod tests {
         assert_eq!(got, vec!["VICTORY_RANGE_PROBE=range-probe-a1-1.txt"]);
         assert_eq!(probe_entry(Some("1")).as_deref(), Some("VICTORY_RANGE_PROBE=1"));
         assert_eq!(probe_entry(None), None);
+    }
+
+    #[test]
+    fn trace_dt_is_stated_with_the_per_run_path_it_was_given() {
+        assert_eq!(trace_dt_entry(None), None);
+        let path = std::path::Path::new("out/trace-dt-1-3.txt");
+        assert_eq!(
+            trace_dt_entry(Some(path)).as_deref(),
+            Some("VICTORY_TRACE_DT=out/trace-dt-1-3.txt")
+        );
     }
 
     #[test]

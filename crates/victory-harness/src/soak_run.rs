@@ -105,6 +105,23 @@ pub fn soak_with_env(
         let _ = std::fs::remove_file(&p);
         p
     });
+    // The title's own deltas (`--trace-dt`, PLAN §24 Physics): one
+    // `<frame> <dt_ns>` line per frame the title derived its frame time from.
+    // The per-run path is what the run's report reads back, like
+    // `VICTORY_FRAME_DUMP`, so two runs of one `--repeat` never share a file.
+    //
+    // TODO(PLAN §24 Physics, child half): nothing writes this file yet. The
+    // emission belongs where the title's frame delta is derived -- the title
+    // clock that `VICTORY_FRAME_STEP` overrides (`victory_core::frame_clock`,
+    // read through `apps/victory/src/run.rs`) -- and it must write
+    // `"<frame> <dt_ns>\n"` per frame to the path in `VICTORY_TRACE_DT`, or do
+    // nothing when that variable is unset. Do not infer its shape from here:
+    // this half only reads what that code will write.
+    let trace_dt_path = options.trace_dt.then(|| {
+        let p = options.out.join(format!("trace-dt-{attempt_id}-{seq}.txt"));
+        let _ = std::fs::remove_file(&p);
+        p
+    });
 
     let mut cmd = Command::new(&options.command[0]);
     // `--window` is the one way a soak child is not headless: it says nothing, and
@@ -130,6 +147,11 @@ pub fn soak_with_env(
             range_probe_path
                 .as_ref()
                 .map(|p| (crate::report_range_probe::SWITCH, p)),
+        )
+        .envs(
+            trace_dt_path
+                .as_ref()
+                .map(|p| (crate::report_trace_dt::SWITCH, p)),
         )
         .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
@@ -556,7 +578,16 @@ pub fn soak_with_env(
         lost,
         picture,
         capture,
-        overrides: crate::env_banner::collect(options),
+        overrides: {
+            // The trace's path is decided here, not by an option, so the
+            // banner's entry is added where the file is: a reader of the
+            // report can then find the one the child was told to write.
+            let mut overrides = crate::env_banner::collect(options);
+            overrides.extend(crate::env_banner::trace_dt_entry(trace_dt_path.as_deref()));
+            overrides.sort();
+            overrides.dedup();
+            overrides
+        },
         frame_dump,
         pipelines,
         gpu_stats,
@@ -566,6 +597,9 @@ pub fn soak_with_env(
         range_probe: range_probe_path
             .as_deref()
             .and_then(crate::report_range_probe::RangeProbe::load),
+        trace_dt: trace_dt_path
+            .as_deref()
+            .and_then(crate::report_trace_dt::TraceDt::load),
         device_fault,
         revision: crate::revision::current(),
     })

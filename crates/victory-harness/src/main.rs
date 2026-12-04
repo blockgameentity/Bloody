@@ -30,6 +30,7 @@ mod report_gpu;
 mod report_window;
 mod report_pipelines;
 mod report_range_probe;
+mod report_trace_dt;
 mod run;
 mod sample;
 mod picture;

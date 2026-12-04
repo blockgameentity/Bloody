@@ -146,6 +146,10 @@ pub struct Report {
     /// The range probe's pass table (`VICTORY_RANGE_PROBE`): `None` when the
     /// run did not ask for it, which is every run by default.
     pub range_probe: Option<crate::report_range_probe::RangeProbe>,
+    /// The deltas the title derived its frame times from (`--trace-dt`):
+    /// `None` when the run did not ask for the trace, which is every run by
+    /// default, and when it asked and the child wrote nothing to read.
+    pub trace_dt: Option<crate::report_trace_dt::TraceDt>,
     /// `VK_EXT_device_fault` lines the child wrote when the device was lost.
     pub device_fault: Vec<String>,
     pub revision: crate::revision::Revision,
@@ -190,6 +194,7 @@ impl Report {
             presented_log: 0,
             window: None,
             range_probe: None,
+            trace_dt: None,
             device_fault: Vec::new(),
             revision: crate::revision::Revision::default(),
         }
@@ -319,6 +324,11 @@ impl Report {
         // device work measured, in the same one-line-per-fact shape.
         if let Some(probe) = &self.range_probe {
             lines.extend(probe.lines());
+        }
+        // The title's own clock, beside the host-side counters: a delta the
+        // title did not advance on is not a slow frame, it is a stopped clock.
+        if let Some(trace) = &self.trace_dt {
+            lines.extend(trace.lines());
         }
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
@@ -540,7 +550,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"device_fault\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -576,6 +586,9 @@ impl Report {
             self.range_probe
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_range_probe::RangeProbe::json),
+            self.trace_dt
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_trace_dt::TraceDt::json),
             json_list(&self.device_fault),
         )
     }
@@ -1097,6 +1110,30 @@ mod tests {
         // The row admits the gap rather than printing a number nothing measured.
         assert!(on.iter().any(|l| l.contains("PS_A") && l.contains("not probed")), "{on:?}");
         assert!(plain.json(&on, &[], &[]).contains("\"range_probe\":{"));
+    }
+
+    /// `--trace-dt` unset has to leave `report.txt`/`report.json`
+    /// byte-identical: the switch names a file, so unset is "no such file to
+    /// render", exactly as the range probe's does.
+    #[test]
+    fn an_unset_trace_dt_leaves_the_report_byte_identical() {
+        let mut plain = Report::empty_for_tests();
+        let mut unasked = Report::empty_for_tests();
+        unasked.trace_dt =
+            crate::report_trace_dt::TraceDt::load(Path::new("/nonexistent/trace-dt.txt"));
+        assert!(unasked.trace_dt.is_none());
+        let (a, b) = (plain.lines(), unasked.lines());
+        assert_eq!(a, b);
+        assert_eq!(plain.json(&a, &[], &[]), unasked.json(&b, &[], &[]));
+        assert!(!b.iter().any(|l| l.contains("trace dt")), "{b:?}");
+
+        // Asked for and present, the same report gains exactly the section.
+        plain.trace_dt = Some(crate::report_trace_dt::TraceDt::parse("0 16666667\n"));
+        let on = plain.lines();
+        assert_eq!(on.len(), a.len() + 2, "{on:?}");
+        assert!(on.iter().any(|l| l.contains("1 frames")), "{on:?}");
+        let json = plain.json(&on, &[], &[]);
+        assert!(json.contains("\"trace_dt\":{"), "{json}");
     }
 
     #[test]
