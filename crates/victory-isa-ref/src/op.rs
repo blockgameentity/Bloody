@@ -218,6 +218,21 @@ ops! {
     VMed3I32      => "v_med3_i32", Vgpr, 3;
     VMed3U32      => "v_med3_u32", Vgpr, 3;
 
+    // --- Vector float (VOP2 and VOP3) ---------------------------------------
+    // Exact IEEE-754, no fast-math: these are the ops where a wrong NaN or a
+    // lost signed zero shows up.
+    VAddF32       => "v_add_f32", Vgpr, 2;
+    VSubF32       => "v_sub_f32", Vgpr, 2;
+    VMulF32       => "v_mul_f32", Vgpr, 2;
+    VMinF32       => "v_min_f32", Vgpr, 2;
+    VMaxF32       => "v_max_f32", Vgpr, 2;
+    // The legacy multiply flushes denormal inputs and results to zero.
+    VMulLegacyF32 => "v_mul_legacy_f32", Vgpr, 2;
+    // `v_fma_f32` rounds once; `v_mad_f32` is the multiply and the add, two
+    // roundings. The accumulator is the third source in both.
+    VFmaF32       => "v_fma_f32", Vgpr, 3;
+    VMadF32       => "v_mad_f32", Vgpr, 3;
+
     // --- Vector compares (VOPC) --------------------------------------------
     // The manual's eight predicate rows: F, LT, EQ, LE, GT, NE (spelt LG),
     // GE, T. The 64-bit family's `f`/`t` forms are the same two rows.
@@ -271,5 +286,39 @@ ops! {
     VCmpxLgU64 => "v_cmpx_ne_u64", Exec, 2;
     VCmpxGeU64 => "v_cmpx_ge_u64", Exec, 2;
     VCmpxTU64  => "v_cmpx_t_u64", Exec, 2;
+    // The `f32` family: the same sixteen rows the manual gives for VOPC, with
+    // the ordered rows false and the `n` rows (and `u`) true for a NaN.
+    VCmpFF32    => "v_cmp_f_f32", Vcc, 2;
+    VCmpLtF32   => "v_cmp_lt_f32", Vcc, 2;
+    VCmpEqF32   => "v_cmp_eq_f32", Vcc, 2;
+    VCmpLeF32   => "v_cmp_le_f32", Vcc, 2;
+    VCmpGtF32   => "v_cmp_gt_f32", Vcc, 2;
+    VCmpLgF32   => "v_cmp_lg_f32", Vcc, 2;
+    VCmpGeF32   => "v_cmp_ge_f32", Vcc, 2;
+    VCmpOF32    => "v_cmp_o_f32", Vcc, 2;
+    VCmpUF32    => "v_cmp_u_f32", Vcc, 2;
+    VCmpNgeF32  => "v_cmp_nge_f32", Vcc, 2;
+    VCmpNlgF32  => "v_cmp_nlg_f32", Vcc, 2;
+    VCmpNgtF32  => "v_cmp_ngt_f32", Vcc, 2;
+    VCmpNleF32  => "v_cmp_nle_f32", Vcc, 2;
+    VCmpNeqF32  => "v_cmp_neq_f32", Vcc, 2;
+    VCmpNltF32  => "v_cmp_nlt_f32", Vcc, 2;
+    VCmpTF32    => "v_cmp_t_f32", Vcc, 2;
+    VCmpxFF32   => "v_cmpx_f_f32", Exec, 2;
+    VCmpxLtF32  => "v_cmpx_lt_f32", Exec, 2;
+    VCmpxEqF32  => "v_cmpx_eq_f32", Exec, 2;
+    VCmpxLeF32  => "v_cmpx_le_f32", Exec, 2;
+    VCmpxGtF32  => "v_cmpx_gt_f32", Exec, 2;
+    VCmpxLgF32  => "v_cmpx_lg_f32", Exec, 2;
+    VCmpxGeF32  => "v_cmpx_ge_f32", Exec, 2;
+    VCmpxOF32   => "v_cmpx_o_f32", Exec, 2;
+    VCmpxUF32   => "v_cmpx_u_f32", Exec, 2;
+    VCmpxNgeF32 => "v_cmpx_nge_f32", Exec, 2;
+    VCmpxNlgF32 => "v_cmpx_nlg_f32", Exec, 2;
+    VCmpxNgtF32 => "v_cmpx_ngt_f32", Exec, 2;
+    VCmpxNleF32 => "v_cmpx_nle_f32", Exec, 2;
+    VCmpxNeqF32 => "v_cmpx_neq_f32", Exec, 2;
+    VCmpxNltF32 => "v_cmpx_nlt_f32", Exec, 2;
+    VCmpxTF32   => "v_cmpx_t_f32", Exec, 2;
 
 }

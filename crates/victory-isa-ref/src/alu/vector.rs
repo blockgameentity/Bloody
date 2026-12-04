@@ -6,6 +6,7 @@
 //! lane outside EXEC is not executed and keeps its old value, which
 //! [`Outputs::masked`] applies on the caller's side.
 
+use crate::float::{clamp_01, max_num, min_num, mul_legacy};
 use crate::bits::{
     alignbit_b32, alignbyte_b32, ashr32, bfe, bfm_b32, lshr32, med_u32, perm_b32, reverse_bits32,
     shl32, sign_extend,
@@ -110,6 +111,31 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VMed3I32 => (sa.max(sb).min(sa.min(sb).max(sc)) as u32, None),
         VMed3U32 => (med_u32(a, b, c), None),
 
+        // --- float ----------------------------------------------------------
+        // Exact IEEE-754: `+`, `-` and `*` round once to nearest-even, which is
+        // what the manual says these do, and `mul_add` is `v_fma_f32`'s single
+        // rounding. Min/max are *not* Rust's builtins — see [`crate::float`] —
+        // and the legacy multiply flushes denormals where `v_mul_f32` does not.
+        VAddF32 => (finish(operands, f32::from_bits(a) + f32::from_bits(b)), None),
+        VSubF32 => (finish(operands, f32::from_bits(a) - f32::from_bits(b)), None),
+        VMulF32 => (finish(operands, f32::from_bits(a) * f32::from_bits(b)), None),
+        VMulLegacyF32 => (finish(operands, mul_legacy(f32::from_bits(a), f32::from_bits(b))), None),
+        // `minNum`/`maxNum`: a NaN is ignored unless both are, and -0.0 sorts
+        // below +0.0.
+        VMinF32 => (finish(operands, min_num(f32::from_bits(a), f32::from_bits(b))), None),
+        VMaxF32 => (finish(operands, max_num(f32::from_bits(a), f32::from_bits(b))), None),
+        // `v_fma_f32` multiplies and adds with one rounding; `v_mad_f32` rounds
+        // the product before adding. They differ only where the fused one is
+        // not already exact, which is the whole reason both exist.
+        VFmaF32 => {
+            let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+            (finish(operands, x.mul_add(y, z)), None)
+        }
+        VMadF32 => {
+            let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+            (finish(operands, x * y + z), None)
+        }
+
         _ => unreachable!("{} is not a vector value instruction", op.name()),
     };
 
@@ -120,6 +146,15 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // carry mask in `out.vcc`.
         out.vcc = (operands.vcc & !(1u64 << lane)) | (u64::from(vcc) << lane);
     }
+}
+
+/// A float result on its way to a VGPR: the VOP3 clamp bit, then the bits.
+///
+/// The clamp is `min(1.0, max(0.0, x))` on the hardware's own min/max, so a
+/// NaN result clamps to `0.0` rather than passing through.
+fn finish(operands: &Operands, value: f32) -> u32 {
+    let value = if operands.clamp() { clamp_01(value) } else { value };
+    value.to_bits()
 }
 
 /// The bits of `mask` below `lane`: the `v_mbcnt_*` count.
@@ -136,6 +171,7 @@ fn below(lane: usize) -> u64 {
 fn predicate(op: Op, a: u32, b: u32) -> bool {
     use Op::*;
     let (sa, sb) = (a as i32, b as i32);
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
     match op {
         VCmpFI32 | VCmpxFI32 | VCmpFU32 | VCmpxFU32 => false,
         VCmpTI32 | VCmpxTI32 | VCmpTU32 | VCmpxTU32 => true,
@@ -151,8 +187,40 @@ fn predicate(op: Op, a: u32, b: u32) -> bool {
         VCmpLeU32 | VCmpxLeU32 => a <= b,
         VCmpGtU32 | VCmpxGtU32 => a > b,
         VCmpGeU32 | VCmpxGeU32 => a >= b,
+        // The `f32` rows. An IEEE compare is false for a NaN, so the ordered
+        // rows are false and `o`/`u` are the ordered/unordered pair; the `n`
+        // rows are the negation of their counterpart, which is why
+        // `v_cmp_nge_f32` is true for a NaN and `v_cmp_ge_f32` is not. -0.0
+        // and +0.0 compare equal, as IEEE says.
+        VCmpFF32 | VCmpxFF32 => false,
+        VCmpTF32 | VCmpxTF32 => true,
+        VCmpLtF32 | VCmpxLtF32 => x < y,
+        VCmpEqF32 | VCmpxEqF32 => x == y,
+        VCmpLeF32 | VCmpxLeF32 => x <= y,
+        VCmpGtF32 | VCmpxGtF32 => x > y,
+        // `lg` is *less or greater* -- the ordered not-equal, false for a NaN --
+        // which is why it is written out here and `neq` is a row of its own.
+        VCmpLgF32 | VCmpxLgF32 => !unordered(x, y) && x != y,
+        VCmpGeF32 | VCmpxGeF32 => x >= y,
+        VCmpOF32 | VCmpxOF32 => !unordered(x, y),
+        VCmpUF32 | VCmpxUF32 => unordered(x, y),
+        VCmpNgeF32 | VCmpxNgeF32 => unordered(x, y) || x < y,
+        VCmpNlgF32 | VCmpxNlgF32 => unordered(x, y) || x == y,
+        VCmpNgtF32 | VCmpxNgtF32 => unordered(x, y) || x <= y,
+        VCmpNleF32 | VCmpxNleF32 => unordered(x, y) || x > y,
+        VCmpNeqF32 | VCmpxNeqF32 => unordered(x, y) || x != y,
+        VCmpNltF32 | VCmpxNltF32 => unordered(x, y) || x >= y,
         _ => unreachable!("{} is not a compare", op.name()),
     }
+}
+
+/// Whether either operand is a NaN: the `u` row, and the prefix of every `n`.
+///
+/// The `n` rows are "not ordered and ..." rather than "not (...)", which is
+/// the difference on a NaN -- so they are spelt with this and not by negating
+/// the row above.
+fn unordered(x: f32, y: f32) -> bool {
+    x.is_nan() || y.is_nan()
 }
 
 /// The manual's predicate, on the 64-bit unsigned family: each source is a pair

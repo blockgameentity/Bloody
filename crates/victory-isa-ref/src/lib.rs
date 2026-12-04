@@ -21,16 +21,24 @@
 //! translator accepts ([`Op`]), and a single-instruction entry point
 //! ([`run_one`]) taking operand values and answering outputs.
 //!
-//! Still integer and scalar: no floating point, no 16-bit packing beyond
-//! `s_pack_ll_b32_b16`, no memory, no wave control. Every vector op that was
-//! here has its SGPR form, and the compares carry the manual's whole predicate
-//! table, so a wrong predicate (`lt` for `le`, `ge` for `gt`) is a failing test
-//! rather than a picture nobody can explain.
+//! The float half is here too, and it is where an emitter is easiest to get
+//! wrong: `v_add/sub/mul_f32`, `v_fma_f32` against `v_mad_f32` (one rounding
+//! against two), `v_min/max_f32` as IEEE `minNum`/`maxNum`, `v_mul_legacy_f32`
+//! with its denormal flush, the VOP3 clamp bit, and the whole sixteen-row
+//! `v_cmp_*_f32` family. **No fast-math**: every rule is IEEE-754 exact, and
+//! [`float`] says why min/max are written out rather than taken from `f32`.
+//!
+//! Still missing: 16-bit packing beyond `s_pack_ll_b32_b16`, `f64`, the
+//! transcendental and conversion forms, memory and wave control. Every vector
+//! op that was here has its SGPR form, and the compares carry the manual's
+//! whole predicate table, so a wrong predicate (`lt` for `le`, `ge` for `gt`)
+//! is a failing test rather than a picture nobody can explain.
 
 #![forbid(unsafe_code)]
 
 mod alu;
 mod bits;
+pub mod float;
 pub mod mask;
 pub mod op;
 pub mod reg;
@@ -40,6 +48,8 @@ pub mod run;
 mod tests;
 #[cfg(test)]
 mod tests_edges;
+#[cfg(test)]
+mod tests_float;
 
 pub use op::{Dest, Op, OpInfo};
 pub use reg::{Lanes, Mask, SGPR_COUNT, VGPR_COUNT, WAVE_LANES, Wave};

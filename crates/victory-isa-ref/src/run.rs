@@ -104,6 +104,9 @@ pub struct Operands {
     pub literal: u32,
     /// The lane window, for the instructions whose operand is lane-varying.
     pub field: Field,
+    /// The VOP3 `clamp` bit: whether a float result is limited to `0.0..=1.0`.
+    /// No operand of any other kind reads it.
+    pub clamp: bool,
 }
 
 impl Default for Operands {
@@ -116,6 +119,7 @@ impl Default for Operands {
             vcc: 0,
             literal: 0,
             field: Field::default(),
+            clamp: false,
         }
     }
 }
@@ -164,6 +168,17 @@ impl Operands {
     pub fn lane(mut self, lane: usize) -> Operands {
         self.field = Field::at(lane);
         self
+    }
+
+    /// The same operands with the VOP3 clamp bit set (or cleared).
+    pub fn with_clamp(mut self, clamp: bool) -> Operands {
+        self.clamp = clamp;
+        self
+    }
+
+    /// The VOP3 clamp bit, which a float result applies before it is stored.
+    pub(crate) fn clamp(&self) -> bool {
+        self.clamp
     }
 
     /// Source `i`, as the instruction reads it at the field's lane.
