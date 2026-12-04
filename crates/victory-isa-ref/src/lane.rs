@@ -15,8 +15,9 @@
 //!
 //! A `None` from [`dpp16`] means the control does not write the lane: a
 //! `row_shl`/`row_shr` whose source leaves its row is not performed on that
-//! lane unless `bound_ctrl` is set, and `bound_ctrl` is not decoded yet (see
-//! `docs/decisions/0009-wave64-lane-width.md`).
+//! lane unless `bound_ctrl` is set, and then the console reads **zero** there
+//! rather than a neighbour of the row below — see [`dpp16`] and
+//! `docs/decisions/0009-wave64-lane-width.md`.
 
 use crate::reg::Mask;
 
@@ -47,25 +48,37 @@ pub fn swizzle(offset: u16, lane: usize) -> usize {
 }
 
 /// A DPP16 control word's source lane, `None` where it does not write.
-pub fn dpp16(ctrl: u16, lane: usize) -> Option<usize> {
+///
+/// `bound_ctrl` decides what a lane whose `row_shl`/`row_shr` source leaves
+/// the row does. Clear: the lane is not written at all, which is `None`. Set:
+/// the manual's DPP16 table keeps the source *inside the row* and gives that
+/// lane zero instead of a neighbour's word — so the answer is the row's
+/// clamped edge, lane 15 of the row for a shift left and lane 0 of it for a
+/// shift right, and a caller that wants the value the console reads must zero
+/// it there rather than read the edge lane's own word.
+pub fn dpp16(ctrl: u16, lane: usize, bound_ctrl: bool) -> Option<usize> {
     let row = lane & !15;
     let within = lane & 15;
     Some(match ctrl {
         // Quad permutation: the same selection `quad_perm` makes.
         0x000..=0x0FF => quad_perm(ctrl as u8, lane),
         // Shift along the row. A source that leaves the row is out of bounds:
-        // with `bound_ctrl` clear the lane is not written, and with it set the
-        // source reads zero, which is the caller's business either way.
+        // with `bound_ctrl` clear the lane is not written at all, and with it
+        // set the table bounds the source to the row's edge and zeroes the
+        // data there.
         0x101..=0x10F => {
             let step = usize::from(ctrl & 0xF);
             if within + step > 15 {
-                return None;
+                return bound_ctrl.then_some(row | 15);
             }
             row | (within + step)
         }
         0x111..=0x11F => {
             let step = usize::from(ctrl & 0xF);
-            return within.checked_sub(step).map(|at| row | at);
+            return match within.checked_sub(step) {
+                Some(at) => Some(row | at),
+                None => bound_ctrl.then_some(row),
+            };
         }
         // Rotate right inside the row: wraps, so it always writes.
         0x121..=0x12F => {

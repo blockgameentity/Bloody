@@ -45,13 +45,25 @@ lanes.
    `emitter/masks.rs` carries both dwords of EXEC and VCC
    (`crates/victory-spirv-emit/src/emitter/masks.rs:1`), and
    `structure/masks.rs:68` sizes a constant lane set by `wave64`.
-3. **`bound_ctrl`.** The decoder carries it
-   (`victory_shader::gfx10::Dpp::Row::bound_ctrl`) and the emitter does not
-   read it. With it clear, a `row_shl`/`row_shr` whose source leaves the row
-   writes nothing, which is what the emitter now does; with it set the source
-   reads zero instead. `row_shr` is the unhandled half: it emits
-   `lane - step`, which reads a lane of the row below when the source leaves
-   the row.
+3. **`bound_ctrl` — done, with one piece left.** Both halves of the flag are
+   now lowered, on both sides. The reference takes it as an argument —
+   `lane::dpp16(ctrl, lane, bound_ctrl)` — and answers `None` for a
+   `row_shl`/`row_shr` lane whose source leaves the row when it is clear, and
+   the row's clamped edge (lane 15 of the row for a shift left, lane 0 of it
+   for a shift right, per the manual's DPP16 table) when it is set. The
+   emitter reads the same flag: `dpp_index` clamps such a lane's source index
+   into its row instead of letting it cross into the row below, and
+   `Emitter::dpp_write` — called from `vector.rs` on the way to the store —
+   applies the row/bank masks *and* `bound_ctrl`: with the flag clear the
+   bounded lanes keep the destination's old word, and with it set they read
+   zero. `row_shr` no longer emits `lane - step`; it selects the row's first
+   lane for the lanes that leave the row, exactly as `row_shl` does. The
+   `OpSelect` count is what `tests_lane.rs` in `victory-spirv-emit` asserts,
+   since a shuffle's operands are not observable from the module alone.
+   What remains is the `bound_ctrl` of **`v_permlane16_b32`/`v_permlanex16_b32`**
+   (`emitter/vector.rs`), whose "out of range reads zero" rule is the
+   permlane row rather than a DPP row, and is not needed by any title shader
+   translated so far.
 4. **`ds_swizzle_b32`'s group of 32** (`emitter/lds.rs:88-136`) and
    **`ds_bpermute_b32`'s** (`emitter/lds.rs:135`) are correct as written: both
    permutations are defined inside a group of 32 on the console, so a wave64

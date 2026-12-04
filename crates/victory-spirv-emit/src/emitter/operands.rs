@@ -138,8 +138,10 @@ impl<'a> Emitter<'a> {
             && let Ok(lane) = self.lane_index(b)
         {
             let index = match v.dpp {
-                Some(victory_shader::gfx10::Dpp::Row { ctrl, .. }) if super::dpp::known(ctrl) => {
-                    self.dpp_index(b, ctrl, lane)
+                Some(victory_shader::gfx10::Dpp::Row { ctrl, bound_ctrl, .. })
+                    if super::dpp::known(ctrl) =>
+                {
+                    self.dpp_index(b, ctrl, bound_ctrl, lane)
                 }
                 Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => {
                     Some(self.dpp8_index(b, sel, lane))

@@ -516,6 +516,18 @@ impl<'a> Emitter<'a> {
         } else {
             result
         };
+        // A DPP16 writes only the lanes its row/bank masks name — and, for a
+        // `row_shl`/`row_shr` whose source leaves the row, only those lanes
+        // `bound_ctrl` allows, reading zero in them when it is set. The lanes
+        // it does not write keep the destination's old word.
+        let result = match v.dpp {
+            Some(victory_shader::gfx10::Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, .. })
+                if super::dpp::known(ctrl) =>
+            {
+                self.dpp_write(b, ctrl, row_mask, bank_mask, bound_ctrl, inst, dst, result)?
+            }
+            _ => result,
+        };
         // An SDWA destination selects which bytes of the dword receive the
         // result and what the rest hold, so the dword is assembled before the
         // store rather than after it.

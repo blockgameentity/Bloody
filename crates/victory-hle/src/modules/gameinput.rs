@@ -15,7 +15,9 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::LazyLock;
+
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -494,7 +496,7 @@ pub struct Hub {
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -1219,16 +1221,16 @@ extern "win64" fn unregister_callback(this: This, token: u64, timeout: u64) -> b
         if running.count() == 0 {
             return true;
         }
-        state = match deadline {
-            None => hub.returned.wait(state).unwrap_or_else(PoisonError::into_inner),
+        // `parking_lot` has no poisoning: the wait cannot fail.
+        match deadline {
+            None => hub.returned.wait(&mut state),
             Some(deadline) => {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
-                let waited = hub.returned.wait_timeout(state, left);
-                waited.unwrap_or_else(PoisonError::into_inner).0
+                hub.returned.wait_for(&mut state, left);
             }
-        };
+        }
     }
 }
 
@@ -1956,15 +1958,15 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn mouse(&mut self) -> Option<MouseState> { self.0.lock().unwrap().mouse }
+        fn mouse(&mut self) -> Option<MouseState> { self.0.lock().mouse }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            self.0.lock().unwrap().pads[slot]
+            self.0.lock().pads[slot]
         }
         fn keys(&mut self) -> Vec<KeyState> {
-            self.0.lock().unwrap().keys.clone()
+            self.0.lock().keys.clone()
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
+            self.0.lock().rumble.push((slot, low, high));
         }
     }
 
@@ -2007,7 +2009,7 @@ mod tests {
     ) {
         // SAFETY: the test passes its log and one of the hub's devices.
         let (log, index) = unsafe { (&*(context as *const Log), (*device).index) };
-        log.lock().unwrap().push((index, current, previous));
+        log.lock().push((index, current, previous));
     }
 
     fn register(hub: &Hub, kind: u32, enumeration: u32, log: &Log) -> u64 {
@@ -2103,9 +2105,9 @@ mod tests {
             let (hub, host) = fake_with(one_pad);
             let log = Log::default();
             register(hub, MOUSE_KIND, 2, &log);
-            assert!(log.lock().unwrap().is_empty());
+            assert!(log.lock().is_empty());
             let sample = MouseState { position_x: 30, position_y: -12, buttons: 1, ..Default::default() };
-            host.lock().unwrap().mouse = Some(sample);
+            host.lock().mouse = Some(sample);
             hub.poll();
             let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
             let mut got = MouseState::default();
@@ -2114,10 +2116,10 @@ mod tests {
             assert_eq!(got, sample);
             assert!(!get(r, std::ptr::null_mut()));
             release(r);
-            host.lock().unwrap().mouse = None;
+            host.lock().mouse = None;
             hub.poll();
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
-            assert_eq!(*log.lock().unwrap(), [(MOUSE, STATUS_CONNECTED, 0), (MOUSE, 0, STATUS_CONNECTED)]);
+            assert_eq!(*log.lock(), [(MOUSE, STATUS_CONNECTED, 0), (MOUSE, 0, STATUS_CONNECTED)]);
         }
     }
 
@@ -2143,16 +2145,16 @@ mod tests {
         register(hub, GAMEPAD_KIND, 2, &log);
         // Blocking enumeration ran before registration returned: with no
         // host pad the keyboard's stand-in is the only one.
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        assert_eq!(*log.lock(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        host.lock().unwrap().pads[1] = Some(PadState {
+        host.lock().pads[1] = Some(PadState {
             buttons: A,
             left_x: 0.5,
             ..Default::default()
         });
         hub.poll();
         assert_eq!(
-            log.lock().unwrap()[1..],
+            log.lock()[1..],
             [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
         );
 
@@ -2166,7 +2168,7 @@ mod tests {
         release(again);
 
         std::thread::sleep(Duration::from_millis(2));
-        host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
+        host.lock().pads[1].as_mut().unwrap().buttons = B;
         hub.poll();
         let second = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(second).buttons, B);
@@ -2184,10 +2186,10 @@ mod tests {
             release(r);
         }
 
-        host.lock().unwrap().pads[1] = None;
+        host.lock().pads[1] = None;
         hub.poll();
         assert_eq!(
-            log.lock().unwrap()[3..],
+            log.lock()[3..],
             [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
         );
         assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
@@ -2202,10 +2204,10 @@ mod tests {
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, KEYBOARD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
+        assert_eq!(*log.lock(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
         let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
-        host.lock().unwrap().keys = keys.clone();
+        host.lock().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "win64" fn(*const Reading) -> u32, _>(r, 0x70);
@@ -2255,29 +2257,29 @@ mod tests {
         let (hub, host) = fake_with(true);
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        assert_eq!(*log.lock(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
             _ => unreachable!(),
         };
-        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().keys = vec![key(b'D')];
         hub.poll();
         assert_eq!(pad(hub).left_x, 1.0);
         // A pad is switched on, in any slot: its input arrives, beside the
         // keyboard's, and no device comes or goes.
-        host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
+        host.lock().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
         hub.poll();
         let p = pad(hub);
         assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
         let device: *const Device = &hub.devices[FALLBACK];
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        assert_eq!(host.lock().rumble, [(2, u16::MAX, 0)]);
         // And off again.
-        host.lock().unwrap().pads[2] = None;
-        host.lock().unwrap().keys.clear();
+        host.lock().pads[2] = None;
+        host.lock().keys.clear();
         hub.poll();
         assert_eq!(pad(hub), PadState::default());
-        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().len(), 1);
         assert!(!hub.state().slots[2].connected);
     }
 
@@ -2286,15 +2288,15 @@ mod tests {
         let (hub, host) = fake();
         let log = Log::default();
         let token = register(hub, GAMEPAD_KIND, ASYNC_ENUMERATION, &log);
-        assert!(log.lock().unwrap().is_empty());
+        assert!(log.lock().is_empty());
         hub.poll();
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        assert_eq!(*log.lock(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
         let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
         assert!(unregister(&hub.object, token, 5000));
-        host.lock().unwrap().pads[0] = Some(PadState::default());
+        host.lock().pads[0] = Some(PadState::default());
         hub.poll();
-        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().len(), 1);
     }
 
     #[test]
@@ -2339,7 +2341,7 @@ mod tests {
             register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, 0, context, Some(slow), &mut token),
             S_OK
         );
-        host.lock().unwrap().pads[1] = Some(PadState::default());
+        host.lock().pads[1] = Some(PadState::default());
         let poller = std::thread::spawn(|| hub.poll());
         while !INSIDE.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
@@ -2358,10 +2360,63 @@ mod tests {
         leave.join().unwrap();
     }
 
+    /// A poll on one thread and a reading taken on another: the state lock
+    /// hands the writer's reading over, and the reader's own lock does not
+    /// stop the writer.
+    #[test]
+    fn a_polled_reading_reaches_another_thread() {
+        let (hub, host) = fake();
+        let buttons = |hub: &Hub| match &hub.state().slots[0].history.back().unwrap().value {
+            Value::Pad(pad) => pad.buttons,
+            _ => unreachable!(),
+        };
+        host.lock().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(buttons(hub), 0);
+        let published = AtomicU32::new(0);
+        let seen = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for bit in [A, B] {
+                    host.lock().pads[0].as_mut().unwrap().buttons = bit;
+                    hub.poll();
+                    published.store(bit, Ordering::SeqCst);
+                    // The next poll waits for the reader to have this one.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while seen.load(Ordering::SeqCst) != bit {
+                        assert!(Instant::now() < deadline, "the reader missed {bit:#x}");
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut last = 0;
+                for _ in 0..2 {
+                    let want = loop {
+                        let bit = published.load(Ordering::SeqCst);
+                        if bit != last {
+                            break bit;
+                        }
+                        assert!(Instant::now() < deadline, "no second reading");
+                        std::thread::yield_now();
+                    };
+                    while buttons(hub) != want {
+                        assert!(Instant::now() < deadline, "no reading {want:#x}");
+                        std::thread::yield_now();
+                    }
+                    seen.store(want, Ordering::SeqCst);
+                    last = want;
+                }
+            });
+        });
+        assert_eq!(buttons(hub), B);
+    }
+
     #[test]
     fn devices_are_found_by_id_and_rumble_reaches_the_host() {
         let (hub, host) = fake();
-        host.lock().unwrap().pads[2] = Some(PadState::default());
+        host.lock().pads[2] = Some(PadState::default());
         hub.poll();
         let device = &hub.devices[2] as *const Device;
         let info = slot::<extern "win64" fn(*const Device) -> *const u8, _>(device, 0x18);
@@ -2382,7 +2437,7 @@ mod tests {
         rumble(device, &[0.5, 1.0, 1.0, 1.0]);
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+        assert_eq!(host.lock().rumble, [(2, 32767, 65535), (2, 0, 0)]);
     }
     /// A recorded session is replayed frame by frame through the source the
     /// hub polls: the button a scenario presses is down for the frames it

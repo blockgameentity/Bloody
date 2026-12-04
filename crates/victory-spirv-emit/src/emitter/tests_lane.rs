@@ -32,6 +32,47 @@ fn v_readfirstlane_is_a_broadcast() {
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
 }
 
+/// `v_mov_b32 v1, v2 row_shr:1`: the source index is selected, never
+/// `lane - step`. That subtraction read a lane of the row *below* when the
+/// source left the row, so the index is now `OpSelect`ed against the row's
+/// first lane, and the write itself is selected against the old destination in
+/// the lanes the control does not write.
+#[test]
+fn dpp_row_shr_does_not_emit_an_unguarded_subtract() {
+    let mut words = Vec::new();
+    // `v_mov_b32 v1, v0`: src0's field is `0xFA` (DPP16) so the real operand is
+    // the next dword's low byte, which is `v0`. Both masks are all-ones, so
+    // every lane is written and only the index select is on the module.
+    words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA);
+    words.push(0x111 << 8 | 0x0F << 24 | 0x0F << 28);
+    words.push(0xBF81_0000); // s_endpgm
+    let module = compute_module(&words, 8);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1, "one shuffle");
+    // The bound predicate (`within < step`) is one select on the index and,
+    // because the masks write every lane, nothing else needs selecting.
+    let selects = count(&module, Op::Select);
+    assert!(selects >= 1, "the index is selected, got {selects}");
+}
+
+/// With `bound_ctrl` set the same instruction still selects — the bounded
+/// lane reads zero rather than the row's edge — and with the column masks
+/// narrowed the lanes outside them are selected back to the old word.
+#[test]
+fn dpp_row_shl_selects_the_lanes_the_control_does_not_write() {
+    let mut words = Vec::new();
+    // `v_mov_b32 v1, v0 row_shl:2` with `row_mask:0x1` (only the wave's first
+    // row of 16) and `bank_mask:0x5` (banks 0 and 2), `bound_ctrl` set.
+    words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA);
+    words.push(0x102 << 8 | 1 << 19 | 0x5 << 24 | 0x1 << 28);
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 8);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
+    // One select zeroes the bounded lanes, one restores the old word outside
+    // the row and bank masks.
+    let selects = count(&module, Op::Select);
+    assert!(selects >= 2, "bound and write masks both selected, got {selects}");
+}
+
 /// `row_bcast15` (0x142) and `row_bcast31` (0x143) were not `dpp::known`, so a
 /// DPP carrying either was dropped: the source was read as the lane's own
 /// value, with no permutation and no refusal. Both are now permutations,

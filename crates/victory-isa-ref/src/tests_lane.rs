@@ -22,7 +22,9 @@ fn counting_source() -> Source {
 
 /// The lanes `from..to` read, as a list.
 fn reads(ctrl: u16, from: usize, to: usize) -> Vec<usize> {
-    (from..to).map(|n| dpp16(ctrl, n).expect("this control writes every lane")).collect()
+    (from..to)
+        .map(|n| dpp16(ctrl, n, false).expect("this control writes every lane"))
+        .collect()
 }
 
 // --- ds_swizzle_b32 ---------------------------------------------------------
@@ -65,9 +67,9 @@ fn swizzle_bitmask_mode_stays_inside_the_lane_32_lane_group() {
 #[test]
 fn dpp_quad_perm_permutes_every_quad_of_a_64_lane_wave() {
     assert_eq!(reads(0x0039, 0, 8), vec![1, 2, 3, 0, 5, 6, 7, 4]);
-    assert_eq!(dpp16(0x0039, 63), Some(60));
+    assert_eq!(dpp16(0x0039, 63, false), Some(60));
     // A quad never crosses a row of 16, so lane 15 stays inside its quad.
-    assert_eq!(dpp16(0x0039, 15), Some(12));
+    assert_eq!(dpp16(0x0039, 15, false), Some(12));
     assert_eq!(quad_perm(0x39, 44), 45);
 }
 
@@ -100,27 +102,63 @@ fn dpp_row_share_and_xmask_keep_the_row_a_lane_is_in() {
     assert_eq!(reads(0x153, 48, 52), vec![51; 4]);
     // `row_xmask` with a mask of zero is the identity; with 1 it swaps
     // neighbouring lanes inside the row, and lane 32 is not lane 33.
-    assert_eq!(dpp16(0x160, 33), Some(33));
-    assert_eq!(dpp16(0x161, 33), Some(32));
-    assert_eq!(dpp16(0x161, 34), Some(35));
-    assert_eq!(dpp16(0x161, 32), Some(33));
+    assert_eq!(dpp16(0x160, 33, false), Some(33));
+    assert_eq!(dpp16(0x161, 33, false), Some(32));
+    assert_eq!(dpp16(0x161, 34, false), Some(35));
+    assert_eq!(dpp16(0x161, 32, false), Some(33));
 }
 
 /// A `row_shl`/`row_shr` whose source leaves the row writes nothing, and one
 /// that stays reads its neighbour: the boundary is the row's, not the wave's.
 #[test]
 fn dpp_row_shift_stops_at_the_row_boundary() {
-    assert_eq!(dpp16(0x101, 3), Some(4));
-    assert_eq!(dpp16(0x101, 15), None);
-    assert_eq!(dpp16(0x101, 63), None);
-    assert_eq!(dpp16(0x111, 4), Some(3));
-    assert_eq!(dpp16(0x111, 16), None);
-    assert_eq!(dpp16(0x111, 63), Some(62));
+    assert_eq!(dpp16(0x101, 3, false), Some(4));
+    assert_eq!(dpp16(0x101, 15, false), None);
+    assert_eq!(dpp16(0x101, 63, false), None);
+    assert_eq!(dpp16(0x111, 4, false), Some(3));
+    assert_eq!(dpp16(0x111, 16, false), None);
+    assert_eq!(dpp16(0x111, 63, false), Some(62));
     // `row_ror` wraps, so it writes every lane.
-    assert_eq!(dpp16(0x121, 16), Some(31));
-    assert_eq!(dpp16(0x121, 63), Some(62));
+    assert_eq!(dpp16(0x121, 16, false), Some(31));
+    assert_eq!(dpp16(0x121, 63, false), Some(62));
     // An unknown control is not a permutation at all.
-    assert_eq!(dpp16(0x0FF0, 0), None);
+    assert_eq!(dpp16(0x0FF0, 0, false), None);
+    assert_eq!(dpp16(0x0FF0, 0, true), None);
+}
+
+/// With `bound_ctrl` set the shift writes every lane, and a lane whose source
+/// left the row reads the row's clamped edge — lane 15 of it for `row_shl:1`,
+/// lane 0 of it for `row_shr:1` — which the caller zeroes. At 64 lanes that is
+/// four rows of 16, and lane 63 is in the last one.
+#[test]
+fn dpp_row_shift_with_bound_ctrl_reads_the_row_edge() {
+    // `row_shl:1`: lanes 15, 31, 47, 63 read lane 15 of their own row.
+    assert_eq!(dpp16(0x101, 15, true), Some(15));
+    assert_eq!(dpp16(0x101, 31, true), Some(31));
+    assert_eq!(dpp16(0x101, 47, true), Some(47));
+    assert_eq!(dpp16(0x101, 63, true), Some(63));
+    // The lanes that stay inside the row are unaffected by the flag.
+    for n in (0..64).filter(|n| n & 15 != 15) {
+        assert_eq!(dpp16(0x101, n, true), dpp16(0x101, n, false));
+    }
+    // `row_shr:1`: lanes 0, 16, 32, 48 read lane 0 of their own row.
+    assert_eq!(dpp16(0x111, 0, true), Some(0));
+    assert_eq!(dpp16(0x111, 16, true), Some(16));
+    assert_eq!(dpp16(0x111, 32, true), Some(32));
+    assert_eq!(dpp16(0x111, 48, true), Some(48));
+    assert_eq!(dpp16(0x111, 1, true), Some(0));
+    for n in (0..64).filter(|n| n & 15 != 0) {
+        assert_eq!(dpp16(0x111, n, true), dpp16(0x111, n, false));
+    }
+    // A shift whose source leaves the row by two lanes clamps the same way.
+    assert_eq!(dpp16(0x102, 14, true), Some(15));
+    assert_eq!(dpp16(0x102, 13, true), Some(15));
+    assert_eq!(dpp16(0x102, 30, true), Some(31));
+    assert_eq!(dpp16(0x112, 17, true), Some(16));
+    // A shift of zero has no encoding of its own: 0x100 and 0x110 are outside
+    // every arm, so neither control is a permutation with the flag either.
+    assert_eq!(dpp16(0x100, 63, true), None);
+    assert_eq!(dpp16(0x110, 63, true), None);
 }
 
 /// The masks decide which rows and banks a DPP writes: four rows of 16 and

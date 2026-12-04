@@ -14,10 +14,12 @@
 //! control, and is refused until a title needs it: its selector picks a lane
 //! *byte* and there are two encodings in the wild.
 
+use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::Emitter;
+use crate::Error;
 
 /// The first lane of the wave, which is the subgroup `OpGroupNonUniform*`
 /// operations take.
@@ -38,9 +40,18 @@ impl Emitter<'_> {
     /// Every arm computes the source lane from the reading lane, so the result
     /// is one index per lane and the shuffle is a single instruction. `None`
     /// for a control this does not know, which refuses rather than guesses.
-    pub(crate) fn dpp_index(&mut self, b: &mut Builder, ctrl: u16, lane: Id) -> Option<Id> {
+    pub(crate) fn dpp_index(
+        &mut self,
+        b: &mut Builder,
+        ctrl: u16,
+        bound_ctrl: bool,
+        lane: Id,
+    ) -> Option<Id> {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
+        // `lane_index` is an `i32` (the register file's type) and every index
+        // here is a `u32`, so `OpSelect`'s objects match the type it is given.
+        let lane = b.bitcast(u32_, lane);
         // `lane & 0x30`: which row of 16 the lane is in.
         let row_base = {
             let mask = b.constant_u32(0x30);
@@ -71,13 +82,15 @@ impl Emitter<'_> {
                 let picked = b.bitwise_and(u32_, shifted, three);
                 b.bitwise_or(u32_, picked, quad_base)
             }
-            // `row_shl`: read from `counter` lanes further along the row, and
-            // a lane that would leave the row reads lane 0 of it when
-            // `bound_ctrl` is set (and its own value otherwise, which the
-            // caller's select leaves alone because the index is out of range).
+            // `row_shl`: read from `step` lanes further along the row. A lane
+            // whose source would leave the row is the one the caller's write
+            // mask drops (with `bound_ctrl` clear) or zeroes (`bound_ctrl`
+            // set, the index is the row's last lane and the caller zeroes
+            // the read), so the index here is clamped into the row: `lane`
+            // when clear, the row's lane 15 when set.
             0x101..=0x10F => {
                 // `lane + step`, and a lane whose source would leave the row
-                // reads itself rather than the lane of the *next* row it
+                // falls back rather than reading the lane of the *next* row it
                 // would have reached (`row_base + lane + step` counted the
                 // row twice and was off by a row above lane 15).
                 let step_count = u32::from(ctrl & 0xF);
@@ -85,13 +98,24 @@ impl Emitter<'_> {
                 let moved = b.iadd(u32_, lane, step);
                 let row_end = b.constant_u32(0x10 - step_count.min(15));
                 let past = b.uge(bool_, within, row_end);
-                b.select(u32_, past, lane, moved)
+                let clamped = if bound_ctrl {
+                    let fifteen = b.constant_u32(15);
+                    b.bitwise_or(u32_, row_base, fifteen)
+                } else {
+                    lane
+                };
+                b.select(u32_, past, clamped, moved)
             }
-            // `row_shr`: the same, backwards.
+            // `row_shr`: the same, backwards — never `lane - step`, which read
+            // the row *below* when the source left this one. The row's lane 0
+            // is the clamped source when bound and the caller zeroes it.
             0x111..=0x11F => {
-                let step = b.constant_u32(u32::from(ctrl & 0xF));
+                let step_count = u32::from(ctrl & 0xF);
+                let step = b.constant_u32(step_count);
                 let moved = b.isub(u32_, lane, step);
-                moved
+                let before = b.ult(bool_, within, step);
+                let clamped = if bound_ctrl { row_base } else { lane };
+                b.select(u32_, before, clamped, moved)
             }
             // `row_ror`: right within the row, wrapping to its start.
             0x121..=0x12F => {
@@ -167,10 +191,79 @@ impl Emitter<'_> {
         b.bitwise_or(u32_, base, picked)
     }
 
+    /// The lanes whose `row_shl`/`row_shr` source leaves the row, for a
+    /// control that has one, or `None` for every control that always writes.
+    ///
+    /// The manual's DPP16 table bounds such a source to the row — the row's
+    /// last lane for a shift left, its first for a shift right — and gives
+    /// that lane **zero** data when `bound_ctrl` is set. With `bound_ctrl`
+    /// clear the lane is not written at all. Both are this one predicate.
+    pub(crate) fn dpp_bounded(&mut self, b: &mut Builder, ctrl: u16, lane: Id) -> Option<Id> {
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        let lane = b.bitcast(u32_, lane);
+        let within = {
+            let mask = b.constant_u32(0xF);
+            b.bitwise_and(u32_, lane, mask)
+        };
+        match ctrl {
+            0x101..=0x10F => {
+                let step_count = u32::from(ctrl & 0xF);
+                let row_end = b.constant_u32(0x10 - step_count.min(15));
+                Some(b.uge(bool_, within, row_end))
+            }
+            0x111..=0x11F => {
+                let step = b.constant_u32(u32::from(ctrl & 0xF));
+                Some(b.ult(bool_, within, step))
+            }
+            _ => None,
+        }
+    }
+
+    /// The word a DPP16 leaves in this lane: what the permutation read, zero
+    /// in a lane `bound_ctrl` bounds out of the row, and the destination's old
+    /// word in every lane the row/bank masks do not write.
+    ///
+    /// A lane is a register-file entry of its own, so "does not write" is a
+    /// select against the old value and not a skip. The masks are taken of the
+    /// same lane index the source index was computed from.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dpp_write(
+        &mut self,
+        b: &mut Builder,
+        ctrl: u16,
+        row_mask: u8,
+        bank_mask: u8,
+        bound_ctrl: bool,
+        inst: &Inst,
+        dst: Reg,
+        result: Id,
+    ) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let lane = self.lane_index(b)?;
+        let mut writes = self.dpp_writes(b, row_mask, bank_mask, lane);
+        let mut value = result;
+        if let Some(bounded) = self.dpp_bounded(b, ctrl, lane) {
+            if bound_ctrl {
+                let zero = b.constant_i32(0);
+                value = b.select(i32_, bounded, zero, result);
+            } else {
+                let written = b.logical_not(bool_, bounded);
+                writes = b.logical_and(bool_, writes, written);
+            }
+        }
+        let Some(old) = inst.read(dst).and_then(|value| self.load_i32(b, value)) else {
+            return Ok(value);
+        };
+        Ok(b.select(i32_, writes, value, old))
+    }
+
     /// Whether `lane` is one the control's masks let a DPP write.
     pub(crate) fn dpp_writes(&mut self, b: &mut Builder, row_mask: u8, bank_mask: u8, lane: Id) -> Id {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
+        let lane = b.bitcast(u32_, lane);
         let one = b.constant_u32(1);
         // `row_mask` bit `lane >> 4`.
         let row_at = {
