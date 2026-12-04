@@ -98,6 +98,9 @@ pub struct Extensions {
     /// Memory budget/priority, device fault, swapchain maintenance, robust images
     /// (`device/extras.rs`).
     pub extras: super::extras::Extras,
+    /// `VK_KHR_acceleration_structure`, `VK_KHR_ray_tracing_pipeline` and
+    /// `VK_KHR_ray_query` with the feature bits each needs (`ray_tracing.rs`).
+    pub ray_tracing: super::ray_tracing::RayTracing,
 }
 
 impl Extensions {
@@ -143,7 +146,7 @@ impl Extensions {
              dynamic_rendering_unused_attachments={} graphics_pipeline_library={} \
              (fast_linking={}, independent_interpolation={}) shader_object={} \
              depth_clip_enable={} pipeline_creation_cache_control={} \
-             dynamic_primitive_topology_unrestricted={}",
+             dynamic_primitive_topology_unrestricted={} ray_tracing: {}",
             flag(self.extended_dynamic_state),
             flag(self.extended_dynamic_state2),
             flag(self.extended_dynamic_state2_logic_op),
@@ -158,6 +161,7 @@ impl Extensions {
             flag(self.depth_clip_enable),
             flag(self.pipeline_creation_cache_control),
             flag(self.dynamic_primitive_topology_unrestricted),
+            self.ray_tracing.describe(),
         )
     }
 
@@ -185,6 +189,7 @@ impl Extensions {
         );
         tracing::info!("device dynamic state: {}", self.describe());
         tracing::info!("device extras: {}", self.extras.describe());
+        tracing::info!("device ray tracing: {}", self.ray_tracing.describe());
     }
 }
 
@@ -215,6 +220,9 @@ pub(super) struct Offered {
     pub(super) shader_float_controls2: bool,
     pub(super) shader_expect_assume: bool,
     pub(super) pipeline_robustness: bool,
+    /// `ray_tracing.rs`: the ray-tracing groups this adapter offers, with
+    /// `VICTORY_CAPS_MASK` already applied.
+    pub(super) ray_tracing: super::ray_tracing::RayTracing,
 }
 
 impl Offered {
@@ -311,6 +319,13 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
     // structs are locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     let core = query.features;
+    // Said once: the ray-tracing update-after-bind bit rides on this group.
+    let descriptor_indexing = twelve.runtime_descriptor_array == vk::TRUE
+        && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+        && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
+        && twelve.descriptor_binding_partially_bound == vk::TRUE
+        && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE
+        && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE;
     Offered {
         dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
         synchronization2: thirteen.synchronization2 == vk::TRUE,
@@ -322,12 +337,7 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,
-        descriptor_indexing: twelve.runtime_descriptor_array == vk::TRUE
-            && twelve.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
-            && twelve.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
-            && twelve.descriptor_binding_partially_bound == vk::TRUE
-            && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE
-            && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
+        descriptor_indexing,
         vulkan_1_4: api_1_4,
         push_descriptor: api_1_4 && fourteen.push_descriptor == vk::TRUE,
         // `VICTORY_HOST_IMAGE_COPY=0`: images without `HOST_TRANSFER`, uploads
@@ -349,6 +359,15 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         shader_float_controls2: api_1_4 && fourteen.shader_float_controls2 == vk::TRUE,
         shader_expect_assume: api_1_4 && fourteen.shader_expect_assume == vk::TRUE,
         pipeline_robustness: api_1_4 && fourteen.pipeline_robustness == vk::TRUE,
+        // A new `p_next` chain of its own (`ray_tracing.rs`): the three
+        // ray-tracing structs are not in the 1.4 one above, and the mask has
+        // to be applied before anything is promised to a caller.
+        ray_tracing: super::ray_tracing::query(
+            instance,
+            physical,
+            &available_extensions(instance, physical),
+            descriptor_indexing,
+        ),
     }
 }
 

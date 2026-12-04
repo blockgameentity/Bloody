@@ -17,6 +17,7 @@ mod fault_khr;
 mod features;
 mod memory;
 mod queue;
+mod ray_tracing;
 mod shader;
 
 pub use shader::ShaderModule;
@@ -25,6 +26,7 @@ pub use create::{Device, create};
 pub use extras::{Extras, binding_report_asked};
 pub use features::{Eds3, Extensions};
 pub use queue::{PRIORITY, family, wanted};
+pub use ray_tracing::{CapsMask, RayTracing};
 
 #[cfg(test)]
 mod tests;

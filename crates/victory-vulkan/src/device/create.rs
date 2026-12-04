@@ -13,6 +13,7 @@ use super::dynamic_state;
 use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
 use super::queue;
+use super::ray_tracing;
 
 /// `VK_EXT_robustness2`'s name. A literal because this fork's `ash` has no
 /// constant for it: the extension's module is generated only when it is
@@ -401,10 +402,13 @@ fn open(
     enabled.extend(dynamic_offered.extensions());
     let extras_offered = extras::plan(instance, chosen.physical, &available, enabled.contains(&ROBUSTNESS_2_NAME));
     enabled.extend(extras_offered.extensions());
+    let offered = available_features(instance, chosen.physical);
+    // Ray tracing (`device/ray_tracing.rs`): the extension of a group only when
+    // the adapter listed it *and* the feature bit came back, which is already
+    // after `VICTORY_CAPS_MASK` had its say.
+    enabled.extend(offered.ray_tracing.extensions());
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
-
-    let offered = available_features(instance, chosen.physical);
     // `vkCmdPipelineBarrier2` is a `synchronization2` entry point, and calling
     // it without the feature enabled is a null dispatch — a SIGSEGV, not a
     // validation message. The recording layer uses it (`CommandBuffer::barrier`),
@@ -532,6 +536,8 @@ fn open(
     chain = dynamic_chain.link(&dynamic_offered, chain);
     let mut extras_chain = extras::Chain::default();
     chain = extras_chain.link(&extras_offered, chain);
+    let mut ray_chain = ray_tracing::Chain::default();
+    chain = ray_chain.link(&offered.ray_tracing, chain);
     create_info.p_next = chain;
 
     // SAFETY: `create_info` names one family that exists on this adapter, a
@@ -575,6 +581,7 @@ fn open(
         vertex_attribute_instance_rate_divisor: offered.vertex_attribute_instance_rate_divisor,
         shader_subgroup_rotate: offered.shader_subgroup_rotate,
         pipeline_robustness: offered.pipeline_robustness,
+        ray_tracing: offered.ray_tracing,
         ..Extensions::default()
     }
     .with_dynamic(&dynamic_offered).with_extras(extras_offered);
