@@ -790,6 +790,21 @@ impl<'a> Tracer<'a> {
     /// or the program counter. `None` keeps [`Self::why_no_base`]'s refusal.
     fn register_base(&self, lo: Option<Value>, hi: Term) -> Option<Register> {
         let lo = lo?;
+        // A phi every edge of which is a dword the program computed: the
+        // register file already holds what the edge that ran wrote, so the
+        // place the emitter reads is the per-edge base. `VICTORY_ADDRESS_PHI`
+        // keeps it refused unless asked for, because it decides what the
+        // tracker accepts.
+        let joined = crate::emit::address_phi()
+            && self.phis[lo.0 as usize].is_some()
+            && self.joined_in_registers(lo, 0);
+        if joined {
+            let (hi, high) = match hi {
+                Term::Value(h) => (Some(h), 0),
+                Term::Const(c) => (None, c),
+            };
+            return Some(Register { lo, hi, high });
+        }
         // The same decision [`Self::why_no_base`] makes, so the one case this
         // takes is the one that was refused as "an address not from a root
         // parameter": a phi, a load, a program-counter relative address or an
@@ -817,6 +832,44 @@ impl<'a> Tracer<'a> {
             Term::Const(c) => (None, c),
         };
         Some(Register { lo, hi, high })
+    }
+
+    /// Whether every edge into `v`'s phi joins a value the program computes in
+    /// registers: a constant, another such phi, or a dword computed in a
+    /// register. An edge that is a root parameter, the program counter or a
+    /// scalar load names a different place on each edge, so the join stays
+    /// refused with its own reason.
+    fn joined_in_registers(&self, v: Value, depth: usize) -> bool {
+        let Some((block, index)) = self.phis[v.0 as usize] else {
+            return false;
+        };
+        if depth >= MAX_JOINS {
+            return false;
+        }
+        self.p.blocks[block].phis[index]
+            .args
+            .iter()
+            .all(|arg| match self.origin(*arg) {
+                // The register holds the constant the edge wrote.
+                Term::Const(_) => true,
+                // Another join: the same question one level down.
+                Term::Value(x) if self.phis[x.0 as usize].is_some() => {
+                    self.joined_in_registers(x, depth + 1)
+                }
+                // A place of its own: a dword the edge computed in a
+                // register, through any `v_mov_b32` copies of it. An edge that
+                // is a root parameter (or a copy of one), the program counter,
+                // a scalar load or an undefined register names something else,
+                // so the join is not one address.
+                Term::Value(x) => match self.vorigin(x) {
+                    // A copy of a constant the program folded.
+                    Term::Const(_) => true,
+                    Term::Value(u) => {
+                        self.def(u).is_some()
+                            && self.why_no_base(Some(u)) == "an address not from a root parameter"
+                    }
+                },
+            })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -2109,6 +2162,108 @@ pub(crate) mod tests {
         let ShaderError::Unsupported { what, .. } = err else {
             panic!("{err:?}")
         };
+        assert_eq!(what, "an address from a phi");
+    }
+
+    /// Runs `f` with `VICTORY_ADDRESS_PHI` set as asked and puts the
+    /// environment back however the body ends.
+    fn with_address_phi<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: the tracker only reads the variable, and every test
+                // that sets it goes through here.
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("VICTORY_ADDRESS_PHI", v),
+                        None => std::env::remove_var("VICTORY_ADDRESS_PHI"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("VICTORY_ADDRESS_PHI"));
+        // SAFETY: as `Restore` says.
+        unsafe { std::env::set_var("VICTORY_ADDRESS_PHI", if on { "1" } else { "0" }) };
+        f()
+    }
+
+    /// A `global_load_dword` whose address is joined by control flow: the low
+    /// dword is 4 on one path and 8 on the other, so it is a phi where the
+    /// lanes meet. Both edges are dwords the program computed, so with
+    /// `VICTORY_ADDRESS_PHI` the join is the lane's own address and is carried
+    /// as one.
+    const PHI_ADDRESS_LOAD: &[u32] = &[
+        0x7E04_0280, // 0x0: v_mov_b32 v2, 0
+        0xBF06_8009, // 0x4: s_cmp_eq_u32 s9, 0
+        0xBF85_0002, // 0x8: s_cbranch_scc1 -> 0x14
+        0x7E02_0284, // 0xc: v_mov_b32 v1, 4
+        0xBF82_0001, // 0x10: s_branch -> 0x18
+        0x7E02_0288, // 0x14: v_mov_b32 v1, 8
+        0xDC30_8000,
+        0x037D_0001, // 0x18: global_load_dword v3, v[1:2], off
+        S_ENDPGM,
+    ];
+
+    #[test]
+    fn an_address_joined_by_control_flow_is_a_register_address() {
+        let r = with_address_phi(true, || with_register_address(true, || {
+            track_words(PHI_ADDRESS_LOAD, &[param(Table, 9, 1)], HwStage::Cs)
+        }));
+        let address = r.scalar[0].1;
+        assert_eq!(address.param, REGISTER, "{:?}", r.scalar);
+        let register = address.register.expect("the address's registers");
+        // The low dword is the join, and the register file holds whichever
+        // edge ran, so the base is read rather than chosen here.
+        assert_eq!(register.hi, None);
+        assert_eq!(address.dynamic, None);
+        assert_eq!(address.offset, 0);
+        assert_eq!(address.offset, 0);
+    }
+
+    /// The switch is what carries the join: unset, or set to `0`, keeps the
+    /// refusal that made up the 28 `an address from a phi` of the pack.
+    #[test]
+    fn the_joined_address_is_refused_with_the_switch_off() {
+        let err = with_address_phi(false, || {
+            let code: Vec<u8> = PHI_ADDRESS_LOAD.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+        });
+        let ShaderError::Unsupported { what, .. } = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(what, "an address from a phi");
+    }
+
+    /// An edge that is a dword loaded from memory names no place the program
+    /// computed, so the join keeps its refusal with the switch on.
+    #[test]
+    fn an_address_joined_with_a_loaded_dword_stays_refused() {
+        let words = [
+            0xBE82_0309, // 0x0: s_mov_b32 s2, s9
+            0xBE83_0380, // 0x4: s_mov_b32 s3, 0
+            0xF40C_0001,
+            0xFA00_0000, // 0x8: s_load_dwordx8 s[0:7], s[2:3], null
+            0x7E04_0280, // 0x10: v_mov_b32 v2, 0
+            0xBF06_8009, // 0x14: s_cmp_eq_u32 s9, 0
+            0xBF85_0002, // 0x18: s_cbranch_scc1 -> 0x24
+            0x7E02_0300, // 0x1c: v_mov_b32 v1, s0
+            0xBF82_0001, // 0x20: s_branch -> 0x28
+            0x3402_0086, // 0x24: v_lshlrev_b32 v1, 6, v0
+            0xDC30_8000,
+            0x037D_0001, // 0x28: global_load_dword v3, v[1:2], off
+            S_ENDPGM,
+        ];
+        let err = with_address_phi(true, || {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+        });
+        let ShaderError::Unsupported { what, .. } = err else {
+            panic!("{err:?}")
+        };
+        // One edge's low dword came out of a scalar load, so the join is still
+        // refused for the reason it was.
         assert_eq!(what, "an address from a phi");
     }
 

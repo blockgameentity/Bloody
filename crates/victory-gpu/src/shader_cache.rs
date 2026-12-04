@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 35] = [
+const KEYED: [&str; 36] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -104,6 +104,7 @@ const KEYED: [&str; 35] = [
     // `bvh_node`, `victory-shader`'s `register_address`).
     "VICTORY_BVH_NODE_TEST",
     "VICTORY_REGISTER_ADDRESS",
+    "VICTORY_ADDRESS_PHI",
 ];
 
 /// What identifies a translation beside its container: the translator

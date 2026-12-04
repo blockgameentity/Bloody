@@ -84,7 +84,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS,VICTORY_ADDRESS_PHI";
 
 /// The program being translated, per thread: one slot, so [`with_program`]
 /// and [`program`] see the same one (a function-local `static` would give
@@ -219,6 +219,20 @@ pub fn bvh_ray_query() -> bool {
 /// It decides what the resource tracker accepts, so it is in the cache key.
 pub fn register_address() -> bool {
     on_unless_zero("VICTORY_REGISTER_ADDRESS")
+}
+
+/// Whether an address whose low dword is a phi join is carried as one the
+/// program computes in registers ([`crate::resource::REGISTER`]) instead of
+/// being refused as "an address from a phi".
+///
+/// The tracker keeps one value per place, so a base control flow picks per edge
+/// is a phi it had no room for. The register file already holds the join -- the
+/// edge that ran wrote it -- and a phi whose every edge is a computed dword is
+/// that address, so the emitter lowers it exactly as it lowers any other
+/// register address. Off unless asked for; it decides what the tracker accepts,
+/// so it is in the cache key.
+pub fn address_phi() -> bool {
+    flag("VICTORY_ADDRESS_PHI")
 }
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a

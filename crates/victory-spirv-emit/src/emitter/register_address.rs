@@ -12,7 +12,11 @@
 //! the card.
 //!
 //! Only a per-lane `global_*` load or store gets this far (the tracker carries
-//! no other shape), and every other shape is refused rather than guessed at.
+//! no other shape), unless the program joined the address by control flow:
+//! under `VICTORY_ADDRESS_PHI` a phi whose every edge is a computed dword is
+//! the same address with the base the edge that ran chose, and since the
+//! register file already holds that edge's value, `lo` is the phi itself and
+//! nothing here has to change.
 
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::{Address, Register};
