@@ -71,9 +71,16 @@ measurement or test that proved it.
 - **Our own overhead** (PLAN §16 P10): `VICTORY_ARENA_MAX` caps the glibc arenas
   that held 1.5 GiB, and every `std::sync::Mutex` behind an `into_inner` recovery
   is now `parking_lot`.
-- **Four measured CPU wins**: the SPIR-V module walk 55.3 -> 21.4 ns/module, soak
-  admission 0.89 -> 0.01 ms per 200, a virtual reservation 2.59 us -> 119 ns, and
-  the soak's line reader 75.0 -> 65.4 ms per 200k lines.
+- **The shader gate, 21,513 -> 373 refusals of 26,503.** Two of them were not
+  missing instructions: `victory-spirv`'s operand spill kept only the tail past
+  eight operands (so `OpSwitch` lost its selector), and a barycentric operand was
+  matched by the value in its register instead of the register. What is left is
+  dominated by one `Gs` program whose user-data dwords name no binding
+  (`docs/findings.md`).
+- **Five measured CPU wins**: the SPIR-V module walk 55.3 -> 21.4 ns/module, soak
+  admission 0.89 -> 0.01 ms per 200, a virtual reservation 2.59 us -> 119 ns, the
+  soak's line reader 75.0 -> 65.4 ms per 200k lines, and the builder's per-instruction
+  operand `Vec` 68.1 -> 66.3 us/module.
 
 The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
 `victory-soak gpu-check`.
