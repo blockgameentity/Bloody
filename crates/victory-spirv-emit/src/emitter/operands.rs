@@ -54,6 +54,28 @@ impl<'a> Emitter<'a> {
         Ok(value)
     }
 
+    /// The word lane `v.src[1]` names, in every lane: `v_readlane_b32`.
+    ///
+    /// The index is masked to the wave's own width — 0-63 for a wave64
+    /// program, 0-31 for a wave32 one — so a program that names lane 33 in a
+    /// wave64 wave reads lane 33 and not lane 1 of a half-wave.
+    pub(crate) fn read_lane(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let u32_ = self.types.u32_;
+        let value = self.bits_of(b, inst, v.src[0]);
+        // A scalar source is already every lane's copy.
+        if !matches!(v.src[0], Operand::Vector { .. }) {
+            return Ok(value);
+        }
+        let raw = self.bits_of(b, inst, v.src[1]);
+        let index = b.bitcast(u32_, raw);
+        let width = if self.ir.wave64 { 63 } else { 31 };
+        let mask = b.constant_u32(width);
+        let index = b.bitwise_and(u32_, index, mask);
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        Ok(b.group_shuffle(i32_, group, value, index))
+    }
+
     /// Applies a VOP3 output modifier and clamp to a float result.
     pub(crate) fn output_modifier(&mut self, b: &mut Builder, value: Id, v: &Valu) -> Result<Id, Error> {
         let f32_ = self.types.f32_;

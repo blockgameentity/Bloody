@@ -492,7 +492,13 @@ impl<'a> Emitter<'a> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => self.lane_index(b)?,
             // Every lane's copy of the first active lane's value: a wave
             // broadcast, `OpGroupNonUniformBroadcastFirst`.
-            "v_readfirstlane_b32" | "v_readlane_b32" => self.first_lane(b, inst, &v)?,
+            "v_readfirstlane_b32" => self.first_lane(b, inst, &v)?,
+            // `v_readlane_b32` names its lane in an SGPR, so it is a shuffle
+            // to that index and not the first active lane's value: folding
+            // the two read lane 0 where the program named lane 33. The index
+            // is masked to the wave's own width, which is what makes it a
+            // lane of this wave rather than of a 32-lane host subgroup.
+            "v_readlane_b32" => self.read_lane(b, inst, &v)?,
             // A compare writes a lane mask. Its value as a dword is the
             // per-lane condition, which is what a lane reading its own bit
             // sees; a mask read as data goes through a ballot.

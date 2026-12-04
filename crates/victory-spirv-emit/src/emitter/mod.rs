@@ -84,6 +84,8 @@ mod tests_heap;
 mod tests_lds;
 #[cfg(test)]
 mod tests_valu;
+#[cfg(test)]
+mod tests_lane;
 
 use std::collections::HashMap;
 

@@ -203,6 +203,11 @@ ops! {
     VMulHiI32    => "v_mul_hi_i32", Vgpr, 2;
     VMbcntLoU32B32 => "v_mbcnt_lo_u32_b32", Vgpr, 2;
     VMbcntHiU32B32 => "v_mbcnt_hi_u32_b32", Vgpr, 2;
+    // Cross-lane reads into an SGPR: `v_readlane_b32` takes the lane index
+    // from its second source, `v_readfirstlane_b32` reads the lowest lane
+    // EXEC enables, and both leave the word in every lane's copy.
+    VReadlaneB32 => "v_readlane_b32", Sgpr, 2;
+    VReadfirstlaneB32 => "v_readfirstlane_b32", Sgpr, 2;
     VCndmaskB32  => "v_cndmask_b32", Vgpr, 2;
 
     // --- Vector (VOP3 only) -------------------------------------------------

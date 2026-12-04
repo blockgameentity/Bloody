@@ -28,7 +28,7 @@ pub(crate) fn known(ctrl: u16) -> bool {
     matches!(
         ctrl,
         0x000..=0x0FF | 0x101..=0x11F | 0x121..=0x12F | 0x140 | 0x141 | 0x150..=0x15F
-            | 0x160..=0x16F
+            | 0x142 | 0x143 | 0x160..=0x16F
     )
 }
 
@@ -76,12 +76,16 @@ impl Emitter<'_> {
             // `bound_ctrl` is set (and its own value otherwise, which the
             // caller's select leaves alone because the index is out of range).
             0x101..=0x10F => {
-                let step = b.constant_u32(u32::from(ctrl & 0xF));
+                // `lane + step`, and a lane whose source would leave the row
+                // reads itself rather than the lane of the *next* row it
+                // would have reached (`row_base + lane + step` counted the
+                // row twice and was off by a row above lane 15).
+                let step_count = u32::from(ctrl & 0xF);
+                let step = b.constant_u32(step_count);
                 let moved = b.iadd(u32_, lane, step);
-                let row_end = b.constant_u32(0x10);
+                let row_end = b.constant_u32(0x10 - step_count.min(15));
                 let past = b.uge(bool_, within, row_end);
-                let _ = past;
-                b.iadd(u32_, row_base, moved)
+                b.select(u32_, past, lane, moved)
             }
             // `row_shr`: the same, backwards.
             0x111..=0x11F => {
@@ -103,6 +107,15 @@ impl Emitter<'_> {
                 let reversed = b.isub(u32_, fifteen, within);
                 b.bitwise_or(u32_, row_base, reversed)
             }
+            // `row_bcast15`: lane 15 of each row, so a wave64 wave's four
+            // rows read lanes 15, 31, 47 and 63.
+            0x142 => {
+                let fifteen = b.constant_u32(15);
+                b.bitwise_or(u32_, row_base, fifteen)
+            }
+            // `row_bcast31`: lane 31 of the wave, which in a wave64 wave is
+            // the last lane of the low half and not a row's end.
+            0x143 => b.constant_u32(31),
             // `row_half_mirror`: each half of the row reversed in place.
             0x141 => {
                 let half = {

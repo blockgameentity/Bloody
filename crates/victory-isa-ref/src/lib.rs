@@ -59,6 +59,7 @@ mod alu;
 mod bits;
 pub mod float;
 pub mod half;
+pub mod lane;
 pub mod mask;
 pub mod op;
 pub mod program;
@@ -73,6 +74,8 @@ mod tests_edges;
 mod tests_float;
 #[cfg(test)]
 mod tests_half;
+#[cfg(test)]
+mod tests_lane;
 #[cfg(test)]
 mod tests_replay;
 

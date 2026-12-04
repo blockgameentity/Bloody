@@ -56,6 +56,13 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         SSextI32I16 => (sign_extend(a, 16), None),
         SBitset0B32 => (a & !(1 << (b & 31)), None),
         SBitset1B32 => (a | (1 << (b & 31)), None),
+        // `v_readlane_b32 sdst, vsrc0, ssrc1`: the word lane `ssrc1` holds.
+        // The index is an SGPR, so it reaches a lane above 31 in a wave64
+        // wave; masking it to the widest wave is the whole rule.
+        VReadlaneB32 => (operands.sources[0].lane(crate::lane::readlane(b)), None),
+        // `v_readfirstlane_b32`: the lowest lane EXEC enables, which is 32 or
+        // more once the low half is disabled.
+        VReadfirstlaneB32 => (operands.sources[0].lane(crate::lane::first_active(operands.exec)), None),
 
         // Wrapping add/sub; carry out (unsigned) and overflow (signed) both
         // land in SCC on GFX10.
