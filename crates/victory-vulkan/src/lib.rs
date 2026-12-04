@@ -34,6 +34,7 @@ pub mod format;
 pub mod frame;
 pub mod heap;
 pub mod image;
+pub mod image_alloc;
 pub mod instance;
 pub mod loader;
 pub mod mirror;
@@ -78,6 +79,8 @@ mod dynamic_tests;
 mod descriptor_tests;
 #[cfg(test)]
 mod heap_tests;
+#[cfg(test)]
+mod image_alloc_tests;
 #[cfg(test)]
 mod instance_tests;
 #[cfg(test)]

@@ -9,11 +9,12 @@
 //! whole thing off and every image goes back to its own `vkAllocateMemory`
 //! (PLAN §19), which [`crate::image`] decides and this module never sees.
 //!
-//! The placement itself is [`crate::suballoc`]'s arithmetic, so the rules are
-//! testable with no device at all (`blocks_tests`). This module adds the
-//! three things a block has that a bare reservation does not: the size
-//! classes, a best-fit search over the blocks of one memory type, and the
-//! `bufferImageGranularity` page two different tilings must not share.
+//! The placement itself is [`crate::image_alloc`]'s arithmetic -- the size
+//! classes, the best fit over a block and the joining of frees -- which is
+//! pure and proved on a CPU alone (`image_alloc_tests`). This module adds
+//! only what needs a device: the `VkDeviceMemory` behind a block and the
+//! `bufferImageGranularity` page, because a buffer and a `LINEAR` image share
+//! this pool's type even though §10 puts only images in these blocks.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -21,20 +22,9 @@ use std::sync::LazyLock;
 use ash::vk;
 use parking_lot::Mutex;
 
-use crate::suballoc::Suballoc;
-
-/// The size of one block: a `VkDeviceMemory` this many bytes, split between
-/// the images of one memory type.
-pub const BLOCK: u64 = 256 * 1024 * 1024;
-
-/// The smallest size class, and the granularity of every class: a request
-/// rounds up to a multiple of it.
-pub const CLASS: u64 = 64 * 1024;
-
-/// At or above this many bytes an image gets an allocation of its own: one
-/// 64 MiB image in a 256 MiB block leaves three quarters of it for others,
-/// which is not a block worth keeping.
-pub const DEDICATED_ABOVE: u64 = 64 * 1024 * 1024;
+/// One block's numbers: [`crate::image_alloc`] owns them, so the portable
+/// allocator and this device side cannot disagree about what a block is.
+pub use crate::image_alloc::{size_class, Arena, BLOCK, CLASS, DEDICATED_ABOVE};
 
 /// The tiling of a range, which is what `bufferImageGranularity` separates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,16 +123,6 @@ pub struct Request {
 }
 
 impl Request {
-    /// The size class a request of `size` bytes occupies: rounded up to
-    /// [`CLASS`], and one whole class for a request that rounds to nothing
-    /// (Vulkan has no zero-byte binding, and two images at one offset would
-    /// alias).
-    pub fn class(size: u64) -> u64 {
-        // `div_ceil` then a saturating multiply: a `u64::MAX` request answers
-        // `u64::MAX` rather than wrapping to a class of zero.
-        size.max(1).div_ceil(CLASS).saturating_mul(CLASS)
-    }
-
     /// Whether this request needs an allocation of its own (PLAN §10).
     pub fn dedicated(&self) -> bool {
         self.prefers_dedicated || self.dedicated_allocation || self.size > DEDICATED_ABOVE
@@ -169,7 +149,7 @@ pub struct Placed {
 pub(crate) struct Block {
     memory: vk::DeviceMemory,
     size: u64,
-    allocation: Suballoc,
+    allocation: Arena,
     /// Offset of every live range, and its size class and tiling, in offset
     /// order: the range on either side of a hole is one query away, and
     /// those two are the only ones a new range can share a page with.
@@ -181,7 +161,7 @@ impl Block {
         Block {
             memory,
             size,
-            allocation: Suballoc::new(size),
+            allocation: Arena::new(size),
             placed: BTreeMap::new(),
         }
     }
@@ -189,7 +169,7 @@ impl Block {
     /// Places `request`, answering its offset, or `None` when this block has
     /// no hole that is both big enough and clear of its neighbours.
     pub(crate) fn place(&mut self, request: &Request) -> Option<u64> {
-        let size = Request::class(request.size);
+        let size = size_class(request.size, CLASS);
         let alignment = request.alignment.max(1);
         let granularity = request.granularity.max(1);
         // The walk starts at the bottom of the block and restarts after every
@@ -331,7 +311,7 @@ pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u6
 /// blocked by `bufferImageGranularity` is passed over for the next — one
 /// stubborn page does not fail the allocation while another block has room.
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
-    let want = Request::class(request.size);
+    let want = size_class(request.size, CLASS);
     let mut pool = POOL.lock();
     for key in best_fit(&pool.blocks, memory_type, want) {
         if let Some(block) = pool.blocks.get_mut(&key) {

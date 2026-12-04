@@ -9,8 +9,8 @@ use ash::vk::Handle as _;
 use ash::vk;
 
 use super::blocks::{
-    best_fit, heap_bytes, homes_images, is_large_bar, Block, Key, Kind, Request, BLOCK, CLASS,
-    DEDICATED_ABOVE,
+    best_fit, heap_bytes, homes_images, is_large_bar, size_class, Block, Key, Kind, Request,
+    BLOCK, CLASS, DEDICATED_ABOVE,
 };
 use super::{MemoryMode, image_mode};
 
@@ -38,11 +38,11 @@ fn key(memory_type: u32, id: u64) -> Key {
 
 #[test]
 fn a_request_rounds_up_to_a_64_kib_class_and_never_to_zero() {
-    assert_eq!(Request::class(0), CLASS, "a zero-byte image is one class");
-    assert_eq!(Request::class(1), CLASS);
-    assert_eq!(Request::class(CLASS), CLASS, "a class is its own class");
-    assert_eq!(Request::class(CLASS + 1), 2 * CLASS);
-    assert_eq!(Request::class(u64::MAX), u64::MAX, "no wrapping to nothing");
+    assert_eq!(size_class(0, CLASS), CLASS, "a zero-byte image is one class");
+    assert_eq!(size_class(1, CLASS), CLASS);
+    assert_eq!(size_class(CLASS, CLASS), CLASS, "a class is its own class");
+    assert_eq!(size_class(CLASS + 1, CLASS), 2 * CLASS);
+    assert_eq!(size_class(u64::MAX, CLASS), u64::MAX, "no wrapping to nothing");
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn a_request_bigger_than_a_block_is_an_allocation_of_its_own() {
     assert!(request(BLOCK, 1, 1).dedicated());
     assert!(request(BLOCK + 1, 1, 1).dedicated());
     assert!(request(2 * BLOCK, 1, 1).dedicated());
-    assert_eq!(Request::class(DEDICATED_ABOVE), DEDICATED_ABOVE);
+    assert_eq!(size_class(DEDICATED_ABOVE, CLASS), DEDICATED_ABOVE);
     assert_eq!(BLOCK / DEDICATED_ABOVE, 4, "four 64 MiB images made a block");
 }
 
