@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod keys;
+mod rt;
 mod split;
 mod policy;
 
@@ -40,6 +41,10 @@ enum Cmd {
     Shaders {
         /// Paths to walk. Default: the configured game directory and test
         /// titles.
+        ///
+        /// A flag is never one of them, so `shaders --rt <dir>` and
+        /// `shaders <dir> --rt` are the same command.
+        #[arg(allow_hyphen_values = true)]
         paths: Vec<PathBuf>,
         /// Forget the manifest first, so every file is read again.
         #[arg(long)]
@@ -54,6 +59,13 @@ enum Cmd {
         /// Write the run's report as JSON here.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Survey the ray-tracing programs instead of the pack: every console
+        /// program whose code calls `image_bvh_intersect_ray` or
+        /// `image_bvh64_intersect_ray`, translated through the gate's own
+        /// cache, with its first refusal — then the whole pack's refusals by
+        /// reason, the ones inside an RT program marked.
+        #[arg(long)]
+        rt: bool,
     },
     /// A controller game on a keyboard: the binding file, and the signatures a
     /// patch needs.
@@ -84,6 +96,7 @@ fn main() -> Result<()> {
             jobs,
             strict,
             report,
+            rt,
         } => {
             let cfg = victory_core::Config::load()?;
             let roots = if paths.is_empty() {
@@ -95,6 +108,9 @@ fn main() -> Result<()> {
                 !roots.is_empty(),
                 "no paths to walk: pass some, or configure a game directory"
             );
+            if rt {
+                return rt::run(&roots, jobs.unwrap_or(0), strict, report);
+            }
             // One function decides the directory, so a run and a pre-compile
             // cannot disagree about where the store is.
             let cache_dir = victory_shaders::cache_dir(&cfg)?;
