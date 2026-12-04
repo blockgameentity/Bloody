@@ -15,9 +15,8 @@ use super::features::{Extensions, available_extensions, available_features};
 use super::queue;
 use super::ray_tracing;
 
-/// `VK_EXT_robustness2`'s name. A literal because this fork's `ash` has no
-/// constant for it: the extension's module is generated only when it is
-/// listed in the generator's table, and the older ones are not.
+/// `VK_EXT_robustness2`'s name, as a literal: this fork's `ash` generates a
+/// module only for the extensions in its table, and the older ones are not.
 const ROBUSTNESS_2_NAME: &std::ffi::CStr = c"VK_EXT_robustness2";
 
 use crate::loader::entry;
@@ -135,12 +134,10 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         return Ok(None);
     };
 
-    // 1.2 is the floor, not 1.1: `vkGetBufferDeviceAddress` and
-    // `vkGetBufferDeviceAddressKHR` are the *same* entry point, and `ash`
-    // resolves the 1.2 tables only when the instance asked for 1.2 or later.
-    // Asking for 1.1 while enabling the KHR extension by name gave an `ash`
-    // panic ("Unable to load get_buffer_device_address") on a real driver,
-    // which is how this was found.
+    // 1.2 is the floor, not 1.1: `vkGetBufferDeviceAddress` and its KHR
+    // spelling are the *same* entry point, and `ash` resolves the 1.2 tables
+    // only when the instance asked for 1.2 or later. Asking for 1.1 while
+    // enabling the KHR extension gave an `ash` panic on a real driver.
     let app = vk::ApplicationInfo::default()
         .application_name(request)
         .application_version(1)
@@ -152,10 +149,8 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         .api_version(crate::instance::requested_version());
     // `VUID-vkCreateDevice-ppEnabledExtensionNames-01387`: `VK_KHR_swapchain`
     // is a device extension whose dependency, `VK_KHR_surface`, is an
-    // *instance* one, and the loader says so on a device created without it.
-    // The window layer may not have asked for a surface (a headless soak has
-    // none), so it is added here when the loader offers it: an instance
-    // extension that enables nothing costs nothing.
+    // *instance* one. The window layer may not have asked for a surface (a
+    // headless soak has none), so it is added here when the loader offers it.
     let mut wanted = required.to_vec();
     if let Some(surface) = surface_offered(&entry)
         && !wanted.iter().any(|name| *name == surface)
@@ -385,12 +380,10 @@ fn open(
         vk::KHR_EXTERNAL_MEMORY_FD_NAME,
     ];
     // Kept as `&'static CStr` so the pointers below live as long as the
-    // create info that borrows them.
-    // The two buffer-device-address extensions say the same thing and may not
-    // both be enabled (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`).
-    // The KHR one is kept: the emitter declares the promoted
-    // `SPV_KHR_physical_storage_buffer`, whose requirement is the 1.2
-    // `bufferDeviceAddress` bit rather than the EXT feature.
+    // create info that borrows them. The two buffer-device-address extensions
+    // may not both be enabled
+    // (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`); the KHR one
+    // is kept, because the emitter declares `SPV_KHR_physical_storage_buffer`.
     let mut enabled: Vec<&'static CStr> = wanted
         .into_iter()
         .filter(|name| available.iter().any(|a| name.to_string_lossy() == *a))
@@ -403,9 +396,8 @@ fn open(
     let extras_offered = extras::plan(instance, chosen.physical, &available, enabled.contains(&ROBUSTNESS_2_NAME));
     enabled.extend(extras_offered.extensions());
     let offered = available_features(instance, chosen.physical);
-    // Ray tracing (`device/ray_tracing.rs`): the extension of a group only when
-    // the adapter listed it *and* the feature bit came back, which is already
-    // after `VICTORY_CAPS_MASK` had its say.
+    // Ray tracing (`device/ray_tracing.rs`): each group only when the
+    // adapter listed its extension *and* its feature bit came back.
     enabled.extend(offered.ray_tracing.extensions());
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
