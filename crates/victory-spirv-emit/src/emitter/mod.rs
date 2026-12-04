@@ -27,6 +27,7 @@ mod code_table;
 mod compare;
 mod d16;
 mod bvh;
+mod bvh_node;
 mod diag;
 mod double;
 mod dpp;

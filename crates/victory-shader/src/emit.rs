@@ -84,7 +84,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS";
 
 /// The program being translated, per thread: one slot, so [`with_program`]
 /// and [`program`] see the same one (a function-local `static` would give
@@ -185,6 +185,13 @@ pub fn shader_opt() -> u32 {
 /// Whether a ray that misses on purpose reports a hit.
 pub fn bvh_no_hit() -> bool {
     flag("VICTORY_BVH_NO_HIT")
+}
+
+/// Whether the console's node test is lowered to a Vulkan ray query instead of
+/// the miss. Off unless asked for, and it changes the emitted module, so it is
+/// in the cache key (`shader_cache`); the lowering itself is the emitter's.
+pub fn bvh_ray_query() -> bool {
+    flag("VICTORY_BVH_RAY_QUERY")
 }
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a
@@ -393,6 +400,7 @@ mod tests {
         assert!(!sampled_marks_on());
         assert!(!early_depth());
         assert!(!bvh_no_hit());
+        assert!(!bvh_ray_query());
         assert!(!host_rdna());
         assert!(!rect_list_gs());
     }
