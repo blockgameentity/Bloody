@@ -212,3 +212,23 @@ pub fn map_shared(fd: i32, len: u64, at: Option<u64>) -> Result<*mut u8, i32> {
 pub fn errno_text(e: i32) -> String {
     format!("{} (errno {e})", std::io::Error::from_raw_os_error(e))
 }
+
+/// Bytes the memfd really holds (allocated pages), in KiB: `st_blocks` of an
+/// `fstat`. Pages a driver faults in or pins at import show up here.
+pub fn memfd_blocks_kib(fd: i32) -> u64 {
+    // SAFETY: an owned fd and a zeroed `stat` the call fills.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0, "fstat");
+    st.st_blocks as u64 / 2
+}
+
+/// This process's resident shared-memory pages (`RssShmem` of
+/// `/proc/self/status`), in KiB: memfd pages mapped and touched here.
+pub fn rss_shmem_kib() -> u64 {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix("RssShmem:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}

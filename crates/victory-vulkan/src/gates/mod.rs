@@ -15,6 +15,7 @@
 mod g1_placed;
 mod g2_reserve;
 mod g3_dmabuf;
+mod g6_import;
 mod host;
 
 use std::ffi::{CStr, c_void};
