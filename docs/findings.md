@@ -382,3 +382,63 @@ root parameter); what is missing is where the table is. That is a design decisio
 (stage-relative pointer pair, which stage data gives a graphics stage's user-SGPR
 count, and whether the index-16 base holds for graphics), so it is not started
 here.
+
+
+## The descriptor a ray-tracing program rebuilds in a loop (2026-12-04)
+
+**Finding.** 35 of the title's 64 ray-tracing compute programs are refused on
+`a descriptor that changes in a loop`, and 5 more on `a descriptor partly read
+from the first lane`. Neither is the BVH node test and neither is the
+address tracker: both are a resource descriptor whose registers the program
+recomputes as it walks.
+
+**Where.** `crates/victory-shader/src/resource.rs`, `Tracer::phi` and
+`Tracer::lane_phi`, both at `if joins.contains(&block)`. `joins` is the stack
+of phi blocks the trace is currently inside; a block appearing twice on that
+stack is a loop back edge, and the trace stops there rather than unfolding
+it.
+
+**Why it is a refusal and not a bug.** `classify` answers "which descriptor
+is this" for one *place* in the program, by multiplying the sources over the
+predecessor edges of each join it crosses (`MAX_JOINS` bounds the
+multiplication, which is exponential in the number of joins). A loop's back
+edge makes that set infinite: the descriptor at the top of iteration 7 is a
+function of iteration 6, and there is no one answer for the emitter to emit.
+So the refusal is honest -- what is missing is a decision about what to
+answer instead.
+
+**The decision, and the three candidate answers.** Any of these is a change
+to what a translated module *is*, so it wants a measurement behind it:
+
+1. **Hoist the invariant part.** If some of the descriptor's dwords are
+   defined before the loop and never redefined in it, those can be traced
+   once and only the varying dwords refused (or lowered another way).
+   Cheapest, and it is measurable: count, per program, how many of the four
+   dwords a loop-phi actually changes. If it is one, this is the whole
+   answer.
+2. **Emit a per-iteration descriptor.** Read the dwords through the loop
+   each pass rather than resolving them once at translation time -- the
+   emitter already does this for buffer addresses it cannot fold
+   (`emitter/register_address.rs`). This is the general answer and the most
+   work; it also removes the `MAX_JOINS` ceiling, which is the same problem
+   in a different shape.
+3. **Unroll.** Not recommended: the loop bounds are the title's data, and the
+   shadow traces' loops are the traversal itself.
+
+**What to measure first.** Per program, for each dword of a loop-phi
+descriptor: is it loop-invariant? A one-off analysis in the tracer, printed
+by `cargo xtask shaders --rt` behind a flag, answers whether (1) is enough
+before anyone writes (2).
+
+**The five `first lane` ones** are a different shape and probably easier:
+`CS_TraceShadowRays_{Checkerboard,Eighth,Half,Quarter,FullAdaptive}` and two
+`CS_RTDistantShadowTrace*` read some descriptor dwords uniformly
+(`v_readfirstlane`) and others per lane. `lane_phi` already has the lanes'
+paths; what it lacks is a way to say "these dwords are uniform, those are
+per lane" -- which is the same split answer (1) is.
+
+**Not measured, and cannot be from here:** none of the 24 that do translate
+has run on the card. The boot's GPU guard refuses a GPU run (11 faults,
+limit 2), so the node test's operand map -- assumed from the open-source
+compiler's order, see `emitter/bvh_node.rs` -- is still unproven against the
+title's own output.
