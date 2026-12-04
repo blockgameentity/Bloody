@@ -135,10 +135,11 @@ impl Types {
         {
             return *t;
         }
-        let mut operands = vec![ret.0];
-        operands.extend(params.iter().map(|p| p.0));
         let t = m.id();
-        m.op(Op::TypeFunction, None, Some(t), &operands);
+        m.op_with(Op::TypeFunction, None, Some(t), |o| {
+            o.push(ret.0);
+            o.extend_ids(params);
+        });
         self.functions.push((ret, params.to_vec(), t));
         t
     }
@@ -180,8 +181,9 @@ impl Types {
     /// A vector constant of `ty` from `components`.
     pub fn const_composite(&mut self, m: &mut Module, ty: Id, components: &[Id]) -> Id {
         let id = m.id();
-        let operands: Vec<u32> = components.iter().map(|c| c.0).collect();
-        m.op(Op::ConstantComposite, Some(ty), Some(id), &operands);
+        m.op_with(Op::ConstantComposite, Some(ty), Some(id), |o| {
+            o.extend_ids(components);
+        });
         id
     }
 }

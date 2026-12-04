@@ -28,10 +28,12 @@ impl Builder {
 
     /// `OpExtInst`: `set`'s instruction `number` with `args`.
     pub fn ext_inst(&mut self, ty: Id, set: Id, number: u32, args: &[Id]) -> Id {
-        let mut operands = vec![set.0, number];
-        operands.extend(args.iter().map(|a| a.0));
         let id = self.module.id();
-        self.module.op(Op::ExtInst, Some(ty), Some(id), &operands);
+        self.module.op_with(Op::ExtInst, Some(ty), Some(id), |o| {
+            o.push(set.0);
+            o.push(number);
+            o.extend_ids(args);
+        });
         id
     }
 
@@ -64,9 +66,11 @@ impl Builder {
 
     /// `OpExecutionMode`.
     pub fn execution_mode(&mut self, entry: Id, mode: ExecutionMode, literals: &[u32]) {
-        let mut operands = vec![entry.0, mode as u32];
-        operands.extend_from_slice(literals);
-        self.module.op(Op::ExecutionMode, None, None, &operands);
+        self.module.op_with(Op::ExecutionMode, None, None, |o| {
+            o.push(entry.0);
+            o.push(mode as u32);
+            o.extend(literals);
+        });
     }
 
     /// `OpName`.
@@ -81,9 +85,11 @@ impl Builder {
 
     /// `OpDecorate`.
     pub fn decorate(&mut self, id: Id, decoration: Decoration, operands: &[u32]) {
-        let mut words = vec![id.0, decoration as u32];
-        words.extend_from_slice(operands);
-        self.module.op(Op::Decorate, None, None, &words);
+        self.module.op_with(Op::Decorate, None, None, |o| {
+            o.push(id.0);
+            o.push(decoration as u32);
+            o.extend(operands);
+        });
     }
 
     /// `OpMemberDecorate`.
@@ -94,9 +100,12 @@ impl Builder {
         decoration: Decoration,
         operands: &[u32],
     ) {
-        let mut words = vec![ty.0, member, decoration as u32];
-        words.extend_from_slice(operands);
-        self.module.op(Op::MemberDecorate, None, None, &words);
+        self.module.op_with(Op::MemberDecorate, None, None, |o| {
+            o.push(ty.0);
+            o.push(member);
+            o.push(decoration as u32);
+            o.extend(operands);
+        });
     }
 
     /// `BuiltIn` on `id`.

@@ -140,10 +140,11 @@ impl Builder {
 
     /// `OpCompositeConstruct`.
     pub fn composite_construct(&mut self, ty: Id, parts: &[Id]) -> Id {
-        let operands: Vec<u32> = parts.iter().map(|p| p.0).collect();
         let id = self.module.id();
         self.module
-            .op(Op::CompositeConstruct, Some(ty), Some(id), &operands);
+            .op_with(Op::CompositeConstruct, Some(ty), Some(id), |o| {
+                o.extend_ids(parts);
+            });
         id
     }
 
@@ -173,11 +174,13 @@ impl Builder {
 
     /// `OpVectorShuffle`.
     pub fn vector_shuffle(&mut self, ty: Id, a: Id, b: Id, components: &[u32]) -> Id {
-        let mut operands = vec![a.0, b.0];
-        operands.extend_from_slice(components);
         let id = self.module.id();
         self.module
-            .op(Op::VectorShuffle, Some(ty), Some(id), &operands);
+            .op_with(Op::VectorShuffle, Some(ty), Some(id), |o| {
+                o.push(a.0);
+                o.push(b.0);
+                o.extend(components);
+            });
         id
     }
 

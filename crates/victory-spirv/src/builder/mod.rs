@@ -319,10 +319,11 @@ impl Builder {
     /// A function type: `result` from `params`.
     pub fn function_type(&mut self, result: Id, params: &[Id]) -> Id {
         let key: Box<[u32]> = params.iter().map(|p| p.0).collect();
-        let mut operands = vec![result.0];
-        operands.extend_from_slice(&key);
         let t = self.module.id();
-        self.module.op(Op::TypeFunction, None, Some(t), &operands);
+        self.module.op_with(Op::TypeFunction, None, Some(t), |o| {
+            o.push(result.0);
+            o.extend(&key);
+        });
         self.declared.functions.insert((result.0, key), t);
         t
     }

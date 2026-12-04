@@ -79,6 +79,18 @@ impl Operands {
             self.push(w);
         }
     }
+
+    /// Appends a list of ids as operands.
+    ///
+    /// An instruction whose operands are ids used to build a `Vec<u32>` for
+    /// [`Module::op`] from them -- one allocation and one free per
+    /// instruction of a shader's body; this pushes straight into the buffer
+    /// [`Module::op_with`] reuses instead.
+    pub fn extend_ids(&mut self, ids: &[Id]) {
+        for id in ids {
+            self.push(id.0);
+        }
+    }
 }
 
 impl std::ops::Deref for Operands {
@@ -214,11 +226,7 @@ impl Module {
 
     /// Records that `id` is a result of type `ty`.
     fn record_type(&mut self, id: Id, ty: Option<Id>) {
-        let at = (id.0 as usize).wrapping_sub(1);
-        if self.result_types.len() <= at {
-            self.result_types.resize(at + 1, None);
-        }
-        self.result_types[at] = ty;
+        record_type(&mut self.result_types, id, ty);
     }
 
     /// The largest id handed out so far (zero when none has been).
@@ -264,11 +272,35 @@ impl Module {
         result: Option<Id>,
         mut fill: impl FnMut(&mut Operands),
     ) {
-        let mut operands = std::mem::take(&mut self.operands);
+        // The module's fields are borrowed apart rather than one operation
+        // going through [`Module::op`]: `operands` moves 56 bytes on the
+        // stack, and taking it out of `self` and putting it back per
+        // instruction was a copy of it on both sides of a body instruction.
+        let Module {
+            sections,
+            result_types,
+            operands,
+            ..
+        } = self;
         operands.clear();
-        fill(&mut operands);
-        self.op(op, result_type, result, &operands);
-        self.operands = operands;
+        fill(operands);
+        if let Some(r) = result {
+            record_type(result_types, r, result_type);
+        }
+        let section = &mut sections[Section::of(op) as usize];
+        let mut words = 1;
+        words += usize::from(result_type.is_some());
+        words += usize::from(result.is_some());
+        words += operands.len();
+        assert!(words < 0x1_0000, "an instruction's word count is 16 bits");
+        section.push((words as u32) << 16 | op as u32);
+        if let Some(t) = result_type {
+            section.push(t.0);
+        }
+        if let Some(r) = result {
+            section.push(r.0);
+        }
+        section.extend_from_slice(operands);
     }
 
     /// Appends `op` for a result of `ty`, id `result`.
@@ -350,6 +382,15 @@ impl Module {
         }
         all.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
+}
+
+/// Records that `id` is a result of type `ty` in a type table.
+fn record_type(result_types: &mut Vec<Option<Id>>, id: Id, ty: Option<Id>) {
+    let at = (id.0 as usize).wrapping_sub(1);
+    if result_types.len() <= at {
+        result_types.resize(at + 1, None);
+    }
+    result_types[at] = ty;
 }
 
 /// A NUL-terminated literal string as SPIR-V words, zero-padded.

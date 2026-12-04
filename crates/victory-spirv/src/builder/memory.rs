@@ -19,9 +19,16 @@ impl Builder {
         let id = self.module.id();
         // The storage class is an operand of its own, before the
         // initializer: a module without it is not SPIR-V.
-        let mut operands = vec![space as u32];
-        operands.extend(initializer.map(|i| i.0));
-        self.module.op(Op::Variable, Some(ptr), Some(id), &operands);
+        let mut operands = [space as u32, 0];
+        let len = match initializer {
+            Some(init) => {
+                operands[1] = init.0;
+                2
+            }
+            None => 1,
+        };
+        self.module
+            .op(Op::Variable, Some(ptr), Some(id), &operands[..len]);
         id
     }
 
@@ -35,11 +42,17 @@ impl Builder {
     ) -> Id {
         let ptr = self.pointer(space, ty);
         let id = self.module.id();
-        let mut operands = vec![space as u32];
-        operands.extend(initializer.map(|i| i.0));
+        let mut operands = [space as u32, 0];
+        let len = match initializer {
+            Some(init) => {
+                operands[1] = init.0;
+                2
+            }
+            None => 1,
+        };
         // A function variable lives in the body, not with the types.
         self.module
-            .op_in_function(Op::Variable, Some(ptr), Some(id), &operands);
+            .op_in_function(Op::Variable, Some(ptr), Some(id), &operands[..len]);
         let _ = block;
         id
     }
@@ -83,21 +96,23 @@ impl Builder {
 
     /// `OpAccessChain`: `ty` is the type of what the chain designates.
     pub fn access_chain(&mut self, ty: Id, base: Id, indices: &[Id]) -> Id {
-        let mut operands = vec![base.0];
-        operands.extend(indices.iter().map(|i| i.0));
         let id = self.module.id();
         self.module
-            .op(Op::AccessChain, Some(ty), Some(id), &operands);
+            .op_with(Op::AccessChain, Some(ty), Some(id), |o| {
+                o.push(base.0);
+                o.extend_ids(indices);
+            });
         id
     }
 
     /// `OpInBoundsAccessChain`, which promises every index is in range.
     pub fn in_bounds_access_chain(&mut self, ty: Id, base: Id, indices: &[Id]) -> Id {
-        let mut operands = vec![base.0];
-        operands.extend(indices.iter().map(|i| i.0));
         let id = self.module.id();
         self.module
-            .op(Op::InBoundsAccessChain, Some(ty), Some(id), &operands);
+            .op_with(Op::InBoundsAccessChain, Some(ty), Some(id), |o| {
+                o.push(base.0);
+                o.extend_ids(indices);
+            });
         id
     }
 

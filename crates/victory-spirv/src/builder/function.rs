@@ -133,12 +133,14 @@ impl Builder {
 
     /// `OpSwitch` over `selector`, `default` and `(literal, target)` pairs.
     pub fn switch(&mut self, selector: Id, default: Block, targets: &[(u32, Block)]) {
-        let mut operands = vec![selector.0, default.label.0];
-        for (literal, target) in targets {
-            operands.push(*literal);
-            operands.push(target.label.0);
-        }
-        self.module.op(Op::Switch, None, None, &operands);
+        self.module.op_with(Op::Switch, None, None, |o| {
+            o.push(selector.0);
+            o.push(default.label.0);
+            for (literal, target) in targets {
+                o.push(*literal);
+                o.push(target.label.0);
+            }
+        });
     }
 
     /// `OpLoopMerge`: `merge` is where the loop ends, `continue_target`
@@ -160,13 +162,13 @@ impl Builder {
 
     /// `OpPhi` for `ty` from `(value, block)` pairs.
     pub fn phi(&mut self, ty: Id, incoming: &[(Id, Block)]) -> Id {
-        let mut operands = Vec::with_capacity(incoming.len() * 2);
-        for (value, block) in incoming {
-            operands.push(value.0);
-            operands.push(block.label.0);
-        }
         let id = self.module.id();
-        self.module.op(Op::Phi, Some(ty), Some(id), &operands);
+        self.module.op_with(Op::Phi, Some(ty), Some(id), |o| {
+            for (value, block) in incoming {
+                o.push(value.0);
+                o.push(block.label.0);
+            }
+        });
         id
     }
 
@@ -192,11 +194,12 @@ impl Builder {
 
     /// `OpFunctionCall` of `function` with `args`.
     pub fn call(&mut self, ty: Id, function: Id, args: &[Id]) -> Id {
-        let mut operands = vec![function.0];
-        operands.extend(args.iter().map(|a| a.0));
         let id = self.module.id();
         self.module
-            .op(Op::FunctionCall, Some(ty), Some(id), &operands);
+            .op_with(Op::FunctionCall, Some(ty), Some(id), |o| {
+                o.push(function.0);
+                o.extend_ids(args);
+            });
         id
     }
 }
