@@ -29,6 +29,7 @@ mod report_counters;
 mod report_gpu;
 mod report_window;
 mod report_pipelines;
+mod report_range_probe;
 mod run;
 mod sample;
 mod picture;

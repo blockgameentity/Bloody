@@ -143,6 +143,9 @@ pub struct Report {
     pub counters: Option<crate::report_counters::Counters>,
     /// The window's present statistics (`VICTORY_WINDOW_STATS`), for a `--window` run.
     pub window: Option<crate::report_window::WindowStats>,
+    /// The range probe's pass table (`VICTORY_RANGE_PROBE`): `None` when the
+    /// run did not ask for it, which is every run by default.
+    pub range_probe: Option<crate::report_range_probe::RangeProbe>,
     /// `VK_EXT_device_fault` lines the child wrote when the device was lost.
     pub device_fault: Vec<String>,
     pub revision: crate::revision::Revision,
@@ -186,6 +189,7 @@ impl Report {
             counters: None,
             presented_log: 0,
             window: None,
+            range_probe: None,
             device_fault: Vec::new(),
             revision: crate::revision::Revision::default(),
         }
@@ -310,6 +314,11 @@ impl Report {
         }
         if let Some(window) = &self.window {
             lines.extend(window.lines());
+        }
+        // The probe's table sits with the counters: both say what the run's own
+        // device work measured, in the same one-line-per-fact shape.
+        if let Some(probe) = &self.range_probe {
+            lines.extend(probe.lines());
         }
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
@@ -531,7 +540,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"device_fault\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"device_fault\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -564,6 +573,9 @@ impl Report {
             self.window
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_window::WindowStats::json),
+            self.range_probe
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_range_probe::RangeProbe::json),
             json_list(&self.device_fault),
         )
     }
@@ -1054,6 +1066,37 @@ mod tests {
         assert_eq!(p.imports_bound, 390);
         assert_eq!(p.tls_callbacks, 1);
         assert_eq!(p.time_to_fault_ms, Some(180));
+    }
+
+    /// `VICTORY_RANGE_PROBE` unset has to leave `report.txt`/`report.json`
+    /// byte-identical: no heading, no table, no JSON field where there was
+    /// none. The switch names a file, so "unset" is "no such file to render".
+    #[test]
+    fn an_unset_range_probe_switch_leaves_the_report_byte_identical() {
+        let mut plain = Report::empty_for_tests();
+        let mut unasked = Report::empty_for_tests();
+        unasked.range_probe =
+            crate::report_range_probe::RangeProbe::load(Path::new("/nonexistent/range-probe.txt"));
+        assert!(unasked.range_probe.is_none());
+        let (a, b) = (plain.lines(), unasked.lines());
+        assert_eq!(a, b);
+        assert_eq!(
+            plain.json(&a, &[], &[]),
+            unasked.json(&b, &[], &[])
+        );
+        assert!(!b.iter().any(|l| l.contains("range probe")), "{b:?}");
+
+        // Asked for, the same report gains exactly the section and nothing else.
+        plain.range_probe =
+            Some(crate::report_range_probe::RangeProbe::parse("0|PS_A|8|8|26\n"));
+        let on = plain.lines();
+        // A heading, the table's header and its one row: the section and
+        // nothing else.
+        assert_eq!(on.len(), a.len() + 3, "{on:?}");
+        assert!(on.iter().any(|l| l.contains("range probe")), "{on:?}");
+        // The row admits the gap rather than printing a number nothing measured.
+        assert!(on.iter().any(|l| l.contains("PS_A") && l.contains("not probed")), "{on:?}");
+        assert!(plain.json(&on, &[], &[]).contains("\"range_probe\":{"));
     }
 
     #[test]

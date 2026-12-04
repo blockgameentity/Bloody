@@ -23,6 +23,9 @@ const INTERNAL_VARS: &[&str] = &[
     "VICTORY_WINDOW_STATS",
     "VICTORY_WINDOW_CAPTURE",
     "VICTORY_FRAME_DUMP",
+    // Stated by `probe_entry` instead: the raw value is a path, and the banner
+    // names the switch rather than a temporary file.
+    "VICTORY_RANGE_PROBE",
 ];
 
 /// Non-`VICTORY_*` environment variables that materially alter GPU execution.
@@ -45,7 +48,12 @@ pub fn collect_from(
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut probe: Option<String> = None;
     for (k, v) in env {
+        if k == crate::report_range_probe::SWITCH {
+            probe = Some(v);
+            continue;
+        }
         if v.is_empty() {
             continue;
         }
@@ -54,6 +62,9 @@ pub fn collect_from(
         if keep {
             out.push(format!("{k}={v}"));
         }
+    }
+    if let Some(entry) = probe_entry(probe.as_deref()) {
+        out.push(entry);
     }
     if let Some(speed) = options.speed_setting() {
         out.push(format!("--speed={speed}"));
@@ -98,6 +109,25 @@ pub fn collect_from(
     out.sort();
     out.dedup();
     out
+}
+
+/// The `overrides` entry for the range probe, when this run asked for it.
+///
+/// The switch's value is a *path* (`victory-soak` hands the child its own
+/// per-run file, the way `VICTORY_FRAME_DUMP` gets one), and a banner that
+/// printed that path would name a temporary file rather than the probe. So the
+/// value is reduced to the file's name: a run says it asked, and two runs of
+/// the same switch say the same thing.
+pub fn probe_entry(value: Option<&str>) -> Option<String> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    let name = std::path::Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    let shown = name.filter(|n| n != raw).unwrap_or_else(|| raw.to_owned());
+    Some(format!("{}={shown}", crate::report_range_probe::SWITCH))
 }
 
 /// The `overrides` entry for a glibc arena cap, when one is in force.
@@ -176,6 +206,26 @@ mod tests {
         );
         assert!(line(&got).contains("VICTORY_FRAGMENT_TEST=1,0,0,1"));
         assert_eq!(line(&[]), "overrides     none (plain run)");
+    }
+
+    #[test]
+    fn the_range_probe_switch_is_named_not_its_per_run_path() {
+        let opts = default_opts();
+        // Unset, empty and `0` say nothing: a plain run's banner is unchanged.
+        for value in ["", "0"] {
+            let got = collect_from(&opts, vec![("VICTORY_RANGE_PROBE".into(), value.into())]);
+            assert!(got.is_empty(), "{value}: {got:?}");
+        }
+        let got = collect_from(
+            &opts,
+            vec![(
+                "VICTORY_RANGE_PROBE".into(),
+                "/out/range-probe-a1-1.txt".into(),
+            )],
+        );
+        assert_eq!(got, vec!["VICTORY_RANGE_PROBE=range-probe-a1-1.txt"]);
+        assert_eq!(probe_entry(Some("1")).as_deref(), Some("VICTORY_RANGE_PROBE=1"));
+        assert_eq!(probe_entry(None), None);
     }
 
     #[test]

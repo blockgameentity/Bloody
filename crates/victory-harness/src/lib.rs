@@ -25,6 +25,7 @@ pub mod report_counters;
 pub mod report_gpu;
 pub mod report_window;
 pub mod report_pipelines;
+pub mod report_range_probe;
 pub mod run;
 pub mod sample;
 pub mod picture;

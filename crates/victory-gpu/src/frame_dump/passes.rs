@@ -39,7 +39,7 @@ fn pass_dump_frame() -> Option<u64> {
 ///
 /// A pass is named by what wrote it, and the pixel stage is the one whose
 /// output the picture is: a vertex-only change is the same function otherwise.
-fn pixel_shader(pass: &PassRecord, pipes: &HashMap<u64, PipelineMeta>) -> Option<String> {
+pub(super) fn pixel_shader(pass: &PassRecord, pipes: &HashMap<u64, PipelineMeta>) -> Option<String> {
     pass.draws.iter().find_map(|draw| {
         let meta = pipes.get(&draw.key.pipeline_raw)?;
         let pixel = meta

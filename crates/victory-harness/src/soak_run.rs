@@ -96,6 +96,15 @@ pub fn soak_with_env(
     let _ = std::fs::remove_file(&window_stats_path);
     let fault_path = options.out.join(format!("device-fault-{attempt_id}-{seq}.txt"));
     let _ = std::fs::remove_file(&fault_path);
+    // The range probe's pass list (`VICTORY_RANGE_PROBE`): the child's frame
+    // dump records a frame's passes, so the switch carries a path and the
+    // report renders the table. No reduction runs — no device half answers —
+    // and every row of that table therefore reads `not probed`.
+    let range_probe_path = crate::report_range_probe::asked().then(|| {
+        let p = options.out.join(format!("range-probe-{attempt_id}-{seq}.txt"));
+        let _ = std::fs::remove_file(&p);
+        p
+    });
 
     let mut cmd = Command::new(&options.command[0]);
     // `--window` is the one way a soak child is not headless: it says nothing, and
@@ -117,6 +126,11 @@ pub fn soak_with_env(
         .env("VICTORY_COUNTERS", &counters_path)
         .env("VICTORY_DEVICE_FAULT", &fault_path)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
+        .envs(
+            range_probe_path
+                .as_ref()
+                .map(|p| (crate::report_range_probe::SWITCH, p)),
+        )
         .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
         .envs(
             options
@@ -549,6 +563,9 @@ pub fn soak_with_env(
         counters,
         presented_log,
         window,
+        range_probe: range_probe_path
+            .as_deref()
+            .and_then(crate::report_range_probe::RangeProbe::load),
         device_fault,
         revision: crate::revision::current(),
     })

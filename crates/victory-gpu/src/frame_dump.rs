@@ -8,6 +8,12 @@
 //! presented render target into `<dir>/frame-shaders/`.
 //!
 //! Completely inert (one `OnceLock` check) when `VICTORY_FRAME_DUMP` is unset.
+//!
+//! `VICTORY_RANGE_PROBE` also asks for the pass list, because the range-probe
+//! table a report prints is a table of *passes*, and this is where a frame's
+//! passes are recorded with their format and extent: the list is written beside
+//! the dump (`range-probe.txt`) and no reduction runs (`victory_gpu::range_probe`)
+//! — every row reads `not probed`.
 
 mod convert;
 mod order;
@@ -126,6 +132,48 @@ fn pass_targets_enabled() -> bool {
     })
 }
 
+/// Where the range probe's pass list goes (`VICTORY_RANGE_PROBE`), or `None`.
+///
+/// The switch carries the path the way `VICTORY_FRAME_DUMP` does: `1` alone
+/// turns the probe on but names no file, and a report with no file has no
+/// section. `victory-soak` passes its own path here.
+fn probe_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let raw = std::env::var_os(crate::range_probe::SWITCH)?;
+        if raw.is_empty() || raw == "0" {
+            return None;
+        }
+        Some(PathBuf::from(raw))
+    })
+    .as_ref()
+}
+
+/// Writes the pass list a range-probe table is built from (`VICTORY_RANGE_PROBE`).
+///
+/// One line per pass of the presented frame, in the columns
+/// [`victory_formats::range_probe::Report`]'s table needs: index, the pixel
+/// shader that wrote it, its extent and its destination's format number (the
+/// depth format for a pass with no colour target). Nothing is reduced — the
+/// device half is [`crate::range_probe`]'s and answers `None` — so every row of
+/// the report built from this reads `not probed`.
+fn write_probe_list(path: &Path, passes: &[PassRecord]) {
+    let pipes = pipelines().lock();
+    let mut list = String::new();
+    for (index, pass) in passes.iter().enumerate() {
+        list.push_str(&format!(
+            "{index}|{}|{}|{}|{}\n",
+            passes::pixel_shader(pass, &pipes).unwrap_or_else(|| format!("pass_{index}")),
+            pass.extent.0,
+            pass.extent.1,
+            pass.formats.first().copied().or(pass.depth_format).unwrap_or(0),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, list);
+}
 /// Unique render-target keys from the most recent frame, for `VICTORY_PASS_TARGETS`.
 pub(crate) fn last_pass_targets() -> Vec<usize> {
     state().lock().last_pass_targets.clone()
@@ -195,7 +243,7 @@ fn state() -> &'static Mutex<FrameState> {
 
 /// Records all passes and draws in `streams` into the current frame buffer.
 pub(crate) fn record_submission(streams: &[Stream]) {
-    if dump_path().is_none() && !pass_targets_enabled() {
+    if dump_path().is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return;
     }
     let mut st = state().lock();
@@ -321,7 +369,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
 /// ~1/s so `frame-dump.txt` tracks the latest presented frame with low overhead.
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let dump = dump_path();
-    if dump.is_none() && !pass_targets_enabled() {
+    if dump.is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return;
     }
     let mut st = state().lock();
@@ -340,6 +388,16 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         st.last_pass_targets = unique_targets;
     }
     let Some(path) = dump else {
+        // A probe asked for alone needs no dump: the pass list is the whole
+        // of what it writes, and it is rewritten at the dump's own pace.
+        if let Some(probe) = probe_path()
+            && st
+                .last_written
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            st.last_written = Some(Instant::now());
+            write_probe_list(probe, &passes);
+        }
         return;
     };
     let total_draws: usize = passes.iter().map(|p| p.draws.len()).sum();
