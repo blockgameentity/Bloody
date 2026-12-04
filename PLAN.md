@@ -159,6 +159,47 @@ gate test named next to it.
 Rendering-feature tooling (lighting, shadows, AO, post, physics): **§24, R0-R8**.
 R0 (per-boot GPU guard) is done; R1-R8 are the order to build in.
 
+### 2026-12-04 (later): a CPU-only fan-out, eight agents, no card
+
+No GPU run was made in this stretch by design (the guard's strikes are still
+spent), so nothing here is a frame or VRAM number. Each item is proven by a
+CPU test and committed on its own.
+
+- **R5, the oracle grew** (`25cf205`): `half.rs` (two-round f16 arithmetic,
+  denormal/NaN modes, conversion rounding), `alu/packed.rs` (the VOP3P `v_pk_*`
+  faces, `op_sel` per lane, 16-bit wraparound and shifts),
+  `v_frexp_mant_f32`/`v_frexp_exp_i32_f32`/`v_ldexp_f32`/`v_med3_*`, and
+  `run_one` documented and complete for every op the interpreter supports.
+  `victory-isa-ref`: 58 tests.
+- **R7, wave width** (`bcdfc30`): `v_readlane_b32` is its own emitter face
+  (`OpGroupNonUniformShuffle` to `s[src1] & (wave64 ? 63 : 31)`) instead of
+  sharing `v_readfirstlane`; DPP `row_bcast15`/`row_bcast31` are known and
+  indexed and `row_shl`'s row base is no longer counted twice.
+  `docs/decisions/0009-wave64-lane-width.md` lists every site that assumed 32
+  and what is left (`bound_ctrl`, `row_shr`, no `SubgroupSize` mode, and that
+  `VICTORY_HOST_WAVE` is stored but read by nothing). `lane.rs` and
+  `tests_lane.rs` replay the ISA-manual permutations at 64 lanes.
+  `victory-isa-ref` 74 tests, `victory-spirv-emit` 98 (+1 pre-existing ignore).
+- **P4, the allocator exists** (`b6ed040`): `victory-vulkan`'s `image_alloc`
+  suballocates from 256 MiB blocks with plain-data requests, an alignment-aware
+  best-fit free list, coalescing, dedicated placements and a fragmentation
+  report. `blocks.rs` takes its constants from it, so the two cannot drift. It
+  is **not on the image path** — switching it in is a device change.
+- **24 R6, depth and shadows** (`1c646b2`): `raster/bias.rs` translates a
+  D3D12 bias to Vulkan units (UNORM vs float scaling, slope scale and clamp
+  unscaled, `D3D12_DEFAULT_DEPTH_BIAS_CLAMP` = no clamp) and asks for the
+  exact `depthBiasExact` form only where `VK_EXT_depth_bias_control` is
+  present; `raster/shadow.rs` maps compare ops, the opaque-white border and the
+  atlas clear. Recording it on the command stream is the named next step.
+- **Physics, the FP state** (`1c646b2`): guest threads start in the console's
+  state (x87 `0x007F`, MXCSR `0x9FC0`) instead of inheriting the host's, with
+  `VICTORY_FP_STATE=1` logging each distinct MXCSR once.
+
+Did not land: the BC1-7 decode table (R6 formats), the mutex sweep (P10) and
+the `VICTORY_CAPS_MASK` `pascal` preset — their agents ran out of worktree
+slots or context before committing. They are still open below.
+
+
 ## 1. Goals
 
 1. **Performance, no stalls.** No guest thread (render thread `guest-19`,

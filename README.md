@@ -81,6 +81,16 @@ measurement or test that proved it.
   admission 0.89 -> 0.01 ms per 200, a virtual reservation 2.59 us -> 119 ns, the
   soak's line reader 75.0 -> 65.4 ms per 200k lines, and the builder's per-instruction
   operand `Vec` 68.1 -> 66.3 us/module.
+- **CPU-only groundwork, no card touched** (a fan-out of eight agents after the
+  GPU guard's strikes were spent; every number below is a test count, not a
+  frame): the reference interpreter gained the `v_pk_*` packed faces and the f16
+  rules (`58` tests), lane width became the wave's rather than 32's with
+  `docs/decisions/0009-wave64-lane-width.md` listing every site that assumed it
+  (`74` ISA + `98` emit tests), `victory-vulkan` gained a 256 MiB block image
+  allocator behind a seam, and the D3D12 depth-bias translation plus the
+  comparison-sampler tables now exist as tested functions. Guest threads also
+  start in the console's FP state (MXCSR `0x9FC0`) with `VICTORY_FP_STATE=1`
+  reporting each distinct value.
 
 The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
 `victory-soak gpu-check`.
