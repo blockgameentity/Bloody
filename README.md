@@ -42,7 +42,36 @@ scripts/shell ./target/debug/victory-soak \
 
 *The last frame of `target/loop/p0c-7` (game load, 69 s, `GPU TIMELINE FROZEN`, Xid 31): **solid black, every pixel**. It is the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw.*
 
-### What moved since the last Status
+### What moved since the last Status: the tooling
+
+Nothing here is a game-progress claim -- no GPU run was made, because
+`victory-soak gpu-check` reported one of this boot's two strikes already used.
+These are the switches the next GPU session gets, each with the CPU-side
+measurement or test that proved it.
+
+- **Shader names** (PLAN §24 R2): `victory shader-names [rpf] [hash...]` builds a
+  hash -> name table beside the shader cache, and a run installs it on a thread
+  of its own, so a frame dump or a refusal prints `5983e7a1cb6cacb2(PS_IntegrateEnvBRDF)`
+  instead of bare digits. `cargo xtask shaders` prints its refusals a second time,
+  by effect.
+- **A clock worth diffing** (PLAN §24 R1): `VICTORY_PAD` takes `f120:A` beside
+  `2.8:A`, and four HLE time readers that measured the host's clock (both wait
+  families, `Sleep`, `user32`'s message time) now read the same virtual instant --
+  without them a locked frame step was a half-measure.
+- **An oracle** (PLAN §24 R5): `victory-isa-ref`, written from the ISA manual and
+  never from the emitter. Writing it found three bugs in ops we translate.
+- **Dumps and probes** (PLAN §24 R3, R4): the per-pass file plan, the format
+  classes a NaN count means something for, and the report table are done and
+  tested; the device readback is a named, unwired seam.
+- **Our own overhead** (PLAN §16 P10): `VICTORY_ARENA_MAX` caps the glibc arenas
+  that held 1.5 GiB, and every `std::sync::Mutex` behind an `into_inner` recovery
+  is now `parking_lot`.
+- **Four measured CPU wins**: the SPIR-V module walk 55.3 -> 21.4 ns/module, soak
+  admission 0.89 -> 0.01 ms per 200, a virtual reservation 2.59 us -> 119 ns, and
+  the soak's line reader 75.0 -> 65.4 ms per 200k lines.
+
+The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
+`victory-soak gpu-check`.
 
 1. **Past the legal screen and the key art**: the legal Next countdown, the audio endpoint (`ISpatialAudioClient`; the frame-buffer ring had starved), the 64 KiB `XMemVirtualAlloc` alignment, ray-tracing reservations kept under 2^40, `s_cmpk_*` stores SCC (a 1024-sample loop never exited: Xid 109), async compute compiles (the hang watchdog fired behind a 17 s compile) and the resource heap's base in its own root slot (meshlet culling faulted). See the AGENTS.md table for each measurement.
 2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
