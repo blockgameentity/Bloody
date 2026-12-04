@@ -378,6 +378,13 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   correctly with both strides; the 1,245,184-descriptor heap (38 MiB) does **not** fit whole. Write cost without
   the validation layer: image 373 ns single / 446 ns batched, buffer 10 ns (BAR heap), image 300 ns in RAM (the
   validation layer made it 1-3 us).
+- **P4B image blocks on the RTX 4090: PASS** (2026-12-04). BAR1 is charged
+  per memory object (256 MiB block), not per image: 256 x 4 MiB images in
+  blocks cost 1.2 MiB of BAR1 held (4 KiB per image,
+  `bufferImageGranularity`), one block; 256 more make no new block; the
+  dedicated path costs 1,024 MiB (4 MiB per image). So suballocation ends the
+  per-image BAR1 charge that ran the card out at ~26k textures; the old P4
+  probe's 2x-per-image figure was dedicated allocations.
 - **G5 block-texel views: PASS** (RTX 4090, 2026-12-04, first run after the
   reboot). BC7 via `R32G32B32A32_UINT`: 336 blocks over 3 mips, image 7,680 B,
   167.6 us; BC1 via `R32G32_UINT`: 336 blocks, 5,120 B, 118.3 us; sampled and

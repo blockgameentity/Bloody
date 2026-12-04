@@ -103,20 +103,19 @@ gate test named next to it.
   ~23 s.** Also merged: P10 parking_lot xmem locks, G6 gate (unrun), P3 chunk
   imports (`VICTORY_PHYS_IMPORT`, off; `=check` is CPU-only, `phys.check_bad`
   must be 0; known limit: a window is only as long as its run of pages).
-- **Staging uploads** on branch `worktree-agent-a8af966992844b79f` (`1af882e5`,
-  `d3b2abe5`, `dfa970d4`; it also carries P4 `833bff08` + P5(a) `75b3ed06`, so
-  it is **the integration branch for the first GPU runs**): images get
-  `HOST_TRANSFER` only with `VICTORY_HOST_IMAGE_COPY=1`; uploads and
-  mapped-texture refreshes (changed row band only) go through a 128 MiB
-  system-RAM ring (`VICTORY_STAGING_MIB`), `vkCmdCopyBufferToImage` on the
-  title's queue, sync2 with a v1 fallback; ring full on a guest thread = a
-  one-off buffer (cap `VICTORY_STAGING_OVERFLOW_MIB`), never a wait. 23 unit
-  tests, unrun on the GPU. Expected: BAR1 per texture 2x -> 1x; with BAR1 32 GiB
-  > 24 GiB VRAM, 1x images alone cannot exhaust it [to measure]. Run order once
-  the STOP is cleared: legal screen host-copy vs staging `--diff`; glyph screens
-  (copyright, CONTROL SCHEME) with `staged_refreshes` > 0; validation run;
-  `VICTORY_STAGING_MIB=4` stress; device tests + `P4B`; then game loads with
-  nvidia-smi BAR1 sampled.
+- **Staging uploads: MERGED to main** (`7c8233e`, ported onto main's P4
+  image-block allocator). Images get `HOST_TRANSFER` only with
+  `VICTORY_HOST_IMAGE_COPY=1`; uploads and mapped-texture refreshes (changed
+  row band only) go through a 128 MiB system-RAM ring
+  (`VICTORY_STAGING_MIB`), `vkCmdCopyBufferToImage` on the title's queue,
+  sync2 with a v1 fallback; ring full on a guest thread = a one-off buffer
+  (cap `VICTORY_STAGING_OVERFLOW_MIB`), never a wait. 23 unit tests pass. The
+  P4B gate is ported too. Verified on the RTX 4090: 20 s legal screen 1,125
+  uploads / 3 refreshes / 0 host copies / 0 VUIDs; 45 s run 1,182 uploads / 8
+  refreshes, 0 VUIDs, no kernel faults. The frame is black on this main base
+  with `VICTORY_HOST_IMAGE_COPY=1` too (pre-existing; no picture A/B). The old
+  branch `worktree-agent-a8af966992844b79f` also carries P4 `833bff08` +
+  P5(a) `75b3ed06`; its staging/P4 commits are now superseded by main.
 - **First GPU runs of the integration branch (07:05-07:17, `target/loop/{st-*,ab-new1}`
   in its worktree):** staging works (≈1.1k uploads per boot, 0 refused, mapped
   refreshes reach images). **BAR1, same 3.4 GiB of textures at 20 s: host copy
