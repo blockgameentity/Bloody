@@ -2,11 +2,11 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SEEN: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
 static PARAM: AtomicU32 = AtomicU32::new(0);
 
 extern "win64" fn proc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
-    SEEN.lock().unwrap().push(message);
+    SEEN.lock().push(message);
     if message == WM_CREATE {
         // SAFETY: WM_CREATE's lparam is the CREATESTRUCTA.
         let cs = unsafe { &*(lparam as *const CreateStructA) };
@@ -78,7 +78,7 @@ fn a_window_gets_created_shown_and_its_posted_messages() {
         42 as *mut c_void,
     );
     assert_ne!(hwnd, 0);
-    assert_eq!(*SEEN.lock().unwrap(), [WM_NCCREATE, WM_CREATE]);
+    assert_eq!(*SEEN.lock(), [WM_NCCREATE, WM_CREATE]);
     assert_eq!(PARAM.load(Ordering::Relaxed), 42);
     assert_eq!(ShowWindow(hwnd, 5), 0);
     assert_eq!(ShowWindow(hwnd, 5), 1);
@@ -107,7 +107,7 @@ fn a_window_gets_created_shown_and_its_posted_messages() {
     // DefWindowProc closes the window: WM_DESTROY, then it is gone.
     DispatchMessageA(&m);
     assert_eq!(
-        SEEN.lock().unwrap()[2..],
+        SEEN.lock()[2..],
         [WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_NCDESTROY]
     );
     assert!(!post_message(hwnd, WM_CLOSE, 0, 0));

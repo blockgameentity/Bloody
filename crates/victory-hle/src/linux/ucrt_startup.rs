@@ -41,7 +41,6 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::Mutex;
 
 use super::ucrt_heap::malloc;
 use super::ucrt_runtime::{EINVAL, errno, fail, errno_set};

@@ -315,7 +315,7 @@ pub(super) fn slots(
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::sync::LazyLock;
     use std::time::Duration;
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -373,16 +373,16 @@ mod host {
     }
 
     /// The open pads, in the order they were found.
-    static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+    static PADS: parking_lot::Mutex<Vec<Pad>> = parking_lot::Mutex::new(Vec::new());
 
-    fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
-        PADS.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock() -> parking_lot::MutexGuard<'static, Vec<Pad>> {
+        PADS.lock()
     }
 
     /// Paths found to be a pad already open over its other transport, with
     /// its address: not opened again on every scan (two feature reports
     /// and a log line each time) while that pad stays open.
-    static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
+    static TWINS: parking_lot::Mutex<Vec<(Vec<u16>, [u8; 6])>> = parking_lot::Mutex::new(Vec::new());
 
     /// The open pads' latest states with their connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
@@ -546,10 +546,7 @@ mod host {
             // after the Bluetooth link dropped with the cable still in.
             TWINS
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(path, mac)| {
-                    paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
-                });
+                .retain(|(path, mac)| paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac)));
         }
         for path in paths {
             // Cheap filter before opening anything: Sony's vendor id is in
@@ -559,11 +556,7 @@ mod host {
                 continue;
             }
             if lock().iter().any(|pad| pad.path == path)
-                || TWINS
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .any(|(twin, _)| *twin == path)
+                || TWINS.lock().iter().any(|(twin, _)| *twin == path)
             {
                 continue;
             }
@@ -608,10 +601,7 @@ mod host {
             let Some(id) = id else {
                 tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
                 if let Some(mac) = mac {
-                    TWINS
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((path, mac));
+                    TWINS.lock().push((path, mac));
                 }
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };

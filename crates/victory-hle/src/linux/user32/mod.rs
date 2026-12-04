@@ -23,7 +23,6 @@ pub(crate) use window::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use victory_loader::linux::{teb, thread as guest_thread};

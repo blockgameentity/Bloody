@@ -13,10 +13,10 @@ mod tests {
     #[test]
     fn the_onexit_table_runs_backwards_and_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        static ORDER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static ORDER: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
         static FIRST: AtomicUsize = AtomicUsize::new(0);
         fn push(n: u32) {
-            ORDER.lock().unwrap().push(n);
+            ORDER.lock().push(n);
         }
         // The handlers are `extern "win64"` with no captured state, so their
         // bodies say which they are.
@@ -31,9 +31,9 @@ mod tests {
         assert_eq!(_register_onexit_function(&mut table, one), 0);
         assert_eq!(_register_onexit_function(&mut table, two), 0);
         assert_eq!(_execute_onexit_table(&mut table), 0);
-        assert_eq!(*ORDER.lock().unwrap(), vec![2, 1], "reverse order");
+        assert_eq!(*ORDER.lock(), vec![2, 1], "reverse order");
         assert_eq!(_execute_onexit_table(&mut table), 0);
-        assert_eq!(*ORDER.lock().unwrap(), vec![2, 1], "and not twice");
+        assert_eq!(*ORDER.lock(), vec![2, 1], "and not twice");
         let _ = FIRST.load(Ordering::Relaxed);
     }
 
