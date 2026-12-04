@@ -614,3 +614,17 @@ VGPR by a uniform computation is uniform in fact. If some of the 38 are that,
 `classify` would take them through its ordinary path with a uniformity check and
 nothing else would change. Worth one measurement before the binding work, and
 it is a read-only change to `varies()` behind a switch.
+
+
+**Measured, and it does not apply:** `VICTORY_UNIFORM_VGPR=1` -- letting
+`varies()` treat a VGPR written by a wholly uniform computation as uniform --
+was written and run on the full pack. **No change at all: 305 refusals either
+way, the same eight reasons, the same 38.** So those 38 descriptors really are
+per-lane; their dwords come from values that differ between lanes, not from
+uniform arithmetic that `varies()` mislabeled. The switch was reverted rather
+than kept as dead code, and `resource.rs` is byte-identical to the commit
+before it.
+
+That closes the cheap route to the 38. What is left is the binding work in
+item 1 above, which is a change to the descriptor binding model and wants a GPU
+run behind it.
