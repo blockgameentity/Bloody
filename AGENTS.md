@@ -51,7 +51,12 @@ rebooted, and the user had to roll NixOS back. Rules:
   unchanged. Change the cause first, prove it on the CPU side (SPIR-V, address
   arithmetic, unit tests) and say why the rerun is safe.
 - **One GPU run at a time unless measured otherwise**; no `--parallel` above 2,
-  never two agents with GPU runs at once.
+  never two agents with GPU runs at once. **Agents run every GPU command
+  through `scripts/gpu <cmd>`** (in place of `scripts/shell`): an flock shared
+  by all worktrees, `gpu-check` first, and afterwards a card-level kernel line
+  (or a second faulting run in 30 min) writes `~/.cache/victory/gpu.STOP`,
+  which makes every later `scripts/gpu` call refuse (exit 97) until the user
+  clears it. Exit 97/98/99 = stop GPU work and report.
 - **Gate tests are opt-in** (`VICTORY_GATES=G1,G2`); G3 (dma-buf alias of ReBAR)
   is `#[ignore]`d: it faulted the card. **Host image copy runs BAR1 out after
   ~26k textures** (every game load past ~40 s); the guard stops the run at the
