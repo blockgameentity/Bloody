@@ -230,6 +230,7 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
                         .into_iter()
                         .rev()
                         .map(|b| format!("\n      {:#06x} {}", b.offset, b.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")))
+                        .chain(std::iter::once(format!("\n      program[0] {}", owner.as_ref().map(|(p, _)| p.code.chunks(4).take(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")).unwrap_or_default())))
                         .collect();
                     text.push_str(&before.concat());
                     // How far the code this container holds runs, so a far
