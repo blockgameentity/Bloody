@@ -115,7 +115,11 @@ pub fn r9g9b9e5(packed: u32) -> [f32; 3] {
 /// exponent field whose largest mantissa still fills 9 bits, so a channel far
 /// below the brightest one loses its bits — that is what sharing costs.
 pub fn pack_r9g9b9e5(rgb: [f32; 3]) -> u32 {
-    let brightest = rgb.iter().copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max);
+    let brightest = rgb
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, f32::max);
     if !(brightest > 0.0) {
         return 0;
     }
@@ -125,10 +129,7 @@ pub fn pack_r9g9b9e5(rgb: [f32; 3]) -> u32 {
     }
     let scale = 2f32.powi(24 - field as i32);
     let quantise = |v: f32| (v * scale).round().clamp(0.0, 511.0) as u32;
-    field << 27
-        | quantise(rgb[0])
-        | quantise(rgb[1]) << 9
-        | quantise(rgb[2]) << 18
+    field << 27 | quantise(rgb[0]) | quantise(rgb[1]) << 9 | quantise(rgb[2]) << 18
 }
 
 /// An 8-bit UNORM byte as the linear value the format names.
@@ -230,7 +231,10 @@ mod tests {
         // mantissa 1. Both are 1.0, neither is a half.
         assert_eq!(r9g9b9e5(0xC000_0001), [1.0, 0.0, 0.0]);
         assert_ne!(R9G9B9E5_ONE, 0x3c00);
-        assert_eq!(Reduction::of(67).expect("R9G9B9E5").geometry.bits, &[9, 9, 9, 5]);
+        assert_eq!(
+            Reduction::of(67).expect("R9G9B9E5").geometry.bits,
+            &[9, 9, 9, 5]
+        );
     }
 
     #[test]
@@ -241,8 +245,14 @@ mod tests {
         assert_eq!(r9g9b9e5(0), [0.0; 3]);
         assert_eq!(r9g9b9e5(1), [R9G9B9E5_TINY, 0.0, 0.0]);
         assert_eq!(R9G9B9E5_TINY, 2f32.powi(-24));
-        assert_eq!(r9g9b9e5(30 << 27 | 511 | 511 << 9 | 511 << 18), [R9G9B9E5_MAX; 3]);
-        assert_eq!(r9g9b9e5(pack_r9g9b9e5([R9G9B9E5_MAX; 3])), [R9G9B9E5_MAX; 3]);
+        assert_eq!(
+            r9g9b9e5(30 << 27 | 511 | 511 << 9 | 511 << 18),
+            [R9G9B9E5_MAX; 3]
+        );
+        assert_eq!(
+            r9g9b9e5(pack_r9g9b9e5([R9G9B9E5_MAX; 3])),
+            [R9G9B9E5_MAX; 3]
+        );
         // The shared scale is the brightest channel's: 1.0 sets it and the
         // 0.001 beside it has no bits left, where a per-channel exponent
         // would have kept it.
