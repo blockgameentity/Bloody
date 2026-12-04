@@ -42,7 +42,12 @@ scripts/shell ./target/debug/victory-soak \
 
 *The last frame of `target/loop/p0c-7` (game load, 69 s, `GPU TIMELINE FROZEN`, Xid 31): **solid black, every pixel**. It is the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw.*
 
-### What moved since the last Status: the tooling
+### What moved since the last Status
+1. **Past the legal screen and the key art**: the legal Next countdown, the audio endpoint (`ISpatialAudioClient`; the frame-buffer ring had starved), the 64 KiB `XMemVirtualAlloc` alignment, ray-tracing reservations kept under 2^40, `s_cmpk_*` stores SCC (a 1024-sample loop never exited: Xid 109), async compute compiles (the hang watchdog fired behind a 17 s compile) and the resource heap's base in its own root slot (meshlet culling faulted). See the AGENTS.md table for each measurement.
+2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
+3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
+
+
 
 Nothing here is a game-progress claim -- no GPU run was made, because
 `victory-soak gpu-check` reported one of this boot's two strikes already used.
@@ -73,9 +78,6 @@ measurement or test that proved it.
 The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
 `victory-soak gpu-check`.
 
-1. **Past the legal screen and the key art**: the legal Next countdown, the audio endpoint (`ISpatialAudioClient`; the frame-buffer ring had starved), the 64 KiB `XMemVirtualAlloc` alignment, ray-tracing reservations kept under 2^40, `s_cmpk_*` stores SCC (a 1024-sample loop never exited: Xid 109), async compute compiles (the hang watchdog fired behind a 17 s compile) and the resource heap's base in its own root slot (meshlet culling faulted). See the AGENTS.md table for each measurement.
-2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
-3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
 ### Coming soon: memory homes and stall-free textures
 
