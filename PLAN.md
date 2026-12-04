@@ -214,9 +214,32 @@ CPU test and committed on its own.
   (`descriptor.rs`, `host.rs`, `land.rs`, `list/thin.rs`, `pipeline/make.rs`,
   `shadow.rs`, `texture/ahead.rs`, `watch.rs`). 269 HLE tests.
 
-Still open: the full BC6H/BC7 mode tables. The BC decode work also wants a
-game-load comparison before anything swaps the decoder the title's textures go
-through.
+- **BC7, all eight modes** (`bf86f77`): `bc7/modes.rs` is the specification's
+  mode table as a `Layout` per mode with one decoder pass over a block's bit
+  order, and `bc7/tables.rs` holds the partition tables, their anchor texels,
+  the subset lookup and the `aWeight2/3/4` tables. `tests_bc7.rs` builds each
+  fixture with an LSB-first writer in field order: one case per mode 0-7, a
+  three-subset partition, a rotation, both index selections, and the short
+  anchor-texel index. 83 format tests.
+- **R7's `bound_ctrl` and `row_shr`** (`b3df324`): `dpp16` takes `bound_ctrl`
+  in the reference, the emitter clamps a shift's source into its row instead of
+  reading the next row, and one `dpp_write` applies the row/bank masks *and*
+  `bound_ctrl` (zero when it bounds a lane out, the old word when the masks
+  skip it). `v_permlane16/x16`'s own `bound_ctrl` is the remaining half, named
+  in decision 0009.
+- **P10 finished for `victory-hle`** (`b3df324`): `gameinput::Hub`'s state and
+  source mutexes and its `Condvar` are `parking_lot`, so `deliver` waits on
+  `&mut guard` with no poison channel. 270 HLE tests.
+- **Physics, `--trace-dt`** (`442e041`): `VICTORY_TRACE_DT` gives the harness a
+  per-run file, a tolerant parser for the child's `<frame> <dt_ns>` lines, and
+  a report of min/median/max dt, zero deltas, spikes above twice the median and
+  the first five spiking frames. The child-side emission is a named TODO; no
+  delta has been measured yet.
+
+Still open: BC6H (three attempts, all out of context before committing; the
+endpoint modes and the `unquantize` table are the work) and `v_permlane16/x16`'s
+`bound_ctrl`. The BC decode work also wants a game-load comparison before
+anything swaps the decoder the title's textures go through.
 
 
 ## 1. Goals
