@@ -133,7 +133,13 @@ gate test named next to it.
   in 30 min). Next once cleared: 3 saved loads with lazy off (staging + P4 +
   race fix) -> merge; then why the stand-in breaks those shaders (integer
   textures read through the white UNORM stand-in return `0x3f800000`?).
-- **G5** written + CPU-checked (`b250839d`), **not run on the GPU**.
+- **G5 PASS** (2026-12-04, first GPU run after the reboot): BC7 via
+  `R32G32B32A32_UINT` 336 blocks / 3 mips / 167.6 us, BC1 via `R32G32_UINT`
+  118.3 us, 0 sampled and 0 copied-byte errors. **G6 PASS**: shared-memfd
+  imports 64 KiB..256 MiB byte-exact; the driver faults the whole range in at
+  `vkAllocateMemory` (RSS grows by the import size before any touch), so P3
+  chunks are pinned and resident from creation; first import 57 us..52.2 ms,
+  median 23 us..6.13 ms, min alignment 4 KiB. 
 - **P5 (a)** on branch `worktree-agent-a88285162665c6cb2` (`504e293b`), not
   merged: address stamped first, `View::Placed` textures owed to `tex-make-N`,
   H1 counters (`lazy.refused_no_address`, `lazy.stored_zero_address` = 0),

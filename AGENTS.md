@@ -378,7 +378,10 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   correctly with both strides; the 1,245,184-descriptor heap (38 MiB) does **not** fit whole. Write cost without
   the validation layer: image 373 ns single / 446 ns batched, buffer 10 ns (BAR heap), image 300 ns in RAM (the
   validation layer made it 1-3 us).
-- **G5 block-texel views: code and CPU checks only, not run on the GPU yet.** Needs `textureCompressionBC` and
+- **G5 block-texel views: PASS** (RTX 4090, 2026-12-04, first run after the
+  reboot). BC7 via `R32G32B32A32_UINT`: 336 blocks over 3 mips, image 7,680 B,
+  167.6 us; BC1 via `R32G32_UINT`: 336 blocks, 5,120 B, 118.3 us; sampled and
+  copied bytes 0 wrong in both. Needs `textureCompressionBC` and
   `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` with STORAGE on a BC image (core since 1.1);
   fallback = detile on the CPU into a staging buffer and `vkCmdCopyBufferToImage`, or a GPU detile into an
   `R32G32B32A32_UINT` image then `vkCmdCopyImage` (P5 b off). CPU side: `cargo nextest run -p victory-vulkan
@@ -536,13 +539,19 @@ count who answered).
 - The window between a `VirtualProtect`/unmap and the book update is as wide as it ever was (the old snapshot was 20 ms stale):
   a hole is added *before* the host call, removed *after* it.
 
-### G6 and P3 (chunked physical imports): written, **not run on the GPU** (`gpu.STOP` after the BAR1 line of `rd-on1`)
+### G6 and P3 (chunked physical imports): G6 PASS, P3 not measured
 
-- **G6** (`crates/victory-vulkan/src/gates/g6_import.rs`, `VICTORY_GATES=G6`, through `scripts/gpu` only): imports 64 KiB / 1 / 16 /
-  256 MiB of a `MAP_SHARED` memfd view with `VK_EXT_external_memory_host`; records the first import's time and the median of 8
-  re-imports, the memfd's `st_blocks` and the process's `RssShmem` at import (the driver faulting in / pinning the range shows as
-  growth *before* any touch), one GPU transform reading through a *second* mapping of the memfd and the CPU reading the result
-  through it, and the adapter's `minImportedHostPointerAlignment` / `maxMemoryAllocationSize`. Result: **unknown until a run**.
+- **G6 PASS** (RTX 4090, 2026-12-04, first run after the reboot): imports
+  64 KiB / 1 / 16 / 256 MiB of a `MAP_SHARED` memfd view with
+  `VK_EXT_external_memory_host`, GPU transform through a second mapping and
+  CPU readback all byte-exact (`Ok(())` at every size). `minImportedHostPointerAlignment`
+  4,096 B, `maxMemoryAllocationSize` 2^64-1. **The driver faults the whole
+  range in at import**: memfd `st_blocks` and `RssShmem` grow by exactly the
+  import size at `vkAllocateMemory` (before any touch), so a P3 chunk is
+  pinned and resident from the moment it is made. First import: 57 us (64 KiB),
+  254 us (1 MiB), 3.71 ms (16 MiB), 52.2 ms (256 MiB); median re-import:
+  23 us / 47 us / 422 us / 6.13 ms; buffer + bind + address ~0.1-2.2 us. A
+  GPU pass over the imported range costs 0.16-0.59 ms.
 - **P3** (`crates/victory-gpu/src/phys.rs`, `VICTORY_PHYS_IMPORT=1`; **off by default**; `=check` is CPU-only): the XMem books
   (`xmem/portable_alias.rs::Books::run_at`, registered with `victory_gpu::set_title_memory_runs`) say which backing and byte offset a title
   address shows and how many bytes continue (adjacent views of consecutive pages are one run). The backing is mapped privately in
