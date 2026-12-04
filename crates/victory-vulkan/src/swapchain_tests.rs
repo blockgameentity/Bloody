@@ -59,10 +59,10 @@ fn an_unknown_format_list_falls_back_to_the_first_entry() {
 /// `cargo test` does not, and a flaky ordering here would be a test that
 /// passes on one runner and fails on another.
 fn with_present(value: Option<&str>, f: impl FnOnce()) {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // A poison here is a previous test failing, which nextest isolates; the
-    // lock is only amortising, so a poisoned one is still usable.
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // `parking_lot`: a previous test failing with it held leaves it usable,
+    // and there is no poison to recover from (AGENTS.md).
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = LOCK.lock();
     let previous = std::env::var_os("VICTORY_PRESENT");
     match value {
         // SAFETY: the lock is held, so no other test in this process is

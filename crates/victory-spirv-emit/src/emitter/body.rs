@@ -171,12 +171,13 @@ pub(crate) fn unsupported(inst: &Inst) -> Error {
 /// A name for an error that outlives the borrow it came from.
 pub(crate) fn static_name(name: &str) -> &'static str {
     use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    use std::sync::OnceLock;
+    // `parking_lot`: a refusal is a normal outcome and a panicking emitter
+    // elsewhere must not turn every later name into a poison error.
+    static NAMES: OnceLock<parking_lot::Mutex<HashSet<&'static str>>> = OnceLock::new();
     let mut set = NAMES
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+        .lock();
     if let Some(existing) = set.get(name) {
         return existing;
     }

@@ -5,9 +5,11 @@ use crate::instance::*;
 /// One Vulkan query at a time: some ICDs are not safe to create and destroy
 /// instances with from several threads at once, and these tests all drive
 /// the same loader.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+fn serial() -> parking_lot::MutexGuard<'static, ()> {
+    // `parking_lot`, so a test that fails with the lock held leaves the next
+    // one a usable lock rather than a poison error (AGENTS.md).
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    LOCK.lock()
 }
 
 #[test]

@@ -114,7 +114,7 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
 /// already jumps to its stubs. We reserve another region near that address instead. The full
 /// suite exposed this: a test that patched one page first left the one region too far away from
 /// another test's page, so its loop was emulated but never replaced (`a jump` saw 0x0f).
-static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static STUBS: parking_lot::Mutex<Vec<(usize, usize)>> = parking_lot::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
@@ -143,7 +143,7 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         return false;
     }
     let cmp = [x, y, z];
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stubs = STUBS.lock();
     // A region made for code elsewhere may be out of `jmp rel32` reach. Keep it for the code
     // that already uses it and find one that reaches this loop, reserving one if needed.
     let mut chosen = None;
@@ -199,7 +199,7 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 
 /// One thread at a time changes code: a second one would take the first one's loosened
 /// protection for the page's own.
-static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PATCHING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
@@ -215,7 +215,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
     if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
-    let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = PATCHING.lock();
     let word = (at & !15) as *mut u128;
     let here = (at & 15)..(at & 15) + N;
     let mut old = 0u32;
@@ -259,7 +259,7 @@ mod sites {
     static SITES: [(AtomicUsize, AtomicUsize, AtomicU64); 512] =
         [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 512];
     const NAMES: [&str; 8] = ["other", "clwb", "monitorx", "mwaitx", "clzero", "clzero loop", "rdpru", "extrq/insertq"];
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
     static PATCHED: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn patched() {
@@ -406,8 +406,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
     let Some((what, len)) = decode::decode(code) else { return 0 };
-    static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
-    if let Ok(mut seen) = SEEN.lock()
+    static SEEN: parking_lot::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = parking_lot::Mutex::new(Vec::new());
+    if let Some(mut seen) = SEEN.try_lock()
         && !seen.contains(&std::mem::discriminant(&what))
     {
         seen.push(std::mem::discriminant(&what));
@@ -425,7 +425,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // nothing to write back on the PC: patched to NOPs, no exception next time
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
             let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = PATCHING.lock();
             // SAFETY: the instruction's own bytes, made writable for the patch and restored.
             unsafe {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {

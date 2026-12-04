@@ -386,7 +386,9 @@ pub fn run(
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
-        mapped: std::sync::Mutex::new(dlls.clone()),
+        // `parking_lot`: an unwind from a `DllMain` on another thread must
+        // not make every later `LoadLibrary` see a poisoned lock (AGENTS.md).
+        mapped: parking_lot::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
@@ -671,7 +673,7 @@ struct LateDlls {
     cache_dir: std::path::PathBuf,
     policy: victory_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
-    mapped: std::sync::Mutex<Vec<(String, victory_loader::LoadedImage)>>,
+    mapped: parking_lot::Mutex<Vec<(String, victory_loader::LoadedImage)>>,
     lock: LoaderLock,
 }
 
@@ -694,7 +696,7 @@ impl LateDlls {
                 return Ok(Some(base));
             }
             let new = {
-                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mapped = self.mapped.lock();
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
                 let new = victory_loader::load_title_dll(
                     file,
@@ -739,10 +741,7 @@ impl LateDlls {
             // As `LoadLibrary` does when a `DllMain` fails: detach what this
             // load attached (the failed one too) and unmap all of it.
             let bases: Vec<_> = new.iter().map(|(_, d)| d.base()).collect();
-            self.mapped
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, d)| !bases.contains(&d.base()));
+            self.mapped.lock().retain(|(_, d)| !bases.contains(&d.base()));
             for (_, done) in new[..=i].iter().rev() {
                 // SAFETY: attached (or failing to) on this thread just now.
                 unsafe { done.detach() };

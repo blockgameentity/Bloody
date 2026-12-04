@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
@@ -24,10 +24,10 @@ struct Mapped {
 }
 
 /// Every title image we mapped, in load order.
-static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
+static IMAGES: parking_lot::Mutex<Vec<Mapped>> = parking_lot::Mutex::new(Vec::new());
 
-fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
-    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+fn images() -> parking_lot::MutexGuard<'static, Vec<Mapped>> {
+    IMAGES.lock()
 }
 
 pub(crate) fn mapped(image: &LoadedImage) {
