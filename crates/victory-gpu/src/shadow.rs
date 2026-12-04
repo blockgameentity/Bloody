@@ -3401,6 +3401,151 @@ mod stale_tests {
     }
 }
 
+#[cfg(test)]
+mod range_tests {
+    use super::{PAGE, PIECE, Shadow, joined, piece_at, pieces_of, stale_pages_in};
+
+    /// A copy of `side`'s bytes of title memory from `start` on.
+    fn copy(start: u64, side: &mut [u8]) -> std::sync::Arc<Shadow> {
+        let len = side.len() as u64;
+        Shadow::unbacked(start, side.as_mut_ptr(), len, false)
+    }
+
+    /// A read of 4 bytes at the last 3 bytes of a copy is refused: the model
+    /// gives where the read starts (`offset_in` answers) and how much of the
+    /// copy is left from there (`left`, 3), so a refresh of 4 bytes sends 3
+    /// and nothing of what lies past the end. Catches a range reader that
+    /// checks only its first byte -- it took 4, one of them out of the
+    /// reservation, out of whatever the title mapped next.
+    #[test]
+    fn a_read_of_four_bytes_at_the_last_three_is_refused() {
+        let mut side = vec![0u8; 0x1000];
+        let start = 0x7f00_0000_0000u64;
+        let at = copy(start, &mut side);
+        assert_eq!(at.span(), (start, 0x1000));
+        let last3 = start + 0x1000 - 3;
+        assert_eq!(at.offset_in(last3), Some(0xffd), "the read starts in the copy");
+        assert_eq!(at.left(last3), 3, "and 3 bytes of the copy are left");
+        assert!(at.left(last3) < 4, "4 bytes are not the copy's to give");
+        // The end itself, and anything before the start, is no address of it.
+        assert_eq!(at.offset_in(start + 0x1000), None);
+        assert_eq!(at.offset_in(start - 1), None);
+        // Cut to the copy, that read is its last 3 bytes, never 4; one that
+        // ends on the last byte is whole.
+        assert_eq!(at.inside(last3 as usize, 4), (0xffd, 0x1000));
+        assert_eq!(at.inside((start + 0xffc) as usize, 4), (0xffc, 0x1000));
+    }
+
+    /// A write that starts before the copy and ends inside it is the title's
+    /// own and is allowed: a block it copies into a view begins in the view
+    /// before it (its heap records straddle the offsets it maps), so what
+    /// lies inside the copy is kept at the copy's own offsets and what lies
+    /// before it is dropped. Catches a model that answers offsets from the
+    /// address it was given instead of from the copy's start: such a write
+    /// landed `address - start` bytes too high, over the title's live data.
+    #[test]
+    fn a_write_that_starts_before_the_copy_keeps_only_its_inside_part() {
+        let mut side = vec![0u8; 0x1000];
+        let start = 0x7f00_0000_0000usize;
+        let at = copy(start as u64, &mut side);
+        // 24 bytes from 8 before the copy: its first 16 are the copy's.
+        assert_eq!(at.inside(start - 8, 24), (0, 16));
+        // From the copy's own start, all of them: nothing shifts.
+        assert_eq!(at.inside(start, 24), (0, 24));
+        // Ending on the last byte, and reaching one past it: the same.
+        assert_eq!(at.inside(start + 0xfff, 1), (0xfff, 0x1000));
+        assert_eq!(at.inside(start + 0xfff, 2), (0xfff, 0x1000));
+        // Entirely before, or starting at the end: none of it is here.
+        assert_eq!(at.inside(start - 8, 8), (0, 0));
+        assert_eq!(at.inside(start + 0x1000, 8), (0x1000, 0x1000));
+    }
+
+    /// Two copies whose reservations are adjacent (`[a, a + n)` and `[a + n,
+    /// a + 2n)`) are two: ranges are cut at each one's end and the pieces
+    /// start again at its own start. Catches a model that takes consecutive
+    /// address space for one reservation -- a pass declaring a write to the
+    /// end of the first had its copy-back write the second's bytes, which
+    /// that one's own flight had not finished with.
+    #[test]
+    fn adjacent_reservations_are_two_and_neither_answers_for_the_other() {
+        let (mut below, mut above) = (vec![0u8; PIECE], vec![0u8; PIECE]);
+        let a = 0x7f00_0000_0000u64;
+        let b = a + PIECE as u64;
+        let first = copy(a, &mut below);
+        let second = copy(b, &mut above);
+        let end = a as usize + PIECE;
+        // A write from the last 16 bytes of the first into the second: each
+        // takes its own half, and the first stops at its end.
+        assert_eq!(first.inside(end - 16, 32), (PIECE - 16, PIECE));
+        assert_eq!(second.inside(end - 16, 32), (0, 16));
+        // Each answers for its own addresses and no other, though they meet.
+        assert_eq!((first.offset_in(a), second.offset_in(a)), (Some(0), None));
+        assert_eq!((first.offset_in(b), second.offset_in(b)), (None, Some(0)));
+        // The pieces are cut per copy: each whole copy is its own piece 0.
+        assert_eq!(pieces_of(b as usize, 0, 16), 0..1);
+        assert_eq!(piece_at(b as usize, PIECE, 0), (0, PIECE));
+        assert_eq!(pieces_of(a as usize, 0, PIECE), 0..1);
+        assert_eq!(piece_at(a as usize, PIECE, 0), (0, PIECE));
+        // The runs of one copy that touch are one run (right there, and the
+        // reason each copy's ranges are cut at its own end first: given both
+        // copies' runs, `joined` would call them one).
+        assert_eq!(joined(vec![(PIECE - 16, PIECE), (PIECE, PIECE + 16)]), [(PIECE - 16, PIECE + 16)]);
+    }
+
+    /// One stretch of title memory the title maps at two addresses (an
+    /// aliased reservation, `crate::inplace::shown_elsewhere`) is two copies
+    /// here and both answer for it, each at its own offsets: a page taken
+    /// through one is not current in the other, because the copy that
+    /// watched it is not the copy that will read it. Catches a model that
+    /// keys copies by the memory behind them (its `data` pointer), where the
+    /// second address of an alias is answered with the first's state: the
+    /// title then reads through the alias the zeros of a page nobody took.
+    #[test]
+    fn an_alias_at_two_addresses_answers_from_both() {
+        let mut side = vec![0u8; 0x2000];
+        let (data, len) = (side.as_mut_ptr(), side.len() as u64);
+        let (one, two) = (0x7f00_0000_0000u64, 0x7f00_1000_0000u64);
+        let here = Shadow::unbacked(one, data, len, false);
+        let there = Shadow::unbacked(two, data, len, false);
+        // The same bytes, at each copy's own offsets.
+        assert_eq!(here.inside((one + 0x100) as usize, 8), (0x100, 0x108));
+        assert_eq!(there.inside((two + 0x100) as usize, 8), (0x100, 0x108));
+        assert_eq!(here.offset_in(two + 0x100), None);
+        assert_eq!(there.offset_in(one + 0x100), None);
+        // Taking a page through one leaves it stale in the other.
+        let page = |at: u64| at as usize / PAGE;
+        here.copied.lock().pages[0] = 5;
+        let taken = here.copied.lock().pages.clone();
+        let not = there.copied.lock().pages.clone();
+        assert!(stale_pages_in(page(one), &taken, one as usize, one as usize + PAGE, &[]).is_empty());
+        assert_eq!(stale_pages_in(page(two), &not, two as usize, two as usize + PAGE, &[]), [page(two)]);
+    }
+
+    /// A page in the middle of a reservation that no refresh ever took (the
+    /// title reserved it and has not committed it: it reads as zeros) is
+    /// stale however quiet the title has been, and the pages on either side
+    /// of it are answered as usual. Catches a model that re-takes only the
+    /// pages the title wrote since -- the hole passed as current, and shaders
+    /// read the zeros of a page that had been committed since
+    /// (fxceless/victory-fork#206: missing geometry).
+    #[test]
+    fn a_page_never_taken_in_the_middle_of_a_copy_is_stale_and_the_rest_are_not() {
+        let base = 0x100;
+        let at = |page: usize| page * PAGE;
+        // Page 0x101 was reserved and never taken; 0x100, 0x102 and 0x103
+        // were taken at asking 7, and 0x102 was written since, at 8.
+        let copied = [7, 0, 7, 7];
+        let written = [(0x102, 8)];
+        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+        // Never taken is not "taken before asking 0": the hole stays stale
+        // with nothing written at all, and the pages beside it do not.
+        assert_eq!(stale_pages_in(base, &copied, at(0x101), at(0x102), &[]), [0x101]);
+        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x102), &[]), [0x101]);
+        // A page below the copy's first is not the copy's to re-take.
+        assert!(stale_pages_in(0x102, &copied, at(0x100), at(0x101), &[]).is_empty());
+    }
+}
+
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
