@@ -579,3 +579,38 @@ What the 8 actually need is different: a descriptor whose dwords join in
 `Source::Phi { block, args }` cannot express -- it would need one `Source` per
 word rather than one per descriptor. That is a change to `Source`'s shape, not
 to this check, and it wants its own measurement.
+
+
+### The 38 first-lane descriptors and the 15 waterfall ones (2026-12-04)
+
+Read, not measured to a number -- and the conclusion is that there is no
+one-line fix here, for a reason that is not obvious from the refusal:
+
+**A descriptor whose dwords are computed per lane has no host slot to be.**
+`crates/victory-gpu/src/descriptor/host.rs` says what a host heap is: a slot is
+made from what the *title* wrote at that slot, when it writes it (view creation
+and descriptor copies). The title's descriptor heaps are memory the title fills;
+a `v_readfirstlane` onto computed VGPRs produces a descriptor that never existed
+in that memory, so `Source::Fetched` and `Source::LanePhi` -- which the tracker
+already produces for these shapes -- have nothing on the host side that could
+bind them. That is why `resource.rs` stops where it does: the refusal is
+downstream of a missing mechanism, not of a missing case.
+
+**What would actually be needed**, in the order that makes each testable:
+
+1. **A per-lane descriptor path in the emitter**, like
+   `emitter/register_address.rs` did for buffers: the dwords are read at the
+   lane's own address through the address path, so no heap slot is involved.
+   For a sampled image that means a non-uniform descriptor index, which needs
+   `ShaderNonUniform` and a descriptor array the emitter can index per lane -- a
+   change to the binding model, not to the tracker.
+2. **The waterfall model itself** for the 15: a loop whose compares select a
+   lane per iteration, which `Known` (a vector of lane conditions) does not
+   express. Same shape as the per-iteration descriptor problem recorded above.
+
+**A cheaper question first, not yet measured:** `varies()` decides per-lane by
+the register a value was written to -- any VGPR counts, and a dword written to a
+VGPR by a uniform computation is uniform in fact. If some of the 38 are that,
+`classify` would take them through its ordinary path with a uniformity check and
+nothing else would change. Worth one measurement before the binding work, and
+it is a read-only change to `varies()` behind a switch.
