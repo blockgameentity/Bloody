@@ -921,6 +921,29 @@ thread of its own and every frame-dump pipeline label and refusal prints
 effect the title names (barycentrics 207, …). The index is a text file stamped
 with the archive's length and mtime, so a changed `shaders.rpf` rescans.
 
+**Done, with numbers** (2026-12-04): 25,889 names in the title's archive, built in
+116 ms and read from the cache after that. The gate went from **21,513 refusals of
+26,503** to **374**, in two steps, and neither was a missing instruction:
+
+1. `victory-spirv`'s `Operands` spill kept only the tail past eight operands, so
+   every wide instruction lost its leading words and `spirv-val` refused the
+   module (`OpSwitch`'s case literals became its selector). One bug, 20,934
+   refusals.
+2. `v_interp_p2_f32`'s barycentric operand was recognised by the value in its
+   register rather than by the register, so a shader that clears `v0`/`v1` as
+   scratch for a branch's lanes and interpolates through them afterwards was
+   refused as "computed barycentrics" (`TrailmapDeformData`, 95).
+
+**What is left, and why it is not a translator bug:** `VoxelizeGeneric` (195) is
+one `Gs` program duplicated, refused at `s_load_dword s0, s[0:1], 0xb8` because
+`S(8)`/`S(9)` -- user-data dwords 0:1, a 40-bit GPU address -- have no root
+parameter in the GS record's layout (only immediate samplers at dwords 0..7), so
+there is no binding to emit. Deciding what those dwords hold (a CBV root
+descriptor as a raw VA, or a descriptor-table base) is a layout-model decision, and
+with one GS program in the corpus no gate observation can falsify a guess. Written
+down rather than guessed at; `Tracer::address`/`why_no_base`/`high_half`
+(`crates/victory-shader/src/resource.rs:625-720`) is where it goes.
+
 Original brief follows.
 - `shaders.rpf` SGD5 records carry names (`victory_shaders::sources`,
   `Source::Packed(r).name`, e.g. `PS_IntegrateEnvBRDF_*`,
