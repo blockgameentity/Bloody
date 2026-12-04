@@ -330,16 +330,13 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
             && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
         vulkan_1_4: api_1_4,
         push_descriptor: api_1_4 && fourteen.push_descriptor == vk::TRUE,
-        // Opt-in (`VICTORY_HOST_IMAGE_COPY=1`); by default images have no
-        // `HOST_TRANSFER` and upload through a staging heap. NVIDIA maps every
-        // `HOST_TRANSFER` image into BAR1 and keeps the mapping: tens of
-        // thousands of title textures ran BAR1 out ("dmaAllocMapping_GM107:
-        // can't alloc VA space", 3.6M kernel lines in one session), 7 of 10
-        // game loads then froze the GPU, and that session ended with the whole
-        // card locked and the desktop lost. Not again by default.
+        // `VICTORY_HOST_IMAGE_COPY=0`: images without `HOST_TRANSFER`, uploads
+        // through a staging heap. NVIDIA maps every `HOST_TRANSFER` image into
+        // BAR1 and keeps the mapping; tens of thousands of title textures ran
+        // BAR1 out ("dmaAllocMapping_GM107: can't alloc VA space").
         host_image_copy: api_1_4
             && fourteen.host_image_copy == vk::TRUE
-            && std::env::var("VICTORY_HOST_IMAGE_COPY").as_deref() == Ok("1"),
+            && std::env::var("VICTORY_HOST_IMAGE_COPY").as_deref() != Ok("0"),
         dynamic_rendering_local_read: api_1_4 && fourteen.dynamic_rendering_local_read == vk::TRUE,
         maintenance5: api_1_4 && fourteen.maintenance5 == vk::TRUE,
         maintenance6: api_1_4 && fourteen.maintenance6 == vk::TRUE,
