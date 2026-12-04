@@ -48,13 +48,25 @@ scripts/shell ./target/debug/victory-soak \
 2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
 3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
-### What we are working on (`PLAN.md`)
+### Coming soon: memory homes and stall-free textures
 
-The plan is to give every kind of title memory a proper home on the GPU and to make textures without stalls. The present crawl, the BAR1 exhaustion and the black frame are all the texture path: today every streamed texture becomes a Vulkan image eagerly, inline on the title's threads, with its own import and its own BAR1 mapping.
+The present crawl, the BAR1 exhaustion and the black frame all come from one place, the texture path. Today every streamed texture becomes a Vulkan image eagerly, inline on the title's own threads, with its own host import (~1.7 ms each, ~8.4k per load), its own `VkDeviceMemory` and its own BAR1 mapping, and the CPU detiles and uploads every texel, whether or not a draw ever samples it.
 
-- **P0, profile and gates (in progress)**: counters and device-fault reports are done; G1/G2 pass, G3 faulted the GPU and is disabled until understood; G4 (`VK_EXT_descriptor_heap`), G5 (BC block-texel views), G6 (host-pointer import of a memfd view) are next. The counters already show that 92 % of texture bytes live in write-combined memory and that our CPU reads of it run to ~13 GiB per load.
-- **P1–P4 (after the gates)**: the title's descriptor heap mirrored as a Vulkan descriptor heap; write-combined title memory homed in VRAM (ReBAR + placed maps); cached memory imported by physical chunk; image suballocation (far fewer `VkDeviceMemory` objects and BAR1 mappings).
-- **P5**: lazy textures, made only when a draw samples them, detiled on the GPU straight into the final image; then a VRAM budget (P6) and GPU DirectStorage decode (P7).
+The idea behind the next phases: **the title already tells us where its memory belongs.** A console title marks each allocation cached, uncached or write-combined, and keeps GPU data (textures, meshes, constant uploads) in write-combined memory because CPU reads of it are slow there too. That is the same contract a PC's ReBAR VRAM has. So write-combined title memory will live **in VRAM, mapped at the title's own address**: the title writes straight into video memory, DirectStorage decompresses into it, the GPU reads it at full bandwidth, and RAM stops holding GPU data at all.
+
+What the first measurements say (phase 0, done this week):
+- **92 % of texture bytes** are in write-combined memory, so VRAM homing covers almost all of them.
+- Placed maps work on this driver: memory placed below 2^40 is byte-exact CPU to GPU and back, CPU writes stream at 5.8–10.7 GB/s, and an unmapped range stays reserved (gates G1, G2).
+- But CPU reads of that memory run at **52 MB/s**, and our own code reads ~13 GiB of it per load (descriptor parsing, detile, upload). Those readers have to go first, which sets the order below.
+
+In order, starting now:
+1. **Finish the gates**: `VK_EXT_descriptor_heap` (G4), BC block-texel views for GPU texture compression and detile (G5), host-pointer imports of shared memory (G6), one at a time and behind the new GPU guard.
+2. **Image suballocation**: 256 MiB blocks instead of one allocation per image. If the driver then maps BAR1 per block, the BAR1 exhaustion and the freezes after it end here.
+3. **Lazy textures**: worker threads make an image only when a draw samples it, and the GPU detiles straight into the final image. No title thread waits on the driver again; this targets the present crawl and the black frame.
+4. **The descriptor heap as a Vulkan descriptor heap**: descriptor writes become plain byte writes (µs instead of up to 4 s per publish).
+5. **Write-combined memory in VRAM**, then a VRAM budget with priorities and sparse binding for the largest textures, and **DirectStorage decoding on the GPU** (BCPack in a compute shader, straight into VRAM).
+
+The target for all of it: presents keep pace with the title's submissions through the game load, no guest thread inside our code, tens of imports per run instead of thousands, and the title's own picture instead of a black frame.
 
 ## Architecture & workspace layout
 
