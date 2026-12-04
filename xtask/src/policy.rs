@@ -32,9 +32,12 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
-    // scripts/shell and scripts/perf-boot: run by name, so no extension.
+    // The scripts run by name, so they have no extension to be allowed by:
+    // `shell` is the dev shell's environment, `perf-boot` a profiling wrapper,
+    // and `gpu` the lock, guard and STOP file every GPU run goes through.
     "shell",
     "perf-boot",
+    "gpu",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.

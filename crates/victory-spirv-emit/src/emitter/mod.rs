@@ -28,6 +28,7 @@ mod compare;
 mod d16;
 mod bvh;
 mod bvh_node;
+mod bvh_triangle;
 mod diag;
 mod double;
 mod dpp;
