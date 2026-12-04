@@ -72,3 +72,68 @@ load, the majority), `s_and_saveexec_b32/b64`, `v_bfrev_b32`,
    arrive; what is missing is the compacted-size answer, `VICTORY_BVH_SIZE_*`).
 5. Title memory by raw address from compute (arena directory), as in the
    fork; then compare lit interiors against `VICTORY_AMBIENT`.
+
+## Status, 2026-12-04 (later): steps 1 and 3 are done, CPU side only
+
+**Step 3 landed first, from the other end.** `71d2e97` emits the real node
+test in SPIR-V (`crates/victory-spirv-emit/src/emitter/bvh_node.rs`): the
+four slab tests and the five-compare sorting network for a box node, the
+watertight ray/triangle test for a triangle node, kinds 6/7 as all ones, and
+the node's 26 dwords read once through the guarded physical address the
+buffer loads already use. Behind `VICTORY_BVH_NODE_TEST=1`; with it off the
+instruction is refused exactly as this record described.
+
+It is **validated, never run on the card**: `spirv-val` accepts the module
+translated from a program shaped like the title's own (a table root
+parameter, the T# loaded into `s[8:15]`). Two things stand between it and
+being on by default:
+
+1. **The operand map is assumed.** Which address dword is the node pointer,
+   the extent, the origin, the direction and its reciprocal is taken from the
+   operand order the open-source Vulkan compiler uses for this instruction --
+   11 dwords, exactly the count `gfx10::fields::names::image_addr_dwords`
+   gives it, which is why the order is a defensible guess and not a fact. An
+   R3 pass dump of one of the 64 traversal programs settles it; nothing else
+   can, because the console documents neither the order nor the unit of the
+   reciprocal.
+2. **The programs are refused before the node test.** The paragraph above
+   still holds: `buffer_load_format_x`, `s_and_saveexec_b32/b64`,
+   `v_bfrev_b32`, `v_add_lshl_u32`, `s_mulk_i32`, `v_perm_b32` come first.
+   Step 2 is therefore still the gate on anything actually lighting.
+
+**The hardware is now asked for, and hidden on request.** `8038209` queries
+`VK_KHR_acceleration_structure`, `VK_KHR_ray_query` and
+`VK_KHR_ray_tracing_pipeline` in `crates/victory-vulkan/src/device/ray_tracing.rs`
+and enables each only when the extension is listed *and* its feature bit is
+true -- the rule PLAN §2.1 sets for every fast path. `VICTORY_CAPS_MASK`
+names `ray_tracing` and `ray_query`, so the fallback path is measurable on
+the card that has the feature. Nothing traverses a Vulkan acceleration
+structure: the console node format is not one, and the decision at the top of
+this file -- translate the node test, do not map to Vulkan RT -- is unchanged.
+
+`VICTORY_BVH_RAY_QUERY` exists as the switch a ray-query lowering would sit
+behind: it is in `victory-shader`'s emit switches, in the shader cache key
+(so the two forms never collide) and on the panel beside RAY TRACING. It
+changes no translation yet, deliberately: a ray query needs the console node
+mapped onto a Vulkan acceleration structure, which is the thing this record
+rejects as impractical for the *static* world. It stays useful for one case
+worth its own measurement -- a structure the builder made from geometry
+descriptors in a run, where the descriptors *were* seen.
+
+## Plan (revised)
+
+The order below replaces the one above; steps 1 and 3 are done.
+
+1. **Done: the instruction is recognised** (`VICTORY_BVH_MISS=1`, the miss).
+2. Make the 64 programs translate otherwise: the six ops above, in the
+   order that unblocks the most programs. Measure: how many of the 64
+   translate, by name (`cargo xtask shaders --rt`, if the xtask change lands).
+3. **Done, CPU side:** the real node test, validated. Left: run it against
+   the reference over the fork's 311 ray/node cases on the card, and settle
+   the operand map with a pass dump.
+4. Let the builder programs run on Linux (`victory-gpu/src/dxr.rs` hook is
+   Windows-only; the builder is guest code on Linux, so its dispatches
+   already arrive -- what is missing is the compacted-size answer,
+   `VICTORY_BVH_SIZE_*`).
+5. Title memory by raw address from compute (arena directory), as in the
+   fork; then compare lit interiors against `VICTORY_AMBIENT`.
