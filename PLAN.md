@@ -205,8 +205,16 @@ CPU test and committed on its own.
   and the canonical banner entry; `ray_tracing.rs` goes through the same mask.
   Features with no `Extensions` field yet flip no bit, and `hides()` says so.
 
-Still open: the P10 mutex sweep (`std::sync::Mutex` sites, the `xmem.rs` ones
-first) and the full BC6H/BC7 mode tables. The BC decode work also wants a
+- **P10, the mutex sweep** (`a4d8e59`): `victory-hle` has no
+  `std::sync::Mutex` left (the pad statics, the window and UCRT test fixtures,
+  and two dead imports). The `gameinput::Hub` mutexes stay std because their
+  partner is a `std::sync::Condvar` whose `wait` returns the guard - converting
+  that is a `parking_lot::Condvar` rewrite of `deliver`, not a swap - and every
+  `victory-gpu` site the plan names already carries its reason in a comment
+  (`descriptor.rs`, `host.rs`, `land.rs`, `list/thin.rs`, `pipeline/make.rs`,
+  `shadow.rs`, `texture/ahead.rs`, `watch.rs`). 269 HLE tests.
+
+Still open: the full BC6H/BC7 mode tables. The BC decode work also wants a
 game-load comparison before anything swaps the decoder the title's textures go
 through.
 
