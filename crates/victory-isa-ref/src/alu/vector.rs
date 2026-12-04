@@ -40,6 +40,20 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VAddCoU32 => (a.wrapping_add(b), Some(a.checked_add(b).is_none())),
         VSubCoU32 => (a.wrapping_sub(b), Some(a < b)),
         VSubrevCoU32 => (b.wrapping_sub(a), Some(b < a)),
+        // The carry-in forms fold VCC's lane bit in: the sum is over both
+        // halves, and the carry out is set when *either* add carried. That is
+        // the case a plain `(a + b + carry) > a` test gets wrong, because it
+        // asks whether the second add carried on its own.
+        VAddcU32 => {
+            let (partial, c1) = a.overflowing_add(b);
+            let (sum, c2) = partial.overflowing_add(u32::from(operands.vcc_bit()));
+            (sum, Some(c1 || c2))
+        }
+        VSubbU32 => {
+            let (partial, b1) = a.overflowing_sub(b);
+            let (diff, b2) = partial.overflowing_sub(u32::from(operands.vcc_bit()));
+            (diff, Some(b1 || b2))
+        }
         VAndB32 => (a & b, None),
         VOrB32 => (a | b, None),
         VXorB32 => (a ^ b, None),
@@ -56,9 +70,15 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VMulLoU32 => (a.wrapping_mul(b), None),
         VMulHiU32 => (((a as u64 * b as u64) >> 32) as u32, None),
         VMulHiI32 => (((sa as i64 * sb as i64) >> 32) as u32, None),
-        // `v_cndmask_b32`: the second source when VCC's lane bit is clear, the
-        // third when it is set.
-        VCndmaskB32 => (if operands.vcc_bit() { c } else { b }, None),
+        // `v_cndmask_b32 vdst, src0, src1, vcc`: src0 when VCC's lane bit is
+        // set, src1 when it is clear.
+        VCndmaskB32 => (if operands.vcc_bit() { b } else { c }, None),
+        // `v_mbcnt_lo_u32_b32` counts the set bits of `a` below this lane and
+        // keeps `b` where it is set; `v_mbcnt_hi_u32_b32` is the same on the
+        // upper 32 lanes, so the pair composes a full mask popcount below the
+        // lane. `a` is a whole mask word here, not `a`'s bit of this lane.
+        VMbcntLoU32B32 => (mbcnt(operands.qword(0) & 0xffff_ffff, lane) | b, None),
+        VMbcntHiU32B32 => (mbcnt(operands.qword(0) & 0xffff_ffff_0000_0000, lane) | b, None),
 
         VAdd3U32 => (a.wrapping_add(b).wrapping_add(c), None),
         VLshlAddU32 => (shl32(b, a).wrapping_add(c), None),
@@ -95,8 +115,21 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
 
     out.vector[lane] = value;
     if let Some(vcc) = vcc {
-        out.vcc = (u64::from(vcc) << lane) | (out.vcc & !(1u64 << lane));
+        // A carry out lands in this lane's VCC bit only; every other lane keeps
+        // what it had, so running each lane in turn leaves the whole wave's
+        // carry mask in `out.vcc`.
+        out.vcc = (operands.vcc & !(1u64 << lane)) | (u64::from(vcc) << lane);
     }
+}
+
+/// The bits of `mask` below `lane`: the `v_mbcnt_*` count.
+fn mbcnt(mask: u64, lane: usize) -> u32 {
+    (mask & below(lane)).count_ones()
+}
+
+/// A mask of the lanes strictly below `lane`.
+fn below(lane: usize) -> u64 {
+    (1u64 << lane.min(63)) - 1
 }
 
 /// The manual's integer compare predicate, on one lane's pair of words.
@@ -104,6 +137,8 @@ fn predicate(op: Op, a: u32, b: u32) -> bool {
     use Op::*;
     let (sa, sb) = (a as i32, b as i32);
     match op {
+        VCmpFI32 | VCmpxFI32 | VCmpFU32 | VCmpxFU32 => false,
+        VCmpTI32 | VCmpxTI32 | VCmpTU32 | VCmpxTU32 => true,
         VCmpEqI32 | VCmpxEqI32 => sa == sb,
         VCmpLgI32 | VCmpxLgI32 => sa != sb,
         VCmpLtI32 | VCmpxLtI32 => sa < sb,
@@ -120,17 +155,64 @@ fn predicate(op: Op, a: u32, b: u32) -> bool {
     }
 }
 
+/// The manual's predicate, on the 64-bit unsigned family: each source is a pair
+/// of words that names one 64-bit value, so the comparison is on 64 bits and not
+/// lexicographic on two 32-bit ones.
+fn predicate_u64(op: Op, a: u64, b: u64) -> bool {
+    use Op::*;
+    match op {
+        VCmpFU64 | VCmpxFU64 => false,
+        VCmpTU64 | VCmpxTU64 => true,
+        VCmpLtU64 | VCmpxLtU64 => a < b,
+        VCmpEqU64 | VCmpxEqU64 => a == b,
+        VCmpLeU64 | VCmpxLeU64 => a <= b,
+        VCmpGtU64 | VCmpxGtU64 => a > b,
+        VCmpLgU64 | VCmpxLgU64 => a != b,
+        VCmpGeU64 | VCmpxGeU64 => a >= b,
+        _ => unreachable!("{} is not a 64-bit compare", op.name()),
+    }
+}
+
+/// Whether this compare's sources are 64-bit pairs.
+fn wide(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        VCmpFU64
+            | VCmpLtU64
+            | VCmpEqU64
+            | VCmpLeU64
+            | VCmpGtU64
+            | VCmpLgU64
+            | VCmpGeU64
+            | VCmpTU64
+            | VCmpxFU64
+            | VCmpxLtU64
+            | VCmpxEqU64
+            | VCmpxLeU64
+            | VCmpxGtU64
+            | VCmpxLgU64
+            | VCmpxGeU64
+            | VCmpxTU64
+    )
+}
+
 /// A `v_cmp_*` writes VCC and a `v_cmpx_*` narrows EXEC, both over the whole
 /// wave: a lane outside EXEC does not execute, so its VCC bit is left alone, and
 /// a `v_cmpx_*` result is ANDed into the running EXEC.
 fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
     let mut mask: Mask = 0;
+    let wide = wide(op);
     for lane in 0..WAVE_LANES {
         if !crate::mask::active(operands.exec, lane) {
             continue;
         }
-        let (a, b) = (operands.sources[0].lane(lane), operands.sources[1].lane(lane));
-        if predicate(op, a, b) {
+        let hit = if wide {
+            predicate_u64(op, operands.qword(0), operands.qword(1))
+        } else {
+            predicate(op, operands.sources[0].lane(lane), operands.sources[1].lane(lane))
+        };
+        if hit {
             mask |= 1 << lane;
         }
     }

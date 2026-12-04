@@ -20,6 +20,12 @@
 //! SGPR/VGPR files, SCC and VCC ([`Wave`]), the integer ALU subset the
 //! translator accepts ([`Op`]), and a single-instruction entry point
 //! ([`run_one`]) taking operand values and answering outputs.
+//!
+//! Still integer and scalar: no floating point, no 16-bit packing beyond
+//! `s_pack_ll_b32_b16`, no memory, no wave control. Every vector op that was
+//! here has its SGPR form, and the compares carry the manual's whole predicate
+//! table, so a wrong predicate (`lt` for `le`, `ge` for `gt`) is a failing test
+//! rather than a picture nobody can explain.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +38,8 @@ pub mod run;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_edges;
 
 pub use op::{Dest, Op, OpInfo};
 pub use reg::{Lanes, Mask, SGPR_COUNT, VGPR_COUNT, WAVE_LANES, Wave};

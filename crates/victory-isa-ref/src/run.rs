@@ -41,14 +41,31 @@ pub struct Source {
     /// The value, when the source is a uniform one (an SGPR, a literal, VCC or
     /// EXEC). A vector source reads `lanes[field.lane]` instead.
     pub scalar: u32,
-    /// One value per lane, for a vector source.
+    /// One value per lane, for a vector source: the low word of a pair.
     pub lanes: Lanes,
+    /// The high word of a 64-bit source, per lane. A single-word source leaves
+    /// it zero, so [`Source::of`] and [`Source::pair`] both read back whole.
+    pub high: Lanes,
 }
 
 impl Source {
     /// A uniform source: the same word at every lane.
     pub fn of(word: u32) -> Source {
-        Source { scalar: word, lanes: [word; WAVE_LANES] }
+        Source { scalar: word, lanes: [word; WAVE_LANES], high: [0; WAVE_LANES] }
+    }
+
+    /// A 64-bit source, as the pair an SGPR or VGPR pair names: the low word in
+    /// `lanes`, the high in `high`, the same at every lane.
+    pub fn pair(word: u64) -> Source {
+        let mut source = Source::of(word as u32);
+        source.high = [(word >> 32) as u32; WAVE_LANES];
+        source
+    }
+
+    /// A lane-varying source whose upper words are a second vector, as a VGPR
+    /// pair is: `low` is one register, `high` the next.
+    pub fn pair_of(low: &Lanes, high: &Lanes) -> Source {
+        Source { scalar: low[0], lanes: *low, high: *high }
     }
 
     /// A lane-varying source, as a VGPR is.
@@ -154,6 +171,16 @@ impl Operands {
         self.sources[i].lane(self.field.lane)
     }
 
+    /// Source `i` read as a 64-bit pair: the low word at this lane, the high
+    /// word at the next one. A uniform source built by [`Source::pair`] gives
+    /// the whole 64-bit value at every lane.
+    pub(crate) fn qword(&self, i: usize) -> u64 {
+        let lane = self.field.lane;
+        let low = u64::from(self.sources[i].lane(lane));
+        let high = u64::from(self.sources[i].high.get(lane).copied().unwrap_or(0));
+        high << 32 | low
+    }
+
     /// The VCC bit at the field's lane.
     pub(crate) fn vcc_bit(&self) -> bool {
         self.vcc >> self.field.lane & 1 != 0
@@ -178,11 +205,14 @@ pub struct Outputs {
     pub vcc: Mask,
     /// The new EXEC (a `Dest::Exec` instruction).
     pub exec: Mask,
+    /// The second word of an SGPR pair result (the `_b64`/`_i64` scalar
+    /// forms); `scalar` is the first.
+    pub pair: u64,
 }
 
 impl Default for Outputs {
     fn default() -> Self {
-        Outputs { scalar: 0, vector: [0; WAVE_LANES], scc: false, vcc: 0, exec: ALL_LANES }
+        Outputs { scalar: 0, vector: [0; WAVE_LANES], scc: false, vcc: 0, exec: ALL_LANES, pair: 0 }
     }
 }
 

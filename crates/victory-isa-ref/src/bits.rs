@@ -31,6 +31,33 @@ pub(crate) fn reverse_bits32(a: u32) -> u32 {
     a.reverse_bits()
 }
 
+/// `a << b` on 64 bits, zero when `b >= 64`.
+pub(crate) fn shl64(a: u64, b: u32) -> u64 {
+    if b >= 64 { 0 } else { a << b }
+}
+
+/// `a >> b` on 64 bits, zero when `b >= 64`.
+pub(crate) fn lshr64(a: u64, b: u32) -> u64 {
+    if b >= 64 { 0 } else { a >> b }
+}
+
+/// `a >> b` on 64 bits with the top filled by the sign bit: `b >= 64` gives all
+/// ones for a negative `a` and zero otherwise.
+pub(crate) fn ashr64(a: i64, b: u32) -> i64 {
+    if b >= 64 {
+        if a < 0 { -1 } else { 0 }
+    } else {
+        a >> b
+    }
+}
+
+/// `s_absdiff_i32`: `|a - b|` of two signed words. The subtraction is done at
+/// 64 bits because the difference of two `i32`s is one bit wider than either,
+/// and `INT_MAX - INT_MIN` has to come out as `0xffff_ffff`, not as a wrap.
+pub(crate) fn absdiff_i32(a: i32, b: i32) -> u32 {
+    (i64::from(a) - i64::from(b)).unsigned_abs() as u32
+}
+
 /// The manual's `v_perm_b32` selector: byte `n` of the result is byte
 /// `sel[8n+2 : 8n]` of `{b, a}`, or `0xff`/`0x00` when bit 3 of the selector
 /// is set and bit 2 says which.
@@ -51,6 +78,11 @@ pub(crate) fn perm_b32(a: u32, b: u32, sel: u32) -> u32 {
 /// `sign_extend(value[m-1:0], dest_bits)`: `v_bfe_i32` and `s_bfe_i32` sign the
 /// extracted field into bits 31..m.
 pub(crate) fn sign_extend(value: u32, bits: u32) -> u32 {
+    // A width of zero extracts nothing, and a width of 32 is the whole word:
+    // both are defined, and neither is a shift by 32.
+    if bits == 0 {
+        return 0;
+    }
     if bits >= 32 {
         return value;
     }

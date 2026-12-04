@@ -1,12 +1,41 @@
 //! Scalar (uniform) instructions: SOP1, SOP2 and SOPC.
 
-use crate::bits::{ashr32, bfe, bfm_b32, lshr32, shl32, sign_extend};
+use crate::bits::{
+    absdiff_i32, ashr32, ashr64, bfe, bfm_b32, lshr32, lshr64, reverse_bits32, shl32, shl64,
+    sign_extend,
+};
 use crate::op::Op;
 use crate::run::{Field, Operands, Outputs};
+
+/// The instructions whose result is an SGPR pair, evaluated on 64 bits.
+///
+/// They are kept apart from the single-word arms so that none of the 32-bit
+/// rules above have to carry a width they were never written for. Source 0 is
+/// the pair or the value, source 1 the scalar operand, exactly as each
+/// mnemonic spells it.
+fn pair_value(op: Op, operands: &Operands) -> Option<u64> {
+    use Op::*;
+    let a = operands.qword(0);
+    let b = operands.word(1);
+    Some(match op {
+        SMovB64 => a,
+        SBitset0B64 => a & !(1u64 << (b & 63)),
+        SBitset1B64 => a | (1u64 << (b & 63)),
+        SLshlB64 => shl64(a, b),
+        SLshrB64 => lshr64(a, b),
+        SAshrI64 => ashr64(a as i64, b) as u64,
+        _ => return None,
+    })
+}
 
 /// Evaluate one scalar instruction, writing its result into `out`.
 pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs) {
     use Op::*;
+    if let Some(value) = pair_value(op, operands) {
+        out.scalar = value as u32;
+        out.pair = value;
+        return;
+    }
     let (a, b) = (operands.word(0), operands.word(1));
     let (sa, sb) = (a as i32, b as i32);
     // `s_cmpk_*` compares one scalar against the instruction's immediate.
@@ -16,6 +45,13 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
     let (value, scc) = match op {
         SMovB32 => (a, None),
         SNotB32 => (!a, None),
+        SBreveB32 => (reverse_bits32(a), None),
+        // `s_cselect_b32` takes the second source when SCC is set.
+        SCselectB32 => (if operands.scc { b } else { a }, None),
+        // `s_absdiff_i32` sets SCC when the second source is unsigned-greater
+        // than the first, and answers all-ones when the difference is
+        // `INT_MIN`'s magnitude.
+        SAbsdiffI32 => (absdiff_i32(sa, sb), Some(b > a)),
         SSextI32I8 => (sign_extend(a, 8), None),
         SSextI32I16 => (sign_extend(a, 16), None),
         SBitset0B32 => (a & !(1 << (b & 31)), None),
@@ -70,6 +106,13 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
             (sign_extend(field, size), None)
         }
         SBfmB32 => (bfm_b32(a, b), None),
+        // `s_mul_hi_*`: the high word of the 64-bit product, unsigned and
+        // signed.
+        SMulHiU32 => (((u64::from(a) * u64::from(b)) >> 32) as u32, None),
+        SMulHiI32 => (((i64::from(sa) * i64::from(sb)) >> 32) as u32, None),
+        // `s_pack_ll_b32_b16`: the low half of each source, the second above
+        // the first.
+        SPackLlB32B16 => ((b & 0xffff) << 16 | (a & 0xffff), None),
 
         SMulI32 => (sa.wrapping_mul(sb) as u32, None),
         SLshl1AddU32 => (shl32(a, 1).wrapping_add(b), None),

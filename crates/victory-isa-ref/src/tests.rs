@@ -261,7 +261,7 @@ fn compares_set_the_scalar_bit_and_the_lane_mask() {
 
 #[test]
 fn lanes_outside_exec_keep_their_value() {
-    let vgpr = Source { scalar: 0, lanes: [10; WAVE_LANES] };
+    let vgpr = Source { scalar: 0, lanes: [10; WAVE_LANES], high: [0; WAVE_LANES] };
     let addend = Source::of(1);
     let before: Lanes = [0; WAVE_LANES];
     let exec: u64 = 0b1011;
@@ -298,7 +298,11 @@ fn cmpx_narrows_exec_and_cndmask_reads_vcc() {
     assert_eq!(out.exec, 0, "no lane matches, so none keeps executing");
     assert_eq!(out.vcc, 0, "v_cmpx_* writes EXEC, not VCC");
     // A per-lane pattern: (0, 1, 2, 3) == 1 selects only lane 1.
-    let a: Source = Source { scalar: 0, lanes: [0, 1, 2, 3].into_iter().chain([0; 60]).collect::<Vec<_>>().try_into().unwrap() };
+    let a: Source = Source {
+        scalar: 0,
+        lanes: [0, 1, 2, 3].into_iter().chain([0; 60]).collect::<Vec<_>>().try_into().unwrap(),
+        high: [0; WAVE_LANES],
+    };
     let out = run_one(Op::VCmpxEqI32, &Operands::with(&[a, Source::of(1)]).exec(exec));
     assert_eq!(out.exec, 0b0010);
 
@@ -307,9 +311,9 @@ fn cmpx_narrows_exec_and_cndmask_reads_vcc() {
         Op::VCndmaskB32,
         &Operands::with(&sources).lane(2).vcc(1 << 2),
     );
-    assert_eq!(out.vector[2], 0xbb, "VCC set picks the second value");
+    assert_eq!(out.vector[2], 0xaa, "VCC set picks src0");
     let out = run_one(Op::VCndmaskB32, &Operands::with(&sources).lane(2).vcc(1 << 1));
-    assert_eq!(out.vector[2], 0xaa, "VCC clear picks the first");
+    assert_eq!(out.vector[2], 0xbb, "VCC clear picks src1");
 }
 
 // --- the API the fuzz harness will use ------------------------------------
@@ -324,7 +328,10 @@ fn every_op_round_trips_through_its_mnemonic() {
         assert!(seen.insert(info.name), "{} is listed twice", info.name);
         assert_eq!(Op::from_name(info.name), Some(*op));
         assert!(Dest::Sgpr.is_scalar() && !Dest::Vgpr.is_scalar());
-        assert!(!info.writes_scc || matches!(info.dest, Dest::Sgpr));
+        // Only the scalar forms carry a condition code: the compares write it
+        // as their result, the adds and shifts as their carry.
+        assert!(!info.writes_scc || matches!(info.dest, Dest::Sgpr | Dest::Scc));
+        assert!(!info.pair || info.dest == Dest::Sgpr);
     }
     assert_eq!(Op::from_name("v_not_an_opcode"), None);
 }

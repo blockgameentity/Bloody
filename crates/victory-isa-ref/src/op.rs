@@ -40,12 +40,16 @@ pub struct OpInfo {
     pub writes_scc: bool,
     /// Whether it also writes VCC (the `v_add_co_*` carries do).
     pub writes_vcc: bool,
+    /// Whether the result is an SGPR pair (the `_b64`/`_i64` scalar forms).
+    /// Which *source* of such an instruction is the pair is the instruction's
+    /// own business, stated where its semantics are.
+    pub pair: bool,
 }
 
 macro_rules! ops {
     ($(
         $variant:ident => $name:literal, $dest:ident, $sources:literal
-            $(, scc: $scc:literal)? $(, vcc: $vcc:literal)?
+            $(, scc: $scc:literal)? $(, vcc: $vcc:literal)? $(, pair: $pair:literal)?
     );* $(;)?) => {
         /// One instruction.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -70,6 +74,7 @@ macro_rules! ops {
                         sources: $sources,
                         writes_scc: false $(|| $scc)?,
                         writes_vcc: false $(|| $vcc)?,
+                        pair: false $(|| $pair)?,
                     },)*
                 }
             }
@@ -85,17 +90,23 @@ macro_rules! ops {
 ops! {
     // --- Scalar (SOP1/SOP2/SOPC) -------------------------------------------
     SMovB32      => "s_mov_b32", Sgpr, 1;
+    SMovB64      => "s_mov_b64", Sgpr, 1, pair: true;
     SNotB32      => "s_not_b32", Sgpr, 1;
+    SBreveB32    => "s_brev_b32", Sgpr, 1;
     SSextI32I8   => "s_sext_i32_i8", Sgpr, 1;
     SSextI32I16  => "s_sext_i32_i16", Sgpr, 1;
     SBitset0B32  => "s_bitset0_b32", Sgpr, 2;
     SBitset1B32  => "s_bitset1_b32", Sgpr, 2;
+    SBitset0B64  => "s_bitset0_b64", Sgpr, 2, pair: true;
+    SBitset1B64  => "s_bitset1_b64", Sgpr, 2, pair: true;
     SAddU32      => "s_add_u32", Sgpr, 2, scc: true;
     SAddI32      => "s_add_i32", Sgpr, 2, scc: true;
     SSubU32      => "s_sub_u32", Sgpr, 2, scc: true;
     SSubI32      => "s_sub_i32", Sgpr, 2, scc: true;
     SAddcU32     => "s_addc_u32", Sgpr, 2, scc: true;
     SSubbU32     => "s_subb_u32", Sgpr, 2, scc: true;
+    SCselectB32  => "s_cselect_b32", Sgpr, 2;
+    SAbsdiffI32  => "s_absdiff_i32", Sgpr, 2, scc: true;
     SMinI32      => "s_min_i32", Sgpr, 2;
     SMinU32      => "s_min_u32", Sgpr, 2;
     SMaxI32      => "s_max_i32", Sgpr, 2;
@@ -111,38 +122,44 @@ ops! {
     SLshlB32     => "s_lshl_b32", Sgpr, 2;
     SLshrB32     => "s_lshr_b32", Sgpr, 2;
     SAshrI32     => "s_ashr_i32", Sgpr, 2;
-    SCmpkEqI32   => "s_cmpk_eq_i32", Scc, 1;
-    SCmpkLgI32   => "s_cmpk_lg_i32", Scc, 1;
-    SCmpkGtI32   => "s_cmpk_gt_i32", Scc, 1;
-    SCmpkGeI32   => "s_cmpk_ge_i32", Scc, 1;
-    SCmpkLtI32   => "s_cmpk_lt_i32", Scc, 1;
-    SCmpkLeI32   => "s_cmpk_le_i32", Scc, 1;
-    SCmpkEqU32   => "s_cmpk_eq_u32", Scc, 1;
-    SCmpkLgU32   => "s_cmpk_lg_u32", Scc, 1;
-    SCmpkGtU32   => "s_cmpk_gt_u32", Scc, 1;
-    SCmpkGeU32   => "s_cmpk_ge_u32", Scc, 1;
-    SCmpkLtU32   => "s_cmpk_lt_u32", Scc, 1;
-    SCmpkLeU32   => "s_cmpk_le_u32", Scc, 1;
+    SLshlB64     => "s_lshl_b64", Sgpr, 2, pair: true;
+    SLshrB64     => "s_lshr_b64", Sgpr, 2, pair: true;
+    SAshrI64     => "s_ashr_i64", Sgpr, 2, pair: true;
+    SCmpkEqI32   => "s_cmpk_eq_i32", Scc, 1, scc: true;
+    SCmpkLgI32   => "s_cmpk_lg_i32", Scc, 1, scc: true;
+    SCmpkGtI32   => "s_cmpk_gt_i32", Scc, 1, scc: true;
+    SCmpkGeI32   => "s_cmpk_ge_i32", Scc, 1, scc: true;
+    SCmpkLtI32   => "s_cmpk_lt_i32", Scc, 1, scc: true;
+    SCmpkLeI32   => "s_cmpk_le_i32", Scc, 1, scc: true;
+    SCmpkEqU32   => "s_cmpk_eq_u32", Scc, 1, scc: true;
+    SCmpkLgU32   => "s_cmpk_lg_u32", Scc, 1, scc: true;
+    SCmpkGtU32   => "s_cmpk_gt_u32", Scc, 1, scc: true;
+    SCmpkGeU32   => "s_cmpk_ge_u32", Scc, 1, scc: true;
+    SCmpkLtU32   => "s_cmpk_lt_u32", Scc, 1, scc: true;
+    SCmpkLeU32   => "s_cmpk_le_u32", Scc, 1, scc: true;
     SBfeU32      => "s_bfe_u32", Sgpr, 2;
     SBfeI32      => "s_bfe_i32", Sgpr, 2;
     SBfmB32      => "s_bfm_b32", Sgpr, 2;
+    SMulHiU32    => "s_mul_hi_u32", Sgpr, 2;
+    SMulHiI32    => "s_mul_hi_i32", Sgpr, 2;
+    SPackLlB32B16 => "s_pack_ll_b32_b16", Sgpr, 2;
     SMulI32      => "s_mul_i32", Sgpr, 2;
     SLshl1AddU32 => "s_lshl1_add_u32", Sgpr, 2;
     SLshl2AddU32 => "s_lshl2_add_u32", Sgpr, 2;
     SLshl3AddU32 => "s_lshl3_add_u32", Sgpr, 2;
     SLshl4AddU32 => "s_lshl4_add_u32", Sgpr, 2;
-    SCmpEqI32    => "s_cmp_eq_i32", Scc, 2;
-    SCmpLgI32    => "s_cmp_lg_i32", Scc, 2;
-    SCmpGtI32    => "s_cmp_gt_i32", Scc, 2;
-    SCmpGeI32    => "s_cmp_ge_i32", Scc, 2;
-    SCmpLtI32    => "s_cmp_lt_i32", Scc, 2;
-    SCmpLeI32    => "s_cmp_le_i32", Scc, 2;
-    SCmpEqU32    => "s_cmp_eq_u32", Scc, 2;
-    SCmpLgU32    => "s_cmp_lg_u32", Scc, 2;
-    SCmpGtU32    => "s_cmp_gt_u32", Scc, 2;
-    SCmpGeU32    => "s_cmp_ge_u32", Scc, 2;
-    SCmpLtU32    => "s_cmp_lt_u32", Scc, 2;
-    SCmpLeU32    => "s_cmp_le_u32", Scc, 2;
+    SCmpEqI32    => "s_cmp_eq_i32", Scc, 2, scc: true;
+    SCmpLgI32    => "s_cmp_lg_i32", Scc, 2, scc: true;
+    SCmpGtI32    => "s_cmp_gt_i32", Scc, 2, scc: true;
+    SCmpGeI32    => "s_cmp_ge_i32", Scc, 2, scc: true;
+    SCmpLtI32    => "s_cmp_lt_i32", Scc, 2, scc: true;
+    SCmpLeI32    => "s_cmp_le_i32", Scc, 2, scc: true;
+    SCmpEqU32    => "s_cmp_eq_u32", Scc, 2, scc: true;
+    SCmpLgU32    => "s_cmp_lg_u32", Scc, 2, scc: true;
+    SCmpGtU32    => "s_cmp_gt_u32", Scc, 2, scc: true;
+    SCmpGeU32    => "s_cmp_ge_u32", Scc, 2, scc: true;
+    SCmpLtU32    => "s_cmp_lt_u32", Scc, 2, scc: true;
+    SCmpLeU32    => "s_cmp_le_u32", Scc, 2, scc: true;
 
     // --- Vector (VOP1) ------------------------------------------------------
     VMovB32      => "v_mov_b32", Vgpr, 1;
@@ -150,12 +167,17 @@ ops! {
     VBfrevB32    => "v_bfrev_b32", Vgpr, 1;
 
     // --- Vector (VOP2, and the same ops in VOP3 form) -----------------------
+    // `v_addc_u32`/`v_subb_u32` take their carry in from VCC and write their
+    // carry out back to it, so VCC is an operand here without being a source:
+    // the two sources are the values being added, as the mnemonic reads.
     VAddNcU32    => "v_add_nc_u32", Vgpr, 2;
     VSubNcU32    => "v_sub_nc_u32", Vgpr, 2;
     VSubrevNcU32 => "v_subrev_nc_u32", Vgpr, 2;
     VAddCoU32    => "v_add_co_u32", Vgpr, 2, vcc: true;
     VSubCoU32    => "v_sub_co_u32", Vgpr, 2, vcc: true;
     VSubrevCoU32 => "v_subrev_co_u32", Vgpr, 2, vcc: true;
+    VAddcU32     => "v_addc_u32", Vgpr, 2, vcc: true;
+    VSubbU32     => "v_subb_u32", Vgpr, 2, vcc: true;
     VAndB32      => "v_and_b32", Vgpr, 2;
     VOrB32       => "v_or_b32", Vgpr, 2;
     VXorB32      => "v_xor_b32", Vgpr, 2;
@@ -170,6 +192,8 @@ ops! {
     VMulLoU32    => "v_mul_lo_u32", Vgpr, 2;
     VMulHiU32    => "v_mul_hi_u32", Vgpr, 2;
     VMulHiI32    => "v_mul_hi_i32", Vgpr, 2;
+    VMbcntLoU32B32 => "v_mbcnt_lo_u32_b32", Vgpr, 2;
+    VMbcntHiU32B32 => "v_mbcnt_hi_u32_b32", Vgpr, 2;
     VCndmaskB32  => "v_cndmask_b32", Vgpr, 2;
 
     // --- Vector (VOP3 only) -------------------------------------------------
@@ -195,6 +219,12 @@ ops! {
     VMed3U32      => "v_med3_u32", Vgpr, 3;
 
     // --- Vector compares (VOPC) --------------------------------------------
+    // The manual's eight predicate rows: F, LT, EQ, LE, GT, NE (spelt LG),
+    // GE, T. The 64-bit family's `f`/`t` forms are the same two rows.
+    VCmpFI32   => "v_cmp_f_i32", Vcc, 2;
+    VCmpFU32   => "v_cmp_f_u32", Vcc, 2;
+    VCmpTI32   => "v_cmp_t_i32", Vcc, 2;
+    VCmpTU32   => "v_cmp_t_u32", Vcc, 2;
     VCmpEqI32  => "v_cmp_eq_i32", Vcc, 2;
     VCmpLgI32  => "v_cmp_ne_i32", Vcc, 2;
     VCmpLtI32  => "v_cmp_lt_i32", Vcc, 2;
@@ -207,6 +237,10 @@ ops! {
     VCmpLeU32  => "v_cmp_le_u32", Vcc, 2;
     VCmpGtU32  => "v_cmp_gt_u32", Vcc, 2;
     VCmpGeU32  => "v_cmp_ge_u32", Vcc, 2;
+    VCmpxFI32  => "v_cmpx_f_i32", Exec, 2;
+    VCmpxFU32  => "v_cmpx_f_u32", Exec, 2;
+    VCmpxTI32  => "v_cmpx_t_i32", Exec, 2;
+    VCmpxTU32  => "v_cmpx_t_u32", Exec, 2;
     VCmpxEqI32 => "v_cmpx_eq_i32", Exec, 2;
     VCmpxLgI32 => "v_cmpx_ne_i32", Exec, 2;
     VCmpxLtI32 => "v_cmpx_lt_i32", Exec, 2;
@@ -219,5 +253,23 @@ ops! {
     VCmpxLeU32 => "v_cmpx_le_u32", Exec, 2;
     VCmpxGtU32 => "v_cmpx_gt_u32", Exec, 2;
     VCmpxGeU32 => "v_cmpx_ge_u32", Exec, 2;
+    // The 64-bit unsigned family: each source is an SGPR or VGPR pair, and the
+    // eight rows are the same eight.
+    VCmpFU64   => "v_cmp_f_u64", Vcc, 2;
+    VCmpLtU64  => "v_cmp_lt_u64", Vcc, 2;
+    VCmpEqU64  => "v_cmp_eq_u64", Vcc, 2;
+    VCmpLeU64  => "v_cmp_le_u64", Vcc, 2;
+    VCmpGtU64  => "v_cmp_gt_u64", Vcc, 2;
+    VCmpLgU64  => "v_cmp_ne_u64", Vcc, 2;
+    VCmpGeU64  => "v_cmp_ge_u64", Vcc, 2;
+    VCmpTU64   => "v_cmp_t_u64", Vcc, 2;
+    VCmpxFU64  => "v_cmpx_f_u64", Exec, 2;
+    VCmpxLtU64 => "v_cmpx_lt_u64", Exec, 2;
+    VCmpxEqU64 => "v_cmpx_eq_u64", Exec, 2;
+    VCmpxLeU64 => "v_cmpx_le_u64", Exec, 2;
+    VCmpxGtU64 => "v_cmpx_gt_u64", Exec, 2;
+    VCmpxLgU64 => "v_cmpx_ne_u64", Exec, 2;
+    VCmpxGeU64 => "v_cmpx_ge_u64", Exec, 2;
+    VCmpxTU64  => "v_cmpx_t_u64", Exec, 2;
 
 }
