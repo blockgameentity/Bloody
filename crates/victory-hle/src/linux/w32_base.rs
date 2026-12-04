@@ -1018,9 +1018,14 @@ pub unsafe extern "win64" fn VirtualProtect(
         0x40 | 0x80 => libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
         _ => libc::PROT_READ | libc::PROT_WRITE,
     };
-    // SAFETY: the range is the caller's own mapping, and `mprotect` changes
-    // only its bits.
-    let outcome = unsafe { libc::mprotect(start as *mut c_void, end - start, prot) };
+    // Memory the XMem books know answers "readable" from them: told around
+    // the call, so a read racing it is never promised more than it gets.
+    let done = crate::modules::xmem::host_protected(start, end - start, prot & libc::PROT_READ != 0, || {
+        // SAFETY: the range is the caller's own mapping, and `mprotect` changes
+        // only its bits.
+        unsafe { libc::mprotect(start as *mut c_void, end - start, prot) == 0 }
+    });
+    let outcome = if done { 0 } else { -1 };
     if !previous.is_null() {
         // SAFETY: checked non-null; the caller passes room for a `DWORD`.
         // SAFETY: checked non-null; the caller passes room for a `DWORD`.

@@ -50,6 +50,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 mod maps;
+pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 pub mod alloc_probe;
 pub mod counters;
 pub mod console;

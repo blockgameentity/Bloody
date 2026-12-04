@@ -443,3 +443,26 @@ the submission samples needs no image (bind lazily from the draw's `bound_slots`
 window of texture memory instead of one per texture (`import_at` slices by `CHUNK`, but each texture mapping is its own small
 mapping); (4) a ring of 32k slots wraps after 32k binds, so with 20k+ streamed textures eager stamping is mostly work whose slot is
 overwritten before a draw reads it.
+
+### Readability from the XMem books, not `/proc/self/maps` (P3 step 2; `target/loop/rd-{off1,check,on1}`, saved-profile copies, default pad, `--for 30`, `--max-rss 16384`, base `c6981809` + this change)
+
+`victory-hle` registers a probe (`victory_gpu::set_title_memory_readable`, `xmem/portable_readable.rs`): an address inside an
+`XMemVirtualAlloc` arena is answered from `MAPPINGS` (adjacent arenas run together) minus recorded *holes* (a `PROT_NONE` remap of
+unmapped physical pages, scatter unmap, a `VirtualProtect` without read, a whole arena under `VICTORY_RESERVE_NONE`); anything else
+(host heap, images, stacks) still reads the file. `VICTORY_READABLE_PROBE=0` = old path, `=check` asks both, answers as the file does
+and counts disagreements (`readable.check_shorter/longer/probe_no/probe_yes` in `counters-*.json`; `readable.probe`/`readable.file`
+count who answered).
+- **Check run (`rd-check`, 16,188 questions): 0 disagreements of any kind.** A unit test compares the probe with the real
+  `/proc/self/maps` for arenas with a real `PROT_NONE` hole.
+- **Cost of the checks, `t.readable.all`:** file path 21,612 questions = 4.47 s (p99 7.9 ms; `rd-off1`); probe path 33,382 questions =
+  **0.007 s** (p99 < 1 us).
+- **It made the title load much faster, which brought the BAR1 limit forward in wall time:** `rd-off1` presented 2,489 frames in 30 s
+  and made 18,360 images; `rd-on1` presented 5,707 frames and made 24,240 images (859,699 texture stamps vs 307,964) in the ~23 s
+  it lived, then **ran BAR1 out at 03:46:51 (4,725 `can't alloc VA space` lines, `mapping_reuse.c:274` NV_ERR_NO_MEMORY asserts),
+  no Xid, desktop fine**; the guard stopped the run and `scripts/gpu` wrote `gpu.STOP`. That is the known ~26k-texture limit
+  (see "Presents after the heap-root fix"), reached at ~23 s instead of "past 30 s" because the title is no longer starved by the
+  file reads. **So with this change a game-load soak is bounded by BAR1 at ~23 s, not 40 s: use `--for 20` until P4/P5 land.**
+- One run per side only (the STOP file ended GPU work): treat 2.3x frames as indicative, not a measurement of spread (earlier
+  runs spread 50 %).
+- The window between a `VirtualProtect`/unmap and the book update is as wide as it ever was (the old snapshot was 20 ms stale):
+  a hole is added *before* the host call, removed *after* it.

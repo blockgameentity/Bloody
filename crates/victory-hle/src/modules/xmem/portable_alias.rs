@@ -71,6 +71,9 @@ impl Books {
     /// Cuts `[start, start + len)` out of the runs, keeping what is either
     /// side; only the pages cut leave [`Books::shown`].
     fn forget(&mut self, start: usize, len: usize) {
+        // Whatever is mapped over the range next is readable memory (or a hole
+        // said again by the caller after this).
+        super::readable::backed(start, len);
         let end = start + len;
         // Fast path: when nothing overlaps `[start, end)` (the common case for
         // fresh mappings), skip allocating `hit`.

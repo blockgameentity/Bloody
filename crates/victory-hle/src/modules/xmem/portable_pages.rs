@@ -166,6 +166,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     }
     if pages.is_null() {
         super::alias::forget(address as usize, n * PAGE);
+        super::readable::none(address as usize, n * PAGE);
         // Unmap back to reserved PROT_NONE pages so the reservation stays intact.
         #[cfg(target_os = "linux")]
         unsafe {
@@ -216,6 +217,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         for &addr in addrs {
             if !addr.is_null() {
                 super::alias::forget(addr as usize, PAGE);
+                super::readable::none(addr as usize, PAGE);
                 unsafe {
                     libc::mmap(
                         addr,

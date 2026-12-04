@@ -6,9 +6,67 @@
 //! publish once the title streamed (the render thread's frames fell from
 //! ~500/s to ~10/s). The rows are kept for [`TTL`]; a question the snapshot
 //! cannot answer is asked again on a fresh one.
+//!
+//! **Title memory the XMem allocator mapped is not asked here at all**: the
+//! allocator registers a [`Probe`] ([`set_title_memory_readable`]) that answers
+//! from its own books (its arenas, minus the ranges it or the title made
+//! inaccessible), in one ordered lookup and no file read. Only addresses the
+//! probe does not know (`Probe::Unknown`: the host heap, the loader's images,
+//! thread stacks) fall through to the file. `VICTORY_READABLE_PROBE=0` ignores
+//! the probe; `VICTORY_READABLE_PROBE=check` asks both, answers as the file
+//! does and counts where they differ ([`counts`]).
 
 use parking_lot::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+/// What the title memory manager says about one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Readable from the address up to (not including) this one.
+    Readable(u64),
+    /// In memory it manages, and not readable.
+    Unreadable,
+    /// Not memory it manages: ask the host.
+    Unknown,
+}
+
+static PROBE: OnceLock<fn(u64) -> Probe> = OnceLock::new();
+
+/// Registers the title memory manager's answer (the first registration
+/// stays).
+pub fn set_title_memory_readable(probe: fn(u64) -> Probe) {
+    let _ = PROBE.set(probe);
+}
+
+/// Questions answered by the probe, by the file, and (in `check` mode) the
+/// probe against the file: it saw less readable memory (harmless: a texture
+/// is made on a later bind), more (a bug: a host read there would fault),
+/// said unreadable where the file said readable, or the reverse.
+static ASKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const NAMES: [&str; 6] = ["probe", "file", "check_shorter", "check_longer", "check_probe_no", "check_probe_yes"];
+
+/// `(name, count)` of the counters above.
+pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
+    NAMES.iter().zip(&ASKED).map(|(n, a)| (*n, a.load(Relaxed)))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    On,
+    Off,
+    Check,
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_READABLE_PROBE").as_deref() {
+        Ok("0") => Mode::Off,
+        Ok("check") => Mode::Check,
+        _ => Mode::On,
+    })
+}
 
 /// How long a snapshot answers "readable"; an unmap inside it is the same
 /// race the file read always had, only wider.
@@ -55,6 +113,36 @@ pub(crate) fn end_in(rows: &[(u64, u64, bool)], address: u64) -> Option<u64> {
 
 /// [`end_in`] over the live mappings, from a snapshot at most [`TTL`] old.
 pub(crate) fn readable_end(address: u64) -> Option<u64> {
+    let probe = match (mode(), PROBE.get()) {
+        (Mode::Off, _) | (_, None) => Probe::Unknown,
+        (_, Some(ask)) => ask(address),
+    };
+    if probe == Probe::Unknown {
+        return file_end(address);
+    }
+    if mode() == Mode::On {
+        ASKED[0].fetch_add(1, Relaxed);
+        return match probe {
+            Probe::Readable(end) => Some(end),
+            _ => None,
+        };
+    }
+    // `check`: the file's answer is the answer; the probe is only compared.
+    let file = file_end(address);
+    let slot = match (probe, file) {
+        (Probe::Readable(end), Some(f)) if end < f => 2,
+        (Probe::Readable(end), Some(f)) if end > f => 3,
+        (Probe::Unreadable, Some(_)) => 4,
+        (Probe::Readable(_), None) => 5,
+        _ => 0,
+    };
+    ASKED[slot].fetch_add(1, Relaxed);
+    file
+}
+
+/// [`readable_end`] from the file.
+fn file_end(address: u64) -> Option<u64> {
+    ASKED[1].fetch_add(1, Relaxed);
     let mut snap = SNAP.lock();
     let mut fresh = false;
     if snap.0.is_none_or(|at| at.elapsed() > TTL) {
