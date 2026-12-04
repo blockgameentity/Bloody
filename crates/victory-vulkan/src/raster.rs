@@ -34,6 +34,71 @@ pub fn is_unorm_depth(bits: i32) -> bool {
     )
 }
 
+/// The console's cull mode (`D3D12_CULL_MODE`), as Vulkan's flags.
+///
+/// D3D12's numbering: 1 none, 2 front, 3 back. Both enumerations name the same
+/// face and mean the same thing by it, so this is a straight reading and not a
+/// swap. Zero is not "unstated" here — D3D12 has no zero — so a zero reaching
+/// this is a description the title never filled, and it is refused by name
+/// rather than read as "both faces": a cull mode silently taken as `NONE`
+/// draws the inside of every model instead of failing where it can be seen.
+pub fn cull(d3d: u32) -> Result<vk::CullModeFlags, String> {
+    Ok(match d3d {
+        1 => vk::CullModeFlags::NONE,
+        2 => vk::CullModeFlags::FRONT,
+        3 => vk::CullModeFlags::BACK,
+        other => return Err(format!("cull mode {other} is not one of 1-3 (none, front, back)")),
+    })
+}
+
+/// Which winding is a front face, given D3D12's `FrontCounterClockwise`.
+///
+/// The viewport here is flipped in y (`crate::stream::handles::viewport`, so the
+/// console's top-left stays the top-left), and Vulkan decides facing from a
+/// polygon's signed area in *framebuffer* coordinates: the flip reverses that
+/// sign, so the console's clockwise front is counter-clockwise here and D3D12's
+/// flag names the other winding. Reading the flag into `vk::FrontFace` as it
+/// stands is the mistake this exists to prevent: once a cull mode is live,
+/// every face is culled the wrong way round — a model showing its inside, or
+/// nothing at all where a surface was meant to be.
+pub fn front_face(counter_clockwise: bool) -> vk::FrontFace {
+    match counter_clockwise {
+        true => vk::FrontFace::CLOCKWISE,
+        false => vk::FrontFace::COUNTER_CLOCKWISE,
+    }
+}
+
+/// Whether Vulkan clamps a fragment outside the frustum, given D3D12's
+/// `DepthClipEnable`.
+///
+/// Vulkan has no depth-clip switch: a pipeline has a depth *clamp*, and on is
+/// the console's clip off (`false` in a `D3D12_RASTERIZER_DESC`, which a decal
+/// and a shadow-volume trick both ask for). Handing `DepthClipEnable` to
+/// `depthClampEnable` unchanged inverts it, so every pipeline clamps and a
+/// title that asked for the clip has its geometry smeared along the far plane
+/// instead of cut. The two are not quite each other: Vulkan's clamp covers z
+/// only, where D3D12 also stops clipping x and y.
+pub fn depth_clamp(depth_clip_enable: bool) -> bool {
+    !depth_clip_enable
+}
+
+/// `D3D12_FILL_MODE` as a polygon mode.
+///
+/// 3 is SOLID and is every pipeline this tree makes. 2 is WIREFRAME, which
+/// Vulkan has only under the device's `fillModeNonSolid` feature; it is refused
+/// by name — and the name is the flag a caller must enable — rather than drawn
+/// as a fill. A wireframe quietly filled paints over the frame it was meant to
+/// outline, which looks like a shading bug and not like missing state.
+pub fn polygon_mode(d3d: u32) -> Result<vk::PolygonMode, String> {
+    match d3d {
+        3 => Ok(vk::PolygonMode::FILL),
+        2 => Err("fill mode 2 (WIREFRAME) needs the device's fillModeNonSolid feature, which \
+                  no pipeline here declares"
+            .to_owned()),
+        other => Err(format!("fill mode {other} is not one of 2-3 (wireframe, solid)")),
+    }
+}
+
 /// The whole of a reversed-Z depth range: the near plane at 1.0, the far plane
 /// at 0.0.
 pub const DEPTH_RANGE_REVERSED: (f32, f32) = (1.0, 0.0);

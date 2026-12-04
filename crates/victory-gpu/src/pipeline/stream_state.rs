@@ -74,7 +74,7 @@ pub(crate) unsafe fn writes(data: *const u8) -> [u8; 8] {
 }
 
 /// `D3D12_STENCIL_OP` as the hardware's stencil op.
-fn stencil_op(d3d: u32) -> u32 {
+pub(crate) fn stencil_op(d3d: u32) -> u32 {
     match d3d {
         2 => 1, // ZERO
         3 => 3, // REPLACE (the test value)
@@ -94,7 +94,7 @@ fn stencil_op(d3d: u32) -> u32 {
 /// # Safety
 ///
 /// `data` must point at a whole description of that kind.
-pub(super) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     // SAFETY: the caller vouches for the description: DepthEnable,
     // DepthWriteMask, DepthFunc, StencilEnable, read and write masks (bytes),
     // then two faces of four words each.
