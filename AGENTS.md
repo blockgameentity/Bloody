@@ -26,6 +26,41 @@ Notes for anyone — human or agent — working in this repository.
   test anywhere. Graphics is Vulkan everywhere: `victory-shaders` → SPIR-V,
   `victory-vulkan` draws it.
 
+## The GPU is the user's desktop: never take it down
+
+The RTX 4090 that runs the title also runs the user's Wayfire session. On
+2026-12-04 a session kept soaking after repeated Xid 109/31/13 faults and 3.6M
+BAR1 `can't alloc VA space` kernel lines, saw `vkCreateDevice` fail and reran
+the test that had just MMU-faulted the card (G3); five seconds later the whole
+card locked (`RC watchdog: GPU is probably locked`, `FAULT_UNBOUND_INST_BLOCK`
+for wayfire, Xwayland, every client). The desktop was lost, the machine was
+rebooted, and the user had to roll NixOS back. Rules:
+
+- **`victory-soak gpu-check` before any GPU work that is not a soak** (device
+  tests, gate tests, `victory precompile`, `vulkaninfo` probes). Every soak run
+  makes the same check itself and refuses to start on card-level trouble in the
+  last 30 min or 3+ channel faults in 10 min; during a run it stops the child at
+  the first card-level kernel line or a fault of its own process. **A refusal
+  means stop and tell the user**, not wait it out in a loop.
+  `VICTORY_GPU_GUARD=off` only when the user says so for that run.
+- **Card-level signs end all GPU work for the session** and get reported to the
+  user at once: `vkCreateDevice` failing, Xid 8/62/79/119/120/154, `GPU is
+  probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, a
+  frozen or flickering desktop the user mentions.
+- **Never rerun something that faulted the GPU** (Xid 13/31 in its own pid)
+  unchanged. Change the cause first, prove it on the CPU side (SPIR-V, address
+  arithmetic, unit tests) and say why the rerun is safe.
+- **One GPU run at a time unless measured otherwise**; no `--parallel` above 2,
+  never two agents with GPU runs at once.
+- **Gate tests are opt-in** (`VICTORY_GATES=G1,G2`); G3 (dma-buf alias of ReBAR)
+  is `#[ignore]`d: it faulted the card. **Host image copy runs BAR1 out after
+  ~26k textures** (every game load past ~40 s); the guard stops the run at the
+  first `can't alloc VA space` line. It stays on because `VICTORY_HOST_IMAGE_COPY=0`
+  blanks the picture (mapped textures are only refreshed through host copy,
+  `target/loop/readme`, 0 non-bg px); fewer BAR1 mappings is PLAN P4/P5.
+- The kernel log is readable without root: `journalctl -k -b 0 --since -30min |
+  rg NVRM`.
+
 ## Run everything inside the dev shell, or there is no Vulkan device
 
 Outside the Nix shell there is no Vulkan loader/NVIDIA ICD: `victory` boots

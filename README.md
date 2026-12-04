@@ -12,9 +12,22 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `a6da596`.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `d145ccc8` (2026-12-04) for the boot run, `aebb3160` + P0 counters for the game-load runs.
 
-Command — a plain run, nothing set. On Linux `VICTORY_PAD` defaults to A every 1.2 s from 2.8 s to 14.8 s (`DEFAULT_PAD` in `crates/victory-hle/src/modules/gameinput.rs`), which walks the first-run flow headlessly; `VICTORY_PAD=off` leaves the title at its prompt, and any other value is a script of its own (`4.5:A,6:B,7-8:DOWN`):
+**Where it stops: the game loads, presents ~5–6k frames, then the frame goes black and the GPU timeline freezes.** The first-run flow, the legal screens, Settings and the loading key art all draw; with a saved profile the title goes on into the game load, streams its textures through DirectStorage, starts rendering the scene (first mesh pipelines at frame ~9–10k on earlier builds) and then stalls.
+
+Game load (saved-profile copies, default pad, `--for 90 --max-rss 16384`, `target/loop/p0c-7`, `p0c-8`, `p0s1`, `p0h1`):
+
+| Metric | Measured |
+|---|---|
+| Frames presented | **5,106 – 5,755**, almost all in the first ~10 s; then 1–6 per second (the present crawl) |
+| Picture | **solid black** (0 non-bg px) once loading is under way |
+| How it ends | 3 of 3 with host image copy (the default): **`GPU TIMELINE FROZEN` at 65–74 s with Xid 31** (MMU fault); 1 of 1 with `VICTORY_HOST_IMAGE_COPY=0`: no Xid, the title exits at 41 s (its hang watchdog) |
+| BAR1 | Every host-copy run makes ~26k textures, then runs the GPU's BAR1 out (`dmaAllocMapping_GM107: can't alloc VA space`, then ~20–90k refused image creations); this precedes the freezes |
+| Memory | **12.7–14.8 GB peak RSS**, **4.7–9.3 GB VRAM** (this process) |
+| Validation | 0 VUIDs |
+
+Boot (fresh data dir, `--for 20`, the README command below with `VICTORY_HOST_IMAGE_COPY` off, `target/loop/readme`): 871 HLE imports bound across 8 DLLs + exe, **4,528 frames in 20 s**, 0 VUIDs, 0 Xid, 0 NVRM kernel lines, 8.0 GB RSS, 7.8 GB VRAM. The frame was **blank (#00000000)**: with host image copy off, mapped textures (glyph cache, UI) are never refreshed (1,988 x "mapped texture's written rows did not reach its image ... no host image copy"), so host copy stays the default. The last boot with it on drew LEGAL NOTICES complete (7.94M non-bg px, [legal screen](docs/status/legal-screen.png)).
 
 ```sh
 scripts/shell ./target/debug/victory-soak \
@@ -23,54 +36,25 @@ scripts/shell ./target/debug/victory-soak \
     -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
-| Metric | Measured |
-|---|---|
-| Images mapped, imports bound | 8 title DLLs + main exe, **871 HLE imports** bound across the 8 images (log `imports bound`), 0 missing |
-| Console services up | `xgameruntime`, GameInput (+ scripted pad, `VICTORY_PAD`, on by default), XUser (offline local user), DirectStorage (`.rpf` streaming), display (SDR), audio (XAPU/DSP) |
-| How far the title gets | Through the first-run flow to the **LEGAL NOTICES** screen (prompt → SUBTITLES → BRIGHTNESS → FINISH SETUP? → legal), where it stays: it never asks to start the game (see What is next) |
-| Load time | Not re-measured this round; 2.39 s p50 boot to prompt at `be9c7f6` |
-| Frame graph (`--frame-dump`) | **5 render passes, 39 draws, 1 compute dispatch** in the presented frame |
-| Frames presented | **11,601 in 20 s** (uncapped; `--min-frames 5: PASSED`). Down from 16,121: the drop came with drawing the title's own blend for stream pipelines (`d100681`); not yet profiled |
-| Determinism | `--repeat 6`: **6 of 6 final frames pixel-identical** (one SHA-256), 0 flat or black (was: body missing in 1 of 6, black frames in up to 4 of 6) |
-| Memory & stability | **3,965 MiB peak RSS**, **335 MiB peak VRAM** (this process, peak at 10.2 s), 0 crashes, 0 lost devices |
-| Validation | **0 VUIDs** (`--fail-on-vuid: PASSED`) |
-| Picture | **LEGAL NOTICES drawn complete**: magenta-to-plum background, building illustration, menu (Copyright / Photosensitivity Health Warning / Next), COPYRIGHT panel with its full © text, `BACK (B)`; opaque everywhere (alpha 255) |
-
 ### The status picture
 
-![LEGAL NOTICES drawn complete: gradient background, building, menu and the full copyright text; the title stops here](docs/status/legal-screen.png)
+![Solid black frame during the game load](docs/status/game-load-black.png)
 
-*The last frame of `target/loop/readme` (the 4K frame scaled to 1920x1080, alpha ignored as a display does). The screen itself is now right; **what blocks is that the title never leaves it**: no A press or time moves it on, only B (back to FINISH SETUP?).*
-
-```text
-overrides     none (plain run)
-revision      a6da596f541c44623a501261288424a3a42d2613
-ran           20.138s
-rss           8 MiB at start, 3965 MiB at end, 3965 MiB peak
-vram          335 MiB at end, 335 MiB peak (at 10.2s) · this process tree, 19 of 20 samples on the card
-progress      871 imports bound, 0 tls callbacks, 4096 traced calls
-milestones    first draw yes · first capture frame 10374 · first VUID never · 11601 presented
-picture       3840x2160 drawn: 538 colours (#915187ff 5%, #4c2e55ff 3%, #3e264bff 2%) of 4096 sampled pixels
-picture stats R[0..253] G[0..249] B[0..249] A[255..255] · 7941973 non-bg pixels (95.75%) bbox (0,0)..(3839,2159)
-frame dump    frame=11671 passes=5 draws=39 dispatches=1
-gate          --fail-on-vuid: PASSED (0 validation error line(s))
-gate          --min-frames 5: PASSED (11601 presented)
-```
+*The last frame of `target/loop/p0c-7` (game load, 69 s, `GPU TIMELINE FROZEN`, Xid 31): **solid black, every pixel**. It is the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw.*
 
 ### What moved since the last Status
 
-1. **Background (`d100681`)**: a D3D12 pipeline *stream*'s blend and depth-stencil subobjects were never read on Linux, so those pipelines drew opaque; the legal screen's overlay wiped the background to transparent black. They are now translated into the console's register words and decoded as described pipelines are.
-2. **Draw state per command list (`89bbd8c`)**: the bound pipeline, topology, stride, blend, depth and pass formats were process-wide, so one list re-bound another's pipeline (~3% of re-binds; every submission injected the recorder's latest bind). Now kept per list and dropped at `Reset`: the copyright body flake and the black frames are gone.
-3. **Pass opens with the bind of that moment (`a6da596`)**: a pass re-inserted the list's *final* pipeline and vertex bind, so the cached-glyph draws (pixel `e075e00d08c6acfb`, stride 20) ran under the composite's pipeline (stride 24) and drew nothing -- the copyright body's lower-case letters. The state is now snapshotted at each pass open.
-4. **`VICTORY_SKIP_PIPELINES` really skips (`e30131a`)**: topology, stride and queue re-binds had restored a skipped pipeline.
-5. **Tools**: a readable `report.txt` (last output by shape, Xid of the run's own window), `shown.png`, picture diffs under `--diff`, per-run captures under `--repeat`, `--bisect-hidden`, `victory descriptions`, `VICTORY_FRAGMENT_TEST_ONLY`, per-draw binds and pipeline state in the frame dump, `VICTORY_SKIP_DRAW`.
+1. **Past the legal screen and the key art**: the legal Next countdown, the audio endpoint (`ISpatialAudioClient`; the frame-buffer ring had starved), the 64 KiB `XMemVirtualAlloc` alignment, ray-tracing reservations kept under 2^40, `s_cmpk_*` stores SCC (a 1024-sample loop never exited: Xid 109), async compute compiles (the hang watchdog fired behind a 17 s compile) and the resource heap's base in its own root slot (meshlet culling faulted). See the AGENTS.md table for each measurement.
+2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
+3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
-### What is next
-- **The game is never asked to start**: the front-end loop (`+0x21b7530`) leaves only when a start request (`+0x7134ab8` / `+0x7134ab0`) is set, and the only writer is a user-state event handler (`+0x2206150`) that saw one event, state 0, at 1.5 s, and nothing after. What feeds the title's user/profile state machine (XUser change callbacks the HLE never calls, a profile or save load) is the open question.
-- **Frame rate**: 16,121 → 11,601 frames in 20 s since the stream blend change; profile before it grows.
-- **Draw state edges**: a list with no pipeline of its own still inherits the previous list's (warned, counted); a pass with no recorded bind at its opening falls back to the list's final state. Giving such a list no pipeline (`9ea96a42`, reverted) left the legal screen's lower-left light panel black: something draws through the inherited state.
-- **Render loop parked during loading**: it is the title's audio engine (`+0x1e95040`). Our `CoCreateInstance(MMDeviceEnumerator)` fails, and a worker then leaks the queue lock on its no-stream early-out (`+0x5267cfb`), so title-main's per-frame 100 ms wait times out (the `frame-sync` boot patch hides the cost). Needs an audio endpoint with `ISpatialAudioClient`; see the AGENTS.md row.
-- **PC-grade UX (planned)**: a native video settings menu and the controller-to-keyboard texture remapper (`victory-remap`).
+### What we are working on (`PLAN.md`)
+
+The plan is to give every kind of title memory a proper home on the GPU and to make textures without stalls. The present crawl, the BAR1 exhaustion and the black frame are all the texture path: today every streamed texture becomes a Vulkan image eagerly, inline on the title's threads, with its own import and its own BAR1 mapping.
+
+- **P0, profile and gates (in progress)**: counters and device-fault reports are done; G1/G2 pass, G3 faulted the GPU and is disabled until understood; G4 (`VK_EXT_descriptor_heap`), G5 (BC block-texel views), G6 (host-pointer import of a memfd view) are next. The counters already show that 92 % of texture bytes live in write-combined memory and that our CPU reads of it run to ~13 GiB per load.
+- **P1–P4 (after the gates)**: the title's descriptor heap mirrored as a Vulkan descriptor heap; write-combined title memory homed in VRAM (ReBAR + placed maps); cached memory imported by physical chunk; image suballocation (far fewer `VkDeviceMemory` objects and BAR1 mappings).
+- **P5**: lazy textures, made only when a draw samples them, detiled on the GPU straight into the final image; then a VRAM budget (P6) and GPU DirectStorage decode (P7).
 
 ## Architecture & workspace layout
 
