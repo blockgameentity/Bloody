@@ -47,6 +47,60 @@ const INFINITE: u32 = u32::MAX;
 /// stall is noticed and reported, large enough not to spin.
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
+/// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
+/// §24 R1).
+fn locked() -> bool {
+    victory_core::frame_clock::enabled()
+}
+
+/// The title's time in ns: the locked clock when the switch is on, the host's
+/// monotonic clock when it is not. A wait's deadline is measured in it, so a
+/// timeout and the title's own `QueryPerformanceCounter` cannot disagree.
+fn titled_ns() -> u64 {
+    match victory_core::frame_clock::now() {
+        Some(ns) => ns,
+        None => {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        }
+    }
+}
+
+/// When a wait of the title's time ends.
+///
+/// Two clocks have two epochs -- the host's `Instant` counts from a point of
+/// its own and the locked clock from `0` at the first use -- so a locked
+/// deadline is kept in the title's ns and compared there. Unset, it is the
+/// `Instant` it always was.
+enum Deadline {
+    Real(Instant),
+    Locked(u64),
+}
+
+impl Deadline {
+    /// A deadline `milliseconds` of the title's time from now.
+    fn after(milliseconds: u32) -> Deadline {
+        if locked() {
+            return Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000);
+        }
+        Deadline::Real(Instant::now() + Duration::from_millis(u64::from(milliseconds)))
+    }
+
+    /// How long is left of it, or `None` once it has passed.
+    fn left(&self) -> Option<Duration> {
+        match *self {
+            Deadline::Real(until) => {
+                let now = Instant::now();
+                (now < until).then(|| until - now)
+            }
+            Deadline::Locked(until) => {
+                let now = titled_ns();
+                (now < until).then(|| Duration::from_nanos(until - now))
+            }
+        }
+    }
+}
+
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_ALREADY_EXISTS`: what a named object creation reports.
@@ -299,8 +353,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
-    let deadline = (milliseconds != INFINITE)
-        .then(|| Instant::now() + Duration::from_millis(u64::from(milliseconds)));
+    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     let mut state = object.state.lock();
     let began = Instant::now();
     let mut said = false;
@@ -344,12 +397,11 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
             None => {
                 object.changed.wait_for(&mut state, WAIT_SLICE);
             }
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
+            Some(ref deadline) => {
+                let Some(left) = deadline.left() else {
                     return WAIT_TIMEOUT;
-                }
-                object.changed.wait_for(&mut state, (deadline - now).min(WAIT_SLICE));
+                };
+                object.changed.wait_for(&mut state, left.min(WAIT_SLICE));
             }
         }
     }
@@ -572,8 +624,7 @@ pub extern "win64" fn WaitForMultipleObjects(
         };
         objects.push(found);
     }
-    let deadline = (milliseconds != INFINITE)
-        .then(|| Instant::now() + Duration::from_millis(u64::from(milliseconds)));
+    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     if wait_all == 0 {
         // The first ready object, taking turns, is what an any-wait answers.
         loop {
@@ -586,7 +637,7 @@ pub extern "win64" fn WaitForMultipleObjects(
                     return WAIT_OBJECT_0 + index as u32;
                 }
             }
-            let Some(deadline) = deadline else {
+            let Some(ref deadline) = deadline else {
                 // No deadline: wait on the first object's change, which every
                 // set of another object also wakes through the same condvar
                 // only if it is that object — so wait on each in turn briefly.
@@ -596,11 +647,10 @@ pub extern "win64" fn WaitForMultipleObjects(
                 }
                 continue;
             };
-            let now = Instant::now();
-            if now >= deadline {
+            let Some(left) = deadline.left() else {
                 return WAIT_TIMEOUT;
-            }
-            std::thread::sleep(Duration::from_millis(1).min(deadline - now));
+            };
+            std::thread::sleep(Duration::from_millis(1).min(left));
         }
     }
     loop {
@@ -619,12 +669,11 @@ pub extern "win64" fn WaitForMultipleObjects(
         }
         match deadline {
             None => std::thread::sleep(Duration::from_millis(1)),
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
+            Some(ref deadline) => {
+                let Some(left) = deadline.left() else {
                     return WAIT_TIMEOUT;
-                }
-                std::thread::sleep(Duration::from_millis(1).min(deadline - now));
+                };
+                std::thread::sleep(Duration::from_millis(1).min(left));
             }
         }
     }
@@ -754,5 +803,70 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleExW),
             hle_export!(CloseHandle),
         ],
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An event nothing sets, so a wait on it runs out of its timeout.
+    fn silent_event() -> usize {
+        make(Waitable::event(true, false))
+    }
+
+    /// PLAN §24 R1: `WaitForSingleObject` measures its timeout on the title's
+    /// clock, so with a 16 ms frame step a 1 ms wait runs out in the title's
+    /// time and never in the host's. Measured, the timeout was months of the
+    /// host's seconds before the wait moved to that clock: `Instant` and the
+    /// locked clock count from different points, and the deadline was in the
+    /// wrong one. `WaitForMultipleObjects` takes the same promise and is not
+    /// exercised here: this host has no wait path of its own to prove it on
+    /// (nothing in the HLE sets an object, so the test would answer its own
+    /// wait).
+    #[test]
+    fn a_waits_timeout_is_measured_on_the_titles_clock() {
+        if let Ok(mode) = std::env::var("VICTORY_READERS") {
+            let real = Instant::now();
+            let event = silent_event();
+            assert_ne!(event, 0, "an event of ours");
+            if mode == "locked" {
+                crate::linux::w32_base::tests::presents(2);
+            }
+            let started = titled_ns();
+            assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "nothing set it");
+            let spent = titled_ns() - started;
+            assert!(
+                spent < 60_000_000,
+                "a 1 ms timeout is the title's {spent} ns, not the host's"
+            );
+            assert!(
+                real.elapsed() < Duration::from_secs(1),
+                "and it does not wait the host's second: {:?}",
+                real.elapsed()
+            );
+            println!("waiters: passed (mode {mode})");
+            return;
+        }
+        // Each child has the clock's state from its first instruction.
+        const CHILD: &str = "linux::w32_synch::tests::a_waits_timeout_is_measured_on_the_titles_clock";
+        for (step, mode) in [(Some("16"), "locked"), (None, "real")] {
+            let child = crate::linux::w32_base::tests::reader_child(step, mode, CHILD)
+                .expect("the test binary runs");
+            assert!(
+                child.status.success(),
+                "{mode}:\n{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+    }
+
+    /// A deadline runs out on the clock it was measured on.
+    #[test]
+    fn a_deadline_runs_out_on_the_clock_it_was_measured_on() {
+        let deadline = Deadline::after(1);
+        assert!(deadline.left().is_some(), "1 ms away");
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(deadline.left().is_none(), "5 real ms end it, so it is the host's");
     }
 }

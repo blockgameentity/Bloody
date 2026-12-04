@@ -95,7 +95,15 @@ pub(crate) fn desktop<R>(f: impl FnOnce(&mut Desktop) -> R) -> R {
     }))
 }
 
+/// The `time` a message carries: milliseconds on the title's own clock, so a
+/// stamp and a `GetTickCount64` read in the same handler agree. It used to
+/// count from a `LazyLock<Instant>` of its own, which with
+/// `VICTORY_FRAME_STEP` on stood still while `GetTickCount64` advanced a step
+/// per present -- two readings of one instant, a frame apart.
 pub(crate) fn tick() -> u32 {
+    if let Some(ns) = victory_core::frame_clock::now() {
+        return (ns / 1_000_000) as u32;
+    }
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u32
 }

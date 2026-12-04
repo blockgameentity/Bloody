@@ -250,6 +250,61 @@ fn monotonic() -> std::time::Duration {
     std::time::Duration::from_secs_f64(scaled.min(1.0e9))
 }
 
+/// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
+/// §24 R1): time then moves with presents, not with the host.
+fn locked() -> bool {
+    victory_core::frame_clock::enabled()
+}
+
+/// The title's time in ns whether or not the clock is locked: the locked clock
+/// when it is, the host's monotonic clock (with `VICTORY_SPEED`) when it is
+/// not. Every reader that has to *measure* the title's time goes through this,
+/// so a `Sleep`, a timeout and a timestamp cannot disagree about what time it
+/// is. `QueryPerformanceCounter` and `GetTickCount64` reach the locked clock
+/// through [`monotonic`] instead, because they are the same instant in ns.
+fn titled_ns() -> u64 {
+    match victory_core::frame_clock::now() {
+        Some(ns) => ns,
+        None => monotonic().as_nanos() as u64,
+    }
+}
+
+/// When a wait of the title's time ends.
+///
+/// Two clocks have two epochs -- the host's `Instant` counts from a point of
+/// its own and the locked clock from `0` at the first use -- so a locked
+/// deadline is kept in the title's ns and compared there.
+enum Deadline {
+    Real(std::time::Instant),
+    Locked(u64),
+}
+
+impl Deadline {
+    /// A deadline `milliseconds` of the title's time from now.
+    fn after(milliseconds: u32) -> Deadline {
+        if locked() {
+            return Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000);
+        }
+        Deadline::Real(
+            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds)),
+        )
+    }
+
+    /// How long is left of it, or `None` once it has passed.
+    fn left(&self) -> Option<std::time::Duration> {
+        match *self {
+            Deadline::Real(until) => {
+                let now = std::time::Instant::now();
+                (now < until).then(|| until - now)
+            }
+            Deadline::Locked(until) => {
+                let now = titled_ns();
+                (now < until).then(|| std::time::Duration::from_nanos(until - now))
+            }
+        }
+    }
+}
+
 /// `QueryPerformanceCounter`: the monotonic clock in ticks.
 pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> c_int {
     if out.is_null() {
@@ -314,7 +369,21 @@ pub extern "win64" fn SwitchToThread() -> c_int {
 
 /// `Sleep`: the host's own sleep, in milliseconds, shortened by
 /// `VICTORY_SPEED` so a title that paces itself with it paces itself faster.
+///
+/// With the frame clock on (`VICTORY_FRAME_STEP`, PLAN §24 R1) it returns at
+/// once: the title's time moves one step per present and nothing else, so
+/// waiting the host's milliseconds would put a sleeper a frame or more behind
+/// every other reader of the same clock. A title that paces itself with
+/// `Sleep` in a loop cannot hang on that: its own read of the time
+/// (`QueryPerformanceCounter`, `GetTickCount64`) breaks the lock after
+/// `frame_clock::break_after` of real time without a present, which is what
+/// lets that loop reach its present. The yield is so a loop that sleeps on a
+/// lock still lets its peer run.
 pub extern "win64" fn Sleep(milliseconds: u32) {
+    if locked() {
+        std::thread::yield_now();
+        return;
+    }
     let scale = speed();
     if scale == 1.0 {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
@@ -747,20 +816,18 @@ fn wait_on(w: &Waiter, milliseconds: u32) -> bool {
     let mut generation = w.generation.lock();
     pair(w, &generation);
     let seen = *generation;
-    let until = (milliseconds != INFINITE)
-        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds)));
+    let until = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     loop {
         if *generation != seen {
             return true;
         }
-        match until {
+        match &until {
             None => w.woken.wait(&mut generation),
             Some(until) => {
-                let now = std::time::Instant::now();
-                if now >= until {
+                let Some(left) = until.left() else {
                     return false;
-                }
-                w.woken.wait_for(&mut generation, until - now);
+                };
+                w.woken.wait_for(&mut generation, left);
             }
         }
     }
@@ -816,16 +883,14 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
             w.woken.wait(&mut generation);
             continue;
         }
-        let until = std::time::Instant::now()
-            + std::time::Duration::from_millis(u64::from(milliseconds));
+        let until = Deadline::after(milliseconds);
         let mut woken = true;
         while *generation == seen {
-            let now = std::time::Instant::now();
-            if now >= until {
+            let Some(left) = until.left() else {
                 woken = false;
                 break;
-            }
-            w.woken.wait_for(&mut generation, until - now);
+            };
+            w.woken.wait_for(&mut generation, left);
         }
         break woken;
     };
@@ -874,16 +939,14 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
             w.woken.wait(&mut generation);
             continue;
         }
-        let until = std::time::Instant::now()
-            + std::time::Duration::from_millis(u64::from(milliseconds));
+        let until = Deadline::after(milliseconds);
         let mut woken = true;
         while *generation == seen {
-            let now = std::time::Instant::now();
-            if now >= until {
+            let Some(left) = until.left() else {
                 woken = false;
                 break;
-            }
-            w.woken.wait_for(&mut generation, until - now);
+            };
+            w.woken.wait_for(&mut generation, left);
         }
         break woken;
     };
@@ -1620,5 +1683,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 #[path = "w32_base/tests.rs"]
-mod tests;
+// The clock-reading tests' child-process helpers are shared with the waits
+// (`w32_synch`), which read the same clock.
+pub(crate) mod tests;
 
