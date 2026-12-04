@@ -137,3 +137,55 @@ The order below replaces the one above; steps 1 and 3 are done.
    `VICTORY_BVH_SIZE_*`).
 5. Title memory by raw address from compute (arena directory), as in the
    fork; then compare lit interiors against `VICTORY_AMBIENT`.
+
+## Measured, 2026-12-04: the whole 64, and why none translates
+
+The full pack translated once (`victory translate --list shaders.rpf`: 26,503
+containers, 26,084 programs, **373 refusals**) and crossed with
+`victory shader-info --disasm` to find the 64 `Cs` programs carrying
+`image_bvh*_intersect_ray` (716 instructions) and the decoded instruction at
+each refusal. Table: `target/loop/bvh-refusals.md` (gitignored).
+
+**0 of 64 translate. All 64 stop on one reason, and it is not an
+instruction:**
+
+| first refusal | of the 64 | in what |
+|---|---:|---|
+| `resources: an address not from a root parameter` | **64** | 40 on `s_load_dword`, 24 on `global_load_dword` |
+
+Every refused offset lands on an instruction boundary, and both instructions
+dereference a pointer the resource tracker cannot trace to a root parameter —
+the scalar path through SGPRs, the per-lane one through VGPRs. That is the
+title's BVH traversal reading its node tree **by raw 40-bit address**: this is
+step 5 of the plan below, reached long before the node test ever runs.
+
+This corrects two things in the section above, and both mattered:
+
+- **The six ops are no longer refusals anywhere in the pack.**
+  `buffer_load_format_x`, `s_and_saveexec_b32/b64`, `v_bfrev_b32`,
+  `v_add_lshl_u32`, `s_mulk_i32` and `v_perm_b32` do not appear as a first
+  refusal for any program. Making those translate happened already; the
+  programs were never blocked on them at the point this was measured.
+- **The node test is not the gate, and neither is the emitter.** 360 of the
+  373 pack-wide refusals are the resource tracker and 13 the emitter. Only
+  two `emit:` reasons are worth anything here (`s_setpc_b64`, 5 offsets;
+  LDS outside compute, 5), and neither occurs in a BVH program.
+
+Pack-wide histogram of the 373, for the record: SGPR address 195 (all
+`GS_VoxelizeGeneric`/`GS_TrailmapDeformData`), no-root-parameter address 73
+(the 64 plus 9), descriptor from the first lane of computed VGPRs 38, address
+from a phi 28, waterfall compares 15, descriptor joined by control flow 8,
+descriptor neither loaded nor built 3, then the 13 emitter ones.
+
+**So the next step is not a translator change at all: it is teaching the
+resource tracker to accept a title address held in a register.** The fork
+already solved this (`docs/fork-ray-tracing.md`: a directory with one entry
+per 64 KiB of title address space), and `crates/victory-shader/src/resource.rs`
+is where the refusal lives (`Tracer::address`, `why_no_base`). Clearing it
+will shorten the table, not empty it: sibling programs that already clear it
+stop later on `s_setpc_b64` and on a descriptor that is neither loaded nor
+built.
+
+Caveat on the measurement: it is each program's *first* refusal, which is the
+right question for "what blocks this program" and the wrong one for "how
+many ops are missing". The second becomes answerable once the first is gone.
