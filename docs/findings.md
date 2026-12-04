@@ -758,3 +758,27 @@ resolves it is not settled by anything tried here, and cannot be settled by a
 synthetic fixture I keep getting wrong -- it needs a debug print inside
 `far_jump` for that one program, which is a two-line change to the survey and
 no change to the decoder.
+
+
+**The trace, and what it shows (2026-12-04).** `VICTORY_FARJUMP_TRACE=1` (now
+removed) printed every look-back step for the real programs. Three of the
+333 steps:
+
+    prev at=0x371ec s_sub_u32  w0=8088ff08 sdst=8  ssrc0=8  ssrc1=255 delta=-204820
+    prev at=0xe660  s_add_u32  w0=800cff0c sdst=12 ssrc0=12 ssrc1=255 delta=166856
+    prev at=0xe668  s_addc_u32 w0=820d800d sdst=13 ssrc0=13 ssrc1=128 delta=None  n=12
+
+So the machine **does** resolve far jumps in these programs -- two of them,
+forward and backward, with deltas computed. The two that fail do so on the
+carry: `s_addc_u32 s13, s13, 128` is the carry into the high dword of a
+`s_getpc_b64 s[12:13]`, and the look-back's `n` is 12 while the carry writes
+register 13.
+
+Teaching the walk to pass over the carry (`sdst == n` for `s_addc_u32`/
+`s_subb_u32`) changed nothing: **281 either way.** Reverted.
+
+**What that leaves.** Not the window, not the operand order, not the carry,
+not the IR. The trace is the instrument that answers this and it is a few
+lines away from being the answer: the next step is to print the *resolved
+target* beside the `s_setpc_b64` and check it against the block the emitter
+then refuses, rather than inferring from the deltas.
