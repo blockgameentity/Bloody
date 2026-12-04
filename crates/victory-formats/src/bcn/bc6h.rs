@@ -13,6 +13,18 @@
 //! `VICTORY_DUMP_READS` prints it as an error. The CPU detile path never
 //! decodes BC6H, so a title's BC6H textures are only affected if someone asks
 //! for the decoded texels by hand.
+//!
+//! # Why it is still a refusal after three attempts
+//!
+//! Each attempt wrote the mode table and the arithmetic from the specification
+//! and none reached a first test: the last one's mode-code read could not reach
+//! mode 1 or any of the two-subset codes above 9, and it unquantized the delta
+//! endpoints at the delta's width instead of endpoint 0's. Both are the kind of
+//! error this module's first paragraph is about — an HDR picture with the wrong
+//! exponent — so the work is thrown away rather than committed untested. What
+//! a next attempt needs first is the fixture set, not the decoder: one block per
+//! endpoint format whose texels are worked out by hand from the specification's
+//! `unquantize` and `finish_unquantize` steps.
 
 use super::{BcFormat, Texels};
 
