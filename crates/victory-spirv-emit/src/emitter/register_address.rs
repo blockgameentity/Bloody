@@ -56,6 +56,26 @@ impl<'a> Emitter<'a> {
         Ok(b.bitwise_or(u64_, low, high))
     }
 
+    /// The 64-bit address `address` names when it is a register address, or
+    /// `None` when a root parameter holds it.
+    ///
+    /// A `global_*` access reads this through [`Self::register_load`]; a
+    /// *typed or scalar* access (`buffer_load_*`, `s_buffer_load_*`) resolves
+    /// its base here instead of through a root parameter, because the console's
+    /// memory is one address space: a descriptor a program builds from computed
+    /// registers names a place in title memory, not a Vulkan binding.
+    pub(super) fn register_base_of(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        address: Address,
+    ) -> Result<Option<Id>, Error> {
+        match address.register {
+            Some(register) => self.register_u64(b, inst, register).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Reads `n` dwords from a register address into `dst(0..n)`, zero when
     /// the address is null. The tracker's constant offset is the byte offset
     /// within title memory.

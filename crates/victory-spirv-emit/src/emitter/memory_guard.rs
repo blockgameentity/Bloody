@@ -176,9 +176,10 @@ impl<'a> Emitter<'a> {
     pub(crate) fn resolve_table_address(
         &mut self,
         b: &mut Builder,
+        inst: &Inst,
         table_addr: Address,
     ) -> Result<Id, Error> {
-        let table_u64 = self.base_address(b, table_addr)?;
+        let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
         let u64_ = b.int(64, false);
         let zero64 = b.constant_u64(0);
@@ -291,12 +292,13 @@ impl<'a> Emitter<'a> {
     pub(crate) fn guarded_load(
         &mut self,
         b: &mut Builder,
+        inst: &Inst,
         address: Address,
         offset: Id,
         n: u8,
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
-        let slot = self.base_address(b, address)?;
+        let slot = self.base_address(b, inst, address)?;
         self.guarded_load_u64(b, slot, offset, n, dst)
     }
 
@@ -338,11 +340,12 @@ impl<'a> Emitter<'a> {
     pub(crate) fn guarded_store(
         &mut self,
         b: &mut Builder,
+        inst: &Inst,
         address: Address,
         offset: Id,
         values: &[Id],
     ) -> Result<(), Error> {
-        let slot = self.base_address(b, address)?;
+        let slot = self.base_address(b, inst, address)?;
         self.guarded_store_u64(b, slot, offset, values)
     }
 }

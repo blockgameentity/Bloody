@@ -118,6 +118,8 @@ pub struct Survey {
     /// `(program, of)` for each program whose code holds a BVH opcode.
     pub programs: Vec<(usize, usize)>,
     pub refusal: Option<Refusal>,
+    /// The instruction at the refusal's offset (`VICTORY_RT_DISASM=1`).
+    pub at_refusal: Option<String>,
 }
 
 /// Surveys one container; `None` when it holds no console program at all (not
@@ -135,6 +137,7 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
             hash: hash.clone(),
             programs: Vec::new(),
             refusal: Some(Refusal { reason, offset }),
+            at_refusal: None,
         })
     };
     let parsed = match Container::parse(container) {
@@ -151,6 +154,9 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
     if programs.is_empty() {
         return None;
     }
+    // `VICTORY_RT_DISASM=1`: what the instruction at the refusal's offset is.
+    // Filled in below, once the refusal (and its offset) is known.
+    let mut at_refusal: Option<String> = None;
     let refusal = match translate_or_cached(&hash, container) {
         // Translating is not the same as translating *validly*: a module the
         // emitter builds and Khronos's validator refuses is not a translation,
@@ -167,11 +173,30 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         Ok(_) => None,
         Err(error) => Some(refusal_of(&error)),
     };
+    if disasm() {
+        if let Some(offset) = refusal.as_ref().and_then(|r| r.offset) {
+            let wave64 = programs.iter().any(|p| p.wave64);
+            at_refusal = programs
+                .iter()
+                .flat_map(|p| decode(&p.code).unwrap_or_default())
+                .find(|i| i.offset == offset)
+                .map(|i| i.text(wave64));
+        }
+    }
     Some(Survey {
         hash,
         programs: bvh_programs(&programs),
         refusal,
+        at_refusal,
     })
+}
+
+/// Whether the survey also prints the instruction each refusal stops at
+/// (`VICTORY_RT_DISASM=1`). Off unless asked for: it decodes every program
+/// twice.
+fn disasm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_DISASM").is_some_and(|v| v == "1"))
 }
 
 /// `(program, of)` for every program of a container whose decoded code calls a
@@ -226,6 +251,10 @@ pub struct Row {
     hash: String,
     program: (usize, usize),
     refusal: Option<Refusal>,
+    /// What the instruction at the refusal's offset decodes to, when the row
+    /// was given the program's code (`VICTORY_RT_DISASM=1`). A refusal names
+    /// an offset; which instruction that is decides what to do about it.
+    at_refusal: Option<String>,
 }
 
 impl Row {
@@ -251,7 +280,10 @@ impl Row {
         match &self.refusal {
             None => String::new(),
             Some(r) => match r.offset {
-                Some(offset) => format!("@{offset:#x} {}", r.reason),
+                Some(offset) => match &self.at_refusal {
+                    Some(text) => format!("@{offset:#x} {}\n      {text}", r.reason),
+                    None => format!("@{offset:#x} {}", r.reason),
+                },
                 None => r.reason.clone(),
             },
         }
@@ -305,6 +337,7 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                                 reason: "a packed shader record does not unpack".to_owned(),
                                 offset: None,
                             }),
+                            at_refusal: None,
                         }),
                     };
                     if let Some(survey) = survey {
@@ -335,6 +368,7 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                 hash: survey.hash.clone(),
                 program,
                 refusal: survey.refusal.clone(),
+                at_refusal: survey.at_refusal.clone(),
             });
         }
     }

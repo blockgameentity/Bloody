@@ -91,7 +91,7 @@ impl<'a> Emitter<'a> {
                     }
                     return self.code_read(b, offset, n, |k| Reg::S(code.wrapping_add(k)));
                 }
-                let base_u64 = self.base_address(b, address)?;
+                let base_u64 = self.base_address(b, inst, address)?;
                 let mut offset = self.byte_offset(b, address)?;
                 if inst.name().starts_with("s_buffer_") {
                     offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
@@ -99,7 +99,7 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
             AccessBase::Table(table_addr) => {
-                let base_u64 = self.resolve_table_address(b, table_addr)?;
+                let base_u64 = self.resolve_table_address(b, inst, table_addr)?;
                 let zero = b.constant_u32(0);
                 let offset = self.add_smem_offset(b, inst, zero, *smem_off, *soffset);
                 (base_u64, offset)
@@ -176,12 +176,16 @@ impl<'a> Emitter<'a> {
             AccessBase::Direct(address) => {
                 // A buffer built around the program's own constant table.
                 in_code = address.param == CODE;
-                let base_u64 = if in_code { b.constant_u64(0) } else { self.base_address(b, address)? };
+                let base_u64 = if in_code {
+                    b.constant_u64(0)
+                } else {
+                    self.base_address(b, inst, address)?
+                };
                 let offset = self.byte_offset(b, address)?;
                 (base_u64, offset)
             }
             AccessBase::Table(table_addr) => {
-                let base_u64 = self.resolve_table_address(b, table_addr)?;
+                let base_u64 = self.resolve_table_address(b, inst, table_addr)?;
                 (base_u64, b.constant_u32(0))
             }
         };
@@ -300,7 +304,12 @@ impl<'a> Emitter<'a> {
     /// traversed".
     /// The 64-bit device address of `address`'s root parameter, before
     /// converting to a physical pointer.
-    pub(crate) fn base_address(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
+    pub(crate) fn base_address(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        address: Address,
+    ) -> Result<Id, Error> {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -323,15 +332,15 @@ impl<'a> Emitter<'a> {
                 what: "the program's own constant table",
             });
         }
-        // A register address has no root parameter to read a base from: its
-        // 64-bit value is built from the registers themselves, which is what
-        // `flat.rs` does for a per-lane load or store. A scalar or typed
-        // access through one is refused by the tracker before it gets here.
+        // A register address names a place in title memory rather than a
+        // Vulkan binding: its 64-bit value is built from the registers the
+        // program computed, exactly as `flat.rs` builds one for a `global_*`
+        // access. A console title's memory is one address space, so a typed or
+        // scalar access through such a descriptor reads the same memory.
         if address.param == REGISTER {
-            return Err(Error::Unsupported {
-                offset: 0,
-                what: "a root parameter's base for an address in a register",
-            });
+            if let Some(base) = self.register_base_of(b, inst, address)? {
+                return Ok(base);
+            }
         }
         self.parameter_value(b, address.param)
     }

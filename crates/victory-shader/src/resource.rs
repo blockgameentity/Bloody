@@ -216,7 +216,18 @@ pub fn track(
             };
             match &inst.fields {
                 Fields::Image { rsrc, sampler, .. } => {
-                    descriptor(rsrc, Role::Resource)?;
+                    // The BVH node test does not resolve its description into a
+                    // host binding: the traversal is the program's own code over
+                    // raw addresses, and the emitter reads these dwords as plain
+                    // registers (word 1's box-sort bit is all it uses besides
+                    // the address). Classifying them would refuse a program over
+                    // a descriptor that is never read -- which is what the 35
+                    // tiled and temporal shadow traces were doing, all of them
+                    // stopping on the node test itself
+                    // (`VICTORY_RT_DISASM=1` shows the instruction).
+                    if !bvh_node_test(inst.name()) {
+                        descriptor(rsrc, Role::Resource)?;
+                    }
                     if let Some(s) = sampler {
                         descriptor(s, Role::Sampler)?;
                     }
@@ -327,6 +338,13 @@ struct Tracer<'a> {
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
 /// its negation where not.
 type Known = Vec<(Bool, bool)>;
+
+/// The console's two ray-tracing node tests. They read their description's
+/// dwords as plain registers rather than as a host binding, so the tracker has
+/// nothing to resolve for them.
+fn bvh_node_test(name: &str) -> bool {
+    matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
+}
 
 const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;

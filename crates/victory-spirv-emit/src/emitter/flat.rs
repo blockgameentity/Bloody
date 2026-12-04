@@ -83,12 +83,12 @@ impl<'a> Emitter<'a> {
                 };
                 vals.push(b.bitcast(self.types.u32_, value));
             }
-            self.guarded_store(b, address, offset, &vals)
+            self.guarded_store(b, inst, address, offset, &vals)
         } else {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err(unsupported(inst));
             };
-            self.guarded_load(b, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
+            self.guarded_load(b, inst, address, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
     }
 }
