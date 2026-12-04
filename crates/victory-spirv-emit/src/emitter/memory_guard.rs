@@ -21,7 +21,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::Id;
 
 use super::body::unsupported;
-use super::Emitter;
+use super::{Emitter, SAMPLED_COUNT};
 use crate::Error;
 
 /// Alignment of a 32-bit dword access.
@@ -44,7 +44,7 @@ impl<'a> Emitter<'a> {
     ///
     /// When `rsrc` is a scalar T# loaded from a stamped descriptor table
     /// (`s[code] == VIEW_TAG`), `s[code + 6]` holds the bound Set 1 texture
-    /// slot (`1..=255`, or `0` for the stand-in).
+    /// slot (`1..SAMPLED_COUNT`, or `0` for the stand-in).
     pub(crate) fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         let Fields::Image {
             data,
@@ -70,13 +70,17 @@ impl<'a> Emitter<'a> {
                 );
                 let magic = b.constant_i32(VIEW_TAG as i32);
                 let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                let mask = b.constant_i32(255);
+                // Set 1 has SAMPLED_COUNT = 65,536 entries, not 256: the
+                // old 8-bit mask turned slot 319 into 63, so a composite
+                // sampling a texture bound above 255 read a different one
+                // (the black frame). Keep the whole slot.
+                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
                 let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
                 let zero = b.constant_i32(0);
                 b.select(self.types.i32_, is_table, masked, zero)
             }
             _ => {
-                let mask = b.constant_i32(255);
+                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
                 b.bitwise_and(self.types.i32_, raw_tag, mask)
             }
         };
