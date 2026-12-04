@@ -370,3 +370,36 @@ pixels. The shader samples one texture (index from an 8-word block it reads thro
 black = a black/stand-in texture or a zero fade factor. Not told apart; "loading screen faded to black" is still the likeliest
 reading (the title is still streaming 20k textures). Next: dump the composite's sampled texture (`VICTORY_TEXTURE_DUMP`) and its colour
 interpolant, and look at it again once presents are not starved.
+
+### Presents after the heap-root fix: the heap lock is not the limit (`target/loop/hr-*`, release + debug builds, saved-profile copies in `/home/desu/gta6/agent-data/hr-*`, default pad, `--max-rss 16384`)
+
+**Release is no better than debug:** `hr-rb1/b2/b3` (base `895b15c5`, `--release`, `--for 90`) present **6389 / 5676 / 4099** frames
+(about 2.1k at 6 s, then 1-6/s from ~30 s); the stamping takes 0.3-4 s per publish in release too (583 stamps = 4.1 s), so ~7 ms
+per placed texture, not the 1 ms of debug. Run-to-run spread is 50 %: compare 3+ runs.
+**Done (`heap_roots.rs`):** `SetDescriptorHeaps`/`wrote` no longer wait on image creation. A publish only *gathers* under the lock
+(compares 12 bytes per descriptor, `Heap::gather`, unit-tested), stamps outside it and re-locks to record the result.
+`VICTORY_HEAP_DEFER=1` (off by default) additionally stamps placed textures with texture slot 0 and no buffer import
+(`roots::Stamp::Owed`, 3 `heap-stamp-N` threads make the images from a queue and write the slot).
+**Measured: neither moves the frame count.** Default (off-lock, inline images; `hr-n1/n2`) 2845 / 4666 at 90 s; deferred 2244, 2296,
+3838, 4148, 4388 (`hr-rf2..rf8`); `HEAP_DEFER` off, lock released (`hr-rf11..13`) 3821 / 4942 / 4885. **Deferring is not safe:**
+2 of ~8 deferring runs froze (`GPU TIMELINE FROZEN`, Xid 109, `hr-rf6`, `hr-rf10`) and 2 died in the driver in `vkCmdCopyImage`
+(`libnvidia-glcore+0xdb9571`, `hr-rf9/rf14`), vs 0 of 8 for the base: the skip-freeze of the previous section reproduces with a
+**stand-in texture in a descriptor a shader reads** (my reading: a compute pass reads a texture as data and a white stand-in changes
+a data-dependent loop; the `0x1813f?_00xxxx` faults of the unstamped case are the title's raw words read as a pointer). A
+`View::Shader` (render-target) texture with slot 0 froze at the first submission (`rf6`), so only `View::Placed` ones may ever be owed.
+**Why the lock was not the limit:** at the crawl the render thread `guest-19` waits in `fence::written` / its job events
+(`0x43c39e1`, as in the watchdog row) and the five Subrender job threads `guest-23..27` are inside `descriptor::view` ->
+`roots::device_words` -> `stamp_slot` -> `bind_placed_texture` -> `sampled_placed_view` -> `maps::readable_end` (`hr-rf15`, `hr-rf13`
+with images inline): the **table** publishes (`stamp_table_slots`, 16 slots per root table) make the same images inline on the
+job threads, which the heap change does not touch; and `readable_end` is at the top of 4 of 5 of those stacks (it holds the
+`SNAP` lock while it reads and parses `/proc/self/maps`, and re-reads on *every* "unreadable" answer, so memory the title has
+reserved and not backed yet costs a full read per question). A version of `maps.rs` with a shared `Arc` snapshot, one refresher
+at a time and a 5 ms floor on re-reads for misses did not raise frames in 2 runs (4379; one run stalled at 26 s on the key art,
+which the base does too) and was reverted. Imports are the other cost: one `vkAllocateMemory` per texture mapping (64-128 KiB
+each, 8409 in one run, ~1.7 ms apiece, `mirror::import`).
+**Next:** (1) take the per-thread CPU of the Subrender threads at the crawl (`--stacks-at` every 2 s, count frames per `bind_placed_texture`
+caller) before changing anything else; (2) make the *table* path share one decision with the heap path: a texture that no draw of
+the submission samples needs no image (bind lazily from the draw's `bound_slots`, not at publish); (3) one import per 64 MiB
+window of texture memory instead of one per texture (`import_at` slices by `CHUNK`, but each texture mapping is its own small
+mapping); (4) a ring of 32k slots wraps after 32k binds, so with 20k+ streamed textures eager stamping is mostly work whose slot is
+overwritten before a draw reads it.

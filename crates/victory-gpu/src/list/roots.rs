@@ -122,17 +122,30 @@ fn stamp_table_slots(table_host: u64) {
         return;
     }
     for i in 0..16u64 {
-        stamp_slot(table_host + i * 32);
+        stamp_slot(table_host + i * 32, true);
     }
 }
 
-/// Stamps one 32-byte descriptor slot (see [`stamp_table_slots`]); whether it
-/// carries a device address now.
-pub(super) fn stamp_slot(slot_addr: u64) -> bool {
+/// What [`stamp_slot`] left in a slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Stamp {
+    /// Not a view, or one with no device address.
+    Nothing,
+    /// Carries its device address (and its texture slot, if it has a texture).
+    Done,
+    /// Carries its device address and texture slot `0` (the stand-in): a
+    /// texture view stamped with `textures: false`, its image still to make.
+    Owed,
+}
+
+/// Stamps one 32-byte descriptor slot (see [`stamp_table_slots`]).
+/// `textures: false` leaves out the image a texture view needs (making it is
+/// the slow part, see `heap_roots`) and writes texture slot `0`.
+pub(super) fn stamp_slot(slot_addr: u64, textures: bool) -> Stamp {
     use crate::descriptor::View;
     {
         let Some(view) = crate::descriptor::view(slot_addr) else {
-            return false;
+            return Stamp::Nothing;
         };
         let target_host = match view {
             View::Constant(buf, _) => Some(buf),
@@ -145,14 +158,24 @@ pub(super) fn stamp_slot(slot_addr: u64) -> bool {
             }
             _ => None,
         };
+        // A texture view left for later: its memory is imported (one Vulkan
+        // allocation per texture, ~1.7 ms) with its image, not now.
+        // Only the placed ones: a resource's image (`View::Shader`) exists
+        // already (a render target a compute pass reads as data, not a
+        // texture to wait for), and a stand-in there froze the GPU.
+        let owed = !textures
+            && matches!(view, View::Placed(false, res_words, _)
+                if crate::resource::ResourceDesc::from_words(res_words).vulkan_image().is_ok());
         let dev_addr = match target_host {
-            Some(buf) if buf >= 0x10000 => {
+            Some(buf) if buf >= 0x10000 && !owed => {
                 let _ = crate::resource::import_at(buf);
                 crate::resource::device_address_of(buf)
             }
             _ => 0,
         };
         let tex_slot = match view {
+            // The stand-in until the image exists.
+            _ if owed => 0,
             View::Shader(res, _) if res != 0 && target_host.is_none() => {
                 crate::pipeline::vulkan::bind_sampled_texture(res)
             }
@@ -210,7 +233,11 @@ pub(super) fn stamp_slot(slot_addr: u64) -> bool {
                 }
             }
         }
-        dev_addr != 0
+        match (owed, dev_addr != 0) {
+            (true, _) => Stamp::Owed,
+            (false, true) => Stamp::Done,
+            (false, false) => Stamp::Nothing,
+        }
     }
 }
 
