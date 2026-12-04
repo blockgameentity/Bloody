@@ -45,6 +45,7 @@ pub mod png;
 pub mod presenter;
 pub mod readback;
 pub mod query;
+pub mod raster;
 pub mod resource;
 pub mod robust;
 pub mod signature;

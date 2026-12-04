@@ -18,6 +18,7 @@
 //! Tests only: this module has no code of its own.
 
 mod blend;
+mod depth;
 use victory_shader::binding::StaticSampler;
 use victory_vulkan::depth_stencil::DepthStencil;
 use victory_vulkan::dynamic::DynamicState;
