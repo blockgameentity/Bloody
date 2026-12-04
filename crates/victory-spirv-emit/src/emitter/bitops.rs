@@ -392,7 +392,7 @@ impl<'a> Emitter<'a> {
 }
 
 /// The register holding the second dword of the pair at `reg`.
-fn next_dword(reg: Reg) -> Reg {
+pub(crate) fn next_dword(reg: Reg) -> Reg {
     match reg {
         Reg::V(code) => Reg::V(code.wrapping_add(1)),
         Reg::S(code) => Reg::S(code.wrapping_add(1)),

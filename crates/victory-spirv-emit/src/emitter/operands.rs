@@ -208,7 +208,11 @@ pub(crate) fn register_of(operand: Operand) -> Reg {
         Operand::Vector { reg, .. } => Reg::V(reg),
         Operand::Scalar { code, .. } => match code {
             106 | 107 => Reg::S(victory_shader::ir::VCC),
-            126 | 127 => Reg::S(victory_shader::ir::EXEC),
+            // EXEC is the pair `s[126:127]`, and code 127 names its *high*
+            // dword. Folding it onto 126 read lanes 0-31 where the program
+            // named lanes 32-63, and wrote them there too.
+            126 => Reg::S(victory_shader::ir::EXEC),
+            127 => Reg::S(victory_shader::ir::EXEC + 1),
             124 => Reg::S(victory_shader::ir::M0),
             code => Reg::S(code),
         },

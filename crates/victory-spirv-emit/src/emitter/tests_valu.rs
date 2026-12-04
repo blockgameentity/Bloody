@@ -120,3 +120,22 @@ pub fn run_tail(parts: &[Vec<u32>], tail: &[u32]) -> Regs {
     Regs { values }
 }
 
+/// A wave64 mask is the pair `s[126:127]`, and a saveexec saves both
+/// dwords of it. It saved only the low one, so the restore `s_mov_b64 exec,
+/// s[0:1]` put lanes 0-31 back and left 32-63 at whatever `exec_hi` still
+/// held: the mask was silently truncated, not split and not refused.
+#[test]
+fn s_and_saveexec_b64_saves_the_whole_wave64_mask() {
+    let r = run(&[
+        smov(127, 1),      // s_mov_b32 exec_hi, 1
+        vec![0xBE80_246A], // s_and_saveexec_b64 s[0:1], vcc
+        vec![0xBEFE_0400], // s_mov_b64 exec, s[0:1]
+        vec![0xBE82_0301], // s_mov_b32 s2, s1
+        vec![0xBE83_037F], // s_mov_b32 s3, s127
+    ]);
+    assert_eq!(r.get(Reg::S(127)), 1, "exec_hi after the smov");
+    assert_eq!(r.get(Reg::S(1)), 1, "the saved mask's high dword");
+    assert_eq!(r.get(Reg::S(2)), 1, "the saved pair as a register read");
+    assert_eq!(r.get(Reg::S(3)), 1, "the restored exec_hi");
+}
+

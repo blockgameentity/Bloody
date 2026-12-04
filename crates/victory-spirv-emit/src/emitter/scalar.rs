@@ -258,28 +258,20 @@ impl<'a> Emitter<'a> {
             // save and the recomputation, in that order.
             "s_and_saveexec_b64" | "s_and_saveexec_b32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let exec = victory_shader::ir::EXEC;
-                let old = {
-                    let var = self.var_of(b, Reg::S(exec));
-                    b.load(self.types.i32_, var)
-                };
                 let narrowed = b.bitwise_and(i32_, a, c);
-                self.store_i32(b, Reg::S(exec), narrowed);
-                self.store_i32(b, dst, old);
+                let second = src.get(1).copied().unwrap_or(a_reg);
+                let high = self.mask_high(b, inst, name, a_reg, second, super::masks::MaskOp::And);
+                self.save_exec(b, dst, narrowed, high);
                 return Ok(());
             }
             // `s_or_saveexec_b32/b64`: the same shape as `and_saveexec`, with
             // the union instead of the intersection.
             "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let exec = victory_shader::ir::EXEC;
-                let old = {
-                    let var = self.var_of(b, Reg::S(exec));
-                    b.load(self.types.i32_, var)
-                };
                 let widened = b.bitwise_or(i32_, a, c);
-                self.store_i32(b, Reg::S(exec), widened);
-                self.store_i32(b, dst, old);
+                let second = src.get(1).copied().unwrap_or(a_reg);
+                let high = self.mask_high(b, inst, name, a_reg, second, super::masks::MaskOp::Or);
+                self.save_exec(b, dst, widened, high);
                 return Ok(());
             }
             // `s_ff1_i32_b32`: the index of the least significant set bit, or
@@ -318,6 +310,14 @@ impl<'a> Emitter<'a> {
                 let not = b.bitwise_not(i32_, c);
                 let out = b.bitwise_and(i32_, a, not);
                 self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out);
+                // A wave64 mask is the pair `s[126:127]`: writing only the
+                // low dword left lanes 32-63 at the mask the block arrived
+                // with, so the half the instruction excludes kept running.
+                let second = src.get(1).copied().unwrap_or(a_reg);
+                let op = super::masks::MaskOp::AndNot;
+                if let Some(high) = self.mask_high(b, inst, name, a_reg, second, op) {
+                    self.store_exec_high(b, high);
+                }
                 out
             }
             // The 64-bit compares: the console's `s[code:code+1]` pair against
@@ -507,6 +507,13 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         self.store_i32(b, dst, result);
+        // EXEC is the pair `s[126:127]` in a wave64 program: an arm above
+        // computed one dword, so a mask write that stopped here left lanes
+        // 32-63 holding the mask the block arrived with.
+        let second = src.get(1).copied().unwrap_or(a_reg);
+        if let Some(high) = self.exec_high_of(b, inst, name, dst, a_reg, second) {
+            self.store_exec_high(b, high);
+        }
         Ok(())
     }
 

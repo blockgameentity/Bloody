@@ -164,7 +164,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The second dword of the pair an operand names, read as `i32`.
-    fn high_dword(&mut self, b: &mut Builder, inst: &Inst, operand: victory_shader::gfx10::Operand) -> Id {
+    pub(crate) fn high_dword(&mut self, b: &mut Builder, inst: &Inst, operand: victory_shader::gfx10::Operand) -> Id {
         let reg = super::operands::register_of(operand);
         let next = match reg {
             Reg::V(code) => Reg::V(code.wrapping_add(1)),

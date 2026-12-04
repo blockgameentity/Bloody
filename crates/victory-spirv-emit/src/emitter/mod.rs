@@ -42,6 +42,7 @@ mod lds;
 mod lds_access;
 mod lds_rmw;
 mod lanes;
+mod masks;
 mod machine;
 mod names;
 mod operands;

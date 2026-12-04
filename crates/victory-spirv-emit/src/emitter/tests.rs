@@ -524,3 +524,39 @@ fn buffer_format_d16_packs_and_unpacks_halves() {
     // it reads, per channel.
     assert_eq!(count(&module, Op::ExtInst), 2 + 4);
 }
+
+/// A wave64 program on a host whose subgroup is 32 lanes: the emitter reads
+/// the lane index from `SubgroupLocalInvocationId` and never declares the
+/// wave's width, so a 64-thread compute group reports each *subgroup's* lane
+/// (0-31 twice) -- `v_mbcnt_lo_u32_b32` was refused as a lane index in favour
+/// of the built-in for exactly that reason -- and every `OpGroupNonUniform*`
+/// (a `ds_swizzle`, `v_readfirstlane`) sees 32 lanes where the console saw
+/// 64. Nothing refuses this and nothing splits the wave, so it is silently
+/// truncated at the subgroup boundary.
+///
+/// What must change: [`crate::module::Module::finish`] declares `LocalSize`
+/// from the console's thread group and no `SubgroupSize`, so the device picks
+/// the width. A wave64 program must declare `OpExecutionMode
+/// <entry> SubgroupSize 64` (with the `SubgroupSizeControl` capability, which
+/// is what makes `VkPhysicalDeviceSubgroupProperties::subgroupSize = 64` a
+/// requirement of the pipeline) or, when the device's `maxSubgroupSize` is
+/// 32, be refused by name rather than run as two half-waves. The test below
+/// asserts the execution mode that fix adds; it is ignored because the
+/// emitter has no path that emits it yet.
+#[ignore = "needs a SubgroupSize / device-width path in Module::finish"]
+#[test]
+fn a_wave64_program_declares_the_width_of_its_subgroup() {
+    let module = compute_module(&[0xBF81_0000], 4); // s_endpgm
+    let instructions = parse(&module).expect("it parses");
+    let mode = victory_spirv::ops::ExecutionMode::SubgroupSize as u32;
+    let declared = instructions.iter().any(|i| {
+        i.op == Op::ExecutionMode as u32
+            && i.operands.get(1) == Some(&mode)
+            && i.operands.get(2) == Some(&64)
+    });
+    assert!(
+        declared,
+        "a wave64 program ran on a 32-wide subgroup: lane ids stop at 31 \
+         and every group operation covers half the wave"
+    );
+}
