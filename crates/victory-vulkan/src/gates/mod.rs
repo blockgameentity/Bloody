@@ -23,6 +23,8 @@ mod g5_cpu;
 mod g5_view;
 mod g6_import;
 mod host;
+mod p4_bar1;
+mod p4_blocks;
 
 use std::ffi::{CStr, c_void};
 use std::io::Write;
@@ -35,6 +37,12 @@ use ash::vk;
 struct Header {
     s_type: vk::StructureType,
     p_next: *mut c_void,
+}
+
+/// Whether `VICTORY_GATES` names this gate (or `all`).
+pub(crate) fn opted_in(name: &str) -> bool {
+    let wanted = std::env::var("VICTORY_GATES").unwrap_or_default();
+    wanted == "all" || wanted.split(',').any(|w| w.trim() == name)
 }
 
 /// Puts `node` at the head of the chain whose head is `tail`.

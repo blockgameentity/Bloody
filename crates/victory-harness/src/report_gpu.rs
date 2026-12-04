@@ -64,6 +64,19 @@ impl GpuStats {
             mib("host_copy_bytes"),
             mib("host_copy_bytes") / secs,
         ));
+        if g("staged_uploads") + g("staged_refreshes") > 0 {
+            out.push(format!(
+                "  staging       {} uploads + {} refreshes, {:.1} MiB; ring {:.0} MiB (high {:.0}), {} one-off, {} waits, {} refused",
+                g("staged_uploads"),
+                g("staged_refreshes"),
+                mib("staged_bytes"),
+                mib("staged_ring_bytes"),
+                mib("staged_ring_high_bytes"),
+                g("staged_overflows"),
+                g("staged_ring_waits"),
+                g("staged_refused"),
+            ));
+        }
         if g("budget_device_bytes") > 0 {
             out.push(format!(
                 "  vram budget   {:.0} MiB budget, {:.0} MiB usage, peak {:.0} MiB",

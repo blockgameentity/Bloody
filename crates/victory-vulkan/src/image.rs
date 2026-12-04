@@ -89,7 +89,10 @@ impl Image {
     pub fn new(device: &Device, mut description: Description) -> Result<Image, String> {
         description.validate()?;
         let features = optimal_features(device, description.format);
-        if device.extensions.host_image_copy
+        // Only when asked for (`VICTORY_HOST_IMAGE_COPY=1`): the usage puts
+        // the image in the BAR1-charged memory type. Without it the image is
+        // plain VRAM and its bytes arrive through `crate::staging`.
+        if device.host_copy_images()
             && features.contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER)
         {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;

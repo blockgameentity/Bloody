@@ -26,7 +26,6 @@ use ash::vk;
 use crate::command::CommandBuffer;
 use crate::device::Device;
 use crate::image::Image;
-use crate::resource::Class;
 
 /// The bytes an image of `format` at `width` x `height` needs, tightly
 /// packed.
@@ -154,12 +153,13 @@ impl<'a> Upload<'a> {
     }
 }
 
-/// A staging heap big enough for one image, and the upload into it.
+/// Bytes into mip 0 of a fresh image, which ends in
+/// `SHADER_READ_ONLY_OPTIMAL`.
 ///
-/// The heap is host-visible and device-local when the machine has a
-/// `BAR`-style type, and the caller keeps it alive until the copy has been
-/// submitted — this function submits and waits, so it is gone by the time it
-/// returns.
+/// By default through the staging ring ([`crate::staging`]): the copy is on
+/// the queue when this returns and every later submission sees the finished
+/// image. An image made with `HOST_TRANSFER` (`VICTORY_HOST_IMAGE_COPY=1`)
+/// is written by `vkCopyMemoryToImage` instead.
 pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
     let description = image.description();
     let needed = byte_size(description.format, description.width, description.height)
@@ -170,103 +170,21 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
             bytes.len()
         ));
     }
-    if device.extensions.host_image_copy
-        && description.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER)
-    {
-        return host_upload(device, image, &bytes[..needed as usize]);
+    if crate::host_copy::usable(device, image) {
+        return crate::host_copy::host_upload(device, image, &bytes[..needed as usize]);
     }
-    // SAFETY: the device is live, and the heap is freed before this function
-    // returns, so it cannot outlive the device.
-    let staging = unsafe { device.heap(Class::Upload, needed)? };
-    // SAFETY: nothing else reads or writes this range, and it was just
-    // allocated for exactly this purpose.
-    unsafe {
-        staging
-            .with(0, needed, |mapped| {
-                mapped.copy_from_slice(&bytes[..needed as usize])
-            })
-            .ok_or_else(|| "the staging heap is not mapped".to_owned())?;
-    }
-    let Some(buffer) = staging.buffer() else {
-        return Err("the staging heap has no buffer".to_owned());
-    };
-    let pool = device.pool()?;
-    let mut commands = pool.buffer()?;
-    commands.begin()?;
-    Upload::whole(image).record(
-        &commands,
-        buffer,
-        0,
-        vk::ImageLayout::UNDEFINED,
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    );
-    commands.end()?;
-    device.submit(&commands, &[], &[], vk::Fence::null())?;
-    // The staging memory is about to be freed and the copy reads it, so this
-    // is the one place a wait is not optional.
-    // SAFETY: the device is ours and idle is what a finished upload needs.
-    let _queue = device.queue_access();
-    unsafe { device.device().device_wait_idle() }
-        .map_err(|e| format!("vkDeviceWaitIdle after upload: {e}"))?;
-    drop(staging);
-    Ok(())
-}
-
-/// Vulkan 1.4 `hostImageCopy` fast path: transitions the image on the host and
-/// copies directly from CPU memory without a staging buffer or queue submit.
-fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
-    let description = image.description();
-    let transition = [vk::HostImageLayoutTransitionInfo::default()
-        .image(image.handle())
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .subresource_range(image.whole())];
-    // SAFETY: `host_image_copy` is enabled on `device`, the image carries
-    // `HOST_TRANSFER`, and `transition` borrows for the call.
-    unsafe { device.device().transition_image_layout(&transition) }
-        .map_err(|e| format!("vkTransitionImageLayout (upload): {e}"))?;
-
-    let region = [vk::MemoryToImageCopy::default()
-        .host_pointer(bytes.as_ptr().cast())
-        .memory_row_length(0)
-        .memory_image_height(0)
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(crate::format::aspect(description.format))
-                .mip_level(0)
-                .base_array_layer(0)
-                .layer_count(1),
-        )
-        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-        .image_extent(vk::Extent3D {
-            width: description.width,
-            height: description.height,
-            depth: 1,
-        })];
-    let info = vk::CopyMemoryToImageInfo::default()
-        .dst_image(image.handle())
-        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .regions(&region);
-    // SAFETY: `bytes` covers the tightly-packed image extent and outlives the
-    // synchronous host copy; the image is in `SHADER_READ_ONLY_OPTIMAL`.
-    unsafe { device.device().copy_memory_to_image(&info) }
-        .map_err(|e| format!("vkCopyMemoryToImage: {e}"))?;
-    crate::stats::host_copy(bytes.len() as u64);
-    tracing::debug!(
-        width = description.width,
-        height = description.height,
-        bytes = bytes.len(),
-        "uploaded image via Vulkan 1.4 hostImageCopy"
-    );
-    Ok(())
+    device.uploads()?.upload(device, image, &bytes[..needed as usize])
 }
 
 /// Re-copies the texel rectangle `(x, y, width, height)` of mip 0 from
 /// `mip0`, the image's whole mip 0 laid out tightly as [`upload`] reads it,
 /// into an image [`upload`] already filled (so it is in
-/// `SHADER_READ_ONLY_OPTIMAL`). A host copy and no transition: the rest of
-/// the image keeps what it has, which is what a title's `CopyTextureRegion`
-/// into part of a texture means.
+/// `SHADER_READ_ONLY_OPTIMAL`). The rest of the image keeps what it has,
+/// which is what a title's `CopyTextureRegion` into part of a texture means.
+///
+/// Through the staging ring only the rows of the rectangle travel (widened to
+/// block edges), and the copy waits for submissions already on the queue on
+/// the GPU; a `HOST_TRANSFER` image is written in place by the host.
 ///
 /// # Safety
 ///
@@ -276,57 +194,14 @@ pub unsafe fn refresh_region(
     device: &Device,
     image: &Image,
     mip0: *const u8,
-    (x, y, width, height): (u32, u32, u32, u32),
+    rect: (u32, u32, u32, u32),
 ) -> Result<(), String> {
-    let description = image.description();
-    if !(device.extensions.host_image_copy
-        && description.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER))
-    {
-        return Err("no host image copy for this image".to_owned());
+    if crate::host_copy::usable(device, image) {
+        // SAFETY: the caller's contract.
+        return unsafe { crate::host_copy::host_refresh_region(device, image, mip0, rect) };
     }
-    if x.saturating_add(width) > description.width || y.saturating_add(height) > description.height
-    {
-        return Err(format!(
-            "({x}, {y}) + {width}x{height} is outside {}x{}",
-            description.width, description.height
-        ));
-    }
-    let (block_w, block_h, element) = crate::footprint::block_size(description.format)
-        .ok_or_else(|| format!("{:?} has no known block size", description.format))?;
-    let row = u64::from(description.width.div_ceil(block_w)) * element;
-    let at = u64::from(y / block_h) * row + u64::from(x / block_w) * element;
-    let region = [vk::MemoryToImageCopy::default()
-        // SAFETY: `at` lies inside mip 0, which the caller vouches for.
-        .host_pointer(unsafe { mip0.add(at as usize) }.cast())
-        .memory_row_length(description.width)
-        .memory_image_height(0)
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(crate::format::aspect(description.format))
-                .mip_level(0)
-                .base_array_layer(0)
-                .layer_count(1),
-        )
-        .image_offset(vk::Offset3D {
-            x: x as i32,
-            y: y as i32,
-            z: 0,
-        })
-        .image_extent(vk::Extent3D {
-            width,
-            height,
-            depth: 1,
-        })];
-    let info = vk::CopyMemoryToImageInfo::default()
-        .dst_image(image.handle())
-        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .regions(&region);
-    // SAFETY: the rows read lie in mip 0 (checked against the extent above
-    // and vouched for by the caller); the image is in the layout named.
-    unsafe { device.device().copy_memory_to_image(&info) }
-        .map_err(|e| format!("vkCopyMemoryToImage (region): {e}"))?;
-    crate::stats::host_copy(u64::from(height.div_ceil(block_h)) * u64::from(width.div_ceil(block_w)) * element);
-    Ok(())
+    // SAFETY: the caller's contract.
+    unsafe { device.uploads()?.refresh_region(device, image, mip0, rect) }
 }
 
 /// Bytes `refresh_level` reads for mip `mip` of an image of `width` x
@@ -337,47 +212,14 @@ pub fn level_bytes(format: vk::Format, width: u32, height: u32, mip: u32) -> Opt
 
 /// Copies the whole of mip `mip`, array layer `layer`, from `rows` (tightly
 /// packed rows of blocks, [`level_bytes`] long) into an image [`upload`]
-/// already filled (so it is in `SHADER_READ_ONLY_OPTIMAL`, every mip of it).
-/// A host copy and no transition, like [`refresh_region`]: what a title's GPU
-/// wrote into the texture's memory after the image was made reaches the
-/// image's own level.
+/// already filled (so it is in `SHADER_READ_ONLY_OPTIMAL`, every mip of it):
+/// what a title's GPU wrote into the texture's memory after the image was
+/// made reaches the image's own level.
 pub fn refresh_level(device: &Device, image: &Image, mip: u32, layer: u32, rows: &[u8]) -> Result<(), String> {
-    let description = image.description();
-    if !(device.extensions.host_image_copy && description.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER)) {
-        return Err("no host image copy for this image".to_owned());
+    if crate::host_copy::usable(device, image) {
+        return crate::host_copy::host_refresh_level(device, image, mip, layer, rows);
     }
-    if mip >= description.mips || layer >= description.layers {
-        return Err(format!("mip {mip} layer {layer} is outside the image"));
-    }
-    let (width, height) = ((description.width >> mip).max(1), (description.height >> mip).max(1));
-    let needed = level_bytes(description.format, description.width, description.height, mip)
-        .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
-    if (rows.len() as u64) < needed {
-        return Err(format!("{} bytes for a level that needs {needed}", rows.len()));
-    }
-    let region = [vk::MemoryToImageCopy::default()
-        .host_pointer(rows.as_ptr().cast())
-        .memory_row_length(0)
-        .memory_image_height(0)
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(crate::format::aspect(description.format))
-                .mip_level(mip)
-                .base_array_layer(layer)
-                .layer_count(1),
-        )
-        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-        .image_extent(vk::Extent3D { width, height, depth: 1 })];
-    let info = vk::CopyMemoryToImageInfo::default()
-        .dst_image(image.handle())
-        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .regions(&region);
-    // SAFETY: `rows` covers the level (checked above) and outlives the
-    // synchronous host copy; the image is in the layout named, and the level
-    // and layer are inside it.
-    unsafe { device.device().copy_memory_to_image(&info) }.map_err(|e| format!("vkCopyMemoryToImage (level): {e}"))?;
-    crate::stats::host_copy(needed);
-    Ok(())
+    device.uploads()?.refresh_level(device, image, mip, layer, rows)
 }
 
 #[cfg(test)]

@@ -32,6 +32,7 @@ pub struct Device {
     queue_family: u32,
     queue: vk::Queue,
     pub(super) queue_access: parking_lot::Mutex<()>,
+    pub(crate) uploads: std::sync::OnceLock<Result<crate::staging::Uploads, String>>,
 }
 
 impl Device {
@@ -103,6 +104,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        // The staging ring's command pool, buffers and timeline go before the
+        // device they were made on.
+        drop(self.uploads.take());
         // SAFETY: `device` was created by `vkCreateDevice` on `instance` and
         // nothing has destroyed it since; it is the only device this struct
         // made, so no second destroy can race or repeat.
@@ -221,6 +225,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         physical: chosen.physical,
         queue_family: chosen.family,
         queue, queue_access: parking_lot::Mutex::new(()),
+        uploads: std::sync::OnceLock::new(),
     }))
 }
 
