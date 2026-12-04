@@ -51,6 +51,7 @@ pub mod robust;
 pub mod signature;
 pub mod stats;
 pub mod stream;
+pub mod suballoc;
 pub mod submit2;
 pub mod surface;
 pub mod upload;
@@ -82,6 +83,8 @@ mod present_tests;
 mod query_tests;
 #[cfg(test)]
 mod resource_tests;
+#[cfg(test)]
+mod suballoc_tests;
 #[cfg(test)]
 mod swapchain_tests;
 
