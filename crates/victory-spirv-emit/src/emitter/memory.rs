@@ -5,7 +5,7 @@
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg, Value};
-use victory_shader::resource::{Address, CODE, Site, Source};
+use victory_shader::resource::{Address, CODE, REGISTER, Site, Source};
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
@@ -321,6 +321,16 @@ impl<'a> Emitter<'a> {
             return Err(Error::Unsupported {
                 offset: 0,
                 what: "the program's own constant table",
+            });
+        }
+        // A register address has no root parameter to read a base from: its
+        // 64-bit value is built from the registers themselves, which is what
+        // `flat.rs` does for a per-lane load or store. A scalar or typed
+        // access through one is refused by the tracker before it gets here.
+        if address.param == REGISTER {
+            return Err(Error::Unsupported {
+                offset: 0,
+                what: "a root parameter's base for an address in a register",
             });
         }
         self.parameter_value(b, address.param)

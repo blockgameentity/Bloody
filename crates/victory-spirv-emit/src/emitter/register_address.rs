@@ -1,0 +1,94 @@
+//! An address the program computes in registers: the console's raw 40-bit
+//! title address, legal there and the basis of the title's BVH traversal
+//! (`docs/fork-ray-tracing.md`, "Title memory by raw address from shaders").
+//!
+//! A base the resource tracker could not trace to a root parameter arrives as
+//! [`REGISTER`](victory_shader::resource::REGISTER) instead of a refusal, and
+//! this is where it is lowered: the 64-bit value is formed from the dwords the
+//! program computed, the way [`super::flat`] forms one for a root parameter's
+//! address, and dereferenced through
+//! [`Emitter::guarded_load_u64`]'s null check (and, under `VICTORY_PTR_CHECK`,
+//! its imported-range check), so a bad address reads zero rather than faulting
+//! the card.
+//!
+//! Only a per-lane `global_*` load or store gets this far (the tracker carries
+//! no other shape), and every other shape is refused rather than guessed at.
+
+use victory_shader::ir::{Inst, Reg};
+use victory_shader::resource::{Address, Register};
+use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
+
+use super::{Emitter, unsupported};
+use crate::Error;
+
+impl<'a> Emitter<'a> {
+    /// The 64-bit device address `register` holds, as a `u64`.
+    ///
+    /// The low dword is zero-extended and the high dword shifted into place.
+    /// The console's own address is 40 bits, and every bit above that the
+    /// program computed is kept: a title address above 4 GB is one the host's
+    /// page directory answers for, so masking to 40 bits would be a lie about
+    /// what was computed.
+    pub(super) fn register_u64(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        register: Register,
+    ) -> Result<Id, Error> {
+        let u64_ = b.int(64, false);
+        let dword = |emit: &mut Self, b: &mut Builder, value, which| -> Result<Id, Error> {
+            let bits = emit.load_i32(b, value).ok_or(Error::Unsupported {
+                offset: inst.machine.offset,
+                what: super::body::static_name(which),
+            })?;
+            let bits = b.bitcast(emit.types.u32_, bits);
+            Ok(b.uconvert(u64_, bits))
+        };
+        let low = dword(self, b, register.lo, "a register address's low dword")?;
+        let high = match register.hi {
+            Some(value) => dword(self, b, value, "a register address's high dword")?,
+            // Folded to a constant by the program (`v_mov_b32 v2, 0`).
+            None => b.constant_u64(u64::from(register.high)),
+        };
+        let shift = b.constant_u64(32);
+        let high = b.shift_left(u64_, high, shift);
+        Ok(b.bitwise_or(u64_, low, high))
+    }
+
+    /// Reads `n` dwords from a register address into `dst(0..n)`, zero when
+    /// the address is null. The tracker's constant offset is the byte offset
+    /// within title memory.
+    pub(super) fn register_load(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        address: Address,
+        n: u8,
+        dst: impl Fn(u8) -> Reg,
+    ) -> Result<(), Error> {
+        let Some(register) = address.register else {
+            return Err(unsupported(inst));
+        };
+        let base = self.register_u64(b, inst, register)?;
+        let offset = b.constant_u32(address.offset);
+        self.guarded_load_u64(b, base, offset, n, dst)
+    }
+
+    /// Writes `values` to a register address, dropping the store when it is
+    /// null.
+    pub(super) fn register_store(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        address: Address,
+        values: &[Id],
+    ) -> Result<(), Error> {
+        let Some(register) = address.register else {
+            return Err(unsupported(inst));
+        };
+        let base = self.register_u64(b, inst, register)?;
+        let offset = b.constant_u32(address.offset);
+        self.guarded_store_u64(b, base, offset, values)
+    }
+}

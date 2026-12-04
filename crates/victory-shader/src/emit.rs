@@ -84,7 +84,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS";
 
 /// The program being translated, per thread: one slot, so [`with_program`]
 /// and [`program`] see the same one (a function-local `static` would give
@@ -192,6 +192,18 @@ pub fn bvh_no_hit() -> bool {
 /// in the cache key (`shader_cache`); the lowering itself is the emitter's.
 pub fn bvh_ray_query() -> bool {
     flag("VICTORY_BVH_RAY_QUERY")
+}
+
+/// Whether an address the program computes in a register is carried as one
+/// ([`crate::resource::REGISTER`]) instead of being refused.
+///
+/// The title's BVH traversal reads its node tree by a raw 40-bit address
+/// computed in a register, which is legal on the console and is the whole
+/// design (`docs/fork-ray-tracing.md`, "Title memory by raw address from
+/// shaders"). Off unless asked for: it decides what the resource tracker
+/// accepts, so it is in the cache key and could not otherwise be told apart.
+pub fn register_address() -> bool {
+    flag("VICTORY_REGISTER_ADDRESS")
 }
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a
@@ -401,6 +413,7 @@ mod tests {
         assert!(!early_depth());
         assert!(!bvh_no_hit());
         assert!(!bvh_ray_query());
+        assert!(!register_address(), "a register address is refused by default");
         assert!(!host_rdna());
         assert!(!rect_list_gs());
     }

@@ -371,7 +371,7 @@ fn s_cmpk_eq_i32_compares_with_its_immediate() {
 }
 
 /// A compute program of `words`, translated to a module `spirv-val` accepts.
-fn compute_module(words: &[u32], vgprs: u16) -> Vec<u8> {
+pub(super) fn compute_module(words: &[u32], vgprs: u16) -> Vec<u8> {
     compute_module_with(words, vgprs, vec![])
 }
 
@@ -400,7 +400,7 @@ pub(super) fn compute_module_with(
     translation.spirv
 }
 
-fn count(module: &[u8], op: Op) -> usize {
+pub(super) fn count(module: &[u8], op: Op) -> usize {
     let instructions = parse(module).expect("it parses");
     instructions.iter().filter(|i| i.op == op as u32).count()
 }

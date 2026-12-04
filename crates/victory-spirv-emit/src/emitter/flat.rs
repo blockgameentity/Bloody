@@ -2,7 +2,7 @@
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
-use victory_shader::resource::CODE;
+use victory_shader::resource::{CODE, REGISTER};
 use victory_spirv::builder::Builder;
 
 use super::names::{ReadValue, dwords};
@@ -34,6 +34,29 @@ impl<'a> Emitter<'a> {
                     "a buffer access's base"
                 );
             }
+        }
+        // An address the program computed in registers (the title's raw
+        // title address): the 64-bit value comes from those registers and is
+        // dereferenced through the same guard a root parameter's is.
+        if address.param == REGISTER {
+            if storing {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err(unsupported(inst));
+                };
+                let mut vals = Vec::with_capacity(usize::from(n));
+                for k in 0..n {
+                    let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
+                    let Some(value) = value else {
+                        return Err(unsupported(inst));
+                    };
+                    vals.push(b.bitcast(self.types.u32_, value));
+                }
+                return self.register_store(b, inst, address, &vals);
+            }
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err(unsupported(inst));
+            };
+            return self.register_load(b, inst, address, n, |k| Reg::V(reg.wrapping_add(k)));
         }
         let offset = self.byte_offset(b, address)?;
         if address.param == CODE {

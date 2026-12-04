@@ -51,6 +51,7 @@ mod operands;
 mod memory;
 mod memory_guard;
 mod ptr_check;
+mod register_address;
 mod registers;
 mod relative;
 mod scalar;
@@ -69,6 +70,8 @@ mod blocks_probe;
 mod sim;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_register;
 #[cfg(test)]
 pub(crate) mod tests_ptr;
 #[cfg(test)]

@@ -22,21 +22,44 @@ use crate::structure::{Bool, LaneExit, Structured};
 pub type Site = (usize, usize);
 
 /// A byte address: a root parameter's, plus a constant and at most one
-/// value the program computes (an index times a stride, say).
+/// value the program computes (an index times a stride, say) — or an
+/// address the program computes entirely in registers ([`REGISTER`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
-    /// Index into the layout, or [`CODE`].
+    /// Index into the layout, [`CODE`] or [`REGISTER`].
     pub param: usize,
     /// Added modulo 2^32 (with carry into the high half of a root
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    /// The registers holding a 64-bit address no root parameter describes;
+    /// `Some` exactly when [`Address::param`] is [`REGISTER`].
+    pub register: Option<Register>,
+}
+
+/// An address the program computes in registers, which no root parameter
+/// describes: the console's raw 40-bit title address, legal there and the
+/// basis of the title's BVH traversal (`docs/fork-ray-tracing.md`, "Title
+/// memory by raw address from shaders").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Register {
+    /// The address's low dword, in a VGPR.
+    pub lo: Value,
+    /// Its high dword, in a VGPR; `None` when the program folded it to the
+    /// constant [`Register::high`] (a `v_mov_b32 v, 0`, say).
+    pub hi: Option<Value>,
+    /// The high dword's value, when [`Register::hi`] is `None`.
+    pub high: u32,
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
 /// compiler appends after the code and reads through `s_getpc_b64`; the
 /// offset is then the byte offset in the code.
 pub const CODE: usize = usize::MAX;
+
+/// [`Address::param`] of an address the program computes in registers: no
+/// entry of the layout describes it.
+pub const REGISTER: usize = usize::MAX - 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -604,7 +627,7 @@ impl<'a> Tracer<'a> {
                     return Err("an offset from a root parameter");
                 }
                 extra.offset = extra.offset.wrapping_add(off);
-                self.address(lo, hi, extra)
+                self.address(lo, hi, extra, false)
             }
             _ => {
                 let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
@@ -619,6 +642,7 @@ impl<'a> Tracer<'a> {
                         offset: off,
                         dynamic: None,
                     },
+                    true,
                 )
             }
         }
@@ -626,12 +650,48 @@ impl<'a> Tracer<'a> {
 
     /// The address `lo` and `hi` hold, plus `extra` (an instruction's
     /// immediate and offset register).
-    fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, &'static str> {
+    fn address(
+        &self,
+        lo: Term,
+        hi: Term,
+        extra: Sum,
+        per_lane: bool,
+    ) -> Result<Address, &'static str> {
         let s = self.sum(lo);
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
-        let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
+        let Some(base) = s.base else {
+            // The narrowest place that already knows an address is being
+            // computed rather than named: the sum of the low dword found no
+            // root parameter. When the program computes it in a VGPR, the
+            // address is the console's raw title address, and it is carried
+            // through as one instead of refused.
+            // Only a per-lane access has one: a `global_*` load or store, whose
+            // whole address is the lane's own VGPR pair. A scalar or typed
+            // access goes through a descriptor or an SGPR pair, where the
+            // address describes a buffer rather than a place in title memory,
+            // and that is refused rather than guessed at.
+            if crate::emit::register_address() && extra.dynamic.is_none() {
+                let register = self.register_base(s.dynamic, hi);
+                if let Some(register) = register.filter(|_| per_lane) {
+                    return Ok(Address {
+                        param: REGISTER,
+                        offset: s.offset.wrapping_add(extra.offset),
+                        dynamic: None,
+                        register: Some(register),
+                    });
+                }
+                // The same base, through an access that is not per lane: a
+                // scalar or typed load reads a buffer a descriptor describes,
+                // not a place in title memory, so there is nothing here to
+                // dereference. Said plainly rather than guessed at.
+                if register.is_some() {
+                    return Err("a scalar or typed access through an address in a register");
+                }
+            }
+            return Err(self.why_no_base(s.dynamic));
+        };
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
@@ -644,6 +704,7 @@ impl<'a> Tracer<'a> {
                     .wrapping_add(s.offset)
                     .wrapping_add(extra.offset),
                 dynamic: s.dynamic.or(extra.dynamic),
+                register: None,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -671,6 +732,7 @@ impl<'a> Tracer<'a> {
             param,
             offset: s.offset.wrapping_add(extra.offset),
             dynamic: s.dynamic.or(extra.dynamic),
+            register: None,
         })
     }
 
@@ -703,6 +765,31 @@ impl<'a> Tracer<'a> {
             && f.src[..2.min(f.src.len())]
                 .iter()
                 .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+    }
+
+    /// The registers a 64-bit address `lo` and `hi` hold, when `lo` is one the
+    /// program computes in a VGPR rather than a root parameter, a phi, a load
+    /// or the program counter. `None` keeps [`Self::why_no_base`]'s refusal.
+    fn register_base(&self, lo: Option<Value>, hi: Term) -> Option<Register> {
+        let lo = lo?;
+        // The same decision [`Self::why_no_base`] makes, so the one case this
+        // takes is the one that was refused as "an address not from a root
+        // parameter": a phi, a load, a program-counter relative address or an
+        // input SGPR is still refused, with its own reason.
+        if self.why_no_base(Some(lo)) != "an address not from a root parameter" {
+            return None;
+        }
+        // Per lane, in a VGPR: an address in an SGPR is uniform and keeps its
+        // own refusal, because nothing here says which lane it is.
+        let def = self.def(lo)?;
+        if !def.writes.iter().any(|w| w.1 == lo && matches!(w.0, Reg::V(_))) {
+            return None;
+        }
+        let (hi, high) = match hi {
+            Term::Value(h) => (Some(h), 0),
+            Term::Const(c) => (None, c),
+        };
+        Some(Register { lo, hi, high })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -758,7 +845,7 @@ impl<'a> Tracer<'a> {
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
-        self.address(lo, hi, extra)
+        self.address(lo, hi, extra, false)
     }
 
     /// The source of the descriptor operand `op` of `inst`, in block `at`.
@@ -830,6 +917,7 @@ impl<'a> Tracer<'a> {
                     offset: 0,
                     dynamic: None,
                 },
+                false,
             )?;
             return Ok(Source::Built {
                 address,
@@ -1762,6 +1850,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            register: None,
         }
     }
 
@@ -1885,6 +1974,115 @@ pub(crate) mod tests {
             HwStage::Ps,
         );
         assert_eq!(r.scalar, [((0, 3), at(0, 0x20))]);
+    }
+
+    /// Runs `f` with `VICTORY_REGISTER_ADDRESS` set as asked and puts the
+    /// environment back however the body ends.
+    fn with_register_address<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: the tracker only reads the variable, and every test
+                // that sets it goes through here.
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("VICTORY_REGISTER_ADDRESS", v),
+                        None => std::env::remove_var("VICTORY_REGISTER_ADDRESS"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("VICTORY_REGISTER_ADDRESS"));
+        // SAFETY: as `Restore` says.
+        unsafe { std::env::set_var("VICTORY_REGISTER_ADDRESS", if on { "1" } else { "0" }) };
+        f()
+    }
+
+    /// A `global_load_dword` each lane addresses with its own computed VGPR
+    /// pair: `v1 = v0 << 6`, and the high dword `v2 = 0`. This is the title's
+    /// BVH traversal reading a node by raw address
+    /// (`docs/fork-ray-tracing.md`).
+    const REGISTER_ADDRESS_LOAD: &[u32] = &[
+        0x3402_0086, // v_lshlrev_b32 v1, 6, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xDC30_8000,
+        0x037D_0001, // global_load_dword v3, v[1:2], off
+        S_ENDPGM,
+    ];
+
+    #[test]
+    fn a_base_from_a_computed_vgpr_is_a_register_address() {
+        let r = with_register_address(true, || {
+            track_words(REGISTER_ADDRESS_LOAD, &[], HwStage::Cs)
+        });
+        let address = r.scalar[0].1;
+        assert_eq!(address.param, REGISTER, "{:?}", r.scalar);
+        let register = address.register.expect("the address's registers");
+        // Two different dwords the program computed, and no computed term or
+        // constant offset left over: the address is entirely the registers'.
+        assert_ne!(Some(register.lo), register.hi, "{register:?}");
+        assert_eq!(address.dynamic, None);
+        assert_eq!(address.offset, 0);
+    }
+
+    #[test]
+    fn the_same_register_address_is_refused_with_the_switch_off() {
+        let err = with_register_address(false, || {
+            let code: Vec<u8> = REGISTER_ADDRESS_LOAD.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            track(&p, &[], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+        });
+        let ShaderError::Unsupported { offset, what } = err else {
+            panic!("{err:?}")
+        };
+        // The `global_load_dword`, refused for the reason the pack's 64 BVH
+        // programs are refused.
+        assert_eq!(offset, 8);
+        assert_eq!(what, "an address not from a root parameter");
+    }
+
+    /// The switch changes nothing about a base that is a root parameter.
+    #[test]
+    fn a_base_from_a_root_parameter_is_unchanged() {
+        let words = [
+            0xBE82_0309u32, // s_mov_b32 s2, s9
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0001,
+            0xFA00_0000, // s_load_dwordx4 s[0:3], s[2:3], null
+            S_ENDPGM,
+        ];
+        let with = with_register_address(true, || track_words(&words, &[param(Table, 9, 1)], HwStage::Ps));
+        let without = with_register_address(false, || track_words(&words, &[param(Table, 9, 1)], HwStage::Ps));
+        assert_eq!(with.scalar, without.scalar);
+        assert_eq!(with.scalar, [((0, 2), at(0, 0))]);
+    }
+
+    /// A base joined by control flow is a phi, which keeps its own refusal:
+    /// only a plain computed VGPR is a register address.
+    #[test]
+    fn a_base_from_a_phi_is_still_refused() {
+        // The low dword is 4 on one path and 8 on the other, so it is a phi
+        // where the lanes meet, and the load's address is one.
+        let words = [
+            0x7E04_0280, // 0x0: v_mov_b32 v2, 0
+            0xBF06_8009, // 0x4: s_cmp_eq_u32 s9, 0
+            0xBF85_0002, // 0x8: s_cbranch_scc1 -> 0x14
+            0x7E02_0284, // 0xc: v_mov_b32 v1, 4
+            0xBF82_0001, // 0x10: s_branch -> 0x18
+            0x7E02_0288, // 0x14: v_mov_b32 v1, 8
+            0xDC30_8000,
+            0x037D_0001, // 0x18: global_load_dword v3, v[1:2], off
+            S_ENDPGM,
+        ];
+        let err = with_register_address(true, || {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+        });
+        let ShaderError::Unsupported { what, .. } = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(what, "an address from a phi");
     }
 
     #[test]
