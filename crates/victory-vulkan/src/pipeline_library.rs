@@ -145,7 +145,18 @@ fn states(part: vk::GraphicsPipelineLibraryFlagsEXT) -> Vec<vk::DynamicState> {
             D::STENCIL_REFERENCE,
         ])
     } else {
-        of(&[D::COLOR_BLEND_ENABLE_EXT, D::COLOR_BLEND_EQUATION_EXT, D::BLEND_CONSTANTS])
+        // Every state the recorder sets for a pass belongs to the part that
+        // owns it: the colour blend state and its write mask are the
+        // fragment output interface's. Leaving `COLOR_WRITE_MASK_EXT` out
+        // makes it static in the linked pipeline while the recorder still
+        // emits `vkCmdSetColorWriteMaskEXT` after the bind
+        // (VUID-vkCmdDrawIndexed-None-08608).
+        of(&[
+            D::COLOR_BLEND_ENABLE_EXT,
+            D::COLOR_BLEND_EQUATION_EXT,
+            D::COLOR_WRITE_MASK_EXT,
+            D::BLEND_CONSTANTS,
+        ])
     }
 }
 

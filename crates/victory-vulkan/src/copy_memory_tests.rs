@@ -79,6 +79,9 @@ fn a_refreshed_level_replaces_one_mip_and_leaves_the_rest() {
     }
     let mut description = Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 8, 8);
     description.mips = 3;
+    // This test is the host-copy refresh path: ask for the usage even though
+    // `VICTORY_HOST_IMAGE_COPY` now defaults off.
+    description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
     let image = Image::new(&device, description).expect("an image");
     let level0 = vec![0x11u8; 8 * 8 * 4];
     crate::upload::upload(&device, &image, &level0).expect("mip 0");
