@@ -691,3 +691,15 @@ So the next question is not the window or the operand order but **what the
 instruction at 0x19c decodes to when the decoder is told to start there** --
 which needs a decoder change that seeds a second entry point at the far
 target, and that is worth doing only with a way to check the result.
+
+
+**A device-free reproduction was attempted and abandoned.** The plan was to
+copy the real chain into a unit test at the same offsets and see whether
+`decode` follows it. Three attempts, three malformed fixtures -- each decoded
+exactly one instruction -- so the fixture, not the decoder, was the thing
+under test. Removed rather than committed broken: a test that fails for a
+reason in the test is worse than no test.
+
+What that leaves: the real program's listing needs to be read exactly (the
+words at 0x184-0x19c, not the disassembly summary), and the fixture built from
+those words rather than re-derived. `VICTORY_RT_DISASM=2` already prints them.
