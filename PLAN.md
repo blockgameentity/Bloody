@@ -195,9 +195,20 @@ CPU test and committed on its own.
   state (x87 `0x007F`, MXCSR `0x9FC0`) instead of inheriting the host's, with
   `VICTORY_FP_STATE=1` logging each distinct MXCSR once.
 
-Did not land: the BC1-7 decode table (R6 formats), the mutex sweep (P10) and
-the `VICTORY_CAPS_MASK` `pascal` preset — their agents ran out of worktree
-slots or context before committing. They are still open below.
+- **R6, the BC decode table** (`64886f1`): `bcn.rs` decodes BC1-5, BC6H
+  and BC7 mode 6 with the `bcndecode` dependency removed; BC6H UF16/SF16 and
+  BC7 modes 0-5/7 are refused by name rather than zero-filled. 79 format
+  tests.
+- **2.1 rule 3, the caps mask** (`b54eccd`): `device::caps` carries one
+  `Feature` per row of the fallback table, the comma-separated
+  `VICTORY_CAPS_MASK`, the `pascal` preset, an unknown name as a loud error,
+  and the canonical banner entry; `ray_tracing.rs` goes through the same mask.
+  Features with no `Extensions` field yet flip no bit, and `hides()` says so.
+
+Still open: the P10 mutex sweep (`std::sync::Mutex` sites, the `xmem.rs` ones
+first) and the full BC6H/BC7 mode tables. The BC decode work also wants a
+game-load comparison before anything swaps the decoder the title's textures go
+through.
 
 
 ## 1. Goals
