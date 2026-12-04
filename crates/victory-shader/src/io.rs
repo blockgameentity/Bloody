@@ -191,6 +191,12 @@ pub struct Io {
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
+    // Where the hardware puts a pixel shader's barycentrics, by register. A
+    // shader may reuse those registers as scratch (zeroing them for the lanes
+    // a branch does not take), and the interpolation the other lanes reach
+    // still reads the barycentric the hardware put there: the kind and index
+    // are the register's place in `SPI_PS_INPUT_ADDR`, not its live value.
+    let mut ps_registers: Vec<(u8, Input)> = Vec::new();
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
             StageIo::Ps {
@@ -199,10 +205,8 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             HwStage::Ps,
         ) => {
             // A pixel shader exports no parameters; `[]` never reaches `Unread`.
-            let loaded = ps_vgprs(*input_addr)
-                .into_iter()
-                .map(|(r, i)| (Reg::V(r), i))
-                .collect();
+            ps_registers = ps_vgprs(*input_addr);
+            let loaded = ps_registers.iter().map(|&(r, i)| (Reg::V(r), i)).collect();
             (loaded, &inputs[..], &[][..])
         }
         (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
@@ -288,10 +292,18 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             )),
         _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
     };
-    // A VGPR value's barycentric kind and index, if it is one as loaded.
-    let barycentric = |v: Option<Value>| match v.and_then(input_of) {
+    // The barycentric kind and index of a register (`index` 0 is i, 1 is j):
+    // the value as loaded, or -- when the register was overwritten with
+    // scratch -- the place the hardware gives it.
+    let barycentric = |v: Option<Value>, reg: Option<u8>| match v.and_then(input_of) {
         Some(Input::Barycentric { kind, index }) => Some((kind, index)),
-        _ => None,
+        _ => ps_registers
+            .iter()
+            .find(|(r, _)| Some(*r) == reg)
+            .and_then(|(_, i)| match i {
+                Input::Barycentric { kind, index } => Some((*kind, *index)),
+                _ => None,
+            }),
     };
 
     let mut io = Io {
@@ -354,7 +366,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                                 .pair(
                                     attr,
                                     inst.read(Reg::V(d)),
-                                    inst.read(Reg::V(reg)),
+                                    (inst.read(Reg::V(reg)), Some(reg)),
                                     &barycentric,
                                 )
                                 .map_err(|what| unsupported(at, what))?;
@@ -367,12 +379,18 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     "v_interp_p1ll_f16" => {}
                     "v_interp_p2_f16" => {
                         let attribute = attribute(inst, &v.src[0])?;
+                        // The accumulated first half, and the barycentric's
+                        // register on its own: the pair's `j` from `src[1]`.
                         let read = |k: usize| match v.src.get(k) {
                             Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
                             _ => None,
                         };
+                        let j = match v.src.get(1) {
+                            Some(&Operand::Vector { reg, .. }) => (read(1), Some(reg)),
+                            _ => (None, None),
+                        };
                         let interp = halves
-                            .pair(&v.src[0], read(2), read(1), &barycentric)
+                            .pair(&v.src[0], read(2), j, &barycentric)
                             .map_err(|what| unsupported(at, what))?;
                         io.interps.push((site, interp.with(attribute)));
                     }
@@ -476,8 +494,8 @@ impl Halves<'_> {
         &self,
         attr: &Operand,
         acc: Option<Value>,
-        j: Option<Value>,
-        barycentric: &impl Fn(Option<Value>) -> Option<(Barycentric, u8)>,
+        j: (Option<Value>, Option<u8>),
+        barycentric: &impl Fn(Option<Value>, Option<u8>) -> Option<(Barycentric, u8)>,
     ) -> Result<Pair, &'static str> {
         let mut first = Vec::new();
         self.sites(
@@ -485,19 +503,23 @@ impl Halves<'_> {
             &mut Vec::new(),
             &mut first,
         )?;
-        let Some((kind, 1)) = barycentric(j) else {
+        let Some((kind, 1)) = barycentric(j.0, j.1) else {
             return Err("an interpolation with computed barycentrics");
         };
         for &(b, i) in &first {
             let inst = &self.p.blocks[b].insts[i];
-            let (a, i) = match &inst.fields {
+            let (a, i, ireg) = match &inst.fields {
                 Fields::Vintrp {
                     src: Operand::Vector { reg, .. },
                     attr,
                     ..
-                } if inst.name() == "v_interp_p1_f32" => (*attr, inst.read(Reg::V(*reg))),
+                } if inst.name() == "v_interp_p1_f32" => {
+                    (*attr, inst.read(Reg::V(*reg)), Some(*reg))
+                }
                 Fields::Valu(v) if inst.name() == "v_interp_p1ll_f16" => match v.src.get(1) {
-                    Some(&Operand::Vector { reg, .. }) => (v.src[0], inst.read(Reg::V(reg))),
+                    Some(&Operand::Vector { reg, .. }) => {
+                        (v.src[0], inst.read(Reg::V(reg)), Some(reg))
+                    }
                     _ => return Err("an interpolation without its first half"),
                 },
                 _ => return Err("an interpolation without its first half"),
@@ -505,7 +527,7 @@ impl Halves<'_> {
             if a != *attr {
                 return Err("interpolation halves of different attributes");
             }
-            if barycentric(i) != Some((kind, 0)) {
+            if barycentric(i, ireg) != Some((kind, 0)) {
                 return Err("an interpolation with computed barycentrics");
             }
         }
@@ -675,6 +697,35 @@ mod tests {
         assert_eq!(io.exports[0].target, Target::Primitive);
         // The group input is uniform only as the first lane reads it.
         assert!(mesh(&[0x7E02_0305, S_ENDPGM]).is_err()); // v_mov_b32 v1, v5
+    }
+
+    #[test]
+    fn an_interpolation_whose_barycentric_register_was_overwritten_for_other_lanes() {
+        // TrailmapDeformData's pixel shader (PS_TrailmapDeformData_61e19be5,
+        // #1dde373c off 0x2d4): the lanes a branch takes clear v0/v1 as
+        // scratch (`v_mov_b32 v0, 0` at 0x29c), while the lanes it skips
+        // interpolate with them -- so v0/v1 at 0x2d4 hold no passthrough
+        // value, and the barycentric has to come from the register's place
+        // in `SPI_PS_INPUT_ADDR` rather than from its live value.
+        let p = program(&[
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0300, // v_mov_b32 v1, v0
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            S_ENDPGM,
+        ]);
+        // Bit 1: the perspective-center i/j pair, in v0 and v1.
+        let io = raise(&p, &pixel(vec![TEXCOORD], 1 << 1)).unwrap();
+        assert!(matches!(
+            &io.interps[..],
+            [(
+                (0, 3),
+                Interp::Interpolated {
+                    barycentric: Barycentric::PerspectiveCenter,
+                    ..
+                }
+            )]
+        ));
     }
 
     #[test]
