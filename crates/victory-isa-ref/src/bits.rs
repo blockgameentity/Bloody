@@ -1,0 +1,92 @@
+//! The bit-level primitives the instructions are defined in terms of.
+//!
+//! All of these follow the manual's definition: a shift count of 32 or more
+//! produces zero (`lshr`/`shl`) or a full sign fill (`ashr`), never a masked
+//! count. This is the one place a host `<<` would silently differ: Rust's
+//! `<<` panics or masks in debug/release, the GPU defines it.
+
+/// `a << b`, zero when `b >= 32`.
+pub(crate) fn shl32(a: u32, b: u32) -> u32 {
+    if b >= 32 { 0 } else { a << b }
+}
+
+/// `a >> b` with the top filled by zeros, zero when `b >= 32`.
+pub(crate) fn lshr32(a: u32, b: u32) -> u32 {
+    if b >= 32 { 0 } else { a >> b }
+}
+
+/// `a >> b` with the top filled by the sign bit; `b >= 32` gives all ones for a
+/// negative `a` and zero otherwise.
+pub(crate) fn ashr32(a: i32, b: u32) -> i32 {
+    if b >= 32 {
+        if a < 0 { -1 } else { 0 }
+    } else {
+        a >> b
+    }
+}
+
+/// Six bits of a 32-bit offset: counts are taken modulo 64 here, and callers
+/// use the full value where the manual says out-of-range is out-of-range.
+pub(crate) fn reverse_bits32(a: u32) -> u32 {
+    a.reverse_bits()
+}
+
+/// The manual's `v_perm_b32` selector: byte `n` of the result is byte
+/// `sel[8n+2 : 8n]` of `{b, a}`, or `0xff`/`0x00` when bit 3 of the selector
+/// is set and bit 2 says which.
+pub(crate) fn perm_b32(a: u32, b: u32, sel: u32) -> u32 {
+    let bytes = [a.to_le_bytes(), b.to_le_bytes()].concat();
+    let mut out = [0u8; 4];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let s = ((sel >> (8 * n)) & 0xff) as usize;
+        *slot = if s & 0x8 != 0 {
+            if s & 0x4 != 0 { 0xff } else { 0x00 }
+        } else {
+            bytes[s & 0x7]
+        };
+    }
+    u32::from_le_bytes(out)
+}
+
+/// `sign_extend(value[m-1:0], dest_bits)`: `v_bfe_i32` and `s_bfe_i32` sign the
+/// extracted field into bits 31..m.
+pub(crate) fn sign_extend(value: u32, bits: u32) -> u32 {
+    if bits >= 32 {
+        return value;
+    }
+    let shift = 32 - bits;
+    (((value << shift) as i32) >> shift) as u32
+}
+
+/// `v_alignbit_b32`: the 64-bit pair `{b, a}` shifted right by `shift`, taking
+/// the low 32 bits. A shift of 32 is exactly `a`.
+pub(crate) fn alignbit_b32(a: u32, b: u32, shift: u32) -> u32 {
+    let pair = ((b as u64) << 32) | a as u64;
+    (pair >> (shift & 63)) as u32
+}
+
+/// `v_alignbyte_b32`: byte 3 of the result is byte `shift` of the pair and the
+/// other three come from the next bytes, which is `alignbit` with `shift * 8`.
+pub(crate) fn alignbyte_b32(a: u32, b: u32, shift: u32) -> u32 {
+    alignbit_b32(a, b, (shift & 3) * 8)
+}
+
+/// `v_bfm_b32`: `((1 << size) - 1) << offset`, with `size >= 32` giving all
+/// ones shifted by `offset`'s bits set.
+pub(crate) fn bfm_b32(size: u32, offset: u32) -> u32 {
+    let mask = if size >= 32 { u32::MAX } else { (1u32 << size) - 1 };
+    mask << (offset & 31)
+}
+
+/// The 5-bit offset in `[4:0]` and 7-bit width in `[22:16]` of a `*_bfe` control
+/// word, with the width capped at the register's own width.
+pub(crate) fn bfe(control: u32) -> (u32, u32) {
+    let offset = control & 0x1f;
+    let size = (control >> 16) & 0x7f;
+    (offset, size.min(32))
+}
+
+/// The median of three unsigned values.
+pub(crate) fn med_u32(a: u32, b: u32, c: u32) -> u32 {
+    a.max(b).min(a.min(b).max(c))
+}
