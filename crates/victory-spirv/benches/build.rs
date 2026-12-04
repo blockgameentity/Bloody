@@ -48,6 +48,28 @@ fn a_thousand_constants(bencher: divan::Bencher) {
     });
 }
 
+/// A module with this many distinct constants, each looked up again below.
+///
+/// The lookup is the plain case: a *hit*, asking for a constant the module
+/// already holds, which is what the emitter above the builder does for every
+/// literal it repeats. A cache scanned linearly per constant would be
+/// quadratic in this number; a map answers each lookup on its own.
+const CONSTANTS: u32 = 1024;
+
+#[divan::bench]
+fn many_constants_looked_up(bencher: divan::Bencher) {
+    let mut b = Builder::new();
+    for index in 0..CONSTANTS {
+        divan::black_box(b.constant_u32(index));
+    }
+    let mut builder = b;
+    bencher.bench_local(|| {
+        for index in 0..CONSTANTS {
+            divan::black_box(builder.constant_u32(index));
+        }
+    });
+}
+
 /// How many iterations of the body below one module holds.
 const BODY: usize = 256;
 

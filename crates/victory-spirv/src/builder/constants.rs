@@ -3,7 +3,7 @@
 use crate::module::Id;
 use crate::ops::Op;
 
-use super::{Builder, ConstantKey};
+use super::{hash_of, Builder, ConstantKey};
 
 impl Builder {
     /// The unsigned 32-bit constant `value`.
@@ -90,12 +90,13 @@ impl Builder {
     /// `(type, words)`, so asking twice emits one constant.
     fn constant_typed(&mut self, ty: Id, words: &[u32]) -> Id {
         let key = ConstantKey::new(ty, words);
-        if let Some(existing) = self.constant_cache.get(&key) {
-            return *existing;
+        let hash = hash_of(&key);
+        if let Some(existing) = self.constant_cache.get(&key, hash) {
+            return existing;
         }
         let id = self.module.id();
         self.module.op(Op::Constant, Some(ty), Some(id), words);
-        self.constant_cache.insert(key, id);
+        self.constant_cache.insert(key, hash, id);
         id
     }
 }

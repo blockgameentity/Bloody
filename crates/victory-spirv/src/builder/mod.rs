@@ -94,19 +94,128 @@ pub struct Builder {
     declared: Declared,
     /// Every `OpConstant` emitted, by `(type, literal words)`.
     ///
-    /// A map rather than a `Vec` scanned per constant: the cache is asked once
-    /// per literal in a module, so a linear scan is quadratic in the number of
-    /// constants. `FxHashMap` is the measured choice for integer keys.
-    pub(super) constant_cache: rustc_hash::FxHashMap<ConstantKey, Id>,
+    /// Keyed by the constant's own value, never by its `Id` (which differs per
+    /// insertion); an open-addressed table, so a lookup touches one cache line
+    /// instead of walking a bucket pointer.
+    pub(super) constant_cache: ConstantCache,
+}
+
+/// A table this many quarters full grows before the next insert.
+const LOAD_QUARTERS: usize = 3;
+
+/// `(type, literal words)` to the id that declares it.
+///
+/// Linear probing over a `Vec<Option<Slot>>`: the key is at most three words
+/// after the type, so the whole probe is a handful of loads, and a scalar
+/// constant's key never allocates. Two constants share a slot only when their
+/// `FxHasher` output collides; they then sit next to each other and are told
+/// apart by comparing keys, so the answer stays exact.
+///
+/// The cache is asked once per literal in a module, so this must not be a scan:
+/// a `Vec` searched per constant is quadratic in the module's constant count.
+#[derive(Default)]
+pub(super) struct ConstantCache {
+    /// Slot `hash & mask` first, then the next slots, wrapping.
+    slots: Vec<Option<Slot>>,
+    /// How many slots hold a constant (a count, never a scan).
+    len: usize,
+    /// Cached from `slots.len()`, which is zero until the first insert.
+    mask: usize,
+}
+
+/// One slot: the key's precomputed hash and the value it maps to.
+#[derive(Clone)]
+struct Slot {
+    key: ConstantKey,
+    /// The same hash the slot was placed with, so a probe never re-hashes.
+    tag: u32,
+    value: Id,
+}
+
+impl ConstantCache {
+    /// The id `key` already declares, if a lookup has settled one.
+    pub(super) fn get(&self, key: &ConstantKey, hash: u32) -> Option<Id> {
+        let mut index = hash as usize & self.mask;
+        for _ in 0..self.slots.len() {
+            match &self.slots[index] {
+                None => return None,
+                Some(slot) => {
+                    if slot.tag == hash && slot.key == *key {
+                        return Some(slot.value);
+                    }
+                }
+            }
+            index = (index + 1) & self.mask;
+        }
+        None
+    }
+
+    /// Records that `key` (hashed to `hash`) declares `id`.
+    pub(super) fn insert(&mut self, key: ConstantKey, hash: u32, id: Id) {
+        // Keep a quarter of the table empty, so every probe ends at a slot.
+        if (self.len + 1) * 4 > self.slots.len() * LOAD_QUARTERS {
+            self.grow();
+        }
+        let mut index = hash as usize & self.mask;
+        loop {
+            let slot = &mut self.slots[index];
+            if slot.is_none() {
+                *slot = Some(Slot {
+                    key,
+                    tag: hash,
+                    value: id,
+                });
+                self.len += 1;
+                return;
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+
+    /// Doubles the table and re-places every constant it holds.
+    fn grow(&mut self) {
+        let capacity = (self.slots.len() * 2).max(16);
+        let mask = capacity - 1;
+        let mut slots: Vec<Option<Slot>> =
+            std::iter::repeat_with(|| None).take(capacity).collect();
+        for slot in std::mem::take(&mut self.slots).into_iter().flatten() {
+            let mut index = slot.tag as usize & mask;
+            while slots[index].is_some() {
+                index = (index + 1) & mask;
+            }
+            slots[index] = Some(slot);
+        }
+        self.slots = slots;
+        self.mask = mask;
+    }
+}
+
+/// The hash a key is looked up by: the type and the literal words, in order.
+pub(super) fn hash_of(key: &ConstantKey) -> u32 {
+    use std::hash::{Hasher, BuildHasher};
+    let mut hasher = rustc_hash::FxBuildHasher.build_hasher();
+    hasher.write(&key.words[0].to_le_bytes());
+    hasher.write(&key.words[1].to_le_bytes());
+    hasher.write(&key.words[2].to_le_bytes());
+    match &key.extra {
+        Some(extra) => {
+            for word in extra.iter() {
+                hasher.write(&word.to_le_bytes());
+            }
+        }
+        None => hasher.write_u8(0xFF),
+    }
+    hasher.finish() as u32
 }
 
 /// A constant's identity: its type and its literal words.
 ///
 /// Inline, not a `Vec<u32>`: every scalar constant is one word after its type,
 /// and a `Vec` key makes each lookup allocate and each entry allocate again.
-/// A 64-bit literal needs two words, and forty-eight covers every shape an
-/// `OpConstant` has (`OpConstantComposite` is not cached). Anything longer
-/// than the inline words spills, so the key stays exact rather than truncated.
+/// A 64-bit literal needs two words, and the third word records how many, so a
+/// one-word key and a two-word key that share a prefix are not equal. Anything
+/// longer than the inline words spills, so the key stays exact rather than
+/// truncated. (`OpConstantComposite` is not cached.)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ConstantKey {
     words: [u32; 3],
