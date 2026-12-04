@@ -674,7 +674,7 @@ impl<'a> Tracer<'a> {
             // and that is refused rather than guessed at.
             if crate::emit::register_address() && extra.dynamic.is_none() {
                 let register = self.register_base(s.dynamic, hi);
-                if let Some(register) = register.filter(|_| per_lane) {
+                if let Some(register) = register {
                     return Ok(Address {
                         param: REGISTER,
                         offset: s.offset.wrapping_add(extra.offset),
@@ -779,10 +779,19 @@ impl<'a> Tracer<'a> {
         if self.why_no_base(Some(lo)) != "an address not from a root parameter" {
             return None;
         }
-        // Per lane, in a VGPR: an address in an SGPR is uniform and keeps its
-        // own refusal, because nothing here says which lane it is.
+        // In a register: a VGPR pair is the lane's own address (a `global_*`
+        // access with no SGPR base), and an SGPR pair is a uniform one every
+        // lane shares, which is the same unified address with a base the whole
+        // wave reads. Both are carried; the emitter reads whichever register
+        // the value lives in. What stays refused is anything `why_no_base`
+        // named for another reason (a phi, a load, the program counter, an
+        // input SGPR), because those say nothing about what the address is.
         let def = self.def(lo)?;
-        if !def.writes.iter().any(|w| w.1 == lo && matches!(w.0, Reg::V(_))) {
+        if !def
+            .writes
+            .iter()
+            .any(|w| w.1 == lo && matches!(w.0, Reg::V(_) | Reg::S(_)))
+        {
             return None;
         }
         let (hi, high) = match hi {
