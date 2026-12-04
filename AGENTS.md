@@ -59,7 +59,7 @@ rebooted, and the user had to roll NixOS back. Rules:
   clears it. Exit 97/98/99 = stop GPU work and report.
 - **Gate tests are opt-in** (`VICTORY_GATES=G1,G2`); G3 (dma-buf alias of ReBAR)
   is `#[ignore]`d: it faulted the card. **Host image copy runs BAR1 out after
-  ~26k textures** (every game load past ~40 s); the guard stops the run at the
+  ~26k textures** (every game load past ~40 s, and one at ~23 s: `rd-on1`, 2026-12-04 03:46 -- no game loads until BAR1 growth is fixed); the guard stops the run at the
   first `can't alloc VA space` line. It stays on because `VICTORY_HOST_IMAGE_COPY=0`
   blanks the picture (mapped textures are only refreshed through host copy,
   `target/loop/readme`, 0 non-bg px); fewer BAR1 mappings is PLAN P4/P5.
