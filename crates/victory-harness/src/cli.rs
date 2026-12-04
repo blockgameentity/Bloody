@@ -102,6 +102,9 @@ pub struct Options {
     /// (`VICTORY_SPEED`): 2 reaches a title's later states in half the
     /// wall-clock time. `None` is 1, the title's real speed.
     pub speed: Option<f64>,
+    /// `--frame-step <ms>`: the title clock moves this much per present
+    /// (`VICTORY_FRAME_STEP`, PLAN §24 R1). `None`: real time.
+    pub frame_step: Option<f64>,
     /// `--window`: the child is not told `VICTORY_HEADLESS`, so it opens a
     /// window and a swapchain, and the report gains the present statistics.
     /// One window at a time: refused with `--parallel` above 1.
@@ -233,6 +236,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         // behaviour, `--skip-movie 1` for the intros only.
         skip_movie: Some("all".to_owned()),
         speed: None,
+        frame_step: None,
         window: false,
     };
     let mut argv = argv.peekable();
@@ -347,6 +351,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 }
                 options.speed = Some(speed);
             }
+            "--frame-step" => {
+                let text = value("--frame-step")?;
+                let ms = victory_core::frame_clock::parse_step(Some(&text))
+                    .with_context(|| format!("--frame-step wants milliseconds per present (>= 0.01), not `{text}`"))?;
+                options.frame_step = Some(ms);
+            }
             "--build" => options.build = true,
             "--heap" => options.heap = true,
             "--help" | "-h" => {
@@ -356,7 +366,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
-                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--window] \
+                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );

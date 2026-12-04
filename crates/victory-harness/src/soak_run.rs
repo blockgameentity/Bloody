@@ -154,6 +154,7 @@ pub fn soak_with_env(
         }))
         .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
+        .envs(options.frame_step.map(|ms| ("VICTORY_FRAME_STEP", ms.to_string())))
         .envs(
             options
                 .draw_limit

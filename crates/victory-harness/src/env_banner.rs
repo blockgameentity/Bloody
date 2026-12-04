@@ -58,6 +58,9 @@ pub fn collect_from(
     if let Some(speed) = options.speed_setting() {
         out.push(format!("--speed={speed}"));
     }
+    if let Some(ms) = options.frame_step {
+        out.push(format!("--frame-step={ms}"));
+    }
     if options.skip_movie.as_deref() != Some("all") {
         let val = options.skip_movie.as_deref().unwrap_or("none");
         out.push(format!("--skip-movie={val}"));

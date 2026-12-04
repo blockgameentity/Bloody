@@ -232,6 +232,11 @@ fn speed() -> f64 {
     })
 }
 fn monotonic() -> std::time::Duration {
+    // `VICTORY_FRAME_STEP`: the clock moves one step per present (PLAN §24 R1)
+    // and `VICTORY_SPEED` does not apply.
+    if let Some(ns) = victory_core::frame_clock::now() {
+        return std::time::Duration::from_nanos(ns);
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     let real = start.elapsed();

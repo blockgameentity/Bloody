@@ -10,6 +10,8 @@
 //!   copies of the runner truncating each other.
 
 pub mod config;
+/// The title clock locked to presents (`VICTORY_FRAME_STEP`).
+pub mod frame_clock;
 pub mod hash;
 pub mod logging;
 pub mod profile;
