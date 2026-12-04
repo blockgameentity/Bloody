@@ -64,10 +64,22 @@ impl Operands {
     }
 
     /// Appends one operand.
+    ///
+    /// The first [`Operands::INLINE`] words live in the array and the rest in
+    /// `spilled`, so the spill starts by copying the array across: [`Deref`]
+    /// hands out one contiguous slice, and a spill that only appended to
+    /// `spilled` silently dropped the operands before it (an `OpSwitch`'s
+    /// selector and default, which `spirv-val` then reported as "selector id
+    /// 3 is a type, not a value").
+    ///
+    /// [`Deref`]: std::ops::Deref
     pub fn push(&mut self, word: u32) {
         if self.len < Operands::INLINE {
             self.inline[self.len] = word;
         } else {
+            if self.spilled.is_empty() {
+                self.spilled.extend_from_slice(&self.inline);
+            }
             self.spilled.push(word);
         }
         self.len += 1;
