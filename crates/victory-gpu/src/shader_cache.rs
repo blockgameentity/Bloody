@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 33] = [
+const KEYED: [&str; 35] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -98,6 +98,12 @@ const KEYED: [&str; 33] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    // The two that turn on the console's ray-tracing path: a module built with
+    // the node test in it and one built with the instruction refused are
+    // different translations of the same container (`victory-spirv-emit`'s
+    // `bvh_node`, `victory-shader`'s `register_address`).
+    "VICTORY_BVH_NODE_TEST",
+    "VICTORY_REGISTER_ADDRESS",
 ];
 
 /// What identifies a translation beside its container: the translator
