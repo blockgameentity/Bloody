@@ -112,7 +112,11 @@ Only static `victory inspect|config|census|descriptions` are fine without it.
   `clippy`, `bench`, and `cargo xtask …` (alias for `cargo run -p xtask --`).
 - `-p victory-vulkan` / `-p victory-gpu` tests skip cleanly without a driver.
 - `cargo xtask shaders --strict` is the shader gate: fails on any refused
-  container *and* on finding none. It finds containers like `victory
+  container *and* on finding none. **Today it counts 580 refusals of 26,503
+  containers in the title's `shaders.rpf`** (21,513 before the `Operands` spill
+  bug in `victory-spirv` was found: an instruction with more than eight operands
+  emitted only its tail, so `OpSwitch` was refused by `spirv-val`). What is left
+  is all `GFX10 code` -- `VoxelizeGeneric` 195, `TrailmapDeformData` 95. It finds containers like `victory
   precompile` (`victory_shaders::sources`: SGD5 records unpacked, others by
   magic; every shader here is packed in `shaders.rpf`). `victory precompile`
   translates each container as a run would and lists failures by reason.
