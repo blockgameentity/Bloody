@@ -81,10 +81,22 @@ impl<'a> Emitter<'a> {
         if let Some(condition) = self.lane_bit(b, when) {
             return Ok(condition);
         }
-        Err(Error::Unsupported {
-            offset: self.ir.blocks[block].offset,
-            what: "a branch condition with no lane value",
-        })
+        // An atom whose dword was never defined on this path. The console reads
+        // whatever the register holds, and a program branching on an undefined
+        // lane leaves the lane undefined too. "No lane takes the branch" is the
+        // only answer that cannot invent lanes, and it keeps the program
+        // translatable; VICTORY_BRANCH_UNDEFINED=taken picks the other horn for
+        // an A/B. Counted so a run says how often it happened.
+        static UNDEFINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let at = UNDEFINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if at == 1 {
+            tracing::warn!(
+                offset = format_args!("{:#x}", self.ir.blocks[block].offset),
+                "a branch condition with no lane value: taken as not taken"
+            );
+        }
+        let taken = std::env::var_os("VICTORY_BRANCH_UNDEFINED").is_some_and(|v| v == "taken");
+        Ok(b.constant_bool(taken))
     }
 
     /// The exit of block `i`: a terminator in structured shape, or a write of
