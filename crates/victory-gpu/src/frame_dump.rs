@@ -9,8 +9,13 @@
 //!
 //! Completely inert (one `OnceLock` check) when `VICTORY_FRAME_DUMP` is unset.
 
+mod convert;
 mod order;
+mod passes;
+mod plan;
 mod quads;
+
+pub(crate) use plan::{PassInput, Stats, plan as plan_pass_dump};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -60,14 +65,20 @@ static LABELS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
 
 /// Notes the shaders of a built pipeline under its handle.
 pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
-    LABELS.get_or_init(|| Mutex::new(HashMap::new())).lock().insert(pipeline_raw, label);
+    LABELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .insert(pipeline_raw, label);
 }
 
 /// Appends the shaders of the pipeline with this handle to `out`, or the
 /// handle itself when it was not built here.
 pub(crate) fn write_label(out: &mut String, pipeline_raw: u64) {
     use std::fmt::Write;
-    match LABELS.get().and_then(|labels| labels.lock().get(&pipeline_raw).map(|l| out.push_str(l))) {
+    match LABELS
+        .get()
+        .and_then(|labels| labels.lock().get(&pipeline_raw).map(|l| out.push_str(l)))
+    {
         Some(()) => {}
         None => {
             let _ = write!(out, "{pipeline_raw:#x}");
@@ -133,8 +144,10 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_strid
     {
         return;
     }
-    st.queued_draw_inputs.push((key, Some(crate::list::views::live_draw_bind())));
-    st.queued_roots.push(format!(" list_stride={list_stride:?}{}", roots_summary()));
+    st.queued_draw_inputs
+        .push((key, Some(crate::list::views::live_draw_bind())));
+    st.queued_roots
+        .push(format!(" list_stride={list_stride:?}{}", roots_summary()));
 }
 
 /// The root arguments in force at record time: per root its first descriptor's
@@ -197,8 +210,12 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
     // draw whose glyphs are missing shows which part of the buffer it reads.
     let span = if ib >= 0x10000 && count > 0 {
         // SAFETY: the title's bound index buffer holds `first + count` indices.
-        let indices = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize) };
-        let (lo, hi) = indices.iter().fold((u16::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
+        let indices = unsafe {
+            std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize)
+        };
+        let (lo, hi) = indices
+            .iter()
+            .fold((u16::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
         format!(" verts={lo}..={hi}")
     } else {
         String::new()
@@ -215,16 +232,24 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
         // (x y z color u v), to `rects-<count>.txt` beside the dump.
         let mut text = String::new();
         // SAFETY: the title's bound index buffer holds `first + count` indices.
-        let all = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize) };
+        let all = unsafe {
+            std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, count as usize)
+        };
         for tri in all.chunks(3) {
             for &i in tri {
                 let at = vb + (i64::from(base) + i64::from(i)).max(0) as u64 * 24;
                 // SAFETY: a probe read of the bound vertex buffer.
-                let w: [u32; 6] = std::array::from_fn(|k| unsafe { ((at + k as u64 * 4) as *const u32).read_unaligned() });
+                let w: [u32; 6] = std::array::from_fn(|k| unsafe {
+                    ((at + k as u64 * 4) as *const u32).read_unaligned()
+                });
                 text.push_str(&format!(
                     "{i}:({:.1},{:.1},{:.1}) {:08x} uv({:.4},{:.4})  ",
-                    f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), w[3],
-                    f32::from_bits(w[4]), f32::from_bits(w[5])
+                    f32::from_bits(w[0]),
+                    f32::from_bits(w[1]),
+                    f32::from_bits(w[2]),
+                    w[3],
+                    f32::from_bits(w[4]),
+                    f32::from_bits(w[5])
                 ));
             }
             text.push('\n');
@@ -235,13 +260,18 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
     }
     if ib >= 0x10000 && vb >= 0x10000 && count >= 6 && stride >= 8 {
         // SAFETY: the title's bound index and vertex buffers; a probe read.
-        let idx = unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, 9) };
+        let idx =
+            unsafe { std::slice::from_raw_parts((ib + u64::from(first) * 2) as *const u16, 9) };
         summary.push_str(&format!(" idx={idx:?} verts:"));
         for &i in &idx[..6] {
             let at = vb + (i64::from(base) + i64::from(i)).max(0) as u64 * u64::from(stride);
             let w: Vec<String> = (0..(stride / 4).min(6) as u64)
                 // SAFETY: as above.
-                .map(|k| format!("{:08x}", unsafe { ((at + k * 4) as *const u32).read_unaligned() }))
+                .map(|k| {
+                    format!("{:08x}", unsafe {
+                        ((at + k * 4) as *const u32).read_unaligned()
+                    })
+                })
                 .collect();
             summary.push_str(&format!(" [{}]", w.join(" ")));
         }
@@ -251,7 +281,11 @@ fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Option<(u64, u64
         let mut cb = [0.0f32; 16];
         // SAFETY: `cb_host` is the title's bound constant buffer memory.
         unsafe {
-            std::ptr::copy_nonoverlapping((cb_host + batch * 64) as *const f32, cb.as_mut_ptr(), 16);
+            std::ptr::copy_nonoverlapping(
+                (cb_host + batch * 64) as *const f32,
+                cb.as_mut_ptr(),
+                16,
+            );
         }
         summary.push_str(&format!(
             " cb[b={batch} add=({:.2},{:.2},{:.2},{:.2}) mul=({:.2},{:.2},{:.2},{:.2}) tx={:.3} ty={:.3}]",
