@@ -23,6 +23,9 @@ impl Device {
         if !self.extensions.extras.device_fault {
             return None;
         }
+        if self.extensions.extras.device_fault_khr {
+            return self.fault_report_khr();
+        }
         let loader = ash::ext::device_fault::Device::load(self.instance(), self.device());
         let get = loader.fp().get_device_fault_info_ext;
         let mut counts = vk::DeviceFaultCountsEXT::default();
@@ -209,5 +212,10 @@ mod tests {
             eprintln!("{line}");
         }
         assert!(!report.is_empty());
+        // Both forms name the garbage store's address (measured on NVIDIA 620.73).
+        assert!(
+            report.iter().any(|l| l.contains("0xdead0000") && l.contains("WRITE_INVALID")),
+            "the write to 0xdead0000 is not named: {report:?}"
+        );
     }
 }

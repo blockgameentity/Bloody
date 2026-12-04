@@ -26,8 +26,12 @@ pub struct Extras {
     /// `VK_EXT_pageable_device_local_memory`: `vkSetDeviceMemoryPriorityEXT`
     /// and demotion under pressure.
     pub pageable_device_local_memory: bool,
-    /// `VK_EXT_device_fault`: `vkGetDeviceFaultInfoEXT` after a device loss.
+    /// `VK_EXT_device_fault` or `VK_KHR_device_fault`: the driver's account
+    /// of a device loss (`device_fault_khr` says which form).
     pub device_fault: bool,
+    /// `VK_KHR_device_fault`, preferred over the EXT form when listed
+    /// (`vkGetDeviceFaultReportsKHR`: a group id and flags per report).
+    pub device_fault_khr: bool,
     /// `VK_EXT_device_address_binding_report` (only with
     /// `VICTORY_ADDRESS_BINDING_REPORT=1`: it is a debug-messenger source).
     pub address_binding_report: bool,
@@ -51,13 +55,14 @@ impl Extras {
     pub fn describe(&self) -> String {
         let f = |on: bool| if on { "yes" } else { "NO" };
         format!(
-            "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={} \
+            "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={}{} \
              address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
              present_wait2={} fifo_latest_ready={}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
             f(self.device_fault),
+            if self.device_fault_khr { "(khr)" } else { "(ext)" },
             f(self.address_binding_report),
             f(self.swapchain_maintenance1),
             f(self.robust_image_access2),
@@ -144,6 +149,7 @@ pub(super) fn query(
     let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
     let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+    let mut fault_khr = vk::PhysicalDeviceFaultFeaturesKHR::default();
     let mut binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
     let mut maint = vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR::default();
     let mut id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
@@ -166,7 +172,11 @@ pub(super) fn query(
         has(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME) && has(vk::EXT_MEMORY_PRIORITY_NAME),
         pageable
     );
-    link!(has(vk::EXT_DEVICE_FAULT_NAME), fault);
+    // `VICTORY_FAULT_FORM=ext` keeps the older form, to compare what each says.
+    let khr = has(vk::KHR_DEVICE_FAULT_NAME)
+        && !std::env::var_os("VICTORY_FAULT_FORM").is_some_and(|v| v == "ext");
+    link!(khr, fault_khr);
+    link!(has(vk::EXT_DEVICE_FAULT_NAME) && !khr, fault);
     link!(has(vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME) && debug_utils, binding);
     link!(maint_ok, maint);
     // The present ids and waits are the surface's own capability too (asked per
@@ -189,7 +199,8 @@ pub(super) fn query(
         memory_priority: on(priority.memory_priority),
         pageable_device_local_memory: on(pageable.pageable_device_local_memory)
             && on(priority.memory_priority),
-        device_fault: on(fault.device_fault),
+        device_fault: on(fault.device_fault) || on(fault_khr.device_fault),
+        device_fault_khr: on(fault_khr.device_fault),
         address_binding_report: binding_report_asked()
             && debug_utils
             && on(binding.report_address_binding),
@@ -215,7 +226,8 @@ impl Extras {
         add(self.memory_budget, vk::EXT_MEMORY_BUDGET_NAME);
         add(self.memory_priority || self.pageable_device_local_memory, vk::EXT_MEMORY_PRIORITY_NAME);
         add(self.pageable_device_local_memory, vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME);
-        add(self.device_fault, vk::EXT_DEVICE_FAULT_NAME);
+        add(self.device_fault && !self.device_fault_khr, vk::EXT_DEVICE_FAULT_NAME);
+        add(self.device_fault_khr, vk::KHR_DEVICE_FAULT_NAME);
         add(self.address_binding_report, vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME);
         add(self.swapchain_maintenance1, vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
         add(self.present_id2 || self.present_wait2, PRESENT_ID2_NAME);
@@ -232,6 +244,7 @@ pub(super) struct Chain {
     priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>,
     pageable: vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
+    fault_khr: vk::PhysicalDeviceFaultFeaturesKHR<'static>,
     binding: vk::PhysicalDeviceAddressBindingReportFeaturesEXT<'static>,
     maint: vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR<'static>,
     id2: vk::PhysicalDevicePresentId2FeaturesKHR<'static>,
@@ -253,12 +266,14 @@ impl Chain {
         self.priority.memory_priority = vk::Bool32::from(o.memory_priority);
         self.pageable.pageable_device_local_memory =
             vk::Bool32::from(o.pageable_device_local_memory);
-        self.fault.device_fault = vk::Bool32::from(o.device_fault);
+        self.fault.device_fault = vk::Bool32::from(o.device_fault && !o.device_fault_khr);
+        self.fault_khr.device_fault = vk::Bool32::from(o.device_fault_khr);
         self.binding.report_address_binding = vk::Bool32::from(o.address_binding_report);
         self.maint.swapchain_maintenance1 = vk::Bool32::from(o.swapchain_maintenance1);
         link!(o.memory_priority, priority);
         link!(o.pageable_device_local_memory, pageable);
-        link!(o.device_fault, fault);
+        link!(o.device_fault && !o.device_fault_khr, fault);
+        link!(o.device_fault_khr, fault_khr);
         link!(o.address_binding_report, binding);
         self.id2.present_id2 = vk::Bool32::from(o.present_id2 || o.present_wait2);
         self.wait2.present_wait2 = vk::Bool32::from(o.present_wait2);

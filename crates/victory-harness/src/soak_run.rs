@@ -435,7 +435,7 @@ pub fn soak_with_env(
     let gpu = GpuSummary::from_output(&tail);
     // A lost device and a blank picture are the two facts a run's frames and
     // exit code cannot state, and both are read from what the run left behind.
-    let lost = crate::picture::losses(tail.iter());
+    let mut lost = crate::picture::losses(tail.iter());
     let capture = (
         options.screenshot.clone(),
         tail.iter().filter(|l| l.contains("a screenshot was written")).count(),
@@ -465,8 +465,15 @@ pub fn soak_with_env(
     let device_fault: Vec<String> = std::fs::read_to_string(&fault_path)
         .map(|t| t.lines().map(str::to_owned).collect())
         .unwrap_or_default();
+    // The driver's fault report is itself proof of a loss: a run that stopped
+    // submitting after it (the title's later lists are no-ops) leaves no
+    // "has been lost" line in the tail the counter reads.
+    if lost.count == 0 && !device_fault.is_empty() {
+        lost.count = 1;
+        lost.first = device_fault[0].chars().take(160).collect();
+    }
 
-    let frame_dump = frame_dump_path
+    let frame_dump =frame_dump_path
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|text| text.lines().map(str::to_owned).collect())
