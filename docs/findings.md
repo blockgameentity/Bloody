@@ -628,3 +628,16 @@ before it.
 That closes the cheap route to the 38. What is left is the binding work in
 item 1 above, which is a change to the descriptor binding model and wants a GPU
 run behind it.
+
+
+**Measured and spent: words 2 and 3 of a `Built` descriptor.** The `Built`
+form takes those two as `u32`, so a descriptor whose stride a program sets
+through a `v_mov_b32`/`s_mov_b32` of a constant looked unbuildable. A
+`two_constants` helper that follows one move chain was written and run:
+**no change, 305 refusals either way.** The 3 `neither loaded nor built` are
+not that -- their words are not constants behind a move at all. Reverted;
+`resource.rs` again byte-identical to the commit before.
+
+Two cheap hypotheses for two buckets, both wrong, both measured. That is the
+useful outcome even though no count moved: the 3 remaining in that bucket and
+the 38 above are not classification mistakes.
