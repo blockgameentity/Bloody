@@ -15,6 +15,9 @@
 mod g1_placed;
 mod g2_reserve;
 mod g3_dmabuf;
+mod g4_cost;
+mod g4_heap;
+mod g4_shader;
 mod host;
 
 use std::ffi::{CStr, c_void};
