@@ -271,7 +271,7 @@ impl Report {
                 "milestones    first draw {} · first capture {} · first VUID {} · {} presented",
                 self.first_of("frame", "drawn=", "drawn=0"),
                 self.first_of("a screenshot was written", "", ""),
-                self.first_of("Validation Error", "", ""),
+                self.first_validation_error(),
                 self.presented(),
             ));
             let (pipelines, refusals, timeouts) = (
@@ -671,6 +671,19 @@ impl Report {
         self.gates(options)
             .iter()
             .all(|line| line.contains("PASSED"))
+    }
+
+    /// The milestone's VUID answer, by the same rule as
+    /// [`validation_errors`]: a `VUID-` mention is a reference, not an error.
+    /// The known-gap warning ("every VUID-... is expected") used to make this
+    /// read `yes` on a run with no validation error at all.
+    fn first_validation_error(&self) -> String {
+        for line in &self.tail {
+            if strip_ansi(line).contains("Validation Error") {
+                return "yes".to_owned();
+            }
+        }
+        "never".to_owned()
     }
 
     /// The first line of the run that contains `needle`, not `without`, and not
@@ -1142,5 +1155,22 @@ mod tests {
             strip_ansi("the title called _exit \x1b[3mcode\x1b[0m=-1"),
             "the title called _exit code=-1"
         );
+    }
+
+    /// The milestone's VUID answer must not count the known-gap warning: only
+    /// a `Validation Error` line is a validation error, as `--fail-on-vuid`
+    /// already counts them.
+    #[test]
+    fn the_vuid_milestone_ignores_the_known_gap_warning() {
+        let mut report = Report::empty_for_tests();
+        report.tail.push_back(
+            "WARN victory_vulkan::device::create: every VUID-VkShaderModuleCreateInfo-pCode-08742 is expected"
+                .into(),
+        );
+        assert_eq!(report.first_validation_error(), "never");
+        assert_eq!(report.validation_errors(), 0);
+        report.tail.push_back("Validation Error: [ VUID-vkCmdDraw-None-08114 ]".into());
+        assert_eq!(report.first_validation_error(), "yes");
+        assert_eq!(report.validation_errors(), 1);
     }
 }
