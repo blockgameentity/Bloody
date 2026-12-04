@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use super::fp_state::{self, FpState};
 use super::image::LoadedImage;
 use super::teb::{self, Teb};
 use super::tls;
@@ -104,7 +105,7 @@ fn pin_preferred_cpus() {
 /// or the code given to `ExitThread`.
 pub fn run_guest(ready: impl FnOnce(), body: impl FnOnce() -> u32) -> u32 {
     pin_preferred_cpus();
-    windows_fpu();
+    console_fp_state();
     let teb = attach_block();
     ready();
     // SAFETY: the calling thread's own TEB, live until `detach` below.
@@ -118,21 +119,16 @@ pub fn run_guest(ready: impl FnOnce(), body: impl FnOnce() -> u32) -> u32 {
     code
 }
 
-/// The x64 Windows ABI starts a thread with the x87 control word `0x027F`
-/// (53-bit precision); Linux starts it with `0x037F`. MXCSR is `0x1F80`
-/// on both. Only on guest threads: host threads keep their own.
-fn windows_fpu() {
-    let (x87, mxcsr): (u16, u32) = (0x027F, 0x1F80);
-    // SAFETY: loads two control registers from locals.
-    unsafe {
-        std::arch::asm!(
-            "fldcw [{x87}]",
-            "ldmxcsr [{mxcsr}]",
-            x87 = in(reg) &x87,
-            mxcsr = in(reg) &mxcsr,
-            options(nostack, readonly),
-        )
-    };
+/// Gives a thread we start the console's floating-point state: round to
+/// nearest, 24-bit x87, flush-to-zero and denormals-are-zero
+/// ([`FpState::CONSOLE`]), then reports what the registers hold under
+/// `VICTORY_FP_STATE=1` so a mismatch is visible. Not the x64 Windows ABI's
+/// `0x027F`/`0x1F80` ([`FpState::ABI`]) and not Linux's `0x037F`: the title
+/// computes against what the console's runtime gave it. Only on guest
+/// threads: host threads keep their own.
+fn console_fp_state() {
+    fp_state::apply(FpState::CONSOLE);
+    fp_state::probe();
 }
 
 /// Gives a host thread that is about to call title code a TEB and static
@@ -144,6 +140,9 @@ pub fn attach_current() {
     }
     attach_block();
     DETACH_AT_EXIT.with(|d| d.0.set(true));
+    // A thread that exists only to run the title's callbacks gets the
+    // console's state too; the probe reports any that does not.
+    console_fp_state();
     notify_all(DLL_THREAD_ATTACH);
 }
 
@@ -460,21 +459,20 @@ mod tests {
     }
 
     /// Writes (TEB, thread id, stack base and limit as distances from a
-    /// local, x87 control word) to `out`.
+    /// local, x87 control word, MXCSR) to `out`.
     unsafe extern "win64" fn read_teb(out: *mut c_void) -> u32 {
-        let mut x87: u16 = 0;
-        // SAFETY: stores the x87 control word into a local.
-        unsafe { std::arch::asm!("fnstcw [{}]", in(reg) &mut x87, options(nostack)) };
-        let local = &x87 as *const u16 as usize;
+        let fp = fp_state::current();
+        let local = &fp as *const FpState as usize;
         let seen = [
             gs(0x30),
             gs(0x48),
             gs(0x08).wrapping_sub(local),
             local.wrapping_sub(gs(0x10)),
-            x87 as usize,
+            fp.x87_control as usize,
+            fp.mxcsr as usize,
         ];
         // SAFETY: the caller's array.
-        unsafe { *(out as *mut [usize; 5]) = seen };
+        unsafe { *(out as *mut [usize; 6]) = seen };
         7
     }
 
@@ -483,8 +481,8 @@ mod tests {
     }
 
     #[test]
-    fn spawned_threads_have_a_teb_and_windows_fpu() {
-        let mut seen = [0usize; 5];
+    fn spawned_threads_have_a_teb_and_the_console_fpu() {
+        let mut seen = [0usize; 6];
         let (tx, rx) = std::sync::mpsc::channel();
         let out = &raw mut seen as usize;
         let spawned = spawn(
@@ -495,7 +493,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rx.recv().unwrap(), 7);
-        let [teb, tid, to_base, above_limit, x87] = seen;
+        let [teb, tid, to_base, above_limit, x87, mxcsr] = seen;
         assert_ne!(teb, 0);
         assert_eq!(tid, spawned.id as usize);
         // Both bounds within the 256 KiB asked for, on either side.
@@ -504,7 +502,10 @@ mod tests {
             above_limit > 0 && above_limit < 256 << 10,
             "{above_limit:#x}"
         );
-        assert_eq!(x87, 0x027F);
+        // The console's state, not the host's (`0x037F`/`0x1F80`) and not
+        // the x64 ABI's (`0x027F`/`0x1F80`).
+        assert_eq!(x87 as u16, FpState::CONSOLE.x87_control);
+        assert_eq!(mxcsr as u32, FpState::CONSOLE.mxcsr);
     }
 
     #[test]

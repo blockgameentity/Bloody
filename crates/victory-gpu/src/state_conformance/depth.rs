@@ -17,6 +17,16 @@
 //! title's `RSSetDepthBias` is recorded and has no effect on this host. The
 //! numbers on the way there are right; the last step is missing.
 //!
+//! `victory_vulkan::raster::bias` is that translation as a function with a
+//! table: a fixed-point target's unit, a float target's
+//! `2^(exponent(max z) - 23)`, the slope scale and the clamp unscaled, the
+//! exact representation `VK_EXT_depth_bias_control` enables and the assumed
+//! `2^-24` fallback where it is absent, and the reversed-Z compare ops — with
+//! `raster::shadow` for a comparison sampler's op and its opaque-white border.
+//! `VK_EXT_depth_bias_control` is now reported by `device::Extensions`; nothing
+//! calls `vkCmdSetDepthBias` or `vkSetDepthBiasModeEXT` yet, and wiring the
+//! translation into the command stream is the next step (PLAN §24 R6).
+//!
 //! Tests only: this module has no code of its own.
 
 use ash::vk;

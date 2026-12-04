@@ -94,6 +94,12 @@ pub struct Extensions {
     pub shader_object: bool,
     /// `VK_EXT_depth_clip_enable`.
     pub depth_clip_enable: bool,
+    /// `VK_EXT_depth_bias_control`: a bias stated as a depth value rather than
+    /// through the implementation's own scaling (`raster::bias`).
+    pub depth_bias_control: bool,
+    /// ... and its `depthBiasExact`, without which an implementation may still
+    /// approximate the number it was given.
+    pub depth_bias_exact: bool,
     /// Core 1.3 `pipelineCreationCacheControl`.
     pub pipeline_creation_cache_control: bool,
     /// EDS3 `dynamicPrimitiveTopologyUnrestricted`.
@@ -127,6 +133,8 @@ impl Extensions {
             o.gpl_independent_interpolation_decoration;
         self.shader_object = o.shader_object;
         self.depth_clip_enable = o.depth_clip_enable;
+        self.depth_bias_control = o.depth_bias_control;
+        self.depth_bias_exact = o.depth_bias_exact;
         self.pipeline_creation_cache_control = o.pipeline_creation_cache_control;
         self.dynamic_primitive_topology_unrestricted = o.dynamic_primitive_topology_unrestricted;
         self
@@ -148,7 +156,8 @@ impl Extensions {
              extended_dynamic_state3={}/10 (missing: {}) vertex_input_dynamic_state={} \
              dynamic_rendering_unused_attachments={} graphics_pipeline_library={} \
              (fast_linking={}, independent_interpolation={}) shader_object={} \
-             depth_clip_enable={} pipeline_creation_cache_control={} \
+             depth_clip_enable={} depth_bias_control={} (exact={}) \
+             pipeline_creation_cache_control={} \
              dynamic_primitive_topology_unrestricted={} ray_tracing: {}",
             flag(self.extended_dynamic_state),
             flag(self.extended_dynamic_state2),
@@ -162,6 +171,8 @@ impl Extensions {
             flag(self.gpl_independent_interpolation_decoration),
             flag(self.shader_object),
             flag(self.depth_clip_enable),
+            flag(self.depth_bias_control),
+            flag(self.depth_bias_exact),
             flag(self.pipeline_creation_cache_control),
             flag(self.dynamic_primitive_topology_unrestricted),
             self.ray_tracing.describe(),

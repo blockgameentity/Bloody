@@ -4,6 +4,7 @@
 //! - [`image`]: mapping PE images, binding imports, entry points.
 //! - [`teb`]: each thread's TEB at its GS base, the PEB, last error.
 //! - [`thread`]: guest threads.
+//! - [`fp_state`]: the floating-point state a guest thread starts in.
 //! - [`tls`]: static TLS.
 //! - [`seh`]: exception dispatch and unwinding ([`context`] the structures,
 //!   [`signals`] faults to exceptions).
@@ -16,6 +17,7 @@ pub(crate) mod asm;
 pub mod context;
 mod emulate;
 pub(crate) mod fault_dump;
+pub mod fp_state;
 pub mod image;
 pub mod probes;
 pub mod seh;

@@ -1016,6 +1016,12 @@ pub(crate) fn restore_context(context: &mut Context, record: Option<&mut Excepti
         }
         _ => {}
     }
+    // A guest thread starts in the console's state (`fp_state::FpState::CONSOLE`); a context
+    // that carries its own FP state puts it back here, unchanged. What is not modelled is the
+    // console restoring *its* state when a title's handler resumes without one: the context's
+    // `mx_csr`/`control_word` then come from whatever the faulting code had loaded (fxsave), and
+    // the x87 register stack is not restored either -- see the ponytail below. Doing that would
+    // need the console's xsave layout recorded at thread start; it is not guessed at here.
     if context.context_flags & CONTEXT_FLOATING_POINT == CONTEXT_FLOATING_POINT {
         let mx_csr = context.mx_csr & 0xFFFF; // the reserved bits fault
         // SAFETY: loads a valid MXCSR value.

@@ -13,12 +13,22 @@
 //! `2^24 - 1` (or multiplying a float format's factor by one) is the mistake
 //! this module exists to make impossible to state.
 //!
+//! `DepthBias` above states the console's numbers as this host carries them,
+//! which is the whole translation for a fixed-point target. A *float* target
+//! needs one this host could not otherwise write down — the exponent of the
+//! largest depth the pass writes — and that, with the approximation chosen
+//! where it runs out and `VK_EXT_depth_bias_control`, is [`bias`]. The
+//! comparison sampler a shadow atlas reads through is [`shadow`].
+//!
 //! The viewport's `min_depth`/`max_depth` are the other half: Vulkan takes the
 //! depth range as given, so a reversed-Z projection (near at 1.0, far at 0.0)
 //! is a viewport whose `min_depth` is greater than its `max_depth`, and the
 //! range is inverted rather than refused.
 
 use ash::vk;
+
+pub mod bias;
+pub mod shadow;
 
 /// Whether a Vulkan depth format's texels are UNORM, which is the format for
 /// which Vulkan scales the constant factor by the format's maximum.

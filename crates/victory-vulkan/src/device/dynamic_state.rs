@@ -82,6 +82,10 @@ pub(super) struct Offered {
     pub(super) graphics_pipeline_library: bool,
     pub(super) shader_object: bool,
     pub(super) depth_clip_enable: bool,
+    /// `VK_EXT_depth_bias_control`, and the `depthBiasExact` bit that makes a
+    /// float target's bias exact (`raster::bias`).
+    pub(super) depth_bias_control: bool,
+    pub(super) depth_bias_exact: bool,
     /// Core 1.3 `pipelineCreationCacheControl`: `FAIL_ON_PIPELINE_COMPILE_REQUIRED`.
     pub(super) pipeline_creation_cache_control: bool,
     /// `graphicsPipelineLibraryFastLinking` (a property, not a feature).
@@ -109,6 +113,7 @@ pub(super) fn query(
     let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
     let mut object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
     let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+    let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut cache = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     // Each node's `p_next` is written once, from the tail forward, and every
@@ -133,6 +138,7 @@ pub(super) fn query(
     );
     link!(has(vk::EXT_SHADER_OBJECT_NAME), object);
     link!(has(vk::EXT_DEPTH_CLIP_ENABLE_NAME), clip);
+    link!(has(vk::EXT_DEPTH_BIAS_CONTROL_NAME), bias);
     link!(true, cache);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
@@ -142,6 +148,7 @@ pub(super) fn query(
 
     let on = |b: vk::Bool32| b == vk::TRUE;
     let clip_ok = on(clip.depth_clip_enable);
+    let bias_ok = on(bias.depth_bias_control);
     let eds3_bits = Eds3 {
         depth_clamp_enable: on(eds3.extended_dynamic_state3_depth_clamp_enable),
         polygon_mode: on(eds3.extended_dynamic_state3_polygon_mode),
@@ -183,6 +190,10 @@ pub(super) fn query(
         graphics_pipeline_library: has_gpl,
         shader_object: on(object.shader_object),
         depth_clip_enable: clip_ok,
+        depth_bias_control: bias_ok,
+        // `depthBiasExact` is a bit of the same struct, and means nothing
+        // without the extension's own feature.
+        depth_bias_exact: bias_ok && on(bias.depth_bias_exact),
         pipeline_creation_cache_control: on(cache.pipeline_creation_cache_control),
         gpl_fast_linking: has_gpl && on(gpl_props.graphics_pipeline_library_fast_linking),
         gpl_independent_interpolation_decoration: has_gpl
@@ -216,6 +227,7 @@ impl Offered {
         add(self.graphics_pipeline_library, vk::KHR_PIPELINE_LIBRARY_NAME);
         add(self.shader_object, vk::EXT_SHADER_OBJECT_NAME);
         add(self.depth_clip_enable, vk::EXT_DEPTH_CLIP_ENABLE_NAME);
+        add(self.depth_bias_control, vk::EXT_DEPTH_BIAS_CONTROL_NAME);
         names
     }
 }
@@ -232,6 +244,7 @@ pub(super) struct Chain {
     gpl: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static>,
     object: vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>,
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    bias: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     cache: vk::PhysicalDevicePipelineCreationCacheControlFeatures<'static>,
 }
 
@@ -270,6 +283,8 @@ impl Chain {
         self.gpl.graphics_pipeline_library = vk::Bool32::from(o.graphics_pipeline_library);
         self.object.shader_object = vk::Bool32::from(o.shader_object);
         self.clip.depth_clip_enable = vk::Bool32::from(o.depth_clip_enable);
+        self.bias.depth_bias_control = vk::Bool32::from(o.depth_bias_control);
+        self.bias.depth_bias_exact = vk::Bool32::from(o.depth_bias_exact);
         self.cache.pipeline_creation_cache_control =
             vk::Bool32::from(o.pipeline_creation_cache_control);
         link!(o.extended_dynamic_state, eds);
@@ -280,6 +295,7 @@ impl Chain {
         link!(o.graphics_pipeline_library, gpl);
         link!(o.shader_object, object);
         link!(o.depth_clip_enable, clip);
+        link!(o.depth_bias_control, bias);
         link!(o.pipeline_creation_cache_control, cache);
         tail
     }
