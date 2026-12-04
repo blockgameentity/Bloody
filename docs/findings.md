@@ -534,3 +534,29 @@ short of that moves these 195, and none of it is provable without a GPU run.
 The other 113 are ordinary: 38 first-lane descriptors, 28 phi addresses, 15
 waterfall compares, 13 `s_setpc_b64`, 8 control-flow joins, 5 LDS outside
 compute, 3 branch conditions, 3 descriptors neither loaded nor built.
+
+
+### Measured: the phi addresses are 28 -> 4 (2026-12-04)
+
+`register_base` in `crates/victory-shader/src/resource.rs` carried a *computed
+dword* as `REGISTER`. It now also carries a **phi whose every edge is such a
+dword** (through `v_mov_b32` copies), because that is the same address on every
+path and the lowering already reads it. An edge naming a root parameter, the
+program counter, a load or an undefined register keeps the refusal: those say
+nothing about what the address is.
+
+Behind `VICTORY_ADDRESS_PHI`, off by default, in `SWITCHES` and in
+`shader_cache`'s `KEYED`.
+
+**Measured with one full-pack survey, not by the change's author:**
+`an address from a phi` **28 -> 4**, pack **308 -> 284**, the same nine reasons
+and no new one. 200 tests pass, `scripts/gate.sh` exit 0.
+
+It stays off by default for one reason only: the *count* is measured, the
+*behaviour* of those 24 modules is not, because nothing has run on the card.
+One GPU run makes it a default.
+
+Remaining after it, 284: 195 `[Gs]` (a geometry stage, not a bug -- above), 38
+first-lane descriptors, 15 waterfall compares, 13 `s_setpc_b64`, 8 control-flow
+joins, 5 LDS outside compute, 4 phi addresses, 3 branch conditions, 3
+descriptors neither loaded nor built.
