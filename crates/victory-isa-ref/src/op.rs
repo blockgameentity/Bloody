@@ -44,12 +44,15 @@ pub struct OpInfo {
     /// Which *source* of such an instruction is the pair is the instruction's
     /// own business, stated where its semantics are.
     pub pair: bool,
+    /// Whether the instruction reads VCC as an operand the mnemonic does not
+    /// spell: `v_addc_u32` and `v_subb_u32` take a carry/borrow in from it.
+    pub reads_vcc: bool,
 }
 
 macro_rules! ops {
     ($(
         $variant:ident => $name:literal, $dest:ident, $sources:literal
-            $(, scc: $scc:literal)? $(, vcc: $vcc:literal)? $(, pair: $pair:literal)?
+            $(, scc: $scc:literal)? $(, vcc: $vcc:literal)? $(, pair: $pair:literal)? $(, vccsrc: $vccsrc:literal)?
     );* $(;)?) => {
         /// One instruction.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,6 +78,7 @@ macro_rules! ops {
                         writes_scc: false $(|| $scc)?,
                         writes_vcc: false $(|| $vcc)?,
                         pair: false $(|| $pair)?,
+                        reads_vcc: false $(|| $vccsrc)?,
                     },)*
                 }
             }
@@ -176,8 +180,8 @@ ops! {
     VAddCoU32    => "v_add_co_u32", Vgpr, 2, vcc: true;
     VSubCoU32    => "v_sub_co_u32", Vgpr, 2, vcc: true;
     VSubrevCoU32 => "v_subrev_co_u32", Vgpr, 2, vcc: true;
-    VAddcU32     => "v_addc_u32", Vgpr, 2, vcc: true;
-    VSubbU32     => "v_subb_u32", Vgpr, 2, vcc: true;
+    VAddcU32     => "v_addc_u32", Vgpr, 2, vcc: true, vccsrc: true;
+    VSubbU32     => "v_subb_u32", Vgpr, 2, vcc: true, vccsrc: true;
     VAndB32      => "v_and_b32", Vgpr, 2;
     VOrB32       => "v_or_b32", Vgpr, 2;
     VXorB32      => "v_xor_b32", Vgpr, 2;

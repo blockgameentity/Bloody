@@ -41,6 +41,7 @@ mod bits;
 pub mod float;
 pub mod mask;
 pub mod op;
+pub mod program;
 pub mod reg;
 pub mod run;
 
@@ -50,7 +51,10 @@ mod tests;
 mod tests_edges;
 #[cfg(test)]
 mod tests_float;
+#[cfg(test)]
+mod tests_replay;
 
 pub use op::{Dest, Op, OpInfo};
+pub use program::{Inst, Program, Reg};
 pub use reg::{Lanes, Mask, SGPR_COUNT, VGPR_COUNT, WAVE_LANES, Wave};
 pub use run::{Field, Operands, Outputs, Source, run_one};

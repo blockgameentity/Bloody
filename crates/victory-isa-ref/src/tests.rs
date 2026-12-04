@@ -306,11 +306,10 @@ fn cmpx_narrows_exec_and_cndmask_reads_vcc() {
     let out = run_one(Op::VCmpxEqI32, &Operands::with(&[a, Source::of(1)]).exec(exec));
     assert_eq!(out.exec, 0b0010);
 
-    let sources = [Source::of(0), Source::of(0xaa), Source::of(0xbb)];
-    let out = run_one(
-        Op::VCndmaskB32,
-        &Operands::with(&sources).lane(2).vcc(1 << 2),
-    );
+    // `v_cndmask_b32 vdst, src0, src1, vcc`: two values, and VCC as the
+    // operand the manual spells last.
+    let sources = [Source::of(0xaa), Source::of(0xbb)];
+    let out = run_one(Op::VCndmaskB32, &Operands::with(&sources).lane(2).vcc(1 << 2));
     assert_eq!(out.vector[2], 0xaa, "VCC set picks src0");
     let out = run_one(Op::VCndmaskB32, &Operands::with(&sources).lane(2).vcc(1 << 1));
     assert_eq!(out.vector[2], 0xbb, "VCC clear picks src1");

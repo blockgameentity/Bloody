@@ -73,7 +73,7 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VMulHiI32 => (((sa as i64 * sb as i64) >> 32) as u32, None),
         // `v_cndmask_b32 vdst, src0, src1, vcc`: src0 when VCC's lane bit is
         // set, src1 when it is clear.
-        VCndmaskB32 => (if operands.vcc_bit() { b } else { c }, None),
+        VCndmaskB32 => (if operands.vcc_bit() { a } else { b }, None),
         // `v_mbcnt_lo_u32_b32` counts the set bits of `a` below this lane and
         // keeps `b` where it is set; `v_mbcnt_hi_u32_b32` is the same on the
         // upper 32 lanes, so the pair composes a full mask popcount below the
