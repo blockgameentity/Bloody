@@ -385,6 +385,14 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   dedicated path costs 1,024 MiB (4 MiB per image). So suballocation ends the
   per-image BAR1 charge that ran the card out at ~26k textures; the old P4
   probe's 2x-per-image figure was dedicated allocations.
+- **Staging + P4 + the image-keep race fix on saved-profile game loads: 3/3
+  clean** (RTX 4090, 2026-12-04, `--for 30`, staging default, lazy off):
+  39,705 / 40,324 / 47,430 uploads, 3 mapped refreshes each, 0 host copies,
+  0 VUIDs, 0 Xid, no kernel lines, still running at 30 s; VRAM 14.5-14.7 GiB,
+  RSS 13.6-14.2 GiB, 6,984-7,069 presented. The old `can't alloc VA space`
+  BAR1 exhaustion at ~26k textures is gone. Also: a 20 s validation run is
+  clean for the staging path (the only VUID is the pre-existing dynamic
+  color-write-mask one, `VUID-vkCmdDrawIndexed-None-08608`).
 - **G5 block-texel views: PASS** (RTX 4090, 2026-12-04, first run after the
   reboot). BC7 via `R32G32B32A32_UINT`: 336 blocks over 3 mips, image 7,680 B,
   167.6 us; BC1 via `R32G32_UINT`: 336 blocks, 5,120 B, 118.3 us; sampled and
