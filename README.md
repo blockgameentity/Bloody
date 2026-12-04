@@ -12,20 +12,21 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `d145ccc8` (2026-12-04) for the boot run, `aebb3160` + P0 counters for the game-load runs.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `d145ccc8` (2026-12-04) for the boot run, `9a49dd7` (2026-12-05) for the staging/P4 runs below.
 
-**Where it stops: the game loads, presents ~5–6k frames, then the frame goes black and the GPU timeline freezes.** The first-run flow, the legal screens, Settings and the loading key art all draw; with a saved profile the title goes on into the game load, streams its textures through DirectStorage, starts rendering the scene (first mesh pipelines at frame ~9–10k on earlier builds) and then stalls.
+**Where it stops: the game loads and streams textures without exhausting the GPU, but the frame goes black.** The first-run flow, the legal screens, Settings and the loading key art all draw; with a saved profile the title goes on into the game load, streams its textures through DirectStorage and presents. The last frame is still **solid black** — the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw. The old BAR1 exhaustion and the GPU timeline freezes that followed it are gone.
 
-Game load (saved-profile copies, default pad, `--for 90 --max-rss 16384`, `target/loop/p0c-7`, `p0c-8`, `p0s1`, `p0h1`):
+Game load (saved-profile copies, default pad, `--for 30 --max-rss 16384`, staging uploads + P4 image blocks, `target/loop/main-load-{stage1,run2,run3}`):
 
 | Metric | Measured |
 |---|---|
-| Frames presented | **5,106 – 5,755**, almost all in the first ~10 s; then 1–6 per second (the present crawl) |
-| Picture | **solid black** (0 non-bg px) once loading is under way |
-| How it ends | 3 of 3 with host image copy (the default): **`GPU TIMELINE FROZEN` at 65–74 s with Xid 31** (MMU fault); 1 of 1 with `VICTORY_HOST_IMAGE_COPY=0`: no Xid, the title exits at 41 s (its hang watchdog) |
-| BAR1 | Every host-copy run makes ~26k textures, then runs the GPU's BAR1 out (`dmaAllocMapping_GM107: can't alloc VA space`, then ~20–90k refused image creations); this precedes the freezes |
-| Memory | **12.7–14.8 GB peak RSS**, **4.7–9.3 GB VRAM** (this process) |
-| Validation | 0 VUIDs |
+| Frames presented | **6,984 – 7,069** in 30 s, still running at the cap |
+| Picture | **solid black** once loading is under way (pre-existing on this base; also with `VICTORY_HOST_IMAGE_COPY=1`) |
+| How it ends | 3 of 3 runs **still running** at 30 s: no `GPU TIMELINE FROZEN`, no Xid, no kernel lines |
+| BAR1 | **Fixed.** Uploads go through a 128 MiB staging ring into plain VRAM; P4 suballocates images in 256 MiB blocks. P4B: 256 x 4 MiB images cost 1.2 MiB of BAR1 (4 KiB/image) vs 1,024 MiB dedicated. No more `can't alloc VA space` |
+| Textures | 39,705 / 40,324 / 47,430 staging uploads per run, 3 mapped refreshes each, 0 host copies |
+| Memory | **13.6–14.2 GB peak RSS**, **14.5–14.7 GB VRAM** (this process) |
+| Validation | 0 VUIDs on the staging path; one pre-existing dynamic-state VUID fixed in `5c221bb` |
 
 Boot (fresh data dir, `--for 20`, the README command below with `VICTORY_HOST_IMAGE_COPY` off, `target/loop/readme`): 871 HLE imports bound across 8 DLLs + exe, **4,528 frames in 20 s**, 0 VUIDs, 0 Xid, 0 NVRM kernel lines, 8.0 GB RSS, 7.8 GB VRAM. The frame was **blank (#00000000)**: with host image copy off, mapped textures (glyph cache, UI) are never refreshed (1,988 x "mapped texture's written rows did not reach its image ... no host image copy"), so host copy stays the default. The last boot with it on drew LEGAL NOTICES complete (7.94M non-bg px, [legal screen](docs/status/legal-screen.png)).
 
@@ -43,16 +44,15 @@ scripts/shell ./target/debug/victory-soak \
 *The last frame of `target/loop/p0c-7` (game load, 69 s, `GPU TIMELINE FROZEN`, Xid 31): **solid black, every pixel**. It is the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw.*
 
 ### What moved since the last Status
-1. **Past the legal screen and the key art**: the legal Next countdown, the audio endpoint (`ISpatialAudioClient`; the frame-buffer ring had starved), the 64 KiB `XMemVirtualAlloc` alignment, ray-tracing reservations kept under 2^40, `s_cmpk_*` stores SCC (a 1024-sample loop never exited: Xid 109), async compute compiles (the hang watchdog fired behind a 17 s compile) and the resource heap's base in its own root slot (meshlet culling faulted). See the AGENTS.md table for each measurement.
-2. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
-3. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
+1. **The BAR1 wall is gone**: uploads now go through a mapped staging ring into plain VRAM, and P4 suballocates images in 256 MiB blocks. P4B measured BAR1 charged per memory object (4 KiB per image in blocks vs 4 MiB per image dedicated), and 3/3 saved-profile loads ran clean to 30 s where every host-copy run used to run BAR1 out at ~26k textures and freeze.
+2. **Gates G4, G5 and G6 pass** (RTX 4090): descriptor-heap images without `VkImageView` objects (no remap table needed: the title's 341,410 high-water fits), BC block-texel views for GPU detile, and shared-memfd host-pointer imports. P5(a) lazy textures is ported and opt-in (`VICTORY_TEX_LAZY=1`).
+3. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
+4. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
 ### The tooling this session added
 
-Nothing here is a game-progress claim -- no GPU run was made, because
-`victory-soak gpu-check` reported one of this boot's two strikes already used.
-These are the switches the next GPU session gets, each with the CPU-side
-measurement or test that proved it.
+Switches the next GPU session gets, each with the CPU-side measurement or test
+that proved it.
 
 - **Shader names** (PLAN §24 R2): `victory shader-names [rpf] [hash...]` builds a
   hash -> name table beside the shader cache, and a run installs it on a thread
