@@ -2137,10 +2137,11 @@ pub(crate) mod tests {
         assert_eq!(with.scalar, [((0, 2), at(0, 0))]);
     }
 
-    /// A base joined by control flow is a phi, which keeps its own refusal:
-    /// only a plain computed VGPR is a register address.
+    /// A base joined by control flow is a phi whose edges are all computed
+    /// dwords: carried as a register address (`VICTORY_ADDRESS_PHI`), because
+    /// the register file holds whichever edge ran.
     #[test]
-    fn a_base_from_a_phi_is_still_refused() {
+    fn a_base_from_a_phi_of_computed_dwords_is_carried() {
         // The low dword is 4 on one path and 8 on the other, so it is a phi
         // where the lanes meet, and the load's address is one.
         let words = [
@@ -2154,15 +2155,10 @@ pub(crate) mod tests {
             0x037D_0001, // 0x18: global_load_dword v3, v[1:2], off
             S_ENDPGM,
         ];
-        let err = with_register_address(true, || {
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let p = crate::ir::build(&code, false, 256).unwrap();
-            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+        let r = with_register_address(true, || {
+            track_words(&words, &[param(Table, 9, 1)], HwStage::Cs)
         });
-        let ShaderError::Unsupported { what, .. } = err else {
-            panic!("{err:?}")
-        };
-        assert_eq!(what, "an address from a phi");
+        assert_eq!(r.scalar[0].1.param, REGISTER, "{:?}", r.scalar);
     }
 
     /// Runs `f` with `VICTORY_ADDRESS_PHI` set as asked and puts the
@@ -2220,10 +2216,11 @@ pub(crate) mod tests {
         assert_eq!(address.offset, 0);
     }
 
-    /// The switch is what carries the join: unset, or set to `0`, keeps the
-    /// refusal that made up the 28 `an address from a phi` of the pack.
+    /// `VICTORY_ADDRESS_PHI=0` keeps the refusal that made up the 28
+    /// `an address from a phi` of the pack; the default carries it.
     #[test]
     fn the_joined_address_is_refused_with_the_switch_off() {
+        assert!(crate::emit::address_phi(), "on by default");
         let err = with_address_phi(false, || {
             let code: Vec<u8> = PHI_ADDRESS_LOAD.iter().flat_map(|w| w.to_le_bytes()).collect();
             let p = crate::ir::build(&code, false, 256).unwrap();

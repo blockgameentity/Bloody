@@ -229,10 +229,13 @@ pub fn register_address() -> bool {
 /// is a phi it had no room for. The register file already holds the join -- the
 /// edge that ran wrote it -- and a phi whose every edge is a computed dword is
 /// that address, so the emitter lowers it exactly as it lowers any other
-/// register address. Off unless asked for; it decides what the tracker accepts,
-/// so it is in the cache key.
+/// register address. **On by default**: measured on the whole pack it takes
+/// `an address from a phi` from 28 to 4 and the pack from 308 refusals to 284,
+/// with no reason appearing that was not already there.
+/// `VICTORY_ADDRESS_PHI=0` restores the refusal. It decides what the tracker
+/// accepts, so it is in the cache key.
 pub fn address_phi() -> bool {
-    flag("VICTORY_ADDRESS_PHI")
+    on_unless_zero("VICTORY_ADDRESS_PHI")
 }
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a
