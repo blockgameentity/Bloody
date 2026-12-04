@@ -233,3 +233,44 @@ The 40 that do not, and they are two causes rather than forty:
 Neither is the node test, and neither is the address tracker. Both are the
 same class of problem the traversal's own code has: a descriptor the program
 rebuilds as it goes. Taking the loop one is worth 35 programs at once.
+
+
+## Status after this stretch (2026-12-04)
+
+**The console's ray tracing translates by default.** `9df4a6d` turns on the
+register-address path and the SPIR-V node test unless either is set to `0`,
+after measuring both on the whole pack:
+
+| | before | after |
+|---|---:|---:|
+| ray-tracing programs translating | 0 | **56 of 64** |
+| of those, refused by `spirv-val` | -- | **0** |
+| refusals in the whole pack (26,503 containers) | 373 | **269** |
+| refusal reasons in the pack | 10 | 9 |
+
+No reason appears that was not already there; `an address not from a root
+parameter` (73) is gone. `VICTORY_REGISTER_ADDRESS=0 VICTORY_BVH_NODE_TEST=0`
+restores the old behaviour exactly -- 10 reasons, 64 of 64 refused, every
+count identical -- which is the fallback PLAN §19 requires and what a
+comparison run still needs.
+
+**What is still unproven, in order of what it costs a reader to assume it:**
+
+1. **Nothing has run on the card.** The GPU guard refuses a GPU run this boot
+   (11 faults, limit 2), so the node test's operand map -- which address dword
+   is the pointer, the extent, the origin, the direction and its reciprocal --
+   is still the order the open-source Vulkan compiler uses, not a measurement.
+   An R3 pass dump of one traversal program, or one legal-screen run with
+   `VICTORY_RT_VALIDATE=1`, settles it.
+2. **The last 8 RT programs** (the `_Tiled` shadow traces) refuse on
+   `s_setpc_b64 s[0:1]`: a handover to the next merged stage. That is a
+   design decision -- either the emitter grows a continuation or those
+   programs stay refused -- and it is not a one-line change.
+3. **`VICTORY_BVH_RAY_QUERY` has no lowering.** It is a switch in the cache
+   key and on the panel, ready for a ray-query path, and it changes nothing.
+   The decision record says why (the console node format is not an
+   acceleration structure) and names the one case worth measuring.
+
+Checkpoint: `perf-loop.checkpoint` has the exact next step. The perf-loop
+ledger hit its size quota at this point, so the last two measurements are
+recorded here rather than in it.
