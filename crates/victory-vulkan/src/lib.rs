@@ -61,6 +61,8 @@ pub mod texture;
 pub mod warm;
 pub mod translate;
 
+#[cfg(all(test, target_os = "linux"))]
+mod gates;
 #[cfg(test)]
 mod command_tests;
 #[cfg(test)]
