@@ -405,6 +405,10 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n.max(1),
     };
+    // Counted where the decision is made, not inferred from what was printed.
+    static TRANSLATED: AtomicUsize = AtomicUsize::new(0);
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    static RETURNED_NONE: AtomicUsize = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
     let mut surveys = std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -416,7 +420,21 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                     let Some(source) = found.get(index) else { break };
                     let name = source_name(source);
                     let survey = match source.bytes() {
-                        Some(bytes) => survey(&bytes),
+                        Some(bytes) => {
+                            let out = survey(&bytes);
+                            match &out {
+                                Some(s) if s.refusal.is_none() => {
+                                    TRANSLATED.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Some(_) => {
+                                    REFUSED.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {
+                                    RETURNED_NONE.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            out
+                        }
                         None => Some(Survey {
                             hash: "-".to_owned(),
                             programs: Vec::new(),
@@ -442,6 +460,13 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
     });
     surveys.sort_by_key(|(index, _, _)| *index);
 
+    println!(
+        "  accounted: {} translated, {} refused, {} not a container -- of {} record(s)",
+        TRANSLATED.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed),
+        RETURNED_NONE.load(Ordering::Relaxed),
+        found.len()
+    );
     let mut histogram = Histogram::default();
     let mut rows = Vec::new();
     for (_index, name, survey) in surveys {
