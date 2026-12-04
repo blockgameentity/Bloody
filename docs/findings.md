@@ -495,3 +495,42 @@ is its own piece of work.
 problem (per-iteration descriptors) was two refusals firing over data nobody
 reads. Printing the offending instruction would have saved the whole
 `loop_invariant` attempt above; it is in the survey now.
+
+
+## The 195 refusals are `[Gs]`, and what that means (2026-12-04)
+
+Measured, with the stage list printed beside each refusal: **all 195 of `a
+container without a vertex, pixel, compute or mesh program` are `[Gs]`.** Not
+merged-stage (`Es Vs`), not empty, and never a list containing a stage the
+finder accepts. They are the `GS_VoxelizeGeneric_*_Wrapped` geometry programs,
+and `victory translate --list` on three of them shows the next refusal is
+already different: `Gs at 0x44 resources: an address in an SGPR that is no
+root parameter`.
+
+So the finder is not what refuses them. Widening `driver::translate` to accept
+`HwStage::Gs` would move the refusal, not remove it. Three walls stand behind
+it:
+
+1. **No geometry execution model.** `victory_spirv_emit::module::Stage` has
+   `Vertex`, `Pixel` and `Compute`. Geometry SPIR-V exists in this tree only as
+   the hand-written `rect_gs.rs`, which completes a rectangle list; it is not an
+   emitter target for a title program.
+2. **`io::raise` does not raise a `Gs` program.** It ends in
+   `_ => Err("I/O of this stage")`, and `native.rs` says outright that merged
+   stages' stage data is a layout it does not read -- so a `Gs` program's I/O
+   and its 8 system SGPRs have no reader.
+3. **Its root layout parses as garbage.** Measured on the real bytes: the layout
+   records for these `Gs` programs hold `ImmediateSampler` entries at
+   `base_register` 322, 455, 376, ..., which is why `resource::track` stops at
+   `0x44`. That is the layout-model decision `PLAN.md` §15 has been waiting on
+   since the fork, now confirmed against the real bytes instead of guessed.
+
+**What this changes.** 195 of the pack's 308 refusals are one feature -- a `Gs`
+stage -- and not one bug. Zero refusals therefore needs four pieces of work in
+this order: read a merged stage's layout and stage data, give the emitter a
+geometry execution model, raise `Gs` I/O, then translate the program. Nothing
+short of that moves these 195, and none of it is provable without a GPU run.
+
+The other 113 are ordinary: 38 first-lane descriptors, 28 phi addresses, 15
+waterfall compares, 13 `s_setpc_b64`, 8 control-flow joins, 5 LDS outside
+compute, 3 branch conditions, 3 descriptors neither loaded nor built.
