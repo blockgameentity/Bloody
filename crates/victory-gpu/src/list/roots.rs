@@ -143,6 +143,7 @@ pub(super) enum Stamp {
 /// the slow part, see `heap_roots`) and writes texture slot `0`.
 pub(super) fn stamp_slot(slot_addr: u64, textures: bool) -> Stamp {
     use crate::descriptor::View;
+    crate::counters::stamp_called();
     {
         let Some(view) = crate::descriptor::view(slot_addr) else {
             return Stamp::Nothing;
@@ -198,6 +199,7 @@ pub(super) fn stamp_slot(slot_addr: u64, textures: bool) -> Stamp {
             ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
             ((slot_addr + 24) as *mut u32).write_unaligned(tex_slot);
         }
+        crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 12);
         // What the shader will *read* back, once, per stamped slot: the tag
         // check and the resolved address are the two things its indirection
         // depends on, and a stamp that loses its value (title memory copied

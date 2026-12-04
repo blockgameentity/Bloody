@@ -135,6 +135,12 @@ pub struct Report {
     pub pipelines: Option<crate::report_pipelines::PipelineStats>,
     /// The GPU-side counters (`VICTORY_GPU_STATS`): slot reuse, slice wrap, barriers.
     pub gpu_stats: Option<crate::report_gpu::GpuStats>,
+    /// The highest `frame=` of the run's `frame presented` lines in its whole
+    /// log (`VICTORY_LOG_FILE`): the tail alone misses them once a run stops
+    /// presenting long before it ends.
+    pub presented_log: u64,
+    /// The always-on counters (`VICTORY_COUNTERS`): per-texture stage times, memory by cache class.
+    pub counters: Option<crate::report_counters::Counters>,
     /// The window's present statistics (`VICTORY_WINDOW_STATS`), for a `--window` run.
     pub window: Option<crate::report_window::WindowStats>,
     /// `VK_EXT_device_fault` lines the child wrote when the device was lost.
@@ -177,6 +183,8 @@ impl Report {
             frame_dump: Vec::new(),
             pipelines: None,
             gpu_stats: None,
+            counters: None,
+            presented_log: 0,
             window: None,
             device_fault: Vec::new(),
             revision: crate::revision::Revision::default(),
@@ -296,6 +304,9 @@ impl Report {
         }
         if let Some(gpu) = &self.gpu_stats {
             lines.extend(gpu.lines());
+        }
+        if let Some(counters) = &self.counters {
+            lines.extend(counters.lines());
         }
         if let Some(window) = &self.window {
             lines.extend(window.lines());
@@ -520,7 +531,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"window\":{},\"device_fault\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"device_fault\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -547,6 +558,9 @@ impl Report {
             self.gpu_stats
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_gpu::GpuStats::json),
+            self.counters
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_counters::Counters::json),
             self.window
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_window::WindowStats::json),
@@ -665,9 +679,17 @@ impl Report {
     /// lines: takes the highest `frame=<N>` reported (since the log line is
     /// throttled to 1/s), falling back to the count of matching lines.
     pub fn presented(&self) -> u64 {
+        presented_in(self.tail.iter().map(String::as_str)).max(self.presented_log)
+    }
+}
+
+/// The frames presented according to `lines`: the highest `frame=<N>` of a
+/// `frame presented` line (it is throttled to 1/s), or the count of such lines.
+pub fn presented_in<'a>(all: impl Iterator<Item = &'a str>) -> u64 {
+    {
         let mut max_frame = 0u64;
         let mut lines = 0u64;
-        for raw in &self.tail {
+        for raw in all {
             let line = strip_ansi(raw);
             if !line.contains("frame presented") {
                 continue;
@@ -682,7 +704,9 @@ impl Report {
         }
         max_frame.max(lines)
     }
+}
 
+impl Report {
     /// Highest `pipelines=<N>` reported by `victory_gpu::pipeline::vulkan`.
     pub fn pipelines_built(&self) -> u64 {
         // The child's own count is exact; the log's is a power of two or less.

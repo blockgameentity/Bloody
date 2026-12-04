@@ -51,6 +51,7 @@ mod capture;
 mod compose;
 mod maps;
 pub mod alloc_probe;
+pub mod counters;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

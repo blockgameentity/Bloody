@@ -71,6 +71,20 @@ pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
 }
 
 fn execute_read(req: &Request) -> Result<(), i32> {
+    let done = execute_read_inner(req);
+    // A plain destination is written by this thread (a page list goes through
+    // `write_physical`, which counts its own).
+    if done.is_ok() && req.options & PAGE_DESTINATION == 0 {
+        victory_gpu::counters::memory::wrote(
+            victory_gpu::counters::memory::Writer::DStorage,
+            req.destination as u64,
+            u64::from(req.destination_size),
+        );
+    }
+    done
+}
+
+fn execute_read_inner(req: &Request) -> Result<(), i32> {
     if req.destination.is_null() {
         return Err(E_INVALIDARG);
     }

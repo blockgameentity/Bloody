@@ -23,6 +23,7 @@ mod procfs;
 mod repeat;
 mod report;
 mod report_extra;
+mod report_counters;
 mod report_gpu;
 mod report_window;
 mod report_pipelines;

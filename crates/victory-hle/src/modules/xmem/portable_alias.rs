@@ -43,6 +43,8 @@ struct Books {
 static BOOKS: Mutex<Option<Books>> = Mutex::new(None);
 
 fn books() -> parking_lot::MappedMutexGuard<'static, Books> {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| victory_gpu::counters::register_provider(census));
     parking_lot::MutexGuard::map(BOOKS.lock(), |b| b.get_or_insert_with(Books::default))
 }
 
@@ -53,9 +55,15 @@ fn key(slice: &PageSlice) -> (usize, usize) {
 impl Books {
     /// Adds a run, both ways.
     fn insert(&mut self, start: usize, first: &PageSlice, pages: usize) {
+        victory_gpu::counters::memory::mapped(start as u64, (pages * PAGE) as u64);
         for k in 0..pages {
             let page = (Arc::as_ptr(&first.backing) as usize, first.index + k);
-            self.shown.entry(page).or_default().push(start + k * PAGE);
+            let shown = self.shown.entry(page).or_default();
+            if let Some(&other) = shown.first() {
+                // A page already shown elsewhere: an alias, counted by the class of both.
+                victory_gpu::counters::memory::aliased((start + k * PAGE) as u64, other as u64, PAGE as u64);
+            }
+            shown.push(start + k * PAGE);
         }
         self.views.insert(start, Run { first: first.clone(), pages });
     }
@@ -250,6 +258,35 @@ fn zeros(at: usize, len: usize) -> bool {
     mapped != libc::MAP_FAILED
 }
 
+/// The pages shown now, for the counters dump: distinct physical pages by the
+/// class of their first view, how many are shown more than once, the extra
+/// views, and pages whose views are not all in one class.
+fn census(out: &mut Vec<(String, u64)>) {
+    use victory_gpu::counters::memory::{CLASS_NAMES, CLASSES, classify};
+    let mut pages = [0u64; CLASSES];
+    let (mut aliased, mut extra, mut mixed) = ([0u64; CLASSES], [0u64; CLASSES], [0u64; CLASSES]);
+    let books = books();
+    for list in books.shown.values() {
+        let Some(&first) = list.first() else { continue };
+        let c = classify(first as u64);
+        pages[c.index()] += 1;
+        if list.len() > 1 {
+            aliased[c.index()] += 1;
+            extra[c.index()] += list.len() as u64 - 1;
+            if list.iter().any(|&a| classify(a as u64) != c) {
+                mixed[c.index()] += 1;
+            }
+        }
+    }
+    drop(books);
+    for (i, name) in CLASS_NAMES.iter().enumerate() {
+        out.push((format!("phys.shown.{name}.bytes"), pages[i] * PAGE as u64));
+        out.push((format!("phys.aliased.{name}.pages"), aliased[i]));
+        out.push((format!("phys.aliased.{name}.extra_views"), extra[i]));
+        out.push((format!("phys.aliased.{name}.mixed_class_pages"), mixed[i]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +312,27 @@ mod tests {
         let at = |i| books.shown.get(&key(&slice(i, &backing))).cloned().unwrap_or_default();
         assert_eq!(at(9), vec![0x10_0000 + 5 * PAGE, 0x80_0000], "shown twice");
         assert!(at(7).is_empty(), "page 7 was in the hole");
+    }
+
+    /// A page shown at a second address is counted as a second view, by the
+    /// classes of the two addresses.
+    #[test]
+    fn a_second_view_of_a_page_is_counted_by_class() {
+        use victory_gpu::counters::memory::{released, reserved};
+        let backing = super::super::pages::test_backing();
+        let (wc, cached) = (0x7500_0000_0000u64, 0x7500_1000_0000u64);
+        reserved(wc, 0x10_0000, 0x400, 0);
+        reserved(cached, 0x10_0000, 0x4, 0);
+        let mut books = Books::default();
+        books.insert(wc as usize, &slice(2, &backing), 2);
+        books.insert(cached as usize, &slice(2, &backing), 1);
+        let fields = victory_gpu::counters::fields();
+        let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+        assert_eq!(get("alias.cached_over_wc.maps"), Some(1));
+        assert_eq!(get("alias.cached_over_wc.bytes"), Some(PAGE as u64));
+        assert_eq!(get("alias.wc_over_wc.maps"), None, "first views are not second ones");
+        assert!(get("mem.mapped.wc.bytes").unwrap() >= 2 * PAGE as u64);
+        released(wc);
+        released(cached);
     }
 }

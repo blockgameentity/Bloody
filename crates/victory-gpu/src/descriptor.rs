@@ -1877,6 +1877,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
+    crate::counters::memory::read_sampled(crate::counters::memory::Reader::Descriptor, handle, 12);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
@@ -1887,6 +1888,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
+    crate::counters::memory::read_sampled(crate::counters::memory::Reader::Descriptor, handle, 12);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag != VIEW_TAG {

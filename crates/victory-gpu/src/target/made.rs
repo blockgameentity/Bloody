@@ -28,6 +28,7 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     if (ptr as u64).saturating_add(texture.size) > end {
         return None;
     }
+    crate::counters::memory::read(crate::counters::memory::Reader::Detile, ptr as u64, texture.size);
     let mip = layout.mips.first()?;
     let row = mip.width as usize * layout.desc.element_bytes as usize;
     let rows = mip.height as usize;
@@ -140,6 +141,8 @@ pub(crate) fn retire(key: usize) {
     }
     let target = TARGETS.lock().as_mut().and_then(|targets| targets.remove(&key));
     if let Some(target) = target {
+        let d = target.image.description();
+        crate::counters::image_gone(victory_vulkan::upload::byte_size(d.format, d.width, d.height).unwrap_or(0));
         crate::remap::retire(Box::new(target));
     }
 }
@@ -166,6 +169,7 @@ fn keep_shadow(key: usize, start: u64, len: u64) {
     // SAFETY: the image was just uploaded from these bytes, so they are
     // mapped and readable.
     let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) }.to_vec();
+    crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len);
     SHADOWS
         .lock()
         .get_or_insert_with(HashMap::new)
@@ -237,6 +241,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // which the title keeps alive while it is in use; the length is the
         // one it was uploaded with.
         let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
+        crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, *start, bytes.len() as u64);
         let Some((first, last)) = changed_span(now, bytes) else {
             return;
         };
