@@ -229,7 +229,7 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .rev()
-                        .map(|b| format!("\n      {:#06x} {}", b.offset, b.text(wave64)))
+                        .map(|b| format!("\n      {:#06x} {}", b.offset, b.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")))
                         .collect();
                     text.push_str(&before.concat());
                     // How far the code this container holds runs, so a far
