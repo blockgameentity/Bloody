@@ -2,19 +2,18 @@
 //!
 //! The card that runs the title also runs the user's session, and it was lost
 //! twice on 2026-12-04, both times after runs had faulted it earlier in the
-//! same boot (history in [`crate::gpu_strikes`]). Two rules, from the kernel
-//! log of **this boot** and the strike ledger:
+//! same boot (history in [`crate::gpu_strikes`]).
 //!
-//! - **Before a run** ([`preflight`]): refuse while this boot has any
-//!   card-level line, or [`crate::gpu_strikes::STRIKES_PER_BOOT`] faulting
-//!   runs (distinct pids with a channel-fault Xid, plus runs whose timeline
-//!   froze). Only a reboot lifts it: there is no cool-down to wait out and no
-//!   file to delete.
-//! - **During a run** ([`Watch`]): stop the child at the first card-level line,
-//!   or at the first channel fault of its own process group, instead of letting
-//!   it keep feeding a GPU that is already failing.
+//! **The boot-wide lock is gone** (user decision, 2026-12-05): it refused every
+//! run until a reboot after two faulting runs, which made GPU work hostage to
+//! any earlier mistake in the boot. [`preflight`] now only reports what this
+//! boot's kernel log and strike ledger hold; it never refuses.
 //!
-//! `VICTORY_GPU_GUARD=off` disables both. Agents use it only when the user
+//! **During a run** ([`Watch`]) is the protection that stays: stop the child at
+//! the first card-level line, or at the first channel fault of its own process
+//! group, instead of letting it keep feeding a GPU that is already failing.
+//!
+//! `VICTORY_GPU_GUARD=off` disables the watch. Agents use it only when the user
 //! said so for that run, in that message.
 
 use std::collections::BTreeSet;
@@ -159,7 +158,9 @@ pub fn assess(log: &str, strikes: &[Strike], limit: usize) -> std::result::Resul
     Ok(runs.len())
 }
 
-/// Fails when the GPU should not be given a run now. Prints its verdict.
+/// Reports what this boot's GPU history holds. Never refuses: the boot-wide
+/// lock was removed at the user's request. The in-run [`Watch`] is what stops
+/// a run that faults the card.
 pub fn preflight() -> Result<()> {
     if disabled() {
         println!("gpu guard      OFF (VICTORY_GPU_GUARD=off)");
@@ -172,7 +173,7 @@ pub fn preflight() -> Result<()> {
         String::new()
     });
     match assess(&log, &strikes, limit) {
-        Err(why) => bail!("gpu guard: refusing to start a GPU run: {why}"),
+        Err(why) => println!("gpu guard      note: {why}"),
         Ok(0) => println!("gpu guard      ok (no faults this boot; limit {limit} faulting runs per boot)"),
         Ok(n) => println!(
             "gpu guard      ok, but {n} of {limit} strikes this boot: {} more faulting run ends GPU work until a reboot",
@@ -278,13 +279,20 @@ mod tests {
     }
 
     #[test]
-    fn card_trouble_refuses_for_the_whole_boot() {
+    fn card_trouble_is_reported_for_the_whole_boot() {
         for line in [LOCKED, BAR1, TLB] {
-            let why = assess(line, &[], 2).expect_err("card-level refuses");
+            let why = assess(line, &[], 2).expect_err("card-level is reported");
             assert!(why.contains("reboot"), "{why}");
         }
         let stuck = Strike { kind: Kind::Card, pid: Some(9), detail: "did not die".into() };
         assert!(assess("", &[stuck], 2).is_err());
+    }
+
+    /// The boot-wide lock is gone: preflight reports the history and returns
+    /// Ok even when assess would have refused before.
+    #[test]
+    fn preflight_never_refuses() {
+        assert!(preflight().is_ok());
     }
 
     /// 07:12 Xid 31 (pid 787756), 07:17 Xid 109 + 31 (pid 798824): the

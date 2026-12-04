@@ -47,19 +47,18 @@ monitors are on it; the i7-14700K's Intel iGPU drives none). It was lost
   an `nvidia-smi` stuck in the driver and never wrote a report.
 
 So a driver that has had card-level trouble or MMU faults is **suspect until a
-reboot**, and the guard now counts per boot. Rules:
+reboot**. The guard counts per boot, but **the boot-wide lock is removed**
+(user decision, 2026-12-05: it made GPU work hostage to any earlier mistake in
+the boot). `victory-soak gpu-check` now reports this boot's history and exits 0.
+Rules:
 
 - **`victory-soak gpu-check` before any GPU work that is not a soak** (device
   tests, gate tests, `victory precompile`, `vulkaninfo` probes). Every soak run
   makes the same check itself. It reads this boot's kernel log and the strike
-  ledger `~/.cache/victory/gpu.strikes` (`gpu_strikes.rs`) and refuses **until
-  a reboot** after any card-level line this boot, or after **2 runs** that
-  faulted (distinct pids with Xid 13/31/43/109) or froze the GPU timeline
-  (`GPU TIMELINE FROZEN`, Xid or not). There is no cool-down and no file whose
-  removal lifts it. **A refusal means stop and tell the user**: never wait it
-  out, never loop on it, **never ask the user to delete `gpu.STOP` or any other
-  file** to get a run through. `VICTORY_GPU_GUARD=off` / `VICTORY_GPU_STRIKES=N`
-  only when the user says so for that run, in their own words, knowing the history above.
+  ledger `~/.cache/victory/gpu.strikes` (`gpu_strikes.rs`) and prints what it
+  finds — card-level lines, and faulting/frozen runs — but never refuses. Read
+  the note before starting a run: a boot with card-level trouble is still a
+  reason to stop and tell the user.
 - During a run the soak stops the child at the first card-level kernel line or
   a fault of its own process, records a strike for a frozen timeline, stops
   asking `nvidia-smi` once the run is in GPU trouble (every `nvidia-smi` call
