@@ -11,6 +11,7 @@ use victory_core::scenario;
 mod bisect_blank;
 mod bisect_hidden;
 mod gpu_bisect;
+mod gpu_guard;
 mod revision_bisect;
 mod budget;
 mod cli;
@@ -78,6 +79,12 @@ fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("picture") {
         let path = std::env::args().nth(2).context("picture <png>")?;
         return picture::show(&path);
+    }
+    // `victory-soak gpu-check`: whether the GPU may be given a run now (the
+    // same check every soak run makes first). Run it before any other GPU
+    // work too: device tests, gate tests, `victory precompile`.
+    if std::env::args().nth(1).as_deref() == Some("gpu-check") {
+        return gpu_guard::preflight();
     }
     let options = cli::parse(std::env::args_os().skip(1))?;
     if options.build {

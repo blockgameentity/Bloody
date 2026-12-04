@@ -43,6 +43,9 @@ pub fn soak_with_env(
     attempt_id: u64,
     extra_env: &[(&str, &str)],
 ) -> Result<Report> {
+    // Every run, not once per batch: a --repeat whose runs fault the GPU
+    // stops at the cool-down instead of feeding it more.
+    crate::gpu_guard::preflight()?;
     let rss_start = resident();
     let began = Instant::now();
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -203,6 +206,7 @@ pub fn soak_with_env(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
+    let gpu_watch = crate::gpu_guard::Watch::start(child.id());
 
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let last = Arc::new(Mutex::new(Instant::now()));
@@ -327,6 +331,13 @@ pub fn soak_with_env(
             && began.elapsed() >= at
         {
             snapshots.push(crate::stacks_at::take(child.id(), began.elapsed(), &tail));
+        }
+        if let Some(line) = gpu_watch.trouble() {
+            println!("gpu guard      stopped the run: {line}");
+            tracing::error!(%line, "gpu guard: the GPU driver reported trouble, run stopped");
+            end(&mut child);
+            stopped = Some("gpu guard: the GPU driver reported trouble");
+            break crate::run::reap(&mut child);
         }
         if began.elapsed() > options.for_duration {
             end(&mut child);
