@@ -829,6 +829,12 @@ fn host() -> Box<dyn Source> {
 /// a 1.2 s spacing ending at 14.8 s left slow boots on BRIGHTNESS. There is
 /// no host gamepad on Linux, so a run without a script could not leave the
 /// prompt at all.
+///
+/// `VICTORY_PAD` itself is a comma-separated `<at>:<BUTTON>` list (`script`),
+/// where `<at>` is a time in seconds (`2.8:A`, `2.8-3.4:A`) or a title frame
+/// (`f120:A`, PLAN §24 R1); the two mix in one list. A press with no end is
+/// held 0.25 s, or two frames. A frame entry needs `VICTORY_FRAME_STEP` and is
+/// refused by name, then skipped, without it.
 pub const DEFAULT_PAD: &str = "2.8:A,3.5:A,4.2:A,4.9:A,5.6:A,6.3:A,7.0:A,7.7:A,8.4:A,9.1:A,9.8:A,10.5:A,\
      11.2:A,11.9:A,12.6:A,13.3:A,14.0:A,14.7:A,15.4:A,16.1:A,16.8:A,17.5:A,18.2:A,18.9:A,19.6:A,20.3:A,\
      21.0:A,21.7:A,22.4:A,23.1:A,23.8:A,24.5:A";
@@ -846,7 +852,7 @@ pub const LEGAL_PAD: &str = "2.8:A,3.5:A,4.2:A,4.9:A,5.6:A,6.3:A,7.0:A,7.7:A,8.4
 
 /// The script `VICTORY_PAD` (`value`) asks for: unset is [`DEFAULT_PAD`];
 /// `legal` is [`LEGAL_PAD`]; empty, `0`, `off` or `none` is no pad at all.
-fn pad_script(value: Option<&str>) -> Option<String> {
+pub(crate) fn pad_script(value: Option<&str>) -> Option<String> {
     match value.map(str::trim) {
         None => Some(DEFAULT_PAD.to_owned()),
         Some("legal") => Some(LEGAL_PAD.to_owned()),
@@ -854,6 +860,8 @@ fn pad_script(value: Option<&str>) -> Option<String> {
         Some(script) => Some(script.to_owned()),
     }
 }
+
+mod script;
 
 #[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
@@ -866,50 +874,18 @@ fn host() -> Box<dyn Source> {
     // `VICTORY_PAD_FILE` (steered live, see `pad_file`) also needs the scripted pad.
     let from_file = std::env::var_os("VICTORY_PAD_FILE").is_some();
     if let Some(raw) = pad_script(std::env::var("VICTORY_PAD").ok().as_deref()).or(from_file.then(String::new)) {
-        let mut events: Vec<(Duration, Duration, u32)> = Vec::new();
-        for entry in raw.split(',') {
-            let Some((at, btn)) = entry.trim().split_once(':') else { continue };
-            let bit = match btn.trim().to_ascii_uppercase().as_str() {
-                "A" => A,
-                "B" => B,
-                "X" => X,
-                "Y" => Y,
-                "MENU" | "START" => MENU,
-                "VIEW" | "BACK" => VIEW,
-                "UP" => UP,
-                "DOWN" => DOWN,
-                "LEFT" => LEFT,
-                "RIGHT" => RIGHT,
-                "LB" => LEFT_SHOULDER,
-                "RB" => RIGHT_SHOULDER,
-                // Not buttons: a stick pushed to its end, a trigger pulled
-                // (`STICK` bits, turned into axes when the state is read).
-                "LS_UP" => STICK,
-                "LS_DOWN" => STICK << 1,
-                "LS_LEFT" => STICK << 2,
-                "LS_RIGHT" => STICK << 3,
-                "RS_UP" => STICK << 4,
-                "RS_DOWN" => STICK << 5,
-                "RS_LEFT" => STICK << 6,
-                "RS_RIGHT" => STICK << 7,
-                "LT" => STICK << 8,
-                "RT" => STICK << 9,
-                _ => continue,
-            };
-            let parse_t = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
-            let Some((from, to)) = (match at.split_once('-') {
-                Some((a, b)) => parse_t(a).zip(parse_t(b)),
-                None => parse_t(at).map(|t| (t, t + Duration::from_millis(250))),
-            }) else {
-                continue;
-            };
-            events.push((from, to, bit));
-        }
-        if !events.is_empty() || from_file {
-            tracing::info!(count = events.len(), raw = %raw, "scripted gamepad active (VICTORY_PAD)");
+        let script = script::parse(&raw, victory_core::frame_clock::enabled());
+        if !script.is_empty() || from_file {
+            tracing::info!(
+                count = script.presses.len(),
+                frames = script.frames(),
+                seconds = script.presses.len() - script.frames(),
+                raw = %raw,
+                "scripted gamepad active (VICTORY_PAD)"
+            );
             struct ScriptedPad {
                 start: Instant,
-                events: Vec<(Duration, Duration, u32)>,
+                script: script::Script,
             }
             impl Source for ScriptedPad {
                 fn pad(&mut self, slot: usize) -> Option<PadState> {
@@ -917,12 +893,8 @@ fn host() -> Box<dyn Source> {
                         return None;
                     }
                     let now = self.start.elapsed();
-                    let mut buttons = 0u32;
-                    for &(from, to, bit) in &self.events {
-                        if (from..to).contains(&now) {
-                            buttons |= bit;
-                        }
-                    }
+                    let frame = victory_core::frame_clock::frame();
+                    let mut buttons = self.script.buttons(now, frame);
                     buttons |= pad_file::buttons();
                     let on = |n: u32| buttons & (STICK << n) != 0;
                     let axis = |plus: u32, minus: u32| f32::from(u8::from(on(plus))) - f32::from(u8::from(on(minus)));
@@ -943,7 +915,7 @@ fn host() -> Box<dyn Source> {
             }
             return Box::new(ScriptedPad {
                 start: Instant::now(),
-                events,
+                script,
             });
         }
     }

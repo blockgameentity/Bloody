@@ -96,6 +96,13 @@ pub fn now() -> Option<u64> {
     clock().map(|c| c.now(real_ns()))
 }
 
+/// The current title frame: presents seen so far (`0` before the first), or
+/// `None` when the frame clock is off, because frame numbers do not exist
+/// without a locked clock. Input scripts key on this (`VICTORY_PAD`'s `f<N>:`).
+pub fn frame() -> Option<u64> {
+    clock().map(|c| c.presents.load(Ordering::Acquire))
+}
+
 /// Presents seen, and lock breaks (frames reached by real time).
 pub fn presents() -> u64 {
     clock().map_or(0, |c| c.presents.load(Ordering::Acquire))
