@@ -12,21 +12,23 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `d145ccc8` (2026-12-04) for the boot run, `9a49dd7` (2026-12-05) for the staging/P4 runs below.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `2bc90ef` (2026-12-05) for the game-load run below.
 
-**Where it stops: the game loads and streams textures without exhausting the GPU, but the frame goes black.** The first-run flow, the legal screens, Settings and the loading key art all draw; with a saved profile the title goes on into the game load, streams its textures through DirectStorage and presents. The last frame is still **solid black** — the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw. The old BAR1 exhaustion and the GPU timeline freezes that followed it are gone.
+**Where it stops: the game loads, streams its textures and draws its own picture.** The first-run flow, the legal screens, Settings, the loading key art and the game load all render; with a saved profile the title goes on into the game load, streams its textures through DirectStorage and presents the title's own frame at 3840x2160. The old BAR1 exhaustion and the GPU timeline freezes that followed it are gone, and so is the black frame.
 
-Game load (saved-profile copies, default pad, `--for 30 --max-rss 16384`, staging uploads + P4 image blocks, `target/loop/main-load-{stage1,run2,run3}`):
+Game load (saved-profile copy, default pad, `--for 20 --max-rss 16384`, staging uploads + P4 image blocks + the Set 1 slot-mask fix, `target/loop/main-load-fix`):
 
 | Metric | Measured |
 |---|---|
-| Frames presented | **6,984 – 7,069** in 30 s, still running at the cap |
-| Picture | **solid black** once loading is under way (pre-existing on this base; also with `VICTORY_HOST_IMAGE_COPY=1`) |
-| How it ends | 3 of 3 runs **still running** at 30 s: no `GPU TIMELINE FROZEN`, no Xid, no kernel lines |
+| Frames presented | **6,243** in 20.6 s, still running at the cap |
+| Picture | **3840x2160 drawn**: 2,185 colours of 4,096 sampled; **6,915,806 non-bg pixels (83.38%)**, bbox (0,146)..(3839,2159) |
+| How it ends | **still running** at 20 s: no `GPU TIMELINE FROZEN`, no Xid, no kernel lines |
 | BAR1 | **Fixed.** Uploads go through a 128 MiB staging ring into plain VRAM; P4 suballocates images in 256 MiB blocks. P4B: 256 x 4 MiB images cost 1.2 MiB of BAR1 (4 KiB/image) vs 1,024 MiB dedicated. No more `can't alloc VA space` |
-| Textures | 39,705 / 40,324 / 47,430 staging uploads per run, 3 mapped refreshes each, 0 host copies |
-| Memory | **13.6–14.2 GB peak RSS**, **14.5–14.7 GB VRAM** (this process) |
-| Validation | 0 VUIDs on the staging path; one pre-existing dynamic-state VUID fixed in `5c221bb` |
+| Textures | 32,936 staging uploads, 0 host copies; 22 pipelines built, 0 translation refusals, 0 readback timeouts |
+| Memory | **11.4 GB peak RSS**, **12.1 GB VRAM** (this process) |
+| Validation | 0 VUIDs; the dynamic color-write-mask VUID was fixed in `5c221bb` |
+
+The black frame was a slot-index bug, not a black texture: the emitter masked the Set 1 texture slot with `& 255`, but Set 1 has 65,536 entries and the texture rings use slots 128 and up. The full-screen composite (`331104cb50a9654b`) sampled slot 319 and read slot 63 — a different texture. The mask is now `SAMPLED_COUNT - 1` (`2bc90ef`).
 
 Boot (fresh data dir, `--for 20`, the README command below with `VICTORY_HOST_IMAGE_COPY` off, `target/loop/readme`): 871 HLE imports bound across 8 DLLs + exe, **4,528 frames in 20 s**, 0 VUIDs, 0 Xid, 0 NVRM kernel lines, 8.0 GB RSS, 7.8 GB VRAM. The frame was **blank (#00000000)**: with host image copy off, mapped textures (glyph cache, UI) are never refreshed (1,988 x "mapped texture's written rows did not reach its image ... no host image copy"), so host copy stays the default. The last boot with it on drew LEGAL NOTICES complete (7.94M non-bg px, [legal screen](docs/status/legal-screen.png)).
 
@@ -39,15 +41,16 @@ scripts/shell ./target/debug/victory-soak \
 
 ### The status picture
 
-![Solid black frame during the game load](docs/status/game-load-black.png)
+![The game-load frame: the title's own picture at 3840x2160](docs/status/game-load.png)
 
-*The last frame of `target/loop/p0c-7` (game load, 69 s, `GPU TIMELINE FROZEN`, Xid 31): **solid black, every pixel**. It is the title's own full-screen composite (`331104cb50a9654b`) sampling a black or stand-in texture, not a dropped draw.*
+*The last frame of `target/loop/main-load-fix` (saved-profile game load, 20.6 s, revision `2bc90ef`): **3840x2160, 2,185 colours, 6,915,806 non-bg pixels (83.38%)**. The full-screen composite (`331104cb50a9654b`) draws the title's own scene; the black frame was the Set 1 slot mask, not the texture path.*
 
 ### What moved since the last Status
-1. **The BAR1 wall is gone**: uploads now go through a mapped staging ring into plain VRAM, and P4 suballocates images in 256 MiB blocks. P4B measured BAR1 charged per memory object (4 KiB per image in blocks vs 4 MiB per image dedicated), and 3/3 saved-profile loads ran clean to 30 s where every host-copy run used to run BAR1 out at ~26k textures and freeze.
-2. **Gates G4, G5 and G6 pass** (RTX 4090): descriptor-heap images without `VkImageView` objects (no remap table needed: the title's 341,410 high-water fits), BC block-texel views for GPU detile, and shared-memfd host-pointer imports. P5(a) lazy textures is ported and opt-in (`VICTORY_TEX_LAZY=1`).
-3. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
-4. **GPU safety** (after a session of soaks locked the whole card and took the desktop down): `victory-soak` refuses to start while the kernel log shows GPU trouble and stops a run at the first card-level line (`victory-soak gpu-check`); gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
+1. **The black frame is fixed**: the composite was never sampling a black texture. The emitter masked the Set 1 slot with `& 255` while the texture rings use slots 128 and up, so the title's full-screen composite read a different texture. The mask is now `SAMPLED_COUNT - 1` (`2bc90ef`), and the game load draws 2,185 colours / 83.38% non-bg pixels at 3840x2160.
+2. **The BAR1 wall is gone**: uploads now go through a mapped staging ring into plain VRAM, and P4 suballocates images in 256 MiB blocks. P4B measured BAR1 charged per memory object (4 KiB per image in blocks vs 4 MiB per image dedicated), and 3/3 saved-profile loads ran clean to 30 s where every host-copy run used to run BAR1 out at ~26k textures and freeze.
+3. **Gates G4, G5 and G6 pass** (RTX 4090): descriptor-heap images without `VkImageView` objects (no remap table needed: the title's 341,410 high-water fits), BC block-texel views for GPU detile, and shared-memfd host-pointer imports. P5(a) lazy textures is ported and opt-in (`VICTORY_TEX_LAZY=1`).
+4. **P0 of `PLAN.md`** (memory homes and stall-free textures): always-on counters in `report.json` (per-texture stage times, title memory by cache class, our reads of it, heap high-water), `VK_KHR_device_fault` reports, gate tests G1 (placed map of ReBAR memory, PASS) and G2 (unmap RESERVE, PASS).
+5. **GPU safety**: `victory-soak gpu-check` reads this boot's kernel log and the strike ledger and reports what it finds; the in-run watch stops a child at the first card-level line. The boot-wide lock that refused every run after two faulting runs was removed on request (`11312f9`), and gate tests are opt-in; G3 (dma-buf alias of ReBAR) is disabled: it faulted the card.
 
 ### The tooling this session added
 
@@ -96,9 +99,9 @@ The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
 `victory-soak gpu-check`.
 
 
-### Coming soon: memory homes and stall-free textures
+### Next: memory homes and stall-free textures
 
-The present crawl, the BAR1 exhaustion and the black frame all come from one place, the texture path. Today every streamed texture becomes a Vulkan image eagerly, inline on the title's own threads, with its own host import (~1.7 ms each, ~8.4k per load), its own `VkDeviceMemory` and its own BAR1 mapping, and the CPU detiles and uploads every texel, whether or not a draw ever samples it.
+The present crawl and the BAR1 exhaustion came from one place, the texture path; the black frame turned out to be a slot-index bug in the emitter, fixed in `2bc90ef`. Today every streamed texture becomes a Vulkan image eagerly, inline on the title's own threads, with its own host import (~1.7 ms each, ~8.4k per load), its own `VkDeviceMemory` and its own BAR1 mapping, and the CPU detiles and uploads every texel, whether or not a draw ever samples it.
 
 The idea behind the next phases: **the title already tells us where its memory belongs.** A console title marks each allocation cached, uncached or write-combined, and keeps GPU data (textures, meshes, constant uploads) in write-combined memory because CPU reads of it are slow there too. That is the same contract a PC's ReBAR VRAM has. So write-combined title memory will live **in VRAM, mapped at the title's own address**: the title writes straight into video memory, DirectStorage decompresses into it, the GPU reads it at full bandwidth, and RAM stops holding GPU data at all.
 
@@ -114,7 +117,7 @@ In order, starting now:
 4. **The descriptor heap as a Vulkan descriptor heap**: descriptor writes become plain byte writes (µs instead of up to 4 s per publish).
 5. **Write-combined memory in VRAM**, then a VRAM budget with priorities and sparse binding for the largest textures, and **DirectStorage decoding on the GPU** (BCPack in a compute shader, straight into VRAM).
 
-The target for all of it: presents keep pace with the title's submissions through the game load, no guest thread inside our code, tens of imports per run instead of thousands, and the title's own picture instead of a black frame.
+The target for all of it: presents keep pace with the title's submissions through the game load, no guest thread inside our code, and tens of imports per run instead of thousands.
 
 ## Architecture & workspace layout
 
