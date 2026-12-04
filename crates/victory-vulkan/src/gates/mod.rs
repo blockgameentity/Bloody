@@ -14,6 +14,7 @@
 
 mod g1_placed;
 mod g2_reserve;
+mod g3_dmabuf;
 mod host;
 
 use std::ffi::{CStr, c_void};
@@ -61,7 +62,18 @@ pub(crate) fn say(gate: &str, verdict: &str, text: &str) {
 impl Gate {
     /// Opens an instance and a device with `extensions`, or `None` (after a
     /// SKIP line) when the machine has no driver or lacks one of them.
+    ///
+    /// Opt-in (`VICTORY_GATES=G1,G2` or `all`): gates drive the desktop's own
+    /// GPU through placed maps, dma-buf aliases and raw compute on them. G3
+    /// MMU-faulted the RTX 4090 and its rerun was followed by a lockup of the
+    /// whole card (2026-12-04, desktop session lost), so a plain
+    /// `cargo nextest run -p victory-vulkan` must never reach one.
     pub fn open(name: &'static str, extensions: &[&'static CStr]) -> Option<Gate> {
+        let wanted = std::env::var("VICTORY_GATES").unwrap_or_default();
+        if wanted != "all" && !wanted.split(',').any(|w| w.trim() == name) {
+            say(name, "SKIP", "opt-in: VICTORY_GATES=<name>[,...] (check `victory-soak gpu-check` first)");
+            return None;
+        }
         let entry = crate::loader::entry().ok()?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"victory-gate")
