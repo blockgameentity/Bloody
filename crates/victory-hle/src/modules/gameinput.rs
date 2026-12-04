@@ -1858,7 +1858,7 @@ mod host {
     /// With or without focus, as [`scripted`]. The keys held now.
     fn live() -> Vec<u8> {
         use std::io::{Read, Seek, SeekFrom};
-        use std::sync::Mutex;
+        use parking_lot::Mutex;
         static KEYS: Mutex<Vec<LiveKey>> = Mutex::new(Vec::new());
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
@@ -1888,7 +1888,7 @@ mod host {
                     // Whole lines only; a line still being written waits.
                     let Some(end) = rest.rfind('\n') else { continue };
                     let lines: String = rest.drain(..=end).collect();
-                    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut keys = KEYS.lock();
                     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
                         match live_line(line, read) {
                             Some(key) => keys.push(key),
@@ -1899,7 +1899,7 @@ mod host {
             });
         });
         let now = Instant::now();
-        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys = KEYS.lock();
         keys.retain(|k| now < k.from + k.hold);
         keys.iter().filter(|k| k.from <= now).map(|k| k.vk).collect()
     }
