@@ -6,7 +6,7 @@
 use crate::mask;
 use crate::op::{Dest, Op};
 use crate::reg::{ALL_LANES, Lanes, WAVE_LANES};
-use crate::run::{Field, Operands, Source, run_one};
+use crate::run::{Field, Operands, Source, run_one, run_wave};
 
 const INT_MIN: u32 = 0x8000_0000;
 
@@ -333,6 +333,62 @@ fn every_op_round_trips_through_its_mnemonic() {
         assert!(!info.pair || info.dest == Dest::Sgpr);
     }
     assert_eq!(Op::from_name("v_not_an_opcode"), None);
+}
+
+#[test]
+fn every_opcode_runs_through_the_wave_entry_point() {
+    // A fuzz harness hands an opcode, its operand values and a lane count to
+    // `run_wave` — no encoding, no register file. An opcode with no arm behind
+    // it panics here rather than answering, so this is the completeness check
+    // the API's doc comment promises.
+    let sources = [Source::of(0x3f80_0000), Source::of(2), Source::of(3)];
+    for op in Op::ALL {
+        let out = run_wave(*op, &Operands::with(&sources), 32);
+        // A lane above the wave's width is never written, whatever EXEC says:
+        // it keeps the first source's word there. Only a value instruction
+        // writes lanes at all.
+        if op.info().dest != Dest::Vgpr {
+            continue;
+        }
+        for lane in 32..WAVE_LANES {
+            assert_eq!(
+                out.vector[lane],
+                sources[0].lanes[lane],
+                "{} wrote lane {lane} of a wave32",
+                op.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn run_wave_answers_lanes_scc_vcc_and_exec() {
+    // A value instruction: one word per executing lane, the rest untouched.
+    let a: Source = Source { scalar: 0, lanes: [7; WAVE_LANES], high: [0; WAVE_LANES] };
+    let out = run_wave(Op::VNotB32, &Operands::with(&[a]).exec(0b101), 64);
+    assert_eq!(out.vector[0], !7);
+    assert_eq!(out.vector[1], 7, "lane 1 does not execute");
+    assert_eq!(out.vector[2], !7);
+    // A scalar compare: the condition code, whatever EXEC says.
+    let out = run_wave(Op::SCmpLtU32, &Operands::with(&[1.into(), 2.into()]).exec(0), 32);
+    assert!(out.scc, "a scalar instruction is uniform");
+    // A vector compare: VCC over the wave, lanes outside EXEC keeping theirs.
+    let out = run_wave(Op::VCmpEqU32, &Operands::with(&[5.into(), 5.into()]).exec(0b111).vcc(1u64 << 9), 32);
+    assert_eq!(out.vcc, 0b111 | 1 << 9);
+    // ... and a wave32 compare cannot set a lane above 31.
+    let out = run_wave(Op::VCmpEqU32, &Operands::with(&[5.into(), 5.into()]), 32);
+    assert_eq!(out.vcc, 0xffff_ffff);
+    // A `v_cmpx_*` narrows EXEC.
+    let out = run_wave(Op::VCmpxLtU32, &Operands::with(&[1.into(), 2.into()]).exec(0b1111), 32);
+    assert_eq!(out.exec, 0b1111);
+    // The carries fold from lane to lane: 0xffff_ffff + 1 at every lane is
+    // zero with every lane carrying.
+    let out = run_wave(Op::VAddCoU32, &Operands::with(&[0xffff_ffff.into(), 1.into()]), 64);
+    assert!(out.vector.iter().all(|&word| word == 0));
+    assert_eq!(out.vcc, u64::MAX);
+    // A lane count past the wave's width is clamped, and zero is clamped up.
+    assert_eq!(run_wave(Op::VCmpTU32, &Operands::new(), 999).vcc, u64::MAX);
+    assert_eq!(run_wave(Op::VCmpTU32, &Operands::new(), 0).vcc, 1);
 }
 
 #[test]

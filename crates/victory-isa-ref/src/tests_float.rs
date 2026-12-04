@@ -5,7 +5,7 @@
 //! the fused-against-unfused multiply-add, and the clamp bit.
 
 use crate::op::Op;
-use crate::run::{Operands, Source, run_one};
+use crate::run::{Operands, Source, run_one, run_wave};
 
 const NAN: u32 = 0x7fc0_0000;
 const PINF: f32 = f32::INFINITY;
@@ -183,6 +183,152 @@ fn fma_is_fused_and_mad_is_not() {
     assert_eq!(f(Op::VFmaF32, &[0.0, 2.0, -0.0]).to_bits(), 0);
 }
 
+// --- frexp: the pair that multiplies back ---------------------------------
+
+/// The mantissa and the exponent of one `f32`, through the two instructions.
+fn frexp(x: f32) -> (u32, i32) {
+    let mant = run_one(Op::VFrexpMantF32, &Operands::with(&[Source::of(x.to_bits())])).vector[0];
+    let exp = run_one(Op::VFrexpExpI32F32, &Operands::with(&[Source::of(x.to_bits())])).vector[0];
+    (mant, exp as i32)
+}
+
+#[test]
+fn frexp_splits_a_value_into_mant_and_exponent() {
+    // The manual's pairs, as bits: the mantissa is the significand with the
+    // exponent taken out, so it is exact and in [0.5, 1) in magnitude.
+    for (x, mant, exp) in [
+        (1.0f32, 0.5f32, 1),
+        (2.0, 0.5, 2),
+        (3.0, 0.75, 2),
+        (-3.0, -0.75, 2),
+        (0.5, 0.5, 0),
+        (0.1, f32::from_bits(0x3f4c_cccd), -3),
+        (f32::MAX, f32::from_bits(0x3f7f_ffff), 128),
+        (f32::MIN_POSITIVE, 0.5, -125),
+        // A subnormal: the hardware's own exponent for it, not a flush and
+        // not the zero its biased field would say.
+        (f32::from_bits(0x0040_0000), 0.5, -126),
+        (f32::from_bits(1), 0.5, -148),
+    ] {
+        assert_eq!(frexp(x), (mant.to_bits(), exp), "frexp({x:e})");
+        // The pair multiplies back exactly, which is the whole contract. In
+        // `f64` the power of two is exact and so is the product, so the only
+        // rounding is back onto `f32`.
+        let back = (f64::from(mant) * f64::powi(2.0, exp)) as f32;
+        assert_eq!(back.to_bits(), x.to_bits(), "mant * 2^exp for {x:e}");
+    }
+}
+
+#[test]
+fn frexp_of_zero_nan_and_infinity() {
+    for x in [0.0f32, -0.0] {
+        let (mant, exp) = frexp(x);
+        assert_eq!(exp, 0, "a zero has exponent zero");
+        assert_eq!(mant, x.to_bits(), "and keeps its own sign");
+    }
+    for x in [f32::INFINITY, f32::NEG_INFINITY] {
+        let (mant, exp) = frexp(x);
+        assert_eq!(exp, 0);
+        assert_eq!(mant, x.to_bits(), "an infinity is not split");
+    }
+    let (mant, exp) = frexp(f32::from_bits(NAN));
+    assert_eq!(exp, 0);
+    assert!(f32::from_bits(mant).is_nan());
+}
+
+// --- ldexp: the exponent is a count, not a biased field -------------------
+
+fn ldexp_of(value: f32, exponent: u32) -> f32 {
+    f32::from_bits(
+        run_one(
+            Op::VLdexpF32,
+            &Operands::with(&[Source::of(exponent), Source::of(value.to_bits())]),
+        )
+        .vector[0],
+    )
+}
+
+#[test]
+fn ldexp_scales_by_a_power_of_two() {
+    assert_eq!(ldexp_of(1.0, 3).to_bits(), 8.0f32.to_bits());
+    assert_eq!(ldexp_of(1.0, 0).to_bits(), 1.0f32.to_bits());
+    assert_eq!(ldexp_of(3.0, 4).to_bits(), 48.0f32.to_bits());
+    // A negative count, as the two's complement word a shader would pass.
+    assert_eq!(ldexp_of(1.0, (-1i32) as u32).to_bits(), 0.5f32.to_bits());
+    assert_eq!(ldexp_of(1.0, (-149i32) as u32).to_bits(), f32::from_bits(1).to_bits());
+    // Past the top of the range: an infinity, and past the bottom: a zero.
+    assert_eq!(ldexp_of(1.0, 128), f32::INFINITY);
+    assert_eq!(ldexp_of(1.0, (-150i32) as u32), 0.0);
+    // The count does not wrap: a count of 512 does not shift back down.
+    assert_eq!(ldexp_of(1.0, 512), f32::INFINITY);
+    assert_eq!(ldexp_of(1.0, (-512i32) as u32), 0.0);
+    // A zero, a NaN and an infinity pass through.
+    assert_eq!(ldexp_of(0.0, 5).to_bits(), 0.0f32.to_bits());
+    assert_eq!(ldexp_of(-0.0, 5).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(ldexp_of(f32::INFINITY, (-5i32) as u32), f32::INFINITY);
+    assert!(ldexp_of(f32::from_bits(NAN), 5).is_nan());
+    // A denormal in, a normal out: exact, because the scale is exact.
+    assert_eq!(
+        ldexp_of(f32::from_bits(1), 23).to_bits(),
+        f32::MIN_POSITIVE.to_bits(),
+        "the smallest subnormal scaled into the normals"
+    );
+    // frexp then ldexp puts the value back, over the interesting ones.
+    for x in [1.0f32, -3.0, f32::MAX, f32::MIN_POSITIVE, f32::from_bits(1)] {
+        let (mant, exp) = frexp(x);
+        let back = ldexp_of(f32::from_bits(mant), exp as u32);
+        assert_eq!(back.to_bits(), x.to_bits(), "round trip {x:e}");
+    }
+}
+
+// --- med3/min3/max3 on floats ---------------------------------------------
+
+fn med3(op: Op, a: f32, b: f32, c: f32) -> f32 {
+    let sources = [Source::of(a.to_bits()), Source::of(b.to_bits()), Source::of(c.to_bits())];
+    f32::from_bits(run_one(op, &Operands::with(&sources)).vector[0])
+}
+
+#[test]
+fn float_median_of_three() {
+    assert_eq!(med3(Op::VMed3F32, 1.0, 2.0, 3.0), 2.0);
+    assert_eq!(med3(Op::VMed3F32, 3.0, 1.0, 2.0), 2.0);
+    assert_eq!(med3(Op::VMed3F32, 2.0, 2.0, 1.0), 2.0);
+    assert_eq!(med3(Op::VMed3F32, -1.0, 0.0, 1.0), 0.0);
+    // A NaN is dropped by minNum/maxNum, so it is never the median unless it
+    // is in every operand.
+    assert_eq!(med3(Op::VMed3F32, f32::from_bits(NAN), 1.0, 2.0), 1.0);
+    assert!(med3(Op::VMed3F32, f32::from_bits(NAN), f32::from_bits(NAN), f32::from_bits(NAN)).is_nan());
+    // -0.0 sorts below +0.0 throughout.
+    assert_eq!(med3(Op::VMed3F32, -0.0, 0.0, 1.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(med3(Op::VMed3F32, -1.0, -0.0, 0.0).to_bits(), (-0.0f32).to_bits());
+    // min3/max3, the same two rules composed.
+    assert_eq!(med3(Op::VMin3F32, 2.0, -1.0, 3.0), -1.0);
+    assert_eq!(med3(Op::VMax3F32, 2.0, -1.0, 3.0), 3.0);
+    assert_eq!(med3(Op::VMin3F32, f32::from_bits(NAN), -1.0, PINF), -1.0);
+    assert_eq!(med3(Op::VMax3F32, f32::from_bits(NAN), -1.0, PINF), PINF);
+}
+
+// --- the wave-level entry point for the float ops -------------------------
+
+#[test]
+fn the_new_float_ops_run_over_a_whole_wave() {
+    // A `v_frexp_*` pair leaves the lanes outside EXEC alone, and answers the
+    // exponent as a signed word in the low bits.
+    let x = Source { scalar: 0, lanes: [0x4000_0000; 64], high: [0; 64] };
+    let out = run_wave(Op::VFrexpExpI32F32, &Operands::with(&[x]).exec(0b11), 32);
+    assert_eq!(out.vector[0], 2, "2.0 has exponent 2");
+    assert_eq!(out.vector[1], 2);
+    assert_eq!(out.vector[2], 0x4000_0000, "lane 2 does not execute");
+    // A wave32 cannot touch a lane above 31, whatever EXEC says.
+    let out = run_wave(Op::VFrexpExpI32F32, &Operands::with(&[x]).exec(1 << 40), 32);
+    assert_eq!(out.vector[40], 0x4000_0000);
+    // `v_ldexp_f32` at every lane of a wave64.
+    let value = Source::of(1.0f32.to_bits());
+    let shift = Source::of(4);
+    let out = run_wave(Op::VLdexpF32, &Operands::with(&[shift, value]), 64);
+    assert!(out.vector.iter().all(|&word| word == 16.0f32.to_bits()));
+}
+
 // --- the VOP3 clamp bit ---------------------------------------------------
 
 #[test]
@@ -198,4 +344,12 @@ fn the_clamp_bit_limits_a_float_result_to_0_1() {
     assert_eq!(clamped(Op::VMulLegacyF32, &[0.5, 0.5]), 0.25);
     // Cleared, the same instruction answers what it computed.
     assert_eq!(f(Op::VAddF32, &[2.0, 2.0]), 4.0);
+    // The new float ops take the same bit.
+    assert_eq!(clamped(Op::VMed3F32, &[0.0, 0.5, 2.0]), 0.5);
+    assert_eq!(clamped(Op::VMax3F32, &[0.0, 0.5, 2.0]), 1.0, "clamped to 1.0");
+    let out = run_one(
+        Op::VFrexpMantF32,
+        &Operands::with(&[Source::of(3.0f32.to_bits())]).with_clamp(true),
+    );
+    assert_eq!(out.vector[0], 0.75f32.to_bits());
 }

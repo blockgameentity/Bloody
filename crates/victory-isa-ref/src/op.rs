@@ -169,6 +169,11 @@ ops! {
     VMovB32      => "v_mov_b32", Vgpr, 1;
     VNotB32      => "v_not_b32", Vgpr, 1;
     VBfrevB32    => "v_bfrev_b32", Vgpr, 1;
+    // `v_frexp_mant_f32`/`v_frexp_exp_i32_f32` split a float into
+    // `mant * 2^exp`; `v_ldexp_f32` puts it back together.
+    VFrexpMantF32 => "v_frexp_mant_f32", Vgpr, 1;
+    VFrexpExpI32F32 => "v_frexp_exp_i32_f32", Vgpr, 1;
+    VLdexpF32    => "v_ldexp_f32", Vgpr, 2;
 
     // --- Vector (VOP2, and the same ops in VOP3 form) -----------------------
     // `v_addc_u32`/`v_subb_u32` take their carry in from VCC and write their
@@ -221,6 +226,36 @@ ops! {
     VMax3U32      => "v_max3_u32", Vgpr, 3;
     VMed3I32      => "v_med3_i32", Vgpr, 3;
     VMed3U32      => "v_med3_u32", Vgpr, 3;
+    VMed3F32      => "v_med3_f32", Vgpr, 3;
+    VMin3F32      => "v_min3_f32", Vgpr, 3;
+    VMax3F32      => "v_max3_f32", Vgpr, 3;
+
+    // --- Vector 16-bit packing (VOP3P) --------------------------------------
+    // One instruction, two 16-bit lanes: bits 15:0 of the destination is the
+    // operation on the *low* halves and bits 31:16 the same on the *high*
+    // halves, each half picked by `op_sel`/`op_sel_hi` (see
+    // [`crate::run::Operands::half_select`]). Every one of these is 16 bits
+    // wide, so a 16-bit shift count of 16 or more is a zero (or a sign fill)
+    // and the arithmetic wraps at 16 bits.
+    VPkMadI16       => "v_pk_mad_i16", Vgpr, 3;
+    VPkMulLoU16     => "v_pk_mul_lo_u16", Vgpr, 2;
+    VPkAddI16       => "v_pk_add_i16", Vgpr, 2;
+    VPkSubI16       => "v_pk_sub_i16", Vgpr, 2;
+    VPkLshlrevB16   => "v_pk_lshlrev_b16", Vgpr, 2;
+    VPkLshrrevB16   => "v_pk_lshrrev_b16", Vgpr, 2;
+    VPkAshrrevI16   => "v_pk_ashrrev_i16", Vgpr, 2;
+    VPkMaxI16       => "v_pk_max_i16", Vgpr, 2;
+    VPkMinI16       => "v_pk_min_i16", Vgpr, 2;
+    VPkMadU16       => "v_pk_mad_u16", Vgpr, 3;
+    VPkAddU16       => "v_pk_add_u16", Vgpr, 2;
+    VPkSubU16       => "v_pk_sub_u16", Vgpr, 2;
+    VPkMaxU16       => "v_pk_max_u16", Vgpr, 2;
+    VPkMinU16       => "v_pk_min_u16", Vgpr, 2;
+    VPkFmaF16       => "v_pk_fma_f16", Vgpr, 3;
+    VPkAddF16       => "v_pk_add_f16", Vgpr, 2;
+    VPkMulF16       => "v_pk_mul_f16", Vgpr, 2;
+    VPkMinF16       => "v_pk_min_f16", Vgpr, 2;
+    VPkMaxF16       => "v_pk_max_f16", Vgpr, 2;
 
     // --- Vector float (VOP2 and VOP3) ---------------------------------------
     // Exact IEEE-754, no fast-math: these are the ops where a wrong NaN or a

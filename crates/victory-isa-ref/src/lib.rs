@@ -18,8 +18,21 @@
 //!
 //! Scope so far is the first step of PLAN §24 R5: one wave, its exec mask, the
 //! SGPR/VGPR files, SCC and VCC ([`Wave`]), the integer ALU subset the
-//! translator accepts ([`Op`]), and a single-instruction entry point
-//! ([`run_one`]) taking operand values and answering outputs.
+//! translator accepts ([`Op`]), and two single-instruction entry points taking
+//! operand values and answering outputs — no encoding and no register file:
+//!
+//! - [`run_one`] evaluates one instruction at one field position, which is
+//!   what a per-lane comparison wants.
+//! - [`run_wave`] evaluates one instruction over a whole wave of 32 or 64
+//!   lanes and answers the destination's lanes, SCC, VCC and EXEC. **This is
+//!   the API a GPU fuzz harness uses**: `run_wave(op, &operands, 32)` has no
+//!   encoding, no register file and no state to carry between opcodes.
+//!
+//! The operands carry everything the instruction's mode bits select
+//! ([`Operands::with_clamp`], [`Operands::half_select`] for the packed forms'
+//! `op_sel`/`op_sel_hi`, [`Operands::float_mode`] for the `f16` denormal mode
+//! and NaN form), so an opcode's whole behaviour is reachable from the values
+//! a fuzz harness generates.
 //!
 //! The float half is here too, and it is where an emitter is easiest to get
 //! wrong: `v_add/sub/mul_f32`, `v_fma_f32` against `v_mad_f32` (one rounding
@@ -28,8 +41,14 @@
 //! `v_cmp_*_f32` family. **No fast-math**: every rule is IEEE-754 exact, and
 //! [`float`] says why min/max are written out rather than taken from `f32`.
 //!
-//! Still missing: 16-bit packing beyond `s_pack_ll_b32_b16`, `f64`, the
-//! transcendental and conversion forms, memory and wave control. Every vector
+//! The 16-bit half is [`half`]: IEEE-754 binary16 with the hardware's
+//! `minNum`/`maxNum`, its canonical NaN, and the `s_denorm_mode` subnormal
+//! rules; the packed VOP3P `v_pk_*` forms are one arm per opcode over its two
+//! lanes, and [`half::low`]/[`half::high`]/[`half::pack`] are how a harness
+//! loads and stores one lane of a pair.
+//!
+//! Still missing: `f64`, the transcendental and the conversion/round-mode
+//! forms, `v_fma_mix*`, the dot products, memory and wave control. Every vector
 //! op that was here has its SGPR form, and the compares carry the manual's
 //! whole predicate table, so a wrong predicate (`lt` for `le`, `ge` for `gt`)
 //! is a failing test rather than a picture nobody can explain.
@@ -39,6 +58,7 @@
 mod alu;
 mod bits;
 pub mod float;
+pub mod half;
 pub mod mask;
 pub mod op;
 pub mod program;
@@ -52,9 +72,11 @@ mod tests_edges;
 #[cfg(test)]
 mod tests_float;
 #[cfg(test)]
+mod tests_half;
+#[cfg(test)]
 mod tests_replay;
 
 pub use op::{Dest, Op, OpInfo};
 pub use program::{Inst, Program, Reg};
 pub use reg::{Lanes, Mask, SGPR_COUNT, VGPR_COUNT, WAVE_LANES, Wave};
-pub use run::{Field, Operands, Outputs, Source, run_one};
+pub use run::{Field, Operands, Outputs, Source, run_one, run_wave};

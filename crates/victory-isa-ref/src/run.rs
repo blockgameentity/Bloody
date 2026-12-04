@@ -6,6 +6,7 @@
 //! check against the emitter's SPIR-V one opcode at a time.
 
 use crate::alu;
+use crate::half::DenormMode;
 use crate::op::{Dest, Op};
 use crate::reg::{ALL_LANES, Lanes, Mask, WAVE_LANES};
 
@@ -107,6 +108,18 @@ pub struct Operands {
     /// The VOP3 `clamp` bit: whether a float result is limited to `0.0..=1.0`.
     /// No operand of any other kind reads it.
     pub clamp: bool,
+    /// How the 16-bit float forms treat subnormals: `s_denorm_mode` `[3:2]`.
+    /// Only the packed `f16` forms read it.
+    pub denorm: DenormMode,
+    /// Whether a 16-bit NaN answers the hardware's canonical `0xfe00` rather
+    /// than the bits the input carried. Only the packed `f16` forms read it.
+    pub canonical_nan: bool,
+    /// The VOP3P half selectors of the packed `v_pk_*` forms: bit `i` says
+    /// source `i`'s *low* 16-bit lane reads the **upper** half of its word
+    /// rather than the lower one.
+    pub op_sel: u8,
+    /// The same for the *high* 16-bit lane of the destination.
+    pub op_sel_hi: u8,
 }
 
 impl Default for Operands {
@@ -120,6 +133,10 @@ impl Default for Operands {
             literal: 0,
             field: Field::default(),
             clamp: false,
+            op_sel: 0,
+            op_sel_hi: 0,
+            denorm: DenormMode::Dependent,
+            canonical_nan: true,
         }
     }
 }
@@ -176,9 +193,44 @@ impl Operands {
         self
     }
 
+    /// The same operands with the VOP3P half selectors: bit `i` of `op_sel`
+    /// says source `i`'s low lane reads the upper half of its word, and bit
+    /// `i` of `op_sel_hi` the same for the high lane. Only the packed `v_pk_*`
+    /// forms read them. The default (zero) is the **low** half of every source
+    /// for both lanes, which is the hardware's rule; the assembled form of a
+    /// `v_pk_*` passes `op_sel_hi` `0b111` so the high lane reads the high
+    /// halves.
+    pub fn half_select(mut self, op_sel: u8, op_sel_hi: u8) -> Operands {
+        self.op_sel = op_sel;
+        self.op_sel_hi = op_sel_hi;
+        self
+    }
+
     /// The VOP3 clamp bit, which a float result applies before it is stored.
     pub(crate) fn clamp(&self) -> bool {
         self.clamp
+    }
+
+    /// The same operands with the 16-bit float mode: how subnormals are
+    /// treated ([`DenormMode`]) and which NaN a 16-bit result answers
+    /// (`canonical`: the hardware's `0xfe00`, or the input's own bits).
+    ///
+    /// A GPU fuzz harness sets this per lane from the shader's `s_denorm_mode`
+    /// and from which of the two the emitted SPIR-V was written to answer.
+    pub fn float_mode(mut self, denorm: DenormMode, canonical: bool) -> Operands {
+        self.denorm = denorm;
+        self.canonical_nan = canonical;
+        self
+    }
+
+    /// Which 16-bit half of source `i` the destination's `high` half reads:
+    /// `op_sel_hi` picks for the high lane, `op_sel` for the low one.
+    pub(crate) fn from_high(&self, i: usize, high: bool) -> bool {
+        if i >= 3 {
+            return false;
+        }
+        let sel = if high { self.op_sel_hi } else { self.op_sel };
+        sel >> i & 1 != 0
     }
 
     /// Source `i`, as the instruction reads it at the field's lane.
@@ -194,6 +246,16 @@ impl Operands {
         let low = u64::from(self.sources[i].lane(lane));
         let high = u64::from(self.sources[i].high.get(lane).copied().unwrap_or(0));
         high << 32 | low
+    }
+
+    /// The 16-bit float mode the packed `f16` forms read: the denormal mode,
+    /// the NaN form and the clamp bit.
+    pub(crate) fn half_mode(&self) -> crate::half::Mode {
+        crate::half::Mode {
+            denorm: self.denorm,
+            canonical_nan: self.canonical_nan,
+            clamp: self.clamp,
+        }
     }
 
     /// The VCC bit at the field's lane.
@@ -268,4 +330,77 @@ impl Outputs {
 /// ```
 pub fn run_one(op: Op, operands: &Operands) -> Outputs {
     alu::eval(op, operands, operands.field)
+}
+
+/// Run one instruction over a whole wave of `lanes` lanes, the entry point a
+/// GPU fuzz harness wants.
+///
+/// `operands` supplies the sources (uniform or one value per lane), the EXEC
+/// mask and the scalar/VCC inputs; `lanes` is the wave's width, 32 or 64. The
+/// answer is what the instruction leaves behind for the whole wave:
+///
+/// - [`Outputs::vector`] holds one word per lane, with the lanes outside EXEC
+///   left at their input value — the shape a comparison with the emitter's
+///   destination register wants, and [`Outputs::masked`] is not needed on top
+///   of it.
+/// - [`Outputs::scalar`] is the scalar result (a `Dest::Sgpr`/`Dest::Scc`
+///   instruction), and [`Outputs::pair`] its 64-bit form.
+/// - [`Outputs::scc`] is the new condition code; a scalar instruction runs
+///   once, whatever EXEC says, because it is uniform.
+/// - [`Outputs::vcc`] is the wave's compare mask, or the per-lane carries of
+///   a `v_add_co_*`/`v_addc_u32`, folded lane by lane from the input VCC.
+/// - [`Outputs::exec`] is the new EXEC of a `v_cmpx_*`.
+///
+/// Lanes at or above `lanes` never execute, whatever EXEC says: a wave32
+/// instruction cannot touch lane 32.
+///
+/// ```
+/// use victory_isa_ref::{Op, Operands, Source, run_wave};
+///
+/// // 0xffff_ffff + 1 wraps to zero at every lane, and every lane carries.
+/// let operands = Operands::with(&[Source::of(0xffff_ffff), Source::of(1)]);
+/// let out = run_wave(Op::VAddCoU32, &operands, 32);
+/// assert!(out.vector[..32].iter().all(|&word| word == 0));
+/// assert_eq!(out.vcc, 0xffff_ffff);
+/// ```
+pub fn run_wave(op: Op, operands: &Operands, lanes: u32) -> Outputs {
+    let width = width_mask(lanes.clamp(1, WAVE_LANES as u32));
+    let args = Operands { exec: operands.exec & width, ..operands.clone() };
+    // A scalar instruction is uniform: it runs once, whatever EXEC says.
+    if op.info().dest.is_scalar() {
+        return alu::eval(op, &args, args.field);
+    }
+    // A compare answers for the whole wave at once, so it runs once too.
+    let mut out = alu::eval(op, &args, args.field);
+    if matches!(op.info().dest, Dest::Vcc | Dest::Exec) {
+        out.vcc &= width;
+        out.exec &= width;
+        return out;
+    }
+    // A value instruction runs per executing lane, with the carries folded in
+    // lane order so each lane reads the one the lane below it left.
+    let mut vector = args.sources[0].lanes;
+    let mut carry = args.vcc;
+    for lane in 0..WAVE_LANES {
+        if args.exec >> lane & 1 == 0 {
+            continue;
+        }
+        let lane_args = Operands { field: Field::at(lane), vcc: carry, ..args.clone() };
+        let lane_out = alu::eval(op, &lane_args, lane_args.field);
+        vector[lane] = lane_out.vector[lane];
+        if op.info().writes_vcc {
+            carry = lane_out.vcc;
+        }
+    }
+    out.vector = vector;
+    // A lane outside EXEC keeps the first source's word there: what the
+    // destination register of an in-place read-modify-write holds.
+    out.vcc = if op.info().writes_vcc { carry } else { args.vcc };
+    out.exec = operands.exec;
+    out
+}
+
+/// A mask of the lanes `lanes` wide a wave actually has.
+fn width_mask(lanes: u32) -> Mask {
+    if lanes >= WAVE_LANES as u32 { Mask::MAX } else { (1u64 << lanes) - 1 }
 }

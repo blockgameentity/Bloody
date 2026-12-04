@@ -6,7 +6,7 @@
 //! lane outside EXEC is not executed and keeps its old value, which
 //! [`Outputs::masked`] applies on the caller's side.
 
-use crate::float::{clamp_01, max_num, min_num, mul_legacy};
+use crate::float::{clamp_01, frexp_exp, frexp_mant, ldexp, max_num, min_num, mul_legacy};
 use crate::bits::{
     alignbit_b32, alignbyte_b32, ashr32, bfe, bfm_b32, lshr32, med_u32, perm_b32, reverse_bits32,
     shl32, sign_extend,
@@ -134,6 +134,29 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VMadF32 => {
             let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
             (finish(operands, x * y + z), None)
+        }
+        // `frexp`'s two halves, and the scaling that undoes them. The mantissa
+        // keeps the sign and is in `[0.5, 1)`; the exponent is a signed count
+        // in the low half of the destination word.
+        VFrexpMantF32 => (finish(operands, frexp_mant(f32::from_bits(a))), None),
+        VFrexpExpI32F32 => (frexp_exp(f32::from_bits(a)) as u32, None),
+        // `v_ldexp_f32 value, exponent`: the exponent is the first source, as
+        // the mnemonic spells it.
+        VLdexpF32 => (finish(operands, ldexp(f32::from_bits(b), a as i32)), None),
+        // `min3`/`max3`/`med3`: the same `minNum`/`maxNum` as the two-input
+        // forms, so a NaN is dropped where it would have been kept.
+        VMin3F32 => {
+            let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+            (finish(operands, min_num(min_num(x, y), z)), None)
+        }
+        VMax3F32 => {
+            let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+            (finish(operands, max_num(max_num(x, y), z)), None)
+        }
+        VMed3F32 => {
+            let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+            let med = max_num(min_num(x, y), min_num(max_num(x, y), z));
+            (finish(operands, med), None)
         }
 
         _ => unreachable!("{} is not a vector value instruction", op.name()),

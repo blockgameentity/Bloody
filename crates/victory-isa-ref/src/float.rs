@@ -74,6 +74,59 @@ pub fn mul_legacy(a: f32, b: f32) -> f32 {
     flushed(flushed(a) * flushed(b))
 }
 
+/// The exponent half of `frexp(x)`: the `e` with `x == mant * 2^e` and
+/// `|mant|` in `[0.5, 1)`, as an `i32`.
+///
+/// `v_frexp_exp_i32_f32` answers zero for a zero, a NaN and an infinity, and
+/// the manual's own row for a subnormal is its real exponent (a subnormal is
+/// no more special here than it is to `frexp` in C), so that is what this
+/// returns: `-149` for the smallest one.
+pub fn frexp_exp(x: f32) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0;
+    }
+    if x.abs() < f32::MIN_POSITIVE {
+        // Scale into the normal range first: the biased exponent of a
+        // subnormal is zero and carries no information, and multiplying by
+        // `2^23` moves the smallest subnormal to the smallest normal.
+        let scaled = x * f32::from_bits(0x4b00_0000);
+        return frexp_exp(scaled) - 23;
+    }
+    (x.to_bits() >> 23 & 0xff) as i32 - 126
+}
+
+/// The mantissa half of `frexp(x)`: what is left after the exponent is taken
+/// out, `|mant|` in `[0.5, 1)`, with the sign of `x`.
+///
+/// Written as a product by a power of two held in `f64`, so neither factor can
+/// overflow or lose a bit: the result is one of `x`'s own significand bits
+/// moved, so it is exact.
+pub fn frexp_mant(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let exp = frexp_exp(x);
+    // `2^-exp` as an `f64`: the exponent stays in `895..=1172`, always normal.
+    let scale = f64::from_bits(((1023 - i64::from(exp)) as u64) << 52);
+    (f64::from(x) * scale) as f32
+}
+
+/// `v_ldexp_f32 value, exponent`: `value * 2^exponent`.
+///
+/// The scaling is done in `f64`, where `value` is exact and a power of two
+/// within `2^+-300` is exact, so the only rounding is the one onto `f32` — an
+/// infinity above the range and a zero (or a subnormal) below it. The exponent
+/// is a count, not an `f32`'s biased exponent field: a count past either end
+/// saturates instead of wrapping into the other one.
+pub fn ldexp(value: f32, exponent: i32) -> f32 {
+    if value.is_nan() || value == 0.0 {
+        return value;
+    }
+    let power = exponent.clamp(-300, 300);
+    let scale = f64::from_bits(((1023 + i64::from(power)) as u64) << 52);
+    (f64::from(value) * scale) as f32
+}
+
 /// The VOP3 `clamp` bit: the result limited to `0.0..=1.0`.
 pub fn clamp_01(x: f32) -> f32 {
     min_num(max_num(x, 0.0), 1.0)
