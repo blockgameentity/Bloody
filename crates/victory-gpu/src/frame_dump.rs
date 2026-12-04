@@ -19,6 +19,7 @@ mod convert;
 mod order;
 mod passes;
 mod plan;
+mod png;
 mod preview;
 
 pub(crate) use preview::{capture_draw_inputs, record_draw_inputs};

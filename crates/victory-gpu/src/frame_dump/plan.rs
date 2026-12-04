@@ -29,9 +29,18 @@
 //!    which passes were skipped.
 //! 4. Map each texel through [`super::convert::pixel`] (or
 //!    [`super::convert::false_colour`] for an integer target, which needs its
-//!    fields), collect the [`Stats`], and write
-//!    `victory_vulkan::png::rgb_png` plus, for [`Picture::Hdr`], the `.f32`
-//!    image beside it.
+//!    fields), collect the [`Stats`], and write each file through
+//!    [`picture_png`] plus, for [`Picture::Hdr`], the `.f32` image beside it.
+//!
+//! # The writer half, which is done
+//!
+//! [`super::png`] is the file: an 8-bit RGBA PNG in one `IHDR`, one `IDAT` and
+//! one `IEND`, with the CRC-32 and the zlib stream written here, no image crate.
+//! It refuses a zero side instead of writing a corrupt file, and the same
+//! pixels give the same bytes, so two dumps of one frame diff to nothing. What
+//! is still missing is only step 1 above — the device read. Nothing here calls
+//! the device: [`super::passes::dump_passes`] writes the index and leaves every
+//! picture to the readback that does not exist yet.
 
 use std::collections::BTreeSet;
 
@@ -220,6 +229,17 @@ pub struct PlannedPass {
     pub raws: Vec<String>,
     /// Why the pass has no file, when it has none.
     pub note: Option<String>,
+}
+
+/// The bytes of one planned file's picture, given its texels as 8-bit RGBA.
+///
+/// This is the plan's whole writer: [`super::png::rgba_png`] behind the file's
+/// own size, so the call site has one thing to call per [`PlannedFile`] and a
+/// pass with no pixels is a [`super::png::Error`] rather than a written file.
+// The call site is the readback loop the module documentation describes.
+#[allow(dead_code)]
+pub fn picture_png(file: &PlannedFile, rgba: &[u8]) -> Result<Vec<u8>, super::png::Error> {
+    super::png::rgba_png(file.width, file.height, rgba)
 }
 
 /// A frame's per-pass dump: what to write, and the page that shows it.
