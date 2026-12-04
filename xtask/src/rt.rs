@@ -57,6 +57,27 @@ pub fn head(reason: &str) -> &str {
     reason.split(':').next().unwrap_or(reason).trim()
 }
 
+/// Whether the survey also runs `spirv-val` over each module it translated
+/// (`VICTORY_RT_VALIDATE=1`). Off unless asked for: one process per container.
+fn check_modules() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_VALIDATE").is_some_and(|v| v == "1"))
+}
+
+/// `spirv-val`'s first finding, or `None` when it accepts the module (or is
+/// not installed, which is not the same thing and says so).
+fn validate_spirv(spirv: &[u8]) -> Option<String> {
+    match victory_spirv_emit::validate::validate(spirv) {
+        victory_spirv_emit::validate::Validity::Valid => None,
+        victory_spirv_emit::validate::Validity::Invalid(why) => {
+            Some(why.lines().next().unwrap_or("invalid").to_owned())
+        }
+        victory_spirv_emit::validate::Validity::Unavailable => {
+            Some("spirv-val is not installed, so nothing was checked".to_owned())
+        }
+    }
+}
+
 /// Why one container was refused, and where in its code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -131,6 +152,18 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         return None;
     }
     let refusal = match translate_or_cached(&hash, container) {
+        // Translating is not the same as translating *validly*: a module the
+        // emitter builds and Khronos's validator refuses is not a translation,
+        // and counting it as one would make this survey's number a lie. The
+        // check runs only when `VICTORY_RT_VALIDATE=1`, because it spawns
+        // `spirv-val` once per container.
+        Ok((translation, _)) if check_modules() => match validate_spirv(&translation.spirv) {
+            Some(reason) => Some(Refusal {
+                reason: format!("spirv-val: {reason}"),
+                offset: None,
+            }),
+            None => None,
+        },
         Ok(_) => None,
         Err(error) => Some(refusal_of(&error)),
     };
