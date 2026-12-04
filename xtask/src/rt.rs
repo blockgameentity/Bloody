@@ -157,6 +157,16 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
     // `VICTORY_RT_DISASM=1`: what the instruction at the refusal's offset is.
     // Filled in below, once the refusal (and its offset) is known.
     let mut at_refusal: Option<String> = None;
+    // `VICTORY_RT_STAGES=1`: the stage of every program a container holds, so
+    // "no vertex, pixel, compute or mesh program" can be told apart from a
+    // container that really is empty.
+    if stages() {
+        let list: Vec<String> = programs
+            .iter()
+            .map(|p| format!("{:?}{}", p.stage, if p.code.is_empty() { "-empty" } else { "" }))
+            .collect();
+        println!("  stages {hash}: {}", list.join(" "));
+    }
     let refusal = match translate_or_cached(&hash, container) {
         // Translating is not the same as translating *validly*: a module the
         // emitter builds and Khronos's validator refuses is not a translation,
@@ -229,6 +239,13 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
 /// Whether the survey also prints the instruction each refusal stops at
 /// (`VICTORY_RT_DISASM=1`). Off unless asked for: it decodes every program
 /// twice.
+/// Whether the survey prints every container's program stages
+/// (`VICTORY_RT_STAGES=1`).
+fn stages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAGES").is_some_and(|v| v == "1"))
+}
+
 fn disasm() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
