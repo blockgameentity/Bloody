@@ -217,7 +217,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                     granted = try_size,
                     "XMemVirtualAlloc: reservation smaller than asked (address space)"
                 );
-                return record(mapped, try_size, protection);
+                return record(mapped, try_size, protection, attributes);
             }
             try_size /= 2;
         }
@@ -242,11 +242,12 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: a large reservation"
         );
     }
-    record(mapped, size, protection)
+    record(mapped, size, protection, attributes)
 }
 
 /// Records a mapping this module made, so a query about it answers.
-fn record(mapped: *mut c_void, size: usize, protection: u32) -> *mut c_void {
+fn record(mapped: *mut c_void, size: usize, protection: u32, attributes: u64) -> *mut c_void {
+    victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
     MAPPINGS.lock().insert(
         mapped as usize,
         Mapping {
@@ -280,6 +281,7 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     }
     let _ = free_type;
     let removed = MAPPINGS.lock().remove(&(address as usize));
+    victory_gpu::counters::memory::released(address as u64);
     match removed {
         Some(mapping) => {
             // SAFETY: this module mapped this range with this length.

@@ -1275,6 +1275,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     let mut held = IMPORT_HELD.lock();
     for r in &ranges {
         if let Some(h) = held.remove(&r.start) {
+            crate::counters::import_gone(r.end - r.start);
             crate::remap::retire(Box::new(h));
         }
     }
@@ -1403,8 +1404,10 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
     if let Some((buffer, _)) = imported_place(address) {
+        crate::counters::import_hit();
         return Some(buffer);
     }
+    let _import = crate::counters::time(crate::counters::Stage::Import);
     // The import starts at the address the view names, not at a rounded-down
     // guess at the allocation's base: the driver accepts any pointer that
     // meets `minImportedHostPointerAlignment`, and `base_of`'s 64 KiB was a
@@ -1427,7 +1430,9 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // answers the title's own pointer, and the shader's first read of it faults
     // the GPU. The mapping is the unit the host actually has.
     const CHUNK: u64 = 64 << 20;
+    let maps = crate::counters::time(crate::counters::Stage::ImportMaps);
     let (map_start, map_end) = mapped_range(address).unwrap_or((address & !(ALIGN - 1), 0));
+    maps.done();
     // A title VirtualAlloc arena can be gigabytes wide; capping `span` while
     // always starting at `map_start` left addresses above `map_start + span`
     // uncovered and re-imported the same first slice until OOM. Slice the
@@ -1439,11 +1444,10 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return None;
     }
     let queue = crate::record::shared()?;
-    let (import, memory, buffer) = match victory_vulkan::mirror::import(
-        queue.device(),
-        base as usize,
-        span,
-    ) {
+    let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    let imported = victory_vulkan::mirror::import(queue.device(), base as usize, span);
+    vulkan.done();
+    let (import, memory, buffer) = match imported {
         Ok(imported) => imported,
         Err(why) => {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1463,6 +1467,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // (`crate::remap`): a buffer destroyed while a list names it is a
     // use-after-free the driver is entitled to report.
     hold_import(base, span, import.buffer, import.device_address);
+    crate::counters::import_made(span);
     IMPORT_HELD.lock()
         .insert(base, victory_vulkan::mirror::Held::new(queue.device(), memory, buffer));
     tracing::debug!(
@@ -1503,6 +1508,7 @@ pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
 /// allocation is often several `/proc/self/maps` lines). `None` when the
 /// address is not in a readable mapping.
 pub(crate) fn readable_end(address: u64) -> Option<u64> {
+    let _t = crate::counters::time(crate::counters::Stage::Readable);
     crate::maps::readable_end(address)
 }
 

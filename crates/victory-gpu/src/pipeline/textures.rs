@@ -56,6 +56,7 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
         return 0;
     };
     let raw_slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::counters::SAMPLED_RING.bind();
     let slot = 1 + ((raw_slot - 1) % (PLACED_BASE - 1));
     crate::target::probe_dump(resource);
     victory_vulkan::stats::slot_rebound(slot);
@@ -110,6 +111,7 @@ pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
         return 0;
     };
     let raw_slot = NEXT_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::counters::PLACED_RING.bind();
     let slot = PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE));
     victory_vulkan::stats::slot_rebound(slot);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);

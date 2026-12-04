@@ -50,6 +50,7 @@ static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(No
 #[cfg(not(windows))]
 mod level;
 mod made;
+mod refused;
 mod shown;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
@@ -94,11 +95,16 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             return None;
         }
     };
-    let image = match Image::new(device, description) {
+    let create = crate::counters::time(crate::counters::Stage::ImageCreate);
+    let image = Image::new(device, description);
+    create.done();
+    let image = match image {
         Ok(image) => image,
         Err(why) => {
-            if COUNTS[1].fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(%why, "vkCreateImage refused a title texture");
+            COUNTS[1].fetch_add(1, Relaxed);
+            if refused::first_time(&why) {
+                let (w, h, format) = (description.width, description.height, description.format);
+                tracing::warn!(%why, w, h, ?format, refused = COUNTS[1].load(Relaxed), "vkCreateImage refused a title texture");
             }
             return None;
         }
@@ -107,7 +113,10 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     // format), so a depth target gets a depth view here exactly as on the
     // Windows path.
     let range = image.whole();
-    let view = match ImageView::with_range(device, &image, range, description.format) {
+    let made_view = crate::counters::time(crate::counters::Stage::ImageView);
+    let view = ImageView::with_range(device, &image, range, description.format);
+    made_view.done();
+    let view = match view {
         Ok(view) => view,
         Err(why) => {
             if COUNTS[1].fetch_add(1, Relaxed) == 0 {
@@ -117,6 +126,8 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
         }
     };
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
+    let (format, width, height) = (description.format, description.width, description.height);
+    crate::counters::image_made(victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0));
     tracing::info!(
         resources = made,
         key = format_args!("{key:#x}"),
@@ -332,6 +343,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     if ptr.is_null() {
         return None;
     }
+    let _texture = crate::counters::time(crate::counters::Stage::Texture);
     image(device, resource, &desc)?;
     let targets = TARGETS.lock();
     let target = targets.as_ref()?.get(&key)?;
@@ -345,7 +357,12 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     let end = crate::resource::readable_end(ptr as u64);
     let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
     let zeros;
-    let detiled = readable.then(|| linear_mip0(ptr, &desc, needed)).flatten();
+    let detiled = readable
+        .then(|| {
+            let _t = crate::counters::time(crate::counters::Stage::Detile);
+            linear_mip0(ptr, &desc, needed)
+        })
+        .flatten();
     let bytes = if readable {
         // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
         // mappings, and `needed` is the tightly-packed mip-0 byte size.
@@ -364,11 +381,18 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         zeros = vec![0u8; needed as usize];
         &zeros[..]
     };
+    if readable && detiled.is_none() {
+        crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);
+    }
     let bytes = detiled.as_deref().unwrap_or(bytes);
-    if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
+    let uploading = crate::counters::time(crate::counters::Stage::Upload);
+    let sent = victory_vulkan::upload::upload(device, &target.image, bytes);
+    uploading.done();
+    if let Err(why) = sent {
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
         return None;
     }
+    crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
     uploaded(key, ptr as u64, span(&desc, needed), &desc);
     Some((target.view.raw(), true))
 }
@@ -391,6 +415,7 @@ pub(crate) fn sampled_placed_view(
         return Some((target.view.raw(), true));
     }
     let vk_desc = desc.vulkan_image().ok()?;
+    let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let needed = victory_vulkan::upload::byte_size(vk_desc.format, vk_desc.width, vk_desc.height)?;
     // The driver reads `addr..addr+needed` on the host. A mapping that merely
     // *contains* the range is not enough: a `PROT_NONE` reservation (memory
@@ -406,12 +431,21 @@ pub(crate) fn sampled_placed_view(
     let target = targets.as_ref()?.get(&key)?;
     // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
     let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
+    let detiling = crate::counters::time(crate::counters::Stage::Detile);
     let detiled = linear_mip0(addr as *const u8, desc, needed);
+    detiling.done();
+    if detiled.is_none() {
+        crate::counters::memory::read(crate::counters::memory::Reader::Upload, addr, needed);
+    }
     let bytes = detiled.as_deref().unwrap_or(bytes);
-    if let Err(why) = victory_vulkan::upload::upload(device, &target.image, bytes) {
+    let uploading = crate::counters::time(crate::counters::Stage::Upload);
+    let sent = victory_vulkan::upload::upload(device, &target.image, bytes);
+    uploading.done();
+    if let Err(why) = sent {
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "hostImageCopy placed texture upload failed");
         return None;
     }
+    crate::counters::memory::texture_made(addr, span(desc, needed));
     uploaded(key, addr, span(desc, needed), desc);
     Some((target.view.raw(), true))
 }

@@ -99,6 +99,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
         "the resource heap a bindless shader indexes"
     );
     let count = count.min(MOST);
+    crate::counters::heap_set(start, count);
     *heap = Heap { start, count, step, seen: Vec::new(), cursor: 0, dirty: Vec::new(), rescan: true };
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Relaxed);
@@ -110,6 +111,7 @@ pub(crate) fn wrote(at: u64, count: u32) {
         return;
     }
     let mut heap = HEAP.lock();
+    crate::counters::heap_written((at - heap.start) / heap.step.max(1) + u64::from(count));
     if heap.dirty.len() >= DIRTY_MOST {
         heap.rescan = true;
     } else {
@@ -141,11 +143,12 @@ impl Heap {
             self.seen = vec![([0; 3], State::Open); count];
         }
         let mut jobs = Vec::new();
+        let mut high = 0usize;
         let looked;
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
             for i in 0..count {
-                self.check(i, &mut jobs);
+                self.check(i, &mut jobs, &mut high);
             }
             looked = count;
         } else {
@@ -153,17 +156,19 @@ impl Heap {
             for (at, len) in std::mem::take(&mut self.dirty) {
                 let first = (at - self.start) / self.step;
                 for i in first..(first + u64::from(len)).min(count as u64) {
-                    self.check(i as usize, &mut jobs);
+                    self.check(i as usize, &mut jobs, &mut high);
                     n += 1;
                 }
             }
             let from = self.cursor;
             for k in 0..WINDOW.min(count) {
-                self.check((from + k) % count, &mut jobs);
+                self.check((from + k) % count, &mut jobs, &mut high);
             }
             self.cursor = (from + WINDOW) % count;
             looked = n + WINDOW.min(count);
         }
+        crate::counters::heap_nonzero(high as u64);
+        crate::counters::memory::read_many(crate::counters::memory::Reader::HeapScan, self.start, looked as u64, 12);
         // A dirty range and the window can name the same descriptor.
         jobs.sort_unstable_by_key(|j| j.i);
         jobs.dedup_by_key(|j| j.i);
@@ -171,8 +176,11 @@ impl Heap {
     }
 
     /// Queues descriptor `i` if its record changed or has no address yet.
-    fn check(&self, i: usize, jobs: &mut Vec<Job>) {
+    fn check(&self, i: usize, jobs: &mut Vec<Job>, high: &mut usize) {
         let words = self.read(i);
+        if words != [0; 3] {
+            *high = (*high).max(i + 1);
+        }
         let (then, state) = self.seen[i];
         if then != words || state == State::Open {
             jobs.push(Job { i, words });
@@ -189,6 +197,7 @@ impl Heap {
 /// title wrote since the last call. `None` before the title set a heap.
 pub(crate) fn word() -> Option<(u32, u64)> {
     let began = std::time::Instant::now();
+    let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let (start, count, step, jobs, looked, imported) = {
         let mut heap = HEAP.lock();
         if heap.start == 0 {
@@ -354,6 +363,18 @@ mod tests {
         let again: Vec<usize> = jobs.iter().map(|j| j.i).collect();
         assert!(!again.contains(&2) && !again.contains(&5), "stamped and owed ones are left alone: {again:?}");
         assert_eq!(again.len(), 6, "the empty slots are tried again");
+    }
+
+    #[test]
+    fn a_scan_reports_the_highest_descriptor_that_holds_anything() {
+        let mut mem = vec![[0u32; 8]; 16];
+        mem[9][1] = 7;
+        mem[3][0] = 1;
+        let mut heap = heap_over(&mem);
+        let _ = heap.gather();
+        let fields = crate::counters::fields();
+        let high = fields.iter().find(|(n, _)| n == "heap.nonzero_high").map(|(_, v)| *v);
+        assert_eq!(high, Some(10), "index 9 is the last one set, so ten descriptors reach it");
     }
 
     #[test]

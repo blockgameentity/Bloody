@@ -133,6 +133,7 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
         }));
     }
     drop(t);
+    victory_gpu::counters::memory::physical_allocated(flags, n as u64);
     tracing::debug!(n, flags = format_args!("{flags:#x}"), first, "XMemAllocatePhysicalPages");
     for index in 0..n {
         // SAFETY: caller provides room for `n` page numbers.
@@ -338,6 +339,12 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     }
     // An image the GPU side made from these pages, wherever they are shown,
     // is made again from the new bytes (`victory_gpu::remap`).
+    // Which class of memory the bytes landed in, by where the first page is shown.
+    #[cfg(target_os = "linux")]
+    if let Some(first) = slices.first() {
+        let at = super::alias::shown_at(first).first().copied().unwrap_or(0);
+        victory_gpu::counters::memory::wrote(victory_gpu::counters::memory::Writer::DStorage, at as u64, data.len() as u64);
+    }
     #[cfg(target_os = "linux")]
     for slice in &slices {
         for at in super::alias::shown_at(slice) {

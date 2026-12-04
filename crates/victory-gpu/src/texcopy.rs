@@ -253,6 +253,9 @@ fn put_in_place(device: &Device, job: &Job) -> Result<(crate::target::Level, usi
         // own texture memory, written here as the card would have.
         unsafe { std::slice::from_raw_parts_mut(job.dst_memory as *mut u8, dst.size as usize) }
     });
+    if mapped {
+        crate::counters::memory::wrote(crate::counters::memory::Writer::Retile, memory, dst.size);
+    }
     let rows = crate::list::copy_plan::retile(src, snapshot, job.src_sub, dst, into, job.dst_sub)?;
     let nonzero = rows.iter().filter(|b| **b != 0).count();
     let level = crate::target::refresh_level(

@@ -175,6 +175,11 @@ fn buffer_to_texture(
     if crate::resource::readable_end(texture as u64).is_none_or(|end| texture as u64 + mip0 > end) {
         return Err("the destination's mip 0 is not mapped");
     }
+    {
+        use crate::counters::memory::{Reader, Writer, read, wrote};
+        read(Reader::CopyRows, from, last);
+        wrote(Writer::CopyRows, to, rows * row_bytes);
+    }
     for r in 0..rows {
         // SAFETY: both ranges were checked above: the source rows lie in
         // readable memory, the destination rows inside mip 0 of the
