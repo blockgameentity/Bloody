@@ -18,7 +18,6 @@ mod preview;
 pub(crate) use preview::{capture_draw_inputs, record_draw_inputs};
 mod quads;
 
-pub(crate) use plan::{PassInput, Stats, plan as plan_pass_dump};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
