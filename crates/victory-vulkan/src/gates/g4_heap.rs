@@ -425,7 +425,7 @@ fn g4_descriptor_heap() {
 
     let res = Heap::new(&g, lim.max_resource_heap, lim.min_resource_reserved, 256);
     let smp = Heap::new(&g, lim.max_sampler_heap, lim.min_sampler_reserved, 256);
-    let aligned = res.address % lim.resource_heap_alignment == 0 && smp.address % lim.sampler_heap_alignment == 0;
+    let aligned = res.address.is_multiple_of(lim.resource_heap_alignment) && smp.address.is_multiple_of(lim.sampler_heap_alignment);
     let user32 = res.reserved_offset / 32;
     let user_last = (user32 - 1) as u32;
     let mut results = Vec::new();

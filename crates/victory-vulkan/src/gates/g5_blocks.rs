@@ -78,7 +78,7 @@ fn block_generators_are_consistent() {
     assert_eq!(bc7_solid(0, 0, 0, 0, 0), [0x40, 0, 0, 0]);
     // The endpoint fields land at bits 7.. and 14..: red 0x7f in both.
     assert_eq!(bc7_solid(0x7f, 0, 0, 0, 0)[0], 0x40 | 0x7f << 7 | 0x7f << 14);
-    assert_eq!(bc7_colour(0x7f, 0, 0, 0x40, 1), 0xFF | 0xFF00_0000 | 1 << 8 | 1 << 16);
+    assert_eq!(bc7_colour(0x7f, 0, 0, 0x40, 1), 0xFF | 0x81 << 24 | 1 << 8 | 1 << 16);
     assert_eq!(bc1_solid(0xF800), [0xF800_F800, 0]);
     assert_eq!(bc1_colour(0xF800), 0xFF00_00FF);
     assert_eq!(bc1_colour(0x07E0), 0xFF00_FF00);
