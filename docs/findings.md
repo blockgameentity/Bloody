@@ -657,3 +657,37 @@ are now defaults, both with a measured off path.
 Remaining 281: 195 `[Gs]` (a geometry stage), 38 first-lane descriptors, 15
 waterfall, 13 `s_setpc_b64`, 8 control-flow joins, 5 LDS in merged stages, 4
 phi addresses, 3 unloaded descriptors.
+
+
+### The `s_setpc_b64` chain: three hypotheses, all measured, all wrong (2026-12-04)
+
+I got this wrong twice in a row before measuring it, so it is written down
+properly.
+
+**The arithmetic.** The chain in every one of the 8 ray-tracing cases is
+`s_getpc_b64 s[0:1]` at 0x188, `s_add_u32 s0, s0, 0x37014`, `s_addc_u32 s1, s1,
+0`, `s_setpc_b64 s[0:1]`. `s_getpc_b64` yields 0x18c, so the target is
+`0x18c + 0x37014 = 0x371a0 = 225,696` -- **inside** the program's 226,048
+bytes, 352 short of the end. Twice I wrote that it was past the end; both
+times the arithmetic was mine and wrong.
+
+**Hypothesis 1, the look-back window.** `far_jump` looks back over 4
+instructions. Widened to 16: no change. The chain is 3 instructions, so the
+window was never the question. Reverted.
+
+**Hypothesis 2, the operand order.** The guard requires the literal in
+`src1` (`s_add_u32 s0, s0, lit`). A reassociated `s_add_u32 s0, lit, s0` puts
+it in `src0`, and the disassembly prints the literal without saying which.
+Relaxed to accept either order: **no change, 281 either way.** Reverted.
+
+**What is actually true:** the instruction at 0x19c -- where the chain implies
+execution continues -- is `s_cbranch_execnz label_019C`. The branch is the
+instruction *before* `s_getpc_b64` in the listing, and its target is 0x19c,
+which is itself. That is a self-branch, not a far jump to 0x371a0: the
+decoder's linear `before()` cannot reach a target it has not decoded, and
+`s_getpc_b64`'s operand is read there as 0x18c by assumption.
+
+So the next question is not the window or the operand order but **what the
+instruction at 0x19c decodes to when the decoder is told to start there** --
+which needs a decoder change that seeds a second entry point at the far
+target, and that is worth doing only with a way to check the result.
