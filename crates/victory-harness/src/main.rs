@@ -45,6 +45,10 @@ mod vram_proc;
 
 use run::{EXIT_ERROR, EXIT_OK, Watchdog};
 
+// The two that are not a module: the binary's own `crate::headless_setting`
+// is the library's, so `soak` has one definition to compile against.
+pub(crate) use victory_harness::headless_setting;
+
 fn main() {
     let code = match std::panic::catch_unwind(run) {
         Ok(Ok(())) => EXIT_OK,
@@ -281,16 +285,3 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// The headless setting to give a child (`1` by default unless caller exported `VICTORY_HEADLESS`).
-pub(crate) fn headless_setting() -> Option<String> {
-    match std::env::var_os("VICTORY_HEADLESS") {
-        Some(value) => Some(value.to_string_lossy().into_owned()),
-        None => Some("1".to_owned()),
-    }
-}
-
-/// Whether this process is running under the harness in headless mode.
-#[allow(dead_code)]
-pub fn headless() -> bool {
-    std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v != "0")
-}

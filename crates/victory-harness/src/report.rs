@@ -910,23 +910,97 @@ pub fn kernel_xid(within: Duration) -> Option<String> {
 }
 
 pub fn strip_ansi(text: &str) -> String {
-
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
+    strip_ansi_into(text, &mut out);
+    out
+}
+
+/// `strip_ansi` into a buffer that keeps its capacity.
+///
+/// A soak strips the colour from every line it matches `--stop-on` against, and
+/// a 200k-line run is 200k `String`s: one buffer, cleared and reused, is the
+/// same text with none of the allocation.
+pub fn strip_ansi_into(text: &str, out: &mut String) {
+    out.clear();
+    if !text.as_bytes().contains(&0x1b) {
+        out.push_str(text);
+        return;
+    }
+    out.reserve(text.len());
+    // Copied in runs: an escape sequence is ASCII, so a run starts and ends on
+    // a char boundary and one `push_str` per run replaces one `push` per char.
+    let bytes = text.as_bytes();
+    let mut run = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
             continue;
         }
-        if chars.next() == Some('[') {
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
+        out.push_str(&text[run..i]);
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'[' {
+            i += 1;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            // The final byte of the sequence, or one past the end of the text.
+            i += 1;
+        }
+        run = i.min(bytes.len());
+    }
+    out.push_str(&text[run..]);
+}
+
+/// Whether `haystack` contains `needle` once escape sequences are taken out,
+/// without building the stripped copy.
+///
+/// The collector asks this of every line the child prints (the `--stop-on`
+/// needle, `mapped at`, `frame`) and only the lines that pass are worth a
+/// stripped `String`: a 200k-line run is 200k lines and a handful of hits.
+pub fn contains_uncoloured(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == n[0] {
+            let mut k = 0;
+            let mut j = i;
+            while j < bytes.len() {
+                if bytes[j] == 0x1b {
+                    j = skip_escape(bytes, j);
+                    continue;
+                }
+                if bytes[j] != n[k] {
                     break;
+                }
+                j += 1;
+                k += 1;
+                if k == n.len() {
+                    return true;
                 }
             }
         }
+        i += 1;
     }
-    out
+    false
+}
+
+/// The index just past the escape sequence starting at `at` (which holds the
+/// ESC byte): past the sequence's final byte, or past the end of the text.
+fn skip_escape(bytes: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    if i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+            i += 1;
+        }
+        i += 1;
+    }
+    i.min(bytes.len())
 }
 
 pub fn json_quoted(text: &str) -> String {

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 
 use crate::cli::WatchSpec;
 use crate::procfs;
-use crate::report::strip_ansi;
+use crate::report::{contains_uncoloured, strip_ansi, strip_ansi_into};
 
 /// Lines of the child's output kept for the report.
 pub(crate) const TAIL_LINES: usize = 2000;
@@ -86,64 +86,27 @@ pub(crate) fn spawn_collector(
                 let timeline_wait = Arc::clone(&timeline_wait);
                 std::thread::spawn(move || {
                     let mut last_sample = Instant::now() - RSS_SAMPLE;
+                    let mut clean = String::new();
+                    let mut ctx = LineCtx {
+                        pid,
+                        last_sample: &mut last_sample,
+                        frame_reached: &frame_reached,
+                        stop_matched: &stop_matched,
+                        stop_on: &stop_on,
+                        until_frame,
+                        wait_shot,
+                        peak: &peak,
+                        image_base: &image_base,
+                        watch_specs: &watch_specs,
+                        seen_mappings: &seen_mappings,
+                        timeline_wait: &timeline_wait,
+                        last: &last,
+                        tail: &tail,
+                        clean: &mut clean,
+                    };
                     for line in BufReader::new(sink).lines() {
-                        let Ok(line) = line else { break };
-                        timeline_wait_ms(&line, &timeline_wait);
-                        // Matched on the line as it reads, not as it is coloured:
-                        // the child's log puts ANSI codes around every
-                        // `field=value`, so `reads=16384` was never in the raw line.
-                        if let Some(needle) = stop_on.as_deref()
-                            && (line.contains(needle)
-                                || (line.contains('\x1b') && strip_ansi(&line).contains(needle)))
-                        {
-                            stop_matched.store(true, Ordering::Release);
-                        }
-                        if let Some(target) = until_frame {
-                            let clean = strip_ansi(&line);
-                            if let Some(f) = crate::env_banner::parse_frame_number(&clean)
-                                && f >= target
-                            {
-                                frame_reached.store(true, Ordering::Release);
-                                if !wait_shot || clean.contains("a screenshot was written") {
-                                    stop_matched.store(true, Ordering::Release);
-                                }
-                            } else if wait_shot
-                                && frame_reached.load(Ordering::Acquire)
-                                && clean.contains("a screenshot was written")
-                            {
-                                stop_matched.store(true, Ordering::Release);
-                            }
-                        }
-                        if last_sample.elapsed() >= RSS_SAMPLE {
-                            peak.fetch_max(procfs::resident_of(pid), Ordering::Relaxed);
-                            last_sample = Instant::now();
-                        }
-                        if image_base.load(Ordering::Relaxed) == 0
-                            && let Some(base) = parse_mapped_base(&line)
-                        {
-                            image_base.store(base, Ordering::Release);
-                        }
-                        if !watch_specs.is_empty() {
-                            let base = {
-                                let b = image_base.load(Ordering::Acquire);
-                                (b != 0).then_some(b)
-                            };
-                            let mut maps = seen_mappings.lock();
-                            for (idx, spec) in watch_specs.iter().enumerate() {
-                                if maps[idx].is_none()
-                                    && let Some(addr) = spec.resolve(base)
-                                    && let Some(what) = procfs::mapping_of(pid, addr)
-                                {
-                                    maps[idx] = Some(what);
-                                }
-                            }
-                        }
-                        *last.lock() = Instant::now();
-                        let mut tail = tail.lock();
-                        if tail.len() == TAIL_LINES {
-                            tail.pop_front();
-                        }
-                        tail.push_back(line);
+                        let Ok(mut line) = line else { break };
+                        on_line(&mut ctx, &mut line);
                     }
                     active_readers.fetch_sub(1, Ordering::AcqRel);
                 })
@@ -155,9 +118,108 @@ pub(crate) fn spawn_collector(
     })
 }
 
-/// Parses `mapped at      0x140000000 (preferred ...)` from `victory run` stdout.
-fn parse_mapped_base(line: &str) -> Option<u64> {
-    let clean = strip_ansi(line);
+
+/// Everything one line of the child's output is checked against as it goes by,
+/// and where its text ends up. Borrowed by the read loop and by
+/// `benches/reader.rs`, so the benchmark measures this work and not a copy.
+pub struct LineCtx<'a> {
+    pub pid: u32,
+    pub last_sample: &'a mut Instant,
+    pub frame_reached: &'a AtomicBool,
+    pub stop_matched: &'a AtomicBool,
+    pub stop_on: &'a Option<String>,
+    pub until_frame: Option<u64>,
+    pub wait_shot: bool,
+    pub peak: &'a AtomicU64,
+    pub image_base: &'a AtomicU64,
+    pub watch_specs: &'a [WatchSpec],
+    pub seen_mappings: &'a Mutex<Vec<Option<String>>>,
+    pub timeline_wait: &'a AtomicU64,
+    pub last: &'a Mutex<Instant>,
+    pub tail: &'a Mutex<VecDeque<String>>,
+    /// The line without its colour, reused between lines: only the lines that
+    /// carry escape codes need it, and a soak sees one of those per line.
+    pub clean: &'a mut String,
+}
+
+/// What reading one line does: the timeline wait, `--stop-on`, `--until-frame`,
+/// the RSS sample, the image base, `--watch`, the last-output clock, and the
+/// tail. `line` is emptied into the tail rather than copied into it, and its
+/// capacity comes back for the next read.
+///
+/// Nothing here builds a colourless `String` for a line that is only searched:
+/// `contains_uncoloured` looks through the escape sequences in place, which is
+/// what `strip_ansi` followed by `contains` answered. A soak matches every line
+/// against `--stop-on`, so that `String` was 200k allocations on a 200k-line
+/// run; `ctx.clean` is reused for the few lines whose text is then parsed.
+pub fn on_line(ctx: &mut LineCtx<'_>, line: &mut String) {
+    // Matched on the line as it reads, not as it is coloured: the child's log
+    // puts ANSI codes around every `field=value`, so `reads=16384` was never in
+    // the raw line.
+    let base_known = ctx.image_base.load(Ordering::Relaxed) != 0;
+    timeline_wait_ms(line, ctx.timeline_wait);
+    if let Some(needle) = ctx.stop_on.as_deref()
+        && contains_uncoloured(line, needle)
+    {
+        ctx.stop_matched.store(true, Ordering::Release);
+    }
+    if let Some(target) = ctx.until_frame {
+        let shot = contains_uncoloured(line, "a screenshot was written");
+        // The frame number is parsed, so this is the one line a read keeps a
+        // colourless copy of: the search says whether it is worth making.
+        let reached = contains_uncoloured(line, "frame") && {
+            strip_ansi_into(line, ctx.clean);
+            crate::env_banner::parse_frame_number(&ctx.clean).is_some_and(|f| f >= target)
+        };
+        if reached {
+            ctx.frame_reached.store(true, Ordering::Release);
+            if !ctx.wait_shot || shot {
+                ctx.stop_matched.store(true, Ordering::Release);
+            }
+        } else if ctx.wait_shot && ctx.frame_reached.load(Ordering::Acquire) && shot {
+            ctx.stop_matched.store(true, Ordering::Release);
+        }
+    }
+    if ctx.last_sample.elapsed() >= RSS_SAMPLE {
+        ctx.peak
+            .fetch_max(procfs::resident_of(ctx.pid), Ordering::Relaxed);
+        *ctx.last_sample = Instant::now();
+    }
+    if !base_known && contains_uncoloured(line, "mapped at") {
+        strip_ansi_into(line, ctx.clean);
+        if let Some(base) = parse_mapped_base(&ctx.clean) {
+            ctx.image_base.store(base, Ordering::Release);
+        }
+    }
+    if !ctx.watch_specs.is_empty() {
+        let base = {
+            let b = ctx.image_base.load(Ordering::Acquire);
+            (b != 0).then_some(b)
+        };
+        let mut maps = ctx.seen_mappings.lock();
+        for (idx, spec) in ctx.watch_specs.iter().enumerate() {
+            if maps[idx].is_none()
+                && let Some(addr) = spec.resolve(base)
+                && let Some(what) = procfs::mapping_of(ctx.pid, addr)
+            {
+                maps[idx] = Some(what);
+            }
+        }
+    }
+    *ctx.last.lock() = Instant::now();
+    let mut tail = ctx.tail.lock();
+    if tail.len() == TAIL_LINES {
+        tail.pop_front();
+    }
+    // The tail takes the one copy: `line` is drained, not copied, and its
+    // capacity is reused by the next read.
+    tail.push_back(std::mem::take(line));
+}
+
+/// Parses `mapped at      0x140000000 (preferred ...)` from `victory run`
+/// stdout, from the line with its colour already stripped (the caller keeps
+/// that copy, so this does not make one).
+fn parse_mapped_base(clean: &str) -> Option<u64> {
     let rest = clean.trim().strip_prefix("mapped at")?;
     let tok = rest.split_whitespace().next()?;
     let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X"))?;
