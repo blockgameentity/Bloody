@@ -703,3 +703,32 @@ reason in the test is worse than no test.
 What that leaves: the real program's listing needs to be read exactly (the
 words at 0x184-0x19c, not the disassembly summary), and the fixture built from
 those words rather than re-derived. `VICTORY_RT_DISASM=2` already prints them.
+
+
+**Resolved, device-free: the 8 decode from offset 0 as one `s_endpgm`.**
+
+A test built from the *real* words (`VICTORY_RT_DISASM=2` printed them) at
+their real offsets in a 226,048-byte program says:
+
+    decoded [(0, "s_endpgm")] -- target 0x371a0 present: false
+
+One instruction, at offset 0, and nothing else. So the chain at 0x184 is
+never reached -- not because the far jump fails to resolve, but because
+`decode` stops at the first instruction and everything after it is
+unreachable from offset 0 as far as the decoder is concerned. Offset 0 of
+these programs is an `s_endpgm` (or a word that decodes as one), which is why
+the whole program reduces to a single instruction and the emitter then
+refuses the `s_setpc_b64` it can see at 0x198 by name.
+
+Five hypotheses came before this (look-back window, add operand order, two of
+my own arithmetic errors, and the IR dropping a resolved `Flow::Jump`). All
+were measured, all flat. This one needed the real words and a device-free
+test, both of which existed by the end.
+
+**What it means.** These 8 are not a far-jump problem at all: they are a
+*program start* problem. Either the code these containers hold does not begin
+at a real entry point (a second entry point exists -- `s_cbranch_execnz` at
+0x184 says control arrives there from elsewhere), or offset 0 is data that
+happens to decode as `s_endpgm`. Deciding which wants the same measurement
+that resolved this: dump offset 0's word and check it against the first
+instruction of a program whose entry is known.
