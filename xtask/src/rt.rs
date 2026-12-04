@@ -128,6 +128,10 @@ pub struct Survey {
 /// The order mirrors `victory_shaders::Emitter::cache_container`, so the
 /// histogram counts exactly what the gate counts.
 pub fn survey(container: &[u8]) -> Option<Survey> {
+    if stages() && !container.starts_with(b"DXBC") {
+        let head = &container[..container.len().min(16)];
+        println!("  not-DXBC {}: {:?}", hash16(container), head);
+    }
     if !container.starts_with(b"DXBC") {
         return None;
     }
@@ -149,9 +153,17 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
     };
     let programs = match native_programs(part.data) {
         Ok(programs) => programs,
-        Err(e) => return refused(format!("native programs: {e}"), None),
+        Err(e) => {
+            if stages() {
+                println!("  no-native {hash}: {e}");
+            }
+            return refused(format!("native programs: {e}"), None);
+        }
     };
     if programs.is_empty() {
+        if stages() {
+            println!("  no-programs {hash}");
+        }
         return None;
     }
     // `VICTORY_RT_DISASM=1`: what the instruction at the refusal's offset is.
@@ -165,7 +177,11 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
             .iter()
             .map(|p| format!("{:?}{}", p.stage, if p.code.is_empty() { "-empty" } else { "" }))
             .collect();
-        println!("  stages {hash}: {}", list.join(" "));
+        // A container with no native program at all prints `none`, so the
+        // count of `stages` lines is every container surveyed and the two
+        // populations can be compared instead of assumed.
+        let list = if list.is_empty() { "none".to_owned() } else { list.join(" ") };
+        println!("  stages {hash}: {list}");
     }
     let refusal = match translate_or_cached(&hash, container) {
         // Translating is not the same as translating *validly*: a module the
@@ -371,6 +387,20 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
     // The pack is read once and every record is unpacked from this one copy.
     let data = std::fs::read(&archive).with_context(|| format!("reading {}", archive.display()))?;
     let found = sources(&data);
+    // The two populations, counted rather than assumed: a record that does not
+    // unpack never becomes a container at all, and it is 97% of the pack.
+    if stages() {
+        let unpacked = found.iter().filter(|s| s.bytes().is_some()).count();
+        let dxbc = found
+            .iter()
+            .filter(|s| s.bytes().is_some_and(|b| b.starts_with(b"DXBC")))
+            .count();
+        println!(
+            "  sources: {} record(s), {unpacked} unpack, {dxbc} start with DXBC, {} do not",
+            found.len(),
+            found.len() - dxbc
+        );
+    }
     let threads = match jobs {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n.max(1),
