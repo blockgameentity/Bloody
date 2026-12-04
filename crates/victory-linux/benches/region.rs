@@ -12,8 +12,14 @@ fn main() {
 
 /// A table with the 64 reservations a real title stands up before it draws.
 fn table() -> Table {
+    deep(64)
+}
+
+/// A table standing `count` reservations, for the benches where the number
+/// the gap search walks is the thing being measured.
+fn deep(count: usize) -> Table {
     let table = Table::new();
-    for _ in 0..64 {
+    for _ in 0..count {
         let base = table.reserve(4 * GRANULARITY, false).expect("a reservation");
         table
             .commit(base, 4 * GRANULARITY, PAGE_READWRITE)
@@ -25,6 +31,21 @@ fn table() -> Table {
 #[divan::bench]
 fn reserve_and_release(bencher: divan::Bencher) {
     let table = table();
+    bencher.bench_local(|| {
+        let base = table.reserve(GRANULARITY, false).expect("a page");
+        table.release(base).expect("released");
+    });
+}
+
+/// The gap search itself: a page placed back into the hole the last release
+/// left, which is the table's own worst case for a walk over every slot --
+/// the cursor sits at the freed base, so a scan reads every reservation
+/// below it before it answers. `args` is how many stand.
+#[divan::bench(args = [64, 512, 2048])]
+fn reserve_beside_many(bencher: divan::Bencher, count: usize) {
+    let table = deep(count);
+    let base = table.reserve(GRANULARITY, false).expect("a page");
+    table.release(base).expect("released");
     bencher.bench_local(|| {
         let base = table.reserve(GRANULARITY, false).expect("a page");
         table.release(base).expect("released");

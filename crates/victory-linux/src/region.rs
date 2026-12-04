@@ -425,8 +425,17 @@ impl Inner {
             found.or_else(|| end.checked_sub(size).filter(|&start| start >= LOWEST))
         } else {
             let mut start = self.cursor.max(LOWEST);
+            // Enter the index at the first entry that could still matter,
+            // not at `LOWEST`: the old walk stepped past every standing
+            // reservation on every call, so a placement cost the process's
+            // whole address space. An entry ending at or below the cursor
+            // fits nothing and moves nothing, so skipping it is exact.
+            let mut at = self
+                .by_base
+                .partition_point(|&(_, key)| self.reservations[key].end() <= start);
             let mut found = None;
-            for &(base, key) in taken.iter() {
+            while let Some(&(base, key)) = self.by_base.get(at) {
+                at += 1;
                 let len = self.reservations[key].size;
                 if start.saturating_add(size) <= base {
                     found = Some(start);
@@ -573,6 +582,34 @@ mod tests {
         assert_eq!(table.release(b).expect("released"), GRANULARITY);
         assert!(table.query(b).is_none(), "in the gap a release left");
         assert!(table.query(c + GRANULARITY).is_none(), "after the last");
+    }
+
+    /// The gap search's policy, one case per shape of request: an empty
+    /// table, a request that fits the hole a release left between two
+    /// neighbours, one too wide for that hole, and one no gap fits.
+    #[test]
+    fn a_reservation_lands_in_the_first_gap_that_fits() {
+        let table = Table::new();
+        let first = table.reserve(GRANULARITY, false).expect("the first");
+        assert_eq!(first, LOWEST, "an empty table starts at the bottom");
+        let b = table.reserve(2 * GRANULARITY, false).expect("two pages");
+        let c = table.reserve(GRANULARITY, false).expect("one page");
+        assert_eq!((b, c), (first + GRANULARITY, first + 3 * GRANULARITY));
+        assert_eq!((b, c), (first + GRANULARITY, b + 2 * GRANULARITY));
+
+        // A release rewinds the cursor to the hole it leaves, so the next
+        // request that fits it lands there.
+        table.release(b).expect("released");
+        let between = table.reserve(GRANULARITY, false).expect("one page");
+        assert_eq!(between, b, "the gap between two neighbours is taken first");
+
+        // Too wide for that gap, so past the last reservation standing.
+        let wide = table.reserve(3 * GRANULARITY, false).expect("three pages");
+        assert_eq!(wide, c + GRANULARITY, "too wide, so after the last");
+        // And nothing smaller fits either, so it goes after everything.
+        let huge = table.reserve(1024 * GRANULARITY, false).expect("a lot");
+        assert_eq!(huge, wide + 3 * GRANULARITY, "no gap fits it");
+        assert_eq!(table.reservations(), 5, "first, the gap refilled, c, wide, huge");
     }
 
     #[test]
