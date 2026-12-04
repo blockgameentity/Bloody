@@ -345,3 +345,40 @@ cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 prog
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
 `victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+## VoxelizeGeneric's 195 refusals: the spilled user-data table, in a geometry stage
+
+`victory translate shaders.rpf` refuses every `*_VoxelizeGeneric_*_Wrapped` geometry
+program with `resources: an address in an SGPR that is no root parameter` at
+`0x44`: translating only the 390 `*VoxelizeGeneric*` hashes refuses 195 programs,
+every one of them `Gs` and every one at the same offset (e.g.
+`GS_VoxelizeGeneric_f406ea93_Wrapped #00a892a0547f6493 ~50a54768 Gs at 0x44`).
+All 13 `VS_VoxelizeGeneric` halves of those containers translate, and nothing else
+of the effect is refused, so one construct is the whole 195. TrailmapDeformData's
+refusals are a different reason.
+
+The instruction is one SMEM load, three instructions into the prologue:
+
+```
+000030: 8701FF09 000000FF   s_and_b32 s1, s9, lit(0x000000ff)
+000038: BE800308            s_mov_b32 s0, s8
+000044: F4000000 FA0000B8   s_load_dword s0, s[0:1], 0x0000b8      <-- refused
+000084: F4080208 FA000920   s_load_dwordx4 s[8:11], s[16:17], 0x000920   (fine)
+```
+
+`s8` is user-data dword 0 of the stage (`HwStage::user_sgpr` = dword + 8 for a
+merged stage) and `s9` its dword 1; the compiler wrote the stage's root parameters
+into a table in memory and the prologue rebuilds its 40-bit address as
+`s8 | (s9 & 0xff) << 32`, exactly the pointer `victory_shader::spill` already
+recognises — but `spilled` requires `StageIo::Cs` and `stage == HwStage::Cs`, and
+`user_data` looks for the halves at `Reg::S(0)`/`Reg::S(1)` and only at
+`s_load_dword*` with offsets measured from table index 16. In a geometry stage the
+same two dwords are `s8`/`s9`, and nothing records how many user SGPRs a graphics
+stage has, so `spill` never runs.
+
+The SPIR-V the load needs is the one `smem` already emits (three `OpLoad`s of a
+`PhysicalStorageBuffer` through the table pointer, as `s_load_dword*` through a
+root parameter); what is missing is where the table is. That is a design decision
+(stage-relative pointer pair, which stage data gives a graphics stage's user-SGPR
+count, and whether the index-16 base holds for graphics), so it is not started
+here.
