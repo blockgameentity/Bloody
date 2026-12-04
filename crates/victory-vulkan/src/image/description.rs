@@ -1,0 +1,163 @@
+//! What to create: the fields a committed resource carries, and the
+//! translation of a console format's flags into what a `VkImageCreateInfo`
+//! may ask for.
+
+use ash::vk;
+
+use crate::device::Device;
+
+/// What to create: the fields a committed resource carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Description {
+    /// The format of the texels.
+    pub format: vk::Format,
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Mip levels, at least one. A title's textures are usually mipmapped.
+    pub mips: u32,
+    /// Array layers, at least one.
+    pub layers: u32,
+    /// What the image is for. The default is what a sampled texture needs.
+    pub usage: vk::ImageUsageFlags,
+    /// An allocation of its own instead of a range of a shared block.
+    ///
+    /// `PLAN.md` §10: an image above 64 MiB, or one whose driver requirements
+    /// say so, is dedicated whatever this says.
+    pub prefers_dedicated: bool,
+}
+
+impl Description {
+    /// A sampled, two-dimensional texture with one mip and one layer.
+    ///
+    /// The common case, and the one where a wrong `usage` is silent: a
+    /// texture that is only sampled must still be a transfer destination,
+    /// because that is how its bytes arrive.
+    pub fn sampled_2d(format: vk::Format, width: u32, height: u32) -> Description {
+        Description {
+            format,
+            width,
+            height,
+            mips: 1,
+            layers: 1,
+            usage: default_usage(),
+            prefers_dedicated: false,
+        }
+    }
+
+    /// The same image, asking for an allocation of its own (`PLAN.md` §10).
+    ///
+    /// A render target that must own its memory, or a texture whose driver
+    /// requirements demand it, says so here.
+    pub fn dedicated(mut self) -> Description {
+        self.prefers_dedicated = true;
+        self
+    }
+
+    /// The mip levels, with the zero the caller may not mean to say.
+    pub fn mip_levels(&self) -> u32 {
+        self.mips.max(1)
+    }
+
+    /// The array layers, likewise.
+    pub fn array_layers(&self) -> u32 {
+        self.layers.max(1)
+    }
+
+    /// Whether this description can be created at all.
+    ///
+    /// Checked before any Vulkan call, so a zero-sized texture is a clear
+    /// error at the call site rather than `vkCreateImage` refusing
+    /// `extent` with a validation message.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!(
+                "a {}x{} image has no texels",
+                self.width, self.height
+            ));
+        }
+        if self.format == vk::Format::UNDEFINED {
+            return Err("an image needs a format".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The `VkImageCreateInfo` this description states.
+    pub fn create_info(&self) -> vk::ImageCreateInfo<'static> {
+        vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(self.format)
+            .extent(vk::Extent3D {
+                width: self.width,
+                height: self.height,
+                depth: 1,
+            })
+            // A mip chain cannot be longer than the extent allows: level N is
+            // at most one texel wide, so a 4096x64 image has 13 levels and
+            // asking for 14 is `VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251`.
+            .mip_levels(clamp_mips(self.mip_levels(), self.width.max(self.height)))
+            .array_layers(self.array_layers())
+            .samples(vk::SampleCountFlags::TYPE_1)
+            // `OPTIMAL` is the only tiling a sampled texture may use; a
+            // linear image cannot be sampled, which is the one Vulkan rule a
+            // committed-resource mapping has to respect.
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(self.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+    }
+}
+
+/// `mips`, cut to the levels an `extent` allows.
+///
+/// A chain of `n + 1` levels ends at one texel when the largest dimension is
+/// `2^n`, so a texture's level count is bounded by its own size. A title that
+/// states more is refused by `vkCreateImage` rather than silently corrected,
+/// so the correction happens here, once, and is named.
+pub(super) fn clamp_mips(mips: u32, extent: u32) -> u32 {
+    let levels = 32 - extent.max(1).leading_zeros();
+    mips.clamp(1, levels)
+}
+
+/// `usage` without the attachment and storage bits `features` does not
+/// carry: a title texture is asked for as a possible target and a compute
+/// output, and a block-compressed, 5:6:5, 4:4:4:4 or `A8_UNORM` texture is
+/// neither on most adapters -- `vkCreateImage` refuses the image outright
+/// (`VUID-VkImageCreateInfo-usage-00964`-family) rather than dropping the bit.
+pub(super) fn supported_usage(usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags2) -> vk::ImageUsageFlags {
+    use vk::{FormatFeatureFlags2 as F, ImageUsageFlags as U};
+    let mut usage = usage;
+    for (bit, needs) in [
+        (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
+        (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
+        (U::STORAGE, F::STORAGE_IMAGE),
+    ] {
+        if !features.contains(needs) {
+            usage &= !bit;
+        }
+    }
+    usage
+}
+
+/// The optimal-tiling features of `format` on this adapter
+/// (`VkFormatProperties3`, core since 1.3).
+pub(super) fn optimal_features(device: &Device, format: vk::Format) -> vk::FormatFeatureFlags2 {
+    let mut props3 = vk::FormatProperties3::default();
+    let mut props2 = vk::FormatProperties2::default();
+    props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
+    // SAFETY: `device.physical()` belongs to `device.instance()` and both
+    // output structs live for the duration of the call.
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_format_properties2(device.physical(), format, &mut props2);
+    }
+    props3.optimal_tiling_features
+}
+
+/// What a sampled texture is used for, and what an upload needs.
+pub fn default_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
+}
+

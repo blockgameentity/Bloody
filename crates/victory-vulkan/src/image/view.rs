@@ -1,0 +1,152 @@
+//! What a descriptor and a render pass name: a view of an image, and the
+//! sampler that filters it.
+
+use ash::vk;
+
+use super::Image;
+use crate::device::Device;
+
+/// A view of an image: what a descriptor and a rendering pass actually name.
+pub struct ImageView {
+    device: ash::Device,
+    view: vk::ImageView,
+}
+
+impl ImageView {
+    /// A view of `image` for `aspect`, over every mip and layer.
+    pub fn new(device: &Device, image: &Image, aspect: vk::ImageAspectFlags) -> Result<ImageView, String> {
+        let description = image.description();
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(description.mip_levels())
+            .layer_count(description.array_layers());
+        ImageView::with_range(device, image, range, description.format)
+    }
+
+    /// A view with an explicit range and format.
+    ///
+    /// A separate format is how one image is sampled as two things: a depth
+    /// image also readable as `R32_SFLOAT` needs two views, which is the
+    /// only way a title's shadow sampling works.
+    pub fn with_range(
+        device: &Device,
+        image: &Image,
+        range: vk::ImageSubresourceRange,
+        format: vk::Format,
+    ) -> Result<ImageView, String> {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.handle())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(range);
+        // SAFETY: the image is live (borrowed) and the range is inside what
+        // it was created with.
+        let view = unsafe { device.device().create_image_view(&info, None) }
+            .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        Ok(ImageView {
+            device: device.device().clone(),
+            view,
+        })
+    }
+
+    /// The handle a descriptor or a rendering attachment names.
+    pub fn handle(&self) -> vk::ImageView {
+        self.view
+    }
+
+    /// The same handle as a number, for a caller without `ash`.
+    pub fn raw(&self) -> u64 {
+        use ash::vk::Handle as _;
+        self.view.as_raw()
+    }
+}
+
+impl Drop for ImageView {
+    fn drop(&mut self) {
+        // SAFETY: this object created the view and holds the device clone.
+        unsafe { self.device.destroy_image_view(self.view, None) };
+    }
+}
+
+/// How a texture is filtered: the sampler a title's descriptor carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplerDescription {
+    /// Magnification and minification, and mip selection.
+    pub filter: vk::Filter,
+    /// What happens outside the texels.
+    pub address: vk::SamplerAddressMode,
+    /// How mips blend, `None` for no blending.
+    pub mipmap_mode: Option<vk::SamplerMipmapMode>,
+}
+
+impl Default for SamplerDescription {
+    fn default() -> Self {
+        SamplerDescription {
+            filter: vk::Filter::LINEAR,
+            address: vk::SamplerAddressMode::REPEAT,
+            mipmap_mode: Some(vk::SamplerMipmapMode::LINEAR),
+        }
+    }
+}
+
+impl SamplerDescription {
+    /// A point-sampled, clamped sampler: what a lookup table wants.
+    pub fn nearest_clamp() -> SamplerDescription {
+        SamplerDescription {
+            filter: vk::Filter::NEAREST,
+            address: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            mipmap_mode: None,
+        }
+    }
+
+    /// The `VkSamplerCreateInfo` this states.
+    ///
+    /// Anisotropy is off: a console sampler has no anisotropic mode, and
+    /// turning it on here would be this backend inventing a difference.
+    pub fn create_info(&self) -> vk::SamplerCreateInfo<'static> {
+        vk::SamplerCreateInfo::default()
+            .mag_filter(self.filter)
+            .min_filter(self.filter)
+            .address_mode_u(self.address)
+            .address_mode_v(self.address)
+            .address_mode_w(self.address)
+            .mipmap_mode(self.mipmap_mode.unwrap_or(vk::SamplerMipmapMode::NEAREST))
+            .anisotropy_enable(false)
+            .max_anisotropy(1.0)
+            .min_lod(0.0)
+            .max_lod(vk::LOD_CLAMP_NONE)
+    }
+}
+
+/// A sampler, for a descriptor or a static one the pipeline declares.
+pub struct Sampler {
+    device: ash::Device,
+    sampler: vk::Sampler,
+}
+
+impl Sampler {
+    /// Creates `description`.
+    pub fn new(device: &Device, description: SamplerDescription) -> Result<Sampler, String> {
+        let info = description.create_info();
+        // SAFETY: plain sampler creation on a live device.
+        let sampler = unsafe { device.device().create_sampler(&info, None) }
+            .map_err(|e| format!("vkCreateSampler: {e}"))?;
+        Ok(Sampler {
+            device: device.device().clone(),
+            sampler,
+        })
+    }
+
+    /// The handle a descriptor names.
+    pub fn handle(&self) -> vk::Sampler {
+        self.sampler
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        // SAFETY: this object created the sampler and holds the device clone.
+        unsafe { self.device.destroy_sampler(self.sampler, None) };
+    }
+}
+

@@ -125,3 +125,20 @@ fn a_double_free_is_refused() {
     assert_eq!(sub.used(), 64, "the live range survived every refusal");
     assert!(sub.free(other, 64));
 }
+
+#[test]
+fn a_floor_skips_the_holes_below_it_and_nothing_above() {
+    let mut sub = Suballoc::new(1024);
+    let a = sub.allocate(256, 1).expect("a");
+    let b = sub.allocate(256, 1).expect("b");
+    assert_eq!((a, b), (0, 256));
+    assert!(sub.free(a, 256), "the low hole is back");
+    assert!(sub.free(b, 256), "and so is the middle");
+    assert_eq!(sub.free_spans().len(), 1, "they joined");
+    // The joined hole runs 0..512: a floor past its start still serves the
+    // part of it above the floor.
+    assert_eq!(sub.allocate_from(0, 256, 1), Some(0), "below the floor");
+    assert!(sub.free(0, 256));
+    assert_eq!(sub.allocate_from(256, 256, 1), Some(256), "at it");
+    assert_eq!(sub.allocate_from(4096, 16, 1), None, "past the reservation");
+}

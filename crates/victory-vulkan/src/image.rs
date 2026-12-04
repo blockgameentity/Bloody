@@ -6,11 +6,12 @@
 //! Those three are [`Image`], [`ImageView`] and [`Sampler`].
 //!
 //! A committed resource has no Vulkan equivalent by name, but it does by
-//! shape: `vkCreateImage` plus `vkAllocateMemory` for that image alone, which
-//! is what [`Image::new`] does. That is deliberately not the suballocation
-//! [`crate::heap`] does for buffers: a texture's memory requirements are
-//! unknown until the image exists, and a title creates textures rarely
-//! enough that a dedicated allocation is the honest mapping.
+//! shape: `vkCreateImage` plus memory for it. Which memory is now a choice
+//! (`PLAN.md` §10): a range of a 256 MiB block shared with the other images
+//! ([`crate::blocks`]), sizing itself from `maintenance4` when the device
+//! offers it, or -- with `VICTORY_IMAGE_BLOCKS=0`, and always for an image
+//! above 64 MiB or one that prefers it -- an allocation of its own, which is
+//! what every image had before §10.
 //!
 //! Nothing here guesses a format: the caller names the console's
 //! [`crate::format`] and the translation to a `vk::Format` happens in one
@@ -18,158 +19,68 @@
 
 use ash::vk;
 
+use crate::MemoryMode;
 use crate::device::Device;
 
-/// What to create: the fields a committed resource carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Description {
-    /// The format of the texels.
-    pub format: vk::Format,
-    /// Width in texels.
-    pub width: u32,
-    /// Height in texels.
-    pub height: u32,
-    /// Mip levels, at least one. A title's textures are usually mipmapped.
-    pub mips: u32,
-    /// Array layers, at least one.
-    pub layers: u32,
-    /// What the image is for. The default is what a sampled texture needs.
-    pub usage: vk::ImageUsageFlags,
-}
+mod description;
+mod view;
 
-impl Description {
-    /// A sampled, two-dimensional texture with one mip and one layer.
-    ///
-    /// The common case, and the one where a wrong `usage` is silent: a
-    /// texture that is only sampled must still be a transfer destination,
-    /// because that is how its bytes arrive.
-    pub fn sampled_2d(format: vk::Format, width: u32, height: u32) -> Description {
-        Description {
-            format,
-            width,
-            height,
-            mips: 1,
-            layers: 1,
-            usage: default_usage(),
-        }
-    }
+pub use description::{Description, default_usage};
+pub use view::{ImageView, Sampler, SamplerDescription};
 
-    /// The mip levels, with the zero the caller may not mean to say.
-    pub fn mip_levels(&self) -> u32 {
-        self.mips.max(1)
-    }
+use description::{optimal_features, supported_usage};
 
-    /// The array layers, likewise.
-    pub fn array_layers(&self) -> u32 {
-        self.layers.max(1)
-    }
-
-    /// Whether this description can be created at all.
-    ///
-    /// Checked before any Vulkan call, so a zero-sized texture is a clear
-    /// error at the call site rather than `vkCreateImage` refusing
-    /// `extent` with a validation message.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.width == 0 || self.height == 0 {
-            return Err(format!(
-                "a {}x{} image has no texels",
-                self.width, self.height
-            ));
-        }
-        if self.format == vk::Format::UNDEFINED {
-            return Err("an image needs a format".to_owned());
-        }
-        Ok(())
-    }
-
-    /// The `VkImageCreateInfo` this description states.
-    pub fn create_info(&self) -> vk::ImageCreateInfo<'static> {
-        vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(self.format)
-            .extent(vk::Extent3D {
-                width: self.width,
-                height: self.height,
-                depth: 1,
-            })
-            // A mip chain cannot be longer than the extent allows: level N is
-            // at most one texel wide, so a 4096x64 image has 13 levels and
-            // asking for 14 is `VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251`.
-            .mip_levels(clamp_mips(self.mip_levels(), self.width.max(self.height)))
-            .array_layers(self.array_layers())
-            .samples(vk::SampleCountFlags::TYPE_1)
-            // `OPTIMAL` is the only tiling a sampled texture may use; a
-            // linear image cannot be sampled, which is the one Vulkan rule a
-            // committed-resource mapping has to respect.
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(self.usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-    }
-}
-
-/// `mips`, cut to the levels an `extent` allows.
+/// An image and the memory it is bound to.
 ///
-/// A chain of `n + 1` levels ends at one texel when the largest dimension is
-/// `2^n`, so a texture's level count is bounded by its own size. A title that
-/// states more is refused by `vkCreateImage` rather than silently corrected,
-/// so the correction happens here, once, and is named.
-fn clamp_mips(mips: u32, extent: u32) -> u32 {
-    let levels = 32 - extent.max(1).leading_zeros();
-    mips.clamp(1, levels)
-}
-
-/// `usage` without the attachment and storage bits `features` does not
-/// carry: a title texture is asked for as a possible target and a compute
-/// output, and a block-compressed, 5:6:5, 4:4:4:4 or `A8_UNORM` texture is
-/// neither on most adapters -- `vkCreateImage` refuses the image outright
-/// (`VUID-VkImageCreateInfo-usage-00964`-family) rather than dropping the bit.
-fn supported_usage(usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags2) -> vk::ImageUsageFlags {
-    use vk::{FormatFeatureFlags2 as F, ImageUsageFlags as U};
-    let mut usage = usage;
-    for (bit, needs) in [
-        (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
-        (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
-        (U::STORAGE, F::STORAGE_IMAGE),
-    ] {
-        if !features.contains(needs) {
-            usage &= !bit;
-        }
-    }
-    usage
-}
-
-/// The optimal-tiling features of `format` on this adapter
-/// (`VkFormatProperties3`, core since 1.3).
-fn optimal_features(device: &Device, format: vk::Format) -> vk::FormatFeatureFlags2 {
-    let mut props3 = vk::FormatProperties3::default();
-    let mut props2 = vk::FormatProperties2::default();
-    props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
-    // SAFETY: `device.physical()` belongs to `device.instance()` and both
-    // output structs live for the duration of the call.
-    unsafe {
-        device
-            .instance()
-            .get_physical_device_format_properties2(device.physical(), format, &mut props2);
-    }
-    props3.optimal_tiling_features
-}
-
-/// What a sampled texture is used for, and what an upload needs.
-pub fn default_usage() -> vk::ImageUsageFlags {
-    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
-}
-
-/// An image and the memory committed to it.
+/// With image blocks on -- the default -- that memory is a range of a shared
+/// 256 MiB block, and [`Memory::Block`] says which (`PLAN.md` §10). With
+/// `VICTORY_IMAGE_BLOCKS=0` it is an allocation of the image's own, which is
+/// what every image did before §10 and what an image above 64 MiB or with
+/// `prefers_dedicated` still does.
 pub struct Image {
     device: ash::Device,
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    memory: Memory,
     description: Description,
 }
 
+/// The memory an image is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// An allocation of this image alone.
+    Dedicated(vk::DeviceMemory),
+    /// A range of a block shared with other images: its memory, its offset in
+    /// it, and the block's identity, which is what gives the range back.
+    Block(crate::blocks::Placed),
+}
+
+impl Memory {
+    /// The `VkDeviceMemory` behind the image, whether it is its own or a
+    /// block's.
+    pub fn handle(&self) -> vk::DeviceMemory {
+        match self {
+            Memory::Dedicated(memory) => *memory,
+            Memory::Block(placed) => placed.memory,
+        }
+    }
+
+    /// Where in that memory the image starts. Zero for an allocation of its
+    /// own.
+    pub fn offset(&self) -> u64 {
+        match self {
+            Memory::Dedicated(_) => 0,
+            Memory::Block(placed) => placed.offset,
+        }
+    }
+
+    /// Whether the image shares its memory with others.
+    pub fn is_block(&self) -> bool {
+        matches!(self, Memory::Block(_))
+    }
+}
+
 impl Image {
-    /// Creates `description` and its own memory.
+    /// Creates `description` and binds it to memory.
     ///
     /// The memory type is the one the adapter says the image needs, picked
     /// by the requirement bits rather than by a guess: a depth target and a
@@ -184,28 +95,49 @@ impl Image {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
         description.usage = supported_usage(description.usage, features);
+        // `maintenance4` sizes the image before it exists; without it the
+        // image is created first and asked afterwards (`PLAN.md` §2.1).
         let info = description.create_info();
-        // SAFETY: the create info borrows nothing that does not outlive the
-        // call, and the device is live.
+        let sized = if maintenance4(device) {
+            let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut out = vk::MemoryRequirements2::default();
+            out.p_next = std::ptr::from_mut(&mut dedicated).cast();
+            // SAFETY: `ask` names a create info that outlives the call and
+            // `out` (with `dedicated` behind it) is a local that does too.
+            unsafe {
+                device
+                    .device()
+                    .get_device_image_memory_requirements(&ask, &mut out)
+            };
+            Some((
+                out.memory_requirements,
+                dedicated.prefers_dedicated_allocation == vk::TRUE
+                    || dedicated.requires_dedicated_allocation == vk::TRUE,
+            ))
+        } else {
+            None
+        };
+        // SAFETY: as above.
         let image = unsafe { device.device().create_image(&info, None) }
             .map_err(|e| format!("vkCreateImage: {e}"))?;
         // SAFETY: the image was created just above on this device.
-        let requirements = unsafe { device.device().get_image_memory_requirements(image) };
+        let requirements = sized
+            .map(|(requirements, _)| requirements)
+            .unwrap_or_else(|| unsafe { device.device().get_image_memory_requirements(image) });
+        // `requiresDedicatedAllocation` is only answered by a query that was
+        // given the create info, which is the `maintenance4` one above; the
+        // per-image call has no such field, and a driver that requires one
+        // without `maintenance4` is a driver whose block binding fails
+        // visibly in `vkBindImageMemory` rather than silently.
+        let dedicated_allocation = sized.is_some_and(|(_, dedicated)| dedicated);
+        // SAFETY: as above, for this adapter's memory table.
         let properties = unsafe {
             device
                 .instance()
                 .get_physical_device_memory_properties(device.physical())
         };
-        let wanted = requirements.memory_type_bits;
-        let Some(index) = (0..properties.memory_types.len() as u32)
-            .find(|i| wanted & (1 << i) != 0 && is_device_local(&properties.memory_types[*i as usize]))
-            .or_else(|| {
-                // A machine with no device-local type at all (a software
-                // driver) still has to work: the first allowed type is the
-                // only answer there is.
-                (0..properties.memory_types.len() as u32).find(|i| wanted & (1 << i) != 0)
-            })
-        else {
+        let Some(index) = choose_type(&properties, requirements.memory_type_bits) else {
             // SAFETY: the image exists and nothing else refers to it.
             unsafe { device.device().destroy_image(image, None) };
             return Err(format!(
@@ -213,36 +145,56 @@ impl Image {
                 description.width, description.height, description.format
             ));
         };
-        // A render target or depth image is critical; a sampled texture is not.
-        let target = description.usage.intersects(
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        );
-        let mut hint = crate::budget::Hint::new(if target {
-            crate::budget::level::CRITICAL
-        } else {
-            crate::budget::level::NORMAL
-        });
-        let mut allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(index);
-        allocate.p_next = hint.link(std::ptr::null());
-        // SAFETY: the size and index came from the driver's own requirements
-        // for this image.
-        let memory = match unsafe { device.device().allocate_memory(&allocate, None) } {
+        let request = crate::blocks::Request {
+            size: requirements.size,
+            alignment: requirements.alignment,
+            granularity: buffer_image_granularity(device),
+            // Every image this type creates is `OPTIMAL`-tiled, and a block
+            // holds nothing else.
+            kind: crate::blocks::Kind::Optimal,
+            prefers_dedicated: description.prefers_dedicated,
+            dedicated_allocation,
+        };
+        let memory = match crate::image_blocks() {
+            // `VICTORY_IMAGE_BLOCKS=0` or a dedicated image: one allocation of
+            // its own, which is what every image did before §10.
+            mode if mode == MemoryMode::Dedicated || request.dedicated() => {
+                dedicated(device, image, &description, &requirements, index)
+            }
+            _ => match crate::blocks::place(device.device(), index, &request) {
+                Ok(placed) => Ok(Memory::Block(placed)),
+                // The allocator owns one `VkDeviceMemory` and one `Suballoc`
+                // per block: a driver that refuses it refuses the image, and
+                // saying so is better than a second path nothing exercises.
+                Err(e) => Err(e),
+            },
+        };
+        let memory = match memory {
             Ok(memory) => memory,
             Err(e) => {
                 // SAFETY: the image exists and owns nothing yet.
                 unsafe { device.device().destroy_image(image, None) };
-                return Err(format!("vkAllocateMemory (image): {e}"));
+                return Err(e);
             }
         };
-        // SAFETY: the memory was allocated for exactly this image, and the
-        // offset is zero because the allocation is its own.
-        if let Err(e) = unsafe { device.device().bind_image_memory(image, memory, 0) } {
-            // SAFETY: both were created above and nothing refers to them.
-            unsafe {
-                device.device().destroy_image(image, None);
-                device.device().free_memory(memory, None);
+        // SAFETY: the memory is a block range or an allocation for this
+        // image, and the offset is inside it (`vkBindImageMemory2`'s own
+        // rule, satisfied by the allocator's rounding).
+        if let Err(e) = unsafe {
+            device
+                .device()
+                .bind_image_memory(image, memory.handle(), memory.offset())
+        } {
+            // SAFETY: the image exists and nothing is bound to the memory.
+            match memory {
+                Memory::Dedicated(memory) => unsafe {
+                    device.device().destroy_image(image, None);
+                    device.device().free_memory(memory, None);
+                },
+                Memory::Block(placed) => {
+                    unsafe { device.device().destroy_image(image, None) };
+                    crate::blocks::release(device.device(), placed);
+                }
             }
             return Err(format!("vkBindImageMemory: {e}"));
         }
@@ -254,7 +206,12 @@ impl Image {
         })
     }
 
-    /// The aspects its format has: `COLOR`, or `DEPTH`/`STENCIL` — what a
+    /// The memory it is bound to, and where in it.
+    pub fn memory(&self) -> Memory {
+        self.memory
+    }
+
+    /// The aspects its format has: `COLOR`, or `DEPTH`/`STENCIL` -- what a
     /// barrier's `subresourceRange.aspectMask` must be a subset of.
     pub fn aspects(&self) -> vk::ImageAspectFlags {
         crate::format::aspect(self.description.format)
@@ -313,164 +270,115 @@ impl Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
-        // SAFETY: this object created both and holds the device clone that
-        // keeps them valid; the image goes before the memory that backs it.
+        // SAFETY: this object created the image and holds the device clone
+        // that keeps it valid; the image goes before the memory that backs
+        // it, and a block range goes back to the allocator that placed it.
         crate::target_layout::forget(self.image);
-        unsafe {
-            self.device.destroy_image(self.image, None);
-            self.device.free_memory(self.memory, None);
+        unsafe { self.device.destroy_image(self.image, None) };
+        match self.memory {
+            Memory::Dedicated(memory) => unsafe { self.device.free_memory(memory, None) },
+            Memory::Block(placed) => crate::blocks::release(&self.device, placed),
         }
     }
+}
+
+/// An allocation of the image's own: what every image had before §10, and
+/// what an image above 64 MiB or one that prefers it still gets.
+fn dedicated(
+    device: &Device,
+    image: vk::Image,
+    description: &Description,
+    requirements: &vk::MemoryRequirements,
+    index: u32,
+) -> Result<Memory, String> {
+    // `VUID-VkMemoryAllocateInfo-pNext-00639`: an allocation naming an image
+    // is that image's alone, which is why `prefers_dedicated` and this path
+    // are the same thing. The driver requires it for the images that would
+    // otherwise be plain allocations of this size.
+    let mut info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(index);
+    // A render target or depth image is critical; a sampled texture is not.
+    let target = description.usage.intersects(
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+    );
+    let mut hint = crate::budget::Hint::new(if target {
+        crate::budget::level::CRITICAL
+    } else {
+        crate::budget::level::NORMAL
+    });
+    allocate.p_next = hint.link(std::ptr::null());
+    info.p_next = allocate.p_next.cast_mut();
+    allocate.p_next = std::ptr::from_ref(&info).cast();
+    // SAFETY: the size and index came from the driver's own requirements for
+    // this image, which is the one `info` names.
+    unsafe { device.device().allocate_memory(&allocate, None) }
+        .map(Memory::Dedicated)
+        .map_err(|e| format!("vkAllocateMemory (image): {e}"))
+}
+
+/// The memory type an image of `wanted` bits belongs in.
+///
+/// Device-local first: that is where a texture lives on a discrete host. A
+/// `DEVICE_LOCAL | HOST_VISIBLE` type that is not a large BAR is the 256 MiB
+/// window of an old card, which `PLAN.md` §2.1 rule 1 keeps a title's memory
+/// out of -- so on a GTX 1060 the answer is the host type the driver allows,
+/// a path rather than a refusal. A machine with no device-local type at all
+/// (a software driver) is the same case with nothing preferred.
+fn choose_type(properties: &vk::PhysicalDeviceMemoryProperties, wanted: u32) -> Option<u32> {
+    let types = 0..properties.memory_types.len() as u32;
+    let allowed =
+        |i: &u32| wanted & (1 << i) != 0 && crate::blocks::homes_images(properties, *i);
+    types
+        .clone()
+        .find(|i| {
+            allowed(i) && is_device_local(&properties.memory_types[*i as usize])
+        })
+        .or_else(|| types.clone().find(|i| allowed(i)))
+        // The only type the driver allows is that small BAR, or a table this
+        // call cannot read: the first allowed type is still an image.
+        .or_else(|| types.into_iter().find(|i| wanted & (1 << i) != 0))
+}
+
+/// `VkPhysicalDeviceLimits::bufferImageGranularity`: the page two ranges of
+/// different tilings must not share. One where the adapter reports none.
+fn buffer_image_granularity(device: &Device) -> u64 {
+    // SAFETY: the adapter belongs to the instance this device came from.
+    let properties = unsafe { device.instance().get_physical_device_properties(device.physical()) };
+    properties.limits.buffer_image_granularity.max(1)
+}
+
+/// The device's `maintenance4` sizing, and the adapter's `bufferImageGranularity`
+/// with it: what a caller deciding an image's memory needs to know.
+pub fn memory_details(device: &Device) -> (bool, u64) {
+    (maintenance4(device), buffer_image_granularity(device))
+}
+
+/// Whether `vkGetDeviceImageMemoryRequirements` may be called: the
+/// `maintenance4` feature on a logical device that enabled it (`PLAN.md`
+/// §2.1's P4 row).
+fn maintenance4(device: &Device) -> bool {
+    if !device.extensions.maintenance4 {
+        return false;
+    }
+    let mut four = vk::PhysicalDeviceMaintenance4Features::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default();
+    query.p_next = std::ptr::from_mut(&mut four).cast::<std::ffi::c_void>();
+    // SAFETY: the adapter belongs to the instance this device came from, and
+    // `four` outlives the call.
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_features2(device.physical(), &mut query);
+    }
+    four.maintenance4 == vk::TRUE
 }
 
 /// Whether a memory type is device-local, which is where a texture belongs.
 fn is_device_local(ty: &vk::MemoryType) -> bool {
     ty.property_flags
         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-}
-
-/// A view of an image: what a descriptor and a rendering pass actually name.
-pub struct ImageView {
-    device: ash::Device,
-    view: vk::ImageView,
-}
-
-impl ImageView {
-    /// A view of `image` for `aspect`, over every mip and layer.
-    pub fn new(device: &Device, image: &Image, aspect: vk::ImageAspectFlags) -> Result<ImageView, String> {
-        let description = image.description();
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect)
-            .level_count(description.mip_levels())
-            .layer_count(description.array_layers());
-        ImageView::with_range(device, image, range, description.format)
-    }
-
-    /// A view with an explicit range and format.
-    ///
-    /// A separate format is how one image is sampled as two things: a depth
-    /// image also readable as `R32_SFLOAT` needs two views, which is the
-    /// only way a title's shadow sampling works.
-    pub fn with_range(
-        device: &Device,
-        image: &Image,
-        range: vk::ImageSubresourceRange,
-        format: vk::Format,
-    ) -> Result<ImageView, String> {
-        let info = vk::ImageViewCreateInfo::default()
-            .image(image.handle())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(range);
-        // SAFETY: the image is live (borrowed) and the range is inside what
-        // it was created with.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView: {e}"))?;
-        Ok(ImageView {
-            device: device.device().clone(),
-            view,
-        })
-    }
-
-    /// The handle a descriptor or a rendering attachment names.
-    pub fn handle(&self) -> vk::ImageView {
-        self.view
-    }
-
-    /// The same handle as a number, for a caller without `ash`.
-    pub fn raw(&self) -> u64 {
-        use ash::vk::Handle as _;
-        self.view.as_raw()
-    }
-}
-
-impl Drop for ImageView {
-    fn drop(&mut self) {
-        // SAFETY: this object created the view and holds the device clone.
-        unsafe { self.device.destroy_image_view(self.view, None) };
-    }
-}
-
-/// How a texture is filtered: the sampler a title's descriptor carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SamplerDescription {
-    /// Magnification and minification, and mip selection.
-    pub filter: vk::Filter,
-    /// What happens outside the texels.
-    pub address: vk::SamplerAddressMode,
-    /// How mips blend, `None` for no blending.
-    pub mipmap_mode: Option<vk::SamplerMipmapMode>,
-}
-
-impl Default for SamplerDescription {
-    fn default() -> Self {
-        SamplerDescription {
-            filter: vk::Filter::LINEAR,
-            address: vk::SamplerAddressMode::REPEAT,
-            mipmap_mode: Some(vk::SamplerMipmapMode::LINEAR),
-        }
-    }
-}
-
-impl SamplerDescription {
-    /// A point-sampled, clamped sampler: what a lookup table wants.
-    pub fn nearest_clamp() -> SamplerDescription {
-        SamplerDescription {
-            filter: vk::Filter::NEAREST,
-            address: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            mipmap_mode: None,
-        }
-    }
-
-    /// The `VkSamplerCreateInfo` this states.
-    ///
-    /// Anisotropy is off: a console sampler has no anisotropic mode, and
-    /// turning it on here would be this backend inventing a difference.
-    pub fn create_info(&self) -> vk::SamplerCreateInfo<'static> {
-        vk::SamplerCreateInfo::default()
-            .mag_filter(self.filter)
-            .min_filter(self.filter)
-            .address_mode_u(self.address)
-            .address_mode_v(self.address)
-            .address_mode_w(self.address)
-            .mipmap_mode(self.mipmap_mode.unwrap_or(vk::SamplerMipmapMode::NEAREST))
-            .anisotropy_enable(false)
-            .max_anisotropy(1.0)
-            .min_lod(0.0)
-            .max_lod(vk::LOD_CLAMP_NONE)
-    }
-}
-
-/// A sampler, for a descriptor or a static one the pipeline declares.
-pub struct Sampler {
-    device: ash::Device,
-    sampler: vk::Sampler,
-}
-
-impl Sampler {
-    /// Creates `description`.
-    pub fn new(device: &Device, description: SamplerDescription) -> Result<Sampler, String> {
-        let info = description.create_info();
-        // SAFETY: plain sampler creation on a live device.
-        let sampler = unsafe { device.device().create_sampler(&info, None) }
-            .map_err(|e| format!("vkCreateSampler: {e}"))?;
-        Ok(Sampler {
-            device: device.device().clone(),
-            sampler,
-        })
-    }
-
-    /// The handle a descriptor names.
-    pub fn handle(&self) -> vk::Sampler {
-        self.sampler
-    }
-}
-
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        // SAFETY: this object created the sampler and holds the device clone.
-        unsafe { self.device.destroy_sampler(self.sampler, None) };
-    }
 }
 
 #[cfg(test)]

@@ -9,10 +9,10 @@
 //! It holds no device, no pointer and no `vk` type, so the rule it encodes
 //! is exact on a CPU alone.
 //!
-//! **The device side is not wired.** Nothing calls this yet: `Heap::reserve`
-//! still bumps its cursor and `Heap` has no free at all, so the driver call
-//! per small allocation is unchanged. Wiring it means holding one of these
-//! beside the reservation and answering `reserve` from it.
+//! The device side is wired for images: [`crate::blocks`] holds one of these
+//! per 256 MiB image block and asks it where a new image goes (`PLAN.md`
+//! §10). `Heap::reserve` still bumps its cursor -- the title's heaps are
+//! never freed, so a bump pointer is exact for them.
 
 use crate::resource::align;
 
@@ -82,11 +82,28 @@ impl Suballoc {
     /// padding an alignment leaves in front of the range stays free, so a
     /// later free can join it back.
     pub fn allocate(&mut self, size: u64, alignment: u64) -> Option<u64> {
+        self.allocate_from(0, size, alignment)
+    }
+
+    /// [`Suballoc::allocate`] from `floor` upward: what a caller asks when a
+    /// hole it already tried failed a rule of its own (an image block's
+    /// `bufferImageGranularity`) and it wants the next placement.
+    ///
+    /// A hole that straddles `floor` is used from `floor`, not from its own
+    /// start, which is what makes the answer strictly above `floor` unless
+    /// `floor` is already a legal offset.
+    ///
+    /// A `floor` past the capacity is answered `None`, like any other
+    /// request that does not fit, and otherwise `allocate`'s rules hold.
+    pub fn allocate_from(&mut self, floor: u64, size: u64, alignment: u64) -> Option<u64> {
         let size = size.max(1);
         let alignment = alignment.max(1);
         let mut found = None;
         for (index, span) in self.free.iter().enumerate() {
-            let Some(start) = align(span.offset, alignment) else {
+            // A hole that straddles the floor serves the part above it, and
+            // one below it is skipped: `align` of an offset past the end can
+            // never fit `size` inside the span, so that case falls out.
+            let Some(start) = align(span.offset.max(floor), alignment) else {
                 continue;
             };
             let Some(end) = start.checked_add(size) else {
@@ -172,6 +189,14 @@ impl Suballoc {
             }
         }
         self.free = merged;
+    }
+
+    /// How many live ranges there are.
+    ///
+    /// Answers zero only when nothing at all is placed, which is what a block
+    /// holder asks before freeing the reservation it placed them in.
+    pub fn reserved(&self) -> usize {
+        self.live.len()
     }
 
     /// Bytes handed out and not given back.

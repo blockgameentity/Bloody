@@ -52,6 +52,9 @@ pub struct Extensions {
     /// Vulkan 1.4 `dynamicRenderingLocalRead`: input attachment reads inside
     /// dynamic rendering without ending the pass.
     pub dynamic_rendering_local_read: bool,
+    /// Vulkan 1.4 `maintenance4`: `vkGetDeviceImageMemoryRequirements`,
+    /// which sizes an image before it is created (`PLAN.md` §10).
+    pub maintenance4: bool,
     /// Vulkan 1.4 `maintenance5`: inline `VkShaderModuleCreateInfo` in pipeline
     /// stages, `PipelineCreateFlags2`, and relaxed buffer usage rules.
     pub maintenance5: bool,
@@ -211,6 +214,7 @@ pub(super) struct Offered {
     pub(super) push_descriptor: bool,
     pub(super) host_image_copy: bool,
     pub(super) dynamic_rendering_local_read: bool,
+    pub(super) maintenance4: bool,
     pub(super) maintenance5: bool,
     pub(super) maintenance6: bool,
     pub(super) index_type_uint8: bool,
@@ -348,6 +352,12 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
             && fourteen.host_image_copy == vk::TRUE
             && std::env::var("VICTORY_HOST_IMAGE_COPY").as_deref() != Ok("0"),
         dynamic_rendering_local_read: api_1_4 && fourteen.dynamic_rendering_local_read == vk::TRUE,
+        // `maintenance4` is core 1.3 (`VkPhysicalDeviceMaintenance4Features`),
+        // not one of the 1.4 bits: it is what sizes an image before it is
+        // created (`PLAN.md` §10).
+        maintenance4: props.api_version >= vk::API_VERSION_1_3
+            && crate::instance::requested_version() >= vk::API_VERSION_1_3
+            && thirteen.maintenance4 == vk::TRUE,
         maintenance5: api_1_4 && fourteen.maintenance5 == vk::TRUE,
         maintenance6: api_1_4 && fourteen.maintenance6 == vk::TRUE,
         index_type_uint8: api_1_4 && fourteen.index_type_uint8 == vk::TRUE,

@@ -401,11 +401,9 @@ fn open(
     enabled.extend(offered.ray_tracing.extensions());
     let enabled_ptrs: Vec<*const std::os::raw::c_char> =
         enabled.iter().map(|name| name.as_ptr()).collect();
-    // `vkCmdPipelineBarrier2` is a `synchronization2` entry point, and calling
-    // it without the feature enabled is a null dispatch — a SIGSEGV, not a
-    // validation message. The recording layer uses it (`CommandBuffer::barrier`),
-    // so the feature has to be on whenever the adapter offers it; without it the
-    // backend has to know, and `Extensions::synchronization2` is how it does.
+    // `vkCmdPipelineBarrier2` without the feature is a null dispatch -- a
+    // SIGSEGV, not a validation message -- and `CommandBuffer::barrier` uses
+    // it, so it is on whenever the adapter offers it.
     let has_sync2 = offered.synchronization2;
     let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default();
     if has_sync2 {
@@ -418,12 +416,16 @@ fn open(
     if offered.dynamic_rendering {
         dynamic = dynamic.dynamic_rendering(true);
     }
-    // The console's robustness rules, from the driver rather than from the
-    // emitted shader: a null descriptor reads zero (`nullDescriptor`) and an
-    // out-of-range buffer access is clamped (`robustBufferAccess2`). Both
-    // are asked for together, because a device with one is not a device this
-    // backend may claim the console's rules on — `crate::robust` decides
-    // what the emitter keeps from what came back.
+    // `vkGetDeviceImageMemoryRequirements` is a `maintenance4` entry point and
+    // calling it unenabled is a null dispatch; the image allocator uses it to
+    // size an image before creating it (`PLAN.md` §10).
+    let mut sizing = vk::PhysicalDeviceMaintenance4Features::default();
+    if offered.maintenance4 {
+        sizing = sizing.maintenance4(true);
+    }
+    // The console's robustness rules from the driver rather than the emitted
+    // shader: a null descriptor reads zero and an out-of-range buffer access
+    // is clamped. Both together, or the backend may claim neither.
     let want_robust = offered.robustness2 && enabled.contains(&ROBUSTNESS_2_NAME);
     let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     if want_robust {
@@ -435,10 +437,9 @@ fn open(
             .robust_buffer_access2(true)
             .robust_image_access2(extras_offered.robust_image_access2);
     }
-    // The console's descriptor heaps are indexed directly, so the rules that
-    // make a runtime-sized array of heap descriptors legal are required, not
-    // optional: a device without them cannot run the world and is refused
-    // below rather than degraded.
+    // The console's heaps are indexed directly, so the rules that make a
+    // runtime-sized array of heap descriptors legal are required, not
+    // optional.
     let mut indexing = vk::PhysicalDeviceVulkan12Features::default();
     // `timelineSemaphore` is not a nicety here: `crate::sync::Timeline` is
     // what every `ID3D12Fence` becomes, and creating a timeline semaphore on
@@ -449,15 +450,9 @@ fn open(
     if offered.timeline_semaphore {
         indexing = indexing.timeline_semaphore(true);
     }
-    // `VUID-VkDeviceCreateInfo-pNext-02830`: once a
-    // `VkPhysicalDeviceVulkan12Features` is in the chain, the promoted
-    // `VkPhysicalDeviceBufferDeviceAddressFeatures` must not be -- the same
-    // bit lives in the 1.2 struct. It was in both, and the loader said so.
-    // `VK_KHR_buffer_device_address` and `VK_EXT_buffer_device_address` may
-    // not both be enabled (`VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-03328`),
-    // and with the EXT one present the 1.2 struct must not also say
-    // `bufferDeviceAddress` (`VUID-VkDeviceCreateInfo-pNext-04748`). The EXT
-    // form is the one that matters here, so it wins when the adapter has it.
+    // `VUID-VkDeviceCreateInfo-pNext-02830`: once a Vulkan12Features is in the
+    // chain the promoted buffer-device-address struct must not be -- the same
+    // bit lives here.
     let want_bda = enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME);
     if want_bda {
         indexing = indexing.buffer_device_address(true);
@@ -467,10 +462,9 @@ fn open(
     // `-ppEnabledExtensionNames-03328`, and the promoted SPIR-V extension does
     // not need them.
     let want_ext_bda = false;
-    // `VUID-VkShaderModuleCreateInfo-pCode-08742`: the emitter's
-    // `PhysicalStorageBuffer64` module declares `SPV_EXT_physical_storage_buffer`,
-    // which requires `VK_EXT_buffer_device_address`'s own `bufferDeviceAddress`;
-    // the KHR bit in the 1.2 struct above does not satisfy it.
+    // `VUID-VkShaderModuleCreateInfo-pCode-08742`: the emitted module declares
+    // `SPV_EXT_physical_storage_buffer`, which the KHR bit above does not
+    // satisfy.
     let mut ext_bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
     if want_ext_bda {
         ext_bda = ext_bda.buffer_device_address(true);
@@ -524,6 +518,10 @@ fn open(
         sync2.p_next = chain;
         chain = std::ptr::from_mut(&mut sync2).cast::<std::ffi::c_void>();
     }
+    if offered.maintenance4 {
+        sizing.p_next = chain;
+        chain = std::ptr::from_mut(&mut sizing).cast::<std::ffi::c_void>();
+    }
     let mut dynamic_chain = dynamic_state::Chain::default();
     chain = dynamic_chain.link(&dynamic_offered, chain);
     let mut extras_chain = extras::Chain::default();
@@ -567,6 +565,7 @@ fn open(
         push_descriptor: offered.push_descriptor,
         host_image_copy: offered.host_image_copy,
         dynamic_rendering_local_read: offered.dynamic_rendering_local_read,
+        maintenance4: offered.maintenance4,
         maintenance5: offered.maintenance5,
         maintenance6: offered.maintenance6,
         index_type_uint8: offered.index_type_uint8,

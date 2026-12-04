@@ -156,6 +156,7 @@ impl Content {
             mips: u32::from(self.mips),
             layers: u32::from(self.depth_or_array_size),
             usage: image_usage(format),
+            prefers_dedicated: false,
         };
         // A zero-sized or undefined-format texture is refused here, by the
         // same check `vkCreateImage` would make, so the error names the

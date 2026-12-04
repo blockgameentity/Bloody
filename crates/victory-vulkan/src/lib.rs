@@ -8,7 +8,7 @@
 //! What lives here, bottom up: the loader opened at run time ([`loader`]), an
 //! instance and its adapters ([`instance`]), the logical device and its one
 //! queue ([`device`]), memory and buffers ([`heap`], [`buffer`], [`image`],
-//! [`resource`]), recording ([`command`]), what a pipeline binds
+//! [`blocks`], [`resource`]), recording ([`command`]), what a pipeline binds
 //! ([`descriptor`], [`pipeline`]), the command stream a console list records
 //! ([`stream`]), and the window's frames ([`swapchain`], [`presenter`]).
 //!
@@ -21,6 +21,7 @@ pub mod budget;
 pub mod buffer;
 pub mod cache;
 pub mod bisect;
+pub mod blocks;
 pub mod command;
 pub mod copy_memory;
 pub mod copy_region;
@@ -66,6 +67,8 @@ pub mod translate;
 #[cfg(all(test, target_os = "linux"))]
 mod gates;
 #[cfg(test)]
+mod blocks_tests;
+#[cfg(test)]
 mod command_tests;
 #[cfg(test)]
 mod copy_memory_tests;
@@ -87,6 +90,36 @@ mod resource_tests;
 mod suballoc_tests;
 #[cfg(test)]
 mod swapchain_tests;
+
+/// Which way [`image::Image::new`] gets an image's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// One `vkAllocateMemory` per image: what every image did before
+    /// `PLAN.md` §10.
+    Dedicated,
+    /// A range of a 256 MiB block shared with the other images
+    /// ([`blocks`]), which is §10's path.
+    Blocks,
+}
+
+/// The memory mode `VICTORY_IMAGE_BLOCKS` asks for: blocks unless it is `0`
+/// (or `off`/`false`), which is `PLAN.md` §19's fallback to today's
+/// allocation per image.
+///
+/// An environment variable rather than a capability: §10's path needs no
+/// device feature, so there is nothing for [`device::CapsMask`] to hide.
+pub fn image_blocks() -> MemoryMode {
+    image_mode(std::env::var("VICTORY_IMAGE_BLOCKS").ok().as_deref())
+}
+
+/// The mode a `VICTORY_IMAGE_BLOCKS` value asks for, spelled out so the
+/// default is testable without a process environment.
+pub fn image_mode(value: Option<&str>) -> MemoryMode {
+    match value {
+        Some("0" | "off" | "false" | "no") => MemoryMode::Dedicated,
+        _ => MemoryMode::Blocks,
+    }
+}
 
 pub use instance::{
     Info, SURFACE_EXTENSION, available, instance_extensions, loader_version, probe,
