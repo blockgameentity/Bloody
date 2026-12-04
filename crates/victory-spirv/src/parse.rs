@@ -67,38 +67,61 @@ impl std::ops::Deref for Operands<'_> {
 /// An instruction as [`parse`] finds it.
 ///
 /// It borrows the module it was read from, so reading a module allocates one
-/// vector for the instruction list and nothing per instruction.
+/// buffer for the instruction list and nothing per instruction: the operands
+/// are a slice of the module's own words, copied nowhere.
 #[derive(Clone, Copy, Debug)]
 pub struct Instruction<'a> {
     pub op: u32,
     /// Operand words, without the opcode's word.
     pub operands: Operands<'a>,
+    /// `word_count << 16`, the word count of the instruction's first word
+    /// with its opcode masked off.
+    count: u32,
+}
+
+impl<'a> Instruction<'a> {
+    /// The opcode alone, the first word's low 16 bits.
+    pub fn opcode(&self) -> u32 {
+        self.op
+    }
+
+    /// How many words the instruction spans, its own word included.
+    pub fn word_count(&self) -> u32 {
+        self.count >> 16
+    }
+
+    /// The operand words, borrowed from the module.
+    pub fn operands(&self) -> &'a [u32] {
+        self.operands.words_slice()
+    }
 }
 
 /// Every instruction of a finished module, so tests can check a build
 /// without an external tool. `None` if the buffer is not a module.
 pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
-    let mut out = Vec::new();
     if module.len() < 20 {
         return None;
     }
+    // The list is sized once, from a pass that reads nothing but each
+    // instruction's header word. Pushing into a `Vec::new()` instead grew the
+    // buffer two or three times per module, and each growth copied every
+    // instruction pushed so far -- a copy of the whole list to read a list of
+    // borrowed slices.
+    let mut out = Vec::with_capacity(instruction_count(module)?);
     // The operands are borrowed from the module rather than decoded into a
     // vector each: the file already holds them as words (see [`Operands`]).
     let mut at = 20;
     while at < module.len() {
-        let mut word = [0u8; 4];
-        word.copy_from_slice(&module[at..at + 4]);
-        let count = (u32::from_le_bytes(word) >> 16) as usize;
-        if count == 0 || at + count * 4 > module.len() {
-            return None;
-        }
+        let head = read_word(module, at);
+        let words = (head >> 16) as usize;
         out.push(Instruction {
-            op: u32::from_le_bytes(word) & 0xFFFF,
+            op: head & 0xFFFF,
             operands: Operands {
-                words: &module[at + 4..at + count * 4],
+                words: &module[at + 4..at + words * 4],
             },
+            count: head,
         });
-        at += count * 4;
+        at += words * 4;
     }
     // The header is checked after the walk so a buffer that is not a module
     // fails the same way whether it is short, misaligned or foreign.
@@ -108,6 +131,23 @@ pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
         return None;
     }
     Some(out)
+}
+
+/// How many instructions the module's words hold, or `None` if one of them
+/// claims a word count that does not fit -- the check [`parse`] makes as it
+/// walks, made here first so the walk itself can size its buffer exactly.
+fn instruction_count(module: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    let mut at = 20;
+    while at < module.len() {
+        let words = (read_word(module, at) >> 16) as usize;
+        if words == 0 || at + words * 4 > module.len() {
+            return None;
+        }
+        count += 1;
+        at += words * 4;
+    }
+    Some(count)
 }
 
 /// The word at `byte` of a module (zero past its end).
