@@ -9,7 +9,19 @@
 //! for the constant colour reads the second fragment output instead of
 //! `OMSetBlendFactor`'s value.
 //!
-//! Tests only: this module has no code of its own.
+//! Tests only: this module has no code of its own. Writing them found the two
+//! bugs the module doc describes, both now fixed:
+//!
+//! - `translate::blend_factor` read D3D12's 14 and 15 as `SRC1_COLOR` and
+//!   `ONE_MINUS_SRC1_COLOR`. They are the constant colour `OMSetBlendFactor`
+//!   sets; the second fragment output's factors are 16..19, and 20/21 are the
+//!   constant's own alpha. It also accepted 12 and 13, which no `D3D12_BLEND`
+//!   value occupies. A title blending against its constant colour therefore got
+//!   a second-output read, and a dual-source blend was refused.
+//! - The per-target `RenderTargetWriteMask` was never read out of the blend
+//!   description: every pipeline was described with `0xf` for all eight targets
+//!   (`pipeline::writes_of` now carries the description's own). A pipeline that
+//!   masks a channel off painted it anyway.
 
 use std::sync::Arc;
 
