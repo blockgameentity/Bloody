@@ -50,6 +50,11 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 mod maps;
+pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
+#[cfg(target_os = "linux")]
+mod phys;
+#[cfg(target_os = "linux")]
+pub use phys::{PhysRun, set_title_memory_runs};
 pub mod alloc_probe;
 pub mod counters;
 pub mod console;

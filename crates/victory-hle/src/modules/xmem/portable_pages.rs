@@ -21,6 +21,8 @@ const FRAMES: usize = PAGE >> 12;
 #[cfg(target_os = "linux")]
 pub(super) struct Backing {
     pub(super) fd: i32,
+    /// The file's length in bytes (it never changes after creation).
+    pub(super) size: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -92,7 +94,7 @@ fn create_backing(size: usize) -> Option<Arc<Backing>> {
         unsafe { libc::close(fd) };
         return None;
     }
-    Some(Arc::new(Backing { fd }))
+    Some(Arc::new(Backing { fd, size }))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -166,6 +168,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     }
     if pages.is_null() {
         super::alias::forget(address as usize, n * PAGE);
+        super::readable::none(address as usize, n * PAGE);
         // Unmap back to reserved PROT_NONE pages so the reservation stays intact.
         #[cfg(target_os = "linux")]
         unsafe {
@@ -216,6 +219,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         for &addr in addrs {
             if !addr.is_null() {
                 super::alias::forget(addr as usize, PAGE);
+                super::readable::none(addr as usize, PAGE);
                 unsafe {
                     libc::mmap(
                         addr,

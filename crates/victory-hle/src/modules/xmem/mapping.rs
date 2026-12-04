@@ -217,7 +217,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                     granted = try_size,
                     "XMemVirtualAlloc: reservation smaller than asked (address space)"
                 );
-                return record(mapped, try_size, protection, attributes);
+                return record(mapped, try_size, protection, attributes, protection_bits == libc::PROT_NONE);
             }
             try_size /= 2;
         }
@@ -242,11 +242,27 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: a large reservation"
         );
     }
-    record(mapped, size, protection, attributes)
+    record(mapped, size, protection, attributes, protection_bits == libc::PROT_NONE)
 }
 
 /// Records a mapping this module made, so a query about it answers.
-fn record(mapped: *mut c_void, size: usize, protection: u32, attributes: u64) -> *mut c_void {
+fn record(
+    mapped: *mut c_void,
+    size: usize,
+    protection: u32,
+    attributes: u64,
+    host_none: bool,
+) -> *mut c_void {
+    #[cfg(target_os = "linux")]
+    {
+        super::readable::register();
+        // A new arena has no holes of an earlier one at its address.
+        super::readable::backed(mapped as usize, size);
+        if host_none {
+            super::readable::none(mapped as usize, size);
+        }
+    }
+    let _ = host_none;
     victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
     MAPPINGS.lock().insert(
         mapped as usize,
@@ -281,6 +297,10 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     }
     let _ = free_type;
     let removed = MAPPINGS.lock().remove(&(address as usize));
+    #[cfg(target_os = "linux")]
+    if let Some(mapping) = &removed {
+        super::readable::backed(address as usize, mapping.size);
+    }
     victory_gpu::counters::memory::released(address as u64);
     match removed {
         Some(mapping) => {

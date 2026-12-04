@@ -198,7 +198,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    WALLS_FILES.lock().push((file as usize, kept));
     put(out, file)
 }
 
@@ -778,7 +778,7 @@ fn walls_trace() -> u8 {
 
 /// The files opened, by the address of our file object, with their paths
 /// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+static WALLS_FILES: parking_lot::Mutex<Vec<(usize, String)>> = parking_lot::Mutex::new(Vec::new());
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
@@ -789,7 +789,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory".to_string()
     } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let files = WALLS_FILES.lock();
         let source = request.source as usize;
         files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
     };
@@ -1320,7 +1320,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
 /// The bytes of pages that running requests write, for the trace: by page
 /// number, the request and its bytes in the page.
 type Writers = HashMap<usize, Vec<(u64, usize, usize)>>;
-static WRITERS: Mutex<Option<Writers>> = Mutex::new(None);
+static WRITERS: parking_lot::Mutex<Option<Writers>> = parking_lot::Mutex::new(None);
 
 /// A running request in the trace.
 struct Traced {
@@ -1338,7 +1338,7 @@ impl Traced {
         let pages = list_of(&job.request).unwrap_or_default();
         let (offset, len) = Traced::bytes(&job.request);
         {
-            let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut writers = WRITERS.lock();
             let writers = writers.get_or_insert_with(Writers::new);
             for (i, &page) in pages.iter().enumerate().filter(|(_, p)| **p != 0) {
                 let from = offset.max(i * PAGE) - i * PAGE;
@@ -1373,7 +1373,7 @@ impl Traced {
         let at_end = list_hash(&job.request);
         let moved = super::xmem::pages_shown(&self.pages, offset, len) != self.shown;
         {
-            let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut writers = WRITERS.lock();
             let writers = writers.get_or_insert_with(Writers::new);
             for page in &self.pages {
                 if let Some(others) = writers.get_mut(page) {

@@ -44,8 +44,16 @@ static BOOKS: Mutex<Option<Books>> = Mutex::new(None);
 
 fn books() -> parking_lot::MappedMutexGuard<'static, Books> {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
-    REGISTERED.call_once(|| victory_gpu::counters::register_provider(census));
+    REGISTERED.call_once(|| {
+        victory_gpu::counters::register_provider(census);
+        victory_gpu::set_title_memory_runs(run_lookup);
+    });
     parking_lot::MutexGuard::map(BOOKS.lock(), |b| b.get_or_insert_with(Books::default))
+}
+
+/// The GPU side's question: which pages does this title address show?
+fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
+    books().run_at(address as usize)
 }
 
 fn key(slice: &PageSlice) -> (usize, usize) {
@@ -71,6 +79,9 @@ impl Books {
     /// Cuts `[start, start + len)` out of the runs, keeping what is either
     /// side; only the pages cut leave [`Books::shown`].
     fn forget(&mut self, start: usize, len: usize) {
+        // Whatever is mapped over the range next is readable memory (or a hole
+        // said again by the caller after this).
+        super::readable::backed(start, len);
         let end = start + len;
         // Fast path: when nothing overlaps `[start, end)` (the common case for
         // fresh mappings), skip allocating `hit`.
@@ -113,6 +124,42 @@ impl Books {
                 self.views.insert(end, Run { first, pages: run.pages - skip });
             }
         }
+    }
+
+    /// The run of consecutive pages of one backing that shows `address`, grown over
+    /// neighbouring views that continue it (two maps of adjacent pages are one run
+    /// to the GPU side, which imports whole runs).
+    fn run_at(&self, address: usize) -> Option<victory_gpu::PhysRun> {
+        let (&s, run) = self.views.range(..=address).next_back()?;
+        if address >= s + run.pages * PAGE {
+            return None;
+        }
+        let (mut start, mut first, mut pages) = (s, run.first.clone(), run.pages);
+        let same = |a: &PageSlice, b: &PageSlice| Arc::ptr_eq(&a.backing, &b.backing);
+        // Forwards: the next view starts where this one ends, with the next page.
+        while let Some(next) = self.views.get(&(start + pages * PAGE)) {
+            if !same(&first, &next.first) || next.first.index != first.index + pages {
+                break;
+            }
+            pages += next.pages;
+        }
+        // Backwards: a view that ends where this one starts, one page run before.
+        while let Some((&p, prev)) = self.views.range(..start).next_back() {
+            if p + prev.pages * PAGE != start || !same(&prev.first, &first) || prev.first.index + prev.pages != first.index {
+                break;
+            }
+            (start, first, pages) = (p, prev.first.clone(), pages + prev.pages);
+        }
+        let keep: Arc<dyn std::any::Any + Send + Sync> = first.backing.clone();
+        Some(victory_gpu::PhysRun {
+            va: start as u64,
+            offset: (first.index * PAGE) as u64,
+            len: (pages * PAGE) as u64,
+            backing: Arc::as_ptr(&first.backing) as u64,
+            fd: first.backing.fd,
+            size: first.backing.size as u64,
+            keep,
+        })
     }
 
     /// The page shown at `address`, if it is a physical page.
@@ -334,5 +381,34 @@ mod tests {
         assert!(get("mem.mapped.wc.bytes").unwrap() >= 2 * PAGE as u64);
         released(wc);
         released(cached);
+    }
+
+    /// The run the GPU side imports: views that continue each other (the next
+    /// page of the same backing at the next address) are one run, in both
+    /// directions; a gap, another backing or a page out of order ends it.
+    #[test]
+    fn a_run_grows_over_views_that_continue_it() {
+        let backing = super::super::pages::test_backing();
+        let other = super::super::pages::test_backing();
+        let mut books = Books::default();
+        let base = 0x40_0000;
+        books.insert(base, &slice(2, &backing), 3);
+        books.insert(base + 3 * PAGE, &slice(5, &backing), 2); // continues
+        books.insert(base - 2 * PAGE, &slice(0, &backing), 2); // continues backwards
+        books.insert(base + 5 * PAGE, &slice(9, &backing), 1); // a page out of order
+        books.insert(base + 6 * PAGE, &slice(0, &other), 1); // another backing
+        books.insert(base + 8 * PAGE, &slice(10, &backing), 1); // after a gap
+        let run = books.run_at(base + 4 * PAGE).expect("shown");
+        assert_eq!((run.va as usize, run.offset as usize, run.len as usize), (base - 2 * PAGE, 0, 7 * PAGE));
+        assert_eq!(run.size as usize, 16 * PAGE);
+        assert_eq!(run.backing, Arc::as_ptr(&backing) as u64);
+        // Any address of the run gives the same run.
+        let again = books.run_at(base - 2 * PAGE).unwrap();
+        assert_eq!((again.va, again.offset, again.len), (run.va, run.offset, run.len));
+        let lone = books.run_at(base + 5 * PAGE + 7).unwrap();
+        assert_eq!((lone.va as usize, lone.offset as usize, lone.len as usize), (base + 5 * PAGE, 9 * PAGE, PAGE));
+        assert_ne!(books.run_at(base + 6 * PAGE).unwrap().backing, run.backing);
+        assert!(books.run_at(base + 7 * PAGE).is_none(), "the gap");
+        assert!(books.run_at(base - 3 * PAGE).is_none(), "before everything");
     }
 }

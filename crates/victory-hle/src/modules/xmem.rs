@@ -11,7 +11,9 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -202,7 +204,7 @@ pub extern "win64" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        LOW_RESERVATIONS.lock().push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -215,9 +217,9 @@ pub extern "win64" fn XMemVirtualAlloc(
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
-    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
     let (n, bytes) = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = SEEN.lock();
         let e = seen.get_or_insert_with(Default::default).entry((protect, kind, flags)).or_default();
         *e = (e.0 + 1, e.1 + size);
         *e
@@ -617,7 +619,7 @@ const SHORT: usize = 64;
 static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
 
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
-    SHOWN.write().unwrap_or_else(|e| e.into_inner())
+    SHOWN.write()
 }
 
 impl Shown {
@@ -675,7 +677,7 @@ pub(crate) fn stream_notice() -> bool {
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> Held {
-    let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = PHYSICAL.lock();
     HOLDING.set(true);
     Held(guard)
 }
@@ -722,11 +724,11 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
 });
 
 fn page_table() -> RwLockReadGuard<'static, Pages> {
-    PAGES.read().unwrap_or_else(|e| e.into_inner())
+    PAGES.read()
 }
 
 fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
-    PAGES.write().unwrap_or_else(|e| e.into_inner())
+    PAGES.write()
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -922,7 +924,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
         let table = page_table();
         numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
     };
-    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let shown = SHOWN.read();
     let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
     at.sort_unstable();
     at
@@ -1025,7 +1027,7 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     };
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let shown = SHOWN.read();
         for (i, slice) in slices.iter().enumerate() {
             let Some(slice) = slice else { continue };
             // The bytes of this page that the write covers.
@@ -1091,7 +1093,7 @@ static MAPPING: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic:
 pub(crate) fn map_costs() -> Option<String> {
     static BEFORE: Mutex<[u64; SOFT_FIELDS]> = Mutex::new([0; SOFT_FIELDS]);
     let mapping: [u64; 17] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
-    let mut soft = soft_since(&mut BEFORE.lock().unwrap_or_else(|e| e.into_inner())).to_vec();
+    let mut soft = soft_since(&mut BEFORE.lock()).to_vec();
     soft[Soft::ReadBytes as usize] >>= 10;
     soft.push(LAZY_N.load(Ordering::Relaxed) as u64);
     let books = lazy_views() || soft_views() != 0;
@@ -1231,7 +1233,6 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn arrange(base: usize, pages: &[usize]) {
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
         .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
@@ -1745,7 +1746,7 @@ impl Drop for Busy {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
-        let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut began = BUSY.0.lock();
         let window = now - *began.get_or_insert(self.0);
         if window < WINDOW {
             return;
@@ -1878,7 +1879,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
 mod pool {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock};
+
+    use parking_lot::{Condvar, Mutex};
 
     use super::{Op, side_by_side};
 
@@ -1900,7 +1903,7 @@ mod pool {
                 };
                 done.store(op.run(), Ordering::Release);
                 if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    *self.over.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    *self.over.0.lock() = true;
                     self.over.1.notify_all();
                 }
             }
@@ -1931,10 +1934,10 @@ mod pool {
         };
         // SAFETY: a plain call on our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        let mut batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batches = pool.batches.lock();
         loop {
             let Some(batch) = batches.front().cloned() else {
-                batches = pool.more.wait(batches).unwrap_or_else(|e| e.into_inner());
+                pool.more.wait(&mut batches);
                 continue;
             };
             if batch.next.load(Ordering::Relaxed) >= batch.ops.len() {
@@ -1946,7 +1949,7 @@ mod pool {
             }
             drop(batches);
             batch.work();
-            batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
+            batches = pool.batches.lock();
         }
     }
 
@@ -1970,16 +1973,16 @@ mod pool {
             over: Default::default(),
         });
         let pool = pool();
-        pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
+        pool.batches.lock().push_back(batch.clone());
         if n > side_by_side() {
             pool.more.notify_all();
         } else {
             (1..n).for_each(|_| pool.more.notify_one());
         }
         batch.work();
-        let mut over = batch.over.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut over = batch.over.0.lock();
         while !*over {
-            over = batch.over.1.wait(over).unwrap_or_else(|e| e.into_inner());
+            batch.over.1.wait(&mut over);
         }
         drop(over);
         // No worker changes it any more (one may still hold it for a moment).
@@ -2489,7 +2492,7 @@ fn unlazy(at: usize) -> bool {
     if LAZY_N.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    let gone = LAZY.write().remove(&at);
     if let Some((size, _)) = &gone {
         lazy_at(at, *size, false);
         LAZY_N.fetch_sub(1, Ordering::AcqRel);
@@ -2525,7 +2528,7 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
     lazy_at(base, len, true);
-    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+    match LAZY.write().insert(base, (len, slice.clone())) {
         // (None was there: `unmap` took it out. Counted right all the same.)
         Some((before, _)) => lazy_at(base, before, false),
         None => {
@@ -2562,7 +2565,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
         return (false, len);
     }
     let found = {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let lazy = LAZY.read();
         match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
             Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
             None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
@@ -2598,7 +2601,7 @@ fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         return runs;
     }
     let end = at.saturating_add(len);
-    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let lazy = LAZY.read();
     let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at).map(|(&base, view)| (base, view.0));
     let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(&base, view)| (base, view.0));
     for (base, size) in first.into_iter().chain(rest) {
@@ -2675,7 +2678,7 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
     };
     {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let lazy = LAZY.read();
         if lazy.is_empty() || overlapping(&lazy).is_empty() {
             return false;
         }
@@ -2684,7 +2687,7 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         return false;
     }
     let physical = physical();
-    let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
+    let bases = overlapping(&LAZY.read());
     let mut all = !bases.is_empty();
     for base in bases {
         let Some((size, slice)) = physical.views.get(&base).cloned() else {
@@ -2994,7 +2997,7 @@ mod tests {
         // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
         assert!(!base.is_null() && (base as usize) < 1 << 32);
-        assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
+        assert!(LOW_RESERVATIONS.lock().iter().any(|r| r.0 == base as usize), "the reservation is known");
         let pages = allocate(4);
         let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
         let at = |page: usize| base.wrapping_byte_add(page * PAGE);
@@ -3126,7 +3129,7 @@ mod tests {
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (a, b, c, d) = (reserve(), reserve(), reserve(), reserve());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
-        let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
+        let lazy = |p: *mut c_void| LAZY.read().contains_key(&(p as usize));
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
             use windows_sys::Win32::System::Memory::VirtualQuery;
@@ -3214,7 +3217,7 @@ mod tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
         let (pool, heap) = (reserve(), reserve());
-        let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
+        let lazy = |at: usize| LAZY.read().contains_key(&at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
             use windows_sys::Win32::System::Memory::VirtualQuery;

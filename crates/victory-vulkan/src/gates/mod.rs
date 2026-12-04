@@ -21,6 +21,7 @@ mod g4_shader;
 mod g5_blocks;
 mod g5_cpu;
 mod g5_view;
+mod g6_import;
 mod host;
 
 use std::ffi::{CStr, c_void};

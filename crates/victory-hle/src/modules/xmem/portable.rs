@@ -49,6 +49,11 @@ mod pages;
 #[path = "portable_alias.rs"]
 mod alias;
 #[cfg(target_os = "linux")]
+#[path = "portable_readable.rs"]
+mod readable;
+#[cfg(target_os = "linux")]
+pub(crate) use readable::protected as host_protected;
+#[cfg(target_os = "linux")]
 pub use alias::{map_alias, map_aliases};
 
 pub(crate) use pages::write_physical;
