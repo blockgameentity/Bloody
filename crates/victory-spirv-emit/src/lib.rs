@@ -27,15 +27,16 @@ pub mod interface;
 pub mod module;
 pub mod rect_gs;
 pub mod report;
+pub mod sanitize;
 pub mod symbol;
 pub mod validate;
 
 pub mod shader;
 
 pub use driver::{Translation, translate};
-pub use shader::HostShader;
 pub use module::Module;
 pub use report::Report;
+pub use shader::HostShader;
 
 use victory_shader::ShaderError;
 
