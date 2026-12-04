@@ -133,10 +133,6 @@ pub struct Survey {
 /// The order mirrors `victory_shaders::Emitter::cache_container`, so the
 /// histogram counts exactly what the gate counts.
 pub fn survey(container: &[u8]) -> Option<Survey> {
-    if stages() && !container.starts_with(b"DXBC") {
-        let head = &container[..container.len().min(16)];
-        println!("  not-DXBC {}: {:?}", hash16(container), head);
-    }
     if !container.starts_with(b"DXBC") {
         return None;
     }
@@ -167,9 +163,6 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         }
     };
     if programs.is_empty() {
-        if stages() {
-            println!("  no-programs {hash}");
-        }
         return None;
     }
     // `VICTORY_RT_DISASM=1`: what the instruction at the refusal's offset is.
