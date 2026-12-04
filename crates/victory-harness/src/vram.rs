@@ -29,7 +29,6 @@
 //! bug: every worker inside the same second would be told the whole card was
 //! free.
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// How long a reading is reused before `nvidia-smi` is asked again.
@@ -89,13 +88,7 @@ pub fn cached() -> Option<Vram> {
 
 /// Asks `nvidia-smi` and parses the answer.
 fn fresh() -> Option<Vram> {
-    let output = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+    let output = crate::gpu_strikes::nvidia_smi(&["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"])?;
     if !output.status.success() {
         return None;
     }

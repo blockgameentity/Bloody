@@ -12,6 +12,7 @@ mod bisect_blank;
 mod bisect_hidden;
 mod gpu_bisect;
 mod gpu_guard;
+mod gpu_strikes;
 mod revision_bisect;
 mod budget;
 mod cli;

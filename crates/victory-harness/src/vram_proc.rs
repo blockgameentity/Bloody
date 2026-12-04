@@ -18,7 +18,6 @@
 //! sampler finds nothing and the report says the VRAM was not measured.
 
 use std::collections::HashSet;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -129,11 +128,26 @@ impl Sampler {
         Sampler { stop, state, thread }
     }
 
+    /// Stops asking the card: the run is in GPU trouble, and an `nvidia-smi`
+    /// into a hung driver is one more RPC queued behind the hang (at 07:24 it
+    /// was an `nvidia-smi` whose GSP call timed out).
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Stops sampling and returns what was seen (`None`: no sample answered).
+    /// Waits at most 2 s for the thread: one stuck in the driver is left
+    /// behind rather than holding the report (`ab-off2` never wrote one).
     pub fn finish(mut self) -> Option<ProcessVram> {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !thread.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
         *self.state.lock()
     }
@@ -141,10 +155,7 @@ impl Sampler {
 
 /// `(pid, MiB)` for every process with a context on the card.
 fn query() -> Option<Vec<(u32, u64)>> {
-    let output = Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
+    let output = crate::gpu_strikes::nvidia_smi(&["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])?;
     output.status.success().then(|| parse(&String::from_utf8_lossy(&output.stdout)))
 }
 

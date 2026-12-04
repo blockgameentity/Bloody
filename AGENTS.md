@@ -28,35 +28,62 @@ Notes for anyone — human or agent — working in this repository.
 
 ## The GPU is the user's desktop: never take it down
 
-The RTX 4090 that runs the title also runs the user's Wayfire session. On
-2026-12-04 a session kept soaking after repeated Xid 109/31/13 faults and 3.6M
-BAR1 `can't alloc VA space` kernel lines, saw `vkCreateDevice` fail and reran
-the test that had just MMU-faulted the card (G3); five seconds later the whole
-card locked (`RC watchdog: GPU is probably locked`, `FAULT_UNBOUND_INST_BLOCK`
-for wayfire, Xwayland, every client). The desktop was lost, the machine was
-rebooted, and the user had to roll NixOS back. Rules:
+The RTX 4090 that runs the title also runs the user's Wayfire session (all four
+monitors are on it; the i7-14700K's Intel iGPU drives none). It was lost
+**twice on 2026-12-04**, both times after earlier trouble *in the same boot*:
+
+- ~02:55: a session kept soaking after repeated Xid 109/31/13 faults and 3.6M
+  BAR1 `can't alloc VA space` lines, saw `vkCreateDevice` fail and reran the
+  test that had just MMU-faulted the card (G3); five seconds later the card
+  locked (`RC watchdog: GPU is probably locked`, `FAULT_UNBOUND_INST_BLOCK` for
+  every client). Reboot, NixOS rollback.
+- 07:24: BAR1 ran out at 03:46 (STOP written); the STOP was removed at 07:08;
+  07:12 Xid 31 (copy engine `FAULT_PDE`, `st-load1`), 07:17 Xid 109 + 31
+  (`ab-new1`), STOP written again, removed by the user at the agent's request,
+  `gpu-check`'s 10-min cool-down waited out, and at 07:22:50 the next game load
+  (`ab-off2`) started. Its timeline froze 3 s in **with no Xid**; at 07:24:08 a
+  TLB invalidation timed out -> Xid 175 (memory subsystem) -> GSP timeout ->
+  Xid 154 (needs a reset). Desktop gone, reboot. The soak itself hung joining
+  an `nvidia-smi` stuck in the driver and never wrote a report.
+
+So a driver that has had card-level trouble or MMU faults is **suspect until a
+reboot**, and the guard now counts per boot. Rules:
 
 - **`victory-soak gpu-check` before any GPU work that is not a soak** (device
   tests, gate tests, `victory precompile`, `vulkaninfo` probes). Every soak run
-  makes the same check itself and refuses to start on card-level trouble in the
-  last 30 min or 3+ channel faults in 10 min; during a run it stops the child at
-  the first card-level kernel line or a fault of its own process. **A refusal
-  means stop and tell the user**, not wait it out in a loop.
-  `VICTORY_GPU_GUARD=off` only when the user says so for that run.
-- **Card-level signs end all GPU work for the session** and get reported to the
-  user at once: `vkCreateDevice` failing, Xid 8/62/79/119/120/154, `GPU is
-  probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, a
-  frozen or flickering desktop the user mentions.
-- **Never rerun something that faulted the GPU** (Xid 13/31 in its own pid)
-  unchanged. Change the cause first, prove it on the CPU side (SPIR-V, address
-  arithmetic, unit tests) and say why the rerun is safe.
+  makes the same check itself. It reads this boot's kernel log and the strike
+  ledger `~/.cache/victory/gpu.strikes` (`gpu_strikes.rs`) and refuses **until
+  a reboot** after any card-level line this boot, or after **2 runs** that
+  faulted (distinct pids with Xid 13/31/43/109) or froze the GPU timeline
+  (`GPU TIMELINE FROZEN`, Xid or not). There is no cool-down and no file whose
+  removal lifts it. **A refusal means stop and tell the user**: never wait it
+  out, never loop on it, **never ask the user to delete `gpu.STOP` or any other
+  file** to get a run through. `VICTORY_GPU_GUARD=off` / `VICTORY_GPU_STRIKES=N`
+  only when the user says so for that run, in their own words, knowing the history above.
+- During a run the soak stops the child at the first card-level kernel line or
+  a fault of its own process, records a strike for a frozen timeline, stops
+  asking `nvidia-smi` once the run is in GPU trouble (every `nvidia-smi` call
+  has a 10 s deadline; one that does not answer is card-level), and a child
+  still alive 5 s after SIGKILL (stuck tearing down a hung channel) is
+  card-level.
+- **Card-level signs end all GPU work until a reboot** and get reported to the
+  user at once: `vkCreateDevice` failing, Xid 8/62/79/119/120/154/175, `GPU is
+  probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB
+  invalidation failed`, `GSP Timeout`, a frozen or flickering desktop the user
+  mentions. Tell the user to save their work.
+- **Never rerun something that faulted or froze the GPU** unchanged, and never
+  start another run of the same *class* (e.g. another game load on a branch
+  whose last load faulted) until the cause is named, changed and proved on the
+  CPU side (SPIR-V, address arithmetic, unit tests). An A/B of a different
+  switch is not a fix: `ab-off2` was the "safe" side of an A/B and took the card.
 - **One GPU run at a time unless measured otherwise**; no `--parallel` above 2,
   never two agents with GPU runs at once. **Agents run every GPU command
   through `scripts/gpu <cmd>`** (in place of `scripts/shell`): an flock shared
-  by all worktrees, `gpu-check` first, and afterwards a card-level kernel line
-  (or a second faulting run in 30 min) writes `~/.cache/victory/gpu.STOP`,
-  which makes every later `scripts/gpu` call refuse (exit 97) until the user
-  clears it. Exit 97/98/99 = stop GPU work and report.
+  by all worktrees, `gpu-check` from the **main checkout's** `victory-soak`
+  first, and afterwards a card-level kernel line writes
+  `~/.cache/victory/gpu.STOP` (stamped with the boot id; a reboot sets it
+  aside). Exit 97/98/99 = stop GPU work and report. A worktree branched before
+  the per-boot guard merges `main` before its next GPU run.
 - **Gate tests are opt-in** (`VICTORY_GATES=G1,G2`); G3 (dma-buf alias of ReBAR)
   is `#[ignore]`d: it faulted the card. **Host image copy runs BAR1 out after
   ~26k textures** (every game load past ~40 s, and one at ~23 s: `rd-on1`, 2026-12-04 03:46 -- no game loads until BAR1 growth is fixed); the guard stops the run at the
