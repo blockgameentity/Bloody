@@ -1,0 +1,446 @@
+//! Lazy placed textures: no guest thread makes an image (PLAN P5 (a)).
+//!
+//! A descriptor slot that names a texture the title placed in its own memory
+//! used to be turned into a Vulkan image where it was stamped: on the record
+//! thread for the resource heap, on the five Subrender job threads for a root
+//! table (readability, a dedicated allocation, a tiled read, an upload:
+//! 1-7 ms each, 20k+ of them while the title streams). Now the stamping thread
+//! does only what is cheap and always valid for the GPU to read:
+//!
+//! * the buffer address (the import) goes into `+16` at once ([`stamp`]); a
+//!   descriptor that is *owed* an image never carries a zero address, and one
+//!   that has none is not owed at all ([`owe`] refuses it, see H1 in PLAN 11.1);
+//! * the texture slot at `+24` reads `0`, the stand-in, until the image exists;
+//! * "slot `i` wants texture `T`" is queued, and `tex-make-N` threads make the
+//!   image and store the slot (one 32-bit store, so a reader sees the stand-in
+//!   or the whole descriptor, never a mix; the Set 1 ring entry is written
+//!   before the store).
+//!
+//! The queue is newest-first (a descriptor the title has just written is the
+//! one about to be sampled) and bounded by the ring that the images land in: a
+//! want that would be overwritten in the ring before a worker reaches it is
+//! dropped, not made. The title rewriting a descriptor replaces its want, so a
+//! worker never writes an image into a descriptor that names another texture.
+//! `VICTORY_TEX_LAZY=0` makes images inline again, as before.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::Release};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+
+use crate::resource::ResourceDesc;
+
+/// Threads making images.
+const WORKERS: usize = 3;
+
+/// Wants kept: the placed ring, as many images as fit before the first one a
+/// worker has not reached would be overwritten.
+const QUEUE_MOST: usize = (victory_vulkan::pipeline::SAMPLED_COUNT / 2) as usize;
+
+/// A texture that could not be made (memory not backed yet) is asked for again
+/// after this long, not at every publish.
+const RETRY_AFTER: Duration = Duration::from_millis(100);
+
+/// Whether images are made on workers: opt-in until the meshlet shaders that
+/// faulted on a stand-in are understood (`VICTORY_TEX_LAZY=1`; `=0` is the
+/// inline path). The first GPU runs of lazy textures on the integration
+/// branch faulted the card (Xid 109 + 31), so this stays off by default.
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_LAZY").is_some_and(|v| v == "1"))
+}
+
+/// What a descriptor slot wants: the texture at `addr`, as the record at the
+/// slot (`words`: tag, index, generation) names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Want {
+    pub addr: u64,
+    pub desc: ResourceDesc,
+    pub words: [u32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Queued,
+    Making,
+    Failed(Instant),
+}
+
+struct Entry {
+    want: Want,
+    phase: Phase,
+}
+
+/// What [`Wants::owe`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Owe {
+    /// The same texture is already owed (or failed a moment ago).
+    Pending,
+    /// Newly queued, or queued again with another texture.
+    Queued,
+}
+
+/// What [`Wants::finish`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Finish {
+    /// The want is still the slot's: store the image's slot.
+    Write,
+    /// The slot wants something else now (or nothing); the image is not stored.
+    Superseded,
+    /// No image could be made; asked for again after [`RETRY_AFTER`].
+    Failed,
+}
+
+/// The queue: pure data, so its rules are unit-tested without a device.
+#[derive(Default)]
+pub(super) struct Wants {
+    entries: HashMap<u64, Entry>,
+    /// Slot addresses in the order asked; workers take from the back.
+    order: VecDeque<u64>,
+    queued: usize,
+    cap: usize,
+}
+
+impl Wants {
+    pub(super) fn new(cap: usize) -> Wants {
+        Wants { cap, ..Wants::default() }
+    }
+
+    /// Slot `slot` wants `want`. Slots dropped to stay within the cap are
+    /// pushed onto `dropped`.
+    pub(super) fn owe(&mut self, slot: u64, want: Want, now: Instant, dropped: &mut Vec<u64>) -> Owe {
+        let out = match self.entries.get_mut(&slot) {
+            Some(e) if e.want == want => match e.phase {
+                Phase::Queued | Phase::Making => return Owe::Pending,
+                Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => return Owe::Pending,
+                Phase::Failed(_) => {
+                    e.phase = Phase::Queued;
+                    self.queued += 1;
+                    self.order.push_back(slot);
+                    Owe::Queued
+                }
+            },
+            Some(e) => {
+                // Another texture: the key is in `order` only if it was queued.
+                if e.phase != Phase::Queued {
+                    self.queued += 1;
+                    self.order.push_back(slot);
+                }
+                e.want = want;
+                e.phase = Phase::Queued;
+                Owe::Queued
+            }
+            None => {
+                self.entries.insert(slot, Entry { want, phase: Phase::Queued });
+                self.queued += 1;
+                self.order.push_back(slot);
+                Owe::Queued
+            }
+        };
+        while self.queued > self.cap || self.order.len() > 2 * self.cap + 16 {
+            let Some(old) = self.order.pop_front() else { break };
+            if self.entries.get(&old).is_some_and(|e| e.phase == Phase::Queued) {
+                self.entries.remove(&old);
+                self.queued -= 1;
+                dropped.push(old);
+            }
+        }
+        out
+    }
+
+    /// The newest want not being made: `(slot, want)`, now `Making`.
+    pub(super) fn take(&mut self) -> Option<(u64, Want)> {
+        while let Some(slot) = self.order.pop_back() {
+            if let Some(e) = self.entries.get_mut(&slot)
+                && e.phase == Phase::Queued
+            {
+                e.phase = Phase::Making;
+                self.queued -= 1;
+                return Some((slot, e.want));
+            }
+        }
+        None
+    }
+
+    /// A worker is done with `want` of `slot`: `made` says whether an image
+    /// exists. The caller stores the slot while holding the lock on a
+    /// [`Finish::Write`].
+    pub(super) fn finish(&mut self, slot: u64, want: &Want, made: bool, now: Instant) -> Finish {
+        let Some(e) = self.entries.get_mut(&slot) else { return Finish::Superseded };
+        if e.want != *want || e.phase != Phase::Making {
+            return Finish::Superseded;
+        }
+        if made {
+            self.entries.remove(&slot);
+            Finish::Write
+        } else {
+            e.phase = Phase::Failed(now);
+            Finish::Failed
+        }
+    }
+
+    pub(super) fn queued(&self) -> usize {
+        self.queued
+    }
+}
+
+static STATE: Mutex<Option<Wants>> = Mutex::new(None);
+static WAKE: Condvar = Condvar::new();
+static STARTED: std::sync::Once = std::sync::Once::new();
+
+static OWED: AtomicU64 = AtomicU64::new(0);
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+static NO_ADDRESS: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static MADE: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
+static HIGH: AtomicU64 = AtomicU64::new(0);
+static NOW: AtomicU64 = AtomicU64::new(0);
+/// Textures made whose descriptor read address 0 when its slot was stored:
+/// the H1 invariant, must stay 0.
+static ZERO_ADDRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Stamps that would have been owed but had no address (tests).
+#[cfg(test)]
+pub(super) fn refused_no_address() -> u64 {
+    NO_ADDRESS.load(Relaxed)
+}
+
+/// Wants waiting for a worker (tests).
+#[cfg(test)]
+pub(super) fn queued_now() -> usize {
+    STATE.lock().as_ref().map_or(0, Wants::queued)
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("owed", &OWED),
+        ("queued", &QUEUED),
+        ("refused_no_address", &NO_ADDRESS),
+        ("dropped", &DROPPED),
+        ("made", &MADE),
+        ("failed", &FAILED),
+        ("superseded", &SUPERSEDED),
+        ("queue_high", &HIGH),
+        ("queue_now", &NOW),
+        ("stored_zero_address", &ZERO_ADDRESS),
+    ] {
+        out.push((format!("lazy.{name}"), v.load(Relaxed)));
+    }
+}
+
+/// Stores `value` at the texture-slot word of descriptor slot `slot` (`+24`).
+/// One aligned 32-bit store: the GPU reads the stand-in or the slot.
+pub(super) fn store_slot(slot: u64, value: u32) {
+    let at = slot + 24;
+    // SAFETY: `slot` is a 32-byte descriptor slot in title memory (checked by
+    // `descriptor::view` before anything is owed); `at` is inside it.
+    unsafe {
+        if at.is_multiple_of(4) {
+            AtomicU32::from_ptr(at as *mut u32).store(value, Release);
+        } else {
+            (at as *mut u32).write_unaligned(value);
+        }
+    }
+    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
+}
+
+/// Slot `slot` (its address already stamped as `dev_addr`) is owed the texture
+/// `want`: stores the stand-in and queues it. `false` = not owed, the caller
+/// stamps it as nothing: the descriptor has no address (H1), so nothing is
+/// published for it that a worker would later complete.
+pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
+    if dev_addr == 0 {
+        NO_ADDRESS.fetch_add(1, Relaxed);
+        return false;
+    }
+    debug_assert_ne!(dev_addr, 0, "an owed descriptor always carries its address");
+    STARTED.call_once(|| {
+        crate::counters::register_provider(fields);
+        tracing::info!(workers = WORKERS, cap = QUEUE_MOST, "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline)");
+        for n in 0..WORKERS {
+            if let Err(why) = std::thread::Builder::new().name(format!("tex-make-{n}")).spawn(run) {
+                tracing::warn!(%why, "a texture making thread did not start");
+            }
+        }
+    });
+    OWED.fetch_add(1, Relaxed);
+    let mut dropped = Vec::new();
+    let result = {
+        let mut state = STATE.lock();
+        let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
+        let result = wants.owe(slot, want, Instant::now(), &mut dropped);
+        // Under the lock, so a worker's store cannot land between the queue
+        // saying "owed" and the stand-in going in.
+        store_slot(slot, 0);
+        let queued = wants.queued() as u64;
+        NOW.store(queued, Relaxed);
+        HIGH.fetch_max(queued, Relaxed);
+        result
+    };
+    if result == Owe::Queued {
+        QUEUED.fetch_add(1, Relaxed);
+        WAKE.notify_one();
+    }
+    if !dropped.is_empty() {
+        DROPPED.fetch_add(dropped.len() as u64, Relaxed);
+        for slot in dropped {
+            super::heap_roots::retry(slot);
+        }
+    }
+    true
+}
+
+fn run() {
+    loop {
+        let (slot, want) = {
+            let mut state = STATE.lock();
+            loop {
+                if let Some(job) = state.as_mut().and_then(Wants::take) {
+                    break job;
+                }
+                WAKE.wait(&mut state);
+            }
+        };
+        make(slot, want);
+    }
+}
+
+/// Makes the image of one want and stores its slot, if the slot still wants it.
+fn make(slot: u64, want: Want) {
+    // The record is the title's to rewrite: if it did, this want is dead.
+    let current = crate::descriptor::record_at(slot) == Some(want.words);
+    let tex = if current { crate::pipeline::vulkan::bind_placed_texture(want.addr, &want.desc) } else { 0 };
+    let outcome = {
+        let mut state = STATE.lock();
+        let Some(wants) = state.as_mut() else { return };
+        let outcome = wants.finish(slot, &want, tex != 0, Instant::now());
+        if outcome == Finish::Write {
+            // SAFETY: the descriptor slot, 8 bytes at `+16`.
+            let address = unsafe { ((slot + 16) as *const u64).read_unaligned() };
+            if address == 0 {
+                ZERO_ADDRESS.fetch_add(1, Relaxed);
+                tracing::warn!(slot = format_args!("{slot:#x}"), "a texture's slot stored in a descriptor with no address");
+            }
+            store_slot(slot, tex);
+        }
+        NOW.store(wants.queued() as u64, Relaxed);
+        outcome
+    };
+    match outcome {
+        Finish::Write => {
+            MADE.fetch_add(1, Relaxed);
+        }
+        Finish::Superseded => {
+            SUPERSEDED.fetch_add(1, Relaxed);
+        }
+        Finish::Failed => {
+            FAILED.fetch_add(1, Relaxed);
+            super::heap_roots::retry(slot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn want(addr: u64) -> Want {
+        Want { addr, desc: ResourceDesc::from_words([0; 14]), words: [1, addr as u32, 0] }
+    }
+
+    #[test]
+    fn newest_is_made_first_and_a_made_want_is_gone() {
+        let mut w = Wants::new(8);
+        let now = Instant::now();
+        let mut dropped = vec![];
+        for i in 1..=3u64 {
+            assert_eq!(w.owe(i * 32, want(i), now, &mut dropped), Owe::Queued);
+        }
+        let (slot, got) = w.take().unwrap();
+        assert_eq!((slot, got.addr), (96, 3), "newest first");
+        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
+        assert_eq!(w.queued(), 2);
+        assert!(w.take().is_some() && w.take().is_some() && w.take().is_none());
+    }
+
+    #[test]
+    fn asking_again_for_the_same_texture_queues_nothing() {
+        let mut w = Wants::new(8);
+        let now = Instant::now();
+        let mut dropped = vec![];
+        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Queued);
+        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Pending);
+        let (slot, got) = w.take().unwrap();
+        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Pending, "being made");
+        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
+        assert_eq!(w.queued(), 0);
+    }
+
+    #[test]
+    fn a_rewritten_descriptor_supersedes_the_want_being_made() {
+        let mut w = Wants::new(8);
+        let now = Instant::now();
+        let mut dropped = vec![];
+        w.owe(32, want(1), now, &mut dropped);
+        let (slot, old) = w.take().unwrap();
+        assert_eq!(w.owe(32, want(2), now, &mut dropped), Owe::Queued, "another texture in the slot");
+        assert_eq!(w.finish(slot, &old, true, now), Finish::Superseded, "the old image is not stored");
+        let (_, new) = w.take().unwrap();
+        assert_eq!(new.addr, 2);
+        assert_eq!(w.finish(slot, &new, true, now), Finish::Write);
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_wants_are_dropped() {
+        let mut w = Wants::new(3);
+        let now = Instant::now();
+        let mut dropped = vec![];
+        for i in 1..=5u64 {
+            w.owe(i * 32, want(i), now, &mut dropped);
+        }
+        assert_eq!(dropped, [32, 64], "the first two asked");
+        assert_eq!(w.queued(), 3);
+        let mut taken = vec![];
+        while let Some((s, _)) = w.take() {
+            taken.push(s);
+        }
+        assert_eq!(taken, [160, 128, 96]);
+        // A dropped slot can ask again.
+        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Queued);
+    }
+
+    #[test]
+    fn a_failed_want_waits_before_it_is_asked_again() {
+        let mut w = Wants::new(8);
+        let t0 = Instant::now();
+        let mut dropped = vec![];
+        w.owe(32, want(1), t0, &mut dropped);
+        let (slot, got) = w.take().unwrap();
+        assert_eq!(w.finish(slot, &got, false, t0), Finish::Failed);
+        assert_eq!(w.owe(32, want(1), t0, &mut dropped), Owe::Pending);
+        assert_eq!(w.owe(32, want(1), t0 + RETRY_AFTER, &mut dropped), Owe::Queued);
+        assert_eq!(w.queued(), 1);
+    }
+
+    #[test]
+    fn a_descriptor_without_an_address_is_never_owed() {
+        let before = NO_ADDRESS.load(Relaxed);
+        assert!(!owe(0x1000, want(1), 0), "address 0: not deferred");
+        assert_eq!(NO_ADDRESS.load(Relaxed), before + 1);
+        assert!(STATE.lock().as_ref().is_none_or(|w| w.queued() == 0), "nothing was queued for it");
+    }
+
+    #[test]
+    fn storing_the_slot_touches_only_its_own_four_bytes() {
+        let mut slot = [0xAAu8; 40];
+        let base = (slot.as_mut_ptr() as u64 + 7) & !7;
+        let start = (base - slot.as_ptr() as u64) as usize;
+        store_slot(base, 0x1234_5678);
+        let words: &[u8] = &slot[start..start + 32];
+        assert_eq!(&words[24..28], &0x1234_5678u32.to_le_bytes());
+        assert!(words[..24].iter().chain(&words[28..]).all(|b| *b == 0xAA), "no other byte changed");
+    }
+}

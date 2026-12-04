@@ -15,20 +15,20 @@
 //! them: the create and copy calls name what they wrote ([`wrote`]), and a
 //! round-robin window covers writes nobody announced.
 //!
-//! Stamping a texture descriptor makes a Vulkan image (a tiled read of mip 0
-//! and an upload: 1 ms in a debug build, 5 ms or more in release for the big
-//! ones, 20k+ of them while the title streams), and the render thread's
+//! Stamping a texture descriptor used to make a Vulkan image (a tiled read of
+//! mip 0 and an upload: 1 ms in a debug build, 5 ms or more in release for the
+//! big ones, 20k+ of them while the title streams), and the render thread's
 //! `SetDescriptorHeaps` takes the same lock as the publish. So a publish only
-//! *collects* under the lock ([`Heap::gather`]) and stamps outside it with
-//! `textures: false` (the buffer address and texture slot `0`, the stand-in,
-//! both always valid for the GPU to read); the images are made by a few
-//! background threads ([`queue`]) that write the texture slot when it exists.
+//! *collects* under the lock ([`Heap::gather`]) and stamps outside it, and
+//! [`super::stamp::stamp_slot`] leaves the images to the `tex-make-N` threads
+//! of [`super::tex_lazy`] (the buffer address at once, texture slot `0`, the
+//! stand-in, until the image exists). A want those threads drop or fail is
+//! given back through [`retry`].
 
-use parking_lot::{Condvar, Mutex};
-use std::collections::VecDeque;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::roots::{Stamp, stamp_slot};
+use super::stamp::{Stamp, stamp_slot};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 
 /// Most descriptors looked at: a heap is a million or so.
@@ -40,9 +40,6 @@ const WINDOW: usize = 8192;
 
 /// Dirty ranges kept before the next publish rescans the whole heap instead.
 const DIRTY_MOST: usize = 1 << 15;
-
-/// Threads making images for descriptors that own a texture.
-const WORKERS: usize = 3;
 
 /// What a descriptor's last look left.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -119,13 +116,17 @@ pub(crate) fn wrote(at: u64, count: u32) {
     }
 }
 
-/// Whether a publish leaves placed texture images to the workers
-/// (`VICTORY_HEAP_DEFER=1`, off by default: it did not raise the frame count
-/// and 2 of 10 deferring runs froze or crashed the GPU, see AGENTS.md). Off,
-/// the images are made inline, still outside the heap lock.
-fn defer_textures() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_DEFER").is_some_and(|v| v == "1"))
+/// Descriptor slots whose texture the `tex-make-N` threads dropped or could
+/// not make: looked at again by the next [`Heap::gather`].
+static RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The texture wanted by the descriptor slot at `at` was not made (dropped,
+/// failed, or the record changed under it): its descriptor is looked at again
+/// at the next publish instead of staying marked as owed.
+pub(crate) fn retry(at: u64) {
+    if at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed) {
+        RETRY.lock().push(at);
+    }
 }
 
 /// One descriptor to stamp: its index and the words read.
@@ -142,6 +143,7 @@ impl Heap {
         if self.seen.len() != count {
             self.seen = vec![([0; 3], State::Open); count];
         }
+        self.reopen(std::mem::take(&mut *RETRY.lock()));
         let mut jobs = Vec::new();
         let mut high = 0usize;
         let looked;
@@ -173,6 +175,17 @@ impl Heap {
         jobs.sort_unstable_by_key(|j| j.i);
         jobs.dedup_by_key(|j| j.i);
         (jobs, looked)
+    }
+
+    /// Marks the descriptors at `slots` (addresses) as not stamped, so the
+    /// next look queues them again.
+    fn reopen(&mut self, slots: Vec<u64>) {
+        for at in slots {
+            let i = (at.saturating_sub(self.start) / self.step) as usize;
+            if at >= self.start && let Some(seen) = self.seen.get_mut(i) {
+                seen.1 = State::Open;
+            }
+        }
     }
 
     /// Queues descriptor `i` if its record changed or has no address yet.
@@ -210,13 +223,13 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let gather_us = began.elapsed().as_micros() as u64;
     // The lock is free from here: `SetDescriptorHeaps` and `wrote` go on.
     let mut results = Vec::with_capacity(jobs.len());
-    let mut owed = Vec::new();
+    let mut owed = 0usize;
     for job in &jobs {
-        let state = match stamp_slot(start + job.i as u64 * step, !defer_textures()) {
+        let state = match stamp_slot(start + job.i as u64 * step) {
             Stamp::Nothing => State::Open,
             Stamp::Done => State::Done,
             Stamp::Owed => {
-                owed.push((job.i, job.words));
+                owed += 1;
                 State::Deferred
             }
         };
@@ -231,7 +244,6 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             }
         }
     }
-    let waiting = if owed.is_empty() { 0 } else { queue::push(start, count, step, owed) };
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -242,7 +254,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
                 looked,
                 stamped,
                 jobs = jobs.len(),
-                waiting,
+                owed,
                 us = began.elapsed().as_micros() as u64,
                 gather_us,
                 imported = imported.is_some(),
@@ -251,80 +263,6 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         }
     }
     Some((RESOURCE_HEAP_SLOT, crate::resource::device_address_of(start)))
-}
-
-/// Descriptors waiting for an image, and the threads that make them.
-mod queue {
-    use super::*;
-
-    struct Work {
-        start: u64,
-        count: u32,
-        step: u64,
-        i: usize,
-        words: [u32; 3],
-    }
-
-    static WORK: Mutex<VecDeque<Work>> = Mutex::new(VecDeque::new());
-    static WAKE: Condvar = Condvar::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-
-    /// Queues the descriptors of heap `start` owed an image; the queue length.
-    pub(super) fn push(start: u64, count: u32, step: u64, owed: Vec<(usize, [u32; 3])>) -> usize {
-        STARTED.call_once(|| {
-            for n in 0..WORKERS {
-                let spawned = std::thread::Builder::new().name(format!("heap-stamp-{n}")).spawn(run);
-                if let Err(why) = spawned {
-                    tracing::warn!(%why, "a heap stamping thread did not start");
-                }
-            }
-        });
-        let mut work = WORK.lock();
-        work.extend(owed.into_iter().map(|(i, words)| Work { start, count, step, i, words }));
-        let len = work.len();
-        drop(work);
-        WAKE.notify_all();
-        len
-    }
-
-    fn run() {
-        loop {
-            let job = {
-                let mut work = WORK.lock();
-                while work.is_empty() {
-                    WAKE.wait(&mut work);
-                }
-                work.pop_front()
-            };
-            if let Some(job) = job {
-                make(&job);
-            }
-        }
-    }
-
-    /// Makes the image of one descriptor and, if the title left it alone
-    /// meanwhile, marks it done.
-    fn make(job: &Work) {
-        {
-            // The heap this was queued for is still the heap, and the record
-            // still the one seen (else a later publish has it as a new job).
-            let heap = HEAP.lock();
-            let current = heap.start == job.start
-                && heap.count == job.count
-                && heap.seen.get(job.i).map(|s| s.1) == Some(State::Deferred);
-            if !current || heap.read(job.i) != job.words {
-                return;
-            }
-        }
-        let at = job.start + job.i as u64 * job.step;
-        if stamp_slot(at, true) == Stamp::Nothing {
-            return;
-        }
-        let mut heap = HEAP.lock();
-        if heap.start == job.start && heap.count == job.count && heap.seen[job.i] == (job.words, State::Deferred) {
-            heap.seen[job.i].1 = State::Done;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -389,5 +327,20 @@ mod tests {
         heap.dirty.push((heap.start, 4));
         let (jobs, _) = heap.gather();
         assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_descriptor_whose_texture_was_not_made_is_looked_at_again() {
+        let mem = vec![[0u32; 8]; 4];
+        let mut heap = heap_over(&mem);
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            heap.seen[j.i] = (j.words, State::Deferred);
+        }
+        heap.dirty.clear();
+        let slot2 = heap.start + 2 * heap.step;
+        heap.reopen(vec![slot2, heap.start - 32, heap.start + 99 * heap.step]);
+        let (jobs, _) = heap.gather();
+        assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [2], "only the slot given back, others outside the heap ignored");
     }
 }

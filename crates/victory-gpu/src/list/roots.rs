@@ -122,126 +122,12 @@ fn stamp_table_slots(table_host: u64) {
         return;
     }
     for i in 0..16u64 {
-        stamp_slot(table_host + i * 32, true);
+        stamp_slot(table_host + i * 32);
     }
-}
-
-/// What [`stamp_slot`] left in a slot.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Stamp {
-    /// Not a view, or one with no device address.
-    Nothing,
-    /// Carries its device address (and its texture slot, if it has a texture).
-    Done,
-    /// Carries its device address and texture slot `0` (the stand-in): a
-    /// texture view stamped with `textures: false`, its image still to make.
-    Owed,
 }
 
 /// Stamps one 32-byte descriptor slot (see [`stamp_table_slots`]).
-/// `textures: false` leaves out the image a texture view needs (making it is
-/// the slow part, see `heap_roots`) and writes texture slot `0`.
-pub(super) fn stamp_slot(slot_addr: u64, textures: bool) -> Stamp {
-    use crate::descriptor::View;
-    crate::counters::stamp_called();
-    {
-        let Some(view) = crate::descriptor::view(slot_addr) else {
-            return Stamp::Nothing;
-        };
-        let target_host = match view {
-            View::Constant(buf, _) => Some(buf),
-            View::Placed(_, _, desc) => {
-                let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-                (buf != 0).then_some(buf)
-            }
-            View::Shader(res, _) | View::Unordered(res, _, _) => {
-                crate::resource::buffer_address(res as super::This)
-            }
-            _ => None,
-        };
-        // A texture view left for later: its memory is imported (one Vulkan
-        // allocation per texture, ~1.7 ms) with its image, not now.
-        // Only the placed ones: a resource's image (`View::Shader`) exists
-        // already (a render target a compute pass reads as data, not a
-        // texture to wait for), and a stand-in there froze the GPU.
-        let owed = !textures
-            && matches!(view, View::Placed(false, res_words, _)
-                if crate::resource::ResourceDesc::from_words(res_words).vulkan_image().is_ok());
-        let dev_addr = match target_host {
-            Some(buf) if buf >= 0x10000 && !owed => {
-                let _ = crate::resource::import_at(buf);
-                crate::resource::device_address_of(buf)
-            }
-            _ => 0,
-        };
-        let tex_slot = match view {
-            // The stand-in until the image exists.
-            _ if owed => 0,
-            View::Shader(res, _) if res != 0 && target_host.is_none() => {
-                crate::pipeline::vulkan::bind_sampled_texture(res)
-            }
-            View::Placed(false, res_words, view_words) => {
-                let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
-                let desc = crate::resource::ResourceDesc::from_words(res_words);
-                if desc.vulkan_image().is_ok() {
-                    crate::pipeline::vulkan::bind_placed_texture(addr, &desc)
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
-        // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title
-        // memory (verified by `descriptor::view`): bytes 16..24 hold the
-        // resolved buffer device address and bytes 24..28 hold the Set 1
-        // texture slot index (`1..=255`, or `0` for stand-in).
-        unsafe {
-            ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
-            ((slot_addr + 24) as *mut u32).write_unaligned(tex_slot);
-        }
-        crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 12);
-        // What the shader will *read* back, once, per stamped slot: the tag
-        // check and the resolved address are the two things its indirection
-        // depends on, and a stamp that loses its value (title memory copied
-        // over, a second table at the same address) is invisible otherwise.
-        // Only a stamp that did *not* survive is a warning: a correct one is
-        // every slot of every frame, and 2000 of those lines pushed a run's
-        // real error out of `report.txt`'s `last output`.
-        if dev_addr != 0 {
-            use rustc_hash::FxHashSet as HashSet;
-            use std::sync::OnceLock;
-            static SAID: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-            let seen = SAID.get_or_init(|| Mutex::new(HashSet::default()));
-            let first = seen.lock().insert((slot_addr, dev_addr));
-            if first {
-                // SAFETY: the slot is the 32-byte descriptor slot just
-                // written, in title memory.
-                let (tag, read) = unsafe {
-                    (
-                        (slot_addr as *const u32).read_unaligned(),
-                        ((slot_addr + 16) as *const u64).read_unaligned(),
-                    )
-                };
-                let tagged = tag == 0x4549_5676;
-                if !tagged || read != dev_addr {
-                    tracing::warn!(
-                        slot = format_args!("{slot_addr:#x}"),
-                        tag = format_args!("{tag:#x}"),
-                        stamped = format_args!("{dev_addr:#x}"),
-                        read_back = format_args!("{read:#x}"),
-                        tagged,
-                        "a descriptor slot's stamped address did not survive"
-                    );
-                }
-            }
-        }
-        match (owed, dev_addr != 0) {
-            (true, _) => Stamp::Owed,
-            (false, true) => Stamp::Done,
-            (false, false) => Stamp::Nothing,
-        }
-    }
-}
+pub(crate) use super::stamp::stamp_slot;
 
 /// One line per distinct table (the first 24): its first four slots, which
 /// are view records, and what each constant-buffer view holds -- the values

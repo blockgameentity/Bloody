@@ -1,0 +1,166 @@
+//! Stamping one 32-byte descriptor slot: what a shader reads out of it.
+//!
+//! A slot whose record names a view gets, in the title's own memory, the
+//! device address of the buffer behind the view at `+16` and the Set 1 slot of
+//! its texture at `+24`. Making a texture's image is the slow part (see
+//! [`super::tex_lazy`]): with lazy textures (default) a placed texture without
+//! an image yet is stamped with its address and the stand-in slot `0`, and a
+//! worker stores the real slot when the image exists. A `View::Shader`
+//! (render target read as data) is never deferred: a stand-in there froze the
+//! GPU (`hr-rf6`).
+
+use parking_lot::Mutex;
+
+use super::tex_lazy::{self, Want};
+
+/// What [`stamp_slot`] left in a slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stamp {
+    /// Not a view, or one with no device address.
+    Nothing,
+    /// Carries its device address (and its texture slot, if it has a texture).
+    Done,
+    /// Carries its device address and the stand-in texture slot `0`: a placed
+    /// texture whose image a worker owes.
+    Owed,
+}
+
+/// Writes the buffer address at `+16` and the texture slot at `+24` of the
+/// slot at `slot_addr`.
+fn write_words(slot_addr: u64, dev_addr: u64, tex_slot: u32) {
+    // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
+    // (verified by `descriptor::view`): bytes 16..24 hold the resolved buffer
+    // device address and bytes 24..28 the Set 1 texture slot index (`1..=255`,
+    // or `0` for the stand-in).
+    unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
+    tex_lazy::store_slot(slot_addr, tex_slot);
+    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 8);
+}
+
+/// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
+pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
+    use crate::descriptor::View;
+    crate::counters::stamp_called();
+    let Some(view) = crate::descriptor::view(slot_addr) else {
+        return Stamp::Nothing;
+    };
+    let target_host = match view {
+        View::Constant(buf, _) => Some(buf),
+        View::Placed(_, _, desc) => {
+            let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            (buf != 0).then_some(buf)
+        }
+        View::Shader(res, _) | View::Unordered(res, _, _) => crate::resource::buffer_address(res as super::This),
+        _ => None,
+    };
+    // The address first and always: it is valid for the GPU whatever happens
+    // to the texture (H1: a deferred descriptor with no address froze the GPU).
+    let dev_addr = match target_host {
+        Some(buf) if buf >= 0x10000 => {
+            let _ = crate::resource::import_at(buf);
+            crate::resource::device_address_of(buf)
+        }
+        _ => 0,
+    };
+    let mut owed = None;
+    let tex_slot = match view {
+        View::Shader(res, _) if res != 0 && target_host.is_none() => crate::pipeline::vulkan::bind_sampled_texture(res),
+        View::Placed(false, res_words, view_words) => {
+            let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
+            let desc = crate::resource::ResourceDesc::from_words(res_words);
+            if desc.vulkan_image().is_err() {
+                0
+            } else if !tex_lazy::enabled() {
+                crate::pipeline::vulkan::bind_placed_texture(addr, &desc)
+            } else if let Some(slot) = crate::pipeline::vulkan::placed_texture_cached(addr, &desc) {
+                slot
+            } else {
+                // The image is a worker's to make; the record's words say
+                // which texture the slot wants.
+                owed = crate::descriptor::record_at(slot_addr).map(|words| Want { addr, desc, words });
+                0
+            }
+        }
+        _ => 0,
+    };
+    write_words(slot_addr, dev_addr, tex_slot);
+    if let Some(want) = owed
+        && tex_lazy::owe(slot_addr, want, dev_addr)
+    {
+        return Stamp::Owed;
+    }
+    note_stamped(slot_addr, dev_addr);
+    if dev_addr != 0 { Stamp::Done } else { Stamp::Nothing }
+}
+
+/// What the shader will *read* back, once, per stamped slot: the tag check and
+/// the resolved address are the two things its indirection depends on, and a
+/// stamp that loses its value (title memory copied over, a second table at the
+/// same address) is invisible otherwise. Only a stamp that did *not* survive is
+/// a warning: a correct one is every slot of every frame, and 2000 of those
+/// lines pushed a run's real error out of `report.txt`'s `last output`.
+fn note_stamped(slot_addr: u64, dev_addr: u64) {
+    if dev_addr == 0 {
+        return;
+    }
+    use rustc_hash::FxHashSet as HashSet;
+    use std::sync::OnceLock;
+    static SAID: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+    let seen = SAID.get_or_init(|| Mutex::new(HashSet::default()));
+    if !seen.lock().insert((slot_addr, dev_addr)) {
+        return;
+    }
+    // SAFETY: the slot is the 32-byte descriptor slot just written, in title
+    // memory.
+    let (tag, read) = unsafe {
+        ((slot_addr as *const u32).read_unaligned(), ((slot_addr + 16) as *const u64).read_unaligned())
+    };
+    let tagged = tag == 0x4549_5676;
+    if !tagged || read != dev_addr {
+        tracing::warn!(
+            slot = format_args!("{slot_addr:#x}"),
+            tag = format_args!("{tag:#x}"),
+            stamped = format_args!("{dev_addr:#x}"),
+            read_back = format_args!("{read:#x}"),
+            tagged,
+            "a descriptor slot's stamped address did not survive"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stamp_writes_the_address_and_the_slot_and_nothing_else() {
+        let mut mem = [0xA5u8; 48];
+        let base = (mem.as_mut_ptr() as u64 + 7) & !7;
+        let at = (base - mem.as_ptr() as u64) as usize;
+        write_words(base, 0x0123_4567_89ab_cdef, 9);
+        let slot = &mem[at..at + 32];
+        assert_eq!(&slot[16..24], &0x0123_4567_89ab_cdefu64.to_le_bytes());
+        assert_eq!(&slot[24..28], &9u32.to_le_bytes());
+        assert!(slot[..16].iter().chain(&slot[28..]).all(|b| *b == 0xA5), "the record and the tail are the title's");
+    }
+
+    #[test]
+    fn an_owed_slot_reads_the_stand_in_and_the_address_together() {
+        // What `stamp_slot` leaves for an owed texture: address, then slot 0.
+        let mut mem = [0xFFu8; 48];
+        let base = (mem.as_mut_ptr() as u64 + 7) & !7;
+        let at = (base - mem.as_ptr() as u64) as usize;
+        write_words(base, 0x7000_0000_1000, 0);
+        let slot = &mem[at..at + 32];
+        assert_ne!(u64::from_le_bytes(slot[16..24].try_into().unwrap()), 0, "never published without an address");
+        assert_eq!(u32::from_le_bytes(slot[24..28].try_into().unwrap()), 0, "the stand-in");
+    }
+
+    #[test]
+    fn a_slot_that_is_not_a_view_is_left_alone() {
+        let mem = [0x11u8; 48];
+        let base = (mem.as_ptr() as u64 + 7) & !7;
+        assert_eq!(stamp_slot(base), Stamp::Nothing);
+        assert!(mem.iter().all(|b| *b == 0x11));
+    }
+}

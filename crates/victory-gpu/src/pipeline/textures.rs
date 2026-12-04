@@ -78,27 +78,45 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
     slot
 }
 
+/// By the address and the description: the title places another texture
+/// where one was, and maps other pages under the same one (`target::stale`).
+static PLACED_SLOTS: Mutex<Option<HashMap<u64, (u32, crate::resource::ResourceDesc)>>> = Mutex::new(None);
+
+/// The slot of the placed texture at `addr` if its image exists and is still
+/// what the title has there. A stale one is retired and forgotten, so the next
+/// [`make_placed_texture`] makes it again and nobody is handed the retired
+/// image's slot meanwhile. Never makes an image: this is the part a guest
+/// thread may do.
+pub(crate) fn placed_texture_cached(addr: u64, desc: &crate::resource::ResourceDesc) -> Option<u32> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let mut map = PLACED_SLOTS.lock();
+    let &(slot, then) = map.as_ref()?.get(&addr)?;
+    if then == *desc && !crate::target::stale(addr as usize) {
+        victory_vulkan::stats::slot_named(slot);
+        return Some(slot);
+    }
+    crate::target::retire(addr as usize);
+    if let Some(m) = map.as_mut() {
+        m.remove(&addr);
+    }
+    None
+}
+
 /// Binds a `View::Placed` 2D texture at `addr` into Descriptor Set 1 via
 /// Vulkan 1.4 `hostImageCopy` and returns its slot (`PLACED_BASE..`), or `0`.
 pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
+    placed_texture_cached(addr, desc).unwrap_or_else(|| make_placed_texture(addr, desc))
+}
+
+/// The image and the slot of [`bind_placed_texture`] when there is none yet:
+/// the slow part (readability, image, detile, upload). Worker threads call it.
+pub(crate) fn make_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
     if addr < 0x10000 {
         return 0;
     }
-    // By the address and the description: the title places another texture
-    // where one was, and maps other pages under the same one (`target::stale`).
-    static PLACED_SLOTS: Mutex<Option<HashMap<u64, (u32, crate::resource::ResourceDesc)>>> =
-        Mutex::new(None);
     static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
-    {
-        let map = PLACED_SLOTS.lock();
-        if let Some(&(slot, then)) = map.as_ref().and_then(|m| m.get(&addr)) {
-            if then == *desc && !crate::target::stale(addr as usize) {
-                victory_vulkan::stats::slot_named(slot);
-                return slot;
-            }
-            crate::target::retire(addr as usize);
-        }
-    }
     let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
         return 0;
     };

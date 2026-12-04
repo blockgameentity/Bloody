@@ -281,7 +281,9 @@ pub(crate) fn sets_command() -> Option<Command> {
     sets_command_at(victory_vulkan::pipeline::last_parameters_offset())
 }
 
-pub(crate) use super::textures::{bind_placed_texture, bind_sampled_texture};
+pub(crate) use super::textures::{
+    bind_placed_texture, bind_sampled_texture, make_placed_texture, placed_texture_cached,
+};
 
 /// Same as [`sets_command`], binding the parameters ring at `offset`.
 pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {

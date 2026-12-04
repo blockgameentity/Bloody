@@ -20,6 +20,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) mod heap_roots;
 pub(crate) mod roots;
+mod stamp;
+mod tex_lazy;
 pub(crate) mod views;
 
 #[cfg(windows)]
