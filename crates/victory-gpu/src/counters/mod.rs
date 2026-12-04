@@ -266,6 +266,10 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::maps::counts() {
         out.push((format!("readable.{name}"), n));
     }
+    #[cfg(target_os = "linux")]
+    for (name, n) in crate::phys::counts() {
+        out.push((format!("phys.{name}"), n));
+    }
     memory::fields(&mut out);
     // Called with no lock held: a provider may take locks of its own.
     let providers = PROVIDERS.lock().clone();

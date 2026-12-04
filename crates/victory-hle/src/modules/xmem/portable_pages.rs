@@ -21,6 +21,8 @@ const FRAMES: usize = PAGE >> 12;
 #[cfg(target_os = "linux")]
 pub(super) struct Backing {
     pub(super) fd: i32,
+    /// The file's length in bytes (it never changes after creation).
+    pub(super) size: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -92,7 +94,7 @@ fn create_backing(size: usize) -> Option<Arc<Backing>> {
         unsafe { libc::close(fd) };
         return None;
     }
-    Some(Arc::new(Backing { fd }))
+    Some(Arc::new(Backing { fd, size }))
 }
 
 #[cfg(not(target_os = "linux"))]

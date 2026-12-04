@@ -466,3 +466,34 @@ count who answered).
   runs spread 50 %).
 - The window between a `VirtualProtect`/unmap and the book update is as wide as it ever was (the old snapshot was 20 ms stale):
   a hole is added *before* the host call, removed *after* it.
+
+### G6 and P3 (chunked physical imports): written, **not run on the GPU** (`gpu.STOP` after the BAR1 line of `rd-on1`)
+
+- **G6** (`crates/victory-vulkan/src/gates/g6_import.rs`, `VICTORY_GATES=G6`, through `scripts/gpu` only): imports 64 KiB / 1 / 16 /
+  256 MiB of a `MAP_SHARED` memfd view with `VK_EXT_external_memory_host`; records the first import's time and the median of 8
+  re-imports, the memfd's `st_blocks` and the process's `RssShmem` at import (the driver faulting in / pinning the range shows as
+  growth *before* any touch), one GPU transform reading through a *second* mapping of the memfd and the CPU reading the result
+  through it, and the adapter's `minImportedHostPointerAlignment` / `maxMemoryAllocationSize`. Result: **unknown until a run**.
+- **P3** (`crates/victory-gpu/src/phys.rs`, `VICTORY_PHYS_IMPORT=1`; **off by default**; `=check` is CPU-only): the XMem books
+  (`xmem/portable_alias.rs::Books::run_at`, registered with `victory_gpu::set_title_memory_runs`) say which backing and byte offset a title
+  address shows and how many bytes continue (adjacent views of consecutive pages are one run). The backing is mapped privately in
+  256 MiB chunks, each imported once; the part of the run inside the chunk is entered in `resource::IMPORTS` as
+  `(chunk buffer, device address, offset in the buffer)` -- `import_at`, `device_place`, `device_address_of`, `imported_base`, `import_covers`
+  work unchanged (`IMPORTS`' value gained the offset; 0 for a per-mapping import). A remap removes the window only; the chunk stays.
+  Chunks of backings nobody holds go through `remap::retire`. `phys.*` counters in `counters-*.json` (chunks made, places, one counter per
+  fallback reason, check ok/bad, pinned bytes).
+- **Proof so far (CPU, unit tests):** the plan resolves every sampled title address of scattered runs, aliases of one backing, several
+  backings, chunk boundaries inside a run and odd backing tails to the same (backing, offset) the old per-mapping import means, with windows that
+  never leave their run or chunk and never overlap or leave a gap; `compare` reads the same bytes through the chunk view as through the
+  title address on real memfd mappings and flags a translation one page off; the import table answers a chunk window like a plain
+  import (buffer, offset, device address, reach) and a remap removes only that window. `=check` runs this comparison on live addresses.
+- **Known limit (why it is off):** a run is contiguous only where the title's pages are consecutive in one backing. A shader that reads
+  past the end of a run (root-parameter pointers with arithmetic, a vertex buffer the title scattered over pages of two pools) gets
+  less than the old 64 MiB window of host-contiguous virtual memory would have given it; `import_covers` says so at a vertex bind, a raw root
+  pointer cannot. Measure with `=check` first (`phys.check_bad` must be 0), then `=1` for one `--for 20` soak, then compare import
+  count/time and frames before anything is made the default.
+- **Older GPUs (e.g. GTX 1060, Pascal):** needs `VK_EXT_external_memory_host` (Pascal has it); the chunk is cut to the adapter's
+  `maxMemoryAllocationSize` and to its `minImportedHostPointerAlignment` (`mirror::host_import_limits`; the view is aligned to it, a backing
+  tail that cannot be aligned is not served); without the extension, with a refused chunk (marked bad for the run), over the pinned cap
+  (`VICTORY_PHYS_IMPORT_MAX_MIB`, default 6144) or for any address the books do not show as physical pages, the old per-mapping import
+  stands. Nothing else here is modern-GPU-only. The readable probe needs nothing from the GPU.

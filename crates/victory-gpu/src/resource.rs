@@ -1235,8 +1235,10 @@ pub(crate) fn unmirrored(address: u64) {
 /// by [`MIRRORS`]. Importing the range as device memory
 /// (`victory_vulkan::mirror::import`) gives a buffer over those same pages, and
 /// this is where a view's address finds it again.
-/// `base..end -> (buffer, device address)` per imported range, `O(log n)` lookup.
-static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64)>>> =
+/// `base..end -> (buffer, device address of base, offset of base in the buffer)` per imported
+/// range, `O(log n)` lookup. The offset is 0 for a host-pointer import of the range itself and
+/// the place in a chunk for a [`crate::phys`] one.
+static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
 
 /// What each import in [`IMPORTS`] is made of, by the base of its range.
@@ -1284,14 +1286,24 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
 
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
-fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
+pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
     if bytes == 0 {
         return;
     }
     let end = base.saturating_add(bytes);
-    IMPORTS.lock().insert(base..end, (buffer, device));
+    IMPORTS.lock().insert(base..end, (buffer, device, 0));
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+}
+
+/// Registers a window of a chunk import ([`crate::phys`]): the title addresses
+/// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
+/// chunk outlives every remap, and a remap only removes this entry.
+#[cfg(target_os = "linux")]
+pub(crate) fn hold_chunk(place: &crate::phys::Place) {
+    IMPORTS.lock().insert(place.va_lo..place.va_hi, (place.buffer, place.device, place.into));
+    IMPORT_MIN.fetch_min(place.va_lo, std::sync::atomic::Ordering::Release);
+    IMPORT_MAX.fetch_max(place.va_hi, std::sync::atomic::Ordering::Release);
 }
 
 /// The base of the imported range `address` sits in, for its offset.
@@ -1299,7 +1311,7 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
     IMPORTS
         .lock()
         .get_key_value(&address)
-        .map(|(range, _)| range.start)
+        .map(|(range, &(_, _, into))| range.start - into)
 }
 
 /// The *device* address a console address names.
@@ -1323,7 +1335,7 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     // the pointer: writing the pointer into the parameters block hands the
     // shader a host address, which `OpConvertUToPtr` dereferences as device
     // memory. A run that does it loses the device on frame 3.
-    if let Some((range, &(_, device))) = IMPORTS.lock().get_key_value(&address) {
+    if let Some((range, &(_, device, _))) = IMPORTS.lock().get_key_value(&address) {
         return device + (address - range.start);
     }
     // Not one of our heaps, so the title's own pointer stands. Importing the
@@ -1391,7 +1403,7 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
     IMPORTS
         .lock()
         .get_key_value(&address)
-        .map(|(range, &(buffer, _))| (buffer, address - range.start))
+        .map(|(range, &(buffer, _, into))| (buffer, address - range.start + into))
 }
 
 /// Imports the page range starting at `address` -- the title's own memory --
@@ -1406,6 +1418,15 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     if let Some((buffer, _)) = imported_place(address) {
         crate::counters::import_hit();
         return Some(buffer);
+    }
+    // The title's physical pages, imported in chunks (`VICTORY_PHYS_IMPORT`): a
+    // window of the run that shows `address` is entered as a range of the
+    // chunk's buffer. `None` -- off, no run, a card that cannot -- is the
+    // per-mapping import below.
+    #[cfg(target_os = "linux")]
+    if let Some(place) = crate::phys::place(address) {
+        hold_chunk(&place);
+        return Some(place.buffer);
     }
     let _import = crate::counters::time(crate::counters::Stage::Import);
     // The import starts at the address the view names, not at a rounded-down
@@ -1534,8 +1555,8 @@ pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
     }
     import_at(address)?;
     let all = IMPORTS.lock();
-    let (range, &(buffer, _)) = all.get_key_value(&address)?;
-    Some((buffer, address - range.start, range.end - address))
+    let (range, &(buffer, _, into)) = all.get_key_value(&address)?;
+    Some((buffer, address - range.start + into, range.end - address))
 }
 
 /// Zeroed host memory standing in for GPU memory.

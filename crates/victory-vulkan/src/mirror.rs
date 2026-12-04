@@ -35,6 +35,36 @@ fn external_type() -> ash::vk::ExternalMemoryHandleTypeFlags {
     ash::vk::ExternalMemoryHandleTypeFlags::from_raw(0x80)
 }
 
+/// What an adapter allows of a host-pointer import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostImportLimits {
+    /// `minImportedHostPointerAlignment`: the pointer and the size of an
+    /// import are multiples of it (4 KiB on desktop drivers, but the spec only
+    /// says a power of two; an older card may ask for more).
+    pub alignment: u64,
+    /// `maxMemoryAllocationSize`: the largest single import.
+    pub max_size: u64,
+}
+
+/// The limits of host-pointer import on this device, or `None` when it has no
+/// `VK_EXT_external_memory_host` (a chunked import then cannot exist and the
+/// caller keeps its per-mapping path or staging copies).
+pub fn host_import_limits(device: &Device) -> Option<HostImportLimits> {
+    if !device.extensions.external_memory_host {
+        return None;
+    }
+    let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut v11 = ash::vk::PhysicalDeviceVulkan11Properties::default();
+    host.p_next = std::ptr::from_mut(&mut v11).cast();
+    let mut query = ash::vk::PhysicalDeviceProperties2::default();
+    query.p_next = std::ptr::from_mut(&mut host).cast();
+    // SAFETY: the chain is locals that outlive the call; the extension is
+    // enabled (checked above) and the instance is 1.1 or later.
+    unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut query) };
+    let max_size = if v11.max_memory_allocation_size == 0 { 1 << 30 } else { v11.max_memory_allocation_size };
+    Some(HostImportLimits { alignment: host.min_imported_host_pointer_alignment.max(4096), max_size })
+}
+
 /// A heap of memory the CPU writes and the GPU reads, with no copy.
 pub struct Mirror {
     device: ash::Device,
