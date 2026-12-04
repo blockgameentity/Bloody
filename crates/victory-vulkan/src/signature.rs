@@ -522,8 +522,8 @@ mod tests {
         assert!(State::of(4, 4, 0, None).is_err(), "cull 4");
         assert!(State::of(4, 1, 9, None).is_err(), "comparison 9");
         assert!(
-            State::of(4, 1, 0, Some((12, 2, 1))).is_err(),
-            "the blend-constant factor needs the pass's constant"
+            State::of(4, 1, 0, Some((13, 2, 1))).is_err(),
+            "13 is not a D3D12 blend factor, and is refused rather than defaulted"
         );
         // A blend that does not blend never reads its factors: the console
         // leaves them zero on the targets that do not blend, and `one, zero`

@@ -530,6 +530,9 @@ struct Pipeline {
     blend: Option<u32>,
     /// Targets 1..7's blend controls from the same block, when it named them.
     blend_rest: Arc<[u32]>,
+    /// Every target's `RenderTargetWriteMask` a stream's blend subobject named;
+    /// `0xf` each where nothing did.
+    writes: [u8; 8],
     /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK` from the
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
@@ -605,6 +608,15 @@ pub(crate) fn bound(this: This) {
             return Arc::default();
         }
         pipeline(this).blend_rest.clone()
+    }
+
+    /// Every target's `RenderTargetWriteMask` this pipeline was described
+    /// with: `0xf` each where nothing described one.
+    pub(crate) fn writes_of(this: This) -> [u8; 8] {
+        if this.is_null() {
+            return [0xf; 8];
+        }
+        pipeline(this).writes
     }
 
     /// The depth and stencil words this pipeline was described with, if any.
@@ -778,6 +790,7 @@ fn hand_out(
         None,
         None,
         Arc::default(),
+        [0xf; 8],
         #[cfg(windows)]
         graphics,
         iid,
@@ -791,7 +804,9 @@ fn hand_out_with_elements(
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
     blend_rest: Arc<[u32]>,
-    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    writes: [u8; 8],
+    #[cfg(windows)]
+    graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -825,6 +840,7 @@ fn hand_out_with_elements(
         input_elements: input_elements.into(),
         blend,
         blend_rest,
+        writes,
         depth,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -950,7 +966,16 @@ pub(crate) extern "win64" fn create_described(
                     }
                     let blend = description::blend(&blocks, read);
                     let depth = description::depth_stencil(&blocks, read);
-                    return hand_out_with_elements(shaders, Vec::new(), blend, depth, description::blend_rest(&blocks, read), iid, out);
+                    return hand_out_with_elements(
+                        shaders,
+                        Vec::new(),
+                        blend,
+                        depth,
+                        description::blend_rest(&blocks, read),
+                        [0xf; 8],
+                        iid,
+                        out,
+                    );
                 }
             }
             if calls <= 4 || calls.is_power_of_two() {
@@ -1034,6 +1059,7 @@ pub(crate) extern "win64" fn create_stream(
     let mut shaders = Vec::new();
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
     let (mut stream_blend, mut stream_depth) = (None, None);
+    let mut stream_writes = [0xf; 8];
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
@@ -1134,7 +1160,10 @@ pub(crate) extern "win64" fn create_stream(
             // SAFETY: a whole subobject of this kind lies at `at`.
             let data = unsafe { desc.stream.add(at + 4) };
             match kind {
-                8 => stream_blend = unsafe { stream_state::blend(data) },
+                8 => {
+                    stream_blend = unsafe { stream_state::blend(data) };
+                    stream_writes = unsafe { stream_state::writes(data) };
+                }
                 11 | 21 => stream_depth = Some(unsafe { stream_state::depth_stencil(data) }),
                 _ => {}
             }
@@ -1147,6 +1176,7 @@ pub(crate) extern "win64" fn create_stream(
         stream_blend,
         stream_depth,
         Arc::default(),
+        stream_writes,
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,
@@ -1172,7 +1202,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 pub(crate) mod description;
-mod stream_state;
+pub(crate) mod stream_state;
 
 #[cfg(windows)]
 pub(crate) mod host;

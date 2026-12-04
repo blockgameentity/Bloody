@@ -11,18 +11,19 @@
 //! own nearly transparent black.
 
 /// `D3D12_BLEND` as the hardware's blend factor.
-fn factor(d3d: u32) -> Option<u32> {
+pub(crate) fn factor(d3d: u32) -> Option<u32> {
     Some(match d3d {
         1..=11 => d3d - 1,
         14 => 13, // BLEND_FACTOR: constant colour
         15 => 14,
         16..=19 => d3d - 1, // SRC1_COLOR .. INV_SRC1_ALPHA
+        20..=21 => d3d - 1, // ALPHA_FACTOR, INV_ALPHA_FACTOR: the constant's alpha
         _ => return None,
     })
 }
 
 /// `D3D12_BLEND_OP` as the hardware's combine function.
-fn combine(d3d: u32) -> Option<u32> {
+pub(crate) fn combine(d3d: u32) -> Option<u32> {
     Some(match d3d {
         1 => 0, // ADD
         2 => 1, // SUBTRACT
@@ -40,7 +41,7 @@ fn combine(d3d: u32) -> Option<u32> {
 /// # Safety
 ///
 /// `data` must point at a whole `D3D12_BLEND_DESC` (2 + 8 x 10 words).
-pub(super) unsafe fn blend(data: *const u8) -> Option<u32> {
+pub(crate) unsafe fn blend(data: *const u8) -> Option<u32> {
     // SAFETY: the caller vouches for the description; target 0 is words 2..12.
     let rt: [u32; 10] = unsafe { data.add(8).cast::<[u32; 10]>().read_unaligned() };
     if rt[0] == 0 {
@@ -58,6 +59,18 @@ pub(super) unsafe fn blend(data: *const u8) -> Option<u32> {
             | combine(op_a)? << 21
             | factor(dst_a)? << 24,
     )
+}
+
+/// Every target's `RenderTargetWriteMask`, in target order: one byte each,
+/// D3D12's own (1 red, 2 green, 4 blue, 8 alpha).
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_BLEND_DESC` (2 + 8 x 10 words).
+pub(crate) unsafe fn writes(data: *const u8) -> [u8; 8] {
+    // SAFETY: the caller vouches for the description: the targets start at
+    // byte 8 and are 40 bytes each, and a target's mask is its byte 36.
+    unsafe { std::array::from_fn(|i| *data.add(8 + i * 40 + 36)) }
 }
 
 /// `D3D12_STENCIL_OP` as the hardware's stencil op.

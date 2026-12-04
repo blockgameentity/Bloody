@@ -11,8 +11,13 @@
 //! wrong side of the stored depth, and a border of the wrong colour lights the
 //! edge of every shadow.
 //!
+//! The blend state goes through two tables as well (a stream's `D3D12_BLEND`
+//! numbers into the hardware's, then into Vulkan's), and [`blend`] holds the
+//! two to each other.
+//!
 //! Tests only: this module has no code of its own.
 
+mod blend;
 use victory_shader::binding::StaticSampler;
 use victory_vulkan::depth_stencil::DepthStencil;
 use victory_vulkan::dynamic::DynamicState;

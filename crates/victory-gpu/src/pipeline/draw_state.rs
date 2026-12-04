@@ -54,6 +54,9 @@ pub(crate) struct State {
     /// Targets 1..7's `CB_BLENDn_CONTROL`, when the bound pipeline's description
     /// named them (`description::blends`); target 0 is [`Self::blend`].
     pub(crate) blend_rest: Arc<[u32]>,
+    /// Every target's `RenderTargetWriteMask`, D3D12's own byte each; empty
+    /// where nothing described one, which is every channel of every target.
+    pub(crate) writes: Arc<[u8]>,
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,

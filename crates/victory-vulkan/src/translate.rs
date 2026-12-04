@@ -260,9 +260,11 @@ pub fn compare(console: u32) -> Result<vk::CompareOp, String> {
 /// D3D12's numbering: 1 zero, 2 one, 3 source colour, 4 one-minus-source
 /// colour, 5 source alpha, 6 one-minus-source alpha, 7 destination alpha,
 /// 8 one-minus-destination alpha, 9 destination colour, 10 one-minus-
-/// destination colour, 11 source alpha saturated, 12/13 blend factor,
-/// 14/15 source colour 1. `SAMPLE_ALPHA_TO_COVERAGE` is not a blend factor
-/// and is refused.
+/// destination colour, 11 source alpha saturated, 14/15 the blend factor's
+/// constant colour, 16..19 the second fragment output's colour and alpha,
+/// 20/21 the constant's own alpha.
+/// 12 and 13 are not `D3D12_BLEND` values. `SAMPLE_ALPHA_TO_COVERAGE` is not a
+/// blend factor and is refused.
 pub fn blend_factor(console: u32) -> Result<vk::BlendFactor, String> {
     Ok(match console {
         1 => vk::BlendFactor::ZERO,
@@ -276,12 +278,21 @@ pub fn blend_factor(console: u32) -> Result<vk::BlendFactor, String> {
         9 => vk::BlendFactor::DST_COLOR,
         10 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
         11 => vk::BlendFactor::SRC_ALPHA_SATURATE,
-        14 => vk::BlendFactor::SRC1_COLOR,
-        15 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        // 14 and 15 are the constant colour `OMSetBlendFactor` sets (the
+        // recorder sends it as `DynamicState::BlendConstants`), and 16..19 the
+        // second fragment output's own colour and alpha.
+        14 => vk::BlendFactor::CONSTANT_COLOR,
+        15 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        16 => vk::BlendFactor::SRC1_COLOR,
+        17 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        18 => vk::BlendFactor::SRC1_ALPHA,
+        19 => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
+        20 => vk::BlendFactor::CONSTANT_ALPHA,
+        21 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
         other => {
             return Err(format!(
-                "blend factor {other} is not translatable here \
-                 (12 and 13 are the blend-constant factors, which need the pass's own constant)"
+                "blend factor {other} is not a D3D12_BLEND value \
+                 (1-11, then 14-21: 12 and 13 are unassigned)"
             ));
         }
     })
@@ -536,7 +547,12 @@ mod tests {
         assert!(blends(1, 2), "zero to one is blending, oddly but legally");
         assert_eq!(blend_factor(3).unwrap(), vk::BlendFactor::SRC_COLOR);
         assert_eq!(blend_op(2).unwrap(), vk::BlendOp::SUBTRACT);
-        assert!(blend_factor(12).is_err(), "the blend constant needs the pass");
+        // The constant's colour is a factor like any other: the constant
+        // itself is a dynamic state, not a reason to refuse the pipeline.
+        assert_eq!(blend_factor(14).unwrap(), vk::BlendFactor::CONSTANT_COLOR);
+        assert_eq!(blend_factor(15).unwrap(), vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR);
+        assert_eq!(blend_factor(18).unwrap(), vk::BlendFactor::SRC1_ALPHA);
+        assert!(blend_factor(12).is_err(), "12 is not a D3D12 blend factor");
         assert!(blend_op(6).is_err());
     }
 

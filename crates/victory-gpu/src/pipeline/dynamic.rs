@@ -16,7 +16,8 @@ use super::draw_state::{self, State};
 use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
-/// blend enable, blend equation, the eight of depth and stencil, blend constants.
+/// blend enable, blend equation, the per-target write masks, the eight of depth
+/// and stencil, blend constants.
 pub(crate) type Block = Arc<[DynamicState]>;
 
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
@@ -112,6 +113,16 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
             .map(|at| blend_at(at).map_or_else(BlendEquation::opaque, |b| b.equation()))
             .collect(),
     });
+    // Every target's own `RenderTargetWriteMask`, not target 0's repeated: a
+    // pass that writes RGB to target 0 and only alpha to target 1 has two
+    // different masks, and a mask off by one bit paints a channel of a whole
+    // G-buffer. No description, every channel of every target.
+    calls.push(DynamicState::ColorWriteMask {
+        first: 0,
+        masks: (0..colors)
+            .map(|at| victory_vulkan::dynamic::color_write_mask(state.writes.get(at).copied().unwrap_or(0xf)))
+            .collect(),
+    });
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
     // The console's own default compare: 0 is LESS_OR_EQUAL, which a fragment
     // inside the clip volume passes against a far-plane clear.
@@ -168,11 +179,20 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_thirteen_calls_in_a_fixed_order() {
+    fn a_block_is_fourteen_calls_in_a_fixed_order() {
         let block = block_in(&with_bind(), 2, true).expect("a bound list");
         let names: Vec<_> = block.iter().map(DynamicState::name).collect();
-        assert_eq!(&names[..4], ["set_primitive_topology", "set_vertex_input", "set_color_blend_enable", "set_color_blend_equation"]);
-        assert_eq!(block.len(), 13);
+        assert_eq!(
+            &names[..5],
+            [
+                "set_primitive_topology",
+                "set_vertex_input",
+                "set_color_blend_enable",
+                "set_color_blend_equation",
+                "set_color_write_mask"
+            ]
+        );
+        assert_eq!(block.len(), 14);
         match &block[2] {
             DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
             other => panic!("{other:?}"),
@@ -184,21 +204,21 @@ mod tests {
         let state = State { depth_stencil: Some([0x2f1, 0, 0x01ffff00]), ..with_bind() };
         let on = block_in(&state, 1, true).unwrap();
         let off = block_in(&state, 1, false).unwrap();
-        assert_eq!(off[4], DynamicState::DepthTest(false));
-        assert_ne!(on[7], off[7], "the stencil test follows the attachment");
+        assert_eq!(off[5], DynamicState::DepthTest(false));
+        assert_ne!(on[8], off[8], "the stencil test follows the attachment");
     }
 
     #[test]
     fn blend_constants_default_to_ones_and_extra_targets_blend_on_their_own_words() {
         let state = State { blend_rest: Arc::from([0xe5010504, 0x80000000]), ..with_bind() };
         let block = block_in(&state, 3, false).unwrap();
-        assert_eq!(block[12], DynamicState::BlendConstants([1.0; 4]));
+        assert_eq!(block[13], DynamicState::BlendConstants([1.0; 4]));
         match &block[2] {
             DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, true, false]),
             other => panic!("{other:?}"),
         }
         let set = State { blend_factor: Some([0.0, 0.5, 0.0, 1.0]), ..state };
-        assert_eq!(block_in(&set, 3, false).unwrap()[12], DynamicState::BlendConstants([0.0, 0.5, 0.0, 1.0]));
+        assert_eq!(block_in(&set, 3, false).unwrap()[13], DynamicState::BlendConstants([0.0, 0.5, 0.0, 1.0]));
     }
 
     #[test]

@@ -222,13 +222,14 @@ impl DynamicState {
 
 /// The dynamic states every graphics pipeline declares: what the recorder
 /// sets before a draw (`docs/vulkan-dynamic-state.md`, step 3).
-pub const PIPELINE_STATES: [vk::DynamicState; 15] = [
+pub const PIPELINE_STATES: [vk::DynamicState; 16] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
     vk::DynamicState::VERTEX_INPUT_EXT,
     vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
     vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+    vk::DynamicState::COLOR_WRITE_MASK_EXT,
     vk::DynamicState::DEPTH_TEST_ENABLE,
     vk::DynamicState::DEPTH_WRITE_ENABLE,
     vk::DynamicState::DEPTH_COMPARE_OP,
@@ -240,6 +241,21 @@ pub const PIPELINE_STATES: [vk::DynamicState; 15] = [
     vk::DynamicState::BLEND_CONSTANTS,
 ];
 
+/// D3D12's `RenderTargetWriteMask` byte as Vulkan's flags: the four bits are
+/// the same numbers in both (1 red, 2 green, 4 blue, 8 alpha), so a mask is
+/// read rather than translated — except for the bits D3D12 leaves as zero,
+/// which has three names in Vulkan and is `empty` under all of them.
+pub fn color_write_mask(mask: u8) -> vk::ColorComponentFlags {
+    let bit = |at: u32, flag: vk::ColorComponentFlags| match mask >> at & 1 {
+        1 => flag,
+        _ => vk::ColorComponentFlags::empty(),
+    };
+    bit(0, vk::ColorComponentFlags::R)
+        | bit(1, vk::ColorComponentFlags::G)
+        | bit(2, vk::ColorComponentFlags::B)
+        | bit(3, vk::ColorComponentFlags::A)
+}
+
 /// What a device lacks of the state [`PIPELINE_STATES`] needs, by name.
 pub fn missing(device: &crate::device::Device) -> Vec<&'static str> {
     let e = &device.extensions;
@@ -248,6 +264,7 @@ pub fn missing(device: &crate::device::Device) -> Vec<&'static str> {
         ("vertexInputDynamicState", e.vertex_input_dynamic_state),
         ("extendedDynamicState3ColorBlendEnable", e.eds3.color_blend_enable),
         ("extendedDynamicState3ColorBlendEquation", e.eds3.color_blend_equation),
+        ("extendedDynamicState3ColorWriteMask", e.eds3.color_write_mask),
     ]
     .into_iter()
     .filter(|(_, on)| !on)
