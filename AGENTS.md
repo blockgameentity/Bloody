@@ -315,6 +315,38 @@ Already measured on this tree — don't repeat these:
   repo (policy error otherwise). Unmeasured at run level: the 60 s saved-profile
   run logged 8 "no Vulkan pipeline" lines vs 10 before; it did not reach compute.
 
+## Gates (device tests, `crates/victory-vulkan/src/gates/`, opt-in with `VICTORY_GATES`)
+
+Run one at a time through `scripts/gpu env VICTORY_GATES=G4 cargo nextest run -p victory-vulkan
+g4_descriptor_heap --no-capture` (the verdict is the `GATE Gn ...` line). Every new path built on a gate
+must feature-detect and keep a working fallback for older GPUs (no ReBAR, no descriptor heap).
+
+- **G4 `VK_EXT_descriptor_heap`: PASS** (RTX 4090, 2026-12-04, `98d95280`). Needs the extension +
+  `VK_KHR_shader_untyped_pointers` + `descriptorHeap`; fallback = today's descriptor buffer + stamping (P1 off).
+  Image descriptors are written from a `VkImageViewCreateInfo` (a struct holding the `VkImage`): **no
+  `VkImageView` object**, but the image must exist. Buffers: a `VkDeviceAddressRangeKHR` into
+  `vkWriteResourceDescriptorsEXT`, no `VkBuffer` in the descriptor (the range must lie in a buffer made with the
+  matching usage, validation VUID `type-11462`). Limits here: resource heap <= 32 MiB, heap address aligned 64,
+  `minResourceHeapReservedRange` 96,768 B (reserve it at the end), sampler heap 128 KiB (reserved 512 B,
+  align 32), descriptors 32 B image / 32 B sampler / 16 B storage buffer (8 B uniform buffer, 24 B texel buffer),
+  push data <= 256 B. Heap buffer usage `DESCRIPTOR_HEAP_EXT | SHADER_DEVICE_ADDRESS`; pipelines take
+  `PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT` (flags2 node) and **no layout**. SPIR-V: caps `UntypedPointersKHR` +
+  `DescriptorHeapEXT`, exts `SPV_KHR_untyped_pointers` + `SPV_EXT_descriptor_heap`, built-ins `ResourceHeapEXT` /
+  `SamplerHeapEXT` (`OpUntypedVariableKHR UniformConstant`), `OpTypeRuntimeArray` of the descriptor type with
+  `OpDecorateId ArrayStrideIdEXT <const>` (the constant must be defined *before* the array type;
+  `OpConstantSizeOfEXT` or a plain 32 both work), `OpUntypedAccessChainKHR` + `OpLoad` for images/samplers,
+  `OpBufferPointerEXT` (`OpTypeBufferEXT StorageBuffer`) then `OpUntypedAccessChainKHR` over a Block struct for
+  data. glslang 16.6 has no `GL_EXT_descriptor_heap`: the test assembles by hand (`g4_shader.rs`). Indices 2,
+  341,410 (title's highest) and 1,045,551 (last user slot: 1,045,552 fit below the reserve at 32 B) read
+  correctly with both strides; the 1,245,184-descriptor heap (38 MiB) does **not** fit whole. Write cost without
+  the validation layer: image 373 ns single / 446 ns batched, buffer 10 ns (BAR heap), image 300 ns in RAM (the
+  validation layer made it 1-3 us).
+- **G5 block-texel views: code and CPU checks only, not run on the GPU yet.** Needs `textureCompressionBC` and
+  `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` with STORAGE on a BC image (core since 1.1);
+  fallback = detile on the CPU into a staging buffer and `vkCmdCopyBufferToImage`, or a GPU detile into an
+  `R32G32B32A32_UINT` image then `vkCmdCopyImage` (P5 b off). CPU side: `cargo nextest run -p victory-vulkan
+  g5_cpu g5_blocks` (shaders pass `spirv-val`, every slot/offset/extent is inside its buffer).
+
 ## Commits and README Status
 
 **Commit as soon as a change measurably moves a number** the report prints
