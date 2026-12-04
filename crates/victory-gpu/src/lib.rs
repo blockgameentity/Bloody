@@ -174,6 +174,10 @@ pub mod streamline;
 #[path = "streamline/mod_portable.rs"]
 pub mod streamline;
 mod switch;
+// The D3D12 state translation checked against the console's own tables: tests
+// only, no code.
+#[cfg(test)]
+mod state_conformance;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

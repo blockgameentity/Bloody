@@ -299,6 +299,10 @@ impl Table {
 
     /// The run of like pages containing `address` (`VirtualQuery`), or `None`
     /// when the table never handed that address out.
+    ///
+    /// One binary search over the bases and no walk of the reservations: a
+    /// title that queries in a loop pays a logarithm per call, not the number
+    /// of reservations it happens to have standing.
     pub fn query(&self, address: u64) -> Option<BasicInformation> {
         let inner = self.inner.read();
         let reservation = inner.find(address)?;
@@ -536,6 +540,39 @@ mod tests {
         let info = table.query(base).unwrap();
         assert_eq!(info.protect & PAGE_GUARD, PAGE_GUARD);
         assert_eq!(info.protect & !PAGE_GUARD, PAGE_READWRITE);
+    }
+
+    /// Every place an address can fall relative to a reservation, because the
+    /// index answers with the last base `<= address` and then checks
+    /// containment: the empty table, before the first, the first byte, a page
+    /// inside, the last byte, the gap a release leaves between two, and past
+    /// the last.
+    #[test]
+    fn a_query_lands_wherever_the_address_falls() {
+        let table = Table::new();
+        assert!(table.query(0).is_none(), "an empty table knows nothing");
+        let a = table.reserve(2 * GRANULARITY, false).expect("two pages");
+        let b = table.reserve(GRANULARITY, false).expect("one page");
+        let c = table.reserve(GRANULARITY, false).expect("one page");
+        assert_eq!((b, c), (a + 2 * GRANULARITY, b + GRANULARITY));
+
+        assert!(table.query(a - GRANULARITY).is_none(), "before the first");
+        assert_eq!(table.query(a).unwrap().base_address, a, "the first byte");
+        let inside = table.query(a + GRANULARITY + PAGE).expect("a page inside");
+        assert_eq!(inside.base_address, a + GRANULARITY + PAGE, "inside");
+        assert_eq!(inside.state, MEM_RESERVE, "never committed");
+        let last = table.query(c + GRANULARITY - 1).expect("the last byte");
+        assert_eq!(last.allocation_base, c, "the last byte is still inside");
+        assert_eq!(
+            last.base_address,
+            c + GRANULARITY - PAGE,
+            "the region starts at the last page"
+        );
+        assert_eq!(last.region_size, PAGE, "and the run is that one page");
+
+        assert_eq!(table.release(b).expect("released"), GRANULARITY);
+        assert!(table.query(b).is_none(), "in the gap a release left");
+        assert!(table.query(c + GRANULARITY).is_none(), "after the last");
     }
 
     #[test]
