@@ -427,14 +427,28 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
 pub fn refused() -> Option<u32> {
     let held = TABLE_BUFFER.lock();
     let table = held.as_ref()?;
+    // The table is one buffer the guard increments and the host rewrites, so a
+    // publish zeroes the counter and the count after it starts from scratch.
+    // Added up here: the number a report prints is "refused this run", not
+    // "refused since the last of 100 publishes".
+    let since = refused_now(table);
+    Some(REFUSED_TOTAL.load(std::sync::atomic::Ordering::Relaxed).saturating_add(u64::from(since)) as u32)
+}
+
+/// The counter as the shader last left it: what one publish's worth of the
+/// table holds.
+fn refused_now(table: &TableBuffer) -> u32 {
     // SAFETY: `Class::Upload` is host-visible and coherent and was asked for
     // exactly `TABLE_BYTES`, so `COUNTER_AT .. + 4` is inside the mapping. The
     // shader may write it while this reads: the read is one aligned word, and
     // a torn read of a counter is a count from one side or the other of the
     // increment, which is what a tally of races can say.
     let bytes = unsafe { std::slice::from_raw_parts((table.mapped as *const u8).add(COUNTER_AT), 4) };
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
+
+/// Every refusal counted before the current table was written.
+static REFUSED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Rewrites the table from the current imports. A no-op until [`open`] ran.
 pub fn upload() {
@@ -448,6 +462,10 @@ pub fn upload() {
 /// Writes `table()`'s [`ImportTable::words`] into the heap's mapping, zeroing
 /// the rest so a stale entry past the count is never read as a range.
 fn write_table(table: &mut TableBuffer) {
+    // Bank what the guard refused against the table being replaced, before its
+    // counter is zeroed by the rewrite below.
+    let since = refused_now(table);
+    REFUSED_TOTAL.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
     let at = table.mapped as *mut u8;
     let words = self::table().words();
     // SAFETY: `Class::Upload` is host-visible and coherent, so the mapping is
