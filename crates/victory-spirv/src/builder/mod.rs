@@ -21,6 +21,9 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod untyped_tests;
+
 
 pub use function::{Block, Function};
 pub use images::Operands as ImageOperands;
@@ -444,17 +447,21 @@ impl Builder {
     /// `untyped_pointer(space)`, which is what a descriptor heap is declared
     /// as (`OpUntypedVariableKHR`).
     ///
-    /// The variable's `data_type` is `None` because an untyped pointer has no
-    /// pointee to name; the access says what it reads.
-    pub fn untyped_variable(&mut self, space: StorageClass) -> Id {
+    /// `data` is the variable's `OpUntypedVariableKHR` data-type operand, and
+    /// it is **not optional in Vulkan**: a `UniformConstant` variable without
+    /// one is `VUID-StandaloneSpirv-OpUntypedVariableKHR-11347` unless it is
+    /// decorated `SamplerHeapEXT`. The resource heap therefore passes the
+    /// struct it indexes; the sampler heap has no data type.
+    pub fn untyped_variable(&mut self, space: StorageClass, data: Option<Id>) -> Id {
         let ty = self.untyped_pointer(space);
         let v = self.module.id();
-        self.module.op(
-            Op::UntypedVariableKHR,
-            Some(ty),
-            Some(v),
-            &[space as u32, 0],
-        );
+        // Operands: data type (an id, or zero for the sampler heap, which
+        // Vulkan accepts only when decorated `SamplerHeapEXT` -- a decoration
+        // this builder does not emit yet, so a caller that passes `None` must
+        // add it).
+        let data = data.map_or(0, |d| d.0);
+        self.module
+            .op(Op::UntypedVariableKHR, Some(ty), Some(v), &[data, space as u32]);
         v
     }
 
