@@ -50,7 +50,7 @@ scripts/shell ./target/debug/victory-soak \
 
 ### The status picture
 
-![The game-load frame: the title's own picture at 3840x2160](docs/status/game-load.png)
+![The game-load frame: the title's own picture, captured at 3840x2160 and shown at 960x540 to stay inside the asset policy's 640 KiB limit](docs/status/game-load.png)
 
 *The last frame of `target/loop/main-load-fix` (saved-profile game load, 20.6 s, revision `2bc90ef`): **3840x2160, 2,185 colours, 6,915,806 non-bg pixels (83.38%)**. The full-screen composite (`331104cb50a9654b`) draws the title's own scene; the black frame was the Set 1 slot mask, not the texture path.*
 
