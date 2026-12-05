@@ -16,6 +16,7 @@ pub enum Group {
     Draws,
     Clears,
     Barriers,
+    Dispatches,
 }
 
 impl Group {
@@ -26,6 +27,7 @@ impl Group {
             "draws" => Some(Self::Draws),
             "clears" => Some(Self::Clears),
             "barriers" => Some(Self::Barriers),
+            "dispatches" => Some(Self::Dispatches),
             _ => None,
         }
     }
@@ -37,6 +39,7 @@ impl Group {
             Self::Draws => "draws",
             Self::Clears => "clears",
             Self::Barriers => "barriers",
+            Self::Dispatches => "dispatches",
         }
     }
 }
@@ -105,6 +108,10 @@ pub fn enabled(command: &Command, index: usize) -> bool {
         Group::Draws => !is_draw(command),
         Group::Clears => !matches!(command, Command::ClearTarget { .. } | Command::ClearColorImage { .. }),
         Group::Barriers => !matches!(command, Command::Barrier(_)),
+        // The other half of the card's work: a compute dispatch is the one
+        // class of command the draw/clear/barrier filters never touch, and a
+        // fault that survives all three is either a dispatch or a copy.
+        Group::Dispatches => !matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. }),
     }
 }
 
@@ -133,6 +140,7 @@ mod tests {
         assert!(Filter::parse("draws:4..2").is_none());
         assert!(Filter::parse("unknown:all").is_none());
         assert!(Filter::parse("draws").is_none());
+        assert_eq!(Filter::parse("dispatches:all").unwrap().spec(), "dispatches:all");
         assert_eq!(Filter::parse("all:all").unwrap().indices, None);
         assert_eq!(Filter::parse("all:0..0").unwrap().spec(), "all:0..0");
         assert_eq!(Filter::parse("all:0").unwrap().spec(), "all:0..0");
