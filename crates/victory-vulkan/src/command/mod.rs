@@ -53,6 +53,18 @@ pub const ALL_READS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
 /// made that the driver would reject.
 pub const PUSH_CONSTANT_BYTES: u32 = 128;
 
+/// Where `VICTORY_PTR_CHECK`'s table address sits, past the title's own inline
+/// constants. Kept equal to `victory_spirv_emit`'s `TABLE_PUSH_OFFSET` by a
+/// test in `victory-spirv-emit`.
+pub const POINTER_CHECK_OFFSET: u32 = 128;
+
+/// Whether `VICTORY_PTR_CHECK` asked for the pointer guard, read here for the
+/// same reason the emitter reads it: the layout must declare the guard's
+/// range exactly when the emitted shaders carry the check.
+pub fn pointer_check_enabled() -> bool {
+    std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 mod dynamic;
 mod indirect;
 pub mod issued;

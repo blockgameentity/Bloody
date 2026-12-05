@@ -182,12 +182,24 @@ impl Layout {
         let set = unsafe { device.device().create_descriptor_set_layout(&set_info, None) }
             .map_err(|e| format!("vkCreateDescriptorSetLayout (signature): {e}"))?;
         let sets = vec![set];
-        let ranges = [vk::PushConstantRange::default()
+        let mut ranges = vec![vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::ALL)
             .offset(0)
             .size(lowered.push_constants)];
+        // `VICTORY_PTR_CHECK`: the guard's table address lives past the
+        // title's own inline constants (`command::POINTER_CHECK_OFFSET`), in a
+        // range of its own. Declared only when the switch is on, so a layout
+        // never carries a range whose shader does not exist.
+        if crate::command::pointer_check_enabled() {
+            ranges.push(
+                vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+                    .offset(crate::command::POINTER_CHECK_OFFSET)
+                    .size(8),
+            );
+        }
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        if lowered.push_constants > 0 {
+        if lowered.push_constants > 0 || crate::command::pointer_check_enabled() {
             // Vulkan refuses a `size` of zero, so an empty range is omitted
             // rather than declared — which is also what a signature with no
             // inline blocks means.

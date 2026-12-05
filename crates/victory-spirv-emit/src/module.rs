@@ -379,7 +379,14 @@ impl Module {
         // member 0 of a one-member block.
         let block = self.builder.struct_of(&[u64_ty]);
         self.builder.decorate(block, Decoration::Block, &[]);
-        self.builder.decorate_offset(block, 0, 0);
+        // **At 128, not 0.** The console's own inline constants are push
+        // constants from offset 0 and a signature may use all 128 guaranteed
+        // bytes (`victory_vulkan::signature` checks them against exactly that
+        // ceiling), so the guard's address lives past them in a second
+        // push-constant range. A pipeline layout declares that range only when
+        // the switch is on, so a checked shader and an unchecked layout cannot
+        // be paired by accident.
+        self.builder.decorate_offset(block, 0, crate::sanitize::TABLE_PUSH_OFFSET);
         let id = self.builder.variable(block, StorageClass::PushConstant, None);
         let variable = Variable {
             id,

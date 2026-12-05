@@ -126,6 +126,14 @@ fn bounds(addr: u64, span: u64) -> Option<u64> {
 /// and the lookup is a linear scan of those, not a search.
 pub const MAX_ENTRIES: usize = 8;
 
+/// Where the table's address sits in the push-constant range, in bytes.
+///
+/// Past the 128 bytes Vulkan guarantees to a console root signature's inline
+/// constants: a signature may use all of them, so the guard cannot share that
+/// space. A layout declares a second range at this offset only when
+/// `VICTORY_PTR_CHECK` is on.
+pub const TABLE_PUSH_OFFSET: u32 = 128;
+
 /// The imported ranges, sorted by base, disjoint, and merged as far as they
 /// go: no two ranges in it overlap *or touch*.
 ///
