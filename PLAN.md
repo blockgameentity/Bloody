@@ -6,16 +6,33 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
 "Commits"); no phase is done on reasoning alone.
 
 **State on 2026-12-05** (trust this over older bullets):
-- **GPU STOP at 02:29, 2026-12-05: 35 faulting runs this boot, 7 game loads
-  in 9 minutes all `Xid 109`.** No game load runs again until a reboot and a
-  clean `victory-soak gpu-check`. The measured failure is unchanged from the
-  README: 6.5-6.8k presented frames, blank last frame, ~30-42 s. What this
-  session added is the map of what it is *not*: `VICTORY_PTR_CHECK=1` (the
-  guard refuses 0 accesses -- the bad address is produced off the guarded
-  path), `VICTORY_ASYNC_PIPELINES=0`, `VICTORY_TEX_LAZY=0`,
-  `VICTORY_LOOP_LIMIT=1024`. The hung submission carries 1,996
+- **GPU STOP at 02:29, 2026-12-05: 37 faulting runs this boot, 10 game loads
+  in 14 minutes all `Xid 109`.** No game load runs again until a reboot and a
+  clean `victory-soak gpu-check`; `gpu-check` refuses to lift it by any edit
+  (the ledger is per boot). The measured failure is unchanged from the README:
+  6.5-7.7k presented frames, blank last frame, ~30-47 s. What this session
+  added is the map of what it is *not*: `VICTORY_PTR_CHECK=1` (the guard
+  refuses 0 accesses -- the bad address is produced off the guarded path),
+  `VICTORY_ASYNC_PIPELINES=0`, `VICTORY_TEX_LAZY=0`, `VICTORY_LOOP_LIMIT=1024`,
+  and DirectStorage reads inline (`VICTORY_DSTORAGE_SERIAL=1`, the *most*
+  frames of the session at 7,684), plus a stack dump taken during the stall:
+  the GPU and every job thread idle, the title's own thread inside our `read`
+  of an **auto-reset event it created itself** (`handle 0x14ac`, count 0,
+  signalled 47x, `VICTORY_WAIT_TRACE=1`). So the target is the producer of the
+  48th signal, not a bad GPU address. The hung submission also carries 1,996
   `push_descriptor_buffer`, 172 `bind_pipeline`, 91 pass opens, ~31,800
   parameter slices, with `slice_overwrites_inflight: 0` and 0 VUIDs.
+- **CPU-only work landed while the card was stopped** (`225a2a7`, `e9bc4bb`,
+  `0e5d407`, `6889080`, `62b014a`): `VICTORY_TRACE_DT`'s child half writes one
+  `<frame> <dt_ns>` line per present (the harness had the parser and the report
+  and nothing wrote the file); a child that exits on its own records a
+  `stopped` reason instead of `still running`; the range probe's first NaN is
+  a `hint` line; and `frame_dump::dump` makes R3/R4's readback a capability
+  (`Texels`) and runs the whole reduction over it, with the Vulkan-vs-DXGI
+  format mapping passed explicitly instead of guessed. `Channel` now keeps a
+  finite sum, count and non-zero count, so the table's `mean` and `nonzero`
+  columns are measurements rather than zeros. Workspace: 1,691 tests passed;
+  `scripts/gate.sh` exits 0, with all five inherited over-cap files split.
   Resource-heap publishes measured across five runs: 34 ms typical, one at
   **2.36 s** (`lazy0`, where the inline image path was on), and `lazy0` also
   logged five slots whose stamped address came back as a *different* imported
