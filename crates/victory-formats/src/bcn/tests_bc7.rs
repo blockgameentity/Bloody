@@ -1,11 +1,7 @@
 //! BC7's eight modes against the D3D block-compression specification.
 //!
-//! Every block here is assembled in the specification's field order — the
-//! mode's leading zeros and one bit, the partition, the rotation and
-//! index-selection fields, the endpoint columns, the P-bits, then the index
-//! planes with each subset's anchor stored one bit short — so the expected
-//! texels are arithmetic on the layout and the weight tables, never a round
-//! trip through the decoder under test.
+//! The block writer lives here; the per-mode fixtures it assembles, and the
+//! texels they expect, are in `tests_bc7_cases`.
 //!
 //! Each case's `what` names what a wrong decoder produces instead: an
 //! index read at full width at an anchor, an index read as a fraction of its
@@ -13,6 +9,7 @@
 
 use super::super::{decode_block, unorm};
 use super::tables::WEIGHT4;
+use super::tests_bc7_cases::*;
 
 /// One texel as four UNORM channels.
 fn u(r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
@@ -21,28 +18,28 @@ fn u(r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
 
 /// The specification's weight tables, out of 64: `aWeight2`, `aWeight3`, and
 /// the crate's legacy four-bit expansion `(i << 2) | (i >> 2)`.
-const W2: [u32; 4] = [0, 21, 43, 64];
-const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-const W6: [u32; 16] = [0, 4, 8, 12, 17, 21, 25, 29, 34, 38, 42, 46, 51, 55, 59, 63];
+pub(super) const W2: [u32; 4] = [0, 21, 43, 64];
+pub(super) const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+pub(super) const W6: [u32; 16] = [0, 4, 8, 12, 17, 21, 25, 29, 34, 38, 42, 46, 51, 55, 59, 63];
 
 /// One subset: the shapes the single-subset modes interpolate over.
-const ONE_SUBSET: [u8; 16] = [0; 16];
+pub(super) const ONE_SUBSET: [u8; 16] = [0; 16];
 /// Partition 0 of the two-subset table: subset 1's anchor is texel 15, not 0.
-const SUBSETS2: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1];
+pub(super) const SUBSETS2: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1];
 /// Partition 0 of the three-subset table: anchors at texels 0, 3 and 15.
-const SUBSETS3: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2];
+pub(super) const SUBSETS3: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2];
 /// Partition 5 of the three-subset table: anchors at 0, 3 and 15, and a shape
 /// a decoder with the partition field wired to zero would not reproduce.
-const SUBSETS3_P5: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 2];
+pub(super) const SUBSETS3_P5: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 2];
 
 /// A tiny LSB-first bit writer: the last 128 bits written are the block.
-struct Bits {
-    value: u128,
-    at: u32,
+pub(super) struct Bits {
+    pub(super) value: u128,
+    pub(super) at: u32,
 }
 
 impl Bits {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { value: 0, at: 0 }
     }
 
@@ -52,7 +49,7 @@ impl Bits {
     /// sixteen four-bit selectors overrun the block by one bit, and the
     /// decoder's reader reads past bit 127 as zero, so the fixtures agree with
     /// it (the last selector is chosen to lose only a zero bit).
-    fn append(&mut self, value: u32, width: u32) {
+    pub(super) fn append(&mut self, value: u32, width: u32) {
         for bit in 0..width {
             let at = self.at + bit;
             if at < 128 && (value >> bit) & 1 == 1 {
@@ -71,7 +68,7 @@ impl Bits {
 
 /// An index plane: its width in bits, its weight table out of 64, and which
 /// texels are a subset's anchor and so store one bit fewer.
-struct Table {
+pub(super) struct Table {
     width: u32,
     weights: &'static [u32],
     short: [bool; 16],
@@ -79,7 +76,7 @@ struct Table {
 
 impl Table {
     /// A plane whose anchor texels are one bit short.
-    fn anchored(width: u32, weights: &'static [u32], anchors: &[usize]) -> Self {
+    pub(super) fn anchored(width: u32, weights: &'static [u32], anchors: &[usize]) -> Self {
         let mut table = Self::long(width, weights);
         for anchor in anchors {
             table.short[*anchor] = true;
@@ -89,7 +86,7 @@ impl Table {
 
     /// A plane with no short index: the single subset modes' plane, whose only
     /// anchor is texel 0 and which mode 6 keeps at full width.
-    fn long(width: u32, weights: &'static [u32]) -> Self {
+    pub(super) fn long(width: u32, weights: &'static [u32]) -> Self {
         Self {
             width,
             weights,
@@ -97,23 +94,23 @@ impl Table {
         }
     }
 
-    fn bits(&self, texel: usize) -> u32 {
+    pub(super) fn bits(&self, texel: usize) -> u32 {
         self.width - u32::from(self.short[texel])
     }
 
     /// The id as the block can hold it: an anchor stores one bit fewer than its
     /// plane's width, so its index is truncated to the bits it keeps.
-    fn stored(&self, id: u32, texel: usize) -> u32 {
+    pub(super) fn stored(&self, id: u32, texel: usize) -> u32 {
         id & ((1 << self.bits(texel)) - 1)
     }
 
-    fn weight(&self, id: u32) -> u32 {
+    pub(super) fn weight(&self, id: u32) -> u32 {
         self.weights.get(id as usize).copied().unwrap_or(64)
     }
 }
 
 /// One index plane's bits, in texel order, written as a string of `0`/`1`.
-fn plane(table: &Table, ids: &[u32; 16]) -> String {
+pub(super) fn plane(table: &Table, ids: &[u32; 16]) -> String {
     let mut bits = Bits::new();
     for (texel, &id) in ids.iter().enumerate() {
         bits.append(table.stored(id, texel), table.bits(texel));
@@ -131,16 +128,16 @@ fn plane(table: &Table, ids: &[u32; 16]) -> String {
 
 /// One block under construction: the mode's control fields and endpoint
 /// columns, then the index planes in the mode's own order.
-struct Suite {
-    mode: u8,
-    subsets: [u8; 16],
-    bits: Bits,
+pub(super) struct Suite {
+    pub(super) mode: u8,
+    pub(super) subsets: [u8; 16],
+    pub(super) bits: Bits,
 }
 
 impl Suite {
     /// The mode's leading zero bits and the one bit that ends them, which is
     /// the number of leading zeros of the block's first byte.
-    fn new(mode: u8, subsets: &[u8; 16]) -> Self {
+    pub(super) fn new(mode: u8, subsets: &[u8; 16]) -> Self {
         let mut bits = Bits::new();
         bits.append(1u32 << mode, u32::from(mode) + 1);
         Self {
@@ -153,7 +150,7 @@ impl Suite {
     /// The endpoint columns in the specification's order: every endpoint's
     /// red, then every endpoint's green, and so on; then the P-bits, shared
     /// pairs first (mode 1) and then one per endpoint (modes 0, 3, 6 and 7).
-    fn endpoints(
+    pub(super) fn endpoints(
         &mut self,
         endpoints: &[[u32; 4]],
         channel_bits: [u32; 4],
@@ -173,7 +170,7 @@ impl Suite {
     }
 
     /// Writes the `planes` in order and returns the 16 bytes they make.
-    fn finish(&mut self, planes: &[&str]) -> [u8; 16] {
+    pub(super) fn finish(&mut self, planes: &[&str]) -> [u8; 16] {
         for plane in planes {
             for byte in plane.bytes() {
                 self.bits.append(u32::from(byte - b'0'), 1);
@@ -185,12 +182,12 @@ impl Suite {
 
 /// One fixture: the block, the subset each texel belongs to, and the texels
 /// the specification's arithmetic gives.
-struct Case {
-    what: &'static str,
-    mode: u8,
-    bytes: [u8; 16],
-    subsets: [u8; 16],
-    texels: [[f32; 4]; 16],
+pub(super) struct Case {
+    pub(super) what: &'static str,
+    pub(super) mode: u8,
+    pub(super) bytes: [u8; 16],
+    pub(super) subsets: [u8; 16],
+    pub(super) texels: [[f32; 4]; 16],
 }
 
 /// `(64 - weight) * near + weight * far` over 64, rounded as the specification
@@ -203,7 +200,7 @@ fn blend(near: u8, far: u8, weight: u32) -> u8 {
 /// order) and returns the fixture, with `colour_plane`'s indices interpolating
 /// the colour channels and `alpha_plane`'s the alpha one. Passing the same
 /// plane twice is a mode whose single plane carries both.
-fn case(
+pub(super) fn case(
     what: &'static str,
     suite: &mut Suite,
     rotation: u8,
@@ -245,322 +242,6 @@ fn case(
         subsets: suite.subsets,
         texels,
     }
-}
-
-// The endpoint sets. A mode with no alpha column reads 255 for both of its
-// alpha endpoints, so alpha is opaque however the index moves; each subset
-// puts its far endpoint on a different channel where a wrong subset would
-// otherwise be invisible.
-
-/// Mode 0: 4-bit colour with a P-bit on every endpoint, so stored 15 + P 1 is
-/// 31 and reads 255, while stored 0 + P 1 is 1 and reads 8 — the near endpoint
-/// is 8, not 0. Subset 0 is black to white, subset 1 black to green, subset 2
-/// black to blue.
-const EPS_0: [([u8; 4], [u8; 4]); 3] = [
-    ([8, 8, 8, 255], [255, 255, 255, 255]),
-    ([8, 8, 8, 255], [8, 255, 8, 255]),
-    ([8, 8, 8, 255], [8, 8, 255, 255]),
-];
-/// Mode 1: 6-bit colour and one shared P-bit per subset, so subset 0's 63
-/// expands to 253 and subset 1's 63 + P 1 to 255; both nears are 0 and 2.
-const EPS_1: [([u8; 4], [u8; 4]); 2] = [
-    ([0, 0, 0, 255], [253, 253, 253, 255]),
-    ([2, 2, 2, 255], [255, 255, 255, 255]),
-];
-/// Mode 2: 5-bit colour and no P-bits, so 0 and 31 expand to 0 and 255 exactly.
-const EPS_2: [([u8; 4], [u8; 4]); 3] = [
-    ([0, 0, 0, 255], [255, 255, 255, 255]),
-    ([0, 0, 0, 255], [0, 255, 0, 255]),
-    ([0, 0, 0, 255], [0, 0, 255, 255]),
-];
-/// Mode 3: 7-bit colour with a P-bit per endpoint, so the far endpoint is 255
-/// and the channel the P-bit grows from nothing is 1, not 0. Subset 1 is blue.
-const EPS_3: [([u8; 4], [u8; 4]); 2] = [
-    ([0, 0, 0, 255], [255, 255, 255, 255]),
-    ([0, 0, 0, 255], [1, 1, 255, 255]),
-];
-/// Mode 4: 5-bit colour and 6-bit alpha, both ending on 255.
-const EPS_4: [([u8; 4], [u8; 4]); 1] = [([0, 0, 0, 0], [255, 255, 255, 255])];
-/// Modes 5 and 6: black to white in all four channels.
-const EPS_BLACK_WHITE: [([u8; 4], [u8; 4]); 1] = [([0, 0, 0, 0], [255, 255, 255, 255])];
-/// Mode 5 rotated: the 8-bit alpha column is 200, and the scalar plane has to
-/// arrive in red instead of alpha.
-const EPS_ROTATED: [([u8; 4], [u8; 4]); 1] = [([0, 0, 0, 0], [255, 255, 255, 200])];
-/// Mode 7: subset 1 puts its far endpoint in alpha, so only alpha is 255; its
-/// colour channels are stored 0 with a P-bit set, which reads 4.
-const EPS_7: [([u8; 4], [u8; 4]); 2] = [
-    ([0, 0, 0, 0], [255, 255, 255, 255]),
-    ([0, 0, 0, 0], [4, 4, 4, 255]),
-];
-
-// The index planes. Each subset's anchor is stored one bit short, so an anchor
-// texel can only hold an id that fits in the short width; the ids move
-// afterwards so a decoder that spent the anchor's missing bit desynchronises.
-
-const IDS_0: [u32; 16] = [0, 3, 0, 1, 3, 5, 6, 6, 0, 7, 5, 2, 2, 3, 4, 3];
-const IDS_1: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 4];
-const IDS_2: [u32; 16] = [0, 1, 2, 2, 1, 2, 3, 0, 2, 3, 3, 1, 3, 1, 2, 1];
-const IDS_3: [u32; 16] = [0, 1, 2, 3, 2, 1, 0, 3, 1, 2, 3, 0, 3, 2, 1, 1];
-const IDS_7: [u32; 16] = [0, 1, 2, 3, 1, 2, 3, 0, 2, 3, 1, 2, 3, 1, 2, 3];
-/// Mode 6 keeps every selector at four bits, so no texel is short.
-const IDS_6: [u32; 16] = [0, 8, 15, 4, 9, 13, 2, 11, 6, 14, 1, 5, 10, 3, 12, 2];
-const COLOUR_4: [u32; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
-/// Texel 0's alpha index fits the anchor's two bits; the rest use all three.
-const ALPHA_4: [u32; 16] = [3, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
-const COLOUR_5: [u32; 16] = [0, 1, 2, 3, 1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2];
-const ALPHA_5: [u32; 16] = [1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
-/// Mode 5 rotated: every colour index is full weight and every alpha index
-/// zero, so a decoder that interpolates but never swaps red with alpha puts
-/// the 255 in alpha and the 200's zero weight in red.
-const COLOUR_ROTATED: [u32; 16] = [1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
-const ALPHA_ROTATED: [u32; 16] = [0; 16];
-/// Mode 4 with the index-selection bit set: colour indices live in the 3-bit
-/// secondary plane and alpha's in the 2-bit primary one.
-const COLOUR_SELECTED: [u32; 16] = [3, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
-const ALPHA_SELECTED: [u32; 16] = [0; 16];
-
-fn mode0() -> Case {
-    let mut suite = Suite::new(0, &SUBSETS3);
-    suite.bits.append(0, 4); // partition 0
-    suite.endpoints(
-        &[
-            [0, 0, 0, 0],
-            [15, 15, 15, 0],
-            [0, 0, 0, 0],
-            [0, 15, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 15, 0],
-        ],
-        [4, 4, 4, 0],
-        &[],
-        &[1, 1, 1, 1, 1, 1],
-    );
-    let table = Table::anchored(3, &W3, &[0, 3, 15]);
-    case(
-        "mode 0: 3-bit plane, anchors at 0, 3 and 15; red, green and blue subsets",
-        &mut suite,
-        0,
-        &[(&table, &IDS_0)],
-        0,
-        0,
-        &EPS_0,
-    )
-}
-
-fn mode1() -> Case {
-    let mut suite = Suite::new(1, &SUBSETS2);
-    suite.bits.append(0, 6); // partition 0
-    suite.endpoints(
-        &[
-            [0, 0, 0, 0],
-            [0x3F, 0x3F, 0x3F, 0],
-            [0, 0, 0, 0],
-            [0x3F, 0x3F, 0x3F, 0],
-        ],
-        [6, 6, 6, 0],
-        &[0, 1],
-        &[],
-    );
-    let table = Table::anchored(3, &W3, &[0, 15]);
-    case(
-        "mode 1: one shared P-bit per subset, so subset 0 tops out at 252 and subset 1 at 255",
-        &mut suite,
-        0,
-        &[(&table, &IDS_1)],
-        0,
-        0,
-        &EPS_1,
-    )
-}
-
-fn mode2() -> Case {
-    let mut suite = Suite::new(2, &SUBSETS3_P5);
-    suite.bits.append(5, 6); // partition 5
-    suite.endpoints(
-        &[
-            [0, 0, 0, 0],
-            [31, 31, 31, 0],
-            [0, 0, 0, 0],
-            [0, 31, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 31, 0],
-        ],
-        [5, 5, 5, 0],
-        &[],
-        &[],
-    );
-    let table = Table::anchored(2, &W2, &[0, 3, 15]);
-    case(
-        "mode 2: partition 5 of the three-subset table, 5-bit colour and no P-bits",
-        &mut suite,
-        0,
-        &[(&table, &IDS_2)],
-        0,
-        0,
-        &EPS_2,
-    )
-}
-
-fn mode3() -> Case {
-    let mut suite = Suite::new(3, &SUBSETS2);
-    suite.bits.append(0, 6); // partition 0
-    suite.endpoints(
-        &[
-            [0, 0, 0, 0],
-            [0x7F, 0x7F, 0x7F, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0x7F, 0],
-        ],
-        [7, 7, 7, 0],
-        &[],
-        &[0, 1, 0, 1],
-    );
-    let table = Table::anchored(2, &W2, &[0, 15]);
-    case(
-        "mode 3: 7-bit colour with a P-bit per endpoint, anchors at 0 and 15",
-        &mut suite,
-        0,
-        &[(&table, &IDS_3)],
-        0,
-        0,
-        &EPS_3,
-    )
-}
-
-fn mode4() -> Case {
-    let mut suite = Suite::new(4, &ONE_SUBSET);
-    suite.bits.append(0, 2); // rotation 0
-    suite.bits.append(0, 1); // index selection 0: colour in the primary plane
-    suite.endpoints(&[[0, 0, 0, 0], [31, 31, 31, 0x3F]], [5, 5, 5, 6], &[], &[]);
-    let primary = Table::anchored(2, &W2, &[0]);
-    let secondary = Table::anchored(3, &W3, &[0]);
-    case(
-        "mode 4: the 3-bit secondary plane is stored first and carries alpha, not colour",
-        &mut suite,
-        0,
-        &[(&secondary, &ALPHA_4), (&primary, &COLOUR_4)],
-        1,
-        0,
-        &EPS_4,
-    )
-}
-
-fn mode4_selected() -> Case {
-    let mut suite = Suite::new(4, &ONE_SUBSET);
-    suite.bits.append(0, 2); // rotation 0
-    suite.bits.append(1, 1); // index selection 1: colour in the secondary plane
-    suite.endpoints(&[[0, 0, 0, 0], [31, 31, 31, 0x3F]], [5, 5, 5, 6], &[], &[]);
-    let primary = Table::anchored(2, &W2, &[0]);
-    let secondary = Table::anchored(3, &W3, &[0]);
-    case(
-        "mode 4 index selection 1: colour from the 3-bit plane, alpha from the 2-bit one",
-        &mut suite,
-        0,
-        &[(&secondary, &COLOUR_SELECTED), (&primary, &ALPHA_SELECTED)],
-        0,
-        1,
-        &EPS_4,
-    )
-}
-
-fn mode5() -> Case {
-    let mut suite = Suite::new(5, &ONE_SUBSET);
-    suite.bits.append(0, 2); // rotation 0
-    suite.endpoints(
-        &[[0, 0, 0, 0], [0x7F, 0x7F, 0x7F, 0xFF]],
-        [7, 7, 7, 8],
-        &[],
-        &[],
-    );
-    let colour = Table::anchored(2, &W2, &[0]);
-    let alpha = Table::anchored(2, &W2, &[0]);
-    case(
-        "mode 5: the primary plane is stored before the secondary one, and alpha keeps 8 bits",
-        &mut suite,
-        0,
-        &[(&colour, &COLOUR_5), (&alpha, &ALPHA_5)],
-        0,
-        1,
-        &EPS_BLACK_WHITE,
-    )
-}
-
-fn mode5_rotated() -> Case {
-    let mut suite = Suite::new(5, &ONE_SUBSET);
-    suite.bits.append(1, 2); // rotation 1: the scalar plane belongs in red
-    suite.endpoints(
-        &[[0, 0, 0, 0], [0x7F, 0x7F, 0x7F, 200]],
-        [7, 7, 7, 8],
-        &[],
-        &[],
-    );
-    let colour = Table::anchored(2, &W2, &[0]);
-    let alpha = Table::anchored(2, &W2, &[0]);
-    case(
-        "mode 5 rotation 1: the alpha index plane's value has to arrive in red",
-        &mut suite,
-        1,
-        &[(&colour, &COLOUR_ROTATED), (&alpha, &ALPHA_ROTATED)],
-        0,
-        1,
-        &EPS_ROTATED,
-    )
-}
-
-fn mode6() -> Case {
-    let mut suite = Suite::new(6, &ONE_SUBSET);
-    suite.endpoints(
-        &[[0, 0, 0, 0], [0x7F, 0x7F, 0x7F, 0x7F]],
-        [7, 7, 7, 7],
-        &[],
-        &[0, 1],
-    );
-    let table = Table::long(4, &W6);
-    case(
-        "mode 6: sixteen full-width four-bit selectors, each expanded to a six-bit weight",
-        &mut suite,
-        0,
-        &[(&table, &IDS_6)],
-        0,
-        0,
-        &EPS_BLACK_WHITE,
-    )
-}
-
-fn mode7() -> Case {
-    let mut suite = Suite::new(7, &SUBSETS2);
-    suite.bits.append(0, 6); // partition 0
-    suite.endpoints(
-        &[[0, 0, 0, 0], [31, 31, 31, 31], [0, 0, 0, 0], [0, 0, 0, 31]],
-        [5, 5, 5, 5],
-        &[],
-        &[0, 1, 0, 1],
-    );
-    let table = Table::anchored(2, &W2, &[0, 15]);
-    case(
-        "mode 7: two subsets with an alpha column; subset 1's far endpoint is alpha only",
-        &mut suite,
-        0,
-        &[(&table, &IDS_7)],
-        0,
-        0,
-        &EPS_7,
-    )
-}
-
-fn cases() -> Vec<Case> {
-    vec![
-        mode0(),
-        mode1(),
-        mode2(),
-        mode3(),
-        mode4(),
-        mode4_selected(),
-        mode5(),
-        mode5_rotated(),
-        mode6(),
-        mode7(),
-    ]
 }
 
 #[test]

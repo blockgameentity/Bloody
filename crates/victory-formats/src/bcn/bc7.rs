@@ -30,6 +30,10 @@ mod tables;
 #[path = "tests_bc7.rs"]
 mod tests_bc7;
 
+#[cfg(test)]
+#[path = "tests_bc7_cases.rs"]
+mod tests_bc7_cases;
+
 use super::{Texels, unorm};
 
 /// A cursor over one block's 128 bits, least significant bit first, which is
