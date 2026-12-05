@@ -13,12 +13,23 @@ use std::sync::OnceLock;
 use rkyv::{Archive, Deserialize, Serialize};
 
 /// Probe env vars that alter emitted SPIR-V; cache is bypassed when any is set.
+///
+/// `VICTORY_PTR_CHECK` is one of them because it changes every guarded module
+/// and the entry is keyed by the shader's hash alone -- the hash of the
+/// *container*, not of the emitter's output. Without this, a checked run either
+/// loaded an unchecked module (the guard silently absent, and the run's
+/// `pointer_refused` a zero that means nothing) or, worse, saved a guarded
+/// module under a hash a plain run then loaded: that run publishes no table
+/// address, so slot 62 holds whatever the title put there and the guard
+/// dereferences it -- a title word used as a pointer, which is the shape of the
+/// `0x1813f?_00xxxxxx` faults this switch exists to explain.
 const PROBE_VARS: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_VERTEX_TEST",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
+    "VICTORY_PTR_CHECK",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
