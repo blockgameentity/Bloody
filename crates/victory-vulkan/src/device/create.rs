@@ -370,6 +370,10 @@ fn open(
         vk::KHR_BUFFER_DEVICE_ADDRESS_NAME,
         vk::EXT_BUFFER_DEVICE_ADDRESS_NAME,
         vk::EXT_DESCRIPTOR_BUFFER_NAME,
+        // P1's fast path: `VK_EXT_descriptor_heap`. Wanted only when the
+        // adapter lists it; `Device::extensions.descriptor_heap` records
+        // whether it came back, and `VICTORY_CAPS_MASK` can hide it.
+        vk::EXT_DESCRIPTOR_HEAP_NAME,
         vk::EXT_MULTI_DRAW_NAME,
         vk::EXT_CONDITIONAL_RENDERING_NAME,
         ROBUSTNESS_2_NAME,
@@ -548,6 +552,7 @@ fn open(
         // `SHADER_DEVICE_ADDRESS` is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`.
         buffer_device_address: want_bda || want_ext_bda,
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
+        descriptor_heap: enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME),
         multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
         conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),
         robustness2: want_robust,

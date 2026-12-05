@@ -279,13 +279,17 @@ impl CapsMask {
 
     /// Hides what this mask names, and what depends on it, on `caps`.
     ///
-    /// Features with no field on [`Extensions`] yet (`descriptor_heap`,
-    /// `rebar`, `map_memory_placed`, `sparse_residency_image2d`,
+    /// Features with no field on [`Extensions`] yet (`rebar`,
+    /// `map_memory_placed`, `sparse_residency_image2d`,
     /// `memory_decompression`, `barycentrics`, `mesh_shader`,
     /// `pipeline_binary`) change nothing here: no phase offers them today, and
     /// the mask still names them, so a phase that grows one asks
-    /// [`hides`](Self::hides) rather than assuming.
+    /// [`hides`](Self::hides) rather than assuming. `descriptor_heap` has a
+    /// field now (P1) and is hidden below.
     pub(super) fn hide_caps(self, mut caps: Caps) -> Caps {
+        if self.hides(Feature::DescriptorHeap) {
+            caps.descriptor_heap = false;
+        }
         if self.hides(Feature::HostImageCopy) {
             caps.host_image_copy = false;
         }

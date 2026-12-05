@@ -7,6 +7,7 @@ use super::*;
 /// A device that offers every fast path §2.1 names.
 fn everything() -> Caps {
     Caps {
+        descriptor_heap: true,
         host_image_copy: true,
         graphics_pipeline_library: true,
         gpl_fast_linking: true,
@@ -35,6 +36,7 @@ fn everything() -> Caps {
 #[test]
 fn the_pascal_preset_hides_the_whole_table() {
     let caps = apply("pascal", everything()).expect("pascal is a valid mask");
+    assert!(!caps.descriptor_heap, "P1's fast path is in the preset");
     assert!(!caps.host_image_copy);
     assert!(!caps.graphics_pipeline_library);
     assert!(!caps.gpl_fast_linking);
@@ -51,6 +53,10 @@ fn the_pascal_preset_hides_the_whole_table() {
     assert_eq!(mask.count(), 14);
     assert!(!mask.hides(Feature::RayQuery));
     assert_eq!(mask.names()[0], "descriptor_heap");
+    // And the mask on its own hides it without touching the fallback.
+    let named = apply("descriptor_heap", everything()).expect("a known name");
+    assert!(!named.descriptor_heap);
+    assert!(named.host_image_copy, "one feature hidden, the rest untouched");
     // The banner states the preset by its name rather than by 14 tokens, and a
     // preset plus one more is spelled out.
     assert_eq!(mask.describe(), "pascal");

@@ -16,6 +16,11 @@ pub struct Extensions {
     pub buffer_device_address: bool,
     /// `VK_EXT_descriptor_buffer`: a descriptor heap can live in a buffer.
     pub descriptor_buffer: bool,
+    /// `VK_EXT_descriptor_heap` (P1's fast path): a resource heap that *is*
+    /// memory, so a title heap index is our heap index with no set, no ring
+    /// and no stamping. Hidden by `VICTORY_CAPS_MASK=descriptor_heap` so the
+    /// descriptor-buffer fallback is measurable on this card.
+    pub descriptor_heap: bool,
     /// `VK_EXT_multi_draw`: several draws behind one call, which is what a
     /// console command signature that concatenates draw arguments becomes.
     pub multi_draw: bool,
@@ -188,6 +193,7 @@ impl Extensions {
         tracing::info!(
             buffer_device_address = self.buffer_device_address,
             descriptor_buffer = self.descriptor_buffer,
+            descriptor_heap = self.descriptor_heap,
             multi_draw = self.multi_draw,
             conditional_rendering = self.conditional_rendering,
             robustness2 = self.robustness2,
