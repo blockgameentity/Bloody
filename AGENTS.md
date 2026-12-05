@@ -523,10 +523,19 @@ revision `05898cf` and `03030e1`.)
      not (a lost wakeup or a timeout that never fires);
   2. nothing is left to complete a DirectStorage request whose result
      `execute_all` never returned.
-  **This is a CPU-side bug, not a GPU-side one**: the Xid 109 follows the
-  title's thread parking, not the other way round. Next run (after the reboot)
-  is `VICTORY_DSTORAGE_SERIAL=1` -- inline reads, no pool -- which separates
-  the two in one soak.
+  **`serial1` (02:35, `VICTORY_DSTORAGE_SERIAL=1 VICTORY_WAIT_TRACE=1`,
+  7,684 presented -- the most frames of any run this session) rules the pool
+  out and names the wait**: a DirectStorage read pool is not needed for the
+  hang, and the blocked wait line says which object it is --
+  `guest-15 has waited 4294967295 ms on handle 0x14ac (event count=0 auto,
+  signalled 47x (last by guest-3), made in game_scarlett_master.exe+0x1ad10fe
+  ... ) in game_scarlett_master.exe+0x8a849f, called from +0x2215eca`. So the
+  title waits, with no timeout, on an **auto-reset event it created itself**
+  that has been signalled 47 times and is at zero now -- a normal
+  producer/consumer handshake whose producer (`guest-3`) had already signalled
+  47 times before. That is not obviously our bug: the question is whether the
+  48th signal was ever made, which is a title-side ordering question. The
+  frames also went **up**, not down, with reads inline.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
