@@ -401,6 +401,16 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   saved-profile game load draws 3840x2160 with 2,185 colours, 6,915,806
   non-bg px (83.38%), 6,243 presented in 20.6 s, 0 VUIDs, 0 Xid. README's
   Status picture is now `docs/status/game-load.png`.
+- **The 60 s game-load hang was the root-parameter ring** (`3fdcc78`,
+  2026-12-05). `write_slice` wrapped at 4,096 slices with no throttle, so a
+  scene load rewrote slices that draws the GPU had not executed still read:
+  the 60 s run recorded a submission with 31,807 slices and 39,547 rewritten
+  in flight, then Xid 109 CTX SWITCH TIMEOUT at 41.6 s. The ring is now
+  65,536 slices (32 MiB) and `write_slice` waits on the submission timeline
+  for the value that last named a slice (first lap free, 2 s bound). Same
+  run after the fix: 106,166 slices, 32,405 max per submission, **0
+  overwritten in flight**, no Xid 109. It now ends at 37.9 s on a different
+  fault: Xid 31 MMU at `0x1813f8_009262ff`, the known bindless-heap shape.
 - **P5(a) lazy textures: on by default** (`b0b025b`, 2026-12-05). The first
   integration-branch runs faulted the card (Xid 109 + 31); that was the slot
   mask above, not the lazy path. With it fixed, three 20 s saved-profile
