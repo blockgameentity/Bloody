@@ -1483,6 +1483,17 @@ extern "win64" fn present(
         } else {
             None
         };
+        // Which one the gate refused *first*, when it refused any: the counts
+        // say a frame drew fewer than the title asked, not whether it was the
+        // first draw of the first pass or the last of the last. A bring-up that
+        // gets one of those wrong reads identically in the counts.
+        let first_refused = match victory_vulkan::command::issued::first_refused() {
+            Some((dispatch, at_draws, at_dispatches)) => Some(format!(
+                "the first refusal was a {} after {at_draws} draw(s) and {at_dispatches} dispatch(es) reached the card",
+                if dispatch { "dispatch" } else { "draw" }
+            )),
+            None => None,
+        };
         tracing::info!(
             frame,
             draws,
@@ -1490,6 +1501,7 @@ extern "win64" fn present(
             dispatches,
             dispatched,
             blocked = blocked.as_deref().unwrap_or("nothing"),
+            first_refused = first_refused.as_deref().unwrap_or("nothing"),
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
         #[cfg(windows)]
