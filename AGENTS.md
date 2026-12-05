@@ -555,11 +555,16 @@ revision `05898cf` and `03030e1`.)
   `guest-15` waits on is part of the title's **job-thread start/finish
   handshake**, signalled 47 times by `guest-3` — a worker pool, and the 48th
   signal is the one a worker or the pool owner never makes.
-  The next step is a **wait-channel trace, not more RE**: `VICTORY_WAIT_TRACE=1`
-  already names the waiter; what is missing is the name of *each* of the 47
-  signals (thread and return address), so the one that is absent stands out.
-  Add that beside the existing line rather than reading more disassembly: the
-  function's shape says a handshake, the log says which edge of it stalled.
+  The next step is a **wait-channel trace, not more RE** — and it already
+  exists: `w32_synch/diag.rs`'s `watched` logs every signal on a handle with
+  the thread and the title frame that sent it, for each handle named in
+  `VICTORY_WATCH_HANDLE=<hex>,...`. So the run is
+  `VICTORY_WAIT_TRACE=1 VICTORY_WATCH_HANDLE=all` (three signals per handle,
+  against a roughly uniform signal rate) and then a second run with the one
+  handle's hex from the waiter line, which logs **all** of its signals
+  uncapped. The 47 that arrive and the 48th that does not are then named by
+  thread and by return address, which is the whole difference between "a
+  worker or the pool owner stopped signalling" and "our `SetEvent` lost one".
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
