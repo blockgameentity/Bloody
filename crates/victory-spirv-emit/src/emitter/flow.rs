@@ -99,6 +99,56 @@ impl<'a> Emitter<'a> {
         Ok(b.constant_bool(taken))
     }
 
+    /// Whether the edge `from -> target` is a loop back edge: `target` is a
+    /// loop header that dominates `from` (its continue target, or a nested
+    /// block that jumps back to it).
+    fn is_back_edge(&self, from: usize, target: usize) -> bool {
+        self.loops
+            .get(&target)
+            .is_some_and(|continue_at| *continue_at == from || self.dominates(target, from))
+    }
+
+    /// Whether `block` is a loop's continue block, with the loop's merge and
+    /// header labels when the loop is bounded. The counter itself is bumped
+    /// in `block_body` (before the terminator's `OpLoopMerge`); this only
+    /// names the pieces the exit branch needs.
+    pub(crate) fn bounded_loop_of(&self, block: usize) -> Option<(Id, Id, Id)> {
+        // `loops` maps a header to its continue target (the back edge's
+        // source). This block is a continue target when some header names it.
+        let header = self.loops.iter().find_map(|(h, cont)| (*cont == block).then_some(*h))?;
+        let counter = self.loop_steps.get(&header).copied()?;
+        Some((counter.steps, counter.merge, self.labels[header]))
+    }
+
+    /// Zero a loop's trip counter on the edge that enters it from outside.
+    ///
+    /// The preheader edge is the only place this can go: the counting block
+    /// is reached only through the back edge, so zeroing on the way in resets
+    /// the budget exactly once per entry into the loop and never inside it.
+    fn zero_loop_counter(&mut self, b: &mut Builder, from: usize, target: usize) {
+        if self.is_back_edge(from, target) {
+            return;
+        }
+        if let Some(counter) = self.loop_steps.get(&target).copied() {
+            let zero = b.constant_i32(0);
+            b.store(counter.steps, zero);
+        }
+    }
+
+    /// Whether `header` dominates `from` (so the edge `from -> header` is a
+    /// back edge), from the loop table: a header's continue target is the
+    /// source of one back edge, and a nested block that branches to the
+    /// header is another only when the header dominates it.
+    fn dominates(&self, header: usize, from: usize) -> bool {
+        // `loops` names one continue target per header. A second back edge
+        // from a nested block is still a back edge, and a forward jump into
+        // a header from outside its loop must not be charged against the
+        // budget. The CFG's own order tells the two apart: a back edge goes
+        // to a block no later than its source in reverse postorder.
+        let at = |b| self.order.iter().position(|&i| i == b).unwrap_or(usize::MAX);
+        at(header) <= at(from)
+    }
+
     /// The exit of block `i`: a terminator in structured shape, or a write of
     /// the next block's number and a branch back to the dispatcher.
     pub(crate) fn exit(&mut self, b: &mut Builder, i: usize) -> Result<(), Error> {
@@ -113,7 +163,30 @@ impl<'a> Emitter<'a> {
                 not_taken,
             } => {
                 let condition = self.branch_condition(b, i, when)?;
+                // Compute the bounded loop's "leave now" condition *before*
+                // the `OpLoopMerge` (which must be the last instruction but
+                // one). `condition` picks the back edge (taken = go round
+                // again); over budget we leave at the merge regardless.
+                let bounded = match (self.loop_over, self.bounded_loop_of(i)) {
+                    (Some(over), Some((_, merge, _))) => {
+                        let not_condition = b.logical_not(self.types.bool_, condition);
+                        let leave = b.logical_or(self.types.bool_, over, not_condition);
+                        Some((leave, merge))
+                    }
+                    _ => None,
+                };
                 self.merge(b, i)?;
+                if let Some((leave, merge)) = bounded {
+                    // `taken` is the back edge: while the budget holds, follow
+                    // it; otherwise leave at the loop's merge. `not_taken` is
+                    // the loop's own exit, which also reaches the merge.
+                    let header = b.at(self.labels[taken]);
+                    let merge_b = b.at(merge);
+                    b.branch_conditional(leave, merge_b, header);
+                    return Ok(());
+                }
+                self.zero_loop_counter(b, i, taken);
+                self.zero_loop_counter(b, i, not_taken);
                 let taken = b.at(self.labels[taken]);
                 let not_taken = b.at(self.labels[not_taken]);
                 b.branch_conditional(condition, taken, not_taken);
@@ -125,8 +198,19 @@ impl<'a> Emitter<'a> {
         self.merge(b, i)?;
         match exit {
             Exit::Jump(target) => {
-                let block = b.at(self.labels[target]);
-                b.branch(block);
+                if self.is_back_edge(i, target)
+                    && let (Some(over), Some((_, merge, header))) = (self.loop_over, self.bounded_loop_of(i))
+                {
+                    // An unconditional back edge: over budget, leave at the
+                    // merge instead of branching to the header.
+                    let merge_b = b.at(merge);
+                    let header_b = b.at(header);
+                    b.branch_conditional(over, merge_b, header_b);
+                } else {
+                    self.zero_loop_counter(b, i, target);
+                    let block = b.at(self.labels[target]);
+                    b.branch(block);
+                }
                 Ok(())
             }
             Exit::Branch { .. } => unreachable!("branches are handled above"),

@@ -20,6 +20,20 @@ impl<'a> Emitter<'a> {
     /// the value. The IR's phis are per register dword, so two phis of one
     /// block store to two registers and never interfere.
     pub(crate) fn block_body(&mut self, b: &mut Builder, i: usize) {
+        self.loop_over = None;
+        // A bounded loop's continue block bumps its trip counter here, in the
+        // body, so the increment lands *before* the terminator's `OpLoopMerge`
+        // (which must be the second-to-last instruction of its block). The
+        // exit branch reads `loop_over` and leaves at the merge when it is set.
+        if let Some((steps, _, _)) = self.bounded_loop_of(i) {
+            let taken = b.load(self.types.i32_, steps);
+            let one = b.constant_i32(1);
+            let taken = b.iadd(self.types.i32_, taken, one);
+            b.store(steps, taken);
+            let bound = b.constant_i32(super::machine::machine_budget());
+            let over = b.ugt(self.types.bool_, taken, bound);
+            self.loop_over = Some(over);
+        }
         let block = self.ir.blocks[i].clone();
         // The phis: one store per edge from each predecessor.
         for phi in &block.phis {

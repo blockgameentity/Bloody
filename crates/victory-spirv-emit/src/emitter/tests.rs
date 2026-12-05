@@ -405,6 +405,42 @@ pub(super) fn count(module: &[u8], op: Op) -> usize {
     instructions.iter().filter(|i| i.op == op as u32).count()
 }
 
+/// A structured loop is the shape the dispatcher bound never saw: the lane
+/// turns inside a `Merge::Loop`, not through the state machine. It must carry
+/// its own trip counter, and the module must still be one `spirv-val` accepts.
+#[test]
+fn a_structured_loop_is_bounded() {
+    // The scalar counter loop the IR's own tests use, kept in structured shape.
+    let module = compute_module(
+        &[
+            0xBE80_0380, // 0x00: s_mov_b32 s0, 0
+            0x8000_8100, // 0x04: s_add_u32 s0, s0, 1 (the loop body)
+            0xBF07_8400, // 0x08: s_cmp_lg_u32 s0, 4
+            0xBF85_FFFD, // 0x0c: s_cbranch_scc1 -> 0x04 (the back edge)
+            0xBF81_0000, // 0x10: s_endpgm
+        ],
+        8,
+    );
+    // The structured shape is kept (this loop does not fall back to the
+    // state machine), and its back edge carries the trip counter: the counter
+    // is bumped and compared, and the branch leaves at the merge once the
+    // budget is spent instead of going round forever.
+    let merges = count(&module, Op::LoopMerge);
+    assert_eq!(merges, 1, "the loop is still one structured loop");
+    assert!(
+        count(&module, Op::UGreaterThan) >= 1,
+        "the trip counter is compared against the budget"
+    );
+    // `OpSelect` is not the bound; the counter is an `OpIAdd` + a store, and
+    // the over-budget arm is an `OpLogicalOr` of "over budget" and "the loop
+    // would exit anyway". Both must be present, or the loop is unbounded.
+    let text = crate::disasm::disassemble_spv(&module).unwrap_or_default();
+    assert!(
+        text.contains("OpLogicalOr"),
+        "the back edge tests the budget before going round again:\n{text}"
+    );
+}
+
 /// `v_movreld_b32` and `v_movrels_b32` index the register file by M0: one
 /// selection per register of the range, and a valid module.
 #[test]
@@ -560,3 +596,4 @@ fn a_wave64_program_declares_the_width_of_its_subgroup() {
          and every group operation covers half the wave"
     );
 }
+

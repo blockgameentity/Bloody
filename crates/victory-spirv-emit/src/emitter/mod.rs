@@ -168,6 +168,16 @@ pub(crate) struct Emitter<'a> {
     decls_at: Option<usize>,
     /// The merges every terminator needs, and the order to write blocks in.
     merges: Vec<structure::Merge>,
+    /// The trip counter of each structured loop, by its header: one per
+    /// lane, bumped on every back edge, which leaves the loop once it has
+    /// turned [`machine::machine_budget`] times. `None` for a header that
+    /// has no back edge, and for the state machine (whose dispatcher is
+    /// already bounded).
+    loop_steps: HashMap<usize, machine::LoopCounter>,
+    /// The `over_budget` boolean of the block being written, when it is a
+    /// bounded loop's continue block. `block_body` computes it (before the
+    /// terminator's `OpLoopMerge`); the exit branch reads it.
+    loop_over: Option<Id>,
     loops: HashMap<usize, usize>,
     order: Vec<usize>,
     /// Headers whose merge is a block of their own, by header.
@@ -268,6 +278,8 @@ impl<'a> Emitter<'a> {
             returned: false,
             decls_at: None,
             merges: Vec::new(),
+            loop_steps: HashMap::new(),
+            loop_over: None,
             loops: HashMap::new(),
             order: Vec::new(),
             trampolines: HashMap::new(),
@@ -428,6 +440,9 @@ impl<'a> Emitter<'a> {
             let label = b.reserve_label().label;
             self.trampoline_labels.insert(*header, label);
         }
+        // A structured loop gets a trip counter, the way the state machine's
+        // dispatcher already had one (see `declare_loop_counters`).
+        self.declare_loop_counters(b);
         // The entry block always comes first (it is the label `OpFunction`
         // wrote), so the order starts there and every other block follows
         // in reverse postorder.

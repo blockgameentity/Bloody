@@ -37,13 +37,18 @@ use victory_spirv::module::Id;
 use super::Emitter;
 
 /// The shape of the state machine.
-/// How many block dispatches one invocation may take before the state machine
-/// returns. 65,536, or `VICTORY_MACHINE_BUDGET` (`0`: no bound at all).
+/// How far one lane may run before it is made to leave: block dispatches in
+/// the state machine, back edges in a structured loop. `VICTORY_LOOP_LIMIT`
+/// (default 65,535) is the number both shapes share, so a lane is bounded by
+/// one knob whichever shape its program took; `VICTORY_MACHINE_BUDGET`
+/// overrides it, and `0` means no bound at all.
 ///
 /// A console shader's own control flow ends it, and this is far past any real
 /// one: a program whose lanes run for thousands of blocks still finishes. What
-/// it does catch is a machine that does not end -- a lane whose block stores no
-/// program counter dispatches the same block forever.
+/// it catches is a lane that does not end -- a block that stores no program
+/// counter, or a loop whose exit condition never comes true. Only the
+/// dispatcher used to be bounded, and a `Merge::Loop` back edge never reaches
+/// a dispatcher, which is why the bound never changed the ~38 s stop.
 pub(crate) fn machine_budget() -> i32 {
     static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -51,8 +56,17 @@ pub(crate) fn machine_budget() -> i32 {
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .filter(|n| *n >= 0)
-            .unwrap_or(65_536)
+            .unwrap_or_else(|| victory_shader::emit::loop_limit() as i32)
     })
+}
+
+/// The counter that bounds one structured loop, and where it leaves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoopCounter {
+    /// Per-lane count of back edges taken so far.
+    pub steps: Id,
+    /// The loop's merge: where a lane that ran out of budget goes.
+    pub merge: Id,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,6 +172,56 @@ impl<'a> Emitter<'a> {
             continue_at,
             after,
             plain,
+        }
+    }
+
+    /// One trip counter per structured loop, declared with the entry-block
+    /// variables.
+    ///
+    /// The machine bounds how many times a lane may be *dispatched*; a
+    /// structured loop bounds how many times a lane may go round. Only the
+    /// first existed, and it is why the bound never bit: the hang lives in a
+    /// `Merge::Loop` header, which no dispatcher ever sees. A shader whose
+    /// exit condition depends on a descriptor the host never stamped is an
+    /// endless back edge on the card -- `Xid 109 CTX SWITCH TIMEOUT`, the
+    /// ~38 s stop -- and no Vulkan feature bounds iteration (`robust.rs`: "a
+    /// hang is a hang whatever the memory model says"). The budget is the same
+    /// one the state machine uses, so one number bounds a lane in either
+    /// shape. Leaving on the bound is a wrong picture rather than a card to
+    /// reboot.
+    pub(crate) fn declare_loop_counters(&mut self, b: &mut Builder) {
+        if self.use_machine || machine_budget() == 0 {
+            return;
+        }
+        let headers: Vec<usize> = self.loops.keys().copied().collect();
+        for header in headers {
+            let counter = self.loop_counter(b, header);
+            self.loop_steps.insert(header, counter);
+        }
+    }
+
+    /// A structured loop's trip counter: the per-lane variable, zeroed on the
+    /// edge that enters the loop from outside.
+    ///
+    /// The back edge from the loop's continue block increments and tests this
+    /// counter *in place* (see `bound_loop_back_edge`), so the back edge stays
+    /// the loop's continue edge -- a separate counting block between the back
+    /// edge and the header is what `spirv-val` refuses ("the continue
+    /// construct ... is not structurally post dominated by the back-edge
+    /// block"). Declared with the other entry-block variables; not stored to
+    /// here, because this runs after the entry block's terminator.
+    pub(crate) fn loop_counter(&mut self, b: &mut Builder, header: usize) -> LoopCounter {
+        let steps = self.new_variable(b, self.types.i32_);
+        let merge = match self.merges[header] {
+            super::structure::Merge::Loop { merge, .. } => merge,
+            // A header without a legal merge never reaches here in the
+            // structured shape (it is a gap, and the driver falls back to
+            // the state machine); naming the header itself keeps this total.
+            _ => header,
+        };
+        LoopCounter {
+            steps,
+            merge: self.labels[merge],
         }
     }
 
