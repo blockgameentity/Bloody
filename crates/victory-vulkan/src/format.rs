@@ -437,6 +437,37 @@ pub mod numbers {
     pub fn d32_sfloat() -> i32 {
         bits(F::D32_SFLOAT)
     }
+    pub fn d32_sfloat_s8_uint() -> i32 {
+        bits(F::D32_SFLOAT_S8_UINT)
+    }
+    // The 16-bit families a console's G-buffer is written in: UNORM for the
+    // coverage-style channels, SNORM for a normal.
+    pub fn r16g16b16a16_unorm() -> i32 {
+        bits(F::R16G16B16A16_UNORM)
+    }
+    pub fn r16g16b16a16_snorm() -> i32 {
+        bits(F::R16G16B16A16_SNORM)
+    }
+    // The HDR intermediates: four floats, and the packed shared-exponent form
+    // the console packs a bloom chain into.
+    pub fn r32g32b32a32_sfloat() -> i32 {
+        bits(F::R32G32B32A32_SFLOAT)
+    }
+    pub fn b10g11r11_ufloat() -> i32 {
+        bits(F::B10G11R11_UFLOAT_PACK32)
+    }
+    // The single-channel float targets: an occlusion or coverage value.
+    pub fn r16_sfloat() -> i32 {
+        bits(F::R16_SFLOAT)
+    }
+    pub fn r32_sfloat() -> i32 {
+        bits(F::R32_SFLOAT)
+    }
+    // A block-compressed colour: this backend makes an image of it, but its
+    // texels are blocks and not texels, so a readback has to decode them first.
+    pub fn bc7_unorm() -> i32 {
+        bits(F::BC7_UNORM_BLOCK)
+    }
 }
 
 #[cfg(test)]

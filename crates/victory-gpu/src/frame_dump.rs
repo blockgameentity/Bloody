@@ -16,6 +16,10 @@
 //! — every row reads `not probed`.
 
 mod convert;
+// The image rules of a per-pass dump (PLAN §24 R3): what picture a target is
+// made into, decided from the console format. Pure, and not yet called by the
+// readback that would use it (`passes::dump_passes`).
+mod image;
 mod order;
 mod passes;
 mod plan;
