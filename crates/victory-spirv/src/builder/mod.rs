@@ -452,13 +452,15 @@ impl Builder {
     /// one is `VUID-StandaloneSpirv-OpUntypedVariableKHR-11347` unless it is
     /// decorated `SamplerHeapEXT`. The resource heap therefore passes the
     /// struct it indexes; the sampler heap has no data type.
+    /// `data` is the `OpUntypedVariableKHR` data-type operand. G4's accepted
+    /// shader (`victory-vulkan/src/gates/g4_shader.rs`) writes the heap as
+    /// `OpUntypedVariableKHR %ptr_uc UniformConstant` -- **no data type** --
+    /// and decorates it `BuiltIn ResourceHeapEXT`; that is the shape Vulkan
+    /// takes for a resource heap. `VUID-...-11347` applies to a variable with
+    /// `UniformConstant` and no heap decoration, which is the sampler heap.
     pub fn untyped_variable(&mut self, space: StorageClass, data: Option<Id>) -> Id {
         let ty = self.untyped_pointer(space);
         let v = self.module.id();
-        // Operands: data type (an id, or zero for the sampler heap, which
-        // Vulkan accepts only when decorated `SamplerHeapEXT` -- a decoration
-        // this builder does not emit yet, so a caller that passes `None` must
-        // add it).
         let data = data.map_or(0, |d| d.0);
         self.module
             .op(Op::UntypedVariableKHR, Some(ty), Some(v), &[data, space as u32]);

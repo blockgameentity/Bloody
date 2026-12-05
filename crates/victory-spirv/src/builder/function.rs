@@ -160,6 +160,27 @@ impl Builder {
             .op(Op::SelectionMerge, None, None, &[merge.label.0, control]);
     }
 
+    /// `OpUntypedAccessChainKHR`, in the operand order G4's accepted shader
+    /// uses (`victory-vulkan/src/gates/g4_shader.rs`):
+    ///
+    /// ```text
+    /// %ac = OpUntypedAccessChainKHR %result_ty %pointer_ty %base %indices...
+    /// ```
+    ///
+    /// `result_ty` is the type of the pointer the chain produces and
+    /// `pointer_ty` is the type of `base`; a heap index is the first of
+    /// `indices`.
+    pub fn untyped_access_chain(&mut self, result_ty: Id, pointer_ty: Id, base: Id, indices: &[Id]) -> Id {
+        let id = self.module.id();
+        self.module
+            .op_with(Op::UntypedAccessChainKHR, Some(result_ty), Some(id), |o| {
+                o.push(pointer_ty.0);
+                o.push(base.0);
+                o.extend_ids(indices);
+            });
+        id
+    }
+
     /// `OpPhi` for `ty` from `(value, block)` pairs.
     pub fn phi(&mut self, ty: Id, incoming: &[(Id, Block)]) -> Id {
         let id = self.module.id();
