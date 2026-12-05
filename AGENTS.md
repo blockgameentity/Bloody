@@ -453,15 +453,26 @@ revision `05898cf` and `03030e1`.)
   invalid (a pointer constant that cannot exist). It is now the validated form
   and `#[ignore]`d with the reason.
 - **The blocker reproduces without the guard and unchanged**: `pc4`
-  (`VICTORY_PTR_CHECK=1`) and `base1` (no switches) both end on
-  `Xid 109 CTX SWITCH TIMEOUT` at ~38-42 s, 6,512 and 6,723 frames, blank
-  final frame. The commands in flight are a run of `push_descriptor_buffer`
-  commands with `null host pipeline was bound: the bind is dropped` (158
-  GRAPHICS + 64 COMPUTE) immediately before, and the pipeline book says those
-  keys are `still being made on a worker (async compiling)`: the draw runs with
-  no pipeline bound at all. That is the shape to chase next -- a bind dropped
-  because the async compile had not finished, in a pass whose draws then read
-  whatever state the list had.
+  (`VICTORY_PTR_CHECK=1`), `base1` (no switches) and `async0`
+  (`VICTORY_ASYNC_PIPELINES=0`) all end on `Xid 109 CTX SWITCH TIMEOUT` at
+  30-42 s, 6,512 / 6,723 / 6,749 presented, blank final frame. **Not the
+  dropped bind**: `async0` waits for every compile on the binding thread and
+  still faults, so "a draw with no pipeline because the worker had not
+  finished" is ruled out as the cause (the null binds are a real gap, just not
+  this one).
+- **What the hung submission is**, from `base1`'s report and the queue's own
+  dump: the submission in flight carries **1,996 `push_descriptor_buffer`,
+  172 `bind_pipeline`, 91 pass opens, 28 dispatches and ~31,800 parameter
+  slices**, and the record thread logs `still waiting for a timeline value
+  wanted=13498 at=13497 waited_ms=2000` just before the driver gives up. The
+  ring is not overrun (`slice_overwrites_inflight: 0`, `slice_waits: 0`) and
+  there are 0 VUIDs, so this is one submission the GPU cannot finish inside
+  the driver's context-switch budget, not a lost barrier: a plain
+  `s_memtime`/loop-bound runaway (`Xid 109`) or a submission too large to
+  retire. Next: bound one submission's size (split a recording into several
+  submissions at the same ordering points) and, in parallel, take the
+  submission's own pass/dispatch list and bisect it with `--break`/
+  `VICTORY_SKIP_PIPELINES`.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
