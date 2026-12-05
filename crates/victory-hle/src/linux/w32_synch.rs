@@ -861,6 +861,66 @@ mod tests {
         }
     }
 
+    /// `SetEvent` wakes a thread already parked on the event.
+    ///
+    /// The lost-wakeup bug this guards against was in `SetEvent` itself: it
+    /// set the count, *dropped the lock*, and only then notified, so a thread
+    /// that observed "not ready", took the lock after the setter released and
+    /// then waited was parked forever on a notify that had already gone by --
+    /// ~10% of boots stuck in `futex(FUTEX_WAIT_PRIVATE)` on an event that was
+    /// in fact signalled. The order is the whole property, so the test parks a
+    /// real waiter with no timeout and signals it after the park is certain;
+    /// a regression fails here as a hang (the wait is bounded only by the
+    /// test's own join, which never runs) rather than as a slow line.
+    #[test]
+    fn set_event_wakes_a_thread_that_is_already_waiting() {
+        let event = make(Waitable::event(false, false));
+        assert_ne!(event, 0, "an event of ours");
+        let waiter = std::thread::spawn(move || {
+            let began = Instant::now();
+            let waited = WaitForSingleObject(event, INFINITE);
+            (waited, began.elapsed())
+        });
+        // The waiter takes the lock to test readiness; a `SetEvent` racing it
+        // is the bug, so the park is certain before the one signal.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(SetEvent(event), 1, "a handle we made");
+        let (waited, spent) = waiter.join().expect("the waiter returns");
+        assert_eq!(waited, WAIT_OBJECT_0, "the wait saw the signal");
+        assert!(
+            spent < Duration::from_secs(1),
+            "it was woken by the event, not by a timeout: {spent:?}"
+        );
+        // Auto-reset: the wait took the signal, so the next one waits again.
+        assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "an auto-reset event clears");
+        // And the race itself, which is what the field hit: a waiter and a
+        // setter with no ordering between them must never leave the waiter
+        // parked past the signal. Twenty events, each set while a thread is
+        // entering the wait; a lost wakeup shows up as the join never
+        // returning, so the bound is the loop's own count.
+        for _ in 0..20 {
+            let racing = make(Waitable::event(false, false));
+            let waiter = std::thread::spawn(move || {
+                let _ = WaitForSingleObject(racing, INFINITE);
+            });
+            assert_eq!(SetEvent(racing), 1);
+            waiter.join().expect("the racing waiter returns");
+        }
+    }
+
+    /// A manual-reset event stays signalled after every wait, which is the
+    /// other half of the same object.
+    #[test]
+    fn a_manual_event_stays_signalled_for_every_waiter() {
+        let event = make(Waitable::event(true, false));
+        assert_eq!(SetEvent(event), 1);
+        for _ in 0..3 {
+            assert_eq!(WaitForSingleObject(event, 1), WAIT_OBJECT_0, "still signalled");
+        }
+        let _ = ResetEvent(event);
+        assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "reset clears it");
+    }
+
     /// A deadline runs out on the clock it was measured on.
     #[test]
     fn a_deadline_runs_out_on_the_clock_it_was_measured_on() {
