@@ -73,6 +73,7 @@ mod tests;
 #[cfg(test)]
 mod tests_register;
 #[cfg(test)]
+pub(crate) mod tests_guard;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_alu;
