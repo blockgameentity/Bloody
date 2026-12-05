@@ -496,6 +496,11 @@ fn open(
     }
     let core = offered.core_features(want_robust);
     let mut vk14 = offered.vulkan_1_4_features();
+    // P1: the heap extension's feature bit, in a chain node of its own. Asked
+    // for exactly when the extension's name was enabled; `extensions.descriptor_heap`
+    // then says whether the device has it, and `VICTORY_CAPS_MASK` can hide it
+    // from every phase without the device changing.
+    let mut heap_features = offered.descriptor_heap_features();
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs)
@@ -538,6 +543,10 @@ fn open(
     chain = extras_chain.link(&extras_offered, chain);
     let mut ray_chain = ray_tracing::Chain::default();
     chain = ray_chain.link(&offered.ray_tracing, chain);
+    if enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME) {
+        heap_features.p_next = chain;
+        chain = std::ptr::from_mut(&mut heap_features).cast::<std::ffi::c_void>();
+    }
     create_info.p_next = chain;
 
     // SAFETY: `create_info` names one family that exists on this adapter, a

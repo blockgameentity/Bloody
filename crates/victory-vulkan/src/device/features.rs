@@ -234,6 +234,9 @@ pub(super) struct Offered {
     pub(super) maintenance4: bool,
     pub(super) maintenance5: bool,
     pub(super) maintenance6: bool,
+    /// `VK_EXT_descriptor_heap`'s `descriptorHeap` feature bit (P1). Queried in
+    /// its own chain below, because it is not one of the core 1.4 bits.
+    pub(super) descriptor_heap: bool,
     pub(super) index_type_uint8: bool,
     pub(super) vertex_attribute_instance_rate_divisor: bool,
     pub(super) vertex_attribute_instance_rate_zero_divisor: bool,
@@ -316,6 +319,25 @@ impl Offered {
             .shader_expect_assume(self.shader_expect_assume)
             .pipeline_robustness(self.pipeline_robustness)
     }
+
+    /// The `VK_EXT_descriptor_heap` feature struct (P1): enabling the
+    /// extension's *name* without its feature bit is not a usable device, and
+    /// `descriptorHeap` is what every `vkCmdBindResourceHeapEXT` rests on.
+    pub(super) fn descriptor_heap_features(&self) -> vk::PhysicalDeviceDescriptorHeapFeaturesEXT<'static> {
+        vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default()
+            .descriptor_heap(self.descriptor_heap)
+    }
+}
+
+/// `VK_EXT_descriptor_heap`'s `descriptorHeap` bit, queried in a chain of its
+/// own because it is not part of the core 1.4 struct.
+fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut heap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default();
+    query.p_next = std::ptr::from_mut(&mut heap).cast::<std::ffi::c_void>();
+    // SAFETY: `physical` came from `instance`, and `heap` outlives the call.
+    unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    heap.descriptor_heap == vk::TRUE
 }
 
 pub(super) fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
@@ -387,6 +409,10 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
         shader_float_controls2: api_1_4 && fourteen.shader_float_controls2 == vk::TRUE,
         shader_expect_assume: api_1_4 && fourteen.shader_expect_assume == vk::TRUE,
         pipeline_robustness: api_1_4 && fourteen.pipeline_robustness == vk::TRUE,
+        // The extension's own feature bit, asked in a chain of its own: the
+        // name alone (in `wanted`) is not a device that may call
+        // `vkCmdBindResourceHeapEXT`.
+        descriptor_heap: query_descriptor_heap(instance, physical),
         // A new `p_next` chain of its own (`ray_tracing.rs`): the three
         // ray-tracing structs are not in the 1.4 one above. What comes back is
         // offered, not granted: `VICTORY_CAPS_MASK` hides it afterwards.
