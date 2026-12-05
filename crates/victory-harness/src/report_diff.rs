@@ -148,6 +148,7 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         "diff          {changed} of {} numbers moved",
         moves.len()
     ));
+    out.push(first_pass_differing(&text, report));
     // If both runs wrote a `frame-dump.txt`, show a compact line diff via `similar`.
     let prev_dump = before.with_file_name("frame-dump.txt");
     if !report.frame_dump.is_empty()
@@ -172,6 +173,75 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         }
     }
     out
+}
+
+/// The first pass of the submitted frame that differs between two reports
+/// (PLAN §24 R3), and what differs about it.
+///
+/// A pass table is where a NaN, a wrong extent or a missing pass first shows,
+/// and "the pictures differ" does not say which pass made them: the row is
+/// compared on its name and both counts, since the ranges move with any float
+/// change and a whole row's text would differ on rounding. One side with no
+/// table is said so by name — a CPU-only run before, a probed run after, is
+/// not a pass that changed.
+pub fn first_pass_differing(before: &str, report: &Report) -> String {
+    const NONE: &str = "no pass table";
+    let rows = report.range_probe.as_ref().map(|p| p.rows());
+    let now = rows.map_or(&[][..], |r| r);
+    let then = crate::report_range_probe::rows_in_report(before);
+    let line = |row: &crate::report_range_probe::Row| {
+        let counts = row.stats.as_ref().map_or(NONE.to_owned(), |s| {
+            format!("nan {} inf {}", s.nan, s.inf)
+        });
+        format!(
+            "pass {} {} {}x{} {}, {counts}",
+            row.index,
+            row.name,
+            row.width,
+            row.height,
+            crate::report_range_probe::Row::format_of(row.dxgi),
+        )
+    };
+    match (then.is_empty(), now.is_empty()) {
+        (true, true) => format!("diff pass      none: neither report has a pass table"),
+        (true, false) => format!(
+            "diff pass      none before ({} passes now): nothing to compare",
+            now.len()
+        ),
+        (false, true) => format!(
+            "diff pass      none now ({} passes before): nothing to compare",
+            then.len()
+        ),
+        (false, false) => {
+            for (index, (a, b)) in then.iter().zip(now).enumerate() {
+                let (ta, tb) = (
+                    a.stats.as_ref().map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
+                    b.stats.as_ref().map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
+                );
+                if a.name != b.name || a.dxgi != b.dxgi || (a.width, a.height) != (b.width, b.height) || ta != tb {
+                    return format!(
+                        "diff pass      first differing: pass {} — {} -> {}",
+                        index, line(a), line(b)
+                    );
+                }
+            }
+            if then.len() != now.len() {
+                let (long, side): (&[crate::report_range_probe::Row], &str) =
+                    if then.len() > now.len() {
+                        (&then, "before")
+                    } else {
+                        (now, "now")
+                    };
+                let extra = long.get(then.len().min(now.len())).expect("one extra row");
+                return format!(
+                    "diff pass      first differing: pass {} only {side} ({})",
+                    then.len().min(now.len()),
+                    line(extra)
+                );
+            }
+            format!("diff pass      all {} passes match", now.len())
+        }
+    }
 }
 
 /// The string value of `"key":"value"` in a report.
@@ -223,6 +293,64 @@ mod tests {
         let lines = against(Path::new("/nonexistent/report.json"), &report);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("could not be read"), "{lines:?}");
+    }
+
+    /// A pass table on both sides: the first pass whose name, extent, format
+    /// or counts differ is named, and nothing before it is.
+    #[test]
+    fn the_first_pass_that_differs_is_named_with_both_rows() {
+        let text = r#"{"verdict":"ran","range_probe":{"passes":[
+            {"index":0,"name":"PS_Bloom","width":8,"height":8,"format":26,"probed":true,"nan":0,"inf":0},
+            {"index":1,"name":"CS_Bloom_Down","width":4,"height":4,"format":67,"probed":true,"nan":0,"inf":0}]}}"#;
+        let mut report = Report::empty_for_tests();
+        report.range_probe = Some(crate::report_range_probe::RangeProbe::parse(
+            "0|PS_Bloom|8|8|26|0|0\n1|CS_Bloom_Down|4|4|67|4211|7\n",
+        ));
+        let line = first_pass_differing(text, &report);
+        assert!(line.contains("first differing: pass 1"), "{line}");
+        assert!(line.contains("CS_Bloom_Down"), "{line}");
+        assert!(line.contains("nan 0 inf 0") && line.contains("nan 4211"), "{line}");
+
+        // The same two passes on both sides match; a shorter before-side is
+        // named as the pass only the later run has.
+        let matching = r#"{"range_probe":{"passes":[
+            {"index":0,"name":"PS_Bloom","width":8,"height":8,"format":26,"nan":0,"inf":0},
+            {"index":1,"name":"CS_Bloom_Down","width":4,"height":4,"format":67,"nan":4211,"inf":7}]}}"#;
+        assert!(
+            first_pass_differing(matching, &report).contains("all 2 passes match"),
+            "{}",
+            first_pass_differing(matching, &report)
+        );
+        let shorter = first_pass_differing(
+            r#"{"range_probe":{"passes":[{"index":0,"name":"PS_Bloom","width":8,"height":8,"format":26,"nan":0,"inf":0}]}}"#,
+            &report,
+        );
+        assert!(shorter.contains("first differing: pass 1 only now"), "{shorter}");
+        let empty_now = first_pass_differing(text, &Report::empty_for_tests());
+        assert!(empty_now.contains("none now (2 passes before)"), "{empty_now}");
+        let none = first_pass_differing(
+            r#"{"verdict":"ran","range_probe":null}"#,
+            &Report::empty_for_tests(),
+        );
+        assert!(none.contains("neither report has a pass table"), "{none}");
+    }
+
+    /// A CPU-only run has no pass table: `--diff` still prints its numbers and
+    /// says the passes were not recorded, rather than printing nothing at all.
+    #[test]
+    fn a_report_with_no_gpu_in_it_still_diffs() {
+        let dir = std::env::temp_dir().join(format!("victory-diff-nogpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cpu.json");
+        std::fs::write(&path, r#"{"verdict":"exited","frames_presented":0}"#).unwrap();
+        let lines = against(&path, &Report::empty_for_tests());
+        let joined = lines.join("\n");
+        // No `device_lost` in the fixture: `?` on the before side, a number on
+        // the after one, and the run's own counts still print.
+        assert!(joined.contains("device lost") && joined.contains("? -> 0"), "{joined}");
+        assert!(joined.contains("frames presented"), "{joined}");
+        assert!(joined.contains("neither report has a pass table"), "{joined}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
