@@ -477,6 +477,35 @@ impl CommandBuffer<'_> {
         }
     }
 
+    /// Binds the resource and sampler descriptor heaps
+    /// (`VK_EXT_descriptor_heap`), so a title heap index is a shader-visible
+    /// index with no descriptor set in between (P1).
+    ///
+    /// Dropped when the extension is not enabled: the entry points exist only
+    /// on a device that asked for them, and a call on one that did not is a
+    /// null dispatch rather than a validation message.
+    pub fn bind_heaps(
+        &self,
+        resources: &ash::vk::BindHeapInfoEXT<'_>,
+        samplers: &ash::vk::BindHeapInfoEXT<'_>,
+    ) {
+        let device = self.backend_device();
+        if !device.extensions.descriptor_heap {
+            tracing::warn!("descriptor heaps for a device without VK_EXT_descriptor_heap were dropped");
+            return;
+        }
+        let Ok(api) = crate::desc_heap::loader(device) else {
+            return;
+        };
+        // SAFETY: recording is open, the extension is enabled, and both
+        // `BindHeapInfoEXT` borrow for the call. The sampler heap is a
+        // separate call in this extension, so it follows.
+        unsafe {
+            api.cmd_bind_resource_heap(self.raw(), resources);
+            api.cmd_bind_sampler_heap(self.raw(), samplers);
+        }
+    }
+
     /// Binds descriptor sets starting at `first_set`.
     pub fn bind_descriptor_sets(
         &self,

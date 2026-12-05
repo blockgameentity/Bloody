@@ -104,6 +104,15 @@ pub enum Command {
         /// The words.
         constants: Vec<u32>,
     },
+    /// Binds the resource and sampler descriptor heaps
+    /// (`VK_EXT_descriptor_heap`), which is what makes a title heap index a
+    /// shader-visible index with no set in between (P1).
+    BindHeaps {
+        /// The resource heap: address, size and the driver's reserved range.
+        resources: vk::BindHeapInfoEXT<'static>,
+        /// The sampler heap.
+        samplers: vk::BindHeapInfoEXT<'static>,
+    },
     /// Points descriptor sets at offsets inside bound descriptor buffers.
     SetDescriptorOffsets {
         /// Graphics or compute.
@@ -994,6 +1003,10 @@ impl Command {
                 offset,
                 constants,
             } => commands.push_constants(*layout, *stages, *offset, constants),
+            Command::BindHeaps {
+                resources,
+                samplers,
+            } => commands.bind_heaps(resources, samplers),
             Command::SetDescriptorOffsets {
                 point,
                 layout,
@@ -1220,6 +1233,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::EndRendering => "end_rendering",
         Command::BindPipeline { .. } => "bind_pipeline",
         Command::PushConstants { .. } => "push_constants",
+        Command::BindHeaps { .. } => "bind_heaps",
         Command::SetDescriptorOffsets { .. } => "set_descriptor_offsets",
         Command::BindDescriptorSets { .. } => "bind_descriptor_sets",
         Command::PushDescriptorBuffer { .. } => "push_descriptor_buffer",

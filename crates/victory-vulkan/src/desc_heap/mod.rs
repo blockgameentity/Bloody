@@ -27,6 +27,21 @@
 mod mirror;
 mod record;
 
+/// The `VK_EXT_descriptor_heap` entry points for `device`.
+///
+/// Answers an error when the extension is not enabled, for the same reason
+/// `descriptor::buffer::loader` does: the function pointers only resolve on a
+/// device that asked for them, and calling one anyway is a null dispatch.
+pub fn loader(device: &crate::device::Device) -> Result<ash::ext::descriptor_heap::Device, String> {
+    if !device.extensions.descriptor_heap {
+        return Err("VK_EXT_descriptor_heap is not enabled on this device".to_owned());
+    }
+    Ok(ash::ext::descriptor_heap::Device::load(
+        device.instance(),
+        device.device(),
+    ))
+}
+
 pub use mirror::Mirror;
 pub use record::{ImageWant, Record, Want};
 
