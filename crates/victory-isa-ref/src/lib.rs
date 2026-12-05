@@ -27,6 +27,11 @@
 //!   lanes and answers the destination's lanes, SCC, VCC and EXEC. **This is
 //!   the API a GPU fuzz harness uses**: `run_wave(op, &operands, 32)` has no
 //!   encoding, no register file and no state to carry between opcodes.
+//! - [`corpus`] is the input list that harness feeds both sides: a fixed-seed
+//!   generator biased to the values an emitter gets wrong (both zeroes, a
+//!   denormal, a NaN, an infinity, the f16 edges, shift counts of 32 or more,
+//!   an EXEC with no lanes), and the [`corpus::Mismatch`] line it reports a
+//!   disagreement through. Fixed seed, so a case index reproduces anywhere.
 //!
 //! The operands carry everything the instruction's mode bits select
 //! ([`Operands::with_clamp`], [`Operands::half_select`] for the packed forms'
@@ -57,6 +62,7 @@
 
 mod alu;
 mod bits;
+pub mod corpus;
 pub mod float;
 pub mod half;
 pub mod lane;
@@ -68,6 +74,8 @@ pub mod run;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_corpus;
 #[cfg(test)]
 mod tests_edges;
 #[cfg(test)]
