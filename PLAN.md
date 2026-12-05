@@ -6,6 +6,26 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
 "Commits"); no phase is done on reasoning alone.
 
 **State on 2026-12-05** (trust this over older bullets):
+- **GPU STOP at 02:29, 2026-12-05: 35 faulting runs this boot, 7 game loads
+  in 9 minutes all `Xid 109`.** No game load runs again until a reboot and a
+  clean `victory-soak gpu-check`. The measured failure is unchanged from the
+  README: 6.5-6.8k presented frames, blank last frame, ~30-42 s. What this
+  session added is the map of what it is *not*: `VICTORY_PTR_CHECK=1` (the
+  guard refuses 0 accesses -- the bad address is produced off the guarded
+  path), `VICTORY_ASYNC_PIPELINES=0`, `VICTORY_TEX_LAZY=0`,
+  `VICTORY_LOOP_LIMIT=1024`. The hung submission carries 1,996
+  `push_descriptor_buffer`, 172 `bind_pipeline`, 91 pass opens, ~31,800
+  parameter slices, with `slice_overwrites_inflight: 0` and 0 VUIDs.
+  Resource-heap publishes measured across five runs: 34 ms typical, one at
+  **2.36 s** (`lazy0`, where the inline image path was on), and `lazy0` also
+  logged five slots whose stamped address came back as a *different* imported
+  address -- the one lead that has not been chased.
+  **The next session's order**, after the reboot and `gpu-check`:
+  1. one 30 s legal-screen run to prove the build is healthy;
+  2. one 70 s load with `--frame-dump --stacks-at 10,20,30` to catch which
+     pass the frozen submission is inside, before the device is lost;
+  3. bisect that pass with `VICTORY_SKIP_PIPELINES=<its shaders>` and
+     `--break` at the pass's RVAs, one change at a time, never two.
 - Gates G1, G2, G4, G5, G6 **PASS**; G3 still refused (it faulted the card).
 - **CPU-only fan-out, eight workers, no card** (`16e9dae`, `da77abf`,
   `fe8461e`, `e019dae`, `75387b0`, `c12c9f5`, `376d1d4`, `089bd35`,
