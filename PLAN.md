@@ -12,14 +12,29 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
   (staging is the BAR1 fix).
 - The black composite frame is **fixed** (Set 1 slot mask, `2bc90ef`), and the
   root-parameter ring no longer overwrites slices in flight (`3fdcc78`).
-- **P1 started** (2026-12-05): the extension and its feature bit are enabled
-  and recorded in `Caps` (`53eb6d8`, `a84c34a`); the mirror heap and its
-  writers exist behind `VICTORY_DESC_HEAP`, off (`b033b88`). **Not wired
-  into draws, the translator or P5 yet.**
-- The host half of `VICTORY_PTR_CHECK` exists (`dc566c4`): the
-  imported-range table, built from real imports. **The upload is still
-  missing** (no push-constant site exists for a draw), so the switch still
-  cannot be used, and three emitter sites are unwired.
+- **P1, plumbing done and measured** (2026-12-05): the extension and its
+  feature bit (`53eb6d8`, `a84c34a`), the mirror heap and its writers
+  (`b033b88`), the heap bind per pass (`68dd5e8`, `dcd2ab5`), and heap
+  descriptors written into the mirror instead of the title's bytes
+  (`7861265`). Proved on the card, 8 s saved-profile run: **11,574 heap
+  binds** with `VICTORY_DESC_HEAP=1`, none without, no Xid, no VUIDs.
+  `VK_KHR_shader_untyped_pointers` is now enabled on the real device
+  (`66b5e87`), which only the G4 gate had asked for.
+- **P1's remaining step is the translator**, and its prerequisite is now in
+  `victory-spirv`: the opcodes and capabilities (`0fb2d93`, numbers read back
+  from `spirv-as` and pinned by `the_numbers_match_the_assembler`), and
+  `Builder::untyped_access_chain` in G4's operand order (`c12958f`).
+  **There is no validating test for a builder-made heap module**: it needs
+  its header, entry point, types and function in the spec's section order,
+  and repeated attempts did not get that right. Copy the structure from
+  `victory-spirv`'s `parse::tests` (`build_trivial_compute`), which already
+  produces one, rather than reassembling it by hand.
+- **`VICTORY_PTR_CHECK` is wired head to tail**: the table is published
+  (`9643ebb`, 65 publishes / 8 ranges on the card), reads it from the
+  parameter block's slot 62, the layout declares the guard's range only when
+  the switch is on (`f3455e3`), and all four emitter sites are guarded
+  (`ee0b484`) -- the full-width load and store each have a fixture, `d16`'s
+  load and `buffer_atomic` do not.
 - **Not done:** P2, P3, P5(c), P6-P12. A 60 s game load still stops at
   ~38 s on Xid 31 MMU at `0x1813f8_009262ff`; the title has not passed the
   loading screen.
