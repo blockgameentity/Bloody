@@ -136,6 +136,13 @@ pub fn extra_diagnosis(report: &Report, disasm: &[String], calls: &[String]) -> 
                 .to_owned(),
         );
     }
+    // The range probe's own result, as a hint: a table of numbers a reader has
+    // to scan is not a diagnosis, and "pass 22 went NaN" is.
+    if let Some(probe) = &report.range_probe
+        && let Some(first) = probe.first_nan()
+    {
+        hints.push(format!("hint          {first}"));
+    }
     hints
 }
 
