@@ -7,6 +7,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::memory_guard::DWORD;
 use super::names::ReadValue;
 use super::{Emitter, unsupported};
 use crate::Error;
@@ -96,7 +97,20 @@ impl<'a> Emitter<'a> {
         let count = if matches!(rmw, Rmw::CmpSwap) { 2 } else { 1 };
         let operands = self.dword_values(b, inst, reg, count)?;
         let zero64 = b.constant_u64(0);
-        let ok = b.inotequal(self.types.bool_, base_u64, zero64);
+        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        // `VICTORY_PTR_CHECK`: an atomic outside every imported range must not
+        // touch memory *at all*, so the admission test joins the same branch
+        // the null check already takes. The `else` arm is what makes that true:
+        // it stores zero and never reaches the atomic, which is why this site
+        // needed no selection around the instruction itself -- the existing
+        // structure already is one.
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let inside = self.ptr_check_admits(b, check, base_u64, offset, u64::from(DWORD));
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let else_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;

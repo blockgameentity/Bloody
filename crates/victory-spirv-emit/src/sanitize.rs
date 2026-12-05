@@ -24,35 +24,22 @@
 //! dropped: nothing in this backend produces one), does the bounded linear scan
 //! of [`MAX_ENTRIES`], and increments a counter the host reads back.
 //!
-//! **Three of the four sites are wired**: `Emitter::guarded_load_u64`,
-//! `Emitter::guarded_store_u64` and `d16`'s load. The store needed no
-//! `OpSelect` after all -- the branch that already tests the address is the
-//! guard. The load and store each have a fixture; the `d16` site does not yet,
-//! so it is code without its own test. A fixture that loads a descriptor has to
-//! load it *from the table* and then use it, because the tracer (`resource.rs`)
-//! refuses a descriptor that was neither loaded nor built, and the destination
-//! SGPRs live in the SMEM `data` field, bits 6..12 of the opcode.
+//! **All four sites are wired**: `Emitter::guarded_load_u64`,
+//! `guarded_store_u64`, `d16`'s load, and `buffer_atomic`. None of them needed
+//! an `OpSelect` around the access after all: each already had a branch that
+//! tested the address and an arm that writes or answers zero, so the admission
+//! test only had to join that condition -- and for an atomic that arm is what
+//! guarantees a refusal never touches memory.
 //!
-//! What the remaining one needs:
-//! 1. **The read-modify-write.** `buffer_atomic` must not touch memory at all
-//!    on a miss, which is a selection around the whole atomic and a returned
-//!    zero, not a guarded address.
-//! 2. **The insertion points, restated.** `Emitter::guarded_load_u64`,
-//!    `guarded_store_u64` (`emitter::memory_guard`), `buffer_atomic`
-//!    (`emitter::buffer_atomic`) and `d16`'s load each test an address
-//!    against zero and then convert it with `OpConvertUToPtr`. The check
-//!    replaces that test: a binary search over the table, then
-//!    `addr + len <= range.end()` with `OpIAddCarry` for the overflow, then --
-//!    for a load -- the zero result the console's rule already produces. A
-//!    refused *store* needs a destination that goes nowhere: SPIR-V has no
-//!    conditional store, so it is either a scratch slot per store or a whole
-//!    selection, and that cost is why the shape has to be measured on a
-//!    device rather than guessed.
+//! **Only the full-width load and store have fixtures.** `d16`'s load and
+//! `buffer_atomic` are code without their own test; this paragraph exists so
+//! that is not mistaken for done.
 //!
-//! Items 1 and 2 rewrite a physical access's shape, and a refused *store* is
-//! where the shape is expensive. The one site that is wired ([`crate::emitter::ptr_check`])
-//! proves the table, the scan, the fallback and the counter under `spirv-val`;
-//! what it cannot prove is a frame, and that is a device run's job.
+//! A fixture that loads a descriptor has to load it *from the table* and then
+//! use it, because the tracer (`resource.rs`) refuses a descriptor that was
+//! neither loaded nor built, and the destination SGPRs live in the SMEM `data`
+//! field, bits 6..12 of the opcode.
+//!
 
 /// One imported range: `base .. base + span`, half-open.
 ///
