@@ -129,6 +129,33 @@ pub(crate) fn retry(at: u64) {
     }
 }
 
+/// Writes the descriptor at `at` (heap offset `offset` from `start`) into the
+/// P1 mirror, when one is open and the record names something a buffer
+/// descriptor can express. Answers whether it did.
+///
+/// The heap descriptor a translated shader reads is a *buffer* descriptor: a
+/// device address and a size, no `VkBuffer`. A texture-only record has no
+/// address here and stays for the stamp path, which knows how to place a
+/// texture in Set 1.
+fn mirror_index(start: u64, offset: u64, step: u64, words: &[u32; 3]) -> bool {
+    let index = match u32::try_from(offset / step.max(1)) {
+        Ok(index) => index,
+        Err(_) => return false,
+    };
+    let address = u64::from(words[1]) | (u64::from(words[2]) << 32);
+    // A record with no address is not a buffer descriptor; leave it to the
+    // stamp, which handles the texture case. `words[0]` is the view tag.
+    if address < 0x10000 || words[0] != 0x4549_5676 {
+        return false;
+    }
+    let _ = start;
+    // A megabyte is the bound the title's own descriptors use for a buffer
+    // root; the heap descriptor carries the address, and a shader's own
+    // offsets stay inside what the title placed.
+    victory_vulkan::desc_heap::with(|mirror| mirror.write_storage_buffer(index, address, 1 << 20).is_ok())
+        .unwrap_or(false)
+}
+
 /// One descriptor to stamp: its index and the words read.
 struct Job {
     i: usize,
@@ -225,6 +252,15 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let mut results = Vec::with_capacity(jobs.len());
     let mut owed = 0usize;
     for job in &jobs {
+        // P1 (`VICTORY_DESC_HEAP=1`): a heap descriptor goes into *our* heap at
+        // the title's own index, and the title's bytes are left alone. That is
+        // the whole point of the mirror -- a shader indexes the heap directly,
+        // so nothing has to be stamped into the title's memory for it. Falls
+        // through to the stamp when the mirror is not open (the default).
+        if mirror_index(start, job.i as u64 * step, step, &job.words) {
+            results.push((job.i, job.words, State::Done));
+            continue;
+        }
         let state = match stamp_slot(start + job.i as u64 * step) {
             Stamp::Nothing => State::Open,
             Stamp::Done => State::Done,

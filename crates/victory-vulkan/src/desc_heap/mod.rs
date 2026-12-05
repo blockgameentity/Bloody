@@ -83,6 +83,7 @@ fn mirror(at: usize) -> &'static Mirror {
     unsafe { &*(at as *const Mirror) }
 }
 
+
 /// The stream command that binds the run's mirror, or `None` when there is
 /// none to bind.
 pub fn bind_command() -> Option<crate::stream::Command> {
@@ -95,9 +96,15 @@ pub fn bind_command() -> Option<crate::stream::Command> {
 }
 
 /// Runs `body` against the run's mirror, or answers `None` when there is none.
-pub fn with<T>(body: impl FnOnce(&Mirror) -> T) -> Option<T> {
+///
+/// `&mut` because the writers put descriptors into the heap's mapping; the
+/// lock is held for the call, which is what makes that sound.
+pub fn with<T>(body: impl FnOnce(&mut Mirror) -> T) -> Option<T> {
     let held = MIRROR.lock();
-    Some(body(mirror((*held)?)))
+    let at = (*held)?;
+    // SAFETY: the pointer is never freed and the lock is held, so this is the
+    // only reference to the mirror for the call's duration.
+    Some(body(unsafe { &mut *(at as *mut Mirror) }))
 }
 
 /// The title's descriptor stride, and ours: 32 bytes for every kind.

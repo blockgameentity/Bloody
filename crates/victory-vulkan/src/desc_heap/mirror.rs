@@ -407,6 +407,12 @@ impl Mirror {
         })
     }
 
+    /// Writes a storage-buffer descriptor at `index`, for a caller in another
+    /// crate that should not need `ash` to name the descriptor type.
+    pub fn write_storage_buffer(&mut self, index: u32, address: u64, bytes: u64) -> Result<(), String> {
+        self.write_buffer(index, vk::DescriptorType::STORAGE_BUFFER, address, bytes)
+    }
+
     /// Writes a buffer descriptor at `index`: a device address and a size, and
     /// no `VkBuffer` in the descriptor.
     ///
