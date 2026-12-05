@@ -120,12 +120,12 @@ pub fn record(kind: Kind, pid: Option<u32>, detail: &str) {
         let _ = file.write_all(line.as_bytes());
     }
     if kind == Kind::Card {
-        let stop = dir.join("gpu.STOP");
-        if !stop.exists() {
-            let _ = std::fs::write(&stop, format!("card-level (victory-soak): {}\nboot {}\n", one_line(detail), boot_id()));
-        }
+        // No `gpu.STOP` any more (user decision): a card-level line is
+        // reported and the run that caused it is stopped, but GPU work for the
+        // boot is not locked out. The in-run watch (`gpu_guard::Watch`) still
+        // stops the run that faulted.
         println!("gpu guard      CARD-LEVEL: {detail}");
-        println!("gpu guard      GPU work is over until a reboot. Tell the user now (save their work).");
+        println!("gpu guard      the run was stopped; GPU work goes on (no boot-wide lock)");
     }
 }
 

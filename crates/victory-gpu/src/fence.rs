@@ -74,14 +74,47 @@ pub(crate) extern "win64" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// How an event handle is signalled, when the host's synchronisation objects
+/// are ours rather than the OS's (`victory-hle`'s `w32_synch`).
+///
+/// On Windows this is `SetEvent` itself. Everywhere else the event a title
+/// passes here is a handle in [`victory_hle`]'s own table, and there is no
+/// `SetEvent` to call: without this hook `SetEventOnCompletion` registered a
+/// waiter on an event nothing in the process could ever signal, so a title
+/// that waited on it parked forever. That is the shape of the ~38 s freeze
+/// (a title thread inside our `read` of an auto-reset event it made itself,
+/// `VICTORY_WAIT_TRACE=1`: "signalled 47x" and never a 48th).
+static EVENT_SETTER: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Names the function that signals a host event handle (the runtime's own
+/// `SetEvent`). Called once, before any fence exists.
+pub fn use_event_setter(set: fn(usize)) {
+    let _ = EVENT_SETTER.set(set);
+}
+
 fn set_event(event: usize) {
+    if event == 0 {
+        return;
+    }
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
     #[cfg(not(windows))]
-    let _ = event;
+    match EVENT_SETTER.get().copied() {
+        Some(set) => set(event),
+        None => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    handle = format_args!("{event:#x}"),
+                    "a fence reached a value whose event nothing can signal: no event setter is registered"
+                );
+            }
+        }
+    }
 }
 
 extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

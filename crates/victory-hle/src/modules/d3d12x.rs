@@ -30,10 +30,22 @@ extern "win64" fn create_device(
     {
         victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
         victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+        // Events are ours here, not the OS's: a fence's
+        // `SetEventOnCompletion` has to reach the runtime's own `SetEvent`,
+        // or the waiter it registered is never woken.
+        victory_gpu::fence::use_event_setter(set_host_event);
     }
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
+}
+
+/// `SetEvent` for `victory-gpu`'s fence waits (`fence::use_event_setter`):
+/// the runtime's own events are handles in our table, so a fence that reaches
+/// a value has to signal through this and not the OS's `SetEvent`.
+#[cfg(target_os = "linux")]
+fn set_host_event(handle: usize) {
+    crate::linux::w32_synch::SetEvent(handle);
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
