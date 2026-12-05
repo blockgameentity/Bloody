@@ -75,6 +75,9 @@ fn pass_inputs(
             written: !pass.draws.is_empty(),
             presented: shown.is_some() && pass.target_key == shown,
             draws: pass.draws.len(),
+            // The pass's own colour target: what a readback would be asked
+            // for, and 0 (`None`) when the record names none.
+            image: pass.target_image_raw,
             stats: None,
         })
         .collect()
@@ -104,11 +107,16 @@ fn dump_passes(
     pipes: &HashMap<u64, PipelineMeta>,
     shown: Option<usize>,
     directory: &Path,
+    texels: &dyn super::dump::Texels,
+    dxgi_of: &dyn Fn(i32) -> Option<u32>,
 ) -> Option<plan::DumpPlan> {
     if frame != wanted && wanted != 0 {
         return None;
     }
-    let inputs = pass_inputs(passes, pipes, shown);
+    // What each pass's target measures, when the caller can read one: the
+    // reduction is the CPU half of `VICTORY_RANGE_PROBE` over the texels, so a
+    // NaN and its first pass are numbers in the table rather than a seam.
+    let inputs = super::dump::probe_inputs(pass_inputs(passes, pipes, shown), &dxgi_of, texels);
     let dump = plan::plan(&inputs);
     // The pictures are the readback's; the index is written from the plan above
     // so a dump that is only half read still says what the frame was.

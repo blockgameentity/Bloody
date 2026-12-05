@@ -86,6 +86,9 @@ pub struct PassInput {
     pub written: bool,
     pub presented: bool,
     pub draws: usize,
+    /// The pass's colour target as a raw `VkImage`, when the dump knows it:
+    /// what [`super::dump::Texels`] is asked to read.
+    pub image: Option<u64>,
     /// What the readback measured, when the pass was read.
     pub stats: Option<Stats>,
 }
@@ -103,6 +106,7 @@ impl PassInput {
             written: true,
             presented: false,
             draws: 1,
+            image: None,
             stats: None,
         }
     }
