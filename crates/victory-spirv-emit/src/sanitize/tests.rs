@@ -374,6 +374,25 @@ fn the_switch_unset_emits_the_words_it_always_did() {
     );
 }
 
+/// The store site is guarded: a write outside every imported range is dropped
+/// rather than executed, and the module still validates.
+#[test]
+fn a_guarded_store_is_emitted_and_validates() {
+    use super::super::emitter::tests_ptr::{guarded_store_program, with_ptr_check};
+    let off = guarded_store_program();
+    let on = with_ptr_check(true, guarded_store_program);
+    assert_ne!(off, on, "the guard reaches the store path");
+    // `emit` validates on the way out, so getting here means `spirv-val`
+    // accepted the guarded store; the counter is what says the difference is
+    // the guard and not a different module.
+    let instructions = victory_spirv::parse::parse(&on).expect("it parses");
+    let counted = instructions
+        .iter()
+        .filter(|i| i.op == victory_spirv::ops::Op::AtomicIAdd as u32)
+        .count();
+    assert_eq!(counted, 1, "one counter increment per refused store");
+}
+
 /// The switch on adds exactly the check: a push constant carrying the table's
 /// address, one atomic increment of its refused-access counter, and no second
 /// push constant or descriptor the host would have to invent.

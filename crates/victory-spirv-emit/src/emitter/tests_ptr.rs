@@ -43,6 +43,52 @@ pub(crate) fn guarded_load_program() -> Vec<u8> {
         .spirv
 }
 
+/// A program whose guarded `buffer_store_dword` is the write the
+/// `VICTORY_PTR_CHECK` guard covers.
+///
+/// The store's descriptor must be one the tracer accepts — `resource.rs` wants
+/// it *loaded* or *built* — so the program loads `s[40:43]` from the table
+/// `s[0:1]` names and then stores through it. The load's destination SGPR is
+/// the `data` field, bits 6..12 of the SMEM opcode (`gfx10/fields/decode.rs`):
+/// for `s_load_dwordx4` the value is the first SGPR, so `s[40:43]` is 40,
+/// which is `0xF4080A02` — `0xF4080202` is the same instruction writing
+/// `s[8:11]`.
+pub(crate) fn guarded_store_program() -> Vec<u8> {
+    let words: [u32; 8] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02, // s_load_dwordx4 s[40:43], s[4:5], 0x0
+        0xFA00_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 24,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    crate::driver::translate_program(&program)
+        .expect("it translates")
+        .spirv
+}
+
 /// Emits with `VICTORY_PTR_CHECK` set to `1` or `0`, then puts the
 /// environment back however the emission ends.
 ///

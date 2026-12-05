@@ -24,21 +24,15 @@
 //! dropped: nothing in this backend produces one), does the bounded linear scan
 //! of [`MAX_ENTRIES`], and increments a counter the host reads back.
 //!
-//! **Two of the four sites are wired**: `Emitter::guarded_load_u64` and
-//! `Emitter::guarded_store_u64`. The store needed no `OpSelect` after all -- the
-//! branch that already tests the address is the guard -- but its **fixture is
-//! not built**: hand-encoding a `buffer_store_dword` whose descriptor the
-//! tracer accepts (`resource.rs` wants it loaded or built, and the load's
-//! destination SGPRs live in the instruction's second word) was attempted four
-//! times without success, so the store's guard is code without a test. Do not
-//! read that sentence as done.
+//! **Two of the four sites are wired and tested**: `Emitter::guarded_load_u64`
+//! and `Emitter::guarded_store_u64`. The store needed no `OpSelect` after all --
+//! the branch that already tests the address is the guard. Its fixture loads a
+//! descriptor from the table and then stores through it, because the tracer
+//! (`resource.rs`) refuses a descriptor that was neither loaded nor built; the
+//! destination SGPRs live in the SMEM `data` field, bits 6..12 of the opcode.
 //!
 //! What the remaining two need:
-//!
-//! 1. **The store's fixture**, as above: an encoding whose `s_load_dwordx4`
-//!    really writes the SGPRs the store names. Build it from the decoder's
-//!    field layout (`gfx10/fields`), not by hand.
-//! 2. **The read-modify-write.** `buffer_atomic` must not touch memory at all
+//! 1. **The read-modify-write.** `buffer_atomic` must not touch memory at all
 //!    on a miss, which is a selection around the whole atomic and a returned
 //!    zero, not a guarded address.
 //! 3. **The half-width read.** `d16`'s load has its own guarded selection
