@@ -410,7 +410,15 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   for the value that last named a slice (first lap free, 2 s bound). Same
   run after the fix: 106,166 slices, 32,405 max per submission, **0
   overwritten in flight**, no Xid 109. It now ends at 37.9 s on a different
-  fault: Xid 31 MMU at `0x1813f8_009262ff`, the known bindless-heap shape.
+  fault: Xid 31 MMU at `0x1813f8_009262ff`.
+  **Not the meshlet pipeline, and not the heap range**: `VICTORY_SKIP_PIPELINES=682e3ecc7c05a276`
+  on the same run still faults (39.1 s, `0x1813f3_01f32ce0`), and the fault
+  address is nowhere near the resource heap (`0xF4700000..0xF6D00000`,
+  1,245,184 descriptors) or our device addresses (`0x53f0_40000`). Three
+  runs fault at a stable `0x1813f?` base with a small offset, which is the
+  shape of a value used as a pointer rather than a real address: the next
+  step is to name which shader's `s_load` produces it (per-pipeline bisect
+  or a range probe over the bindless descriptors), not another full soak.
 - **P5(a) lazy textures: on by default** (`b0b025b`, 2026-12-05). The first
   integration-branch runs faulted the card (Xid 109 + 31); that was the slot
   mask above, not the lazy path. With it fixed, three 20 s saved-profile
