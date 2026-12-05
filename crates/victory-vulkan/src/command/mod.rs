@@ -58,11 +58,13 @@ pub const PUSH_CONSTANT_BYTES: u32 = 128;
 /// test in `victory-spirv-emit`.
 pub const POINTER_CHECK_OFFSET: u32 = 128;
 
-/// Whether `VICTORY_PTR_CHECK` asked for the pointer guard, read here for the
-/// same reason the emitter reads it: the layout must declare the guard's
-/// range exactly when the emitted shaders carry the check.
+/// Whether the pointer guard is on, read here for the same reason the emitter
+/// reads it: the layout must declare the guard's range exactly when the
+/// emitted shaders carry the check. **On by default** (see
+/// `victory_spirv_emit::emitter::ptr_check::enabled`); `VICTORY_PTR_CHECK=0`
+/// or the empty string is the opt-out.
 pub fn pointer_check_enabled() -> bool {
-    std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+    !std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
 }
 
 mod dynamic;

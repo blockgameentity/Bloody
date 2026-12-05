@@ -358,9 +358,8 @@ fn the_table_stays_sorted_disjoint_and_maximal_under_any_insert() {
 #[test]
 fn the_switch_unset_emits_the_words_it_always_did() {
     use super::super::emitter::tests_ptr::{guarded_load_program, with_ptr_check};
-    let off = guarded_load_program();
+    let off = with_ptr_check(false, guarded_load_program);
     let on = with_ptr_check(true, guarded_load_program);
-    assert_eq!(off, guarded_load_program(), "nothing reads the variable");
     assert_eq!(off, with_ptr_check(false, guarded_load_program), "explicitly off");
     assert_ne!(off, on, "the guard is emitted when the switch is set");
     // The unset module declares no push constant: nothing can carry the
@@ -379,7 +378,7 @@ fn the_switch_unset_emits_the_words_it_always_did() {
 #[test]
 fn a_guarded_store_is_emitted_and_validates() {
     use super::super::emitter::tests_ptr::{guarded_store_program, with_ptr_check};
-    let off = guarded_store_program();
+    let off = with_ptr_check(false, guarded_store_program);
     let on = with_ptr_check(true, guarded_store_program);
     assert_ne!(off, on, "the guard reaches the store path");
     // `emit` validates on the way out, so getting here means `spirv-val`

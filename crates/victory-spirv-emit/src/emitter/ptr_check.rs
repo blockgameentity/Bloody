@@ -78,11 +78,18 @@ const RELAXED: u32 = 0;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PtrCheck;
 
-/// Whether the guard was asked for: `VICTORY_PTR_CHECK` set to anything but
-/// `0` or the empty string, which is how a run's overrides banner spells a
-/// switch that is off.
+/// Whether the guard is on. **On by default**: the console's robustness rule
+/// is that an out-of-range access reads zero and a write is dropped, and the
+/// measured cost of leaving it off is the ~38 s `Xid 109`/`Xid 31` hang -- a
+/// non-zero but unmapped device address faults the card, and the `s_waitcnt`
+/// on the access never resolves. With the guard on, such an access is refused
+/// (the console's zero) instead of faulting, which is what let a load reach
+/// 6370 presented frames with no `Xid` at all (`target/loop/fix-ptrcheck-1`).
+///
+/// `VICTORY_PTR_CHECK=0` (or the empty string) is the opt-out, for an A/B
+/// against the unguarded path; any other value, or unset, keeps the guard.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+    !std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
 }
 
 impl<'a> Emitter<'a> {

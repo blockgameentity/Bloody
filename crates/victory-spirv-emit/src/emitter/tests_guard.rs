@@ -45,7 +45,7 @@ fn a_guarded_atomic_counts_its_refusal() {
             layout(),
         )
     };
-    let off = emit();
+    let off = with_ptr_check(false, emit);
     let on = with_ptr_check(true, emit);
     assert_ne!(off, on, "the guard reaches the atomic path");
     // Two increments, not one: the descriptor load from the table is a
@@ -91,7 +91,7 @@ fn a_guarded_d16_load_counts_its_refusal() {
             layout(),
         )
     };
-    let off = emit();
+    let off = with_ptr_check(false, emit);
     let on = with_ptr_check(true, emit);
     assert_ne!(off, on, "the guard reaches the d16 load");
     // The table read is guarded too, so the half-width read's refusal is the
