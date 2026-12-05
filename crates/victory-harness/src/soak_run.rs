@@ -19,6 +19,7 @@ use crate::gpu_lines::GpuSummary;
 use crate::procfs::{self, MemReader};
 use crate::report::{Progress, Report, WatchReport};
 use crate::run::end;
+use crate::soak_paths::{resident, screenshot_dir, screenshot_file};
 use crate::{headless_setting, sample};
 
 /// How often a run's CPU and I/O counters are read while it is alive.
@@ -84,44 +85,15 @@ pub fn soak_with_env(
         p
     });
 
-    // The pipeline key counters: the child rewrites this at every new pipeline,
-    // because the soak ends it with SIGKILL and there is no exit to log at.
-    let pipeline_stats = options.out.join(format!("pipelines-{attempt_id}-{seq}.json"));
-    let _ = std::fs::remove_file(&pipeline_stats);
-    let gpu_stats_path = options.out.join(format!("gpu-stats-{attempt_id}-{seq}.json"));
-    let _ = std::fs::remove_file(&gpu_stats_path);
-    let counters_path = options.out.join(format!("counters-{attempt_id}-{seq}.json"));
-    let _ = std::fs::remove_file(&counters_path);
-    let window_stats_path = options.out.join(format!("window-stats-{attempt_id}-{seq}.json"));
-    let _ = std::fs::remove_file(&window_stats_path);
-    let fault_path = options.out.join(format!("device-fault-{attempt_id}-{seq}.txt"));
-    let _ = std::fs::remove_file(&fault_path);
-    // The range probe's pass list (`VICTORY_RANGE_PROBE`): the child's frame
-    // dump records a frame's passes, so the switch carries a path and the
-    // report renders the table. No reduction runs — no device half answers —
-    // and every row of that table therefore reads `not probed`.
-    let range_probe_path = crate::report_range_probe::asked().then(|| {
-        let p = options.out.join(format!("range-probe-{attempt_id}-{seq}.txt"));
-        let _ = std::fs::remove_file(&p);
-        p
-    });
-    // The title's own deltas (`--trace-dt`, PLAN §24 Physics): one
-    // `<frame> <dt_ns>` line per frame the title derived its frame time from.
-    // The per-run path is what the run's report reads back, like
-    // `VICTORY_FRAME_DUMP`, so two runs of one `--repeat` never share a file.
-    //
-    // TODO(PLAN §24 Physics, child half): nothing writes this file yet. The
-    // emission belongs where the title's frame delta is derived -- the title
-    // clock that `VICTORY_FRAME_STEP` overrides (`victory_core::frame_clock`,
-    // read through `apps/victory/src/run.rs`) -- and it must write
-    // `"<frame> <dt_ns>\n"` per frame to the path in `VICTORY_TRACE_DT`, or do
-    // nothing when that variable is unset. Do not infer its shape from here:
-    // this half only reads what that code will write.
-    let trace_dt_path = options.trace_dt.then(|| {
-        let p = options.out.join(format!("trace-dt-{attempt_id}-{seq}.txt"));
-        let _ = std::fs::remove_file(&p);
-        p
-    });
+    let paths = crate::soak_paths::RunPaths::new(options, attempt_id, seq);
+    let pipeline_stats = &paths.pipeline_stats;
+    let gpu_stats_path = &paths.gpu_stats;
+    let counters_path = &paths.counters;
+    let window_stats_path = &paths.window_stats;
+    let fault_path = &paths.device_fault;
+    let range_probe_path = &paths.range_probe;
+    let trace_dt_path = &paths.trace_dt;
+
 
     let mut cmd = Command::new(&options.command[0]);
     // `--window` is the one way a soak child is not headless: it says nothing, and
@@ -605,28 +577,3 @@ pub fn soak_with_env(
     })
 }
 
-/// The directory a `--screenshot` writes into: `--screenshot-dir` when given,
-/// and the run's own `--out` otherwise.
-fn screenshot_dir(options: &Options) -> std::ffi::OsString {
-    options
-        .screenshot_dir
-        .clone()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_else(|| options.out.clone().into_os_string())
-}
-
-/// The file a `--screenshot` wrote, from the flag and the directory it was
-/// given: the child names it `current.png`, in `--screenshot-dir` or beside the
-/// report (`VICTORY_SCREENSHOT_DIR` default).
-fn screenshot_file(options: &Options) -> Option<PathBuf> {
-    options.screenshot.as_ref()?;
-    let path = PathBuf::from(screenshot_dir(options)).join("current.png");
-    path.exists().then_some(path)
-}
-
-
-fn resident() -> u64 {
-    memory_stats::memory_stats()
-        .map(|stats| stats.physical_mem as u64)
-        .unwrap_or(0)
-}
