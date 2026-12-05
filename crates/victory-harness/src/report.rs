@@ -944,7 +944,10 @@ pub fn kernel_xid(within: Duration) -> Option<String> {
         .lines()
         .rev()
         .find(|line| line.contains("NVRM: Xid"))
-        .map(str::to_owned)
+        // An MMU fault's address is a *page* index, and a reader who takes it
+        // for a byte address searches 16 MiB per index away from the word
+        // (`kernel_fault`). Spelled out here, beside the driver's own digits.
+        .map(crate::kernel_fault::with_page)
 }
 
 pub fn strip_ansi(text: &str) -> String {

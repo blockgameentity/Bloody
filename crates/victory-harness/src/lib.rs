@@ -16,6 +16,7 @@ pub mod collector;
 pub mod data_dir;
 pub mod env_banner;
 pub mod gpu_lines;
+pub mod kernel_fault;
 pub mod revision;
 pub mod procfs;
 pub mod repeat;
