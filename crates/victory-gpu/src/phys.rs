@@ -32,8 +32,8 @@
 //! for the run; a cap on pinned bytes (`VICTORY_PHYS_IMPORT_MAX_MIB`, default
 //! 6144) keeps a small-RAM machine from pinning the whole pool.
 //!
-//! **Not on by default** (`VICTORY_PHYS_IMPORT=1` enables it; `=check` only
-//! verifies, on the CPU, that the translation reads the same bytes as the
+//! **On by default** (`VICTORY_PHYS_IMPORT=0` disables it for an A/B; `=check`
+//! only verifies, on the CPU, that the translation reads the same bytes as the
 //! title's address: no import is made and nothing changes for the GPU).
 
 use std::any::Any;
@@ -85,9 +85,15 @@ pub(crate) enum Mode {
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_PHYS_IMPORT").as_deref() {
-        Ok("1" | "on") => Mode::On,
+        // On by default: importing the title's physical pages in chunks is
+        // what makes the culling shaders' UAV descriptors land inside an
+        // imported range, which is both why the pointer guard stops refusing
+        // accesses (94,402 refused with it off, **0** with it on) and why the
+        // frame is a real picture instead of black. `0`/`off` keeps the old
+        // per-mapping import for an A/B; `check` only verifies on the CPU.
+        Ok("0" | "off") => Mode::Off,
         Ok("check") => Mode::Check,
-        _ => Mode::Off,
+        _ => Mode::On,
     })
 }
 
