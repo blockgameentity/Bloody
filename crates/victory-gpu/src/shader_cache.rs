@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 36] = [
+const KEYED: [&str; 37] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -105,6 +105,12 @@ const KEYED: [&str; 36] = [
     "VICTORY_BVH_NODE_TEST",
     "VICTORY_REGISTER_ADDRESS",
     "VICTORY_ADDRESS_PHI",
+    // `VICTORY_PTR_CHECK` adds the guard to every `PhysicalStorageBuffer`
+    // access, so it is part of what the module is, not of how it runs. Leaving
+    // it out served a checked run the unchecked module it had already cached --
+    // the guard silently absent, and `pointer_refused` a zero that means
+    // nothing.
+    "VICTORY_PTR_CHECK",
 ];
 
 /// What identifies a translation beside its container: the translator
