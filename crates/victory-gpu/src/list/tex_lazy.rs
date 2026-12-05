@@ -42,13 +42,15 @@ const QUEUE_MOST: usize = (victory_vulkan::pipeline::SAMPLED_COUNT / 2) as usize
 /// after this long, not at every publish.
 const RETRY_AFTER: Duration = Duration::from_millis(100);
 
-/// Whether images are made on workers: opt-in until the meshlet shaders that
-/// faulted on a stand-in are understood (`VICTORY_TEX_LAZY=1`; `=0` is the
+/// Whether images are made on workers (default; `VICTORY_TEX_LAZY=0` is the
 /// inline path). The first GPU runs of lazy textures on the integration
-/// branch faulted the card (Xid 109 + 31), so this stays off by default.
+/// branch faulted the card (Xid 109 + 31); that was the Set 1 slot mask, not
+/// the lazy path -- with the mask fixed (`2bc90ef`) three 20 s saved-profile
+/// loads ran clean with 31,741-33,461 textures made off-thread,
+/// `stored_zero_address = 0`, and no Xid.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_LAZY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_LAZY").is_none_or(|v| v != "0"))
 }
 
 /// What a descriptor slot wants: the texture at `addr`, as the record at the
