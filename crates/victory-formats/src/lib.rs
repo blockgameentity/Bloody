@@ -8,6 +8,7 @@
 //! packed 11/11/10 and 9/9/9/5 floats, and the sRGB view of a UNORM byte).
 
 pub mod bcn;
+pub mod block_view;
 pub mod bcpack;
 pub mod pixel;
 pub mod range_probe;
