@@ -11,15 +11,19 @@
 //! ranges are one extent), the lookup, the bound the shader's scan is written
 //! to, and the encoder for the bytes it reads. None of it needs a device.
 //!
-//! What is *not* here, deliberately: the upload. Nothing in this backend sets
-//! a push constant for a draw yet -- [`crate::stream::Command::PushConstants`]
-//! has no producer, and `pipeline::Layout::from_signature` declares a
-//! push-constant range only for the inline blocks a title's signature names
-//! (`victory-spirv-emit`'s `module::Module::pointer_check` block is covered by
-//! no range). A `VICTORY_PTR_CHECK=1` module's guard therefore reads an
-//! unwritten push-constant word, and this table -- however correct -- is not
-//! what it reads. [`table`] and [`push_constant_words`] are the two calls that
-//! wire-up needs; neither invents a binding. Also, the shader's scan is
+//! What is *not* here, deliberately: the upload. The **layout** half is done
+//! (`f3455e3`): the guard's member sits at [`crate::command::POINTER_CHECK_OFFSET`]
+//! (128, past the title's own inline constants) and `pipeline::Layout`
+//! declares that range when the switch is on, so a checked shader and its
+//! layout agree and the driver accepts them. What is missing is the *value*:
+//! nothing in this backend sets a push constant for a draw yet --
+//! [`crate::stream::Command::PushConstants`] has no producer, because a
+//! console root argument reaches the shader through the descriptor-buffer
+//! parameter block (`pipeline::PARAMETERS_SET`), not through push constants.
+//! So a `VICTORY_PTR_CHECK=1` module's guard reads an **unwritten** word — it
+//! refuses every access (the console's zero, and `refused` counts it) rather
+//! than faulting, which is the safe direction. [`table`] and
+//! [`push_constant_words`] are the two calls that wiring needs. Also, the shader's scan is
 //! bounded at eight entries and a run imports thousands of ranges, so the
 //! table keeps the eight that cover the most bytes: an access into a dropped
 //! range is *refused* (the console's zero) rather than admitted, which is the
