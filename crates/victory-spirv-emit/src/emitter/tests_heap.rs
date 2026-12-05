@@ -43,6 +43,9 @@ fn names_block_slot(module: &[u8], slot: u32) -> bool {
 fn the_resource_heap_is_read_from_its_own_block_slot() {
     let heap = loads_through_s0(RootType::ResourceHeap, 0);
     assert!(names_block_slot(&heap, RESOURCE_HEAP_SLOT));
-    let table = loads_through_s0(RootType::Table, 0);
+    // The unguarded table path reads its own block slot, not the heap's. With
+    // the pointer guard on (the default) the table's descriptor load is guarded
+    // and references the heap, so this contrast is drawn with the guard off.
+    let table = super::tests_ptr::with_ptr_check(false, || loads_through_s0(RootType::Table, 0));
     assert!(!names_block_slot(&table, RESOURCE_HEAP_SLOT));
 }

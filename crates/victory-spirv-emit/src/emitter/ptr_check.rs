@@ -20,7 +20,7 @@
 //!
 //! | bytes | holds |
 //! |---|---|
-//! | `0 .. 128` | eight `(base, span)` `u64` pairs: the [`MAX_RANGES`] merged ranges [`crate::sanitize::ImportTable`] holds |
+//! | `0 .. (MAX_RANGES*16)` | `(base, span)` `u64` pairs: the [`MAX_RANGES`] merged ranges [`crate::sanitize::ImportTable`] holds |
 //! | `128` | the entry count, one `u32` (`ImportTable::len`) |
 //! | `132` | the counter, one `u32`: how many accesses the guard refused |
 //!

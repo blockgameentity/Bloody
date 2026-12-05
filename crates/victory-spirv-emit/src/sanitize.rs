@@ -110,7 +110,7 @@ fn bounds(addr: u64, span: u64) -> Option<u64> {
 /// How many merged ranges the shader's copy of this reads: the table in the
 /// shader's address space is `MAX_ENTRIES` long whatever this table's length,
 /// and the lookup is a linear scan of those, not a search.
-pub const MAX_ENTRIES: usize = 8;
+pub const MAX_ENTRIES: usize = 64;
 
 /// Where the table's address sits in the push-constant range, in bytes.
 ///

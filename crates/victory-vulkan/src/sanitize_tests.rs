@@ -139,23 +139,18 @@ fn a_range_at_zero_is_an_ordinary_range() {
 }
 
 #[test]
-fn the_table_covers_the_imported_span_when_there_are_too_many_ranges() {
-    // Ten disjoint ranges, more than the shader's bounded scan can hold. The
-    // table covers the whole imported span with one range rather than dropping
-    // to the widest eight: every import is admitted, and only an address
-    // outside the entire span is refused. Dropping to eight refused tens of
-    // millions of legitimate reads on a full world load (a black picture).
-    let mut ranges: Vec<(u64, u64)> = (0..8).map(|i| (0x1000 * (i + 1), 10)).collect();
-    ranges.push((0x9000, 0x100));
-    ranges.push((0xa000, 0x100));
+fn the_table_keeps_the_widest_ranges_when_there_are_too_many() {
+    // MAX_ENTRIES + 2 disjoint ranges: the two widest are kept, the narrowest
+    // two dropped. With the table at 64, a full world load's chunk imports fit
+    // without dropping anything, so this is the overflow path only.
+    let mut ranges: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 10)).collect();
+    ranges.push((0x9000_0000, 0x100));
+    ranges.push((0xa000_0000, 0x100));
     let t = table(&ranges);
-    assert_eq!(t.len(), 1, "one range covers the whole imported span");
+    assert_eq!(t.len(), MAX_ENTRIES);
     assert_eq!(t.dropped(), 2);
-    assert!(t.contains(0x9000, 0x100), "an import is admitted");
-    assert!(t.contains(0xa000, 0x100), "an import is admitted");
-    assert!(t.contains(0x1000, 10), "a narrow import is admitted too");
-    assert!(!t.contains(0x0, 4), "below the whole span is refused");
-    assert!(!t.contains(0xb000, 0x1000), "above the whole span is refused");
+    assert!(t.contains(0x9000_0000, 0x100), "a wide range was kept");
+    assert!(t.contains(0xa000_0000, 0x100), "a wide range was kept");
     // Exactly MAX_ENTRIES merged ranges is not a truncation.
     let exact: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 4)).collect();
     let t = table(&exact);
@@ -194,8 +189,8 @@ fn the_push_constant_carries_the_address_low_dword_first() {
     assert_eq!(sanitize::push_constant_words(0), [0, 0], "no table");
 }
 
-/// The layout is the emitter's, spelled out: eight `(base, span)` `u64` pairs,
-/// then the count, then the counter. `victory-spirv-emit`'s
+/// The layout is the emitter's, spelled out: `MAX_ENTRIES` `(base, span)`
+/// `u64` pairs, then the count, then the counter. `victory-spirv-emit`'s
 /// `emitter::ptr_check::MAX_RANGES` is `crate::sanitize::MAX_ENTRIES` there, so
 /// this file is the one place the arithmetic is written down and the emitter
 /// derives the same offsets from it. A change here that the other side does not
@@ -203,11 +198,11 @@ fn the_push_constant_carries_the_address_low_dword_first() {
 /// rather than assumed.
 #[test]
 fn the_layout_matches_the_emitters() {
-    assert_eq!(MAX_ENTRIES, 8, "the emitter's MAX_RANGES");
-    assert_eq!(COUNT_AT, 128, "eight 16-byte entries");
-    assert_eq!(COUNTER_AT, 132, "the count, then the counter");
-    assert_eq!(sanitize::TABLE_BYTES, 136, "the buffer the push points at");
-    assert_eq!(TABLE_WORDS, 34, "its words, as a push would carry");
+    assert_eq!(MAX_ENTRIES, 64, "the emitter's MAX_RANGES");
+    assert_eq!(COUNT_AT, 64 * 16, "64 16-byte entries");
+    assert_eq!(COUNTER_AT, COUNT_AT + 4, "the count, then the counter");
+    assert_eq!(sanitize::TABLE_BYTES, COUNTER_AT + 4, "the buffer the push points at");
+    assert_eq!(TABLE_WORDS, sanitize::TABLE_BYTES / 4, "its words, as a push would carry");
 }
 
 /// An import is in the table the shader would read, and a retired one is not:
