@@ -23,6 +23,7 @@
 //! width ([`modes::Layout::anchor_bits`]).
 
 mod modes;
+mod partitions;
 mod tables;
 
 #[cfg(test)]
