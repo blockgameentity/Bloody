@@ -303,11 +303,24 @@ mod tests {
     }
 
     /// A boot with no faults is allowed: the limit only ends a run of them.
-    /// (The refusal half needs a boot with faults and cannot be asserted on a
-    /// machine that has none, so `assess` carries that row.)
+    ///
+    /// This asks `assess`, not `preflight`, on purpose: `preflight` reads the
+    /// real kernel log and ledger, so a test that called it would pass or fail
+    /// on the history of the machine it ran on -- and it failed here, in the
+    /// boot that has two strikes, which is exactly what it is meant to do.
     #[test]
-    fn preflight_allows_a_clean_boot() {
-        assert!(preflight().is_ok());
+    fn a_clean_boot_is_allowed() {
+        assert_eq!(assess("", &[], 2), Ok(0));
+    }
+
+    /// One faulting run is inside the limit, the second ends GPU work.
+    #[test]
+    fn the_second_faulting_run_is_refused() {
+        let one = fault(1, 109);
+        assert_eq!(assess(&one, &[], 2), Ok(1));
+        let two = [one, fault(2, 109)].join("\n");
+        assert!(assess(&two, &[], 2).is_err());
+        assert_eq!(assess(&two, &[], 3), Ok(2), "VICTORY_GPU_STRIKES is the user's hand");
     }
 
     /// 07:12 Xid 31 (pid 787756), 07:17 Xid 109 + 31 (pid 798824): the
