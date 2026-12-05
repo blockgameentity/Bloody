@@ -64,6 +64,13 @@ impl GpuStats {
             mib("host_copy_bytes"),
             mib("host_copy_bytes") / secs,
         ));
+        if g("pointer_table_publishes") > 0 {
+            out.push(format!(
+                "  ptr table     {} publish(es), {} range(s) the guard admits (VICTORY_PTR_CHECK)",
+                g("pointer_table_publishes"),
+                g("pointer_table_entries"),
+            ));
+        }
         if g("descriptor_heaps_bound") > 0 {
             out.push(format!(
                 "  desc heaps    {} bind(s) of the mirror heap (VICTORY_DESC_HEAP)",

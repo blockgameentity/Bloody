@@ -279,6 +279,11 @@ static IMPORTS: LazyLock<Mutex<Vec<(u64, u64)>>> = LazyLock::new(|| Mutex::new(V
 /// The built table, or `None` when an import has landed since it was built.
 static TABLE: LazyLock<Mutex<Option<ImportTable>>> = LazyLock::new(|| Mutex::new(None));
 
+/// How many imports have landed since the process started: `imported`
+/// republishes the table for the first few and then every 256th, so the sort
+/// stays off the import path.
+static IMPORTS_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Records `bytes` at device address `base` as imported and rebuilds the table
 /// the shader would read.
 ///
@@ -301,6 +306,16 @@ pub fn imported(base: u64, bytes: u64) {
     }
     drop(all);
     *TABLE.lock() = None;
+    // The shader's copy has to follow: a table published once at start-up is
+    // empty, because every import comes after it. Republishing on every import
+    // would put a sort of the whole list on the import path (thousands of
+    // times a run), so it is amortised: the first 64 imports each republish,
+    // then every 256th. The guard refuses an access into a range it has not
+    // been told about, which is the safe direction between republishes.
+    let n = IMPORTS_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n % 256 == 0 {
+        upload();
+    }
 }
 
 /// Forgets every recorded range that starts at `base`, and rebuilds the table.
@@ -326,6 +341,112 @@ pub fn retired_at(base: u64) {
 /// This is what an upload would [`ImportTable::words`] into the host's table
 /// buffer. Building it is deferred ([`imported`]), so a caller that reads it
 /// once per upload pays for the merge once.
+/// The device address of the host's table buffer, once it exists.
+///
+/// The shader reads the table through a *device* address (it scans it with
+/// `PhysicalStorageBuffer` loads), so the buffer has to be allocated and
+/// mapped by the backend before this answers anything. `None` until then: a
+/// `None` leaves `POINTER_CHECK_SLOT` unwritten, and the guard's null test then
+/// refuses every access rather than dereferencing a stale address — the safe
+/// direction, and the one that made `VICTORY_PTR_CHECK=1` harmless before this
+/// existed.
+pub fn table_address() -> Option<u64> {
+    TABLE_BUFFER.lock().as_ref().map(|held| held.address)
+}
+
+/// The table's device-side home: the mapping the host writes and the address
+/// a shader reads.
+///
+/// The `Heap` itself is *leaked* rather than kept: it holds a `NonNull`, which
+/// is not `Send`, and this has to live in a `static`. The two things the
+/// write and the shader need — the CPU pointer and the device address — are
+/// plain integers, and the heap's memory is never freed (it lasts as long as
+/// the device), so nothing is lost by dropping the handle.
+struct TableBuffer {
+    mapped: usize,
+    address: u64,
+}
+
+static TABLE_BUFFER: LazyLock<Mutex<Option<TableBuffer>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Ascribes the table a device buffer and writes the current ranges into it.
+///
+/// Called once when the recorder is made and the switch is on; idempotent
+/// otherwise. A device without `buffer_device_address` leaves the table absent
+/// rather than half-wired, because the shader needs an address and nothing
+/// else will do.
+pub fn open(device: &crate::device::Device) -> Result<(), String> {
+    if !crate::command::pointer_check_enabled() {
+        return Ok(());
+    }
+    if !device.extensions.buffer_device_address {
+        return Err("no bufferDeviceAddress, so the guard's table cannot be built".to_owned());
+    }
+    let mut held = TABLE_BUFFER.lock();
+    if held.is_some() {
+        return Ok(());
+    }
+    // `Class::Upload` is host-visible and coherent: the host writes the table
+    // with a plain store, and the shader reads it by device address.
+    // SAFETY: the device is live and outlives this heap, which is never freed
+    // until the process ends (the table lives as long as the device).
+    let heap = unsafe { device.heap(crate::resource::Class::Upload, TABLE_BYTES as u64)? };
+    let Some(address) = heap.address() else {
+        return Err("the guard's table heap has no device address".to_owned());
+    };
+    let Some(at) = heap.pointer() else {
+        return Err("the guard's table heap is not host-visible".to_owned());
+    };
+    // The heap's memory must outlive the entry: `Class::Upload` heaps are
+    // unmapped and freed on `Drop`, so forgetting the handle is what keeps the
+    // table alive for the device's life. It holds a `NonNull`, which is why it
+    // cannot be stored in the static itself.
+    std::mem::forget(heap);
+    let mut table = TableBuffer { mapped: at.as_ptr() as usize, address };
+    write_table(&mut table);
+    *held = Some(table);
+    crate::stats::pointer_table_published(self::table().len());
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        bytes = TABLE_BYTES,
+        entries = self::table().len(),
+        "VICTORY_PTR_CHECK: the imported-range table is published"
+    );
+    Ok(())
+}
+
+/// Rewrites the table from the current imports. A no-op until [`open`] ran.
+pub fn upload() {
+    let mut held = TABLE_BUFFER.lock();
+    if let Some(table) = held.as_mut() {
+        write_table(table);
+        crate::stats::pointer_table_published(self::table().len());
+    }
+}
+
+/// Writes `table()`'s [`ImportTable::words`] into the heap's mapping, zeroing
+/// the rest so a stale entry past the count is never read as a range.
+fn write_table(table: &mut TableBuffer) {
+    let at = table.mapped as *mut u8;
+    let words = self::table().words();
+    // SAFETY: `Class::Upload` is host-visible and coherent, so the mapping is
+    // the heap's first `TABLE_BYTES` bytes and is ours to write; the heap was
+    // asked for exactly that size. The copy is bounded by both lengths.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(at, TABLE_BYTES);
+        let count = words.len().min(TABLE_WORDS);
+        for (i, word) in words.iter().take(count).enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        // The rest stays zero: the shader `OpSelect`s on `count > i`, so an
+        // entry past the count is never read, but a zero is the right thing to
+        // leave there if that ever changes.
+        for byte in &mut bytes[count * 4..] {
+            *byte = 0;
+        }
+    }
+}
+
 pub fn table() -> ImportTable {
     if let Some(built) = TABLE.lock().as_ref() {
         return built.clone();

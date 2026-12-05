@@ -187,6 +187,14 @@ impl Recorder {
         // one and the device has the extension. `false` (the default, or a
         // device without it) leaves today's descriptor-buffer path alone, and
         // `bind_command` then answers `None` at every pass open.
+        // `VICTORY_PTR_CHECK`: the imported-range table the guard scans. `open`
+        // allocates and fills it; `uploaded` then keeps it current as imports
+        // come and go, so an access into a range that was retired is refused
+        // rather than admitted against a stale base.
+        match victory_vulkan::sanitize::open(ring.device()) {
+            Ok(()) => {}
+            Err(e) => tracing::warn!(why = %e, "VICTORY_PTR_CHECK: no range table"),
+        }
         match victory_vulkan::desc_heap::open(ring.device()) {
             Ok(true) => tracing::info!("VICTORY_DESC_HEAP: the mirror heap is bound"),
             Ok(false) => {}

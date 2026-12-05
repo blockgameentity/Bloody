@@ -98,13 +98,32 @@ impl<'a> Emitter<'a> {
         self.ptr_check = Some(PtrCheck { table: variable.id });
     }
 
-    /// The table's device address, as the push constant carries it.
-    fn table_address(&self, b: &mut Builder, check: PtrCheck) -> Id {
+    /// The table's device address, from the parameter block's
+    /// [`POINTER_CHECK_SLOT`].
+    ///
+    /// A parameter-block slot and not a push constant: a console root argument
+    /// already reaches the shader through set 0's block (`memory::parameter_value`
+    /// indexes it the same way), and a push constant would need a producer this
+    /// backend does not have. The host writes this slot only when
+    /// `VICTORY_PTR_CHECK` is on, so an unguarded run's slot holds whatever the
+    /// title left there — which is why the null test in `ptr_check_admits`
+    /// matters: a zero table refuses every access instead of dereferencing.
+    fn table_address(&mut self, b: &mut Builder, check: PtrCheck) -> Id {
+        let Some(block) = self.parameters else {
+            // No parameter block in this program: nothing can have published a
+            // table, so the guard's null test refuses everything.
+            return b.constant_u64(0);
+        };
         let u64_ = b.int(64, false);
-        let ptr = b.pointer(StorageClass::PushConstant, u64_);
-        let zero = b.constant_u32(0);
-        let at = b.access_chain(ptr, check.table, &[zero]);
-        b.load_aligned(u64_, at, 8)
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let index = b.constant_u32(victory_shader::emit::POINTER_CHECK_SLOT);
+        let at = b.access_chain(ptr_ty, array, &[index]);
+        let _ = check;
+        b.load(u64_, at)
     }
 
     /// The `u64` at byte `at` of the table: two dwords of the physical

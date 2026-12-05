@@ -47,6 +47,16 @@ pub const VIEW_INTEGER: u32 = 2;
 /// resource descriptor heap, which the root signature gives no slot of its own.
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
 
+/// The slot that carries the device address of `VICTORY_PTR_CHECK`'s
+/// imported-range table, when the pointer guard is on.
+///
+/// A parameter-block slot because a console root argument already reaches the
+/// shader through this block; slots 61-63 are the slice stamping's, which is
+/// off unless `VICTORY_SLICE_STAMP=1`. The host writes this one only when the
+/// pointer check is on: unset, it holds whatever the title left there, and the
+/// guard's own null test refuses every access rather than dereferencing it.
+pub const POINTER_CHECK_SLOT: u32 = 62;
+
 /// Title memory's slot in the view table: which table entry a translated
 /// shader reads a title address through.
 pub const SLOT_MEMORY: u32 = 0;

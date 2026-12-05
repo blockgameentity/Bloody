@@ -206,6 +206,17 @@ pub fn heaps_bound() {
 
 static HEAPS_BOUND: AtomicU64 = AtomicU64::new(0);
 
+/// The `VICTORY_PTR_CHECK` range table was published (or republished): once
+/// at start-up, then whenever an import retires. Counted so a run can prove
+/// the guard had a table to read rather than inferring it from a clean frame.
+pub fn pointer_table_published(entries: usize) {
+    POINTER_TABLE.store(entries as u64, Relaxed);
+    POINTER_PUBLISHES.fetch_add(1, Relaxed);
+}
+
+static POINTER_PUBLISHES: AtomicU64 = AtomicU64::new(0);
+static POINTER_TABLE: AtomicU64 = AtomicU64::new(0);
+
 /// `bytes` went to an image by `vkCopyMemoryToImage`.
 pub fn host_copy(bytes: u64) {
     HOST_COPIES.fetch_add(1, Relaxed);
@@ -231,6 +242,8 @@ fn json() -> String {
         ("passes_total", PASSES.total.load(Relaxed)),
         ("passes_max_per_submission", PASSES.max.load(Relaxed)),
         ("descriptor_heaps_bound", HEAPS_BOUND.load(Relaxed)),
+        ("pointer_table_publishes", POINTER_PUBLISHES.load(Relaxed)),
+        ("pointer_table_entries", POINTER_TABLE.load(Relaxed)),
         ("host_copies", HOST_COPIES.load(Relaxed)),
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
         ("issued", ISSUED.load(Relaxed)),

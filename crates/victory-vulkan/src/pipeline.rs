@@ -579,6 +579,19 @@ pub const SLICE_INDEX_SLOT: u32 = 62;
 /// the staleness in publishes, not an inference about a sampled log line.
 pub const SLICE_SERIAL_SLOT: u32 = 61;
 
+/// The slot that carries the address of `VICTORY_PTR_CHECK`'s imported-range
+/// table (`crate::sanitize`), so a guarded shader reads it from the same
+/// parameter block as every other root argument.
+///
+/// A parameter-block slot rather than a push constant: a console root
+/// argument already reaches the shader through this block
+/// (`PARAMETERS_SET`), and a push constant would need a producer that does
+/// not exist plus a user of the one that does. Slots 61-63 are the slice
+/// stamping's (off by default, `VICTORY_SLICE_STAMP=1`); this one is only
+/// written when the pointer check is on, so the two can be on together
+/// without fighting over a slot only if the stamping keeps to its own two.
+pub const POINTER_CHECK_SLOT: u32 = 62;
+
 static SLICE_STAMPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static SLICE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_STAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -671,6 +684,17 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
                 continue;
             }
             u64_ptr.add(slot as usize).write_unaligned(value);
+        }
+        // `VICTORY_PTR_CHECK`: the guard reads the imported-range table's
+        // address from [`POINTER_CHECK_SLOT`], so every slice carries it. Only
+        // when the switch is on — unset, the slot keeps whatever the title
+        // wrote there and the guard's null test refuses every access, so an
+        // unchecked run is unaffected.
+        if crate::command::pointer_check_enabled()
+            && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
+            && let Some(address) = crate::sanitize::table_address()
+        {
+            u64_ptr.add(POINTER_CHECK_SLOT as usize).write_unaligned(address);
         }
         if stamping()
             && !words
