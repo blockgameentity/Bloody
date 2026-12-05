@@ -35,6 +35,9 @@ pub enum Op {
     TypeOpaque = 31,
     TypePointer = 32,
     TypeFunction = 33,
+    /// `SPV_KHR_untyped_pointers`: a pointer that remembers its storage
+    /// class only, which is what a descriptor-heap index is walked with.
+    TypeUntypedPointerKHR = 4472,
     ConstantTrue = 41,
     ConstantFalse = 42,
     Constant = 43,
@@ -50,6 +53,12 @@ pub enum Op {
     FunctionEnd = 56,
     FunctionCall = 57,
     Variable = 59,
+    /// `SPV_KHR_untyped_pointers`: a module-scope variable whose type is an
+    /// untyped pointer (the shape `%res_heap = OpUntypedVariableKHR ...`).
+    UntypedVariableKHR = 4418,
+    /// `OpUntypedAccessChainKHR`: walk into the object an untyped pointer
+    /// designates, naming the type at the end.
+    UntypedAccessChainKHR = 4419,
     ImageTexelPointer = 60,
     Load = 61,
     Store = 62,
@@ -254,6 +263,12 @@ pub enum Capability {
     SubgroupBallotKHR = 4423,
     SubgroupVoteKHR = 4431,
     PhysicalStorageBufferAddresses = 5347,
+
+    /// `SPV_KHR_untyped_pointers`: what makes an untyped pointer and its
+    /// `OpUntypedAccessChainKHR` legal.
+    UntypedPointersKHR = 4445,
+    /// `SPV_EXT_descriptor_heap`: a shader reads a heap by index with no set.
+    DescriptorHeapEXT = 4487,
     VulkanMemoryModel = 5345,
     ShaderNonUniform = 5301,
     RuntimeDescriptorArray = 5302,

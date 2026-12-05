@@ -21,6 +21,7 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
+
 pub use function::{Block, Function};
 pub use images::Operands as ImageOperands;
 
@@ -423,6 +424,38 @@ impl Builder {
             .op(Op::TypePointer, None, Some(t), &[key.0, pointee.0]);
         self.declared.pointers.insert(key, t);
         t
+    }
+
+    /// `SPV_KHR_untyped_pointers`: a pointer that remembers `space` only, so
+    /// one instruction can walk a descriptor heap whose element type is not
+    /// known until the access (`OpTypeUntypedPointerKHR`).
+    pub fn untyped_pointer(&mut self, space: StorageClass) -> Id {
+        let key = (space as u32, 0);
+        if let Some(&t) = self.declared.pointers.get(&key) {
+            return t;
+        }
+        let t = self.module.id();
+        self.module.op(Op::TypeUntypedPointerKHR, None, Some(t), &[key.0]);
+        self.declared.pointers.insert(key, t);
+        t
+    }
+
+    /// `SPV_KHR_untyped_pointers`: a module-scope variable of
+    /// `untyped_pointer(space)`, which is what a descriptor heap is declared
+    /// as (`OpUntypedVariableKHR`).
+    ///
+    /// The variable's `data_type` is `None` because an untyped pointer has no
+    /// pointee to name; the access says what it reads.
+    pub fn untyped_variable(&mut self, space: StorageClass) -> Id {
+        let ty = self.untyped_pointer(space);
+        let v = self.module.id();
+        self.module.op(
+            Op::UntypedVariableKHR,
+            Some(ty),
+            Some(v),
+            &[space as u32, 0],
+        );
+        v
     }
 
     /// A function type: `result` from `params`.
