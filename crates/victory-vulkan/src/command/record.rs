@@ -504,6 +504,7 @@ impl CommandBuffer<'_> {
             api.cmd_bind_resource_heap(self.raw(), resources);
             api.cmd_bind_sampler_heap(self.raw(), samplers);
         }
+        crate::stats::heaps_bound();
     }
 
     /// Binds descriptor sets starting at `first_set`.

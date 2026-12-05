@@ -197,6 +197,15 @@ pub fn pass_opened() {
     PASSES.add(1);
 }
 
+/// One `vkCmdBindResourceHeapEXT` + `vkCmdBindSamplerHeapEXT` pair was
+/// recorded (P1). Counted so a run can prove the mirror was bound rather than
+/// inferring it from the counters around it.
+pub fn heaps_bound() {
+    HEAPS_BOUND.fetch_add(1, Relaxed);
+}
+
+static HEAPS_BOUND: AtomicU64 = AtomicU64::new(0);
+
 /// `bytes` went to an image by `vkCopyMemoryToImage`.
 pub fn host_copy(bytes: u64) {
     HOST_COPIES.fetch_add(1, Relaxed);
@@ -221,6 +230,7 @@ fn json() -> String {
         ("barriers_max_per_submission", BARRIERS.max.load(Relaxed)),
         ("passes_total", PASSES.total.load(Relaxed)),
         ("passes_max_per_submission", PASSES.max.load(Relaxed)),
+        ("descriptor_heaps_bound", HEAPS_BOUND.load(Relaxed)),
         ("host_copies", HOST_COPIES.load(Relaxed)),
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
         ("issued", ISSUED.load(Relaxed)),
