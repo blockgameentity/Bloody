@@ -1,8 +1,10 @@
 //! What a reduction can report about a console pixel format, and the pass
 //! table it renders (PLAN §24 R4).
 //!
-//! The reduction itself is a device job — a compute shader writing counts and
-//! extremes into a buffer — so this is the half that needs no device:
+//! [`reduce::probe`] is the CPU half: a readback's bytes reduced per channel,
+//! which a harness can run with no device at all. The reduction itself is a
+//! device job — a compute shader writing counts and extremes into a buffer —
+//! so this module is the half that needs no device:
 //! [`Reduction::of`] answers, for a DXGI format number, what a count of NaN or
 //! of infinity *means* there (a fact about the pass for a float, a meaningless
 //! number for a UNORM/SNORM, nothing at all for an integer), what a range's
@@ -23,8 +25,9 @@ pub enum Numeric {
     /// count of them is a fact about the pass and must be reported.
     Float,
     /// Three 9-bit mantissas sharing the texel's 5-bit exponent (R9G9B9E5):
-    /// still counted per texel, but a NaN is "exponent all ones and a mantissa
-    /// that is not zero", not `f32::is_nan` on a decoded value.
+    /// still counted per texel, but a decoded value is `mantissa * 2^(field -
+    /// 24)`, not a float's own exponent -- and field 31 is not an exponent but
+    /// the saturating end, so both counts are always zero there.
     SharedExponent,
     /// An integer decoded to [0, 1]: no NaN, no infinity, and a count of
     /// either would say nothing about the pass.
@@ -240,7 +243,8 @@ impl Reduction {
                 1,
                 Depth { float: true },
                 Linear,
-                Geometry::texel(4),
+                // The texel is 8 bytes: the depth word, then stencil and pad.
+                Geometry::texel(8),
             ),
             40 => (
                 "D32_FLOAT",
@@ -362,6 +366,8 @@ impl Reduction {
     }
 }
 
+mod reduce;
 mod report;
 
+pub use reduce::{probe, Channel, Probe};
 pub use report::{Pass, Report, Stats};
