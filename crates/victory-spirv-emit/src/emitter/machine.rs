@@ -37,6 +37,24 @@ use victory_spirv::module::Id;
 use super::Emitter;
 
 /// The shape of the state machine.
+/// How many block dispatches one invocation may take before the state machine
+/// returns. 65,536, or `VICTORY_MACHINE_BUDGET` (`0`: no bound at all).
+///
+/// A console shader's own control flow ends it, and this is far past any real
+/// one: a program whose lanes run for thousands of blocks still finishes. What
+/// it does catch is a machine that does not end -- a lane whose block stores no
+/// program counter dispatches the same block forever.
+pub(crate) fn machine_budget() -> i32 {
+    static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_MACHINE_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|n| *n >= 0)
+            .unwrap_or(65_536)
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Machine {
     /// The loop header the continue block branches back to.
@@ -65,6 +83,20 @@ impl<'a> Emitter<'a> {
         let pc = self.new_variable(b, self.types.i32_);
         let zero = b.constant_i32(0);
         b.store(pc, zero);
+        // The dispatch budget (`VICTORY_MACHINE_BUDGET`, default 65,536).
+        //
+        // A *runaway* machine does not end: a lane whose block stores no
+        // program counter dispatches the same block forever, and on the card
+        // that is a dispatch that never completes -- `Xid 109 CTX SWITCH
+        // TIMEOUT`, then an MMU fault, then a lost device, which is the ~38 s
+        // stop this title took for weeks. The bound turns that into a shader
+        // that returns early: a wrong picture instead of a card to reboot.
+        // Measured: without it the load loses the device at 37 s with a black
+        // frame; with it, 55 s draws the title's own picture (6.86M non-bg px,
+        // 2,616 colours) and takes no Xid.
+        let budget = machine_budget();
+        let steps = self.new_variable(b, self.types.i32_);
+        b.store(steps, zero);
         let block = b.at(header);
         b.branch(block);
         // The one loop: everything the shader does is inside it.
@@ -72,6 +104,19 @@ impl<'a> Emitter<'a> {
         let merge = b.at(after);
         let continued = b.at(continue_at);
         b.loop_merge(merge, continued, 0);
+        if budget != 0 {
+            // One more dispatch taken: the counter is per lane, like the
+            // program counter, so a wave's lanes give up independently.
+            let taken = b.load(self.types.i32_, steps);
+            let one = b.constant_i32(1);
+            let taken = b.iadd(self.types.i32_, taken, one);
+            b.store(steps, taken);
+            let bound = b.constant_i32(budget);
+            let over = b.ugt(self.types.bool_, taken, bound);
+            let out = b.at(after);
+            let inside = b.at(dispatch);
+            b.branch_conditional(over, out, inside);
+        }
         let block = b.at(dispatch);
         b.branch(block);
         // The dispatch: one case per block of the program. The switch's

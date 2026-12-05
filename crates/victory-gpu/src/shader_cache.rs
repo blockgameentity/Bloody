@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 37] = [
+const KEYED: [&str; 38] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -111,6 +111,9 @@ const KEYED: [&str; 37] = [
     // the guard silently absent, and `pointer_refused` a zero that means
     // nothing.
     "VICTORY_PTR_CHECK",
+    // The bound on the state machine's dispatches (`VICTORY_MACHINE_BUDGET`):
+    // a module that returns early is a different module.
+    "VICTORY_MACHINE_BUDGET",
 ];
 
 /// What identifies a translation beside its container: the translator
