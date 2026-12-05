@@ -435,6 +435,38 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   `R32G32B32A32_UINT` image then `vkCmdCopyImage` (P5 b off). CPU side: `cargo nextest run -p victory-vulkan
   g5_cpu g5_blocks` (shaders pass `spirv-val`, every slot/offset/extent is inside its buffer).
 
+### The ~40 s fault with `VICTORY_PTR_CHECK` on: measured, and not the guard
+
+(`target/loop/pc{1,2,3,4}` + `base1`, saved-profile copies in
+`/home/desu/gta6/agent-data/main-load-fix`, default pad, `--max-rss 16384`,
+revision `05898cf` and `03030e1`.)
+
+- **The guard never fired, and then it never ran.** The first checked runs
+  reported 99-103 table publishes, 8 admitted ranges and **0 refusals**: the
+  switch was not in `shader_cache`'s `KEYED` list *or* in `fast_cache`'s
+  `PROBE_VARS`, so the cache served the module translated without it. Both are
+  fixed (`05898cf`, `a4b7e52`). No checked run has been made since.
+- **What the kernel log said was the probe, not the title.** 24 of this boot's
+  first 28 Xid 31s were `device::fault::` at `0x1813fe_000dead0` -- the
+  `VICTORY_PTR_CHECK`-independent fault probe in `device/fault.rs`, run by a
+  plain `cargo nextest run -p victory-vulkan` -- and the probe's own module was
+  invalid (a pointer constant that cannot exist). It is now the validated form
+  and `#[ignore]`d with the reason.
+- **The blocker reproduces without the guard and unchanged**: `pc4`
+  (`VICTORY_PTR_CHECK=1`) and `base1` (no switches) both end on
+  `Xid 109 CTX SWITCH TIMEOUT` at ~38-42 s, 6,512 and 6,723 frames, blank
+  final frame. The commands in flight are a run of `push_descriptor_buffer`
+  commands with `null host pipeline was bound: the bind is dropped` (158
+  GRAPHICS + 64 COMPUTE) immediately before, and the pipeline book says those
+  keys are `still being made on a worker (async compiling)`: the draw runs with
+  no pipeline bound at all. That is the shape to chase next -- a bind dropped
+  because the async compile had not finished, in a pass whose draws then read
+  whatever state the list had.
+- **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
+  `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
+  hash a *plain* run then loads would have its guard read slot 62, which an
+  unchecked run does not write.
+
 ## Commits and README Status
 
 **Commit as soon as a change measurably moves a number** the report prints
