@@ -99,6 +99,15 @@ fn op(out: &mut Vec<u32>, code: u32, operands: &[u32]) {
 /// `OpConvertUToPtr` of a constant and an `OpStore`. Built here rather than
 /// embedded as words (the asset policy refuses long hex runs); validated once
 /// with `spirv-val --target-env vulkan1.3`.
+///
+/// **This is the only form `spirv-val` accepts.** An earlier version used a
+/// `%6 ptr PhysicalStorageBuffer u32` *constant* as the store's pointer, which
+/// the serialised module global output refuses -- it is neither a typed
+/// constant (only scalar, vector and null pointer constants exist) nor a pointee
+/// a constant could name -- so the probe never built. The pointer is the
+/// `OpConvertUToPtr` result, as it must be, and the store's `Aligned` operand is
+/// a constant `u32`, not a literal, which is the other shape the assembler
+/// rejects.
 fn store_to_garbage() -> Vec<u32> {
     let mut m = vec![0x0723_0203, 0x0001_0600, 0x0007_0000, 11, 0];
     op(&mut m, 17, &[1]); // Capability Shader
@@ -117,13 +126,14 @@ fn store_to_garbage() -> Vec<u32> {
     op(&mut m, 33, &[3, 2]); // %3 void()
     op(&mut m, 21, &[4, 32, 0]); // %4 u32
     op(&mut m, 21, &[5, 64, 0]); // %5 u64
-    op(&mut m, 32, &[6, 5349, 4]); // %6 ptr PhysicalStorageBuffer u32
-    op(&mut m, 43, &[5, 7, 0xdead_0000, 0]); // %7 = 0xdead0000
-    op(&mut m, 43, &[4, 8, 1]); // %8 = 1
+    op(&mut m, 43, &[4, 6, 4]); // %6 = 4 u32, the word the store writes
+    op(&mut m, 32, &[7, 5349, 4]); // %7 ptr PhysicalStorageBuffer u32
+    op(&mut m, 43, &[5, 8, 0xdead_0000, 0]); // %8 = 0xdead0000, as a u64
+    op(&mut m, 43, &[4, 9, 4]); // %9 = 4 u32, the store's alignment
     op(&mut m, 54, &[2, 1, 0, 3]); // Function %1
-    op(&mut m, 248, &[9]); // Label
-    op(&mut m, 120, &[6, 10, 7]); // %10 = ConvertUToPtr %7
-    op(&mut m, 62, &[10, 8, 2, 4]); // Store %10 %8 Aligned 4
+    op(&mut m, 248, &[10]); // Label
+    op(&mut m, 120, &[7, 11, 8]); // %11 = ConvertUToPtr %7 %8
+    op(&mut m, 62, &[11, 6, 2, 9]); // Store %11 %6 Aligned %9
     op(&mut m, 253, &[]); // Return
     op(&mut m, 56, &[]); // FunctionEnd
     m
@@ -196,7 +206,15 @@ mod tests {
     /// Provokes a real GPU fault and asks what the driver says. The point is
     /// the measurement (printed with `--no-capture`): whether NVIDIA names an
     /// address. The assertion is only that the loss is reported at all.
+    ///
+    /// **Opt-in** (`VICTORY_GATES=fault`), like every other device test that
+    /// touches the card: the store loses the device on purpose, and every such
+    /// loss is an Xid 31 the guard counts. This boot's kernel log has 28 of
+    /// them, 24 at `0x1813fe_000dead0` -- this probe's own address -- from plain
+    /// `cargo nextest run -p victory-vulkan`, which buried the one fault the
+    /// investigation was about (`0x1813f8_009262ff`, the title's).
     #[test]
+    #[ignore = "loses the device on purpose: it counts as a GPU strike and buries a real fault's history"]
     fn a_store_to_garbage_names_itself() {
         let Ok(Some(device)) = crate::device::create(c"victory-fault-test", &[]) else {
             return;
