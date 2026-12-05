@@ -268,6 +268,17 @@ pub fn soak_with_env(
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
+            // The child ended on its own: with no reason recorded, one run's
+            // report read `exit still running` and every later line was a
+            // post-mortem of a process that was already gone. Said here, where
+            // the exit is first seen, so `stopped` always names the end.
+            if stopped.is_none() {
+                stopped = Some(if status.success() {
+                    "exited on its own (success)"
+                } else {
+                    "exited on its own (non-zero)"
+                });
+            }
             break Some(status);
         }
         if stop_matched.load(Ordering::Acquire) {
