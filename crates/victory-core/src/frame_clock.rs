@@ -40,6 +40,8 @@ struct Clock {
     breaks: AtomicU64,
     /// The frame (present count) the last break was counted in, plus one.
     broken_in: AtomicU64,
+    /// The title time the last `VICTORY_TRACE_DT` line ended at.
+    reported: AtomicU64,
 }
 
 thread_local! {
@@ -117,6 +119,41 @@ pub fn break_after(step: u64) -> u64 {
     (step * 6).max(100_000_000)
 }
 
+/// `VICTORY_TRACE_DT=<path>`: one `<frame> <dt_ns>` line per present, the
+/// delta the *title's own* clock advanced since the previous one.
+///
+/// That is the number an integrator sees: a locked clock advances exactly one
+/// step per present, and a break (a title that waited on time) shows up as a
+/// spike, which is the thing this exists to find -- a varied or zero delta
+/// breaks a physics step, and a report of min/median/max asks this file.
+/// Unset, nothing opens and nothing is written.
+pub fn trace_dt(text: Option<&str>) -> Option<std::path::PathBuf> {
+    text.filter(|t| !t.trim().is_empty()).map(std::path::PathBuf::from)
+}
+
+/// The trace's file, opened once and appended to from the presenting thread.
+struct Sink(std::sync::Mutex<std::fs::File>);
+
+impl Sink {
+    /// The file at `path`, created or replaced: a second run into the same
+    /// path is that run's trace, not the two runs'.
+    fn open(path: &std::path::Path) -> Option<Sink> {
+        std::fs::File::create(path).ok().map(|f| Sink(std::sync::Mutex::new(f)))
+    }
+
+    fn write(&self, line: &str) {
+        use std::io::Write;
+        // A full disk loses the trace, never the frame.
+        let _ = self.0.lock().map(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
+/// One line of the delta trace: the frame it ends, and how far the title's
+/// clock moved since the previous present.
+pub fn trace_line(frame: u64, dt_ns: u64) -> String {
+    format!("{frame} {dt_ns}\n")
+}
+
 impl Clock {
     fn new(step: u64) -> Clock {
         Clock {
@@ -127,16 +164,34 @@ impl Clock {
             presents: AtomicU64::new(0),
             breaks: AtomicU64::new(0),
             broken_in: AtomicU64::new(0),
+            reported: AtomicU64::new(0),
         }
     }
 
     fn present(&self, real_ns: u64) {
         let high = self.high.load(Ordering::Acquire);
         let floor = self.floor.load(Ordering::Acquire);
+        // `VICTORY_TRACE_DT`: the title's own clock's delta for this frame,
+        // written before the floor moves so it is this frame's step.
+        self.note_delta(high);
         // Above anything returned, so no thread sees time go back.
         self.floor.store((floor + self.step).max(high + TICK_NS), Ordering::Release);
         self.last_present.store(real_ns, Ordering::Release);
         self.presents.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Appends one `VICTORY_TRACE_DT` line for the frame ending at title time
+    /// `at`, and remembers `at` for the next one. Nothing happens unset.
+    fn note_delta(&self, at: u64) {
+        static SINK: OnceLock<Option<Sink>> = OnceLock::new();
+        let sink = SINK.get_or_init(|| {
+            let path = trace_dt(std::env::var("VICTORY_TRACE_DT").ok().as_deref())?;
+            Sink::open(&path)
+        });
+        let Some(sink) = sink else { return };
+        let previous = self.reported.swap(at, Ordering::AcqRel);
+        let frame = self.presents.load(Ordering::Acquire);
+        sink.write(&trace_line(frame, at.saturating_sub(previous)));
     }
 
     fn now(&self, real_ns: u64) -> u64 {
@@ -225,6 +280,26 @@ mod tests {
         c.present(wait + 61 * MS);
         let relocked = c.now(wait + 61 * MS);
         assert!(relocked > free + 10 * MS, "{relocked}");
+    }
+
+    /// `VICTORY_TRACE_DT` is the switch, and an unset or blank value opens no
+    /// file: the trace must cost a run nothing it did not ask for.
+    #[test]
+    fn the_delta_trace_is_off_unless_a_path_is_named() {
+        assert_eq!(trace_dt(None), None);
+        assert_eq!(trace_dt(Some("")), None);
+        assert_eq!(trace_dt(Some("   ")), None);
+        assert_eq!(
+            trace_dt(Some("/tmp/trace-dt.txt")),
+            Some(std::path::PathBuf::from("/tmp/trace-dt.txt"))
+        );
+    }
+
+    /// The line a report's parser reads: the frame, a space, the delta.
+    #[test]
+    fn a_trace_line_is_the_frame_and_the_delta() {
+        assert_eq!(trace_line(7, 16_000_000), "7 16000000\n");
+        assert_eq!(trace_line(0, 0), "0 0\n");
     }
 
     #[test]
