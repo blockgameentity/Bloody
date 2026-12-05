@@ -1,8 +1,20 @@
 # PLAN: memory homes, textures and a stall-free GPU path on Vulkan 1.4
 
-Status: revision 3, 2026-12-04. **P0 is under way** (see §0); nothing past P0
-is implemented. The user owns the order. Every phase ends in a measurement and
-a commit (AGENTS.md "Commits"); no phase is done on reasoning alone.
+Status: revision 4, 2026-12-05. **P0 done; P4, P5(a) and P5(b) landed and on
+by default; P1 is next.** See §0 for what is measured and what is not. The user
+owns the order. Every phase ends in a measurement and a commit (AGENTS.md
+"Commits"); no phase is done on reasoning alone.
+
+**State on 2026-12-05** (trust this over older bullets):
+- Gates G1, G2, G4, G5, G6 **PASS**; G3 still refused (it faulted the card).
+- P4 image suballocation **merged and measured** (P4B: BAR1 per 256 MiB block).
+- P5(a) lazy textures and P5(b) staging uploads **merged and on by default**
+  (staging is the BAR1 fix).
+- The black composite frame is **fixed** (Set 1 slot mask, `2bc90ef`), and the
+  root-parameter ring no longer overwrites slices in flight (`3fdcc78`).
+- **Not done:** P1, P2, P3, P5(c), P6-P12. A 60 s game load still stops at
+  ~38 s on Xid 31 MMU at `0x1813f8_009262ff`; the title has not passed the
+  loading screen.
 
 Labels used throughout: **[device]** = read from `vulkaninfo` on this machine
 (2026-12-04); **[measured]** = from a soak, with its output dir; **[code]** =

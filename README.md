@@ -14,7 +14,14 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. Revision `2bc90ef` (2026-12-05) for the game-load run below.
 
-**Where it stops: the game loads, streams its textures and draws its own picture.** The first-run flow, the legal screens, Settings, the loading key art and the game load all render; with a saved profile the title goes on into the game load, streams its textures through DirectStorage and presents the title's own frame at 3840x2160. The old BAR1 exhaustion and the GPU timeline freezes that followed it are gone, and so is the black frame.
+**Where it stops: the game loads, streams its textures and draws its own
+picture for 20 s; at ~38 s a single GPU submission never completes and the
+driver reports Xid 31 (see below).** The first-run flow, the legal screens,
+Settings, the loading key art and the game load all render; with a saved
+profile the title goes on into the game load, streams its textures through
+DirectStorage and presents the title's own frame at 3840x2160. The old BAR1
+exhaustion and the GPU timeline freezes that followed it are gone, and so is
+the black frame. It has not yet reached gameplay.
 
 Game load (saved-profile copy, default pad, `--for 20 --max-rss 16384`, staging uploads + P4 image blocks + the Set 1 slot-mask fix, `target/loop/main-load-fix`):
 
@@ -27,6 +34,8 @@ Game load (saved-profile copy, default pad, `--for 20 --max-rss 16384`, staging 
 | Textures | 32,936 staging uploads, 0 host copies; 22 pipelines built, 0 translation refusals, 0 readback timeouts |
 | Memory | **11.4 GB peak RSS**, **12.1 GB VRAM** (this process) |
 | Validation | 0 VUIDs; the dynamic color-write-mask VUID was fixed in `5c221bb` |
+
+**A 60 s run does not get further.** With the same build, the saved-profile game load stops at ~38 s: the GPU never completes one submission, the driver reports **Xid 31 MMU at `0x1813f8_009262ff`**, and the device is lost (the last captured frame is black). Two suspects are ruled out: `VICTORY_SKIP_PIPELINES=682e3ecc7c05a276` still faults (39.1 s, `0x1813f3_01f32ce0`), and the fault address is nowhere near the resource heap (`0xF4700000..0xF6D00000`, 1,245,184 descriptors) or our device addresses (`0x53f0_40000`). Three runs fault at a stable `0x1813f?` base with a small offset, the shape of a title word used as a pointer. So the title has **not** passed the loading screen; the 20 s numbers above are where it is proven.
 
 The black frame was a slot-index bug, not a black texture: the emitter masked the Set 1 texture slot with `& 255`, but Set 1 has 65,536 entries and the texture rings use slots 128 and up. The full-screen composite (`331104cb50a9654b`) sampled slot 319 and read slot 63 — a different texture. The mask is now `SAMPLED_COUNT - 1` (`2bc90ef`).
 
