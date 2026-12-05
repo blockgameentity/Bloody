@@ -113,6 +113,47 @@ pub fn issued(value: u64) {
     publish();
 }
 
+/// Blocks until the GPU has run everything that named root-parameter slice
+/// `idx`, when `lap` says the ring has come round to it at least once.
+///
+/// A slice is reused only after the GPU has executed the submission that last
+/// carried a draw reading it. Rewriting it earlier hands that draw another
+/// draw's root arguments -- wrong device addresses and wrong descriptors, which
+/// on this driver is a hang rather than a validation message (the 60 s run:
+/// 39,547 slices overwritten in flight, then Xid 109 CTX SWITCH TIMEOUT). The
+/// first lap is free: every slice is still untouched.
+pub fn await_slice(idx: u64, lap: u64) {
+    if lap == 0 {
+        return;
+    }
+    let then = SLICE_STAMPS[idx as usize].load(Relaxed);
+    if then == 0 || reached(then) {
+        return;
+    }
+    let deadline = Instant::now() + SLICE_WAIT;
+    let Some(timeline) = TIMELINE.lock().as_ref().cloned() else {
+        return;
+    };
+    loop {
+        SLICE_WAITS.fetch_add(1, Relaxed);
+        match timeline.wait_up_to(then, SLICE_WAIT.min(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))) {
+            Ok(true) => {
+                DONE.fetch_max(then, Relaxed);
+                return;
+            }
+            Ok(false) if Instant::now() >= deadline => return,
+            Ok(false) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// How long [`await_slice`] lets the GPU take before giving up and writing
+/// anyway. A hung device must not stall the title forever.
+const SLICE_WAIT: Duration = Duration::from_millis(2000);
+
+static SLICE_WAITS: AtomicU64 = AtomicU64::new(0);
+
 /// A root-parameter slice `idx` was written for a draw: counts it, and notes
 /// when it overwrites a slice a submission that has not run still reads.
 pub fn slice_written(idx: u64) {
@@ -171,6 +212,7 @@ fn json() -> String {
         ("slices_max_per_submission", SLICES.max.load(Relaxed)),
         ("slice_ring", PARAMETERS_SLICES),
         ("slice_overwrites_inflight", SLICE_OVERWRITES_INFLIGHT.load(Relaxed)),
+        ("slice_waits", SLICE_WAITS.load(Relaxed)),
         ("texture_binds", BINDS.total.load(Relaxed)),
         ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
         ("slot_rebinds", SLOT_REBINDS.load(Relaxed)),

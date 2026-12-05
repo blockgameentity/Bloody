@@ -523,9 +523,18 @@ static PARAMETERS_COHERENT: std::sync::atomic::AtomicBool =
 /// (a multiple of 256, satisfying every GPU's `minStorageBufferOffsetAlignment`).
 pub const PARAMETERS_SLICE_BYTES: u64 = 512;
 
-/// Ring capacity: 4096 per-draw parameter slices = 2 MiB, eliminating races
-/// between draws in a frame and between consecutive frames.
-pub const PARAMETERS_SLICES: u64 = 4096;
+/// Ring capacity: 65,536 per-draw parameter slices = 32 MiB.
+///
+/// It was 4,096 (2 MiB), which a scene load overruns: the 60 s saved-profile
+/// run recorded a submission with 31,807 slices, and 39,547 slices were
+/// overwritten while the submission that named them had not run. A slice that
+/// is rewritten under a draw that has not executed is that draw reading
+/// another draw's root arguments -- wrong addresses, wrong descriptors, and on
+/// this driver a hang (Xid 109 CTX SWITCH TIMEOUT at 41.6 s).
+///
+/// [`write_slice`] now also waits for the GPU before reusing a slice it has
+/// not reached, so the size only decides how often that wait happens.
+pub const PARAMETERS_SLICES: u64 = 65_536;
 
 /// Total size of the parameters ring buffer.
 pub const PARAMETERS_BYTES: u64 = PARAMETERS_SLICE_BYTES * PARAMETERS_SLICES;
@@ -627,7 +636,14 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         return 0;
     };
     trace_words(words);
-    let idx = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PARAMETERS_SLICES;
+    let turn = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let idx = turn % PARAMETERS_SLICES;
+    // The GPU must have run everything that named this slice before it is
+    // rewritten: a draw whose root arguments are replaced under it reads
+    // another draw's addresses. Only after a full lap is any wait possible, so
+    // the steady state is one `vkGetSemaphoreCounterValue` per slice and a
+    // wait only when the ring actually laps the GPU.
+    crate::stats::await_slice(idx, turn / PARAMETERS_SLICES);
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
     let seq_index = u64::from(idx);
     crate::stats::slice_written(seq_index);
