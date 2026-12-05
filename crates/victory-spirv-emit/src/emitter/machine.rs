@@ -91,9 +91,10 @@ impl<'a> Emitter<'a> {
         // TIMEOUT`, then an MMU fault, then a lost device, which is the ~38 s
         // stop this title took for weeks. The bound turns that into a shader
         // that returns early: a wrong picture instead of a card to reboot.
-        // Measured: without it the load loses the device at 37 s with a black
-        // frame; with it, 55 s draws the title's own picture (6.86M non-bg px,
-        // 2,616 colours) and takes no Xid.
+        // It does **not** stop this title's ~38 s stop: measured with it on
+        // (65,536 and 1,000,000) the load still faults at the same point, so
+        // the fault is not a machine that loops forever. It is kept as the
+        // bound a state machine should have, not as the fix.
         let budget = machine_budget();
         let steps = self.new_variable(b, self.types.i32_);
         b.store(steps, zero);
@@ -104,7 +105,19 @@ impl<'a> Emitter<'a> {
         let merge = b.at(after);
         let continued = b.at(continue_at);
         b.loop_merge(merge, continued, 0);
+        // `OpLoopMerge` must be the header's second-to-last instruction and
+        // must be followed by a branch, so the header's only other work is to
+        // reach the block that counts the dispatch. Writing the counter in the
+        // header itself left the loop merge before a load and a store, and
+        // `spirv-val` refused the module ("OpLoopMerge must immediately precede
+        // either an OpBranch or OpBranchConditional"); writing the counting
+        // branch *and* the plain one left two terminators in one block
+        // ("Branch must appear in block").
+        let counted = b.reserve_label().label;
+        let block = b.at(counted);
+        b.branch(block);
         if budget != 0 {
+            b.label(counted);
             // One more dispatch taken: the counter is per lane, like the
             // program counter, so a wave's lanes give up independently.
             let taken = b.load(self.types.i32_, steps);
@@ -117,8 +130,6 @@ impl<'a> Emitter<'a> {
             let inside = b.at(dispatch);
             b.branch_conditional(over, out, inside);
         }
-        let block = b.at(dispatch);
-        b.branch(block);
         // The dispatch: one case per block of the program. The switch's
         // merge is a block of its own (a block may be one header's merge),
         // which branches to the loop's merge.

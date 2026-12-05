@@ -4,10 +4,17 @@
 //! twice on 2026-12-04, both times after runs had faulted it earlier in the
 //! same boot (history in [`crate::gpu_strikes`]).
 //!
-//! **The boot-wide lock is gone** (user decision, 2026-12-05): it refused every
-//! run until a reboot after two faulting runs, which made GPU work hostage to
-//! any earlier mistake in the boot. [`preflight`] now only reports what this
-//! boot's kernel log and strike ledger hold; it never refuses.
+//! **The limit is back, and it was the removal that cost the desktop**
+//! (2026-12-05, 04:00). A session that could not be refused ran **46 faulting
+//! runs** (`Xid 109 CTX SWITCH TIMEOUT` then `Xid 31` MMU fault) between 03:27
+//! and 04:00 in one boot, and each one fed a driver that had already faulted:
+//! at 04:00:10 the card locked for every client (`RC watchdog: GPU is probably
+//! locked`, `Xid 8` for the desktop's own compositor) and the machine had to be
+//! rebooted. So [`preflight`] refuses again once this boot has used up
+//! [`crate::gpu_strikes::limit`] faulting runs, and after any card-level line:
+//! one mistake costs nothing, a run of them ends GPU work until a reboot.
+//! `VICTORY_GPU_STRIKES=<n>` is the user's hand on that number, and
+//! `VICTORY_GPU_GUARD=off` is the escape hatch for one deliberate run.
 //!
 //! **During a run** ([`Watch`]) is the protection that stays: stop the child at
 //! the first card-level line, or at the first channel fault of its own process
@@ -158,9 +165,13 @@ pub fn assess(log: &str, strikes: &[Strike], limit: usize) -> std::result::Resul
     Ok(runs.len())
 }
 
-/// Reports what this boot's GPU history holds. Never refuses: the boot-wide
-/// lock was removed at the user's request. The in-run [`Watch`] is what stops
-/// a run that faults the card.
+/// Reports what this boot's GPU history holds, and refuses when this boot has
+/// already used up its run of faults.
+///
+/// Refusing is what a session cannot do for itself: every run of the
+/// 2026-12-05 03:27-04:00 cascade saw its own `Xid` and started another one.
+/// The check is per boot, so a single fault (or two, or
+/// `VICTORY_GPU_STRIKES`) costs nothing and a reboot lifts it.
 pub fn preflight() -> Result<()> {
     if disabled() {
         println!("gpu guard      OFF (VICTORY_GPU_GUARD=off)");
@@ -173,7 +184,10 @@ pub fn preflight() -> Result<()> {
         String::new()
     });
     match assess(&log, &strikes, limit) {
-        Err(why) => println!("gpu guard      note: {why}"),
+        Err(why) => {
+            println!("gpu guard      REFUSED: {why}");
+            bail!("gpu guard: {why}");
+        }
         Ok(0) => println!("gpu guard      ok (no faults this boot; limit {limit} faulting runs per boot)"),
         Ok(n) => println!(
             "gpu guard      ok, but {n} of {limit} strikes this boot: {} more faulting run ends GPU work until a reboot",
@@ -288,10 +302,11 @@ mod tests {
         assert!(assess("", &[stuck], 2).is_err());
     }
 
-    /// The boot-wide lock is gone: preflight reports the history and returns
-    /// Ok even when assess would have refused before.
+    /// A boot with no faults is allowed: the limit only ends a run of them.
+    /// (The refusal half needs a boot with faults and cannot be asserted on a
+    /// machine that has none, so `assess` carries that row.)
     #[test]
-    fn preflight_never_refuses() {
+    fn preflight_allows_a_clean_boot() {
         assert!(preflight().is_ok());
     }
 

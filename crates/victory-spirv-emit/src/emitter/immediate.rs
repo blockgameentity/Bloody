@@ -100,8 +100,22 @@ impl<'a> Emitter<'a> {
             // no trap that a driver must honour in every case, so the lane
             // ends: `OpReturn` is what the console's `s_trap` amounts to once
             // the program has already misbehaved.
+            //
+            // In the state machine a block may **not** return either, for the
+            // same reason `s_endpgm` may not: a return from inside the loop
+            // leaves it "via an edge that is not its merge", and `spirv-val`
+            // refuses the whole module. So a trap retires the lane exactly as
+            // a finished program does, and the dispatcher's default case is
+            // what leaves.
             "s_trap" => {
-                b.return_void();
+                if let Some(machine) = self.machine {
+                    let done = b.constant_i32(-1);
+                    b.store(machine.pc, done);
+                    let next = b.at(machine.continue_at);
+                    b.branch(next);
+                } else {
+                    b.return_void();
+                }
                 self.returned = true;
                 Ok(())
             }

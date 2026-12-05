@@ -110,6 +110,24 @@ impl<'a> Emitter<'a> {
 
     /// Runs one instruction of block `i` under its guard.
     pub(crate) fn guarded(&mut self, b: &mut Builder, i: usize, at: usize, inst: &Inst) {
+        // A barrier is **never** per-lane, whatever guard the lane analysis
+        // put on it.
+        //
+        // `OpControlBarrier` executes in uniform control flow or it hangs the
+        // wave: every lane of the workgroup must reach the same barrier. A
+        // guard opens an `if (lane in EXEC) { ... }`, so a barrier inside one
+        // is reached by some invocations and not others -- on the console a
+        // wave-wide barrier under a divergence is a documented no-op for the
+        // lanes outside it, on the card it is a wait nothing will release.
+        // That is the shape of `Xid 109 CTX SWITCH TIMEOUT`, and it is why a
+        // barrier is closed out of any guard it inherits: what follows the
+        // barrier is deliberately in every lane's control flow, which is what
+        // an LDS handshake means.
+        if inst.name() == "s_barrier" {
+            self.close_guard(b);
+            self.instruction(b, inst);
+            return;
+        }
         let guard = self.st.guards.get(i).and_then(|g| g.get(at)).copied().flatten();
         let Some(guard) = guard else {
             self.close_guard(b);
