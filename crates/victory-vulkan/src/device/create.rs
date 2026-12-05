@@ -374,6 +374,9 @@ fn open(
         // adapter lists it; `Device::extensions.descriptor_heap` records
         // whether it came back, and `VICTORY_CAPS_MASK` can hide it.
         vk::EXT_DESCRIPTOR_HEAP_NAME,
+        // P1's shader side: `SPV_KHR_untyped_pointers` is what a heap-index
+        // access is written with.
+        vk::KHR_SHADER_UNTYPED_POINTERS_NAME,
         vk::EXT_MULTI_DRAW_NAME,
         vk::EXT_CONDITIONAL_RENDERING_NAME,
         ROBUSTNESS_2_NAME,
@@ -562,6 +565,7 @@ fn open(
         buffer_device_address: want_bda || want_ext_bda,
         descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
         descriptor_heap: enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME),
+        shader_untyped_pointers: enabled.contains(&vk::KHR_SHADER_UNTYPED_POINTERS_NAME),
         multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
         conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),
         robustness2: want_robust,

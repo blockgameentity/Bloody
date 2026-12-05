@@ -21,6 +21,11 @@ pub struct Extensions {
     /// and no stamping. Hidden by `VICTORY_CAPS_MASK=descriptor_heap` so the
     /// descriptor-buffer fallback is measurable on this card.
     pub descriptor_heap: bool,
+    /// `VK_KHR_shader_untyped_pointers`: what makes `OpUntypedVariableKHR` and
+    /// `OpUntypedAccessChainKHR` legal, which is how a shader indexes a
+    /// descriptor heap (G4's form, `gates/g4_shader.rs`). Only the gate asked
+    /// for it until P1; without it a heap-indexed shader cannot be created.
+    pub shader_untyped_pointers: bool,
     /// `VK_EXT_multi_draw`: several draws behind one call, which is what a
     /// console command signature that concatenates draw arguments becomes.
     pub multi_draw: bool,
@@ -194,6 +199,7 @@ impl Extensions {
             buffer_device_address = self.buffer_device_address,
             descriptor_buffer = self.descriptor_buffer,
             descriptor_heap = self.descriptor_heap,
+            shader_untyped_pointers = self.shader_untyped_pointers,
             multi_draw = self.multi_draw,
             conditional_rendering = self.conditional_rendering,
             robustness2 = self.robustness2,

@@ -289,6 +289,9 @@ impl CapsMask {
     pub(super) fn hide_caps(self, mut caps: Caps) -> Caps {
         if self.hides(Feature::DescriptorHeap) {
             caps.descriptor_heap = false;
+            // The heap is useless without a shader form that indexes it, so
+            // hiding the heap hides the untyped pointers with it.
+            caps.shader_untyped_pointers = false;
         }
         if self.hides(Feature::HostImageCopy) {
             caps.host_image_copy = false;
