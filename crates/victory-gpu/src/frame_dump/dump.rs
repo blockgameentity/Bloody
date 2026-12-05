@@ -83,8 +83,14 @@ pub fn probe_inputs(
         .collect()
 }
 
-/// The plan's row for one reduced target: the NaN and infinity counts, and the
-/// first channel's range and mean -- the numbers a table has room for.
+/// The plan's row for one reduced target: the NaN and infinity counts, the
+/// first channel's range and mean, and how many texels were not zero -- the
+/// numbers a table has room for.
+///
+/// Every one of them comes from the reduction. A channel that held no finite
+/// value reads 0 for its range, which is what an empty target's row is, and
+/// `nonzero` is the channel's own count: a pass that drew nothing shows 0 out
+/// of `total` rather than a range that looks like content.
 fn stats_of(measured: &victory_formats::range_probe::Probe) -> Stats {
     let row = measured.stats();
     let first = measured.channels[0];
@@ -93,8 +99,8 @@ fn stats_of(measured: &victory_formats::range_probe::Probe) -> Stats {
         infinite: row.inf,
         min: first.min.unwrap_or(0.0),
         max: first.max.unwrap_or(0.0),
-        mean: 0.0,
-        nonzero: 0,
+        mean: first.mean().unwrap_or(0.0),
+        nonzero: first.nonzero,
         total: row.units,
     }
 }
@@ -148,8 +154,11 @@ mod tests {
         let stats = out[0].stats.expect("a decoded target is measured");
         assert_eq!(stats.total, 2, "two texels were reduced");
         assert_eq!((stats.nan, stats.infinite), (0, 0));
-        // The first channel runs 0.0 .. 8.0, which is the row's range.
+        // The first channel runs 0.0 .. 8.0, with a mean of 4.0 over its two
+        // texels and one of them not zero.
         assert_eq!((stats.min, stats.max), (0.0, 8.0));
+        assert_eq!(stats.mean, 4.0);
+        assert_eq!(stats.nonzero, 1, "the second texel is the written one");
     }
 
     #[test]

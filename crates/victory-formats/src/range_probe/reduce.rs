@@ -32,6 +32,12 @@ pub struct Channel {
     /// infinity.
     pub nan: u64,
     pub inf: u64,
+    /// The finite values' sum, and how many there were: a mean is the two, and
+    /// a channel with none reads `None` rather than a zero that looks measured.
+    pub sum: f64,
+    pub finite: u64,
+    /// Values that were not exactly zero: how much of the target was written.
+    pub nonzero: u64,
 }
 
 impl Channel {
@@ -41,7 +47,15 @@ impl Channel {
         max: None,
         nan: 0,
         inf: 0,
+        sum: 0.0,
+        finite: 0,
+        nonzero: 0,
     };
+
+    /// The mean of the finite values, or `None` when the channel held none.
+    pub fn mean(&self) -> Option<f32> {
+        (self.finite > 0).then(|| (self.sum / self.finite as f64) as f32)
+    }
 
     /// Folds one value in: a NaN only counts (it would poison min and max),
     /// an infinity counts and still ranges.
@@ -53,6 +67,11 @@ impl Channel {
         if value.is_infinite() {
             self.inf += 1;
         }
+        if value != 0.0 {
+            self.nonzero += 1;
+        }
+        self.sum += f64::from(value);
+        self.finite += 1;
         self.min = Some(self.min.map_or(value, |min| min.min(value)));
         self.max = Some(self.max.map_or(value, |max| max.max(value)));
     }
