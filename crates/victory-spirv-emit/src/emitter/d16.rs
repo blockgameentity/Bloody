@@ -15,6 +15,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::memory_guard::DWORD;
 use super::names::ReadValue;
 use super::trans::Glsl;
 use super::{Emitter, unsupported};
@@ -68,7 +69,19 @@ impl<'a> Emitter<'a> {
         // last one written keep their contents.
         let scratch: Vec<Id> = (0..channels).map(|_| self.new_variable(b, i32_)).collect();
         let zero64 = b.constant_u64(0);
-        let ok = b.inotequal(self.types.bool_, base_u64, zero64);
+        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        // `VICTORY_PTR_CHECK`: the same admission test the full-width load
+        // takes, so a half-width read is refused outside every imported range
+        // instead of faulting. The span is the channels' dwords: `channels`
+        // halves live two to a dword, so `(channels + 1) / 2` of them.
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let span = u64::from(channels.div_ceil(2)) * u64::from(DWORD);
+                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let else_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;

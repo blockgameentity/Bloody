@@ -24,20 +24,20 @@
 //! dropped: nothing in this backend produces one), does the bounded linear scan
 //! of [`MAX_ENTRIES`], and increments a counter the host reads back.
 //!
-//! **Two of the four sites are wired and tested**: `Emitter::guarded_load_u64`
-//! and `Emitter::guarded_store_u64`. The store needed no `OpSelect` after all --
-//! the branch that already tests the address is the guard. Its fixture loads a
-//! descriptor from the table and then stores through it, because the tracer
-//! (`resource.rs`) refuses a descriptor that was neither loaded nor built; the
-//! destination SGPRs live in the SMEM `data` field, bits 6..12 of the opcode.
+//! **Three of the four sites are wired**: `Emitter::guarded_load_u64`,
+//! `Emitter::guarded_store_u64` and `d16`'s load. The store needed no
+//! `OpSelect` after all -- the branch that already tests the address is the
+//! guard. The load and store each have a fixture; the `d16` site does not yet,
+//! so it is code without its own test. A fixture that loads a descriptor has to
+//! load it *from the table* and then use it, because the tracer (`resource.rs`)
+//! refuses a descriptor that was neither loaded nor built, and the destination
+//! SGPRs live in the SMEM `data` field, bits 6..12 of the opcode.
 //!
-//! What the remaining two need:
+//! What the remaining one needs:
 //! 1. **The read-modify-write.** `buffer_atomic` must not touch memory at all
 //!    on a miss, which is a selection around the whole atomic and a returned
 //!    zero, not a guarded address.
-//! 3. **The half-width read.** `d16`'s load has its own guarded selection
-//!    (`emitter::d16`) and would need the same admission test inside it.
-//! 4. **The insertion points, restated.** `Emitter::guarded_load_u64`,
+//! 2. **The insertion points, restated.** `Emitter::guarded_load_u64`,
 //!    `guarded_store_u64` (`emitter::memory_guard`), `buffer_atomic`
 //!    (`emitter::buffer_atomic`) and `d16`'s load each test an address
 //!    against zero and then convert it with `OpConvertUToPtr`. The check

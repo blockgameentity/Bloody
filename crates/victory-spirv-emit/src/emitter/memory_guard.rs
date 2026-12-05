@@ -25,7 +25,7 @@ use super::{Emitter, SAMPLED_COUNT};
 use crate::Error;
 
 /// Alignment of a 32-bit dword access.
-const DWORD: u32 = 4;
+pub(super) const DWORD: u32 = 4;
 
 /// Maximum clamped byte offset within an imported range.
 const IMPORT_SPAN: u32 = 64 * 1024 * 1024;
