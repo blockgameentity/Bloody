@@ -390,7 +390,10 @@ fn the_switch_on_declares_the_table_and_counts_the_misses() {
                 && i.operands.get(2) == Some(&push_constant)
         })
         .count();
-    assert_eq!(carried, 1, "one push constant: the table's address");
+    // No push constant any more (`9643ebb`): the table's address is read from
+    // the parameter block's `POINTER_CHECK_SLOT`, which every draw already
+    // carries, so the layout needs no range nothing writes.
+    assert_eq!(carried, 0, "no push constant: the address rides the parameter block");
     let counted = instructions
         .iter()
         .filter(|i| i.op == victory_spirv::ops::Op::AtomicIAdd as u32)

@@ -316,7 +316,21 @@ impl<'a> Emitter<'a> {
         values: &[Id],
     ) -> Result<(), Error> {
         let zero64 = b.constant_u64(0);
-        let ok = b.inotequal(self.types.bool_, base_u64, zero64);
+        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        // `VICTORY_PTR_CHECK`: a store outside every imported range is dropped,
+        // the console's rule for a write past a bound. The *value* needs no
+        // selection because a refused store writes nothing at all: the branch
+        // is what makes it conditional, so this is the one site where the
+        // guard costs no `OpSelect` per word (which is why it, and not the
+        // atomic or the half-width load, was the second one wired).
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let span = values.len() as u64 * u64::from(DWORD);
+                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);

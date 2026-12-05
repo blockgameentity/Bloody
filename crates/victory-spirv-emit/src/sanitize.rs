@@ -19,22 +19,25 @@
 //!
 //! This module is the CPU half of that switch: the table, its merge rules and
 //! its lookup, tested here without a device. The SPIR-V half is
-//! [`crate::emitter::ptr_check`], which emits the table as a
-//! push-constant-provided `PhysicalStorageBuffer` address (no descriptor set
-//! is invented for it), does the bounded linear scan of [`MAX_ENTRIES`], and
-//! increments a counter the host reads back. It is wired at **one** of the
-//! four sites -- `Emitter::guarded_load_u64` -- and the other three
-//! (`guarded_store_u64`, `buffer_atomic`, `d16`'s load) are named there as
-//! not yet wired, so the switch cannot read as done where it is not. With the
-//! variable unset nothing is declared and the module is byte-identical
-//! (`sanitize::tests`).
+//! [`crate::emitter::ptr_check`], which reads the table's address from the
+//! parameter block's `POINTER_CHECK_SLOT` (a push constant was tried first and
+//! dropped: nothing in this backend produces one), does the bounded linear scan
+//! of [`MAX_ENTRIES`], and increments a counter the host reads back.
 //!
-//! What the remaining three need, in the order it has to be built:
+//! **Two of the four sites are wired**: `Emitter::guarded_load_u64` and
+//! `Emitter::guarded_store_u64`. The store needed no `OpSelect` after all -- the
+//! branch that already tests the address is the guard -- but its **fixture is
+//! not built**: hand-encoding a `buffer_store_dword` whose descriptor the
+//! tracer accepts (`resource.rs` wants it loaded or built, and the load's
+//! destination SGPRs live in the instruction's second word) was attempted four
+//! times without success, so the store's guard is code without a test. Do not
+//! read that sentence as done.
 //!
-//! 1. **The store.** SPIR-V has no conditional store, so a refused
-//!    `guarded_store_u64` is an `OpSelect` per value it writes (or a scratch
-//!    slot per store) -- the cost that has to be measured on a device rather
-//!    than guessed.
+//! What the remaining two need:
+//!
+//! 1. **The store's fixture**, as above: an encoding whose `s_load_dwordx4`
+//!    really writes the SGPRs the store names. Build it from the decoder's
+//!    field layout (`gfx10/fields`), not by hand.
 //! 2. **The read-modify-write.** `buffer_atomic` must not touch memory at all
 //!    on a miss, which is a selection around the whole atomic and a returned
 //!    zero, not a guarded address.

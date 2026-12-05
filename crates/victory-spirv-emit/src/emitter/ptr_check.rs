@@ -73,11 +73,11 @@ const DEVICE: u32 = 1;
 const RELAXED: u32 = 0;
 
 /// The declared guard: the push constant holding the table's address.
+/// Marker that the guard is on. The table's address is read from the
+/// parameter block when it is needed ([`Emitter::table_address`]), so the guard
+/// carries no id of its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PtrCheck {
-    /// The push constant block's one member: the table's device address.
-    table: Id,
-}
+pub(crate) struct PtrCheck;
 
 /// Whether the guard was asked for: `VICTORY_PTR_CHECK` set to anything but
 /// `0` or the empty string, which is how a run's overrides banner spells a
@@ -94,8 +94,12 @@ impl<'a> Emitter<'a> {
             self.ptr_check = None;
             return;
         }
-        let variable = module.pointer_check();
-        self.ptr_check = Some(PtrCheck { table: variable.id });
+        // No push constant is declared any more: the table's address is read
+        // from the parameter block's [`POINTER_CHECK_SLOT`], which every draw
+        // already carries. Declaring one as well would leave a range in the
+        // pipeline layout that nothing writes (`9643ebb` made the read a block
+        // load; this is the other half of that change).
+        self.ptr_check = Some(PtrCheck);
     }
 
     /// The table's device address, from the parameter block's
@@ -122,7 +126,6 @@ impl<'a> Emitter<'a> {
         let array = b.access_chain(array_ty, block, &[member]);
         let index = b.constant_u32(victory_shader::emit::POINTER_CHECK_SLOT);
         let at = b.access_chain(ptr_ty, array, &[index]);
-        let _ = check;
         b.load(u64_, at)
     }
 
