@@ -487,6 +487,17 @@ revision `05898cf` and `03030e1`.)
   the reader path takes whatever is there. That is a candidate for the real
   fault, and the 2.36 s publish is a candidate for why a submission's
   timeline cannot be met.
+- **STOP, 2026-12-05 02:29: seven runs, seven Xid 109.** `base1`, `async0`,
+  `lazy0`, `loop1024`, `pc2`, `pc3`, `pc4` all ended on the *same* line
+  (`Xid 109, channel 0x21, Info 0x2?02b`) between 02:21 and 02:29, and every
+  switch tried (`ASYNC_PIPELINES=0`, `TEX_LAZY=0`, `LOOP_LIMIT=1024`,
+  `PTR_CHECK=1`) changed nothing about where or how it dies. That is the
+  AGENTS.md rule's own case -- never rerun a faulting class until the cause is
+  named and proved on the CPU -- and 7 Xids in 9 minutes is the shape that
+  preceded the 2026-12-04 card loss. **No more game loads this boot.** The
+  cause to prove on the CPU is the one `lazy0` printed: a heap publish costing
+  2.36 s on the title's thread, and a stamped descriptor whose title word came
+  back holding another imported address.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
