@@ -498,6 +498,14 @@ revision `05898cf` and `03030e1`.)
   cause to prove on the CPU is the one `lazy0` printed: a heap publish costing
   2.36 s on the title's thread, and a stamped descriptor whose title word came
   back holding another imported address.
+- **The MMU address in every Xid line is page-granular.** The probe's store to
+  `0xdead0000` is reported as `0x1813fe_000dead0`, and `0xdead0000 >> 12` is
+  exactly `0xdead0`: so `0x1813f?_00xxxxxx` is `0x1813f?_0000000 | page
+  index`, and the title's `0x1813f8_009262ff` is the 4 KiB page at
+  `0x1813f800_00926000` -- `0x1813f8000000000` + 601 MiB, not a byte address
+  24 bits under the base. The conclusion is unchanged (a title word used as a
+  pointer, nowhere near an import or the resource heap), but the thing to
+  search for is a value whose low 36 bits are `0x800_00926`.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
