@@ -20,6 +20,7 @@ mod collector;
 mod data_dir;
 mod env_banner;
 mod gpu_lines;
+mod kernel_fault;
 mod revision;
 mod procfs;
 mod repeat;
