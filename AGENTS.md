@@ -473,6 +473,20 @@ revision `05898cf` and `03030e1`.)
   submissions at the same ordering points) and, in parallel, take the
   submission's own pass/dispatch list and bisect it with `--break`/
   `VICTORY_SKIP_PIPELINES`.
+- **Not lazy textures either, and not the async wait**: `lazy0`
+  (`VICTORY_TEX_LAZY=0`, 6,548 presented) also ends on `Xid 109` at 38.4 s.
+- **New, from `lazy0`'s log at the moment it dies**: the resource-heap publish
+  is `n=121843 count=1245184 looked=8567 stamped=297 ... us=2363004` -- **2.36 s
+  in one publish**, on the thread the title uses, while the GPU has 91 pass
+  opens and 1,996 descriptor pushes outstanding from the submission before it.
+  And `victory_gpu::list::stamp: a descriptor slot's stamped address did not
+  survive slot=0xf4ac6080 tag=0x45495676 stamped=0x520190000
+  read_back=0x521630000 tagged=true` -- the title's word came back holding a
+  *different* imported address than the one we stamped (5 times). Both point
+  the same way: our stamping writes a descriptor word the title rewrites, and
+  the reader path takes whatever is there. That is a candidate for the real
+  fault, and the 2.36 s publish is a candidate for why a submission's
+  timeline cannot be met.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
