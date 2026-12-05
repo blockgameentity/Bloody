@@ -51,6 +51,7 @@ pub mod query;
 pub mod raster;
 pub mod resource;
 pub mod robust;
+pub mod sanitize;
 pub mod signature;
 pub mod stats;
 pub mod stream;
@@ -91,6 +92,8 @@ mod present_tests;
 mod query_tests;
 #[cfg(test)]
 mod resource_tests;
+#[cfg(test)]
+mod sanitize_tests;
 #[cfg(test)]
 mod suballoc_tests;
 #[cfg(test)]

@@ -367,7 +367,12 @@ fn make(run: &PhysRun, plan: &Plan, key: (u64, u64)) -> Option<Arc<Chunk>> {
         }
     };
     let chunk = Arc::new(Chunk {
-        _held: victory_vulkan::mirror::Held::new(queue.device(), memory, buffer),
+        _held: victory_vulkan::mirror::Held::new(
+            queue.device(),
+            memory,
+            buffer,
+            import.device_address,
+        ),
         _view: view,
         keep: Arc::downgrade(&run.keep),
         len: plan.len,

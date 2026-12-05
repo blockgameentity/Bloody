@@ -1,0 +1,232 @@
+//! The host table's tests: every rule the shader's bounded scan rests on, and
+//! the one invariant it shares with the emitter.
+
+use crate::sanitize::{
+    self, COUNT_AT, COUNTER_AT, ENTRY_BYTES, ImportTable, MAX_ENTRIES, Range, TABLE_WORDS,
+};
+
+/// Sorted by base, no two ranges overlapping, and none touching either.
+fn assert_maximal(table: &ImportTable) {
+    assert!(table.len() <= MAX_ENTRIES, "more entries than the scan reads");
+    for pair in table.ranges().windows(2) {
+        assert!(
+            pair[0].end() < pair[1].base(),
+            "{}..{} and {}..{} are not merged",
+            pair[0].base(),
+            pair[0].end(),
+            pair[1].base(),
+            pair[1].end()
+        );
+    }
+    for r in table.ranges() {
+        assert!(r.span() > 0, "an empty range is not a range");
+    }
+}
+
+fn table(ranges: &[(u64, u64)]) -> ImportTable {
+    let t = ImportTable::of(ranges.iter().copied());
+    assert_maximal(&t);
+    t
+}
+
+#[test]
+fn an_empty_table_admits_nothing() {
+    let t = ImportTable::new();
+    assert!(t.is_empty());
+    assert_eq!(t.len(), 0);
+    assert_eq!(t.dropped(), 0);
+    assert_eq!(t.find(0), None);
+    assert_eq!(t.find(u64::MAX), None);
+    assert!(!t.contains(0, 1));
+    assert!(!t.contains(0x1000, 4));
+    assert!(!t.contains(0, u64::MAX));
+    // An empty table still encodes: eight zero entries and a count of zero.
+    let words = t.words();
+    assert!(words[..COUNT_AT / 4].iter().all(|w| *w == 0));
+    assert_eq!(words[COUNT_AT / 4], 0);
+    assert_eq!(words[COUNTER_AT / 4], 0);
+}
+
+#[test]
+fn overlapping_and_adjacent_ranges_merge_in_any_order() {
+    // Overlap, high first.
+    let t = table(&[(0x1080, 0x100), (0x1000, 0x100)]);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.ranges()[0], Range::new(0x1000, 0x180).unwrap());
+    // Adjacency is overlap: an access across the join is one extent's.
+    let t = table(&[(0x1100, 0x100), (0x1000, 0x100)]);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.ranges()[0], Range::new(0x1000, 0x200).unwrap());
+    assert!(t.contains(0x10fc, 8), "a dword across the merged join");
+    // Duplicates are one range, not two.
+    let t = table(&[(0x1000, 0x100), (0x1000, 0x100)]);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.ranges()[0], Range::new(0x1000, 0x100).unwrap());
+    // A range swallowing neighbours leaves one.
+    let t = table(&[(0, 0x10), (0x100, 0x10), (0x200, 0x10), (0x8, 0x200)]);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.ranges()[0], Range::new(0, 0x210).unwrap());
+}
+
+#[test]
+fn the_ranges_come_out_in_address_order_whatever_the_input() {
+    let t = table(&[(0x9000, 0x10), (0x1000, 0x10), (0x5000, 0x10)]);
+    assert_eq!(
+        t.ranges().iter().map(|r| r.base()).collect::<Vec<_>>(),
+        vec![0x1000, 0x5000, 0x9000]
+    );
+}
+
+#[test]
+fn a_hit_is_inside_a_range_and_a_miss_is_not() {
+    let t = table(&[(0x1000, 0x100), (0x2000, 0x100)]);
+    assert!(t.contains(0x1000, 4), "the first byte");
+    assert!(t.contains(0x10fc, 4), "the last dword");
+    assert!(t.contains(0x1000, 0x100), "exactly the range");
+    assert!(t.contains(0x2040, 8), "the second range");
+    assert_eq!(t.find(0x10ff).map(|r| r.base()), Some(0x1000));
+    // A miss: the gap between them holds nothing, and neither does the
+    // address half a dword past the end.
+    assert!(!t.contains(0x1100, 4));
+    assert!(!t.contains(0x1fff, 4));
+    assert!(!t.contains(0x1080, 0x100), "overlong");
+    assert!(!t.contains(0xffc, 4));
+    assert_eq!(t.find(0x1800), None);
+    assert_eq!(t.find(0x1000), Some(Range::new(0x1000, 0x100).unwrap()));
+}
+
+#[test]
+fn a_range_that_ends_exactly_at_the_address_does_not_hold_it() {
+    let t = table(&[(0x1000, 0x100)]);
+    // `0x1100` is one past the last byte, so both a read there and one that
+    // reaches back into the range are refused: the range is half-open.
+    assert!(!t.contains(0x1100, 1));
+    assert!(!t.contains(0x10ff, 2));
+    assert!(!t.contains(0x10fc, 8));
+    assert_eq!(t.find(0x1100), None);
+    assert!(t.contains(0x10ff, 1), "the last byte is inside it");
+    assert_eq!(t.ranges()[0].end(), 0x1100);
+}
+
+#[test]
+fn an_address_past_every_range_is_refused() {
+    let t = table(&[(0x1000, 0x100), (0x2000, 0x100)]);
+    assert!(!t.contains(0x2100, 1), "one past the last byte of the last range");
+    assert!(!t.contains(0x3000, 4));
+    assert!(!t.contains(u64::MAX, 1));
+    assert!(!t.contains(u64::MAX - 1, 2), "an access whose end wraps");
+    assert_eq!(t.find(0x4000), None);
+    assert_eq!(t.find(u64::MAX), None);
+    // An access of no bytes names no range.
+    assert!(!t.contains(0x1000, 0));
+}
+
+#[test]
+fn ranges_that_name_nothing_are_ignored() {
+    let t = table(&[(0x1000, 0), (u64::MAX, 2), (u64::MAX, u64::MAX)]);
+    assert!(t.is_empty());
+    assert!(!t.contains(0x1000, 4));
+    let t = table(&[(0x1000, 0x10), (u64::MAX - 0x10, 0x20)]);
+    assert_eq!(t.len(), 1, "the wrapping range was dropped");
+}
+
+#[test]
+fn a_range_at_zero_is_an_ordinary_range() {
+    let t = table(&[(0, 0x1000)]);
+    assert!(t.contains(0, 4));
+    assert_eq!(t.find(0).map(|r| r.base()), Some(0));
+    assert_eq!(t.find(0x1000), None);
+}
+
+#[test]
+fn the_table_keeps_the_widest_ranges_when_there_are_too_many() {
+    // Ten disjoint ranges: eight of ten bytes, two of a hundred. The two wide
+    // ones and the first six narrow ones are what an access can still be
+    // admitted in.
+    let mut ranges: Vec<(u64, u64)> = (0..8).map(|i| (0x1000 * (i + 1), 10)).collect();
+    ranges.push((0x9000, 0x100));
+    ranges.push((0xa000, 0x100));
+    let t = table(&ranges);
+    assert_eq!(t.len(), MAX_ENTRIES);
+    assert_eq!(t.dropped(), 2);
+    assert!(t.contains(0x9000, 0x100), "a wide range was kept");
+    assert!(t.contains(0xa000, 0x100), "a wide range was kept");
+    assert!(
+        !t.contains(0x8000, 10),
+        "a dropped range is refused, not admitted"
+    );
+    // Exactly MAX_ENTRIES merged ranges is not a truncation.
+    let exact: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 4)).collect();
+    let t = table(&exact);
+    assert_eq!((t.len(), t.dropped()), (MAX_ENTRIES, 0));
+}
+
+#[test]
+fn the_encoder_writes_the_entries_then_the_count_and_a_zero_counter() {
+    let t = table(&[
+        (0x7f00_1234_5678_9abc, 0x2000_0030),
+        (0x1000, 0x100),
+    ]);
+    let words = t.words();
+    assert_eq!(words.len(), TABLE_WORDS);
+    // Address order: the low range is entry 0, low dword first.
+    assert_eq!(words[0], 0x1000);
+    assert_eq!(words[1], 0);
+    assert_eq!(words[2], 0x100);
+    assert_eq!(words[3], 0);
+    assert_eq!(words[4], 0x5678_9abc);
+    assert_eq!(words[5], 0x7f00_1234);
+    assert_eq!(words[6], 0x2000_0030);
+    assert_eq!(words[7], 0);
+    // The unused entries are zero, so the scan's `count > i` is the only
+    // thing that keeps them out of the answer.
+    assert!(words[8..COUNT_AT / 4].iter().all(|w| *w == 0));
+    assert_eq!(words[COUNT_AT / 4], 2, "the entry count");
+    assert_eq!(words[COUNTER_AT / 4], 0, "the counter the shader increments");
+    assert_eq!(ENTRY_BYTES, 4 * 4);
+}
+
+#[test]
+fn the_push_constant_carries_the_address_low_dword_first() {
+    let words = sanitize::push_constant_words(0x7f00_1234_5678_9abc);
+    assert_eq!(words, [0x5678_9abc, 0x7f00_1234]);
+    assert_eq!(sanitize::push_constant_words(0), [0, 0], "no table");
+}
+
+/// The layout is the emitter's, spelled out: eight `(base, span)` `u64` pairs,
+/// then the count, then the counter. `victory-spirv-emit`'s
+/// `emitter::ptr_check::MAX_RANGES` is `crate::sanitize::MAX_ENTRIES` there, so
+/// this file is the one place the arithmetic is written down and the emitter
+/// derives the same offsets from it. A change here that the other side does not
+/// see would truncate a shader's view of the table, so the numbers are asserted
+/// rather than assumed.
+#[test]
+fn the_layout_matches_the_emitters() {
+    assert_eq!(MAX_ENTRIES, 8, "the emitter's MAX_RANGES");
+    assert_eq!(COUNT_AT, 128, "eight 16-byte entries");
+    assert_eq!(COUNTER_AT, 132, "the count, then the counter");
+    assert_eq!(sanitize::TABLE_BYTES, 136, "the buffer the push points at");
+    assert_eq!(TABLE_WORDS, 34, "its words, as a push would carry");
+}
+
+/// An import is in the table the shader would read, and a retired one is not:
+/// a table that still held a freed import would admit the very access this
+/// sanitiser exists to refuse.
+#[test]
+fn an_import_is_rebuilt_into_the_table_and_retired_from_it() {
+    let base = 0x7000_5000_0000u64;
+    let bytes = 0x20_000u64;
+    sanitize::imported(base, bytes);
+    let t = sanitize::table();
+    assert!(t.contains(base, 8), "the imported range is in the table");
+    assert!(t.contains(base + bytes - 8, 8), "its last dword");
+    assert!(!t.contains(base + bytes, 1), "and one past its end is not");
+    // A second record of the same address is the same range, not a wider one.
+    sanitize::imported(base, bytes);
+    assert!(sanitize::table().contains(base, bytes));
+    sanitize::retired_at(base);
+    assert!(!sanitize::table().contains(base, 8), "the retired range is gone");
+    // A retire of something never recorded changes nothing and does not
+    // panic.
+    sanitize::retired_at(base);
+}

@@ -137,6 +137,9 @@ impl Mirror {
         if placement.device_address == 0 {
             return Err("a title heap reports no device address".to_owned());
         }
+        // A shader reaches this heap by its device address, so its range is
+        // one `VICTORY_PTR_CHECK`'s table must hold (`crate::sanitize`).
+        crate::sanitize::imported(placement.device_address, placement.size);
         tracing::debug!(
             size = placement.size,
             device_address = format_args!("{:#x}", placement.device_address),
@@ -355,6 +358,11 @@ pub fn import(
     let address_info = ash::vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: the buffer is bound and asks for `SHADER_DEVICE_ADDRESS`.
     let device_address = unsafe { device.device().get_buffer_device_address(&address_info) };
+    // The range a shader may now dereference: the entry `VICTORY_PTR_CHECK`'s
+    // guard would refuse an access outside of (`crate::sanitize`). Recorded on
+    // the import itself, so the per-mapping import and P3's chunk import are
+    // both in the table without either caller knowing the table exists.
+    crate::sanitize::imported(device_address, bytes);
     // The memory type an import landed in decides whether the GPU may read it
     // through a physical pointer at all: a `PhysicalStorageBuffer` address is a
     // device address, and a type without `DEVICE_LOCAL` is system memory the
@@ -423,21 +431,35 @@ pub struct Held {
     device: ash::Device,
     memory: ash::vk::DeviceMemory,
     buffer: ash::vk::Buffer,
+    /// The device address [`import`] gave this buffer, which is the base of
+    /// the entry `crate::sanitize` holds for it.
+    base: u64,
 }
 
 impl Held {
-    /// Takes ownership of what [`import`] returned.
-    pub fn new(device: &Device, memory: ash::vk::DeviceMemory, buffer: ash::vk::Buffer) -> Held {
+    /// Takes ownership of what [`import`] returned, and names the device
+    /// address it reported so dropping this retires its table entry.
+    pub fn new(
+        device: &Device,
+        memory: ash::vk::DeviceMemory,
+        buffer: ash::vk::Buffer,
+        base: u64,
+    ) -> Held {
         Held {
             device: device.device().clone(),
             memory,
             buffer,
+            base,
         }
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        // The address is one a shader can no longer reach. A table that still
+        // held it would admit exactly the access `VICTORY_PTR_CHECK` exists to
+        // refuse, so the entry goes before the memory does.
+        crate::sanitize::retired_at(self.base);
         // SAFETY: made by `import` on this device; the owner drops it only
         // once no submitted command can name the buffer.
         unsafe {

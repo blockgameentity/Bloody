@@ -1188,16 +1188,34 @@ Each is a translation from D3D12/console state to Vulkan with a table test:
   per pass/dispatch. On `GPU TIMELINE FROZEN` the soak reads the last marker
   from the mapping (no device call) and names the dispatch that hung, with its
   R2 name.
-- **Pointer sanitizer in the emitter (`VICTORY_PTR_CHECK=1`):** every
-  `PhysicalStorageBuffer` address checked against a small GPU table of imported
-  ranges (sorted `(base, len)` pairs, binary search, or a 2-level page map);
-  outside -> read zero / drop write and bump a counter with the instruction
-  index. Today only `addr != 0` and an offset clamp guard
-  (`memory_guard.rs`). The `0x1813d?_00xxxxxx` faults (title words read as
-  pointers) are exactly this. Note: `victory-vulkan/src/robust.rs` says
-  `robustBufferAccess2` bounds device-address accesses; Vulkan does **not**
+- **Pointer sanitizer (`VICTORY_PTR_CHECK=1`):** every `PhysicalStorageBuffer`
+  address checked against a small GPU table of imported ranges (sorted
+  `(base, len)` pairs, linear scan of at most eight entries -- not a binary
+  search: a bounded scan is control flow the emitter can prove structured);
+  outside -> zero and bump a counter. The `0x1813d?_00xxxxxx` faults (title
+  words read as pointers) are exactly this. Note: `victory-vulkan/src/robust.rs`
+  says `robustBufferAccess2` bounds device-address accesses; Vulkan does **not**
   bounds-check `PhysicalStorageBuffer` pointers, so the emitter's clamps must
   never be dropped on that basis.
+  - **The host half is now real:** `victory-vulkan/src/sanitize.rs` owns the
+    table type (sorted, merged, `MAX_ENTRIES = 8`), its `(base, len)` lookup, the
+    34-word encoder of the 136-byte buffer the module's push constant names, and
+    the push-constant words. `mirror::import` and `mirror::Mirror::new` register
+    every range they import (so a `resource::import_at` range and P3's `phys`
+    chunk are both in it) and `Held`/`Mirror` retire it when the address goes
+    away. Unit-tested without a device: merge/coalesce order, hit, miss, empty
+    table, an address past every range, and a range that ends exactly at the
+    address.
+  - **Still missing, so the switch is not yet usable end to end:** (a) the
+    upload. No site sets a push constant for a draw --
+    `stream::Command::PushConstants` has no producer, and
+    `pipeline::Layout::from_signature` declares a range only for a title's
+    inline blocks, which does not cover `module::pointer_check`'s block -- so a
+    `VICTORY_PTR_CHECK=1` module's guard reads an unwritten word and
+    `sanitize::table()` + `sanitize::push_constant_words()` are called by
+    nobody. (b) three of the four emitter sites: only `guarded_load_u64` is
+    wired; `guarded_store_u64`, `buffer_atomic` and `d16`'s load still take the
+    null-address test alone.
 
 ### Physics
 The title's CPU code runs natively (x86-64), so physics bugs come from what we

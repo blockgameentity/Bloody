@@ -1489,8 +1489,10 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // use-after-free the driver is entitled to report.
     hold_import(base, span, import.buffer, import.device_address);
     crate::counters::import_made(span);
-    IMPORT_HELD.lock()
-        .insert(base, victory_vulkan::mirror::Held::new(queue.device(), memory, buffer));
+    IMPORT_HELD.lock().insert(
+        base,
+        victory_vulkan::mirror::Held::new(queue.device(), memory, buffer, import.device_address),
+    );
     tracing::debug!(
         base = format_args!("{base:#x}"),
         buffer = format_args!("{:#x}", import.buffer),
