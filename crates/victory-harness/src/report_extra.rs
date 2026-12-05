@@ -136,6 +136,12 @@ pub fn extra_diagnosis(report: &Report, disasm: &[String], calls: &[String]) -> 
                 .to_owned(),
         );
     }
+    // A stall's story: which thread is parked, and on what. The lines were
+    // already in the tail and nothing lifted them, so a report of a 47 s hang
+    // said `stalled` and left the reader to grep.
+    for wait in blocked_waits(report) {
+        hints.push(format!("hint          {wait}"));
+    }
     // The range probe's own result, as a hint: a table of numbers a reader has
     // to scan is not a diagnosis, and "pass 22 went NaN" is.
     if let Some(probe) = &report.range_probe
@@ -169,6 +175,35 @@ pub fn symbolize_host_faults(command: &[OsString], report: &Report) -> Vec<Strin
         .into_iter()
         .filter_map(|off| syms.get(&off).map(|sym| format!("host fault    +{off}  {sym}")))
         .collect()
+}
+
+/// The `has waited ... on handle` lines the HLE wrote, one per thread and
+/// handle, at most three -- or nothing when the run recorded none.
+///
+/// A stall's whole story is *which handle and which thread*: a title blocked on
+/// an auto-reset event it made itself is a different bug from one blocked on a
+/// mutex, and both are a line the report already kept and never lifted. Three at
+/// most: past that the run is one story told many times, which the counts
+/// already say.
+pub fn blocked_waits(report: &Report) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in &report.tail {
+        let line = strip_ansi(raw);
+        let Some(at) = line.find(" has waited ") else { continue };
+        // The word before the phrase, not the first word of the line: a
+        // `tracing` line starts with a timestamp and the module path.
+        let thread = line[..at].split_whitespace().next_back().unwrap_or("?").to_owned();
+        let Some((_, rest)) = line[at..].split_once("on handle ") else { continue };
+        let handle = rest.split_whitespace().next().unwrap_or("?");
+        let text = format!("blocked wait  {thread} on handle {handle}");
+        if !out.contains(&text) {
+            out.push(text);
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
 }
 
 /// Extracts all `VIctory: probe ...` lines from `report.tail`.
@@ -527,5 +562,41 @@ mod import_tests {
         let mut tail = VecDeque::new();
         tail.push_back(line.to_owned());
         assert_eq!(Progress::from_output(&tail, None, None, Duration::ZERO, false).imports_bound, 43);
+    }
+
+    /// A stalled run's blocked-wait line becomes a `hint`, with the thread and
+    /// handle intact: that is what lifting it out of the tail is for.
+    #[test]
+    fn a_blocked_wait_is_named_in_the_hints() {
+        let mut report = Report::empty_for_tests();
+        report.stalled = true;
+        report.tail.push_back(
+            "2026-12-05T01:35:17Z  INFO victory_hle::linux::w32_synch: guest-15 has waited 4294967295 ms on handle 0x14ac (event count=0 auto, signalled 47x) for 3.0s, in game+0x8a849f"
+                .to_owned(),
+        );
+        assert_eq!(
+            blocked_waits(&report),
+            ["blocked wait  guest-15 on handle 0x14ac"]
+        );
+        let hints = extra_diagnosis(&report, &[], &[]);
+        assert!(
+            hints.iter().any(|h| h.contains("guest-15 on handle 0x14ac")),
+            "{hints:?}"
+        );
+    }
+
+    /// A run that blocked on nothing says nothing, and a run that blocked on
+    /// ten threads names three: past that it is one story told many times.
+    #[test]
+    fn blocked_waits_are_quiet_when_there_are_none_and_capped_at_three() {
+        let mut quiet = Report::empty_for_tests();
+        quiet.tail.push_back("frame presented frame=12".to_owned());
+        assert!(blocked_waits(&quiet).is_empty());
+        assert!(!extra_diagnosis(&quiet, &[], &[]).iter().any(|h| h.contains("blocked wait")));
+        let mut many = Report::empty_for_tests();
+        for n in 0..10 {
+            many.tail.push_back(format!("guest-{n} has waited 1 ms on handle 0x{n:x}"));
+        }
+        assert_eq!(blocked_waits(&many).len(), 3);
     }
 }
