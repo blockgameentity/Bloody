@@ -31,9 +31,11 @@
 //! test only had to join that condition -- and for an atomic that arm is what
 //! guarantees a refusal never touches memory.
 //!
-//! **Only the full-width load and store have fixtures.** `d16`'s load and
-//! `buffer_atomic` are code without their own test; this paragraph exists so
-//! that is not mistaken for done.
+//! Each of the four has a fixture in `emitter::tests` that emits the program
+//! with the switch off and on and counts the guard's `OpAtomicIAdd` on the
+//! counter: `a_guarded_atomic_counts_its_refusal` and
+//! `a_guarded_d16_load_counts_its_refusal` are the last two, and both sites
+//! now count a refusal as well as refuse it.
 //!
 //! A fixture that loads a descriptor has to load it *from the table* and then
 //! use it, because the tracer (`resource.rs`) refuses a descriptor that was

@@ -160,6 +160,12 @@ impl<'a> Emitter<'a> {
             let zero = b.constant_i32(0);
             self.store_i32(b, Reg::V(reg), zero);
         }
+        // The refusal is counted like the load's: an atomic that never reached
+        // memory is the same title word used as a pointer, and the count is
+        // what the report reads back (`victory_vulkan::sanitize::refused`).
+        if let Some(check) = self.ptr_check {
+            self.ptr_check_refused(b, check, live);
+        }
         b.branch(merge_block);
 
         b.label(merge_label);

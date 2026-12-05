@@ -30,22 +30,21 @@
 //! bounded work and a binary search over a runtime array is control flow the
 //! emitter cannot prove it structured.
 //!
-//! # What is checked, and what is not yet
+//! # What is checked
 //!
-//! One site is wired: `guarded_load_u64`, the read every flat and descriptor
-//! access goes through ([`super::memory_guard`]). It refuses an access whose
-//! `base + offset .. + 4n` is not wholly inside one range, and takes the
-//! console's fallback -- zero in the destination registers -- plus one
-//! increment of the counter.
+//! All four sites are wired -- `guarded_load_u64` (the read every flat and
+//! descriptor access goes through, [`super::memory_guard`]), `guarded_store_u64`,
+//! `d16`'s load and `buffer_atomic` -- and each refuses an access whose
+//! `base + offset .. + span` is not wholly inside one range, takes the console's
+//! fallback (zero in the destination registers; a store or atomic that reaches
+//! no memory at all, since the refusal is the branch the null test already
+//! was), and increments the table's counter by one.
 //!
-//! The other three named sites are **not** wired yet, by decision rather than
-//! omission: `guarded_store_u64` (a refused store needs an `OpSelect` over
-//! every value it writes or a scratch slot per store),
-//! `buffer_atomic` (a read-modify-write that must not happen at all), and
-//! `d16`'s load (which has its own guarded selection). Each still takes the
-//! null-address test and no table check; `sanitize`'s module doc says so too.
-//! A half-wired switch across four sites would read as done and be wrong at
-//! three.
+//! Each site has its own fixture in `emitter::tests`: `a_guarded_atomic_counts_its_refusal`
+//! and `a_guarded_d16_load_counts_its_refusal` are the two that were code
+//! without a test, and they assert the counter as well as the access. The
+//! counter is read back by `victory_vulkan::sanitize::refused` into
+//! `report.json`'s `pointer_refused`.
 
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;

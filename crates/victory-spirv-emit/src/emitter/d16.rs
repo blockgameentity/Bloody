@@ -109,6 +109,12 @@ impl<'a> Emitter<'a> {
         for &variable in &scratch {
             b.store(variable, zero);
         }
+        // Counted like the full-width load's refusal: this site had the
+        // admission test but wrote no tally, so a run's counter under-reported
+        // by every half-width read of a bad address.
+        if let Some(check) = self.ptr_check {
+            self.ptr_check_refused(b, check, live);
+        }
         b.branch(merge_block);
 
         b.label(merge_label);
