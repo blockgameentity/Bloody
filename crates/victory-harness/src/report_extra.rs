@@ -178,13 +178,10 @@ pub fn symbolize_host_faults(command: &[OsString], report: &Report) -> Vec<Strin
 }
 
 /// The `has waited ... on handle` lines the HLE wrote, one per thread and
-/// handle, at most three -- or nothing when the run recorded none.
+/// handle, at most three.
 ///
-/// A stall's whole story is *which handle and which thread*: a title blocked on
-/// an auto-reset event it made itself is a different bug from one blocked on a
-/// mutex, and both are a line the report already kept and never lifted. Three at
-/// most: past that the run is one story told many times, which the counts
-/// already say.
+/// A stall's story is *which handle and which thread*; every line here was
+/// already in the tail and nothing lifted it.
 pub fn blocked_waits(report: &Report) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in &report.tail {
@@ -564,8 +561,8 @@ mod import_tests {
         assert_eq!(Progress::from_output(&tail, None, None, Duration::ZERO, false).imports_bound, 43);
     }
 
-    /// A stalled run's blocked-wait line becomes a `hint`, with the thread and
-    /// handle intact: that is what lifting it out of the tail is for.
+    /// A stalled run's blocked-wait line becomes a `hint`, thread and handle
+    /// intact.
     #[test]
     fn a_blocked_wait_is_named_in_the_hints() {
         let mut report = Report::empty_for_tests();
@@ -585,8 +582,7 @@ mod import_tests {
         );
     }
 
-    /// A run that blocked on nothing says nothing, and a run that blocked on
-    /// ten threads names three: past that it is one story told many times.
+    /// Nothing when nothing blocked; three of ten.
     #[test]
     fn blocked_waits_are_quiet_when_there_are_none_and_capped_at_three() {
         let mut quiet = Report::empty_for_tests();
