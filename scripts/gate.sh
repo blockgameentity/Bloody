@@ -37,7 +37,12 @@ while IFS= read -r f; do
     # a large file is to never edit it. What the cap is for is a change that
     # makes a file large, so that is what fails: the file's line count at
     # `base` decides. A file that did not exist there counts as zero.
-    was=$(git show "$base:$f" 2>/dev/null | wc -l || echo 0)
+    # `wc -l` on an empty stream already prints 0, so the `|| echo 0` this used
+    # to carry appended a second one whenever `git show` failed (a file this
+    # change *added* has no blob at `base`) and `[ "0\n0" -gt 600 ]` is a shell
+    # error, not a verdict: the gate then failed on a bash message and never
+    # said which file was new.
+    was=$({ git show "$base:$f" 2>/dev/null || true; } | wc -l)
     if [ "${was:-0}" -gt "$cap" ]; then
         printf 'OVER %6s  %s  (already %s at %s)\n' "$n" "$f" "$was" "${base:0:8}"
         listed=$((listed + 1))
