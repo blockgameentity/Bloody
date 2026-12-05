@@ -186,8 +186,28 @@ impl ImportTable {
         }
         let dropped = merged.len().saturating_sub(MAX_ENTRIES);
         if dropped > 0 {
-            merged.sort_unstable_by(|a, b| b.span.cmp(&a.span).then(a.base.cmp(&b.base)));
-            merged.truncate(MAX_ENTRIES);
+            // More ranges than the shader's bounded scan can hold. Keeping the
+            // widest eight refuses every access into the dropped ones -- which,
+            // on a full world load, is tens of millions of legitimate reads
+            // (91M on one run), i.e. a black picture and, where an access is
+            // not covered, a fault. The imports are all the title's own pages,
+            // which are legitimately importable memory, so instead of dropping
+            // them the table covers the whole imported span with one range.
+            // `contains` requires an access to lie inside a single range, so
+            // one cover admits every import and still refuses a genuinely wild
+            // address outside the entire span -- the two things the guard has
+            // to do. The per-range gaps it stops caring about are exactly the
+            // gaps the console's own robustness rule also ignores.
+            let first = merged.first().expect("non-empty when dropped > 0");
+            let last = merged.last().expect("non-empty");
+            let base = first.base;
+            let end = last.end();
+            if end > base {
+                merged = vec![Range { base, span: end - base }];
+            } else {
+                merged.sort_unstable_by(|a, b| b.span.cmp(&a.span).then(a.base.cmp(&b.base)));
+                merged.truncate(MAX_ENTRIES);
+            }
         }
         merged.sort_unstable_by_key(|r| r.base);
         ImportTable {

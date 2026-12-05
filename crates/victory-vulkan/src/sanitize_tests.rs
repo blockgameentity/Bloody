@@ -139,22 +139,23 @@ fn a_range_at_zero_is_an_ordinary_range() {
 }
 
 #[test]
-fn the_table_keeps_the_widest_ranges_when_there_are_too_many() {
-    // Ten disjoint ranges: eight of ten bytes, two of a hundred. The two wide
-    // ones and the first six narrow ones are what an access can still be
-    // admitted in.
+fn the_table_covers_the_imported_span_when_there_are_too_many_ranges() {
+    // Ten disjoint ranges, more than the shader's bounded scan can hold. The
+    // table covers the whole imported span with one range rather than dropping
+    // to the widest eight: every import is admitted, and only an address
+    // outside the entire span is refused. Dropping to eight refused tens of
+    // millions of legitimate reads on a full world load (a black picture).
     let mut ranges: Vec<(u64, u64)> = (0..8).map(|i| (0x1000 * (i + 1), 10)).collect();
     ranges.push((0x9000, 0x100));
     ranges.push((0xa000, 0x100));
     let t = table(&ranges);
-    assert_eq!(t.len(), MAX_ENTRIES);
+    assert_eq!(t.len(), 1, "one range covers the whole imported span");
     assert_eq!(t.dropped(), 2);
-    assert!(t.contains(0x9000, 0x100), "a wide range was kept");
-    assert!(t.contains(0xa000, 0x100), "a wide range was kept");
-    assert!(
-        !t.contains(0x8000, 10),
-        "a dropped range is refused, not admitted"
-    );
+    assert!(t.contains(0x9000, 0x100), "an import is admitted");
+    assert!(t.contains(0xa000, 0x100), "an import is admitted");
+    assert!(t.contains(0x1000, 10), "a narrow import is admitted too");
+    assert!(!t.contains(0x0, 4), "below the whole span is refused");
+    assert!(!t.contains(0xb000, 0x1000), "above the whole span is refused");
     // Exactly MAX_ENTRIES merged ranges is not a truncation.
     let exact: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 4)).collect();
     let t = table(&exact);
