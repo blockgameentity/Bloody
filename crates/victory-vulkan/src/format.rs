@@ -142,9 +142,59 @@ pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
     }
 }
 
+/// The console number for a Vulkan format: the inverse of [`from_console`],
+/// and the direction `frame_dump::dump` needs.
+///
+/// A pass records its target's **Vulkan** format, while
+/// `victory_formats::range_probe::Reduction::of` classifies the console's
+/// numbers. The two tables are not the same and the values do not correspond
+/// (`VK_FORMAT_R32G32B32A32_SFLOAT` is 109, `DXGI_FORMAT_R32G32B32A32_FLOAT` is
+/// 2), so the dump asks this rather than assuming.
+///
+/// `None` when more than one console entry maps to the same Vulkan format --
+/// `1 | 2` and `27 | 28` are typeless/typed pairs -- because which of the two a
+/// resource was is the title's fact and not recoverable from the host's. A
+/// caller that needs an answer for those takes the typed entry, which is what
+/// [`from_console`] gives a title's own views anyway.
+pub fn to_console(format: vk::Format) -> Option<u32> {
+    // The *typed* entry of every typeless/typed pair: DXGI's `_TYPELESS` values
+    // are 1, 5, 9, 15 and 27 here, and the class a reduction reads is the same
+    // for both -- but a caller that prints one wants the number a title's view
+    // would name, and the numeric order would give it the typeless one.
+    const TYPELESS: [u32; 5] = [1, 5, 9, 15, 27];
+    (0..=u32::from(u16::MAX))
+        .filter(|value| !TYPELESS.contains(value))
+        .find(|value| from_console(*value) == Some(format))
+        .map(|v| v as u32)
+        .or_else(|| (0..=u32::from(u16::MAX)).find(|v| from_console(*v) == Some(format)).map(|v| v as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inverse is the real table, not a second one: every console number
+    /// this backend reads answers back its own Vulkan format, and the two
+    /// numberings a caller can confuse are pinned by value.
+    #[test]
+    fn the_console_number_of_a_vulkan_format_is_the_table_s_own() {
+        // `VK_FORMAT_R32G32B32A32_SFLOAT` is 109 and `DXGI_FORMAT_*_FLOAT` is
+        // 2: the two tables do not share values, which is why `frame_dump::dump`
+        // asks instead of assuming.
+        assert_eq!(vk::Format::R32G32B32A32_SFLOAT.as_raw(), 109);
+        assert_eq!(to_console(vk::Format::R32G32B32A32_SFLOAT), Some(2));
+        assert_eq!(to_console(vk::Format::R8G8B8A8_UNORM), Some(28), "the typed entry, not 27");
+        assert_eq!(to_console(vk::Format::R8G8B8A8_SRGB), Some(29));
+        assert_eq!(
+            to_console(vk::Format::D32_SFLOAT_S8_UINT),
+            Some(19),
+            "19 and 20 are DXGI's typeless/typed depth pair; 19 is the entry this table lists first"
+        );
+        // A format the console's table has no entry for answers `None`, never a
+        // neighbouring entry's number. (`R16_SFLOAT` *is* 54 here, so it is not
+        // the example; `R64_UINT` is absent from DXGI's list this table keeps.)
+        assert_eq!(to_console(vk::Format::R64_UINT), None);
+    }
 
     #[test]
     fn unknown_and_unusable_values_are_none() {
