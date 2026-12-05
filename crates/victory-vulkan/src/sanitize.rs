@@ -415,6 +415,27 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     Ok(())
 }
 
+/// How many accesses the guard refused since the table was last written, or
+/// `None` when no table exists (the switch is off, or the device has no
+/// addressable memory to put one in).
+///
+/// Read straight from the mapping the shader increments with `OpAtomicIAdd`:
+/// that word is the number `VICTORY_PTR_CHECK` exists to produce, and until
+/// this function nothing read it. A title word used as a pointer is then a
+/// count in `report.json` -- refused, zero in the destination -- rather than
+/// only a kernel line after the draw already dereferenced it.
+pub fn refused() -> Option<u32> {
+    let held = TABLE_BUFFER.lock();
+    let table = held.as_ref()?;
+    // SAFETY: `Class::Upload` is host-visible and coherent and was asked for
+    // exactly `TABLE_BYTES`, so `COUNTER_AT .. + 4` is inside the mapping. The
+    // shader may write it while this reads: the read is one aligned word, and
+    // a torn read of a counter is a count from one side or the other of the
+    // increment, which is what a tally of races can say.
+    let bytes = unsafe { std::slice::from_raw_parts((table.mapped as *const u8).add(COUNTER_AT), 4) };
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// Rewrites the table from the current imports. A no-op until [`open`] ran.
 pub fn upload() {
     let mut held = TABLE_BUFFER.lock();

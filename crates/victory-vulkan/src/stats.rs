@@ -244,6 +244,9 @@ fn json() -> String {
         ("descriptor_heaps_bound", HEAPS_BOUND.load(Relaxed)),
         ("pointer_table_publishes", POINTER_PUBLISHES.load(Relaxed)),
         ("pointer_table_entries", POINTER_TABLE.load(Relaxed)),
+        // The guard's own tally, read from the table's mapping: how many
+        // accesses `VICTORY_PTR_CHECK` refused since the last publish.
+        ("pointer_refused", crate::sanitize::refused().map_or(0, u64::from)),
         ("host_copies", HOST_COPIES.load(Relaxed)),
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
         ("issued", ISSUED.load(Relaxed)),

@@ -66,9 +66,10 @@ impl GpuStats {
         ));
         if g("pointer_table_publishes") > 0 {
             out.push(format!(
-                "  ptr table     {} publish(es), {} range(s) the guard admits (VICTORY_PTR_CHECK)",
+                "  ptr table     {} publish(es), {} range(s) the guard admits, {} access(es) refused (VICTORY_PTR_CHECK)",
                 g("pointer_table_publishes"),
                 g("pointer_table_entries"),
+                g("pointer_refused"),
             ));
         }
         if g("descriptor_heaps_bound") > 0 {
