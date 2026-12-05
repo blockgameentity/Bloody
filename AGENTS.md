@@ -509,6 +509,24 @@ revision `05898cf` and `03030e1`.)
   at `0xF4700000`), but every earlier note's "small offset from a stable
   `0x1813f?` base" was reading the engine's half of the word. `kernel_fault`
   decodes it and the report now spells the page out beside the driver's digits.
+- **`hang1` (02:33, `--stacks-at 20,30,36`, 6,934 presented) holds the whole
+  picture of the hang**: the GPU and every job thread are idle, and **the
+  title's own thread is inside our `read` of its event**
+  (`guest-20 -> victory_hle::w32_synch::ready (w32_synch.rs:213) -> futex_wait
+  <- game_scarlett_master.exe+0x56a0d <- +0xa1c2d7`). `guest-19` is waiting on
+  a rayon worker of **our DirectStorage pool** (`dstorage::exec::execute_all`
+  -> `install` -> futex), and the pool's own threads (`dstorage-0..10`) are in
+  `kevent`/`futex` with no work outstanding -- so the title is blocked on a
+  completion we owe it, with nothing computing it.
+  Two candidates, both cheap to separate on the CPU:
+  1. `w32_synch::ready` must be woken by whoever completes the event and it is
+     not (a lost wakeup or a timeout that never fires);
+  2. nothing is left to complete a DirectStorage request whose result
+     `execute_all` never returned.
+  **This is a CPU-side bug, not a GPU-side one**: the Xid 109 follows the
+  title's thread parking, not the other way round. Next run (after the reboot)
+  is `VICTORY_DSTORAGE_SERIAL=1` -- inline reads, no pool -- which separates
+  the two in one soak.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
