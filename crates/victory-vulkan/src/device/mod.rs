@@ -10,6 +10,7 @@
 //! cleanly on a machine with no Vulkan at all.
 
 mod caps;
+mod adapter;
 mod create;
 mod dynamic_state;
 mod extras;
@@ -22,6 +23,14 @@ mod ray_tracing;
 mod shader;
 
 pub use shader::ShaderModule;
+
+/// The adapter and the queue family the device will be made on: what `create`
+/// picks and what `adapter` ranks.
+#[derive(Clone, Copy)]
+pub(in crate::device) struct Chosen {
+    pub(in crate::device) physical: ash::vk::PhysicalDevice,
+    pub(in crate::device) family: u32,
+}
 
 pub use caps::{Caps, CapsMask, Feature, MaskError, apply};
 pub use create::{Device, create};

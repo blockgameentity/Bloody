@@ -30,7 +30,7 @@ fn the_preference_order_puts_a_discrete_gpu_first() {
         Kind::CPU,
         Kind::OTHER,
     ];
-    let ranks: Vec<u8> = order.iter().copied().map(super::create::rank_of).collect();
+    let ranks: Vec<u8> = order.iter().copied().map(super::adapter::rank_of).collect();
     assert_eq!(ranks, vec![0, 1, 2, 3, 4], "the rank order");
     // Strictly increasing, so no two kinds are tied and the choice is total.
     assert!(ranks.windows(2).all(|w| w[0] < w[1]), "no ties");

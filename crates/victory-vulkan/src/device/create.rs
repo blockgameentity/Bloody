@@ -13,6 +13,8 @@ use super::caps::{self, CapsMask};
 use super::dynamic_state;
 use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
+use super::adapter;
+use super::Chosen;
 use super::queue;
 use super::ray_tracing;
 
@@ -98,7 +100,7 @@ impl Device {
     pub fn name(&self) -> String {
         // SAFETY: the adapter belongs to the instance this device came from.
         let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
-        super::create::device_name(&props)
+        super::adapter::device_name(&props)
     }
 }
 
@@ -116,12 +118,6 @@ impl Drop for Device {
         // is used afterwards.
         unsafe { self.instance.destroy_instance(None) };
     }
-}
-
-/// The adapter and family the device will be made on.
-struct Chosen {
-    physical: vk::PhysicalDevice,
-    family: u32,
 }
 
 /// Creates an instance, picks the first adapter with a graphics and compute
@@ -157,7 +153,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     // *instance* one. The window layer may not have asked for a surface (a
     // headless soak has none), so it is added here when the loader offers it.
     let mut wanted = required.to_vec();
-    if let Some(surface) = surface_offered(&entry)
+    if let Some(surface) = adapter::surface_offered(&entry)
         && !wanted.iter().any(|name| *name == surface)
     {
         wanted.push(surface);
@@ -180,16 +176,16 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         required = required.len(),
         "instance created; looking for an adapter"
     );
-    let chosen = match pick(&instance) {
+    let chosen = match adapter::pick(&instance) {
         Ok(Some(chosen)) => chosen,
         // No adapter can take the backend: close what we opened and say so.
         Ok(None) => {
             tracing::warn!("no adapter has a graphics and compute queue family");
-            close(&instance);
+            adapter::close(&instance);
             return Ok(None);
         }
         Err(e) => {
-            close(&instance);
+            adapter::close(&instance);
             return Err(e);
         }
     };
@@ -201,7 +197,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     // without it presents every frame the clock allows. So "no stall" means
     // nothing unless the report says which of the two it was, and the only
     // place that can say it is here, where the instance exists.
-    let validation = layer_in_force();
+    let validation = adapter::layer_in_force();
     if validation {
         tracing::warn!(
             "a validation layer is enabled: this run is slower and stops where a plain one does not"
@@ -213,7 +209,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     let (logical, queue, extensions) = match open(&instance, &chosen) {
         Ok(opened) => opened,
         Err(e) => {
-            close(&instance);
+            adapter::close(&instance);
             return Err(e);
         }
     };
@@ -229,125 +225,6 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     }))
 }
 
-/// Whether the environment asked the loader for a validation layer.
-///
-/// The layer is not enabled by any call of ours -- `vkCreateInstance` names
-/// none -- so it can only arrive through the loader's own variables, which is
-/// exactly what a `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` prefix sets.
-fn layer_in_force() -> bool {
-    const ASKED: [&str; 3] = [
-        "VK_INSTANCE_LAYERS",
-        "VK_LOADER_LAYERS_ENABLE",
-        "VK_LOADER_LAYERS_FORCE_ENABLE",
-    ];
-    ASKED.iter().any(|name| {
-        std::env::var(name).is_ok_and(|v| v.to_uppercase().contains("VALIDATION"))
-    })
-}
-
-/// Closes an instance no device was created from.
-fn close(instance: &ash::Instance) {
-    // SAFETY: the caller holds the only reference to an instance this module
-    // created, and no device made from it is alive at this point.
-    unsafe { instance.destroy_instance(None) };
-}
-
-/// The first adapter with a graphics and compute queue family.
-fn pick(instance: &ash::Instance) -> Result<Option<Chosen>, String> {
-    // SAFETY: an instance this function's caller created; the call only
-    // fills an output list of handles.
-    let devices = unsafe { instance.enumerate_physical_devices() }
-        .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e}"))?;
-    // Enumerating in order and taking the first usable adapter would take
-    // whatever the driver happened to list first, and on a laptop or a
-    // desktop with an iGPU that is the iGPU. A console's GPU is a
-    // discrete-class part, so the console's work belongs on one: rank the
-    // candidates and keep the best instead of the first.
-    let mut best: Option<(u8, Chosen)> = None;
-    for physical in devices {
-        // SAFETY: a physical device the instance just listed, and the
-        // properties are a plain output structure.
-        let props = unsafe { instance.get_physical_device_properties(physical) };
-        let rank = rank_of(props.device_type);
-        // SAFETY: as above, for the queue families.
-        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let Some(family) = queue::family(&families) else {
-            tracing::debug!(
-                name = %device_name(&props),
-                "adapter has no graphics+compute family; skipped"
-            );
-            continue;
-        };
-        let name = device_name(&props);
-        tracing::debug!(%name, kind = crate::instance::device_type_name(props.device_type), rank, "adapter considered");
-        if best.as_ref().is_some_and(|(chosen, _)| *chosen <= rank) {
-            continue;
-        }
-        best = Some((rank, Chosen { physical, family }));
-    }
-    match best {
-        Some((rank, chosen)) => {
-            tracing::info!(
-                name = %device_name(&unsafe {
-                    // SAFETY: an adapter the instance listed above.
-                    instance.get_physical_device_properties(chosen.physical)
-                }),
-                rank,
-                family = chosen.family,
-                "adapter chosen"
-            );
-            Ok(Some(chosen))
-        }
-        None => Ok(None),
-    }
-}
-
-/// How much this backend prefers an adapter of `kind`: lower is better.
-///
-/// The ordering is the console's, not the desktop's. A discrete GPU is what
-/// a console has. An integrated one is a real GPU and has unified memory,
-/// which the console's memory model actually matches, so it is next. A
-/// virtual or CPU adapter runs the code correctly and slowly, so it is the
-/// last resort rather than a failure — a machine with no GPU still runs the
-/// tests, which is what makes them usable in CI.
-pub(crate) fn rank_of(kind: vk::PhysicalDeviceType) -> u8 {
-    match kind {
-        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-        vk::PhysicalDeviceType::CPU => 3,
-        _ => 4,
-    }
-}
-
-/// An adapter's name, as the driver reports it, without the trailing NULs.
-pub(crate) fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
-    let end = props
-        .device_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(props.device_name.len());
-    String::from_utf8_lossy(unsafe {
-        // SAFETY: `device_name` is a `[c_char; 256]` this function owns a
-        // reference to, and `end` is bounded by its length.
-        std::slice::from_raw_parts(props.device_name.as_ptr().cast::<u8>(), end)
-    })
-    .into_owned()
-}
-
-/// `VK_KHR_surface` when the loader offers it: the instance extension
-/// `VK_KHR_swapchain` depends on.
-fn surface_offered(entry: &ash::Entry) -> Option<&'static CStr> {
-    // SAFETY: the loader is open for the process's life and the call fills an
-    // output list.
-    let available = unsafe { entry.enumerate_instance_extension_properties(None) }.ok()?;
-    let wanted = vk::KHR_SURFACE_NAME.to_bytes();
-    available.iter().any(|p| {
-        // SAFETY: the loader fills `extension_name` with a NUL-terminated
-        // name, which is what `CStr::from_ptr` requires.
-        unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }.to_bytes() == wanted
-    }).then_some(vk::KHR_SURFACE_NAME)
-}
 /// The logical device with its single queue.
 fn open(
     instance: &ash::Instance,
@@ -637,3 +514,4 @@ fn open(
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };
     Ok((device, queue, extensions))
 }
+
