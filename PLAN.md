@@ -7,6 +7,32 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
 
 **State on 2026-12-05** (trust this over older bullets):
 - Gates G1, G2, G4, G5, G6 **PASS**; G3 still refused (it faulted the card).
+- **CPU-only fan-out, eight workers, no card** (`16e9dae`, `da77abf`,
+  `fe8461e`, `e019dae`, `75387b0`, `c12c9f5`, `376d1d4`, `089bd35`,
+  `5315888`): every step below is proven by a `cargo nextest` count, not a
+  frame.
+  - **R4's CPU half**: `victory_formats::range_probe::probe` reduces a buffer
+    to per-channel min/max and NaN/Inf counts with the format class deciding
+    (`75387b0`); the harness prints the pass table, names the first NaN and
+    `--diff` names the first pass that differs (`e019dae`).
+  - **R3's image rules**: `victory_gpu::frame_dump::image` answers one `Kind`
+    per target from the recorded VkFormat, or `Refused::NoPicture`, never a
+    zero-filled picture (`fe8461e`).
+  - **R6**: a new `victory-conformance` crate holds D3D12 sampler state as
+    Vulkan rows, refusing what Vulkan cannot express (`c12c9f5`).
+  - **R5**: `victory-isa-ref` has a fixed-seed edge corpus and the fixtures
+    the ops without one needed (`089bd35`).
+  - **P5(b)**: `victory_formats::block_view` decides a console texture's
+    block-texel view per format and size, with every fallback row (`376d1d4`).
+    The live upload path does not consult it yet.
+  - **P11.1**: `victory_pipeline::BinaryStore` keys a driver pipeline binary
+    by driver, translation and description (`5315888`); the card half is not
+    wired.
+  - **`VICTORY_PTR_CHECK` is now readable end to end**: the atomic and the
+    `d16` load count a refusal as well as refuse it, so all four sites tally
+    (`16e9dae`), and the tally reaches `report.json` as `pointer_refused`
+    (`da77abf`) -- nothing read that word before, so the switch's own number
+    was missing from every report.
 - P4 image suballocation **merged and measured** (P4B: BAR1 per 256 MiB block).
 - P5(a) lazy textures and P5(b) staging uploads **merged and on by default**
   (staging is the BAR1 fix).
@@ -29,12 +55,13 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
   and repeated attempts did not get that right. Copy the structure from
   `victory-spirv`'s `parse::tests` (`build_trivial_compute`), which already
   produces one, rather than reassembling it by hand.
-- **`VICTORY_PTR_CHECK` is wired head to tail**: the table is published
-  (`9643ebb`, 65 publishes / 8 ranges on the card), reads it from the
-  parameter block's slot 62, the layout declares the guard's range only when
-  the switch is on (`f3455e3`), and all four emitter sites are guarded
-  (`ee0b484`) -- the full-width load and store each have a fixture, `d16`'s
-  load and `buffer_atomic` do not.
+- **`VICTORY_PTR_CHECK` is wired head to tail, with a count read back**: the
+  table is published (`9643ebb`, 65 publishes / 8 ranges on the card), reads
+  it from the parameter block's slot 62, the layout declares the guard's range
+  only when the switch is on (`f3455e3`), all four emitter sites are guarded
+  (`ee0b484`) and each one tallies (`16e9dae`); every site has a fixture. The
+  counter is read from the table's mapping into `pointer_refused`
+  (`da77abf`).
 - **Not done:** P2, P3, P5(c), P6-P12. A 60 s game load still stops at
   ~38 s on Xid 31 MMU at `0x1813f8_009262ff`; the title has not passed the
   loading screen.
