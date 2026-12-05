@@ -544,6 +544,22 @@ revision `05898cf` and `03030e1`.)
   47 times before. That is not obviously our bug: the question is whether the
   48th signal was ever made, which is a title-side ordering question. The
   frames also went **up**, not down, with reads inline.
+- **The parked event's create site, read statically** (`victory inspect`, no
+  card): the `made in game+0x1ad10fe` half of the blocked-wait line points into
+  a **thread-spawn wrapper**, `0x1ad0fd0..0x1ad1135`: it calls `CreateThread`
+  (`0x1ad1070`, retrying on `Sleep(250)` after `0x1ad108e`), stores the handle
+  at `[rax+0x10]`, then `SetThreadPriority`, `GetThreadGroupAffinity`,
+  `SetThreadGroupAffinity` and `ResumeThread` (`0x1ad10f8`, so the recorded
+  return address `0x1ad10fe` is `ResumeThread`'s). The thread's entry is
+  `0x2215ea0` with `r9 = esi` and `rdx = thread params`. So the event
+  `guest-15` waits on is part of the title's **job-thread start/finish
+  handshake**, signalled 47 times by `guest-3` — a worker pool, and the 48th
+  signal is the one a worker or the pool owner never makes.
+  The next step is a **wait-channel trace, not more RE**: `VICTORY_WAIT_TRACE=1`
+  already names the waiter; what is missing is the name of *each* of the 47
+  signals (thread and return address), so the one that is absent stands out.
+  Add that beside the existing line rather than reading more disassembly: the
+  function's shape says a handshake, the log says which edge of it stalled.
 - **`VICTORY_PTR_CHECK=1` is not free of risk on a cached tree** until
   `05898cf` + `a4b7e52` are both in the build: a guarded module cached under a
   hash a *plain* run then loads would have its guard read slot 62, which an
