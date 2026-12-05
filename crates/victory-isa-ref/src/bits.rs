@@ -106,7 +106,11 @@ pub(crate) fn alignbyte_b32(a: u32, b: u32, shift: u32) -> u32 {
 /// `v_bfm_b32`: `((1 << size) - 1) << offset`, with `size >= 32` giving all
 /// ones shifted by `offset`'s bits set.
 pub(crate) fn bfm_b32(size: u32, offset: u32) -> u32 {
-    let mask = if size >= 32 { u32::MAX } else { (1u32 << size) - 1 };
+    let mask = if size >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << size) - 1
+    };
     mask << (offset & 31)
 }
 

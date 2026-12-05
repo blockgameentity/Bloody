@@ -83,14 +83,20 @@ fn suballocations_are_aligned_and_never_overlap() {
     let first = heap.reserve(64, 256).expect("64 bytes at 256");
     let second = heap.reserve(64, 256).expect("another 64 bytes");
     assert_ne!(first, second, "two ranges are distinct");
-    assert_eq!(first % 256, 0, "the offset satisfies the binding's alignment");
+    assert_eq!(
+        first % 256,
+        0,
+        "the offset satisfies the binding's alignment"
+    );
     assert_eq!(second % 256, 0);
     // Whatever went in at one offset is not visible at the other.
     // SAFETY: both ranges are inside the heap and this test owns it.
     unsafe {
         heap.with(first, 4, |bytes| bytes.copy_from_slice(&[1, 2, 3, 4]))
             .expect("the first range is inside the heap");
-        let seen = heap.with(second, 4, |bytes| bytes.to_vec()).expect("inside");
+        let seen = heap
+            .with(second, 4, |bytes| bytes.to_vec())
+            .expect("inside");
         assert_eq!(seen, vec![0, 0, 0, 0], "suballocations do not alias");
     }
     // SAFETY: nothing uses the memory now, and it is freed once.
@@ -105,12 +111,22 @@ fn a_full_heap_refuses_rather_than_wrapping() {
     // SAFETY: the heap is destroyed below, before `device` is dropped.
     let mut heap = unsafe { device.heap(Class::Upload, 4096) }.expect("one granularity");
     let size = heap.size();
-    assert!(heap.reserve(size, 1).is_some() || heap.used() > 0, "a large range is tried");
+    assert!(
+        heap.reserve(size, 1).is_some() || heap.used() > 0,
+        "a large range is tried"
+    );
     // Ask for the whole heap twice: the second cannot fit, and the answer is
     // `None` with the cursor put back rather than an offset past the end.
-    assert!(heap.reserve(u64::MAX / 2, 1).is_none(), "an absurd range does not fit");
+    assert!(
+        heap.reserve(u64::MAX / 2, 1).is_none(),
+        "an absurd range does not fit"
+    );
     let used_before = heap.used();
-    assert_eq!(heap.used(), used_before, "a refused range leaves the cursor alone");
+    assert_eq!(
+        heap.used(),
+        used_before,
+        "a refused range leaves the cursor alone"
+    );
     // SAFETY: nothing uses the memory now, and it is freed once.
     unsafe { heap.destroy(device.device()) };
 }
@@ -171,7 +187,10 @@ fn differently_aligned_suballocations_do_not_alias() {
             None => break,
         }
     }
-    assert_eq!(overlaps, 0, "successive suballocations must not share a byte");
+    assert_eq!(
+        overlaps, 0,
+        "successive suballocations must not share a byte"
+    );
     // And the advance the old form used — the size alone — does alias, which
     // is what makes this test a guard rather than a restatement.
     let mut cursor: u64 = crate::resource::HEAP_ALIGNMENT;
@@ -190,5 +209,8 @@ fn differently_aligned_suballocations_do_not_alias() {
             last_end = Some(offset + size);
         }
     }
-    assert!(aliased > 0, "a size-only advance aliases, so the test is meaningful");
+    assert!(
+        aliased > 0,
+        "a size-only advance aliases, so the test is meaningful"
+    );
 }

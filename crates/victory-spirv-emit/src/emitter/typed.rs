@@ -121,27 +121,27 @@ impl Packed {
     /// format, so the tally keeps being a work list.
     pub(crate) fn of(format: u8) -> Option<Packed> {
         Some(match format {
-            56 => even(8, Kind::Unorm),          // 8_8_8_8_UNORM
-            57 => even(8, Kind::Snorm),          // 8_8_8_8_SNORM
-            60 => even(8, Kind::Uint),           // 8_8_8_8_UINT
-            61 => even(8, Kind::Sint),           // 8_8_8_8_SINT
-            23 => pair(16, Kind::Unorm),         // 16_16_UNORM
-            24 => pair(16, Kind::Snorm),         // 16_16_SNORM
-            27 => pair(16, Kind::Uint),          // 16_16_UINT
-            28 => pair(16, Kind::Sint),          // 16_16_SINT
-            69 => even(16, Kind::Uint),          // 16_16_16_16_UINT
-            70 => even(16, Kind::Sint),          // 16_16_16_16_SINT
+            56 => even(8, Kind::Unorm),  // 8_8_8_8_UNORM
+            57 => even(8, Kind::Snorm),  // 8_8_8_8_SNORM
+            60 => even(8, Kind::Uint),   // 8_8_8_8_UINT
+            61 => even(8, Kind::Sint),   // 8_8_8_8_SINT
+            23 => pair(16, Kind::Unorm), // 16_16_UNORM
+            24 => pair(16, Kind::Snorm), // 16_16_SNORM
+            27 => pair(16, Kind::Uint),  // 16_16_UINT
+            28 => pair(16, Kind::Sint),  // 16_16_SINT
+            69 => even(16, Kind::Uint),  // 16_16_16_16_UINT
+            70 => even(16, Kind::Sint),  // 16_16_16_16_SINT
             // `16_16_16_16_FLOAT` is half floats, which this emitter's f32
             // register model cannot hold without a real conversion, so it is
             // refused rather than read as integers.
-            44 => colour(true, Kind::Unorm),     // 10_10_10_2_UNORM
-            45 => colour(true, Kind::Snorm),     // 10_10_10_2_SNORM
-            48 => colour(true, Kind::Uint),      // 10_10_10_2_UINT
-            49 => colour(true, Kind::Sint),      // 10_10_10_2_SINT
-            50 => colour(false, Kind::Unorm),    // 2_10_10_10_UNORM
-            51 => colour(false, Kind::Snorm),    // 2_10_10_10_SNORM
-            54 => colour(false, Kind::Uint),     // 2_10_10_10_UINT
-            55 => colour(false, Kind::Sint),     // 2_10_10_10_SINT
+            44 => colour(true, Kind::Unorm),  // 10_10_10_2_UNORM
+            45 => colour(true, Kind::Snorm),  // 10_10_10_2_SNORM
+            48 => colour(true, Kind::Uint),   // 10_10_10_2_UINT
+            49 => colour(true, Kind::Sint),   // 10_10_10_2_SINT
+            50 => colour(false, Kind::Unorm), // 2_10_10_10_UNORM
+            51 => colour(false, Kind::Snorm), // 2_10_10_10_SNORM
+            54 => colour(false, Kind::Uint),  // 2_10_10_10_UINT
+            55 => colour(false, Kind::Sint),  // 2_10_10_10_SINT
             _ => return None,
         })
     }
@@ -175,7 +175,11 @@ impl Emitter<'_> {
         let f32_ = self.types.f32_;
         let field = packed.fields[usize::from(k).min(3)];
         let source = raw.get(usize::from(field.dword)).copied().unwrap_or(raw[0]);
-        let mask_bits = if field.bits >= 32 { !0u32 } else { (1u32 << field.bits) - 1 };
+        let mask_bits = if field.bits >= 32 {
+            !0u32
+        } else {
+            (1u32 << field.bits) - 1
+        };
         let value = if field.offset == 0 {
             source
         } else {

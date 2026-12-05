@@ -12,7 +12,9 @@ pub fn apply_boot_patches(base: usize, size: usize) {
         let what = match done {
             Patched::Done => "applied".to_owned(),
             Patched::Off => "off (VICTORY_BOOT_PATCHES)".to_owned(),
-            Patched::Differs(found) => format!("left alone: not the bytes expected, they hash to {found} (another build?)"),
+            Patched::Differs(found) => {
+                format!("left alone: not the bytes expected, they hash to {found} (another build?)")
+            }
             Patched::Failed(why) => format!("left alone: {why}"),
         };
         println!("boot patch     +{:#x} {}: {what}", site.at, site.name);

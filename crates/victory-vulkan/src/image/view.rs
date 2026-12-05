@@ -14,7 +14,11 @@ pub struct ImageView {
 
 impl ImageView {
     /// A view of `image` for `aspect`, over every mip and layer.
-    pub fn new(device: &Device, image: &Image, aspect: vk::ImageAspectFlags) -> Result<ImageView, String> {
+    pub fn new(
+        device: &Device,
+        image: &Image,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<ImageView, String> {
         let description = image.description();
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect)
@@ -149,4 +153,3 @@ impl Drop for Sampler {
         unsafe { self.device.destroy_sampler(self.sampler, None) };
     }
 }
-

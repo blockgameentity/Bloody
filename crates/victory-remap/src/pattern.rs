@@ -91,7 +91,11 @@ impl Signature {
 
     /// A signature from IDA-style text: `48 8B 0D ?? ?? ?? ?? E8`, with `??`
     /// or `?` as a wildcard.
-    pub fn parse(text: &str, note: impl Into<String>, adjust: isize) -> Result<Signature, PatternError> {
+    pub fn parse(
+        text: &str,
+        note: impl Into<String>,
+        adjust: isize,
+    ) -> Result<Signature, PatternError> {
         // `None` is a wildcard, `Some(byte)` must match: the shape
         // `coolfindpattern` searches with, built once at parse time.
         let mut pattern: Vec<Option<u8>> = Vec::new();
@@ -224,7 +228,6 @@ impl Signature {
             found => Found::Ambiguous(found),
         }
     }
-
 }
 
 /// A signature file: a name, a pattern, an adjustment, and why.
@@ -287,7 +290,9 @@ impl Signatures {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                signatures.complaints.push(format!("`{line}` is not `key = value`"));
+                signatures
+                    .complaints
+                    .push(format!("`{line}` is not `key = value`"));
                 continue;
             };
             let value = value.trim();
@@ -353,7 +358,6 @@ impl Signatures {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,12 +379,16 @@ mod tests {
         // Two on a chunk boundary's edge — one straddling it, one just after —
         // which is what the overlap exists for. They must not overlap each
         // other, or writing the second would erase the first.
-        let places = [0usize, 1024 * 1024 - 4, 1024 * 1024 + 8, bytes.len() - needle.len()];
+        let places = [
+            0usize,
+            1024 * 1024 - 4,
+            1024 * 1024 + 8,
+            bytes.len() - needle.len(),
+        ];
         for at in places {
             bytes[at..at + needle.len()].copy_from_slice(&needle);
         }
-        let signature =
-            Signature::parse("48 8B 0D ?? ?? ?? ?? E8", "a call", 0).expect("parses");
+        let signature = Signature::parse("48 8B 0D ?? ?? ?? ?? E8", "a call", 0).expect("parses");
         let serial = signature.find_all(&bytes);
         let parallel = signature.find_all_parallel(&bytes);
         assert_eq!(serial, parallel, "splitting must not change the answer");
@@ -418,7 +426,11 @@ mod tests {
         buf[0x80..0x84].copy_from_slice(b"\xDE\xAD\xBE\xEF");
         assert_eq!(signature.find(&buf), Found::Ambiguous(vec![0x10, 0x80]));
         assert!(!signature.find(&buf).is_unique());
-        assert_eq!(signature.find(&buf).address(), None, "no address to patch at");
+        assert_eq!(
+            signature.find(&buf).address(),
+            None,
+            "no address to patch at"
+        );
     }
 
     #[test]

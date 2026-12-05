@@ -64,7 +64,11 @@ impl WindowStats {
                 g("frames"),
                 g("ran_s"),
                 g("fps"),
-                if self.mode.is_empty() { "unknown" } else { &self.mode },
+                if self.mode.is_empty() {
+                    "unknown"
+                } else {
+                    &self.mode
+                },
                 g("width"),
                 g("height"),
             ),
@@ -113,8 +117,16 @@ mod tests {
         assert_eq!(stats.get("frames"), 1193.0);
         assert_eq!(stats.get("duration_p99_ms"), 6.533);
         let lines = stats.lines();
-        assert!(lines[0].starts_with("window        1193 frames in 5.0 s (238.4 fps), present mode FIFO, 1280x720"), "{lines:?}");
-        assert!(lines[1].contains("p50 4.17 ms, p99 6.53 ms, max 14.62 ms"), "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "window        1193 frames in 5.0 s (238.4 fps), present mode FIFO, 1280x720"
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("p50 4.17 ms, p99 6.53 ms, max 14.62 ms"),
+            "{lines:?}"
+        );
         assert!(lines[2].contains("2 recreations"), "{lines:?}");
         assert!(stats.json().contains("\"present_mode\":\"FIFO\""));
     }

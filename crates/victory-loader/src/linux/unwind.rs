@@ -211,7 +211,8 @@ pub(crate) fn function_of(pc: usize) -> Option<(usize, usize)> {
         .find(|t| (t.start..t.end).contains(&pc) && t.entries != 0 && t.count != 0)?;
     // SAFETY: the table's `entries` are `count` `RUNTIME_FUNCTION`s inside the
     // image, which is alive while it is registered.
-    let list = unsafe { std::slice::from_raw_parts(table.entries as *const RuntimeFunction, table.count) };
+    let list =
+        unsafe { std::slice::from_raw_parts(table.entries as *const RuntimeFunction, table.count) };
     let at = list.partition_point(|f| (table.base + f.begin as usize) <= pc);
     if at == 0 {
         return None;

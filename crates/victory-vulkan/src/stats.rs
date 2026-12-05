@@ -136,7 +136,14 @@ pub fn await_slice(idx: u64, lap: u64) {
     };
     loop {
         SLICE_WAITS.fetch_add(1, Relaxed);
-        match timeline.wait_up_to(then, SLICE_WAIT.min(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))) {
+        match timeline.wait_up_to(
+            then,
+            SLICE_WAIT.min(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            ),
+        ) {
             Ok(true) => {
                 DONE.fetch_max(then, Relaxed);
                 return;
@@ -231,7 +238,10 @@ fn json() -> String {
         ("slices_total", SLICES.total.load(Relaxed)),
         ("slices_max_per_submission", SLICES.max.load(Relaxed)),
         ("slice_ring", PARAMETERS_SLICES),
-        ("slice_overwrites_inflight", SLICE_OVERWRITES_INFLIGHT.load(Relaxed)),
+        (
+            "slice_overwrites_inflight",
+            SLICE_OVERWRITES_INFLIGHT.load(Relaxed),
+        ),
         ("slice_waits", SLICE_WAITS.load(Relaxed)),
         ("texture_binds", BINDS.total.load(Relaxed)),
         ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
@@ -246,7 +256,10 @@ fn json() -> String {
         ("pointer_table_entries", POINTER_TABLE.load(Relaxed)),
         // The guard's own tally, read from the table's mapping: how many
         // accesses `VICTORY_PTR_CHECK` refused since the last publish.
-        ("pointer_refused", crate::sanitize::refused().map_or(0, u64::from)),
+        (
+            "pointer_refused",
+            crate::sanitize::refused().map_or(0, u64::from),
+        ),
         ("host_copies", HOST_COPIES.load(Relaxed)),
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
         ("issued", ISSUED.load(Relaxed)),

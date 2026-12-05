@@ -151,19 +151,31 @@ fn sample_points(width: u32, height: u32) -> (usize, usize) {
 /// interlacing is the whole of what has to be read. Anything else is refused by
 /// name rather than guessed at.
 pub fn picture(path: &Path) -> Result<Picture, String> {
-    let bytes = std::fs::read(path).map_err(|why| format!("cannot read {}: {why}", path.display()))?;
-    let (width, height, rgba) = decode_rgba(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|why| format!("cannot read {}: {why}", path.display()))?;
+    let (width, height, rgba) =
+        decode_rgba(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
     let (cols, rows) = sample_points(width, height);
     let row = width as usize * 4;
     let mut counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
     let mut black = 0usize;
     let mut sampled = 0usize;
     for r in 0..rows {
-        let y = if rows == 1 { 0 } else { r * (height as usize - 1) / (rows - 1) };
+        let y = if rows == 1 {
+            0
+        } else {
+            r * (height as usize - 1) / (rows - 1)
+        };
         for c in 0..cols {
-            let x = if cols == 1 { 0 } else { c * (width as usize - 1) / (cols - 1) };
+            let x = if cols == 1 {
+                0
+            } else {
+                c * (width as usize - 1) / (cols - 1)
+            };
             let at = y * row + x * 4;
-            let Some(px) = rgba.get(at..at + 4) else { continue };
+            let Some(px) = rgba.get(at..at + 4) else {
+                continue;
+            };
             let px = [px[0], px[1], px[2], px[3]];
             *counts.entry(px).or_insert(0) += 1;
             if px == [0, 0, 0, 0] || px == [0, 0, 0, 255] {
@@ -199,9 +211,13 @@ pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| format!("PNG header: {e}"))?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG header: {e}"))?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG frame: {e}"))?;
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("PNG frame: {e}"))?;
     let raw = &buf[..info.buffer_size()];
     let out = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
@@ -253,7 +269,9 @@ pub fn show(path: &str) -> anyhow::Result<()> {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let at = (y * w as usize + x) * 4;
-                    let l = rgba[at] as u64 * 299 + rgba[at + 1] as u64 * 587 + rgba[at + 2] as u64 * 114;
+                    let l = rgba[at] as u64 * 299
+                        + rgba[at + 1] as u64 * 587
+                        + rgba[at + 2] as u64 * 114;
                     sum += l / 1000;
                     n += 1;
                 }
@@ -363,18 +381,31 @@ pub fn classes<'a>(lines: impl IntoIterator<Item = &'a String>) -> Vec<Class> {
         // The timestamp is whatever comes before the level marker: a fixed
         // 32-character slice splits `WARN` in half on a short one.
         let (stamp, rest) = match (trimmed.find(" WARN "), trimmed.find(" ERROR ")) {
-            (Some(at), _) if at > 0 => (trimmed[..at].trim().to_owned(), trimmed[at + 1..].trim_start()),
-            (_, Some(at)) if at > 0 => (trimmed[..at].trim().to_owned(), trimmed[at + 1..].trim_start()),
+            (Some(at), _) if at > 0 => (
+                trimmed[..at].trim().to_owned(),
+                trimmed[at + 1..].trim_start(),
+            ),
+            (_, Some(at)) if at > 0 => (
+                trimmed[..at].trim().to_owned(),
+                trimmed[at + 1..].trim_start(),
+            ),
             _ => (String::new(), trimmed),
         };
         let shape = shape_of(rest);
-        let entry = tally.entry(shape).or_insert_with(|| (0, stamp.clone(), String::new()));
+        let entry = tally
+            .entry(shape)
+            .or_insert_with(|| (0, stamp.clone(), String::new()));
         entry.0 += 1;
         entry.2 = stamp;
     }
     let mut out: Vec<Class> = tally
         .into_iter()
-        .map(|(shape, (count, first, last))| Class { shape, count, first, last })
+        .map(|(shape, (count, first, last))| Class {
+            shape,
+            count,
+            first,
+            last,
+        })
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.count));
     out
@@ -385,7 +416,12 @@ pub(crate) fn strip_timestamp(line: &str) -> &str {
     let trimmed = line.trim();
     [" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "]
         .into_iter()
-        .find_map(|m| trimmed.find(m).filter(|&at| at > 0).map(|at| trimmed[at + 1..].trim_start()))
+        .find_map(|m| {
+            trimmed
+                .find(m)
+                .filter(|&at| at > 0)
+                .map(|at| trimmed[at + 1..].trim_start())
+        })
         .unwrap_or(trimmed)
 }
 
@@ -550,9 +586,14 @@ mod tests {
     #[test]
     fn dump_inspect1_thumbnail() {
         let p = std::path::Path::new("target/loop/inspect1/current.png");
-        if !p.exists() { return; }
+        if !p.exists() {
+            return;
+        }
         let shot = picture(p).unwrap();
-        println!("size {}x{} colours={}", shot.width, shot.height, shot.colours);
+        println!(
+            "size {}x{} colours={}",
+            shot.width, shot.height, shot.colours
+        );
         let bytes = std::fs::read(p).unwrap();
         let (w, h, rgba) = decode_rgba(&bytes).unwrap();
         let gw = 80usize;
@@ -561,22 +602,26 @@ mod tests {
         let mut grid = String::new();
         for gy in 0..gh {
             let y0 = gy * (h as usize) / gh;
-            let y1 = ((gy+1) * (h as usize) / gh).max(y0+1);
+            let y1 = ((gy + 1) * (h as usize) / gh).max(y0 + 1);
             for gx in 0..gw {
                 let x0 = gx * (w as usize) / gw;
-                let x1 = ((gx+1) * (w as usize) / gw).max(x0+1);
+                let x1 = ((gx + 1) * (w as usize) / gw).max(x0 + 1);
                 let mut sum = 0u64;
                 let mut n = 0u64;
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let at = (y * w as usize + x) * 4;
-                        let l = rgba[at] as u64 * 299 + rgba[at+1] as u64 * 587 + rgba[at+2] as u64 * 114;
+                        let l = rgba[at] as u64 * 299
+                            + rgba[at + 1] as u64 * 587
+                            + rgba[at + 2] as u64 * 114;
                         sum += l / 1000;
                         n += 1;
                     }
                 }
                 let avg = sum / n;
-                grid.push(chars[(avg as usize * (chars.len()-1) / 255).min(chars.len()-1)] as char);
+                grid.push(
+                    chars[(avg as usize * (chars.len() - 1) / 255).min(chars.len() - 1)] as char,
+                );
             }
             grid.push('\n');
         }
@@ -587,7 +632,10 @@ mod tests {
         assert_eq!(capture_note(None, 0, 0), None);
         assert_eq!(capture_note(Some("  "), 0, 0), None);
         let wrote = capture_note(Some("3"), 1, 0).unwrap();
-        assert!(wrote.contains("--screenshot 3") && wrote.contains("1 written"), "{wrote}");
+        assert!(
+            wrote.contains("--screenshot 3") && wrote.contains("1 written"),
+            "{wrote}"
+        );
         assert!(wrote.contains("idle"), "{wrote}");
         let none = capture_note(Some("all"), 0, 4).unwrap();
         assert!(none.contains("no frame was written"), "{none}");

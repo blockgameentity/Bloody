@@ -52,7 +52,11 @@ pub struct Source {
 impl Source {
     /// A uniform source: the same word at every lane.
     pub fn of(word: u32) -> Source {
-        Source { scalar: word, lanes: [word; WAVE_LANES], high: [0; WAVE_LANES] }
+        Source {
+            scalar: word,
+            lanes: [word; WAVE_LANES],
+            high: [0; WAVE_LANES],
+        }
     }
 
     /// A 64-bit source, as the pair an SGPR or VGPR pair names: the low word in
@@ -66,7 +70,11 @@ impl Source {
     /// A lane-varying source whose upper words are a second vector, as a VGPR
     /// pair is: `low` is one register, `high` the next.
     pub fn pair_of(low: &Lanes, high: &Lanes) -> Source {
-        Source { scalar: low[0], lanes: *low, high: *high }
+        Source {
+            scalar: low[0],
+            lanes: *low,
+            high: *high,
+        }
     }
 
     /// A lane-varying source, as a VGPR is.
@@ -289,7 +297,14 @@ pub struct Outputs {
 
 impl Default for Outputs {
     fn default() -> Self {
-        Outputs { scalar: 0, vector: [0; WAVE_LANES], scc: false, vcc: 0, exec: ALL_LANES, pair: 0 }
+        Outputs {
+            scalar: 0,
+            vector: [0; WAVE_LANES],
+            scc: false,
+            vcc: 0,
+            exec: ALL_LANES,
+            pair: 0,
+        }
     }
 }
 
@@ -365,7 +380,10 @@ pub fn run_one(op: Op, operands: &Operands) -> Outputs {
 /// ```
 pub fn run_wave(op: Op, operands: &Operands, lanes: u32) -> Outputs {
     let width = width_mask(lanes.clamp(1, WAVE_LANES as u32));
-    let args = Operands { exec: operands.exec & width, ..operands.clone() };
+    let args = Operands {
+        exec: operands.exec & width,
+        ..operands.clone()
+    };
     // A scalar instruction is uniform: it runs once, whatever EXEC says.
     if op.info().dest.is_scalar() {
         return alu::eval(op, &args, args.field);
@@ -385,7 +403,11 @@ pub fn run_wave(op: Op, operands: &Operands, lanes: u32) -> Outputs {
         if args.exec >> lane & 1 == 0 {
             continue;
         }
-        let lane_args = Operands { field: Field::at(lane), vcc: carry, ..args.clone() };
+        let lane_args = Operands {
+            field: Field::at(lane),
+            vcc: carry,
+            ..args.clone()
+        };
         let lane_out = alu::eval(op, &lane_args, lane_args.field);
         vector[lane] = lane_out.vector[lane];
         if op.info().writes_vcc {
@@ -395,12 +417,20 @@ pub fn run_wave(op: Op, operands: &Operands, lanes: u32) -> Outputs {
     out.vector = vector;
     // A lane outside EXEC keeps the first source's word there: what the
     // destination register of an in-place read-modify-write holds.
-    out.vcc = if op.info().writes_vcc { carry } else { args.vcc };
+    out.vcc = if op.info().writes_vcc {
+        carry
+    } else {
+        args.vcc
+    };
     out.exec = operands.exec;
     out
 }
 
 /// A mask of the lanes `lanes` wide a wave actually has.
 fn width_mask(lanes: u32) -> Mask {
-    if lanes >= WAVE_LANES as u32 { Mask::MAX } else { (1u64 << lanes) - 1 }
+    if lanes >= WAVE_LANES as u32 {
+        Mask::MAX
+    } else {
+        (1u64 << lanes) - 1
+    }
 }

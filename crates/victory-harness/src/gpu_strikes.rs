@@ -113,10 +113,21 @@ pub fn limit() -> usize {
 pub fn record(kind: Kind, pid: Option<u32>, detail: &str) {
     let dir = lock_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let pid_word = pid.map_or_else(|| "-".to_owned(), |p| p.to_string());
-    let line = format!("{} {now} {} {pid_word} {}\n", boot_id(), kind.word(), one_line(detail));
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(ledger()) {
+    let line = format!(
+        "{} {now} {} {pid_word} {}\n",
+        boot_id(),
+        kind.word(),
+        one_line(detail)
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger())
+    {
         let _ = file.write_all(line.as_bytes());
     }
     if kind == Kind::Card {
@@ -182,7 +193,11 @@ pub fn nvidia_smi(args: &[&str]) -> Option<Output> {
         record(
             Kind::Card,
             Some(child.id()),
-            &format!("nvidia-smi {} did not answer in {} s: the driver is stuck", args.join(" "), NVSMI_DEADLINE.as_secs()),
+            &format!(
+                "nvidia-smi {} did not answer in {} s: the driver is stuck",
+                args.join(" "),
+                NVSMI_DEADLINE.as_secs()
+            ),
         );
     }
     // Not waited for: a process stuck in the driver may never exit.
@@ -196,15 +211,18 @@ pub fn nvidia_smi(args: &[&str]) -> Option<Output> {
 pub fn unkillable(pid: u32, gpu: bool) -> Option<String> {
     let until = Instant::now() + KILL_GRACE;
     loop {
-        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|stat| {
-            let after = stat.rfind(')').map(|at| stat[at + 1..].to_owned())?;
-            after.split_whitespace().next().map(str::to_owned)
-        });
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after = stat.rfind(')').map(|at| stat[at + 1..].to_owned())?;
+                after.split_whitespace().next().map(str::to_owned)
+            });
         match state.as_deref() {
             None | Some("Z" | "X") => return None,
             Some(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             Some(state) => {
-                let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+                let wchan =
+                    std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
                 let why = format!(
                     "the run (pid {pid}) did not die {} s after SIGKILL (state {state}, wchan {wchan}): stuck in the driver",
                     KILL_GRACE.as_secs()
@@ -229,7 +247,14 @@ mod tests {
                     aaa 4 nonsense 1 x\n";
         let strikes = parse_ledger(text, "aaa");
         assert_eq!(strikes.len(), 2);
-        assert_eq!(strikes[0], Strike { kind: Kind::Frozen, pid: Some(42), detail: "timeline froze".into() });
+        assert_eq!(
+            strikes[0],
+            Strike {
+                kind: Kind::Frozen,
+                pid: Some(42),
+                detail: "timeline froze".into()
+            }
+        );
         assert_eq!(strikes[1].kind, Kind::Card);
         assert_eq!(strikes[1].pid, None);
         assert!(parse_ledger(text, "ccc").is_empty());

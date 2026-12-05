@@ -74,31 +74,31 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
     let read = |i: usize, high: bool| -> u16 {
         let word = operands.sources[i].lane(lane);
         let upper = operands.from_high(i, high);
-        if upper { (word >> 16) as u16 } else { word as u16 }
+        if upper {
+            (word >> 16) as u16
+        } else {
+            word as u16
+        }
     };
     let mode: Mode = operands.half_mode();
     // The answer for one of the two lanes, over sources 0..count.
     let one = |high: bool| -> u32 {
         match op {
-            VPkAddI16 | VPkAddU16 => {
-                read(0, high).wrapping_add(read(1, high)) as u32
-            }
-            VPkSubI16 | VPkSubU16 => {
-                read(0, high).wrapping_sub(read(1, high)) as u32
-            }
-            VPkMadI16 | VPkMadU16 => {
-                mad16(read(0, high), read(1, high), read(2, high)) as u32
-            }
+            VPkAddI16 | VPkAddU16 => read(0, high).wrapping_add(read(1, high)) as u32,
+            VPkSubI16 | VPkSubU16 => read(0, high).wrapping_sub(read(1, high)) as u32,
+            VPkMadI16 | VPkMadU16 => mad16(read(0, high), read(1, high), read(2, high)) as u32,
             // The low 16 bits of the product, signed or unsigned.
             VPkMulLoU16 => read(0, high).wrapping_mul(read(1, high)) as u32,
             // The `*rev` shifts take the count in the first source.
             VPkLshlrevB16 => {
                 let (shift, value) = (read(0, high), read(1, high));
-                if u32::from(shift) >= 16 { 0 } else { u32::from(value) << shift }
+                if u32::from(shift) >= 16 {
+                    0
+                } else {
+                    u32::from(value) << shift
+                }
             }
-            VPkLshrrevB16 => {
-                lshr16(read(1, high), read(0, high).into()).into()
-            }
+            VPkLshrrevB16 => lshr16(read(1, high), read(0, high).into()).into(),
             VPkAshrrevI16 => ashr16(read(1, high), read(0, high).into()).into(),
             VPkMaxI16 => (read(0, high) as i16).max(read(1, high) as i16) as u16 as u32,
             VPkMinI16 => (read(0, high) as i16).min(read(1, high) as i16) as u16 as u32,

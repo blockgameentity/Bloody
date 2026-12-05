@@ -38,14 +38,24 @@ fn scalar_forms_are_the_uniform_vector_ops() {
     assert_eq!(one(Op::SOrB32, &[a, b]), lane(Op::VOrB32, &[a, b], 0));
     assert_eq!(one(Op::SXorB32, &[a, b]), lane(Op::VXorB32, &[a, b], 0));
     assert_eq!(one(Op::SMinU32, &[a, b]), b);
-    assert_eq!(one(Op::SMinI32, &[a, b]), a, "0xdead_beef is negative as i32");
+    assert_eq!(
+        one(Op::SMinI32, &[a, b]),
+        a,
+        "0xdead_beef is negative as i32"
+    );
     assert_eq!(one(Op::SNotB32, &[a]), !a);
     assert_eq!(one(Op::SBreveB32, &[1]), INT_MIN);
     assert_eq!(one(Op::SBreveB32, &[0x1234_5678]), 0x1e6a_2c48);
     // s_cselect_b32 reads SCC: set takes the second source, clear the first.
-    let out = run_one(Op::SCselectB32, &Operands::with(&[7.into(), 9.into()]).scc(true));
+    let out = run_one(
+        Op::SCselectB32,
+        &Operands::with(&[7.into(), 9.into()]).scc(true),
+    );
     assert_eq!(out.scalar, 9);
-    let out = run_one(Op::SCselectB32, &Operands::with(&[7.into(), 9.into()]).scc(false));
+    let out = run_one(
+        Op::SCselectB32,
+        &Operands::with(&[7.into(), 9.into()]).scc(false),
+    );
     assert_eq!(out.scalar, 7);
     // s_absdiff_i32 sets SCC when the second source is unsigned-greater.
     assert_eq!(one(Op::SAbsdiffI32, &[5, 2]), 3);
@@ -55,11 +65,23 @@ fn scalar_forms_are_the_uniform_vector_ops() {
     assert_eq!(one(Op::SAbsdiffI32, &[7, 7]), 0);
     // The difference of the two extremes is one bit wider than either: it
     // saturates at all ones instead of wrapping to 1.
-    assert_eq!(one(Op::SAbsdiffI32, &[INT_MIN, INT_MAX as u32]), 0xffff_ffff);
-    assert!(!scc(Op::SAbsdiffI32, INT_MIN, INT_MAX as u32), "0x7fff_ffff is not above 0x8000_0000");
-    assert!(scc(Op::SAbsdiffI32, INT_MAX as u32, INT_MIN), "and the other way round it is");
+    assert_eq!(
+        one(Op::SAbsdiffI32, &[INT_MIN, INT_MAX as u32]),
+        0xffff_ffff
+    );
+    assert!(
+        !scc(Op::SAbsdiffI32, INT_MIN, INT_MAX as u32),
+        "0x7fff_ffff is not above 0x8000_0000"
+    );
+    assert!(
+        scc(Op::SAbsdiffI32, INT_MAX as u32, INT_MIN),
+        "and the other way round it is"
+    );
     // s_pack_ll_b32_b16: the low half of each, the second above the first.
-    assert_eq!(one(Op::SPackLlB32B16, &[0x1234_5678, 0xdead_beef]), 0xbeef_5678);
+    assert_eq!(
+        one(Op::SPackLlB32B16, &[0x1234_5678, 0xdead_beef]),
+        0xbeef_5678
+    );
     assert_eq!(one(Op::SPackLlB32B16, &[0xffff_ffff, 0]), 0x0000_ffff);
     // s_mul_hi_* is the high word of the 64-bit product.
     assert_eq!(one(Op::SMulHiU32, &[0xffff_ffff, 0xffff_ffff]), 0xffff_fffe);
@@ -68,9 +90,15 @@ fn scalar_forms_are_the_uniform_vector_ops() {
     // The scalar compares against an immediate compare one word against it.
     let out = run_one(Op::SCmpkGeI32, &Operands::with(&[2.into()]).literal(2));
     assert!(out.scc, "2 >= 2");
-    let out = run_one(Op::SCmpkGtU32, &Operands::with(&[INT_MIN.into()]).literal(0));
+    let out = run_one(
+        Op::SCmpkGtU32,
+        &Operands::with(&[INT_MIN.into()]).literal(0),
+    );
     assert!(out.scc, "unsigned, so INT_MIN is above zero");
-    let out = run_one(Op::SCmpkLtI32, &Operands::with(&[INT_MIN.into()]).literal(0));
+    let out = run_one(
+        Op::SCmpkLtI32,
+        &Operands::with(&[INT_MIN.into()]).literal(0),
+    );
     assert!(out.scc, "signed, so INT_MIN is below zero");
 }
 
@@ -79,7 +107,10 @@ fn scalar_forms_are_the_uniform_vector_ops() {
 #[test]
 fn carry_in_at_zero_and_one() {
     let with = |a: u32, b: u32, scc: bool| {
-        run_one(Op::SAddcU32, &Operands::with(&[a.into(), b.into()]).scc(scc))
+        run_one(
+            Op::SAddcU32,
+            &Operands::with(&[a.into(), b.into()]).scc(scc),
+        )
     };
     // 0xffff_ffff + 0 is the value itself; the carry in is what overflows it.
     assert_eq!(with(0xffff_ffff, 0, false).scalar, 0xffff_ffff);
@@ -96,7 +127,10 @@ fn carry_in_at_zero_and_one() {
 
     let vaddc = |a: u32, b: u32, carry: bool| {
         let vcc = if carry { 1u64 << 3 } else { 0 };
-        run_one(Op::VAddcU32, &Operands::with(&[a.into(), b.into()]).lane(3).vcc(vcc))
+        run_one(
+            Op::VAddcU32,
+            &Operands::with(&[a.into(), b.into()]).lane(3).vcc(vcc),
+        )
     };
     let out = vaddc(0xffff_ffff, 0, false);
     assert_eq!(out.vector[3], 0xffff_ffff);
@@ -111,7 +145,9 @@ fn carry_in_at_zero_and_one() {
     // A carry out lands only in this lane: the other bits survive.
     let out = run_one(
         Op::VAddcU32,
-        &Operands::with(&[0xffff_ffff.into(), 1.into()]).lane(3).vcc(0xffff_ffff_ffff_ffff),
+        &Operands::with(&[0xffff_ffff.into(), 1.into()])
+            .lane(3)
+            .vcc(0xffff_ffff_ffff_ffff),
     );
     assert_eq!(out.vcc, ALL_LANES, "every other lane's carry is untouched");
     let out = run_one(
@@ -123,7 +159,10 @@ fn carry_in_at_zero_and_one() {
 
     let vsubb = |a: u32, b: u32, borrow: bool| {
         let vcc = if borrow { 1u64 << 3 } else { 0 };
-        run_one(Op::VSubbU32, &Operands::with(&[a.into(), b.into()]).lane(3).vcc(vcc))
+        run_one(
+            Op::VSubbU32,
+            &Operands::with(&[a.into(), b.into()]).lane(3).vcc(vcc),
+        )
     };
     let out = vsubb(0, 0, false);
     assert_eq!(out.vector[3], 0);
@@ -146,11 +185,18 @@ fn shift_of_exactly_sixty_four() {
     let value = 0xffff_ffff_ffff_ffffu64;
     assert_eq!(qword(Op::SLshrB64, value, 64), 0);
     assert_eq!(qword(Op::SLshlB64, value, 64), 0);
-    assert_eq!(qword(Op::SAshrI64, value, 64), u64::MAX, "a negative pair fills");
+    assert_eq!(
+        qword(Op::SAshrI64, value, 64),
+        u64::MAX,
+        "a negative pair fills"
+    );
     assert_eq!(qword(Op::SAshrI64, 0x7fff_ffff_ffff_ffff, 64), 0);
     assert_eq!(qword(Op::SLshrB64, value, 63), 1);
     assert_eq!(qword(Op::SLshlB64, 1, 63), 1u64 << 63);
-    assert_eq!(qword(Op::SAshrI64, 0xffff_ffff_0000_0000, 4), 0xffff_ffff_f000_0000);
+    assert_eq!(
+        qword(Op::SAshrI64, 0xffff_ffff_0000_0000, 4),
+        0xffff_ffff_f000_0000
+    );
     // 32 is a whole word, not a masked zero.
     assert_eq!(qword(Op::SLshrB64, 0xffff_ffff_0000_0000, 32), 0xffff_ffff);
     assert_eq!(qword(Op::SLshlB64, 0xffff_ffff, 32), 0xffff_ffff_0000_0000);
@@ -158,11 +204,21 @@ fn shift_of_exactly_sixty_four() {
 
 #[test]
 fn pair_moves_and_bitsets() {
-    let out = run_one(Op::SMovB64, &Operands::with(&[Source::pair(0x1122_3344_5566_7788)]));
+    let out = run_one(
+        Op::SMovB64,
+        &Operands::with(&[Source::pair(0x1122_3344_5566_7788)]),
+    );
     assert_eq!(out.pair, 0x1122_3344_5566_7788);
-    assert_eq!(out.scalar, 0x5566_7788, "the low word is the first register");
+    assert_eq!(
+        out.scalar, 0x5566_7788,
+        "the low word is the first register"
+    );
     assert_eq!(qword(Op::SBitset1B64, 0, 63), 1u64 << 63);
-    assert_eq!(qword(Op::SBitset1B64, 0, 64), 1, "the index is taken modulo 64");
+    assert_eq!(
+        qword(Op::SBitset1B64, 0, 64),
+        1,
+        "the index is taken modulo 64"
+    );
     assert_eq!(qword(Op::SBitset0B64, u64::MAX, 0), u64::MAX - 1);
     assert_eq!(qword(Op::SBitset0B64, u64::MAX, 63), u64::MAX >> 1);
 }
@@ -174,7 +230,12 @@ fn bfe_width_zero_and_thirty_two() {
     // Width 0 extracts nothing, signed or unsigned, and does not shift by 32.
     for op in [Op::VBfeI32, Op::VBfeU32] {
         assert_eq!(lane(op, &[0xffff_ffff, 0], 0), 0, "{} width 0", op.name());
-        assert_eq!(lane(op, &[0xffff_ffff, 7], 0), 0, "{} width 0 at offset 7", op.name());
+        assert_eq!(
+            lane(op, &[0xffff_ffff, 7], 0),
+            0,
+            "{} width 0 at offset 7",
+            op.name()
+        );
     }
     for op in [Op::SBfeI32, Op::SBfeU32] {
         assert_eq!(one(op, &[0xffff_ffff, 0]), 0, "{} width 0", op.name());
@@ -187,7 +248,10 @@ fn bfe_width_zero_and_thirty_two() {
     // A width above 32 is capped at the register's width.
     assert_eq!(lane(Op::VBfeI32, &[0xffff_ffff, 40 << 16], 0), 0xffff_ffff);
     // With an offset the field is the word shifted down first.
-    assert_eq!(lane(Op::VBfeI32, &[0xffff_ffff, (40 << 16) | 4], 0), 0x0fff_ffff);
+    assert_eq!(
+        lane(Op::VBfeI32, &[0xffff_ffff, (40 << 16) | 4], 0),
+        0x0fff_ffff
+    );
     // The offset is five bits, so 32 is offset 0.
     assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, (8 << 16) | 32], 0), 0xff);
     assert_eq!(one(Op::SBfeI32, &[0x0000_abcd, 16 << 16]), 0xffff_abcd);
@@ -250,8 +314,14 @@ fn mbcnt_counts_the_mask_below_the_lane() {
 fn min3_max3_med3_with_equal_operands() {
     for op in [Op::VMin3U32, Op::VMax3U32, Op::VMed3U32] {
         assert_eq!(lane(op, &[5, 5, 5], 0), 5, "{} all equal", op.name());
-        assert_eq!(lane(op, &[7, 7, 3], 0), if op == Op::VMin3U32 { 3 } else { 7 });
-        assert_eq!(lane(op, &[3, 7, 7], 0), if op == Op::VMin3U32 { 3 } else { 7 });
+        assert_eq!(
+            lane(op, &[7, 7, 3], 0),
+            if op == Op::VMin3U32 { 3 } else { 7 }
+        );
+        assert_eq!(
+            lane(op, &[3, 7, 7], 0),
+            if op == Op::VMin3U32 { 3 } else { 7 }
+        );
     }
     for op in [Op::VMin3I32, Op::VMax3I32, Op::VMed3I32] {
         assert_eq!(lane(op, &[5, 5, 5], 0), 5, "{} all equal", op.name());
@@ -354,8 +424,16 @@ fn the_sixty_four_bit_compare_is_not_lexicographic_on_halves() {
     assert!(c(Op::VCmpGeU64, 7, 7));
     assert!(!c(Op::VCmpGtU64, 7, 7));
     // A high half one apart beats any low half.
-    assert!(c(Op::VCmpGtU64, 0x0000_0001_0000_0000, 0x0000_0000_ffff_ffff));
-    assert!(c(Op::VCmpLtU64, 0x0000_0000_ffff_ffff, 0x0000_0001_0000_0000));
+    assert!(c(
+        Op::VCmpGtU64,
+        0x0000_0001_0000_0000,
+        0x0000_0000_ffff_ffff
+    ));
+    assert!(c(
+        Op::VCmpLtU64,
+        0x0000_0000_ffff_ffff,
+        0x0000_0001_0000_0000
+    ));
     assert!(c(Op::VCmpEqU64, u64::MAX, u64::MAX));
     assert!(c(Op::VCmpLgU64, u64::MAX, u64::MAX - 1));
     assert!(!c(Op::VCmpFU64, 1, 1));

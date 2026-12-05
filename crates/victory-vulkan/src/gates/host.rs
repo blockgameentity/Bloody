@@ -58,7 +58,10 @@ pub fn try_claim(addr: u64, len: u64) -> Result<(), i32> {
             addr as *mut libc::c_void,
             len as usize,
             libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+            libc::MAP_PRIVATE
+                | libc::MAP_ANONYMOUS
+                | libc::MAP_NORESERVE
+                | libc::MAP_FIXED_NOREPLACE,
             -1,
             0,
         )
@@ -169,7 +172,10 @@ impl Ram {
         assert_ne!(ptr, libc::MAP_FAILED, "mmap of {len} bytes of RAM");
         // SAFETY: just mapped, `len` bytes writable: touch every page.
         unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 1, len) };
-        Ram { ptr: ptr.cast(), len }
+        Ram {
+            ptr: ptr.cast(),
+            len,
+        }
     }
 }
 
@@ -194,12 +200,22 @@ pub fn memfd(len: u64) -> i32 {
 /// Maps `len` bytes of `fd` shared read/write, anywhere (`None` = failed).
 pub fn map_shared(fd: i32, len: u64, at: Option<u64>) -> Result<*mut u8, i32> {
     let (addr, flags) = match at {
-        Some(a) => (a as *mut libc::c_void, libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE),
+        Some(a) => (
+            a as *mut libc::c_void,
+            libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE,
+        ),
         None => (std::ptr::null_mut(), libc::MAP_SHARED),
     };
     // SAFETY: a shared mapping of an fd the caller owns.
     let got = unsafe {
-        libc::mmap(addr, len as usize, libc::PROT_READ | libc::PROT_WRITE, flags, fd, 0)
+        libc::mmap(
+            addr,
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            fd,
+            0,
+        )
     };
     if got == libc::MAP_FAILED {
         Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))

@@ -25,12 +25,15 @@ pub(super) fn watched(handle: usize, what: &str) {
         std::env::var("VICTORY_WATCH_HANDLE")
             .map(|v| {
                 v.split(',')
-                    .filter_map(|p| usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+                    .filter_map(|p| {
+                        usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()
+                    })
                     .collect()
             })
             .unwrap_or_default()
     });
-    let all = *ALL.get_or_init(|| std::env::var("VICTORY_WATCH_HANDLE").is_ok_and(|v| v.trim() == "all"));
+    let all =
+        *ALL.get_or_init(|| std::env::var("VICTORY_WATCH_HANDLE").is_ok_and(|v| v.trim() == "all"));
     let wanted = if all {
         let mut seen = SEEN.lock();
         match seen.iter_mut().find(|(h, _)| *h == handle) {
@@ -99,7 +102,10 @@ pub(super) fn title_frame() -> String {
         // The innermost frame in full, then up to three callers as bare offsets.
         Some((first, [])) => first.clone(),
         Some((first, rest)) => {
-            let rest: Vec<&str> = rest.iter().map(|f| f.split(' ').next().unwrap_or("")).collect();
+            let rest: Vec<&str> = rest
+                .iter()
+                .map(|f| f.split(' ').next().unwrap_or(""))
+                .collect();
             format!("{first}, called from {}", rest.join(" < "))
         }
         None => "a title frame this scan could not name".to_owned(),
@@ -129,5 +135,8 @@ fn after_call(ret: usize) -> bool {
     // bytes before it are mapped.
     let before = unsafe { std::ptr::read_unaligned((ret - 8) as *const u64) };
     let byte = |back: u32| (before >> (8 * (8 - back))) as u8;
-    byte(5) == 0xE8 || [2, 3, 4, 6, 7].iter().any(|&k| byte(k) == 0xFF && byte(k - 1) >> 3 & 7 == 2)
+    byte(5) == 0xE8
+        || [2, 3, 4, 6, 7]
+            .iter()
+            .any(|&k| byte(k) == 0xFF && byte(k - 1) >> 3 & 7 == 2)
 }

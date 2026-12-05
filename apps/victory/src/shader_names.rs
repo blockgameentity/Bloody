@@ -23,8 +23,12 @@ pub fn run(rpf: Option<PathBuf>, hashes: Vec<String>) -> Result<()> {
     let archive = match rpf {
         Some(path) => path,
         None => {
-            let roots: Vec<PathBuf> =
-                cfg.game_dir.iter().chain(&cfg.test_titles).cloned().collect();
+            let roots: Vec<PathBuf> = cfg
+                .game_dir
+                .iter()
+                .chain(&cfg.test_titles)
+                .cloned()
+                .collect();
             victory_shaders::names::archive_under(&roots)
                 .context("no shaders.rpf found; pass one, or configure the game directory")?
         }
@@ -32,13 +36,14 @@ pub fn run(rpf: Option<PathBuf>, hashes: Vec<String>) -> Result<()> {
     anyhow::ensure!(archive.is_file(), "{} is not a file", archive.display());
     victory_shaders::names::stamp(&archive)
         .with_context(|| format!("{} cannot be read", archive.display()))?;
-    let table = victory_shaders::names::install(Some(saved.clone()), &archive).with_context(|| {
-        format!(
-            "{} names nothing this build could read, and the table at {} was stale",
-            archive.display(),
-            saved.display()
-        )
-    })?;
+    let table =
+        victory_shaders::names::install(Some(saved.clone()), &archive).with_context(|| {
+            format!(
+                "{} names nothing this build could read, and the table at {} was stale",
+                archive.display(),
+                saved.display()
+            )
+        })?;
     println!("{} shader names in {}", table.len(), archive.display());
     println!("  table: {}", saved.display());
     if hashes.is_empty() {
@@ -70,8 +75,12 @@ mod tests {
     fn a_stale_table_is_not_used_for_another_archive() {
         // The stamp is what a run checks; a table written for another archive
         // must parse as nothing so the scan happens instead.
-        let text = victory_shaders::names::render((1, 2), &[("0123456789abcdef".into(), "PS_A".into())]);
+        let text =
+            victory_shaders::names::render((1, 2), &[("0123456789abcdef".into(), "PS_A".into())]);
         assert!(victory_shaders::names::parse(&text, (1, 3)).is_none());
-        assert_eq!(victory_shaders::names::parse(&text, (1, 2)).map(|t| t.len()), Some(1));
+        assert_eq!(
+            victory_shaders::names::parse(&text, (1, 2)).map(|t| t.len()),
+            Some(1)
+        );
     }
 }

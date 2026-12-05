@@ -91,7 +91,6 @@ impl State {
             clean: String::new(),
         }
     }
-
 }
 
 /// The per-line work as it was: `strip_ansi` built a fresh `String` for every
@@ -126,14 +125,15 @@ fn work_new(state: &mut State, line: &str) -> bool {
 
 /// `mapped at      0x140000000`: the line whose text is parsed.
 fn parse_mapped_base(clean: &str) -> Option<u64> {
-    let tok = clean.trim().strip_prefix("mapped at")?.split_whitespace().next()?;
+    let tok = clean
+        .trim()
+        .strip_prefix("mapped at")?
+        .split_whitespace()
+        .next()?;
     u64::from_str_radix(tok.strip_prefix("0x")?, 16).ok()
 }
 
-fn read(
-    log: &[u8],
-    work: fn(&mut State, &str) -> bool,
-) -> (usize, usize, usize, usize) {
+fn read(log: &[u8], work: fn(&mut State, &str) -> bool) -> (usize, usize, usize, usize) {
     let mut state = State::new();
     let mut last_sample = Instant::now();
     let mut matched = 0;

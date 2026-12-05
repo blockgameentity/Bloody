@@ -45,7 +45,8 @@ impl Capture {
 
     /// Whether this frame is the one to copy.
     pub(super) fn due(&self) -> bool {
-        self.last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        self.last
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
     }
 
     /// Makes room for `bytes`, replacing the buffer when it is too small.
@@ -66,10 +67,13 @@ impl Capture {
         let need = unsafe { d.get_buffer_memory_requirements(buffer) };
         // SAFETY: the adapter belongs to the instance.
         let props = unsafe {
-            device.instance().get_physical_device_memory_properties(device.physical())
+            device
+                .instance()
+                .get_physical_device_memory_properties(device.physical())
         };
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let Some(index) = crate::resource::memory_type(need.memory_type_bits, &props.memory_types, want)
+        let Some(index) =
+            crate::resource::memory_type(need.memory_type_bits, &props.memory_types, want)
         else {
             // SAFETY: created above, unused.
             unsafe { d.destroy_buffer(buffer, None) };
@@ -104,14 +108,21 @@ impl Capture {
         extent: vk::Extent2D,
         bgra: bool,
     ) -> Result<(), String> {
-        self.ensure(device, u64::from(extent.width) * u64::from(extent.height) * 4)?;
+        self.ensure(
+            device,
+            u64::from(extent.width) * u64::from(extent.height) * 4,
+        )?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .layer_count(1),
             )
-            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+            .image_extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            });
         // SAFETY: the buffer is big enough for the extent and the image is in
         // the layout the copy names.
         unsafe {
@@ -150,8 +161,12 @@ impl Capture {
         }
         let png = crate::png::rgba_png(width, height, &rgba);
         match std::fs::write(&self.path, png) {
-            Ok(()) => tracing::info!(path = %self.path.display(), width, height, "the window's image was written"),
-            Err(why) => tracing::warn!(path = %self.path.display(), %why, "the window's image could not be written"),
+            Ok(()) => {
+                tracing::info!(path = %self.path.display(), width, height, "the window's image was written")
+            }
+            Err(why) => {
+                tracing::warn!(path = %self.path.display(), %why, "the window's image could not be written")
+            }
         }
     }
 

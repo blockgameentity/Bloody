@@ -17,7 +17,12 @@ pub fn bc7_solid(r7: u32, g7: u32, b7: u32, a7: u32, p: u32) -> [u32; 4] {
         | a << 56
         | p << 63
         | p << 64;
-    [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
+    [
+        v as u32,
+        (v >> 32) as u32,
+        (v >> 64) as u32,
+        (v >> 96) as u32,
+    ]
 }
 
 /// The packed RGBA8 (`r | g << 8 | b << 16 | a << 24`) a mode-6 solid block decodes to.
@@ -35,7 +40,11 @@ pub fn bc1_solid(rgb565: u32) -> [u32; 2] {
 /// The packed RGBA8 a solid BC1 block decodes to (alpha 255).
 pub fn bc1_colour(rgb565: u32) -> u32 {
     let (r, g, b) = ((rgb565 >> 11) & 31, (rgb565 >> 5) & 63, rgb565 & 31);
-    let (r, g, b) = ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+    let (r, g, b) = (
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    );
     r | g << 8 | b << 16 | 0xFF00_0000
 }
 
@@ -77,8 +86,14 @@ fn block_generators_are_consistent() {
     // Mode-6 header: bits 0..=5 clear, bit 6 set.
     assert_eq!(bc7_solid(0, 0, 0, 0, 0), [0x40, 0, 0, 0]);
     // The endpoint fields land at bits 7.. and 14..: red 0x7f in both.
-    assert_eq!(bc7_solid(0x7f, 0, 0, 0, 0)[0], 0x40 | 0x7f << 7 | 0x7f << 14);
-    assert_eq!(bc7_colour(0x7f, 0, 0, 0x40, 1), 0xFF | 0x81 << 24 | 1 << 8 | 1 << 16);
+    assert_eq!(
+        bc7_solid(0x7f, 0, 0, 0, 0)[0],
+        0x40 | 0x7f << 7 | 0x7f << 14
+    );
+    assert_eq!(
+        bc7_colour(0x7f, 0, 0, 0x40, 1),
+        0xFF | 0x81 << 24 | 1 << 8 | 1 << 16
+    );
     assert_eq!(bc1_solid(0xF800), [0xF800_F800, 0]);
     assert_eq!(bc1_colour(0xF800), 0xFF00_00FF);
     assert_eq!(bc1_colour(0x07E0), 0xFF00_FF00);

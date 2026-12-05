@@ -30,8 +30,8 @@ pub mod ucrt_locale;
 pub mod ucrt_math;
 pub mod ucrt_runtime;
 pub mod ucrt_scanf;
-pub mod ucrt_stdio;
 pub mod ucrt_startup;
+pub mod ucrt_stdio;
 pub mod ucrt_string;
 pub mod ucrt_time;
 pub mod ucrt_utility;
@@ -50,9 +50,9 @@ pub mod wasapi;
 pub mod wasapi_spatial;
 pub mod winhttp;
 mod winhttp_fake;
+pub mod ws2_32;
 pub mod xapu;
 pub mod xaudio2;
-pub mod ws2_32;
 
 // Written but not wired: `xaudio2` imports `audio_out`, `combase` and
 // `mmdevapi`, which are not in this checkout, so declaring it here would be a

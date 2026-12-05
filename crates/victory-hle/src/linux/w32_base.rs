@@ -797,8 +797,8 @@ unsafe fn cs_leave_all(section: *mut CriticalSection) -> u32 {
 /// Records, and complains about, a wait that brings a second mutex to one
 /// condition variable.
 fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, u64>) {
-    use std::sync::atomic::Ordering;
     use parking_lot::lock_api::MutexGuard as _;
+    use std::sync::atomic::Ordering;
     let mutex = parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<u64> as usize;
     let first = w.paired.swap(mutex, Ordering::Relaxed);
     if first != 0 && first != mutex {
@@ -1088,11 +1088,16 @@ pub unsafe extern "win64" fn VirtualProtect(
     };
     // Memory the XMem books know answers "readable" from them: told around
     // the call, so a read racing it is never promised more than it gets.
-    let done = crate::modules::xmem::host_protected(start, end - start, prot & libc::PROT_READ != 0, || {
-        // SAFETY: the range is the caller's own mapping, and `mprotect` changes
-        // only its bits.
-        unsafe { libc::mprotect(start as *mut c_void, end - start, prot) == 0 }
-    });
+    let done = crate::modules::xmem::host_protected(
+        start,
+        end - start,
+        prot & libc::PROT_READ != 0,
+        || {
+            // SAFETY: the range is the caller's own mapping, and `mprotect` changes
+            // only its bits.
+            unsafe { libc::mprotect(start as *mut c_void, end - start, prot) == 0 }
+        },
+    );
     let outcome = if done { 0 } else { -1 };
     if !previous.is_null() {
         // SAFETY: checked non-null; the caller passes room for a `DWORD`.
@@ -1309,7 +1314,10 @@ pub unsafe extern "win64" fn RtlCaptureStackBackTrace(
 
 /// `GetSystemTimeAsFileTime`'s companions that a title uses as a date:
 /// `FileTimeToSystemTime`, by the inverse of the civil arithmetic.
-pub unsafe extern "win64" fn FileTimeToSystemTime(file: *const FileTime, out: *mut SystemTime) -> c_int {
+pub unsafe extern "win64" fn FileTimeToSystemTime(
+    file: *const FileTime,
+    out: *mut SystemTime,
+) -> c_int {
     if file.is_null() || out.is_null() {
         return 0;
     }
@@ -1323,7 +1331,10 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(file: *const FileTime, out: *m
 }
 
 /// `SystemTimeToFileTime`: the other direction.
-pub unsafe extern "win64" fn SystemTimeToFileTime(system: *const SystemTime, out: *mut FileTime) -> c_int {
+pub unsafe extern "win64" fn SystemTimeToFileTime(
+    system: *const SystemTime,
+    out: *mut FileTime,
+) -> c_int {
     if system.is_null() || out.is_null() {
         return 0;
     }
@@ -1448,7 +1459,11 @@ impl Fls {
 
     /// The destructor of `index`, if it has one.
     fn destructor(&self, index: u32) -> Option<usize> {
-        self.destructors.lock().get(index as usize).copied().flatten()
+        self.destructors
+            .lock()
+            .get(index as usize)
+            .copied()
+            .flatten()
     }
 }
 
@@ -1686,4 +1701,3 @@ pub(crate) fn module() -> HleModule {
 // The clock-reading tests' child-process helpers are shared with the waits
 // (`w32_synch`), which read the same clock.
 pub(crate) mod tests;
-

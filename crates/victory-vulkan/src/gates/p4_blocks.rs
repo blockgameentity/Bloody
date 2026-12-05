@@ -36,8 +36,12 @@ fn shape(
     n: usize,
 ) -> Result<(), Abort> {
     let base = guard.read()?;
-    let description = Description { mips, ..Description::sampled_2d(format, w, h) };
-    let bytes = crate::upload::byte_size(format, w, h).ok_or_else(|| Abort(format!("{format:?}: no byte size")))?;
+    let description = Description {
+        mips,
+        ..Description::sampled_2d(format, w, h)
+    };
+    let bytes = crate::upload::byte_size(format, w, h)
+        .ok_or_else(|| Abort(format!("{format:?}: no byte size")))?;
     let texels = vec![0x5au8; bytes as usize];
     let mut images = Vec::with_capacity(n);
     let started = Instant::now();
@@ -71,7 +75,11 @@ fn shape(
 #[test]
 fn p4_image_blocks_end_to_end() {
     if !super::opted_in("P4B") {
-        say("P4B", "SKIP", "opt-in: VICTORY_GATES=P4B (check `victory-soak gpu-check` first)");
+        say(
+            "P4B",
+            "SKIP",
+            "opt-in: VICTORY_GATES=P4B (check `victory-soak gpu-check` first)",
+        );
         return;
     }
     let Some((start, total)) = bar1().filter(|(_, total)| *total > 0) else {
@@ -83,7 +91,11 @@ fn p4_image_blocks_end_to_end() {
         .and_then(|v| v.split(',').next().and_then(|s| s.trim().parse().ok()))
         .unwrap_or(256usize);
     if start + 2048 > total / 4 {
-        say("P4B", "SKIP", &format!("BAR1 already at {start} of {total} MiB: no room under 25%"));
+        say(
+            "P4B",
+            "SKIP",
+            &format!("BAR1 already at {start} of {total} MiB: no room under 25%"),
+        );
         return;
     }
     let device = match crate::device::create(c"victory-p4b", &[]) {

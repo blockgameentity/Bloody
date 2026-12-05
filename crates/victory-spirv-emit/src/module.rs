@@ -273,7 +273,6 @@ impl Module {
         Variable { id, ty, space }
     }
 
-
     /// The sampled images a shader can sample: `set = 1`, `binding = 0`, an
     /// array of `texture2D`.
     ///
@@ -314,11 +313,18 @@ impl Module {
         // architectural.
         let space = victory_spirv::enums::StorageClass::UniformConstant;
         let id = self.builder.variable(array, space, None);
-        self.builder
-            .decorate(id, victory_spirv::enums::Decoration::DescriptorSet, &[SAMPLED_SET]);
+        self.builder.decorate(
+            id,
+            victory_spirv::enums::Decoration::DescriptorSet,
+            &[SAMPLED_SET],
+        );
         self.builder
             .decorate(id, victory_spirv::enums::Decoration::Binding, &[0]);
-        let variable = Variable { id, ty: array, space };
+        let variable = Variable {
+            id,
+            ty: array,
+            space,
+        };
         self.sampled = Some(variable);
         variable
     }
@@ -386,8 +392,11 @@ impl Module {
         // push-constant range. A pipeline layout declares that range only when
         // the switch is on, so a checked shader and an unchecked layout cannot
         // be paired by accident.
-        self.builder.decorate_offset(block, 0, crate::sanitize::TABLE_PUSH_OFFSET);
-        let id = self.builder.variable(block, StorageClass::PushConstant, None);
+        self.builder
+            .decorate_offset(block, 0, crate::sanitize::TABLE_PUSH_OFFSET);
+        let id = self
+            .builder
+            .variable(block, StorageClass::PushConstant, None);
         let variable = Variable {
             id,
             ty: block,

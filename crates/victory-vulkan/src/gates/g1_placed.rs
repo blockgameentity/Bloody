@@ -28,11 +28,7 @@ pub(super) fn transformed(x: u64) -> u64 {
 
 impl Gate {
     /// `vkMapMemory2` with `VkMemoryMapPlacedInfoEXT` over the whole of `memory`.
-    pub fn map_placed(
-        &self,
-        memory: vk::DeviceMemory,
-        at: *mut u8,
-    ) -> Result<*mut u8, vk::Result> {
+    pub fn map_placed(&self, memory: vk::DeviceMemory, at: *mut u8) -> Result<*mut u8, vk::Result> {
         let mut placed = vk::MemoryMapPlacedInfoEXT::default();
         placed.p_placed_address = at.cast();
         let mut info = vk::MemoryMapInfo::default()
@@ -48,7 +44,11 @@ impl Gate {
 
     /// `vkUnmapMemory2`, with `RESERVE_EXT` when `reserve`.
     pub fn unmap(&self, memory: vk::DeviceMemory, reserve: bool) -> Result<(), vk::Result> {
-        let flags = if reserve { vk::MemoryUnmapFlags::RESERVE_EXT } else { vk::MemoryUnmapFlags::empty() };
+        let flags = if reserve {
+            vk::MemoryUnmapFlags::RESERVE_EXT
+        } else {
+            vk::MemoryUnmapFlags::empty()
+        };
         let info = vk::MemoryUnmapInfo::default().flags(flags).memory(memory);
         // SAFETY: the memory is mapped.
         unsafe { self.device.unmap_memory2(&info) }
@@ -67,8 +67,15 @@ impl Gate {
             .submit_wait(|cb| {
                 // SAFETY: recording into a command buffer of this device.
                 unsafe {
-                    self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    self.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                    self.device
+                        .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    self.device.cmd_push_constants(
+                        cb,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &push,
+                    );
                     self.device.cmd_dispatch(cb, words.div_ceil(256), 1, 1);
                 }
             })
@@ -101,12 +108,17 @@ fn g1_placed_map_of_rebar_memory() {
     const WORDS: usize = 2 << 20; // 16 MiB of u64
     const SRC: u64 = 0;
     const DST: u64 = 128 << 20;
-    let Some(g) = Gate::open("G1", &[vk::EXT_MAP_MEMORY_PLACED_NAME]) else { return };
+    let Some(g) = Gate::open("G1", &[vk::EXT_MAP_MEMORY_PLACED_NAME]) else {
+        return;
+    };
     let mut features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = std::ptr::from_mut(&mut features).cast();
     // SAFETY: locals outlive the call.
-    unsafe { g.instance.get_physical_device_features2(g.physical, &mut query) };
+    unsafe {
+        g.instance
+            .get_physical_device_features2(g.physical, &mut query)
+    };
     if features.memory_map_placed != vk::TRUE {
         say("G1", "SKIP", "memoryMapPlaced is false");
         return;
@@ -119,7 +131,10 @@ fn g1_placed_map_of_rebar_memory() {
     let base = g.address(buffer);
     let reserved = host::reserve_below_2_40(SIZE).expect("a free 256 MiB below 2^40");
     let mapped = g.map_placed(memory, reserved).expect("vkMapMemory2 placed");
-    assert_eq!(mapped, reserved, "the driver mapped elsewhere than the placed address");
+    assert_eq!(
+        mapped, reserved,
+        "the driver mapped elsewhere than the placed address"
+    );
     let line = host::maps_line(mapped as u64).unwrap_or_default();
 
     // CPU -> GPU: a pattern into the source region, the GPU transforms it into
@@ -140,7 +155,9 @@ fn g1_placed_map_of_rebar_memory() {
         // SAFETY: inside the mapping.
         let got = unsafe { src.add(i).read() };
         let want = transformed(transformed(pattern(i as u64, 7)));
-        (got == want).then_some(()).ok_or(format!("pass 2 word {i}: {got:#x} != {want:#x}"))
+        (got == want)
+            .then_some(())
+            .ok_or(format!("pass 2 word {i}: {got:#x} != {want:#x}"))
     });
 
     // Speeds: BAR writes and reads, then ordinary RAM for the comparison.

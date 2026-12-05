@@ -247,11 +247,13 @@ mod tests {
             processors().min(usize::BITS) as usize * std::mem::size_of::<ProcessorInformation>()
         );
         let mut buffer: Vec<ProcessorInformation> = Vec::new();
-        buffer.resize_with(processors().min(usize::BITS) as usize, || ProcessorInformation {
-            mask: 0,
-            relationship: 0,
-            _pad: 0,
-            _union: [0; 16],
+        buffer.resize_with(processors().min(usize::BITS) as usize, || {
+            ProcessorInformation {
+                mask: 0,
+                relationship: 0,
+                _pad: 0,
+                _union: [0; 16],
+            }
         });
         // SAFETY: the buffer is exactly the size the query asked for.
         let ok = unsafe { GetLogicalProcessorInformation(buffer.as_mut_ptr(), &mut length) };

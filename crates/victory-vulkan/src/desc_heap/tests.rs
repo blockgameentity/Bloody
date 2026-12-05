@@ -75,7 +75,16 @@ fn a_heap_with_no_alignment_and_no_room_is_still_a_value() {
 
 #[test]
 fn the_switch_defaults_off() {
-    for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("on!"), Some("2")] {
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("off"),
+        Some("false"),
+        Some("no"),
+        Some("on!"),
+        Some("2"),
+    ] {
         assert!(!on(off), "{off:?} must leave today's path alone");
     }
     for value in ["1", "on", "yes", "true", " ON ", "heap"] {
@@ -104,7 +113,10 @@ fn the_record_remembers_what_an_index_wants() {
     assert_eq!(record.note(7, first), Want::Nothing);
     assert_eq!(record.want(7), first);
     assert!(record.wants(7, first));
-    assert!(!record.wants(7, Want::buffer(0x7f00_0000, 2048)), "a different size is a different want");
+    assert!(
+        !record.wants(7, Want::buffer(0x7f00_0000, 2048)),
+        "a different size is a different want"
+    );
     assert_eq!(record.len(), 8, "grown to the highest index written");
     assert_eq!(record.changed(), 1);
 
@@ -163,7 +175,11 @@ fn the_writers_refuse_an_index_past_the_last_slot() {
     let layout = Layout::new(MAX_HEAP_BYTES, 96_768, 256);
     let last = layout.slots() - 1;
     assert_eq!(layout.slot(last as u32), Some(last * STRIDE));
-    assert_eq!(layout.slot(last as u32 + 1), None, "the reserved range is not a slot");
+    assert_eq!(
+        layout.slot(last as u32 + 1),
+        None,
+        "the reserved range is not a slot"
+    );
 }
 
 /// The device half: a mirror is opened when the extension is there, a buffer
@@ -174,7 +190,11 @@ fn a_mirror_takes_a_descriptor_at_the_titles_high_water_index() {
     let Ok(Some(device)) = crate::device::create(c"victory-desc-heap-test", &[]) else {
         return; // no Vulkan here
     };
-    if !worth_asking(true, device.extensions.descriptor_heap, device.extensions.buffer_device_address) {
+    if !worth_asking(
+        true,
+        device.extensions.descriptor_heap,
+        device.extensions.buffer_device_address,
+    ) {
         eprintln!("no VK_EXT_descriptor_heap here; skipping");
         return;
     }
@@ -187,18 +207,25 @@ fn a_mirror_takes_a_descriptor_at_the_titles_high_water_index() {
     let opened = Mirror::open(&device);
     // SAFETY: as above.
     unsafe { std::env::remove_var("VICTORY_DESC_HEAP") };
-    let mut mirror = opened.expect("the mirror heap").expect("asked for and offered");
+    let mut mirror = opened
+        .expect("the mirror heap")
+        .expect("asked for and offered");
     let layout = mirror.layout();
     assert!(
         layout.reserved_offset + layout.reserved_size == layout.size,
         "{layout:?}"
     );
     let address = mirror.address();
-    assert_eq!(address % layout.alignment, 0, "aligned to resourceHeapAlignment");
+    assert_eq!(
+        address % layout.alignment,
+        0,
+        "aligned to resourceHeapAlignment"
+    );
 
     // A buffer to name, from the title-memory heap the backend already has.
     // SAFETY: destroyed below, before the device.
-    let mut heap = unsafe { device.heap(crate::resource::Class::Upload, 4096) }.expect("a 4 KiB heap");
+    let mut heap =
+        unsafe { device.heap(crate::resource::Class::Upload, 4096) }.expect("a 4 KiB heap");
     let (Some(buffer), Some(target)) = (heap.buffer(), heap.address()) else {
         panic!("an upload heap carries a buffer and an address");
     };
@@ -207,10 +234,18 @@ fn a_mirror_takes_a_descriptor_at_the_titles_high_water_index() {
     let want = Want::buffer(target, 4096);
     assert!(mirror.is_stale(TITLE_HIGHEST, want), "nothing written yet");
     mirror
-        .write_buffer(TITLE_HIGHEST, vk::DescriptorType::STORAGE_BUFFER, target, 4096)
+        .write_buffer(
+            TITLE_HIGHEST,
+            vk::DescriptorType::STORAGE_BUFFER,
+            target,
+            4096,
+        )
         .expect("a descriptor at the title's high-water index");
     assert_eq!(mirror.want(TITLE_HIGHEST), want);
-    assert!(!mirror.is_stale(TITLE_HIGHEST, want), "the same want is not stale");
+    assert!(
+        !mirror.is_stale(TITLE_HIGHEST, want),
+        "the same want is not stale"
+    );
     assert!(mirror.is_stale(TITLE_HIGHEST, Want::buffer(target, 2048)));
     assert_eq!(mirror.written(), 1);
 

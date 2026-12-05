@@ -20,11 +20,16 @@ use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
 
-static LAYOUTS: LazyLock<Mutex<HashMap<u64, vk::ImageLayout>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LAYOUTS: LazyLock<Mutex<HashMap<u64, vk::ImageLayout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The layout `image` was left in, or `UNDEFINED` for one never written.
 pub fn get(image: vk::Image) -> vk::ImageLayout {
-    LAYOUTS.lock().get(&image.as_raw()).copied().unwrap_or(vk::ImageLayout::UNDEFINED)
+    LAYOUTS
+        .lock()
+        .get(&image.as_raw())
+        .copied()
+        .unwrap_or(vk::ImageLayout::UNDEFINED)
 }
 
 /// `image` is now in `layout`.
@@ -40,7 +45,11 @@ pub fn forget(image: vk::Image) {
 /// What a pass does with an attachment found in `layout`: keep it, or clear
 /// one that holds nothing yet.
 pub fn load_op(layout: vk::ImageLayout) -> vk::AttachmentLoadOp {
-    if layout == vk::ImageLayout::GENERAL { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR }
+    if layout == vk::ImageLayout::GENERAL {
+        vk::AttachmentLoadOp::LOAD
+    } else {
+        vk::AttachmentLoadOp::CLEAR
+    }
 }
 
 /// What a title clear writes.
@@ -48,7 +57,10 @@ pub fn load_op(layout: vk::ImageLayout) -> vk::AttachmentLoadOp {
 pub enum ClearValue {
     Color([f32; 4]),
     /// `ClearDepthStencilView`: the planes its flags named.
-    DepthStencil { depth: Option<f32>, stencil: Option<u8> },
+    DepthStencil {
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
 }
 
 /// The pass open while a stream is replayed: its attachments, so a clear of
@@ -117,20 +129,31 @@ pub fn record_clear(
         if depth.is_some() {
             aspect |= vk::ImageAspectFlags::DEPTH;
         }
-        if stencil.is_some() && crate::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL) {
+        if stencil.is_some()
+            && crate::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+        {
             aspect |= vk::ImageAspectFlags::STENCIL;
         }
         aspect
     };
     if commands.pass_is_open() {
         let attachment = match value {
-            ClearValue::Color(color) => open.color.iter().position(|(i, _)| *i == image).map(|index| vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                color_attachment: index as u32,
-                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: color } },
-            }),
-            ClearValue::DepthStencil { depth, stencil } => {
-                open.depth.filter(|(i, _)| *i == image).map(|_| vk::ClearAttachment {
+            ClearValue::Color(color) => {
+                open.color
+                    .iter()
+                    .position(|(i, _)| *i == image)
+                    .map(|index| vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: index as u32,
+                        clear_value: vk::ClearValue {
+                            color: vk::ClearColorValue { float32: color },
+                        },
+                    })
+            }
+            ClearValue::DepthStencil { depth, stencil } => open
+                .depth
+                .filter(|(i, _)| *i == image)
+                .map(|_| vk::ClearAttachment {
                     aspect_mask: aspect_of(depth, stencil),
                     color_attachment: 0,
                     clear_value: vk::ClearValue {
@@ -139,8 +162,7 @@ pub fn record_clear(
                             stencil: u32::from(stencil.unwrap_or(0)),
                         },
                     },
-                })
-            }
+                }),
         };
         if let Some(attachment) = attachment {
             if !attachment.aspect_mask.is_empty() {
@@ -166,7 +188,9 @@ pub fn record_clear(
         }]);
     }
     match value {
-        ClearValue::Color(color) => commands.clear_color_image(image, vk::ImageLayout::GENERAL, color),
+        ClearValue::Color(color) => {
+            commands.clear_color_image(image, vk::ImageLayout::GENERAL, color)
+        }
         ClearValue::DepthStencil { depth, stencil } => {
             let aspect = aspect_of(depth, stencil);
             if !aspect.is_empty() {
@@ -174,7 +198,10 @@ pub fn record_clear(
                     image,
                     vk::ImageLayout::GENERAL,
                     aspect,
-                    vk::ClearDepthStencilValue { depth: depth.unwrap_or(1.0), stencil: u32::from(stencil.unwrap_or(0)) },
+                    vk::ClearDepthStencilValue {
+                        depth: depth.unwrap_or(1.0),
+                        stencil: u32::from(stencil.unwrap_or(0)),
+                    },
                 );
             }
         }

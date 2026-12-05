@@ -49,18 +49,58 @@ pub(super) fn record(
     let dev = commands.device();
     let sync2 = device.extensions.synchronization2;
     if sync2 {
-        barrier2(dev, cb, image, range, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL, true);
+        barrier2(
+            dev,
+            cb,
+            image,
+            range,
+            from,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            true,
+        );
     } else {
-        barrier1(dev, cb, image, range, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL, true);
+        barrier1(
+            dev,
+            cb,
+            image,
+            range,
+            from,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            true,
+        );
     }
     // SAFETY: recording is open; the image is made with `TRANSFER_DST` and is
     // in that layout now; `buffer` is a staging buffer (`TRANSFER_SRC`) whose
     // range holds the rows; the region borrows for the call.
-    unsafe { dev.cmd_copy_buffer_to_image(cb, buffer, image.handle(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region) };
+    unsafe {
+        dev.cmd_copy_buffer_to_image(
+            cb,
+            buffer,
+            image.handle(),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        )
+    };
     if sync2 {
-        barrier2(dev, cb, image, range, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false);
+        barrier2(
+            dev,
+            cb,
+            image,
+            range,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            false,
+        );
     } else {
-        barrier1(dev, cb, image, range, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false);
+        barrier1(
+            dev,
+            cb,
+            image,
+            range,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            false,
+        );
     }
     commands.end()
 }
@@ -78,9 +118,19 @@ fn barrier2(
 ) {
     use vk::PipelineStageFlags2 as S;
     let (src, dst, src_access, dst_access) = if opening {
-        (S::ALL_COMMANDS, S::ALL_TRANSFER, ALL_WRITES, vk::AccessFlags2::TRANSFER_WRITE)
+        (
+            S::ALL_COMMANDS,
+            S::ALL_TRANSFER,
+            ALL_WRITES,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        )
     } else {
-        (S::ALL_TRANSFER, S::ALL_COMMANDS, vk::AccessFlags2::TRANSFER_WRITE, ALL_READS)
+        (
+            S::ALL_TRANSFER,
+            S::ALL_COMMANDS,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            ALL_READS,
+        )
     };
     let barrier = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src)
@@ -111,13 +161,20 @@ fn barrier1(
 ) {
     use vk::PipelineStageFlags as S;
     let (src, dst, src_access, dst_access) = if opening {
-        (S::ALL_COMMANDS, S::TRANSFER, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::TRANSFER_WRITE)
+        (
+            S::ALL_COMMANDS,
+            S::TRANSFER,
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+        )
     } else {
         (
             S::TRANSFER,
             S::ALL_COMMANDS,
             vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::MEMORY_READ
+                | vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::TRANSFER_READ,
         )
     };
     let barrier = [vk::ImageMemoryBarrier::default()
@@ -130,5 +187,15 @@ fn barrier1(
         .image(image.handle())
         .subresource_range(range)];
     // SAFETY: recording is open; the arrays borrow for the call.
-    unsafe { dev.cmd_pipeline_barrier(cb, src, dst, vk::DependencyFlags::empty(), &[], &[], &barrier) };
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            src,
+            dst,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barrier,
+        )
+    };
 }

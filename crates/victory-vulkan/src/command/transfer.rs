@@ -238,7 +238,9 @@ impl CommandBuffer<'_> {
         // flag another pass or the CPU was to write) is a fence that never
         // signals.
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIP.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_TEST").is_some_and(|v| v == "skip")) {
+        if *SKIP
+            .get_or_init(|| std::env::var_os("VICTORY_DISPATCH_TEST").is_some_and(|v| v == "skip"))
+        {
             return;
         }
         // `VUID-vkCmdDispatch-renderpass`: no dispatch inside a rendering
@@ -249,7 +251,10 @@ impl CommandBuffer<'_> {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() {
-                tracing::warn!(dropped = n, "a dispatch inside a rendering pass is not recorded");
+                tracing::warn!(
+                    dropped = n,
+                    "a dispatch inside a rendering pass is not recorded"
+                );
             }
             return;
         }

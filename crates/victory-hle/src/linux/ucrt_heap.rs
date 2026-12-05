@@ -218,10 +218,7 @@ pub extern "win64" fn _query_new_mode() -> i32 {
 /// allocation fails, which is the whole of its contract here.
 pub extern "win64" fn _set_new_handler(handler: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     static HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    HANDLER.swap(
-        handler as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    ) as *mut std::ffi::c_void
+    HANDLER.swap(handler as usize, std::sync::atomic::Ordering::Relaxed) as *mut std::ffi::c_void
 }
 
 /// The module: the C runtime's heap, under the names the title imports.
@@ -350,6 +347,9 @@ mod tests {
     fn an_overflowing_calloc_is_a_failure() {
         let p = calloc(usize::MAX, 2);
         assert!(p.is_null());
-        assert_eq!(super::super::ucrt_runtime::errno(), super::super::ucrt_runtime::ENOMEM);
+        assert_eq!(
+            super::super::ucrt_runtime::errno(),
+            super::super::ucrt_runtime::ENOMEM
+        );
     }
 }

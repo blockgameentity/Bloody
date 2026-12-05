@@ -27,7 +27,9 @@ fn run(device: &crate::device::Device, stream: &Stream) {
     commands.begin().expect("begin");
     stream.record(&commands).expect("record");
     commands.end().expect("end");
-    device.submit(&commands, &[], &[], vk::Fence::null()).expect("submit");
+    device
+        .submit(&commands, &[], &[], vk::Fence::null())
+        .expect("submit");
     let _queue = device.queue_access();
     // SAFETY: the device is ours and idle is what a finished copy needs.
     unsafe { device.device().device_wait_idle() }.expect("idle");
@@ -42,7 +44,9 @@ fn a_snapshot_of_memory_reaches_the_staging_buffer() {
     };
     // SAFETY: destroyed below, before the device goes.
     let mut source = unsafe { device.heap(Class::Upload, 64 << 10) }.expect("a source heap");
-    let pattern: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let pattern: Vec<u8> = (0..8192u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
     // SAFETY: inside the heap, nothing else uses it.
     unsafe { source.with(0, 8192, |bytes| bytes.copy_from_slice(&pattern)) }.expect("mapped");
     let staging = Staging::new(&device, 8192).expect("a staging buffer");
@@ -87,8 +91,14 @@ fn a_refreshed_level_replaces_one_mip_and_leaves_the_rest() {
     crate::upload::upload(&device, &image, &level0).expect("mip 0");
     let level1: Vec<u8> = (0..4 * 4 * 4u32).map(|i| i as u8 ^ 0x5a).collect();
     crate::upload::refresh_level(&device, &image, 1, 0, &level1).expect("mip 1");
-    assert!(crate::upload::refresh_level(&device, &image, 3, 0, &level1).is_err(), "mip 3 does not exist");
-    assert!(crate::upload::refresh_level(&device, &image, 1, 0, &level1[..16]).is_err(), "too few bytes");
+    assert!(
+        crate::upload::refresh_level(&device, &image, 3, 0, &level1).is_err(),
+        "mip 3 does not exist"
+    );
+    assert!(
+        crate::upload::refresh_level(&device, &image, 1, 0, &level1[..16]).is_err(),
+        "too few bytes"
+    );
     let read = |mip: u32, bytes: usize| {
         let mut out = vec![0u8; bytes];
         let region = [vk::ImageToMemoryCopy::default()
@@ -99,7 +109,11 @@ fn a_refreshed_level_replaces_one_mip_and_leaves_the_rest() {
                     .mip_level(mip)
                     .layer_count(1),
             )
-            .image_extent(vk::Extent3D { width: (8 >> mip).max(1), height: (8 >> mip).max(1), depth: 1 })];
+            .image_extent(vk::Extent3D {
+                width: (8 >> mip).max(1),
+                height: (8 >> mip).max(1),
+                depth: 1,
+            })];
         let info = vk::CopyImageToMemoryInfo::default()
             .src_image(image.handle())
             .src_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)

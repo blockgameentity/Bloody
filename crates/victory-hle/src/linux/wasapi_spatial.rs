@@ -20,16 +20,42 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use super::combase::{self, Com, E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid, HRESULT, S_OK, Vtbl, guid};
+use super::combase::{
+    self, Com, E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid, HRESULT, S_OK, Vtbl, guid,
+};
 use super::w32_synch::SetEvent;
 use crate::com_vtbl;
 
-pub const IID_SPATIAL_CLIENT: Guid =
-    guid(0xBBF8E066, 0xAAAA, 0x49BE, [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F]);
-const IID_STREAM: Guid = guid(0xBAB5F473, 0xB423, 0x477B, [0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53]);
-const IID_STREAM_BASE: Guid = guid(0xFEAAF403, 0xC1D8, 0x450D, [0xAA, 0x05, 0xE0, 0xCC, 0xEE, 0x75, 0x02, 0xA8]);
-const IID_OBJECT: Guid = guid(0xDDE28967, 0x521B, 0x46E5, [0x8F, 0x00, 0xBD, 0x6F, 0x2F, 0x8B, 0xD9, 0x63]);
-const IID_OBJECT_BASE: Guid = guid(0xCCE0B8F2, 0x8D4D, 0x4EFB, [0xA8, 0xCF, 0x3D, 0x6E, 0xCF, 0x1C, 0x30, 0xE0]);
+pub const IID_SPATIAL_CLIENT: Guid = guid(
+    0xBBF8E066,
+    0xAAAA,
+    0x49BE,
+    [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F],
+);
+const IID_STREAM: Guid = guid(
+    0xBAB5F473,
+    0xB423,
+    0x477B,
+    [0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53],
+);
+const IID_STREAM_BASE: Guid = guid(
+    0xFEAAF403,
+    0xC1D8,
+    0x450D,
+    [0xAA, 0x05, 0xE0, 0xCC, 0xEE, 0x75, 0x02, 0xA8],
+);
+const IID_OBJECT: Guid = guid(
+    0xDDE28967,
+    0x521B,
+    0x46E5,
+    [0x8F, 0x00, 0xBD, 0x6F, 0x2F, 0x8B, 0xD9, 0x63],
+);
+const IID_OBJECT_BASE: Guid = guid(
+    0xCCE0B8F2,
+    0x8D4D,
+    0x4EFB,
+    [0xA8, 0xCF, 0x3D, 0x6E, 0xCF, 0x1C, 0x30, 0xE0],
+);
 
 const RATE: u32 = 48_000;
 /// Frames per update: 10 ms.
@@ -96,7 +122,11 @@ struct State {
 
 /// `IMMDevice::Activate` for `ISpatialAudioClient`.
 pub fn client(out: *mut *mut c_void) -> HRESULT {
-    let object = combase::new(Client { vtbl: &CLIENT, refs: 0.into(), opened: AtomicBool::new(false) });
+    let object = combase::new(Client {
+        vtbl: &CLIENT,
+        refs: 0.into(),
+        opened: AtomicBool::new(false),
+    });
     tracing::info!("an ISpatialAudioClient was activated on the endpoint");
     combase::hand_out(object, std::ptr::null(), out)
 }
@@ -106,7 +136,13 @@ pub fn client(out: *mut *mut c_void) -> HRESULT {
 static CLIENT: Vtbl<11> = com_vtbl!(Client; static_position, static_mask, max_dynamic, format_enumerator,
     max_frames, format_supported, stream_available, activate_stream);
 
-extern "win64" fn static_position(_: *mut Client, _kind: i32, x: *mut f32, y: *mut f32, z: *mut f32) -> HRESULT {
+extern "win64" fn static_position(
+    _: *mut Client,
+    _kind: i32,
+    x: *mut f32,
+    y: *mut f32,
+    z: *mut f32,
+) -> HRESULT {
     for out in [x, y, z] {
         combase::put(out, 0.0);
     }
@@ -140,7 +176,11 @@ fn object_format() -> [u8; 18] {
 }
 
 extern "win64" fn format_enumerator(_: *mut Client, out: *mut *mut c_void) -> HRESULT {
-    let object = combase::new(Formats { vtbl: &FORMATS, refs: 0.into(), format: object_format() });
+    let object = combase::new(Formats {
+        vtbl: &FORMATS,
+        refs: 0.into(),
+        format: object_format(),
+    });
     combase::hand_out(object, std::ptr::null(), out)
 }
 
@@ -155,14 +195,23 @@ extern "win64" fn format_supported(_: *mut Client, _format: *const c_void) -> HR
     S_OK
 }
 
-extern "win64" fn stream_available(_: *mut Client, _iid: *const Guid, _params: *const c_void) -> HRESULT {
+extern "win64" fn stream_available(
+    _: *mut Client,
+    _iid: *const Guid,
+    _params: *const c_void,
+) -> HRESULT {
     S_OK
 }
 
 /// `ActivateSpatialAudioStream(PROPVARIANT *params, REFIID, void **stream)`:
 /// a `VT_BLOB` (the blob's pointer at +16) holding the activation parameters,
 /// whose event handle (+24) the clock sets.
-extern "win64" fn activate_stream(this: *mut Client, params: *const u8, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+extern "win64" fn activate_stream(
+    this: *mut Client,
+    params: *const u8,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
     if params.is_null() || out.is_null() {
         return E_POINTER;
     }
@@ -184,14 +233,24 @@ extern "win64" fn activate_stream(this: *mut Client, params: *const u8, iid: *co
             blob.add(16).cast::<u32>().read_unaligned(),
         )
     };
-    tracing::info!(event = format_args!("{event:#x}"), mask = format_args!("{mask:#x}"), min, max, "a spatial audio stream was opened");
+    tracing::info!(
+        event = format_args!("{event:#x}"),
+        mask = format_args!("{mask:#x}"),
+        min,
+        max,
+        "a spatial audio stream was opened"
+    );
     let shared = Arc::new(Shared::default());
     {
         let mut state = shared.state.lock();
         state.event = event;
         state.dynamic_left = max.min(MAX_DYNAMIC);
     }
-    let object = combase::new(Stream { vtbl: &STREAM, refs: 0.into(), shared });
+    let object = combase::new(Stream {
+        vtbl: &STREAM,
+        refs: 0.into(),
+        shared,
+    });
     // SAFETY: the title passes an id.
     let wanted = (!iid.is_null()).then(|| unsafe { *iid });
     if wanted.is_some_and(|id| !Stream::IIDS.contains(&id)) {
@@ -321,7 +380,8 @@ extern "win64" fn activate_object(this: *mut Stream, kind: i32, out: *mut *mut c
 
 // ---- ISpatialAudioObject ----
 
-static OBJECT: Vtbl<9> = com_vtbl!(Object; get_buffer, end_of_stream, is_active, object_type, set_position, set_volume);
+static OBJECT: Vtbl<9> =
+    com_vtbl!(Object; get_buffer, end_of_stream, is_active, object_type, set_position, set_volume);
 
 /// `GetBuffer(BYTE **buffer, UINT32 *bytes)`: one update's frames of mono float.
 extern "win64" fn get_buffer(this: *mut Object, buffer: *mut *mut f32, bytes: *mut u32) -> HRESULT {

@@ -30,7 +30,13 @@ pub(crate) enum Level {
 /// Copies `rows` (the whole of mip `mip`, layer `layer`, tightly packed rows
 /// of elements) into the image kept under the first of `keys` that has one
 /// made from memory, if it is the image of `desc`.
-pub(crate) fn refresh(device: &Device, keys: &[usize], desc: &ResourceDesc, (mip, layer): (u32, u32), rows: &[u8]) -> Level {
+pub(crate) fn refresh(
+    device: &Device,
+    keys: &[usize],
+    desc: &ResourceDesc,
+    (mip, layer): (u32, u32),
+    rows: &[u8],
+) -> Level {
     let key = {
         let uploaded = UPLOADED.lock();
         let Some(set) = uploaded.as_ref() else {
@@ -49,10 +55,14 @@ pub(crate) fn refresh(device: &Device, keys: &[usize], desc: &ResourceDesc, (mip
         return Level::NoImage;
     };
     let have = target.image.description();
-    if (have.width, have.height, have.format, have.mips) != (wanted.width, wanted.height, wanted.format, wanted.mips) {
+    if (have.width, have.height, have.format, have.mips)
+        != (wanted.width, wanted.height, wanted.format, wanted.mips)
+    {
         return Level::NoImage;
     }
-    let Some(level) = victory_vulkan::upload::level_bytes(have.format, have.width, have.height, mip) else {
+    let Some(level) =
+        victory_vulkan::upload::level_bytes(have.format, have.width, have.height, mip)
+    else {
         return Level::Unreadable("a format with no size");
     };
     if level != rows.len() as u64 {

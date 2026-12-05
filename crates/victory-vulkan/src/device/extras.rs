@@ -62,7 +62,11 @@ impl Extras {
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
             f(self.device_fault),
-            if self.device_fault_khr { "(khr)" } else { "(ext)" },
+            if self.device_fault_khr {
+                "(khr)"
+            } else {
+                "(ext)"
+            },
             f(self.address_binding_report),
             f(self.swapchain_maintenance1),
             f(self.robust_image_access2),
@@ -177,7 +181,10 @@ pub(super) fn query(
         && !std::env::var_os("VICTORY_FAULT_FORM").is_some_and(|v| v == "ext");
     link!(khr, fault_khr);
     link!(has(vk::EXT_DEVICE_FAULT_NAME) && !khr, fault);
-    link!(has(vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME) && debug_utils, binding);
+    link!(
+        has(vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME) && debug_utils,
+        binding
+    );
     link!(maint_ok, maint);
     // The present ids and waits are the surface's own capability too (asked per
     // swapchain); here only the device features. `get_surface_capabilities2`
@@ -187,7 +194,10 @@ pub(super) fn query(
         && instance_enabled.contains(&vk::KHR_GET_SURFACE_CAPABILITIES2_NAME);
     link!(present_ok, id2);
     link!(present_ok, wait2);
-    link!(has(vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME) && maint_ok, latest);
+    link!(
+        has(vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME) && maint_ok,
+        latest
+    );
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -224,15 +234,33 @@ impl Extras {
             }
         };
         add(self.memory_budget, vk::EXT_MEMORY_BUDGET_NAME);
-        add(self.memory_priority || self.pageable_device_local_memory, vk::EXT_MEMORY_PRIORITY_NAME);
-        add(self.pageable_device_local_memory, vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME);
-        add(self.device_fault && !self.device_fault_khr, vk::EXT_DEVICE_FAULT_NAME);
+        add(
+            self.memory_priority || self.pageable_device_local_memory,
+            vk::EXT_MEMORY_PRIORITY_NAME,
+        );
+        add(
+            self.pageable_device_local_memory,
+            vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME,
+        );
+        add(
+            self.device_fault && !self.device_fault_khr,
+            vk::EXT_DEVICE_FAULT_NAME,
+        );
         add(self.device_fault_khr, vk::KHR_DEVICE_FAULT_NAME);
-        add(self.address_binding_report, vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME);
-        add(self.swapchain_maintenance1, vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
+        add(
+            self.address_binding_report,
+            vk::EXT_DEVICE_ADDRESS_BINDING_REPORT_NAME,
+        );
+        add(
+            self.swapchain_maintenance1,
+            vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME,
+        );
         add(self.present_id2 || self.present_wait2, PRESENT_ID2_NAME);
         add(self.present_wait2, PRESENT_WAIT2_NAME);
-        add(self.fifo_latest_ready, vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME);
+        add(
+            self.fifo_latest_ready,
+            vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME,
+        );
         names
     }
 }
@@ -319,5 +347,6 @@ pub(super) fn robust_image_access2(instance: &ash::Instance, physical: vk::Physi
     // SAFETY: a physical device the caller's instance listed; `robust` is a
     // local that outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
-    robust.robust_image_access2 == vk::TRUE && !std::env::var_os("VICTORY_EXTRAS").is_some_and(|v| v == "0")
+    robust.robust_image_access2 == vk::TRUE
+        && !std::env::var_os("VICTORY_EXTRAS").is_some_and(|v| v == "0")
 }

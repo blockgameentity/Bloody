@@ -203,9 +203,9 @@ pub fn write_descriptor(
 ) -> Result<(), String> {
     let loader = loader(device)?;
     let sizes = sizes(device)?;
-    let want = sizes.of(kind).ok_or_else(|| {
-        format!("{kind:?} has no descriptor in a descriptor buffer")
-    })?;
+    let want = sizes
+        .of(kind)
+        .ok_or_else(|| format!("{kind:?} has no descriptor in a descriptor buffer"))?;
     if out.len() as u64 != want {
         return Err(format!(
             "{kind:?} descriptors are {want} bytes on this driver, not {}",
@@ -273,9 +273,7 @@ pub fn write_descriptor(
                         return Ok(());
                     }
                     (other, _) => {
-                        return Err(format!(
-                            "an image view cannot be written as {other:?}"
-                        ));
+                        return Err(format!("an image view cannot be written as {other:?}"));
                     }
                 }
             }
@@ -328,8 +326,8 @@ impl Buffer {
         // allocated with `DEVICE_ADDRESS` (`VUID-vkBindBufferMemory-
         // bufferDeviceAddress-03339`). `p_next` by hand: this fork's `ash` has
         // no `push_next`.
-        let mut flags = vk::MemoryAllocateFlagsInfo::default()
-            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type);
@@ -474,8 +472,11 @@ impl GpuHeap {
             .ok_or_else(|| format!("a heap of {capacity} entries is larger than a u64 of bytes"))?;
         // SAFETY: the adapter belongs to this device's instance and the call
         // only fills an output structure.
-        let properties =
-            unsafe { device.instance().get_physical_device_memory_properties(device.physical()) };
+        let properties = unsafe {
+            device
+                .instance()
+                .get_physical_device_memory_properties(device.physical())
+        };
         let want = Class::Upload.properties();
         let index = memory_type(u32::MAX, &properties.memory_types, want).ok_or_else(|| {
             format!(
@@ -523,13 +524,21 @@ impl GpuHeap {
         let Some(base) = self.buffer.mapped() else {
             return Err("the descriptor heap is not mapped".to_owned());
         };
-        let bytes = entry.0.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
+        let bytes = entry
+            .0
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect::<Vec<u8>>();
         let offset = at as u64 * STRIDE;
         // SAFETY: `offset + STRIDE` is inside the mapped buffer (`at` is
         // below the capacity the buffer was allocated for), and `bytes` is
         // exactly one entry.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset as usize), STRIDE as usize);
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                base.add(offset as usize),
+                STRIDE as usize,
+            );
         }
         Ok(())
     }
@@ -596,12 +605,12 @@ impl GpuHeap {
         target: Target,
     ) -> Result<(), String> {
         let sizes = sizes(device)?;
-        let stride = sizes.of(kind).ok_or_else(|| {
-            format!("{kind:?} has no descriptor in a descriptor buffer")
-        })?;
-        let end = offset.checked_add(stride).ok_or_else(|| {
-            format!("a {kind:?} descriptor at offset {offset} wraps a u64")
-        })?;
+        let stride = sizes
+            .of(kind)
+            .ok_or_else(|| format!("{kind:?} has no descriptor in a descriptor buffer"))?;
+        let end = offset
+            .checked_add(stride)
+            .ok_or_else(|| format!("a {kind:?} descriptor at offset {offset} wraps a u64"))?;
         if end > self.buffer.size() {
             return Err(format!(
                 "a {kind:?} descriptor at offset {offset} ends at {end}, past the heap's {} bytes",
@@ -614,9 +623,8 @@ impl GpuHeap {
         // SAFETY: `offset..offset + stride` is inside the mapped buffer
         // (checked above), and the slice borrows the driver's bytes for the
         // length of the call.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(base.add(offset as usize), stride as usize)
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(base.add(offset as usize), stride as usize) };
         write_descriptor(device, kind, target, bytes)?;
         // Bookkeeping: entry `offset / STRIDE` now exists, so `get` and
         // `len` describe the same heap the shader reads.

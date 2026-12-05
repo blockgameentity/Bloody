@@ -35,13 +35,7 @@ fn field(sel: u8) -> Option<(u32, u32)> {
 
 impl Emitter<'_> {
     /// The value an SDWA source contributes, given its whole dword.
-    pub(crate) fn sdwa_source(
-        &mut self,
-        b: &mut Builder,
-        raw: Id,
-        sel: u8,
-        sext: bool,
-    ) -> Id {
+    pub(crate) fn sdwa_source(&mut self, b: &mut Builder, raw: Id, sel: u8, sext: bool) -> Id {
         let Some((shift, bits)) = field(sel) else {
             return raw;
         };
@@ -114,5 +108,4 @@ impl Emitter<'_> {
             }
         }
     }
-
 }

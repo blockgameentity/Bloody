@@ -50,9 +50,8 @@ pub fn headless() -> bool {
 /// a device or a display: the branch is the contract, and a contract that needs
 /// a GPU to check is one nobody checks.
 pub fn headless_surface_refusal() -> Option<String> {
-    headless().then(|| {
-        "VICTORY_HEADLESS is set: this run has no window, so it has no surface".to_owned()
-    })
+    headless()
+        .then(|| "VICTORY_HEADLESS is set: this run has no window, so it has no surface".to_owned())
 }
 
 /// The instance extension a window-less surface needs.
@@ -165,7 +164,11 @@ impl Surface {
             (RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(window)) => {
                 let loader = ash::khr::xcb_surface::Instance::load(entry, instance);
                 let info = vk::XcbSurfaceCreateInfoKHR::default()
-                    .connection(display.connection.map_or(std::ptr::null_mut(), |p| p.as_ptr()))
+                    .connection(
+                        display
+                            .connection
+                            .map_or(std::ptr::null_mut(), |p| p.as_ptr()),
+                    )
                     .window(window.window.get());
                 // SAFETY: the connection is the live `xcb_connection_t` the
                 // window layer owns and the window is one of its ids.
@@ -303,9 +306,11 @@ mod tests {
     /// saying "invalid".
     #[test]
     fn the_four_platforms_with_a_surface_call_are_named() {
-        let wayland = RawDisplayHandle::Wayland(raw_window_handle::WaylandDisplayHandle::new(
-            NonNull::<std::ffi::c_void>::dangling(),
-        ));
+        let wayland =
+            RawDisplayHandle::Wayland(raw_window_handle::WaylandDisplayHandle::new(NonNull::<
+                std::ffi::c_void,
+            >::dangling(
+            )));
         let xlib = RawDisplayHandle::Xlib(raw_window_handle::XlibDisplayHandle::new(None, 0));
         let xcb = RawDisplayHandle::Xcb(raw_window_handle::XcbDisplayHandle::new(None, 0));
         let win32 = RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
@@ -321,14 +326,19 @@ mod tests {
     #[test]
     fn a_mismatched_pair_is_refused_by_name() {
         let display = RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
-        let window = RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(
-            NonNull::<std::ffi::c_void>::dangling(),
-        ));
+        let window =
+            RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(NonNull::<
+                std::ffi::c_void,
+            >::dangling(
+            )));
         let message = format!(
             "a {} display cannot be paired with a {} window",
             platform_of_display(display),
             platform_of_window(window),
         );
-        assert_eq!(message, "a Windows display cannot be paired with a Wayland window");
+        assert_eq!(
+            message,
+            "a Windows display cannot be paired with a Wayland window"
+        );
     }
 }

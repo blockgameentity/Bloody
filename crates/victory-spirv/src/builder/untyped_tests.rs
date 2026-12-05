@@ -43,7 +43,14 @@ fn the_numbers_match_the_assembler() {
         return;
     };
     assert!(assembled.is_ok());
-    let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+    let word = |i: usize| {
+        u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ])
+    };
     // OpCapability's operand follows its header word; the first two are Shader.
     let mut at = 5;
     let mut caps = Vec::new();
@@ -58,5 +65,12 @@ fn the_numbers_match_the_assembler() {
         }
         at += len;
     }
-    assert_eq!(caps, vec![Capability::Shader as u32, Capability::UntypedPointersKHR as u32, Capability::DescriptorHeapEXT as u32]);
+    assert_eq!(
+        caps,
+        vec![
+            Capability::Shader as u32,
+            Capability::UntypedPointersKHR as u32,
+            Capability::DescriptorHeapEXT as u32
+        ]
+    );
 }

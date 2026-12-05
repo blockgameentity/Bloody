@@ -48,7 +48,8 @@ impl WindowSink {
         let handles = shared.handles().ok_or("the window is not open yet")?;
         let surface = Surface::new(device, handles.display, handles.window)?;
         let (width, height) = shared.size();
-        let presenter = Presenter::open_window(Arc::clone(device), surface, width.max(1), height.max(1))?;
+        let presenter =
+            Presenter::open_window(Arc::clone(device), surface, width.max(1), height.max(1))?;
         tracing::info!(
             width,
             height,
@@ -80,14 +81,22 @@ impl Sink for WindowSink {
         let Some(presenter) = slot.as_mut() else {
             return;
         };
-        let began = *self.first.lock().get_or_insert_with(std::time::Instant::now);
+        let began = *self
+            .first
+            .lock()
+            .get_or_insert_with(std::time::Instant::now);
         {
             let mut script = self.switches.lock();
             while script.first().is_some_and(|(at, _)| began.elapsed() >= *at) {
                 let (_, mode) = script.remove(0);
                 let took = std::time::Instant::now();
                 match presenter.set_present_mode(mode) {
-                    Ok(how) => tracing::info!(?mode, ?how, took_ms = took.elapsed().as_secs_f64() * 1000.0, "present mode switched (VICTORY_PRESENT_SWITCH)"),
+                    Ok(how) => tracing::info!(
+                        ?mode,
+                        ?how,
+                        took_ms = took.elapsed().as_secs_f64() * 1000.0,
+                        "present mode switched (VICTORY_PRESENT_SWITCH)"
+                    ),
                     Err(why) => tracing::warn!(?mode, %why, "present mode not switched"),
                 }
             }
@@ -166,7 +175,9 @@ pub fn prepare() {
 pub fn host(main: Main) -> Hosted {
     let slot = Arc::new(Mutex::new(Some(main)));
     let taken = Arc::clone(&slot);
-    let hosted = title::host(title::Options::default(), move || taken.lock().take().map(|m| m.join()));
+    let hosted = title::host(title::Options::default(), move || {
+        taken.lock().take().map(|m| m.join())
+    });
     match hosted {
         Ok(title::Outcome::Finished(Some(joined))) => Hosted::Done(joined),
         Ok(title::Outcome::Finished(None)) | Ok(title::Outcome::Closed) => Hosted::Closed,

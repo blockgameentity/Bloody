@@ -41,22 +41,17 @@ pub fn parse(value: &str) -> Result<Which, String> {
         .or_else(|| trimmed.strip_prefix("EVERY:"))
     {
         let count = count.trim();
-        let every: u64 = count
-            .parse()
-            .map_err(|_| format!("--screenshot every:N wants a whole frame count, not `{count}`"))?;
+        let every: u64 = count.parse().map_err(|_| {
+            format!("--screenshot every:N wants a whole frame count, not `{count}`")
+        })?;
         if every == 0 {
             return Err("--screenshot every:N wants N >= 1, not 0".to_owned());
         }
         return Ok(Which::EveryNth(every));
     }
-    trimmed
-        .parse::<u64>()
-        .map(Which::Only)
-        .map_err(|_| {
-            format!(
-                "--screenshot wants `all`, a frame number or `every:N`, not `{trimmed}`"
-            )
-        })
+    trimmed.parse::<u64>().map(Which::Only).map_err(|_| {
+        format!("--screenshot wants `all`, a frame number or `every:N`, not `{trimmed}`")
+    })
 }
 
 /// Whether this frame is wanted. `Which::Only` fires exactly once.
@@ -106,9 +101,8 @@ pub fn write(
     }
     // Anything past the last row is not this frame's pixels.
     let pixels = &rgba[..need];
-    let path = path_for(dir, frame).map_err(|why| {
-        format!("frame {frame}: cannot make {}: {why}", dir.display())
-    })?;
+    let path = path_for(dir, frame)
+        .map_err(|why| format!("frame {frame}: cannot make {}: {why}", dir.display()))?;
     std::fs::write(&path, rgba_png(width, height, pixels))
         .map_err(|why| format!("frame {frame}: cannot write {}: {why}", path.display()))?;
     Ok(path)
@@ -127,7 +121,10 @@ mod tests {
         assert_eq!(parse("every:25").unwrap(), Which::EveryNth(25));
         assert_eq!(parse("  17  ").unwrap(), Which::Only(17));
         assert_eq!(parse("ALL").unwrap(), Which::All);
-        assert_eq!(parse("every:0"), Err("--screenshot every:N wants N >= 1, not 0".to_owned()));
+        assert_eq!(
+            parse("every:0"),
+            Err("--screenshot every:N wants N >= 1, not 0".to_owned())
+        );
     }
 
     /// A value of the wrong shape is an error naming the shape, not `None`.

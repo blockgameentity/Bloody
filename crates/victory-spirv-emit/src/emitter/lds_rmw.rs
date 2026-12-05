@@ -12,8 +12,8 @@
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::trans::Glsl;
 use super::Emitter;
+use super::trans::Glsl;
 
 /// `Scope::Workgroup`: LDS is shared by the workgroup and nothing wider.
 const WORKGROUP: u32 = 2;
@@ -140,7 +140,13 @@ impl Emitter<'_> {
 
     /// The operation on the LDS dword at `pointer`, atomically, with `data`
     /// as the lane's operands. Returns the dword from before it.
-    pub(crate) fn ds_atomic(&mut self, b: &mut Builder, operation: Combine, pointer: Id, data: &[Id]) -> Id {
+    pub(crate) fn ds_atomic(
+        &mut self,
+        b: &mut Builder,
+        operation: Combine,
+        pointer: Id,
+        data: &[Id],
+    ) -> Id {
         let u32_ = self.types.u32_;
         let scope = b.constant_u32(WORKGROUP).0;
         let relaxed = b.constant_u32(0).0;

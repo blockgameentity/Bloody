@@ -57,8 +57,8 @@ fn both_block_sizes_land_on_their_own_view() {
 fn an_uncompressed_format_is_the_pcs() {
     // Every one of these is in `texture::format`'s table; none is BC.
     for dxgi in [
-        1, 2, 9, 10, 23, 24, 27, 28, 29, 41, 44, 45, 46, 47, 49, 60, 61, 67, 87, 88, 91,
-        115, 116, 117, 118, 119, 120, 189, 190, 191,
+        1, 2, 9, 10, 23, 24, 27, 28, 29, 41, 44, 45, 46, 47, 49, 60, 61, 67, 87, 88, 91, 115, 116,
+        117, 118, 119, 120, 189, 190, 191,
     ] {
         assert!(texture::format(dxgi).is_some(), "{dxgi} is console");
         assert_eq!(block_view(dxgi), None, "{dxgi} is not block-compressed");
@@ -262,16 +262,10 @@ fn each_other_row_names_itself() {
 fn a_mode_needing_the_pipe_config_is_the_pcs() {
     let mut xor = desc(98, 256, 256, 1);
     xor.swizzle = Swizzle::SW_64KB_S_X;
-    assert_eq!(
-        features().decide(&xor),
-        Place::Cpu(Reason::Unaddressable)
-    );
+    assert_eq!(features().decide(&xor), Place::Cpu(Reason::Unaddressable));
     let mut thin = desc(98, 256, 256, 1);
     thin.swizzle = Swizzle::SW_64KB_S_T;
-    assert_eq!(
-        features().decide(&thin),
-        Place::Cpu(Reason::Unaddressable)
-    );
+    assert_eq!(features().decide(&thin), Place::Cpu(Reason::Unaddressable));
     let mut standard = desc(98, 256, 256, 1);
     standard.swizzle = Swizzle::SW_64KB_D;
     assert_eq!(
@@ -311,7 +305,11 @@ fn a_chain_that_shares_a_tail_block_is_the_pcs() {
         } else {
             Place::Gpu(BlockView::R32G32B32A32)
         };
-        assert_eq!(features().decide(&d), want, "{side} {mips} mips, {tail} in the tail");
+        assert_eq!(
+            features().decide(&d),
+            want,
+            "{side} {mips} mips, {tail} in the tail"
+        );
     }
     // The absolute rows: a 256-texel BC7 chain shares a tail block between
     // its last three levels, and a single mip of the same size is the

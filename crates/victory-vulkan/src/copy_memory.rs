@@ -45,7 +45,10 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
         return;
     }
-    let barrier = Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES };
+    let barrier = Barrier::Memory {
+        src_access: ALL_WRITES,
+        dst_access: ALL_READS | ALL_WRITES,
+    };
     commands.barrier(&[barrier]);
     for c in copies {
         commands.copy_buffer(c.src, c.src_offset, c.dst, c.dst_offset, c.size);
@@ -83,7 +86,8 @@ impl Staging {
                 .map_err(|e| format!("vkCreateBuffer({} bytes) failed: {e}", heap.size()))?;
             // SAFETY: the heap's memory is at least `size` bytes and nothing
             // is bound at its offset zero (a readback heap has no buffer).
-            if let Err(e) = unsafe { device.device().bind_buffer_memory(buffer, heap.memory(), 0) } {
+            if let Err(e) = unsafe { device.device().bind_buffer_memory(buffer, heap.memory(), 0) }
+            {
                 // SAFETY: created just above and unbound.
                 unsafe { device.device().destroy_buffer(buffer, None) };
                 return Err(format!("vkBindBufferMemory(staging): {e}"));
@@ -91,7 +95,12 @@ impl Staging {
             Ok(buffer)
         })();
         match made {
-            Ok(buffer) => Ok(Staging { device: device.device().clone(), heap, buffer, requested: bytes }),
+            Ok(buffer) => Ok(Staging {
+                device: device.device().clone(),
+                heap,
+                buffer,
+                requested: bytes,
+            }),
             Err(e) => {
                 // SAFETY: made above on this device and not named anywhere.
                 unsafe { heap.destroy(device.device()) };
@@ -117,7 +126,10 @@ impl Staging {
     /// No copy into the buffer may still be in flight (the queue has completed
     /// the submission that ran it).
     pub unsafe fn bytes(&self, len: usize) -> &[u8] {
-        let base = self.heap.pointer().map_or(std::ptr::null(), |p| p.as_ptr().cast_const());
+        let base = self
+            .heap
+            .pointer()
+            .map_or(std::ptr::null(), |p| p.as_ptr().cast_const());
         // SAFETY: mapped for the buffer's life, `len` clamped inside it, no
         // writer (the caller's word).
         unsafe { std::slice::from_raw_parts(base, len.min(self.heap.size() as usize)) }
@@ -171,8 +183,16 @@ pub fn region(r: &ImageToBuffer) -> vk::BufferImageCopy {
             base_array_layer: r.sub.1,
             layer_count: 1,
         })
-        .image_offset(vk::Offset3D { x: r.offset.0 as i32, y: r.offset.1 as i32, z: 0 })
-        .image_extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 })
+        .image_offset(vk::Offset3D {
+            x: r.offset.0 as i32,
+            y: r.offset.1 as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width: r.extent.0,
+            height: r.extent.1,
+            depth: 1,
+        })
 }
 
 /// The row length, in texels, that puts rows `pitch_bytes` apart for a
@@ -214,9 +234,18 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
     // with `TRANSFER_DST` (the caller found it with `device_span`), and the
     // region borrows for the call.
     unsafe {
-        commands.device().cmd_copy_image_to_buffer(commands.raw(), r.image, L::GENERAL, r.buffer, &regions)
+        commands.device().cmd_copy_image_to_buffer(
+            commands.raw(),
+            r.image,
+            L::GENERAL,
+            r.buffer,
+            &regions,
+        )
     };
-    commands.barrier(&[Barrier::Memory { src_access: A::TRANSFER_WRITE, dst_access: ALL_READS | ALL_WRITES }]);
+    commands.barrier(&[Barrier::Memory {
+        src_access: A::TRANSFER_WRITE,
+        dst_access: ALL_READS | ALL_WRITES,
+    }]);
 }
 
 #[cfg(test)]
@@ -239,10 +268,26 @@ mod tests {
             row_length: 16,
         };
         let c = region(&r);
-        assert_eq!((c.image_subresource.mip_level, c.image_subresource.base_array_layer), (2, 1));
+        assert_eq!(
+            (
+                c.image_subresource.mip_level,
+                c.image_subresource.base_array_layer
+            ),
+            (2, 1)
+        );
         assert_eq!((c.image_offset.x, c.image_offset.y), (3, 4));
-        assert_eq!((c.image_extent.width, c.image_extent.height, c.image_extent.depth), (5, 1, 1));
-        assert_eq!((c.buffer_offset, c.buffer_row_length, c.buffer_image_height), (512, 16, 0));
+        assert_eq!(
+            (
+                c.image_extent.width,
+                c.image_extent.height,
+                c.image_extent.depth
+            ),
+            (5, 1, 1)
+        );
+        assert_eq!(
+            (c.buffer_offset, c.buffer_row_length, c.buffer_image_height),
+            (512, 16, 0)
+        );
     }
 
     /// A pitch in bytes becomes a row length in texels: 256 bytes of RGBA8

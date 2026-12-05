@@ -1,7 +1,7 @@
 //! The cross-lane permutations at 64 lanes: what a wave64 program reads where
 //! a 32-lane host would read its own half, from the ISA manual.
 
-use crate::lane::{dpp16, dpp8, dpp_writes, first_active, quad_perm, readlane, swizzle};
+use crate::lane::{dpp_writes, dpp8, dpp16, first_active, quad_perm, readlane, swizzle};
 use crate::op::Op;
 use crate::reg::{Lanes, WAVE_LANES};
 use crate::run::{Operands, Source, run_wave};
@@ -34,8 +34,14 @@ fn reads(ctrl: u16, from: usize, to: usize) -> Vec<usize> {
 /// sixteen quads, and the last one permutes exactly as the first.
 #[test]
 fn swizzle_quad_mode_permutes_inside_every_quad_of_a_64_lane_wave() {
-    assert_eq!((0..4).map(|n| swizzle(0x8039, n)).collect::<Vec<_>>(), vec![1, 2, 3, 0]);
-    assert_eq!((60..64).map(|n| swizzle(0x8039, n)).collect::<Vec<_>>(), vec![61, 62, 63, 60]);
+    assert_eq!(
+        (0..4).map(|n| swizzle(0x8039, n)).collect::<Vec<_>>(),
+        vec![1, 2, 3, 0]
+    );
+    assert_eq!(
+        (60..64).map(|n| swizzle(0x8039, n)).collect::<Vec<_>>(),
+        vec![61, 62, 63, 60]
+    );
     // The mode bit is what makes it quad mode: 0x0039 is bitmask mode with the
     // same low byte (`and`=0x19, `or`=1, `xor`=0) and answers something else.
     assert_eq!(swizzle(0x0039, 0), 1);
@@ -90,7 +96,11 @@ fn dpp_row_bcast15_broadcasts_lane_15_of_each_of_the_four_rows() {
 fn dpp_row_bcast31_broadcasts_lane_31_of_the_whole_wave() {
     assert_eq!(reads(0x143, 0, 64), vec![31; 64]);
     // And the value lane 31 holds is its own, not lane 63's.
-    let out = run_wave(Op::VMovB32, &Operands::with(&[counting_source()]).exec(u64::MAX), 64);
+    let out = run_wave(
+        Op::VMovB32,
+        &Operands::with(&[counting_source()]).exec(u64::MAX),
+        64,
+    );
     assert_eq!(out.vector[31], 0x100 + 31);
 }
 
@@ -196,9 +206,17 @@ fn readlane_reads_a_lane_above_31() {
     assert_eq!(readlane(33), 33);
     assert_eq!(readlane(0x21), 33);
     assert_eq!(readlane(63), 63);
-    let out = run_wave(Op::VReadlaneB32, &Operands::with(&[counting_source(), Source::of(33)]), 64);
+    let out = run_wave(
+        Op::VReadlaneB32,
+        &Operands::with(&[counting_source(), Source::of(33)]),
+        64,
+    );
     assert_eq!(out.scalar, 0x100 + 33);
-    let out = run_wave(Op::VReadlaneB32, &Operands::with(&[counting_source(), Source::of(63)]), 64);
+    let out = run_wave(
+        Op::VReadlaneB32,
+        &Operands::with(&[counting_source(), Source::of(63)]),
+        64,
+    );
     assert_eq!(out.scalar, 0x100 + 63);
 }
 
@@ -207,7 +225,11 @@ fn readlane_reads_a_lane_above_31() {
 /// surprise is a written decision rather than an accident.
 #[test]
 fn readlane_of_lane_33_in_a_32_lane_wave_is_the_32_lane_word() {
-    let out = run_wave(Op::VReadlaneB32, &Operands::with(&[counting_source(), Source::of(33)]), 32);
+    let out = run_wave(
+        Op::VReadlaneB32,
+        &Operands::with(&[counting_source(), Source::of(33)]),
+        32,
+    );
     assert_eq!(out.scalar, 0x100 + 33);
 }
 
@@ -233,9 +255,20 @@ fn readfirstlane_takes_the_lowest_active_lane_above_31() {
 #[test]
 fn a_compare_ballots_all_64_lanes() {
     let source = counting_source();
-    let out = run_wave(Op::VCmpGeU32, &Operands::with(&[source, Source::of(0x120)]), 64);
-    assert_eq!(out.vcc, 0xFFFF_FFFF_0000_0000, "lanes 32-63 compare >= 0x120");
-    let out = run_wave(Op::VCmpLtU32, &Operands::with(&[source, Source::of(0x120)]), 64);
+    let out = run_wave(
+        Op::VCmpGeU32,
+        &Operands::with(&[source, Source::of(0x120)]),
+        64,
+    );
+    assert_eq!(
+        out.vcc, 0xFFFF_FFFF_0000_0000,
+        "lanes 32-63 compare >= 0x120"
+    );
+    let out = run_wave(
+        Op::VCmpLtU32,
+        &Operands::with(&[source, Source::of(0x120)]),
+        64,
+    );
     assert_eq!(out.vcc, 0x0000_0000_FFFF_FFFF);
 }
 
@@ -247,10 +280,17 @@ fn a_ballot_under_a_partial_exec_keeps_its_lanes() {
     let exec = 0xFFFF_0000_FFFF_0000u64;
     // `n > 16`, inside the lanes EXEC selects.
     let expected = 0xFFFF_FFFF_FFFE_0000u64 & exec;
-    let out = run_wave(Op::VCmpGtU32, &Operands::with(&[source, Source::of(0x110)]).exec(exec), 64);
+    let out = run_wave(
+        Op::VCmpGtU32,
+        &Operands::with(&[source, Source::of(0x110)]).exec(exec),
+        64,
+    );
     assert_eq!(out.vcc, expected);
-    let narrowed =
-        run_wave(Op::VCmpxGtU32, &Operands::with(&[source, Source::of(0x110)]).exec(exec), 64);
+    let narrowed = run_wave(
+        Op::VCmpxGtU32,
+        &Operands::with(&[source, Source::of(0x110)]).exec(exec),
+        64,
+    );
     assert_eq!(narrowed.exec, expected);
 }
 
@@ -261,13 +301,22 @@ fn a_ballot_under_a_partial_exec_keeps_its_lanes() {
 fn mbcnt_counts_a_64_lane_mask_below_the_lane() {
     // Bit 0 and bit 63.
     let mask = 0x8000_0000_0000_0001u64;
-    let out =
-        run_wave(Op::VMbcntLoU32B32, &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(31), 64);
-    assert_eq!(out.vector[31], 1, "one set bit of the low word below lane 31");
+    let out = run_wave(
+        Op::VMbcntLoU32B32,
+        &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(31),
+        64,
+    );
+    assert_eq!(
+        out.vector[31], 1,
+        "one set bit of the low word below lane 31"
+    );
     // Bit 35: one set bit of the high word below lane 40.
     let mask = 0x0000_0008_0000_0000u64;
-    let out =
-        run_wave(Op::VMbcntHiU32B32, &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(40), 64);
+    let out = run_wave(
+        Op::VMbcntHiU32B32,
+        &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(40),
+        64,
+    );
     assert_eq!(out.vector[40], 1);
 }
 

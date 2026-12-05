@@ -33,10 +33,14 @@ fn tables(device: &Device) -> &'static Tables {
         // sound for an extension that was enabled at device creation, which
         // the flags below say.
         Tables {
-            eds3: (e.eds3.count() > 0)
-                .then(|| ash::ext::extended_dynamic_state3::Device::load(device.instance(), device.device())),
+            eds3: (e.eds3.count() > 0).then(|| {
+                ash::ext::extended_dynamic_state3::Device::load(device.instance(), device.device())
+            }),
             vertex_input: e.vertex_input_dynamic_state.then(|| {
-                ash::ext::vertex_input_dynamic_state::Device::load(device.instance(), device.device())
+                ash::ext::vertex_input_dynamic_state::Device::load(
+                    device.instance(),
+                    device.device(),
+                )
             }),
         }
     })
@@ -64,7 +68,11 @@ impl CommandBuffer<'_> {
         }
     }
 
-    fn eds3(&self, on: bool, name: &str) -> Result<&'static ash::ext::extended_dynamic_state3::Device, String> {
+    fn eds3(
+        &self,
+        on: bool,
+        name: &str,
+    ) -> Result<&'static ash::ext::extended_dynamic_state3::Device, String> {
         match tables(self.backend_device()).eds3.as_ref() {
             Some(table) if on => Ok(table),
             _ => Err(missing(name)),
@@ -170,8 +178,11 @@ impl CommandBuffer<'_> {
     pub fn set_stencil_compare_mask(&self, mask: u32) {
         // SAFETY: core 1.0 state; recording is open.
         unsafe {
-            self.device()
-                .cmd_set_stencil_compare_mask(self.raw(), vk::StencilFaceFlags::FRONT_AND_BACK, mask)
+            self.device().cmd_set_stencil_compare_mask(
+                self.raw(),
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                mask,
+            )
         };
     }
 
@@ -179,20 +190,29 @@ impl CommandBuffer<'_> {
     pub fn set_stencil_write_mask(&self, mask: u32) {
         // SAFETY: core 1.0 state; recording is open.
         unsafe {
-            self.device()
-                .cmd_set_stencil_write_mask(self.raw(), vk::StencilFaceFlags::FRONT_AND_BACK, mask)
+            self.device().cmd_set_stencil_write_mask(
+                self.raw(),
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                mask,
+            )
         };
     }
 
     /// `vkCmdSetBlendConstants`: a title's `OMSetBlendFactor`.
     pub fn set_blend_constants(&self, constants: [f32; 4]) {
         // SAFETY: core 1.0 state; recording is open.
-        unsafe { self.device().cmd_set_blend_constants(self.raw(), &constants) };
+        unsafe {
+            self.device()
+                .cmd_set_blend_constants(self.raw(), &constants)
+        };
     }
 
     /// `vkCmdSetColorBlendEnableEXT` from attachment `first`.
     pub fn set_color_blend_enable(&self, first: u32, enable: &[bool]) -> Result<(), String> {
-        let table = self.eds3(self.backend_device().extensions.eds3.color_blend_enable, "colorBlendEnable")?;
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.color_blend_enable,
+            "colorBlendEnable",
+        )?;
         let enable: Vec<vk::Bool32> = enable.iter().map(|&on| vk::Bool32::from(on)).collect();
         // SAFETY: recording is open, the bit is enabled and the slice borrows
         // for the call.
@@ -201,7 +221,11 @@ impl CommandBuffer<'_> {
     }
 
     /// `vkCmdSetColorBlendEquationEXT` from attachment `first`.
-    pub fn set_color_blend_equation(&self, first: u32, equations: &[vk::ColorBlendEquationEXT]) -> Result<(), String> {
+    pub fn set_color_blend_equation(
+        &self,
+        first: u32,
+        equations: &[vk::ColorBlendEquationEXT],
+    ) -> Result<(), String> {
         let table = self.eds3(
             self.backend_device().extensions.eds3.color_blend_equation,
             "colorBlendEquation",
@@ -212,8 +236,15 @@ impl CommandBuffer<'_> {
     }
 
     /// `vkCmdSetColorWriteMaskEXT` from attachment `first`.
-    pub fn set_color_write_mask(&self, first: u32, masks: &[vk::ColorComponentFlags]) -> Result<(), String> {
-        let table = self.eds3(self.backend_device().extensions.eds3.color_write_mask, "colorWriteMask")?;
+    pub fn set_color_write_mask(
+        &self,
+        first: u32,
+        masks: &[vk::ColorComponentFlags],
+    ) -> Result<(), String> {
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.color_write_mask,
+            "colorWriteMask",
+        )?;
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_color_write_mask(self.raw(), first, masks) };
         Ok(())
@@ -221,7 +252,10 @@ impl CommandBuffer<'_> {
 
     /// `vkCmdSetPolygonModeEXT`.
     pub fn set_polygon_mode(&self, mode: vk::PolygonMode) -> Result<(), String> {
-        let table = self.eds3(self.backend_device().extensions.eds3.polygon_mode, "polygonMode")?;
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.polygon_mode,
+            "polygonMode",
+        )?;
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_polygon_mode(self.raw(), mode) };
         Ok(())
@@ -229,7 +263,10 @@ impl CommandBuffer<'_> {
 
     /// `vkCmdSetLogicOpEnableEXT`.
     pub fn set_logic_op_enable(&self, on: bool) -> Result<(), String> {
-        let table = self.eds3(self.backend_device().extensions.eds3.logic_op_enable, "logicOpEnable")?;
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.logic_op_enable,
+            "logicOpEnable",
+        )?;
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_logic_op_enable(self.raw(), on) };
         Ok(())
@@ -268,7 +305,9 @@ impl CommandBuffer<'_> {
         }
         // SAFETY: as `set_cull_mode`; Vulkan reads `buffers.len()` of each
         // array, which the caller sizes alike.
-        unsafe { device.cmd_bind_vertex_buffers2(self.raw(), first, buffers, offsets, sizes, strides) };
+        unsafe {
+            device.cmd_bind_vertex_buffers2(self.raw(), first, buffers, offsets, sizes, strides)
+        };
         Ok(())
     }
 }

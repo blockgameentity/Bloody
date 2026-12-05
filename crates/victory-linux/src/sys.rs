@@ -88,7 +88,8 @@ pub fn mprotect(address: u64, len: u64, protect: u32) -> io::Result<()> {
     };
     // SAFETY: `address` and `len` name a mapped range the caller holds; the
     // kernel checks the rest.
-    let failed = unsafe { libc::mprotect(address as usize as *mut libc::c_void, len as usize, bits) };
+    let failed =
+        unsafe { libc::mprotect(address as usize as *mut libc::c_void, len as usize, bits) };
     if failed == 0 {
         Ok(())
     } else {
@@ -141,8 +142,8 @@ pub fn reserve_and_commit(table: &Table, len: u64, protect: u32) -> io::Result<u
 /// A `memfd` that views map, for `CreateFileMapping` and the console's
 /// physical pages.
 pub fn memfd(name: &str) -> io::Result<OwnedFd> {
-    let name = std::ffi::CString::new(name)
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name =
+        std::ffi::CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: a name of one NUL-terminated string, and flags with no
     // arguments behind them.
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
@@ -188,7 +189,11 @@ pub fn map_fd(fd: &OwnedFd, offset: u64, len: u64) -> io::Result<u64> {
 pub fn page_size() -> u64 {
     // SAFETY: `sysconf` takes a constant and has no preconditions.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 { size as u64 } else { crate::region::PAGE }
+    if size > 0 {
+        size as u64
+    } else {
+        crate::region::PAGE
+    }
 }
 
 /// Whether the console's 4 KiB page assumptions hold on this host.
@@ -229,11 +234,17 @@ mod tests {
     #[test]
     fn a_page_size_is_reported_and_4k_is_the_common_answer() {
         let page = page_size();
-        assert!(page.is_power_of_two(), "the host page size is a power of two");
+        assert!(
+            page.is_power_of_two(),
+            "the host page size is a power of two"
+        );
         assert!(page >= 4096);
         // Not an assertion about the machine, only that the predicate agrees
         // with the number it is derived from.
-        assert_eq!(page_size_is_console_compatible(), page == crate::region::PAGE);
+        assert_eq!(
+            page_size_is_console_compatible(),
+            page == crate::region::PAGE
+        );
     }
 
     #[test]
@@ -241,7 +252,10 @@ mod tests {
         let _serial = serial();
         let table = Table::process();
         let base = reserve_and_commit(table, GRANULARITY, PAGE_READWRITE).expect("a page");
-        assert_eq!(table.query(base).expect("committed").state, crate::region::MEM_COMMIT);
+        assert_eq!(
+            table.query(base).expect("committed").state,
+            crate::region::MEM_COMMIT
+        );
         // SAFETY: the range was just mapped by `reserve_and_commit`; the table
         // entry is dropped with the test.
         unsafe {

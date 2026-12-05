@@ -57,7 +57,11 @@ pub fn cull(d3d: u32) -> Result<vk::CullModeFlags, String> {
         1 => vk::CullModeFlags::NONE,
         2 => vk::CullModeFlags::FRONT,
         3 => vk::CullModeFlags::BACK,
-        other => return Err(format!("cull mode {other} is not one of 1-3 (none, front, back)")),
+        other => {
+            return Err(format!(
+                "cull mode {other} is not one of 1-3 (none, front, back)"
+            ));
+        }
     })
 }
 
@@ -102,10 +106,14 @@ pub fn depth_clamp(depth_clip_enable: bool) -> bool {
 pub fn polygon_mode(d3d: u32) -> Result<vk::PolygonMode, String> {
     match d3d {
         3 => Ok(vk::PolygonMode::FILL),
-        2 => Err("fill mode 2 (WIREFRAME) needs the device's fillModeNonSolid feature, which \
+        2 => Err(
+            "fill mode 2 (WIREFRAME) needs the device's fillModeNonSolid feature, which \
                   no pipeline here declares"
-            .to_owned()),
-        other => Err(format!("fill mode {other} is not one of 2-3 (wireframe, solid)")),
+                .to_owned(),
+        ),
+        other => Err(format!(
+            "fill mode {other} is not one of 2-3 (wireframe, solid)"
+        )),
     }
 }
 
@@ -133,11 +141,19 @@ pub struct DepthBias {
 
 impl DepthBias {
     /// No bias at all: D3D12's own defaults.
-    pub const NONE: Self = Self { constant: 0.0, clamp: 0.0, slope: 0.0 };
+    pub const NONE: Self = Self {
+        constant: 0.0,
+        clamp: 0.0,
+        slope: 0.0,
+    };
 
     /// A `D3D12_RASTERIZER_DESC`'s three numbers, as this host states them.
     pub fn from_d3d12(constant: f32, clamp: f32, slope: f32) -> Self {
-        Self { constant, clamp, slope }
+        Self {
+            constant,
+            clamp,
+            slope,
+        }
     }
 
     /// `depthBiasConstantFactor` for a depth target in `depth_format`.
@@ -210,7 +226,14 @@ mod tests {
     use ash::vk::Handle as _;
 
     fn viewport(min_depth: f32, max_depth: f32) -> vk::Viewport {
-        vk::Viewport { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, min_depth, max_depth }
+        vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            min_depth,
+            max_depth,
+        }
     }
 
     /// A constant bias is a float of the depth format's own unit, not a UNORM
@@ -227,7 +250,12 @@ mod tests {
     fn a_constant_bias_is_the_float_the_title_stated() {
         use vk::Format as F;
         let bias = DepthBias::from_d3d12(-3.0, 0.0, 1.25);
-        for format in [F::D32_SFLOAT, F::D24_UNORM_S8_UINT, F::D16_UNORM, F::D32_SFLOAT_S8_UINT] {
+        for format in [
+            F::D32_SFLOAT,
+            F::D24_UNORM_S8_UINT,
+            F::D16_UNORM,
+            F::D32_SFLOAT_S8_UINT,
+        ] {
             assert_eq!(
                 bias.constant_factor(format.as_raw() as i32),
                 -3.0,
@@ -278,12 +306,22 @@ mod tests {
         assert_eq!(clamped.clamp_factor(), Some(0.5));
         assert_eq!(clamped.within_clamp(2.0), 0.5);
         assert_eq!(clamped.within_clamp(-2.0), -0.5);
-        assert_eq!(clamped.within_clamp(0.25), 0.25, "inside the clamp is untouched");
+        assert_eq!(
+            clamped.within_clamp(0.25),
+            0.25,
+            "inside the clamp is untouched"
+        );
         assert_eq!(clamped.within_clamp(f32::NEG_INFINITY), -0.5);
         // A negative clamp is the same bound as its magnitude; a clamp that is
         // not a number is no clamp rather than a poisoned one.
-        assert_eq!(DepthBias::from_d3d12(1.0, -0.5, 0.0).clamp_factor(), Some(0.5));
-        assert_eq!(DepthBias::from_d3d12(1.0, f32::NAN, 0.0).clamp_factor(), None);
+        assert_eq!(
+            DepthBias::from_d3d12(1.0, -0.5, 0.0).clamp_factor(),
+            Some(0.5)
+        );
+        assert_eq!(
+            DepthBias::from_d3d12(1.0, f32::NAN, 0.0).clamp_factor(),
+            None
+        );
     }
 
     /// A reversed-Z viewport keeps near at 1.0 and far at 0.0, and is not
@@ -344,7 +382,10 @@ mod tests {
         assert_eq!(raster.depth_bias_slope_factor, 0.0);
         assert_eq!(raster.depth_bias_clamp, 0.0);
         let dynamic = crate::dynamic::PIPELINE_STATES;
-        assert!(!dynamic.contains(&vk::DynamicState::DEPTH_BIAS), "no recorder sets it yet");
+        assert!(
+            !dynamic.contains(&vk::DynamicState::DEPTH_BIAS),
+            "no recorder sets it yet"
+        );
         assert!(
             !dynamic.contains(&vk::DynamicState::DEPTH_BIAS_ENABLE),
             "nor does one enable it"

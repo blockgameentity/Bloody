@@ -19,7 +19,11 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 
 /// Inserts `value` at `key` unless the map has one: never replaces (an entry
 /// may be in use by the GPU). Returns `value` back when it was not kept.
-pub(super) fn keep_first<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, key: K, value: V) -> Option<V> {
+pub(super) fn keep_first<K: std::hash::Hash + Eq, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+) -> Option<V> {
     match map.entry(key) {
         Entry::Occupied(_) => {
             LOST.fetch_add(1, Relaxed);

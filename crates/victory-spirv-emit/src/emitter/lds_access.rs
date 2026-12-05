@@ -76,7 +76,15 @@ impl<'a> Emitter<'a> {
 
     /// Every LDS instruction but the cross-lane shuffles.
     pub(super) fn ds_memory(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Ds { dst, addr, data, offset0, offset1, .. } = &inst.fields else {
+        let Fields::Ds {
+            dst,
+            addr,
+            data,
+            offset0,
+            offset1,
+            ..
+        } = &inst.fields
+        else {
             return Err(unsupported(inst));
         };
         // Vulkan's `Workgroup` storage class belongs to compute (and mesh and
@@ -125,8 +133,10 @@ impl<'a> Emitter<'a> {
         // vdst = tmp`: `OpAtomicCompareExchange` with `data0` the comparator
         // and `data1` the new value, returning the old content either way.
         if matches!(name, "ds_cmpst_rtn_b32" | "ds_cmpst_b32") {
-            let (Some(Operand::Vector { reg: compare, .. }), Some(Operand::Vector { reg: new, .. })) =
-                (data.first().copied(), data.get(1).copied())
+            let (
+                Some(Operand::Vector { reg: compare, .. }),
+                Some(Operand::Vector { reg: new, .. }),
+            ) = (data.first().copied(), data.get(1).copied())
             else {
                 return Err(unsupported(inst));
             };

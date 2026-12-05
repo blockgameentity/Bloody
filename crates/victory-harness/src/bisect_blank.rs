@@ -49,7 +49,9 @@ pub fn run(options: &Options, budget: &budget::Budget) -> Result<()> {
     results.push(base_res);
 
     let verdict = match base_pic {
-        None => "NO CAPTURE: no screenshot was written (check frames presented or readback)".to_owned(),
+        None => {
+            "NO CAPTURE: no screenshot was written (check frames presented or readback)".to_owned()
+        }
         Some(ref p) if !p.blank() => format!(
             "NOT BLANK: baseline already has content ({} colours, {} non-bg pixels)",
             p.colours, p.stats.non_common_pixels
@@ -107,8 +109,7 @@ pub fn run(options: &Options, budget: &budget::Budget) -> Result<()> {
                         &[("VICTORY_VERTEX_TEST", "colour")],
                         4,
                     )?;
-                    let vert_res =
-                        summarize("vertex-colour", "VICTORY_VERTEX_TEST=colour", &vert);
+                    let vert_res = summarize("vertex-colour", "VICTORY_VERTEX_TEST=colour", &vert);
                     let vert_ok = vert_res.non_black;
                     results.push(vert_res);
 
@@ -149,7 +150,10 @@ pub fn run(options: &Options, budget: &budget::Budget) -> Result<()> {
     for line in &lines {
         println!("{line}");
     }
-    std::fs::write(options.out.join("bisect-blank.txt"), lines.join("\n") + "\n")?;
+    std::fs::write(
+        options.out.join("bisect-blank.txt"),
+        lines.join("\n") + "\n",
+    )?;
     Ok(())
 }
 

@@ -60,7 +60,8 @@ extern "win64" fn text_entry_async(
     scope: u32,
     max_length: u32,
 ) -> HRESULT {
-    let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
+    let [title, description, default] =
+        [title, description, default].map(|t| text(t).unwrap_or_default());
     let max_length = max_length_for(scope, max_length);
     tracing::info!(title, description, max_length, "text entry");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
@@ -136,7 +137,10 @@ fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String
 /// [`ask`] without a dialog: the question is refused.
 #[cfg(all(not(test), not(windows)))]
 fn ask(title: &str, _description: &str, _default: &str, _max: u32) -> Option<String> {
-    tracing::warn!(title, "no dialog on this host: the title's prompt is refused");
+    tracing::warn!(
+        title,
+        "no dialog on this host: the title's prompt is refused"
+    );
     None
 }
 
@@ -203,7 +207,13 @@ mod dialog {
         let ok = wm::BS_DEFPUSHBUTTON as u32 | tab;
         item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, "OK");
         let cancel = wm::BS_PUSHBUTTON as u32 | tab;
-        item(cancel, [183, 40, 50, 14], wm::IDCANCEL as u16, button, "Cancel");
+        item(
+            cancel,
+            [183, 40, 50, 14],
+            wm::IDCANCEL as u16,
+            button,
+            "Cancel",
+        );
         // The template must start on a DWORD.
         let template: Vec<u32> = t
             .chunks(2)
@@ -224,7 +234,12 @@ mod dialog {
         entry.typed
     }
 
-    extern "win64" fn procedure(dialog: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    extern "win64" fn procedure(
+        dialog: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
         // SAFETY: our dialog; its user data is the `Entry` from `ask`,
         // stored at WM_INITDIALOG.
         unsafe {
@@ -246,9 +261,12 @@ mod dialog {
                     let entry = &mut *(user_data as *mut Entry);
                     match (wparam & 0xffff) as i32 {
                         wm::IDOK => {
-                            let mut buffer = vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
-                            let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-                            entry.typed = Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
+                            let mut buffer =
+                                vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
+                            let n =
+                                wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+                            entry.typed =
+                                Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
                             wm::EndDialog(dialog, 1);
                         }
                         wm::IDCANCEL => {
@@ -303,4 +321,3 @@ static VTABLE: Methods<20> = Methods([
 #[cfg(test)]
 #[cfg(test)]
 mod tests;
-

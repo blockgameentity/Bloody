@@ -246,7 +246,11 @@ mod tests {
 
     extern "win64" fn bump(this: *mut c_void) -> HRESULT {
         // SAFETY: the caller passes a live counter.
-        unsafe { (*this.cast::<Counter>()).value.fetch_add(1, Ordering::Relaxed) };
+        unsafe {
+            (*this.cast::<Counter>())
+                .value
+                .fetch_add(1, Ordering::Relaxed)
+        };
         S_OK
     }
 

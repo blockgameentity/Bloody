@@ -21,14 +21,14 @@
 //! can never render wrongly in silence.
 
 mod bitops;
-mod buffer_atomic;
 mod body;
-mod code_table;
-mod compare;
-mod d16;
+mod buffer_atomic;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
+mod code_table;
+mod compare;
+mod d16;
 mod diag;
 mod double;
 mod dpp;
@@ -40,16 +40,16 @@ mod half;
 mod half_packed;
 mod immediate;
 mod interp;
+mod lanes;
 mod lds;
 mod lds_access;
 mod lds_rmw;
-mod lanes;
-mod masks;
 mod machine;
-mod names;
-mod operands;
+mod masks;
 mod memory;
 mod memory_guard;
+mod names;
+mod operands;
 mod ptr_check;
 mod register_address;
 mod registers;
@@ -71,22 +71,22 @@ mod sim;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_register;
+mod tests_alu;
 #[cfg(test)]
 pub(crate) mod tests_guard;
-pub(crate) mod tests_ptr;
-#[cfg(test)]
-mod tests_alu;
 #[cfg(test)]
 mod tests_half;
 #[cfg(test)]
 mod tests_heap;
 #[cfg(test)]
+mod tests_lane;
+#[cfg(test)]
 mod tests_lds;
+pub(crate) mod tests_ptr;
+#[cfg(test)]
+mod tests_register;
 #[cfg(test)]
 mod tests_valu;
-#[cfg(test)]
-mod tests_lane;
 
 use std::collections::HashMap;
 
@@ -530,7 +530,10 @@ impl<'a> Emitter<'a> {
         // dword, and the three vertices of a triangle were one point: a pass
         // that paints nothing, with every other number in the report right.
         if self.stage() == Stage::Vertex
-            && let Some(row) = self.interface.builtin(victory_spirv::enums::BuiltIn::VertexIndex).copied()
+            && let Some(row) = self
+                .interface
+                .builtin(victory_spirv::enums::BuiltIn::VertexIndex)
+                .copied()
         {
             let index = b.load(self.types.u32_, row.variable.id);
             let bits = b.bitcast(self.types.i32_, index);

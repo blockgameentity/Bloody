@@ -172,7 +172,6 @@ pub fn set_view_heap_limit(limit: u32) {
 /// A caller's override of [`view_heap_limit`], `0` for none.
 static VIEW_HEAP_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-
 /// Whether the host's shaders run on AMD RDNA hardware.
 ///
 /// It decides the float behaviour a translated shader may assume, which is
@@ -377,13 +376,11 @@ pub fn early_depth_counts() -> [u64; 3] {
     [0, 0, 0]
 }
 
-
 /// Whether mesh shaders are linked at all. `false`, as
 /// [`mesh_requires_link`].
 pub fn mesh_link_enabled() -> bool {
     false
 }
-
 
 /// Links a mesh program's stages against the pixel program it feeds.
 ///
@@ -445,7 +442,10 @@ mod tests {
         let source = include_str!("emit.rs");
         for name in SWITCHES.split(',').filter(|s| !s.is_empty()) {
             assert!(name.starts_with("VICTORY_"), "{name} is not a switch");
-            assert!(source.contains(name), "{name} is in SWITCHES but never read");
+            assert!(
+                source.contains(name),
+                "{name} is in SWITCHES but never read"
+            );
         }
     }
 
@@ -455,7 +455,10 @@ mod tests {
         assert!(!early_depth());
         assert!(!bvh_no_hit());
         assert!(!bvh_ray_query());
-        assert!(register_address(), "a register address is carried by default");
+        assert!(
+            register_address(),
+            "a register address is carried by default"
+        );
         assert!(!host_rdna());
         assert!(!rect_list_gs());
     }

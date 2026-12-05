@@ -80,12 +80,19 @@ fn open_hits_file() {
     };
     let mut path = log;
     path.push(".probes");
-    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
         return;
     };
     use std::os::fd::IntoRawFd as _;
     HITS_FD.store(file.into_raw_fd(), Ordering::Release);
-    eprintln!("VIctory: probe hits are written to {}", std::path::Path::new(&path).display());
+    eprintln!(
+        "VIctory: probe hits are written to {}",
+        std::path::Path::new(&path).display()
+    );
 }
 
 /// Installs any probes requested by `VICTORY_BREAK_RVA` into the main image at `base`.
@@ -100,15 +107,21 @@ pub fn install(base: usize, image_size: usize) {
     let mut installed = PROBE_COUNT.load(Ordering::Relaxed);
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if installed >= MAX_PROBES {
-            note(format_args!("VICTORY_BREAK_RVA limit ({MAX_PROBES}) reached, skipping {raw}"));
+            note(format_args!(
+                "VICTORY_BREAK_RVA limit ({MAX_PROBES}) reached, skipping {raw}"
+            ));
             break;
         }
         let Some((rva, max_hits, deref)) = parse_spec(raw) else {
-            note(format_args!("ignoring malformed VICTORY_BREAK_RVA entry `{raw}`"));
+            note(format_args!(
+                "ignoring malformed VICTORY_BREAK_RVA entry `{raw}`"
+            ));
             continue;
         };
         if (rva as usize) >= image_size {
-            note(format_args!("probe +{rva:#x} is outside image size {image_size:#x}"));
+            note(format_args!(
+                "probe +{rva:#x} is outside image size {image_size:#x}"
+            ));
             continue;
         }
         let addr = base + rva as usize;
@@ -140,7 +153,9 @@ pub fn install(base: usize, image_size: usize) {
         PROBE_COUNT.store(installed, Ordering::Release);
         // SAFETY: page was just made writable; arm the int3 trap.
         unsafe { (addr as *mut u8).write_volatile(0xCC) };
-        note(format_args!("probe armed at +{rva:#x} (va {addr:#x}, max {max_hits} hits)"));
+        note(format_args!(
+            "probe armed at +{rva:#x} (va {addr:#x}, max {max_hits} hits)"
+        ));
     }
 }
 
@@ -232,7 +247,10 @@ pub(super) struct Buf {
 
 impl Buf {
     pub(super) const fn new() -> Self {
-        Self { data: [0; 768], len: 0 }
+        Self {
+            data: [0; 768],
+            len: 0,
+        }
     }
 }
 
@@ -245,7 +263,7 @@ impl std::fmt::Write for Buf {
     }
 }
 
-pub(super) fn reg_value(g:&[libc::greg_t; 23], idx: u64) -> Option<u64> {
+pub(super) fn reg_value(g: &[libc::greg_t; 23], idx: u64) -> Option<u64> {
     let reg = match idx {
         0 => libc::REG_RAX,
         1 => libc::REG_RCX,
@@ -339,7 +357,10 @@ pub(super) fn emit(line: &Buf) {
         // The same line, after the wall-clock time (the log's own clock, so
         // the two read side by side) and the thread. `clock_gettime`,
         // `gettid` and `write` are async-signal-safe.
-        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: writes the timespec on our stack.
         unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
         let mut head = Buf::new();
@@ -353,7 +374,9 @@ pub(super) fn emit(line: &Buf) {
             now.tv_nsec / 1000,
             current_tid()
         );
-        let body = line.data[..line.len].strip_prefix(b"VIctory: ").unwrap_or(&line.data[..line.len]);
+        let body = line.data[..line.len]
+            .strip_prefix(b"VIctory: ")
+            .unwrap_or(&line.data[..line.len]);
         // SAFETY: async-signal-safe writes to a file this module opened.
         unsafe {
             libc::write(fd, head.data.as_ptr().cast(), head.len);
@@ -469,10 +492,19 @@ mod tests {
 
     #[test]
     fn parses_probe_specs() {
-        assert_eq!(parse_spec("0x2236e6e"), Some((0x2236e6e, DEFAULT_HITS, None)));
+        assert_eq!(
+            parse_spec("0x2236e6e"),
+            Some((0x2236e6e, DEFAULT_HITS, None))
+        );
         assert_eq!(parse_spec("+0x1234:10"), Some((0x1234, 10, None)));
-        assert_eq!(parse_spec("2236e6e:1:[r15+0x10]"), Some((0x2236e6e, 1, Some((15, 0x10)))));
-        assert_eq!(parse_spec("0x292d610:[rsi]"), Some((0x292d610, DEFAULT_HITS, Some((6, 0)))));
+        assert_eq!(
+            parse_spec("2236e6e:1:[r15+0x10]"),
+            Some((0x2236e6e, 1, Some((15, 0x10))))
+        );
+        assert_eq!(
+            parse_spec("0x292d610:[rsi]"),
+            Some((0x292d610, DEFAULT_HITS, Some((6, 0))))
+        );
         assert_eq!(parse_spec("nothex"), None);
     }
 }

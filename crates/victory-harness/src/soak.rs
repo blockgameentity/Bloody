@@ -187,81 +187,83 @@ fn pool(search: &Search, findings: &Path, began: Instant) -> Result<Found> {
             let seen_sigs = &seen_sigs;
             let stop = &stop;
             let starve = &starve;
-            scope.spawn(move || loop {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                // Check if work remains before admitting.
-                if next.load(Ordering::Relaxed) >= search.trials {
-                    return;
-                }
-                // Admit BEFORE claiming a seed so a refusal never races `next`
-                // (avoids duplicate/skipped seeds under contention).
-                let place = match crate::budget::admit_reserved(&search.budget) {
-                    Ok(place) => {
-                        starve.store(0, Ordering::Relaxed);
-                        place
+            scope.spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    Err(why) => {
-                        if starve.fetch_add(1, Ordering::Relaxed) + 1 > STARVE_LIMIT {
-                            tracing::warn!(%why, "the search stopped: the host stayed full");
-                            stop.store(true, Ordering::Relaxed);
-                            return;
+                    // Check if work remains before admitting.
+                    if next.load(Ordering::Relaxed) >= search.trials {
+                        return;
+                    }
+                    // Admit BEFORE claiming a seed so a refusal never races `next`
+                    // (avoids duplicate/skipped seeds under contention).
+                    let place = match crate::budget::admit_reserved(&search.budget) {
+                        Ok(place) => {
+                            starve.store(0, Ordering::Relaxed);
+                            place
                         }
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
+                        Err(why) => {
+                            if starve.fetch_add(1, Ordering::Relaxed) + 1 > STARVE_LIMIT {
+                                tracing::warn!(%why, "the search stopped: the host stayed full");
+                                stop.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                    };
+                    let offset = next.fetch_add(1, Ordering::Relaxed);
+                    if offset >= search.trials {
+                        drop(place);
+                        return;
                     }
-                };
-                let offset = next.fetch_add(1, Ordering::Relaxed);
-                if offset >= search.trials {
-                    drop(place);
-                    return;
-                }
-                let seed = search.first_seed.wrapping_add(offset);
-                let session = mutate(&search.base, seed);
-                let verdict = match trial(search, &session) {
-                    Ok(verdict) => verdict,
-                    Err(why) => {
-                        tracing::warn!(seed, %why, "a trial could not start");
+                    let seed = search.first_seed.wrapping_add(offset);
+                    let session = mutate(&search.base, seed);
+                    let verdict = match trial(search, &session) {
+                        Ok(verdict) => verdict,
+                        Err(why) => {
+                            tracing::warn!(seed, %why, "a trial could not start");
+                            drop(place);
+                            continue;
+                        }
+                    };
+                    let should_shrink = {
+                        let mut f = found.lock();
+                        f.tried += 1;
+                        if !verdict.interesting() {
+                            false
+                        } else {
+                            f.interesting += 1;
+                            if search.dedup && !seen_sigs.lock().insert(verdict.signature()) {
+                                f.deduped += 1;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    };
+                    if !should_shrink {
                         drop(place);
                         continue;
                     }
-                };
-                let should_shrink = {
-                    let mut f = found.lock();
-                    f.tried += 1;
-                    if !verdict.interesting() {
-                        false
-                    } else {
-                        f.interesting += 1;
-                        if search.dedup && !seen_sigs.lock().insert(verdict.signature()) {
-                            f.deduped += 1;
-                            false
-                        } else {
-                            true
-                        }
+                    let smallest = shrink(search, &session, &verdict);
+                    let path = findings.join(format!("seed-{seed}.txt"));
+                    if let Err(why) = smallest.save(&path) {
+                        tracing::warn!(seed, %why, "a finding could not be written");
+                        drop(place);
+                        continue;
                     }
-                };
-                if !should_shrink {
+                    tracing::info!(
+                        seed,
+                        verdict = verdict.line(),
+                        path = %path.display(),
+                        events = smallest.events.len(),
+                        "kept a finding"
+                    );
+                    found.lock().kept.push((seed, path, verdict));
                     drop(place);
-                    continue;
                 }
-                let smallest = shrink(search, &session, &verdict);
-                let path = findings.join(format!("seed-{seed}.txt"));
-                if let Err(why) = smallest.save(&path) {
-                    tracing::warn!(seed, %why, "a finding could not be written");
-                    drop(place);
-                    continue;
-                }
-                tracing::info!(
-                    seed,
-                    verdict = verdict.line(),
-                    path = %path.display(),
-                    events = smallest.events.len(),
-                    "kept a finding"
-                );
-                found.lock().kept.push((seed, path, verdict));
-                drop(place);
             });
         }
     });
@@ -289,8 +291,18 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     cmd.args(&search.command[1..])
         .env("VICTORY_SCENARIO", &path)
         .envs(crate::headless_setting().map(|v| ("VICTORY_HEADLESS", v)))
-        .envs(search.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))
-        .envs(search.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
+        .envs(
+            search
+                .screenshot
+                .as_ref()
+                .map(|v| ("VICTORY_SCREENSHOT", v)),
+        )
+        .envs(
+            search
+                .skip_movie
+                .as_ref()
+                .map(|v| ("VICTORY_SKIP_MOVIE", v)),
+        )
         .envs(search.speed.as_ref().map(|v| ("VICTORY_SPEED", v)))
         .env(
             "VICTORY_TRACE_FILE",

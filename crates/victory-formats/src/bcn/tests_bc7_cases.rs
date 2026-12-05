@@ -327,4 +327,3 @@ pub(super) fn cases() -> Vec<Case> {
         mode7(),
     ]
 }
-

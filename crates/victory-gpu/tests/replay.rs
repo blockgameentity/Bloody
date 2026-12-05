@@ -1417,13 +1417,14 @@ impl Scene {
             let second = l;
             let l = self.open(2);
             l.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            let clear_heap: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(
-                &D3D12_DESCRIPTOR_HEAP_DESC {
+            let clear_heap: ID3D12DescriptorHeap = self
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     NumDescriptors: 1,
                     ..Default::default()
-                },
-            ).unwrap();
+                })
+                .unwrap();
             let clear_cpu = clear_heap.GetCPUDescriptorHandleForHeapStart();
             let clear_slot = 3999;
             let clear_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -1442,7 +1443,10 @@ impl Scene {
             };
             for at in [clear_cpu, self.cpu(clear_slot)] {
                 self.device.CreateUnorderedAccessView(
-                    &self.sum, None::<&ID3D12Resource>, Some(&clear_view), at,
+                    &self.sum,
+                    None::<&ID3D12Resource>,
+                    Some(&clear_view),
+                    at,
                 );
             }
             l.ClearUnorderedAccessViewFloat(clear_gpu, clear_cpu, &self.sum, &[1.0; 4], &[]);
@@ -1773,7 +1777,8 @@ fn a_frame_is_recorded_and_replayed() {
     play::listing(&folder, (0, u32::MAX), &mut |line| {
         syncs += usize::from(line.contains("GlobalSync"));
         clears += usize::from(line.contains("ClearUavFloat"));
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(clears, 1, "one floating-point UAV clear captured");
     if enhanced_barriers(&device) {
         assert_eq!(syncs, 1, "one global synchronization call captured");

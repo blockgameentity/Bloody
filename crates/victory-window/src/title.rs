@@ -11,14 +11,17 @@
 //! loop's handler, which lives until [`host`] returns, and `host` returns only
 //! after the body has finished or the window was closed.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Release},
+};
 
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
-use winit::keyboard::PhysicalKey;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::Handles;
@@ -83,7 +86,11 @@ impl Shared {
         if !self.focused() {
             return Vec::new();
         }
-        self.keys.lock().iter().filter_map(|code| scan_and_vk(*code)).collect()
+        self.keys
+            .lock()
+            .iter()
+            .filter_map(|code| scan_and_vk(*code))
+            .collect()
     }
 
     /// A key went down or up. A key that has no entry in [`crate::keys`] is
@@ -106,7 +113,8 @@ impl Shared {
     }
 
     fn set_size(&self, width: u32, height: u32) {
-        self.size.store(u64::from(width) << 32 | u64::from(height), Release);
+        self.size
+            .store(u64::from(width) << 32 | u64::from(height), Release);
         self.generation.fetch_add(1, Release);
     }
 }
@@ -128,7 +136,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { title: "VIctory".to_owned(), size: (1280.0, 720.0) }
+        Options {
+            title: "VIctory".to_owned(),
+            size: (1280.0, 720.0),
+        }
     }
 }
 
@@ -178,7 +189,11 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 let shared = shared();
                 shared.set_size(handles.size.0, handles.size.1);
                 *shared.handles.lock() = Some(Wrapped(handles));
-                tracing::info!(width = handles.size.0, height = handles.size.1, "the title's window is open");
+                tracing::info!(
+                    width = handles.size.0,
+                    height = handles.size.1,
+                    "the title's window is open"
+                );
             }
             Err(why) => {
                 self.failed = Some(format!("the window has no platform handles: {why}"));
@@ -203,7 +218,11 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 return;
             }
             self.resizes.remove(0);
-            tracing::info!(width, height, "asking the window for a new size (VICTORY_WINDOW_RESIZE)");
+            tracing::info!(
+                width,
+                height,
+                "asking the window for a new size (VICTORY_WINDOW_RESIZE)"
+            );
             // Some platforms (Wayland) answer with the size they applied and
             // send no `Resized` for it; others answer `None` and send one.
             if let Some(applied) = window.request_inner_size(PhysicalSize::new(width, height)) {
@@ -222,7 +241,11 @@ impl<R> ApplicationHandler<Done> for App<R> {
             }
             WindowEvent::Resized(size) => {
                 shared.set_size(size.width, size.height);
-                tracing::debug!(width = size.width, height = size.height, "the title's window was resized");
+                tracing::debug!(
+                    width = size.width,
+                    height = size.height,
+                    "the title's window was resized"
+                );
             }
             WindowEvent::Focused(focused) => {
                 shared.focused.store(focused, Release);
@@ -323,7 +346,10 @@ pub fn parse_resizes(text: &str) -> Vec<(std::time::Duration, (u32, u32))> {
             let (at, size) = entry.trim().split_once(':')?;
             let (w, h) = size.split_once('x')?;
             let at: f64 = at.trim().parse().ok()?;
-            Some((std::time::Duration::try_from_secs_f64(at).ok()?, (w.trim().parse().ok()?, h.trim().parse().ok()?)))
+            Some((
+                std::time::Duration::try_from_secs_f64(at).ok()?,
+                (w.trim().parse().ok()?, h.trim().parse().ok()?),
+            ))
         })
         .collect();
     out.sort_by_key(|(at, _)| *at);
@@ -331,7 +357,9 @@ pub fn parse_resizes(text: &str) -> Vec<(std::time::Duration, (u32, u32))> {
 }
 
 fn resize_script() -> Vec<(std::time::Duration, (u32, u32))> {
-    std::env::var("VICTORY_WINDOW_RESIZE").map(|t| parse_resizes(&t)).unwrap_or_default()
+    std::env::var("VICTORY_WINDOW_RESIZE")
+        .map(|t| parse_resizes(&t))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

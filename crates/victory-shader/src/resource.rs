@@ -343,7 +343,10 @@ type Known = Vec<(Bool, bool)>;
 /// dwords as plain registers rather than as a host binding, so the tracker has
 /// nothing to resolve for them.
 fn bvh_node_test(name: &str) -> bool {
-    matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
+    matches!(
+        name,
+        "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+    )
 }
 
 const MAX_ROUNDS: usize = 64;
@@ -2108,7 +2111,10 @@ pub(crate) mod tests {
     #[test]
     fn the_same_register_address_is_refused_with_the_switch_off() {
         let err = with_register_address(false, || {
-            let code: Vec<u8> = REGISTER_ADDRESS_LOAD.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code: Vec<u8> = REGISTER_ADDRESS_LOAD
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
             let p = crate::ir::build(&code, false, 256).unwrap();
             track(&p, &[], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
         });
@@ -2126,13 +2132,17 @@ pub(crate) mod tests {
     fn a_base_from_a_root_parameter_is_unchanged() {
         let words = [
             0xBE82_0309u32, // s_mov_b32 s2, s9
-            0xBE83_0380, // s_mov_b32 s3, 0
+            0xBE83_0380,    // s_mov_b32 s3, 0
             0xF408_0001,
             0xFA00_0000, // s_load_dwordx4 s[0:3], s[2:3], null
             S_ENDPGM,
         ];
-        let with = with_register_address(true, || track_words(&words, &[param(Table, 9, 1)], HwStage::Ps));
-        let without = with_register_address(false, || track_words(&words, &[param(Table, 9, 1)], HwStage::Ps));
+        let with = with_register_address(true, || {
+            track_words(&words, &[param(Table, 9, 1)], HwStage::Ps)
+        });
+        let without = with_register_address(false, || {
+            track_words(&words, &[param(Table, 9, 1)], HwStage::Ps)
+        });
         assert_eq!(with.scalar, without.scalar);
         assert_eq!(with.scalar, [((0, 2), at(0, 0))]);
     }
@@ -2202,9 +2212,11 @@ pub(crate) mod tests {
 
     #[test]
     fn an_address_joined_by_control_flow_is_a_register_address() {
-        let r = with_address_phi(true, || with_register_address(true, || {
-            track_words(PHI_ADDRESS_LOAD, &[param(Table, 9, 1)], HwStage::Cs)
-        }));
+        let r = with_address_phi(true, || {
+            with_register_address(true, || {
+                track_words(PHI_ADDRESS_LOAD, &[param(Table, 9, 1)], HwStage::Cs)
+            })
+        });
         let address = r.scalar[0].1;
         assert_eq!(address.param, REGISTER, "{:?}", r.scalar);
         let register = address.register.expect("the address's registers");
@@ -2222,7 +2234,10 @@ pub(crate) mod tests {
     fn the_joined_address_is_refused_with_the_switch_off() {
         assert!(crate::emit::address_phi(), "on by default");
         let err = with_address_phi(false, || {
-            let code: Vec<u8> = PHI_ADDRESS_LOAD.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code: Vec<u8> = PHI_ADDRESS_LOAD
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
             let p = crate::ir::build(&code, false, 256).unwrap();
             track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
         });

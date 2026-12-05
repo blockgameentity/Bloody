@@ -104,11 +104,13 @@ impl Stats {
     pub fn frame(&mut self, began: Instant, blocked: Duration) {
         let now = Instant::now();
         if let Some(last) = self.last {
-            self.durations_ms.push(now.duration_since(last).as_secs_f32() * 1000.0);
+            self.durations_ms
+                .push(now.duration_since(last).as_secs_f32() * 1000.0);
         }
         self.last = Some(now);
         self.blocked_ms.push(blocked.as_secs_f32() * 1000.0);
-        self.work_ms.push(now.duration_since(began).as_secs_f32() * 1000.0);
+        self.work_ms
+            .push(now.duration_since(began).as_secs_f32() * 1000.0);
         self.frames += 1;
     }
 
@@ -125,7 +127,10 @@ impl Stats {
         let Some(path) = std::env::var_os("VICTORY_WINDOW_STATS") else {
             return;
         };
-        if self.published.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+        if self
+            .published
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
             return;
         }
         self.published = Some(Instant::now());
@@ -162,10 +167,29 @@ impl Stats {
              \"blocked_max_ms\":{:.3},\"call_p50_ms\":{:.3},\"call_p99_ms\":{:.3},\
              \"call_max_ms\":{:.3},\"recreations\":{},\"out_of_date\":{},\"suboptimal\":{},\
              \"dropped\":{},\"mode_switches\":{},\"mode_recreations\":{},\"resize_wait_max_ms\":{:.3},\"width\":{},\"height\":{}}}\n",
-            self.mode, self.frames, ran, fps, d.p50, d.p99, d.max, d.mean, b.p50, b.p99, b.max,
-            w.p50, w.p99, w.max, self.recreations, self.out_of_date, self.suboptimal, self.dropped, self.mode_switches,
+            self.mode,
+            self.frames,
+            ran,
+            fps,
+            d.p50,
+            d.p99,
+            d.max,
+            d.mean,
+            b.p50,
+            b.p99,
+            b.max,
+            w.p50,
+            w.p99,
+            w.max,
+            self.recreations,
+            self.out_of_date,
+            self.suboptimal,
+            self.dropped,
+            self.mode_switches,
             self.mode_recreations,
-            self.worst_resize_wait_ms(), size.0, size.1,
+            self.worst_resize_wait_ms(),
+            size.0,
+            size.1,
         )
     }
 }

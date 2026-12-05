@@ -260,7 +260,13 @@ impl Emitter<'_> {
     }
 
     /// Whether `lane` is one the control's masks let a DPP write.
-    pub(crate) fn dpp_writes(&mut self, b: &mut Builder, row_mask: u8, bank_mask: u8, lane: Id) -> Id {
+    pub(crate) fn dpp_writes(
+        &mut self,
+        b: &mut Builder,
+        row_mask: u8,
+        bank_mask: u8,
+        lane: Id,
+    ) -> Id {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         let lane = b.bitcast(u32_, lane);

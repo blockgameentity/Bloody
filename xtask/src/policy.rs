@@ -16,8 +16,8 @@ const MAX_ENCODED_RUN: usize = 512;
 
 // `luau`: the Renai plugins; `nix`: the dev shell; `cpp`: the SEH probe fixture.
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
-    "luau", "nix", "cpp",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py", "luau", "nix", "cpp",
 ];
 /// Screenshots of the title's frames: the README's status picture and its kin.
 /// Allowed by the owner's decision (2026-12-02, docs/asset-policy.md), as
@@ -167,7 +167,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             problems.push("named .png but is not a PNG".to_owned());
         }
         if content.len() > MAX_FILE_SIZE {
-            problems.push(format!("{} bytes exceeds the {MAX_FILE_SIZE}-byte limit", content.len()));
+            problems.push(format!(
+                "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+                content.len()
+            ));
         }
         return problems;
     }
@@ -259,9 +262,18 @@ mod tests {
     fn accepts_status_screenshots_only_where_they_belong() {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
         assert!(check("docs/status/first-run-settings.png", png).is_empty());
-        assert!(!check("docs/status/fake.png", b"MZ\0\0").is_empty(), "a PE named .png");
-        assert!(!check("crates/x/frame.png", png).is_empty(), "outside docs/status");
-        assert!(!check("docs/status/frame.jpg", b"\xff\xd8\xff").is_empty(), "PNG only");
+        assert!(
+            !check("docs/status/fake.png", b"MZ\0\0").is_empty(),
+            "a PE named .png"
+        );
+        assert!(
+            !check("crates/x/frame.png", png).is_empty(),
+            "outside docs/status"
+        );
+        assert!(
+            !check("docs/status/frame.jpg", b"\xff\xd8\xff").is_empty(),
+            "PNG only"
+        );
     }
 
     #[test]

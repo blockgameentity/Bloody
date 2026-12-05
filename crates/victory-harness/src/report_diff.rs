@@ -104,8 +104,7 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         },
         Moved {
             what: "picture blank",
-            before: boolean(&text, "\"blank\":")
-                .map_or_else(|| "?".to_owned(), |b| b.to_string()),
+            before: boolean(&text, "\"blank\":").map_or_else(|| "?".to_owned(), |b| b.to_string()),
             after: report
                 .picture
                 .as_ref()
@@ -114,7 +113,9 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         Moved {
             what: "first stuck submission",
             before: field(&text, "stuck_submission").unwrap_or_else(|| "none".to_owned()),
-            after: report.stuck_submission().unwrap_or_else(|| "none".to_owned()),
+            after: report
+                .stuck_submission()
+                .unwrap_or_else(|| "none".to_owned()),
         },
         Moved {
             what: "kernel Xid",
@@ -132,8 +133,7 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         },
         Moved {
             what: "picture colours",
-            before: number(&text, "\"colours\":")
-                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            before: number(&text, "\"colours\":").map_or_else(|| "?".to_owned(), |n| n.to_string()),
             after: report
                 .picture
                 .as_ref()
@@ -164,12 +164,18 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
                 similar::ChangeTag::Equal => continue,
             };
             if shown < 20 {
-                out.push(format!("diff frame    {sign} {}", change.value().trim_end()));
+                out.push(format!(
+                    "diff frame    {sign} {}",
+                    change.value().trim_end()
+                ));
             }
             shown += 1;
         }
         if shown > 20 {
-            out.push(format!("diff frame    ... ({} more changed lines)", shown - 20));
+            out.push(format!(
+                "diff frame    ... ({} more changed lines)",
+                shown - 20
+            ));
         }
     }
     out
@@ -190,9 +196,10 @@ pub fn first_pass_differing(before: &str, report: &Report) -> String {
     let now = rows.map_or(&[][..], |r| r);
     let then = crate::report_range_probe::rows_in_report(before);
     let line = |row: &crate::report_range_probe::Row| {
-        let counts = row.stats.as_ref().map_or(NONE.to_owned(), |s| {
-            format!("nan {} inf {}", s.nan, s.inf)
-        });
+        let counts = row
+            .stats
+            .as_ref()
+            .map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf));
         format!(
             "pass {} {} {}x{} {}, {counts}",
             row.index,
@@ -215,13 +222,23 @@ pub fn first_pass_differing(before: &str, report: &Report) -> String {
         (false, false) => {
             for (index, (a, b)) in then.iter().zip(now).enumerate() {
                 let (ta, tb) = (
-                    a.stats.as_ref().map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
-                    b.stats.as_ref().map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
+                    a.stats
+                        .as_ref()
+                        .map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
+                    b.stats
+                        .as_ref()
+                        .map_or(NONE.to_owned(), |s| format!("nan {} inf {}", s.nan, s.inf)),
                 );
-                if a.name != b.name || a.dxgi != b.dxgi || (a.width, a.height) != (b.width, b.height) || ta != tb {
+                if a.name != b.name
+                    || a.dxgi != b.dxgi
+                    || (a.width, a.height) != (b.width, b.height)
+                    || ta != tb
+                {
                     return format!(
                         "diff pass      first differing: pass {} — {} -> {}",
-                        index, line(a), line(b)
+                        index,
+                        line(a),
+                        line(b)
                     );
                 }
             }
@@ -255,7 +272,10 @@ fn field(text: &str, key: &str) -> Option<String> {
 /// The integer value of `marker<N>` in a report.
 fn number(text: &str, marker: &str) -> Option<u64> {
     let at = text.find(marker)? + marker.len();
-    let digits: String = text[at..].chars().take_while(char::is_ascii_digit).collect();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     digits.parse().ok()
 }
 
@@ -309,7 +329,10 @@ mod tests {
         let line = first_pass_differing(text, &report);
         assert!(line.contains("first differing: pass 1"), "{line}");
         assert!(line.contains("CS_Bloom_Down"), "{line}");
-        assert!(line.contains("nan 0 inf 0") && line.contains("nan 4211"), "{line}");
+        assert!(
+            line.contains("nan 0 inf 0") && line.contains("nan 4211"),
+            "{line}"
+        );
 
         // The same two passes on both sides match; a shorter before-side is
         // named as the pass only the later run has.
@@ -325,9 +348,15 @@ mod tests {
             r#"{"range_probe":{"passes":[{"index":0,"name":"PS_Bloom","width":8,"height":8,"format":26,"nan":0,"inf":0}]}}"#,
             &report,
         );
-        assert!(shorter.contains("first differing: pass 1 only now"), "{shorter}");
+        assert!(
+            shorter.contains("first differing: pass 1 only now"),
+            "{shorter}"
+        );
         let empty_now = first_pass_differing(text, &Report::empty_for_tests());
-        assert!(empty_now.contains("none now (2 passes before)"), "{empty_now}");
+        assert!(
+            empty_now.contains("none now (2 passes before)"),
+            "{empty_now}"
+        );
         let none = first_pass_differing(
             r#"{"verdict":"ran","range_probe":null}"#,
             &Report::empty_for_tests(),
@@ -347,9 +376,15 @@ mod tests {
         let joined = lines.join("\n");
         // No `device_lost` in the fixture: `?` on the before side, a number on
         // the after one, and the run's own counts still print.
-        assert!(joined.contains("device lost") && joined.contains("? -> 0"), "{joined}");
+        assert!(
+            joined.contains("device lost") && joined.contains("? -> 0"),
+            "{joined}"
+        );
         assert!(joined.contains("frames presented"), "{joined}");
-        assert!(joined.contains("neither report has a pass table"), "{joined}");
+        assert!(
+            joined.contains("neither report has a pass table"),
+            "{joined}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -379,7 +414,10 @@ mod tests {
         assert!(joined.contains("pipelines built        2 -> 0"), "{joined}");
         assert!(joined.contains("shader refusals        6 -> 0"), "{joined}");
         assert!(joined.contains("picture colours        1 -> 9"), "{joined}");
-        assert!(joined.contains("numbers moved") || joined.contains("numbers"), "{joined}");
+        assert!(
+            joined.contains("numbers moved") || joined.contains("numbers"),
+            "{joined}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

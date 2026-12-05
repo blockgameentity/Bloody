@@ -228,10 +228,7 @@ impl Pool {
     /// `GetData` with `D3D12_QUERY_DATA_FLAG_NONE` does the same.
     pub fn get(&self, index: u32) -> Result<Option<u64>, String> {
         if index >= self.count {
-            return Err(format!(
-                "no query {index}: the pool holds {}",
-                self.count
-            ));
+            return Err(format!("no query {index}: the pool holds {}", self.count));
         }
         let mut words = [0u64; 1];
         // SAFETY: `words` is one 64-bit slot and the binding derives the
@@ -311,7 +308,11 @@ pub fn timestamped(device: &Device) -> bool {
 /// assume.
 pub fn period_ns(device: &Device) -> f64 {
     // SAFETY: the adapter belongs to this device's instance.
-    let properties = unsafe { device.instance().get_physical_device_properties(device.physical()) };
+    let properties = unsafe {
+        device
+            .instance()
+            .get_physical_device_properties(device.physical())
+    };
     f64::from(properties.limits.timestamp_period)
 }
 

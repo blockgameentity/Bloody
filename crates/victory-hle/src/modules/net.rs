@@ -19,9 +19,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use parking_lot::Mutex;
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use parking_lot::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
 

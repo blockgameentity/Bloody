@@ -81,9 +81,15 @@ pub fn present_for(for_seconds: f64, clear: [f32; 4]) -> Result<Frames, String> 
 /// The loop is a plain one on purpose: no event loop, because there are no
 /// events. What it measures is the cost of a frame, which is the number
 /// `frame-time` names.
-pub fn present_headless(for_seconds: f64, clear: [f32; 4], size: (u32, u32)) -> Result<Frames, String> {
+pub fn present_headless(
+    for_seconds: f64,
+    clear: [f32; 4],
+    size: (u32, u32),
+) -> Result<Frames, String> {
     if let Some(refused) = victory_vulkan::surface::headless_surface_refusal() {
-        return Err(format!("cannot measure a frame without a display: {refused}"));
+        return Err(format!(
+            "cannot measure a frame without a display: {refused}"
+        ));
     }
     let device = victory_vulkan::create(
         c"victory frames",
@@ -94,7 +100,8 @@ pub fn present_headless(for_seconds: f64, clear: [f32; 4], size: (u32, u32)) -> 
     )?
     .ok_or_else(|| "no Vulkan device on this host".to_owned())?;
     let surface = Surface::headless(&device, size.0, size.1)?;
-    let mut presenter = Presenter::open_window(std::sync::Arc::new(device), surface, size.0, size.1)?;
+    let mut presenter =
+        Presenter::open_window(std::sync::Arc::new(device), surface, size.0, size.1)?;
     let began = Instant::now();
     let mut frames = Frames {
         presented: 0,

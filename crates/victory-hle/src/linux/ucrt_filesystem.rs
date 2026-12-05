@@ -124,7 +124,11 @@ pub unsafe extern "win64" fn _wgetcwd(buffer: *mut u16, count: i32) -> *mut u16 
         fail(ENOENT);
         return std::ptr::null_mut();
     };
-    let units: Vec<u16> = directory.to_string_lossy().encode_utf16().chain([0]).collect();
+    let units: Vec<u16> = directory
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
     if buffer.is_null() || count <= 0 {
         // The CRT's "how much do you need" form is not part of this symbol;
         // a caller with no buffer gets the answer it would have written.

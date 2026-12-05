@@ -128,7 +128,13 @@ impl<'a> Emitter<'a> {
             self.instruction(b, inst);
             return;
         }
-        let guard = self.st.guards.get(i).and_then(|g| g.get(at)).copied().flatten();
+        let guard = self
+            .st
+            .guards
+            .get(i)
+            .and_then(|g| g.get(at))
+            .copied()
+            .flatten();
         let Some(guard) = guard else {
             self.close_guard(b);
             self.instruction(b, inst);

@@ -55,10 +55,7 @@ pub fn compress_call_cycles(lines: &[String]) -> Vec<String> {
             if period == 1 {
                 out.push(format!("{}  (x{reps})", lines[i]));
             } else {
-                out.push(format!(
-                    "[{}]  (x{reps})",
-                    lines[i..i + period].join(" ; ")
-                ));
+                out.push(format!("[{}]  (x{reps})", lines[i..i + period].join(" ; ")));
             }
             i += period * reps;
         } else {
@@ -173,7 +170,10 @@ pub fn symbolize_host_faults(command: &[OsString], report: &Report) -> Vec<Strin
     let syms = crate::stall_fmt::symbolize_offsets(Path::new(bin), &offsets);
     offsets
         .into_iter()
-        .filter_map(|off| syms.get(&off).map(|sym| format!("host fault    +{off}  {sym}")))
+        .filter_map(|off| {
+            syms.get(&off)
+                .map(|sym| format!("host fault    +{off}  {sym}"))
+        })
         .collect()
 }
 
@@ -186,11 +186,19 @@ pub fn blocked_waits(report: &Report) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in &report.tail {
         let line = strip_ansi(raw);
-        let Some(at) = line.find(" has waited ") else { continue };
+        let Some(at) = line.find(" has waited ") else {
+            continue;
+        };
         // The word before the phrase, not the first word of the line: a
         // `tracing` line starts with a timestamp and the module path.
-        let thread = line[..at].split_whitespace().next_back().unwrap_or("?").to_owned();
-        let Some((_, rest)) = line[at..].split_once("on handle ") else { continue };
+        let thread = line[..at]
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("?")
+            .to_owned();
+        let Some((_, rest)) = line[at..].split_once("on handle ") else {
+            continue;
+        };
         let handle = rest.split_whitespace().next().unwrap_or("?");
         let text = format!("blocked wait  {thread} on handle {handle}");
         if !out.contains(&text) {
@@ -485,9 +493,15 @@ mod tests {
 
     #[test]
     fn filters_loader_startup_noise() {
-        assert!(is_startup_noise("  title dll      msvcp140.dll at 0x180000000"));
-        assert!(is_startup_noise("  bound          game.exe: 378 hle, 0 host"));
-        assert!(!is_startup_noise("  INFO victory_hle::modules::gameinput: GameInputCreate"));
+        assert!(is_startup_noise(
+            "  title dll      msvcp140.dll at 0x180000000"
+        ));
+        assert!(is_startup_noise(
+            "  bound          game.exe: 378 hle, 0 host"
+        ));
+        assert!(!is_startup_noise(
+            "  INFO victory_hle::modules::gameinput: GameInputCreate"
+        ));
     }
 
     #[test]
@@ -516,7 +530,10 @@ pub(crate) fn imports_on_line(line: &str) -> Option<u64> {
     let at = line.find("imports bound ")?;
     let mut total = 0;
     for token in line[at + 14..].split_whitespace() {
-        if let Some(n) = token.strip_prefix("hle=").or_else(|| token.strip_prefix("host=")) {
+        if let Some(n) = token
+            .strip_prefix("hle=")
+            .or_else(|| token.strip_prefix("host="))
+        {
             total += n.parse::<u64>().unwrap_or(0);
         }
     }
@@ -547,10 +564,10 @@ pub(crate) fn imports_in_log(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod import_tests {
+    use super::*;
+    use crate::report::Progress;
     use std::collections::VecDeque;
     use std::time::Duration;
-    use crate::report::Progress;
-    use super::*;
 
     #[test]
     fn counts_the_loaders_lines() {
@@ -558,7 +575,10 @@ mod import_tests {
         assert_eq!(imports_on_line(line), Some(43));
         let mut tail = VecDeque::new();
         tail.push_back(line.to_owned());
-        assert_eq!(Progress::from_output(&tail, None, None, Duration::ZERO, false).imports_bound, 43);
+        assert_eq!(
+            Progress::from_output(&tail, None, None, Duration::ZERO, false).imports_bound,
+            43
+        );
     }
 
     /// A stalled run's blocked-wait line becomes a `hint`, thread and handle
@@ -577,7 +597,9 @@ mod import_tests {
         );
         let hints = extra_diagnosis(&report, &[], &[]);
         assert!(
-            hints.iter().any(|h| h.contains("guest-15 on handle 0x14ac")),
+            hints
+                .iter()
+                .any(|h| h.contains("guest-15 on handle 0x14ac")),
             "{hints:?}"
         );
     }
@@ -588,10 +610,15 @@ mod import_tests {
         let mut quiet = Report::empty_for_tests();
         quiet.tail.push_back("frame presented frame=12".to_owned());
         assert!(blocked_waits(&quiet).is_empty());
-        assert!(!extra_diagnosis(&quiet, &[], &[]).iter().any(|h| h.contains("blocked wait")));
+        assert!(
+            !extra_diagnosis(&quiet, &[], &[])
+                .iter()
+                .any(|h| h.contains("blocked wait"))
+        );
         let mut many = Report::empty_for_tests();
         for n in 0..10 {
-            many.tail.push_back(format!("guest-{n} has waited 1 ms on handle 0x{n:x}"));
+            many.tail
+                .push_back(format!("guest-{n} has waited 1 ms on handle 0x{n:x}"));
         }
         assert_eq!(blocked_waits(&many).len(), 3);
     }

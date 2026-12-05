@@ -48,7 +48,10 @@ fn a_variant_clears_to_empty() {
     // SAFETY: 24 bytes of PROPVARIANT, empty.
     let mut variant = [0u8; 24];
     // SAFETY: as above.
-    assert_eq!(unsafe { PropVariantClear(variant.as_mut_ptr().cast()) }, S_OK);
+    assert_eq!(
+        unsafe { PropVariantClear(variant.as_mut_ptr().cast()) },
+        S_OK
+    );
     assert!(variant.iter().all(|byte| *byte == 0));
 }
 

@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::{HleModule, hle_export};
 
-#[path = "portable_queue.rs"]
-mod queue;
-#[path = "portable_reads.rs"]
-mod portable_reads;
 #[path = "portable_exec.rs"]
 mod exec;
+#[path = "portable_reads.rs"]
+mod portable_reads;
+#[path = "portable_queue.rs"]
+mod queue;
 
 use queue::{DStorageFile, Instance, QueueState, StatusArray};
 
@@ -233,7 +233,9 @@ fn c_name(name: *const c_char) -> String {
     if name.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `DStorageGetFactory`: returns the singleton factory.

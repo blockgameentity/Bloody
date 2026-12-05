@@ -31,14 +31,20 @@ pub fn init(default_level: &str) {
     let open = |path: &std::ffi::OsString| {
         let mut tries = 0;
         loop {
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 Ok(file) => return Some(file),
                 Err(_) if tries < 20 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
-                    eprintln!("VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only");
+                    eprintln!(
+                        "VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only"
+                    );
                     return None;
                 }
             }

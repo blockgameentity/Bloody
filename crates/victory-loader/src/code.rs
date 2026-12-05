@@ -15,14 +15,24 @@ pub(crate) enum Mismatch {
 ///
 /// # Safety
 /// The image is mapped at `base` for `size` bytes.
-pub(crate) unsafe fn matches(base: usize, size: usize, at: usize, len: usize, hash: &str) -> Result<(), Mismatch> {
+pub(crate) unsafe fn matches(
+    base: usize,
+    size: usize,
+    at: usize,
+    len: usize,
+    hash: &str,
+) -> Result<(), Mismatch> {
     if at.checked_add(len).is_none_or(|end| end > size) {
         return Err(Mismatch::Outside);
     }
     // SAFETY: inside the mapped image (checked above).
     let there = unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
     let found = victory_core::hash::hash(there).to_hex();
-    if found.as_str() == hash { Ok(()) } else { Err(Mismatch::Differs(found.to_string())) }
+    if found.as_str() == hash {
+        Ok(())
+    } else {
+        Err(Mismatch::Differs(found.to_string()))
+    }
 }
 
 /// Writes `code` at the address `at`, which is executable code of the title,
@@ -57,11 +67,20 @@ pub(crate) unsafe fn write(at: usize, code: &[u8]) -> Result<(), &'static str> {
         let span = (at + len).next_multiple_of(page_size) - page;
         // SAFETY: the caller's bytes, made writable for this and put back.
         unsafe {
-            if libc::mprotect(page as *mut libc::c_void, span, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
+            if libc::mprotect(
+                page as *mut libc::c_void,
+                span,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            ) != 0
+            {
                 return Err("mprotect would not make it writable");
             }
             std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-            libc::mprotect(page as *mut libc::c_void, span, libc::PROT_READ | libc::PROT_EXEC);
+            libc::mprotect(
+                page as *mut libc::c_void,
+                span,
+                libc::PROT_READ | libc::PROT_EXEC,
+            );
         }
     }
     Ok(())

@@ -78,7 +78,10 @@ fn is_rtti(decorated: &str) -> bool {
         Some(rest) => rest.chars(),
         None => return false,
     };
-    matches!(chars.next(), Some('V' | 'U' | 'T' | 'W' | 'X' | 'P' | 'Q' | 'R' | 'S'))
+    matches!(
+        chars.next(),
+        Some('V' | 'U' | 'T' | 'W' | 'X' | 'P' | 'Q' | 'R' | 'S')
+    )
 }
 
 fn rtti_type(decorated: &str) -> Option<String> {

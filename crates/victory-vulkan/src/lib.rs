@@ -17,19 +17,21 @@
 //! with no Vulkan at all.
 
 pub mod allocator;
+pub mod bisect;
+pub mod blocks;
 pub mod budget;
 pub mod buffer;
 pub mod cache;
-pub mod bisect;
-pub mod blocks;
 pub mod command;
 pub mod copy_memory;
 pub mod copy_region;
-pub mod descriptor;
+pub mod depth_stencil;
 pub mod desc_heap;
+pub mod descriptor;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
+pub mod dynamic;
 pub mod footprint;
 pub mod format;
 pub mod frame;
@@ -40,37 +42,33 @@ pub mod image_alloc;
 pub mod instance;
 pub mod loader;
 pub mod mirror;
-pub mod depth_stencil;
-pub mod dynamic;
 pub mod pipeline;
 pub mod pipeline_library;
-pub mod present;
 pub mod png;
+pub mod present;
 pub mod presenter;
-pub mod readback;
 pub mod query;
 pub mod raster;
+pub mod readback;
 pub mod resource;
 pub mod robust;
 pub mod sanitize;
 pub mod signature;
+pub mod staging;
 pub mod stats;
 pub mod stream;
-pub mod staging;
 pub mod suballoc;
 pub mod submit2;
 pub mod surface;
-pub mod upload;
-pub mod sync;
 pub mod swapchain;
+pub mod sync;
 pub mod target_layout;
 pub mod texture;
+pub mod translate;
+pub mod upload;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;
-pub mod translate;
 
-#[cfg(all(test, target_os = "linux"))]
-mod gates;
 #[cfg(test)]
 mod blocks_tests;
 #[cfg(test)]
@@ -78,9 +76,11 @@ mod command_tests;
 #[cfg(test)]
 mod copy_memory_tests;
 #[cfg(test)]
-mod dynamic_tests;
-#[cfg(test)]
 mod descriptor_tests;
+#[cfg(test)]
+mod dynamic_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod gates;
 #[cfg(test)]
 mod heap_tests;
 #[cfg(test)]
@@ -130,10 +130,10 @@ pub fn image_mode(value: Option<&str>) -> MemoryMode {
     }
 }
 
+/// A present mode, for callers that do not depend on `ash`.
+pub use ash::vk::PresentModeKHR as PresentMode;
+pub use device::{Caps, CapsMask, Device, MaskError, create};
 pub use instance::{
     Info, SURFACE_EXTENSION, available, instance_extensions, loader_version, probe,
 };
-pub use device::{Caps, CapsMask, Device, MaskError, create};
 pub use presenter::Presenter;
-/// A present mode, for callers that do not depend on `ash`.
-pub use ash::vk::PresentModeKHR as PresentMode;

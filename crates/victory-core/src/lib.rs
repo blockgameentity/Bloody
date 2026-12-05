@@ -18,15 +18,15 @@ pub mod config;
 pub mod frame_clock;
 pub mod hash;
 pub mod logging;
+pub mod policy;
 pub mod profile;
+pub mod publish;
 /// A recorded session of inputs, and the mutations that reach a scenario
 /// nobody wrote: the format a soak harness records and a title's input layer
 /// replays.
 pub mod scenario;
-pub mod policy;
-pub mod publish;
 pub mod tune;
 
-pub use config::Config;
 pub use arena::limit_arenas;
+pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

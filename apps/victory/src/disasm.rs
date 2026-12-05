@@ -73,7 +73,8 @@ fn run_one(
     let rva = parse_hex_u32(rva_text)?;
     let len = parse_len_u32(len_text)?;
 
-    let section = section_of(info, rva).with_context(|| format!("rva {rva:#x} is in no section"))?;
+    let section =
+        section_of(info, rva).with_context(|| format!("rva {rva:#x} is in no section"))?;
     let func = function_of(data, info, rva);
 
     // When a `.pdata` function covers `rva`, start decoding from the function's
@@ -154,7 +155,10 @@ fn annotate(
 ) -> String {
     if instr.is_ip_rel_memory_operand() {
         let target_va = instr.ip_rel_memory_address();
-        if let Some(target_rva) = target_va.checked_sub(info.image_base).and_then(|v| u32::try_from(v).ok()) {
+        if let Some(target_rva) = target_va
+            .checked_sub(info.image_base)
+            .and_then(|v| u32::try_from(v).ok())
+        {
             if let Some(sym) = iat.get(&target_rva) {
                 return format!("IAT {sym}");
             }
@@ -173,7 +177,9 @@ fn annotate(
     }
     let branch_va = instr.near_branch_target();
     if branch_va != 0
-        && let Some(target_rva) = branch_va.checked_sub(info.image_base).and_then(|v| u32::try_from(v).ok())
+        && let Some(target_rva) = branch_va
+            .checked_sub(info.image_base)
+            .and_then(|v| u32::try_from(v).ok())
     {
         if let Some(exp) = exports.get(&target_rva) {
             return format!("-> {target_rva:#x} (export {exp})");
@@ -200,10 +206,7 @@ fn build_export_map(info: &ImageInfo) -> HashMap<u32, String> {
     let mut map = HashMap::new();
     for e in &info.exports {
         if let Some(rva) = e.rva {
-            let name = e
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("#{}", e.ordinal));
+            let name = e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal));
             map.insert(rva, name);
         }
     }
@@ -229,10 +232,7 @@ fn slice_rva<'a>(data: &'a [u8], info: &ImageInfo, rva: u32, len: usize) -> Opti
 fn string_preview(data: &[u8], info: &ImageInfo, rva: u32) -> Option<String> {
     let bytes = slice_rva(data, info, rva, 96)?;
     // Try ASCII / UTF-8 first.
-    let ascii_len = bytes
-        .iter()
-        .take_while(|&&b| b >= 0x20 && b < 0x7f)
-        .count();
+    let ascii_len = bytes.iter().take_while(|&&b| b >= 0x20 && b < 0x7f).count();
     if ascii_len >= 4 {
         let s = std::str::from_utf8(&bytes[..ascii_len.min(64)]).ok()?;
         return Some(format!("\"{s}\""));
@@ -264,7 +264,10 @@ fn parse_hex_u32(text: &str) -> Result<u32> {
 
 fn parse_len_u32(text: &str) -> Result<u32> {
     let trimmed = text.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         return u32::from_str_radix(hex, 16).with_context(|| format!("not a hex length: {text}"));
     }
     trimmed

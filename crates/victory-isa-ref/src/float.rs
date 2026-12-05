@@ -64,7 +64,11 @@ fn is_denormal(x: f32) -> bool {
 
 /// A denormal replaced by a zero of the same sign.
 fn flushed(x: f32) -> f32 {
-    if is_denormal(x) { 0.0f32.copysign(x) } else { x }
+    if is_denormal(x) {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
 }
 
 /// `v_mul_legacy_f32`: `a * b` with denormal inputs and a denormal result

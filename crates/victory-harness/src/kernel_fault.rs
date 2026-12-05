@@ -60,9 +60,19 @@ mod tests {
     #[test]
     fn the_probes_own_fault_decodes_to_the_page_it_stored_into() {
         let (reported, index, page) = mmu_fault_page(PROBE).expect("the line names an address");
-        assert_eq!(reported, 0x1813fe_000dead0, "the digits as the driver printed them");
-        assert_eq!(index, 0xdead_0000 >> 12, "the low dword is the store's page index");
-        assert_eq!(page, 0xdead_0000, "back to the byte address the shader stored into");
+        assert_eq!(
+            reported, 0x1813fe_000dead0,
+            "the digits as the driver printed them"
+        );
+        assert_eq!(
+            index,
+            0xdead_0000 >> 12,
+            "the low dword is the store's page index"
+        );
+        assert_eq!(
+            page, 0xdead_0000,
+            "back to the byte address the shader stored into"
+        );
     }
 
     /// The title's fault, quoted in AGENTS.md and README.
@@ -84,7 +94,10 @@ mod tests {
         assert_eq!(with_page(""), "");
         assert_eq!(with_page("faulted @ 0xzz"), "faulted @ 0xzz");
         // Page zero names no bytes: nothing to add, and nothing invented.
-        assert_eq!(with_page("faulted @ 0x1813f8_00000000"), "faulted @ 0x1813f8_00000000");
+        assert_eq!(
+            with_page("faulted @ 0x1813f8_00000000"),
+            "faulted @ 0x1813f8_00000000"
+        );
     }
 
     #[test]

@@ -10,8 +10,8 @@
 use victory_shader::gfx10::{Operand, Valu};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
-use victory_spirv::ops::Capability;
 use victory_spirv::module::Id;
+use victory_spirv::ops::Capability;
 
 use super::operands::register_of;
 use super::trans::Glsl;
@@ -20,7 +20,8 @@ use crate::Error;
 
 /// Whether `name` is a double-precision instruction this module does.
 pub(crate) fn is_double(name: &str) -> bool {
-    name.starts_with("v_") && (name.ends_with("_f64") || name.contains("_f64_") || name.ends_with("_f64_f32"))
+    name.starts_with("v_")
+        && (name.ends_with("_f64") || name.contains("_f64_") || name.ends_with("_f64_f32"))
 }
 
 /// An inline float constant as a double (operand codes 240-248).
@@ -49,7 +50,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// The double source `at` names, through its negate and absolute value.
-    fn double_of(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Result<Id, Error> {
+    fn double_of(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        at: usize,
+    ) -> Result<Id, Error> {
         let f64_ = self.f64_type(b);
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
@@ -118,7 +125,13 @@ impl<'a> Emitter<'a> {
     /// One double-precision instruction: the dword the destination's low
     /// register receives (or a single / integer result, for the conversions
     /// out of a double).
-    pub(crate) fn double(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, dst: Reg) -> Result<Id, Error> {
+    pub(crate) fn double(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+    ) -> Result<Id, Error> {
         let name = inst.name();
         let f64_ = self.f64_type(b);
         let (f32_, bool_) = (self.types.f32_, self.types.bool_);

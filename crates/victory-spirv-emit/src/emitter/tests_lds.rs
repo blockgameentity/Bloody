@@ -39,7 +39,10 @@ fn addresses_are_bytes_and_dwords_land_where_the_address_says() {
         ds(READ_B32, 5, 0, 0, 0, 4),
         ds(READ_B32, 6, 0, 0, 0, 0),
     ]);
-    assert_eq!((r.v(4), r.v(5), r.v(6)), (0x1122_3344, 0x1122_3344, 0xAABB_CCDD));
+    assert_eq!(
+        (r.v(4), r.v(5), r.v(6)),
+        (0x1122_3344, 0x1122_3344, 0xAABB_CCDD)
+    );
 }
 
 #[test]
@@ -62,7 +65,7 @@ fn bytes_and_halves_read_and_write_their_part_of_the_dword() {
         ds(0x3C, 7, 0, 0, 0, 2),
         mov(8, 0x0080_FF80),
         ds(WRITE_B32, 0, 0, 8, 0, 0),
-        ds(0x39, 9, 0, 0, 0, 0), // ds_read_i8 of 0x80
+        ds(0x39, 9, 0, 0, 0, 0),  // ds_read_i8 of 0x80
         ds(0x3B, 10, 0, 0, 0, 2), // ds_read_i16 of 0x0080
         ds(0x3B, 11, 0, 0, 0, 0), // ds_read_i16 of 0xFF80
     ]);

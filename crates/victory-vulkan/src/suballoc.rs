@@ -131,7 +131,10 @@ impl Suballoc {
                 at += 1;
             }
         }
-        let span = Span { offset: start, size };
+        let span = Span {
+            offset: start,
+            size,
+        };
         let at = self
             .live
             .binary_search_by_key(&start, |s| s.offset)
@@ -148,10 +151,7 @@ impl Suballoc {
     /// two spans either side of it become one.
     pub fn free(&mut self, offset: u64, size: u64) -> bool {
         let size = size.max(1);
-        let Ok(index) = self
-            .live
-            .binary_search_by_key(&offset, |s| s.offset)
-        else {
+        let Ok(index) = self.live.binary_search_by_key(&offset, |s| s.offset) else {
             return false;
         };
         if self.live[index].size != size {

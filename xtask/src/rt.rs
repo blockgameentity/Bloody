@@ -174,12 +174,22 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
     if stages() {
         let list: Vec<String> = programs
             .iter()
-            .map(|p| format!("{:?}{}", p.stage, if p.code.is_empty() { "-empty" } else { "" }))
+            .map(|p| {
+                format!(
+                    "{:?}{}",
+                    p.stage,
+                    if p.code.is_empty() { "-empty" } else { "" }
+                )
+            })
             .collect();
         // A container with no native program at all prints `none`, so the
         // count of `stages` lines is every container surveyed and the two
         // populations can be compared instead of assumed.
-        let list = if list.is_empty() { "none".to_owned() } else { list.join(" ") };
+        let list = if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.join(" ")
+        };
         println!("  stages {hash}: {list}");
     }
     let refusal = match translate_or_cached(&hash, container) {
@@ -229,8 +239,33 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .rev()
-                        .map(|b| format!("\n      {:#06x} {}", b.offset, b.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")))
-                        .chain(std::iter::once(format!("\n      program[0] {}", owner.as_ref().map(|(p, _)| p.code.chunks(4).take(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")).unwrap_or_default())))
+                        .map(|b| {
+                            format!(
+                                "\n      {:#06x} {}",
+                                b.offset,
+                                b.words
+                                    .iter()
+                                    .map(|w| format!("{w:08x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            )
+                        })
+                        .chain(std::iter::once(format!(
+                            "\n      program[0] {}",
+                            owner
+                                .as_ref()
+                                .map(|(p, _)| p
+                                    .code
+                                    .chunks(4)
+                                    .take(4)
+                                    .map(|c| format!(
+                                        "{:08x}",
+                                        u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join(" "))
+                                .unwrap_or_default()
+                        )))
                         .collect();
                     text.push_str(&before.concat());
                     // How far the code this container holds runs, so a far
@@ -258,10 +293,7 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
 /// twice.
 /// The stages of a container's programs, e.g. `Ps` or `Es Vs`.
 fn stage_list(programs: &[NativeProgram]) -> String {
-    let list: Vec<String> = programs
-        .iter()
-        .map(|p| format!("{:?}", p.stage))
-        .collect();
+    let list: Vec<String> = programs.iter().map(|p| format!("{:?}", p.stage)).collect();
     list.join(" ")
 }
 
@@ -358,7 +390,11 @@ impl Row {
     }
 
     fn status(&self) -> &'static str {
-        if self.refusal.is_some() { "refused" } else { "translated" }
+        if self.refusal.is_some() {
+            "refused"
+        } else {
+            "translated"
+        }
     }
 
     fn reason(&self) -> String {
@@ -366,7 +402,9 @@ impl Row {
             None => String::new(),
             Some(r) => match r.offset {
                 Some(offset) => match &self.at_refusal {
-                    Some(text) => format!("@{offset:#x} {} [{}]\n      {text}", r.reason, self.stages),
+                    Some(text) => {
+                        format!("@{offset:#x} {} [{}]\n      {text}", r.reason, self.stages)
+                    }
                     None => format!("@{offset:#x} {} [{}]", r.reason, self.stages),
                 },
                 None => format!("{} [{}]", r.reason, self.stages),
@@ -429,7 +467,9 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
                 let mut local: Vec<(usize, Option<String>, Survey)> = Vec::new();
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(source) = found.get(index) else { break };
+                    let Some(source) = found.get(index) else {
+                        break;
+                    };
                     let name = source_name(source);
                     let survey = match source.bytes() {
                         Some(bytes) => {
@@ -512,8 +552,16 @@ pub fn run(roots: &[PathBuf], jobs: usize, strict: bool, report: Option<PathBuf>
         rows.len()
     );
     if !rows.is_empty() {
-        let width = rows.iter().map(|row| row.label().len()).max().unwrap_or(4).max(4);
-        println!("  {:<width$}  {:<16}  {:<10}  FIRST REFUSAL", "NAME", "HASH", "STATUS");
+        let width = rows
+            .iter()
+            .map(|row| row.label().len())
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        println!(
+            "  {:<width$}  {:<16}  {:<10}  FIRST REFUSAL",
+            "NAME", "HASH", "STATUS"
+        );
         for row in &rows {
             println!(
                 "  {:<width$}  {:<16}  {:<10}  {}",

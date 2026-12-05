@@ -37,7 +37,10 @@ pub(crate) fn parse_bar1(text: &str) -> Option<(u64, u64)> {
         if line.starts_with("BAR1 Memory Usage") {
             inside = true;
         } else if let (true, Some((key, value))) = (inside, line.split_once(':')) {
-            let mib = value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+            let mib = value
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
             match key.trim() {
                 "Total" => total = mib,
                 "Used" => used = mib,
@@ -52,7 +55,10 @@ pub(crate) fn parse_bar1(text: &str) -> Option<(u64, u64)> {
 }
 
 pub(super) fn bar1() -> Option<(u64, u64)> {
-    let out = Command::new("nvidia-smi").args(["-q", "-d", "MEMORY"]).output().ok()?;
+    let out = Command::new("nvidia-smi")
+        .args(["-q", "-d", "MEMORY"])
+        .output()
+        .ok()?;
     parse_bar1(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -69,9 +75,30 @@ struct Profile {
 
 const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const PROFILES: [Profile; 4] = [
-    Profile { name: "16x16 RGBA8", format: RGBA8, width: 16, height: 16, mips: 5, mip0_bytes: 16 * 16 * 4 },
-    Profile { name: "64x64 RGBA8", format: RGBA8, width: 64, height: 64, mips: 7, mip0_bytes: 64 * 64 * 4 },
-    Profile { name: "256x256 RGBA8", format: RGBA8, width: 256, height: 256, mips: 9, mip0_bytes: 256 * 256 * 4 },
+    Profile {
+        name: "16x16 RGBA8",
+        format: RGBA8,
+        width: 16,
+        height: 16,
+        mips: 5,
+        mip0_bytes: 16 * 16 * 4,
+    },
+    Profile {
+        name: "64x64 RGBA8",
+        format: RGBA8,
+        width: 64,
+        height: 64,
+        mips: 7,
+        mip0_bytes: 64 * 64 * 4,
+    },
+    Profile {
+        name: "256x256 RGBA8",
+        format: RGBA8,
+        width: 256,
+        height: 256,
+        mips: 9,
+        mip0_bytes: 256 * 256 * 4,
+    },
     Profile {
         name: "1024x1024 BC7",
         format: vk::Format::BC7_UNORM_BLOCK,
@@ -99,10 +126,14 @@ pub(super) struct Guard {
 
 impl Guard {
     pub(super) fn read(&self) -> Result<i64, Abort> {
-        let Some((used, _)) = bar1() else { return Err(Abort("nvidia-smi gave no BAR1 line".into())) };
+        let Some((used, _)) = bar1() else {
+            return Err(Abort("nvidia-smi gave no BAR1 line".into()));
+        };
         let delta = used as i64 - self.start as i64;
         if delta > CAP_MIB as i64 || used > self.total / 4 {
-            return Err(Abort(format!("BAR1 used {used} MiB (+{delta}) passed the cap; stopped")));
+            return Err(Abort(format!(
+                "BAR1 used {used} MiB (+{delta}) passed the cap; stopped"
+            )));
         }
         Ok(delta)
     }
@@ -119,7 +150,16 @@ fn info(p: &Profile, host: bool) -> vk::ImageCreateInfo<'static> {
     if host {
         usage |= vk::ImageUsageFlags::HOST_TRANSFER;
     }
-    Description { format: p.format, width: p.width, height: p.height, mips: p.mips, layers: 1, usage, ..Description::sampled_2d(p.format, p.width, p.height) }.create_info()
+    Description {
+        format: p.format,
+        width: p.width,
+        height: p.height,
+        mips: p.mips,
+        layers: 1,
+        usage,
+        ..Description::sampled_2d(p.format, p.width, p.height)
+    }
+    .create_info()
 }
 
 /// What `Image::new` picks today: the first device-local type the image allows
@@ -127,7 +167,9 @@ fn info(p: &Profile, host: bool) -> vk::ImageCreateInfo<'static> {
 fn production_type(g: &Gate, bits: u32) -> Option<u32> {
     (0..g.mem.memory_type_count).find(|i| {
         bits & (1 << i) != 0
-            && g.mem.memory_types[*i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && g.mem.memory_types[*i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
     })
 }
 
@@ -135,7 +177,10 @@ fn bits_of(g: &Gate, info: &vk::ImageCreateInfo<'static>) -> Result<u32, Abort> 
     // SAFETY: a valid create info; the image is destroyed straight away.
     unsafe {
         let image = g.device.create_image(info, None)?;
-        let bits = g.device.get_image_memory_requirements(image).memory_type_bits;
+        let bits = g
+            .device
+            .get_image_memory_requirements(image)
+            .memory_type_bits;
         g.device.destroy_image(image, None);
         Ok(bits)
     }
@@ -163,9 +208,12 @@ impl Drop for Made<'_> {
 }
 
 fn allocate(g: &Gate, size: u64, ty: u32) -> Result<vk::DeviceMemory, Abort> {
-    let a = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+    let a = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(ty);
     // SAFETY: a plain allocation.
-    unsafe { g.device.allocate_memory(&a, None) }.map_err(|e| Abort(format!("vkAllocateMemory {size}: {e}")))
+    unsafe { g.device.allocate_memory(&a, None) }
+        .map_err(|e| Abort(format!("vkAllocateMemory {size}: {e}")))
 }
 
 /// The host layout transition and the mip 0 copy of one `HOST_TRANSFER` image.
@@ -176,14 +224,25 @@ fn host_fill(g: &Gate, image: vk::Image, p: &Profile, bytes: &[u8]) -> Result<()
         .old_layout(vk::ImageLayout::UNDEFINED)
         .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .subresource_range(
-            vk::ImageSubresourceRange::default().aspect_mask(color).level_count(p.mips).layer_count(1),
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(color)
+                .level_count(p.mips)
+                .layer_count(1),
         )];
     // SAFETY: hostImageCopy is enabled and the image has HOST_TRANSFER.
     unsafe { g.device.transition_image_layout(&t) }?;
     let region = [vk::MemoryToImageCopy::default()
         .host_pointer(bytes.as_ptr().cast())
-        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(color).layer_count(1))
-        .image_extent(vk::Extent3D { width: p.width, height: p.height, depth: 1 })];
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(color)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width: p.width,
+            height: p.height,
+            depth: 1,
+        })];
     let copy = vk::CopyMemoryToImageInfo::default()
         .dst_image(image)
         .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -198,7 +257,11 @@ fn host_fill(g: &Gate, image: vk::Image, p: &Profile, bytes: &[u8]) -> Result<()
 fn probe_objects(g: &Gate, guard: &Guard) -> Result<(), Abort> {
     for i in 0..g.mem.memory_type_count {
         let t = g.mem.memory_types[i as usize];
-        say("P4", "TYPE", &format!("{i}: {:?} heap {}", t.property_flags, t.heap_index));
+        say(
+            "P4",
+            "TYPE",
+            &format!("{i}: {:?} heap {}", t.property_flags, t.heap_index),
+        );
     }
     let p = PROFILES[3];
     for host in [true, false] {
@@ -207,7 +270,9 @@ fn probe_objects(g: &Gate, guard: &Guard) -> Result<(), Abort> {
         let types: Vec<u32> = (0..g.mem.memory_type_count)
             .filter(|i| {
                 bits & (1 << i) != 0
-                    && g.mem.memory_types[*i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && g.mem.memory_types[*i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
             .collect();
         for ty in types {
@@ -223,15 +288,24 @@ fn probe_objects(g: &Gate, guard: &Guard) -> Result<(), Abort> {
             }
             // SAFETY: a valid create info; destroyed below (`Made`).
             let image = unsafe { g.device.create_image(&info, None) }?;
-            let made = Made { g, images: vec![image], memories: vec![allocate(g, 8 << 20, ty)?] };
+            let made = Made {
+                g,
+                images: vec![image],
+                memories: vec![allocate(g, 8 << 20, ty)?],
+            };
             let before = guard.read()?;
             // SAFETY: offset 0 of fresh memory, big enough.
             unsafe { g.device.bind_image_memory(image, made.memories[0], 0) }?;
             let bound = guard.read()? - before;
-            line.push_str(&format!(" bind one image into an 8 MiB object: +{bound} MiB;"));
+            line.push_str(&format!(
+                " bind one image into an 8 MiB object: +{bound} MiB;"
+            ));
             if host {
                 host_fill(g, image, &p, &vec![1u8; p.mip0_bytes])?;
-                line.push_str(&format!(" host copy: +{} MiB;", guard.read()? - before - bound));
+                line.push_str(&format!(
+                    " host copy: +{} MiB;",
+                    guard.read()? - before - bound
+                ));
             }
             drop(made);
             guard.settled()?;
@@ -256,24 +330,41 @@ struct Row {
 
 /// Makes `n` images of `p`, each in its own memory object or all in 256 MiB
 /// blocks, host copies into them when `host`, and reads BAR1 after each stage.
-fn run(g: &Gate, p: &Profile, n: usize, host: bool, blocked: bool, guard: &Guard) -> Result<Row, Abort> {
+fn run(
+    g: &Gate,
+    p: &Profile,
+    n: usize,
+    host: bool,
+    blocked: bool,
+    guard: &Guard,
+) -> Result<Row, Abort> {
     let info = info(p, host);
     let base = guard.read()?;
-    let mut made = Made { g, images: Vec::new(), memories: Vec::new() };
+    let mut made = Made {
+        g,
+        images: Vec::new(),
+        memories: Vec::new(),
+    };
     let started = Instant::now();
     for _ in 0..n {
         // SAFETY: a valid create info on a live device.
-        made.images.push(unsafe { g.device.create_image(&info, None) }?);
+        made.images
+            .push(unsafe { g.device.create_image(&info, None) }?);
     }
     // SAFETY: images made above.
-    let reqs: Vec<vk::MemoryRequirements> =
-        made.images.iter().map(|i| unsafe { g.device.get_image_memory_requirements(*i) }).collect();
+    let reqs: Vec<vk::MemoryRequirements> = made
+        .images
+        .iter()
+        .map(|i| unsafe { g.device.get_image_memory_requirements(*i) })
+        .collect();
     let image_bytes = reqs.iter().map(|r| r.size).sum();
-    let ty = production_type(g, reqs[0].memory_type_bits).ok_or_else(|| Abort("no device-local type".into()))?;
+    let ty = production_type(g, reqs[0].memory_type_bits)
+        .ok_or_else(|| Abort("no device-local type".into()))?;
     let mut block: Option<(vk::DeviceMemory, u64)> = None;
     for (i, r) in reqs.iter().enumerate() {
         let (memory, offset) = if blocked {
-            let fits = block.is_some_and(|(_, at)| at.next_multiple_of(r.alignment) + r.size <= BLOCK);
+            let fits =
+                block.is_some_and(|(_, at)| at.next_multiple_of(r.alignment) + r.size <= BLOCK);
             if !fits {
                 let m = allocate(g, BLOCK, ty)?;
                 made.memories.push(m);
@@ -357,12 +448,17 @@ fn parses_the_bar1_block_of_nvidia_smi() {
 
 #[test]
 fn p4_bar1_per_image_or_per_block() {
-    let Some(g) = Gate::open("P4", &[]) else { return };
+    let Some(g) = Gate::open("P4", &[]) else {
+        return;
+    };
     let mut v14 = vk::PhysicalDeviceVulkan14Features::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = std::ptr::from_mut(&mut v14).cast();
     // SAFETY: locals outlive the call.
-    unsafe { g.instance.get_physical_device_features2(g.physical, &mut query) };
+    unsafe {
+        g.instance
+            .get_physical_device_features2(g.physical, &mut query)
+    };
     if v14.host_image_copy != vk::TRUE {
         say("P4", "SKIP", "hostImageCopy is not offered");
         return;
@@ -372,10 +468,18 @@ fn p4_bar1_per_image_or_per_block() {
         return;
     };
     if start + 1024 + CAP_MIB / 2 > total / 4 {
-        say("P4", "SKIP", &format!("BAR1 already at {start} of {total} MiB: no room for the probe under 25%"));
+        say(
+            "P4",
+            "SKIP",
+            &format!("BAR1 already at {start} of {total} MiB: no room for the probe under 25%"),
+        );
         return;
     }
-    say("P4", "INFO", &format!("BAR1 start {start} MiB of {total} MiB; cap +{CAP_MIB} MiB and 25%"));
+    say(
+        "P4",
+        "INFO",
+        &format!("BAR1 start {start} MiB of {total} MiB; cap +{CAP_MIB} MiB and 25%"),
+    );
     let guard = Guard { start, total };
     if let Err(Abort(why)) = probe_objects(&g, &guard) {
         say("P4", "ABORT", &format!("probe: {why}"));
@@ -392,7 +496,11 @@ fn p4_bar1_per_image_or_per_block() {
                     match run(&g, &p, n, host, blocked, &guard) {
                         Ok(row) => report(&p, &row),
                         Err(Abort(why)) => {
-                            say("P4", "ABORT", &format!("{} n={n} host={host} blocked={blocked}: {why}", p.name));
+                            say(
+                                "P4",
+                                "ABORT",
+                                &format!("{} n={n} host={host} blocked={blocked}: {why}", p.name),
+                            );
                             return;
                         }
                     }

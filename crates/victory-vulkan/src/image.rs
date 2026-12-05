@@ -331,13 +331,10 @@ fn dedicated(
 /// (a software driver) is the same case with nothing preferred.
 fn choose_type(properties: &vk::PhysicalDeviceMemoryProperties, wanted: u32) -> Option<u32> {
     let types = 0..properties.memory_types.len() as u32;
-    let allowed =
-        |i: &u32| wanted & (1 << i) != 0 && crate::blocks::homes_images(properties, *i);
+    let allowed = |i: &u32| wanted & (1 << i) != 0 && crate::blocks::homes_images(properties, *i);
     types
         .clone()
-        .find(|i| {
-            allowed(i) && is_device_local(&properties.memory_types[*i as usize])
-        })
+        .find(|i| allowed(i) && is_device_local(&properties.memory_types[*i as usize]))
         .or_else(|| types.clone().find(|i| allowed(i)))
         // The only type the driver allows is that small BAR, or a table this
         // call cannot read: the first allowed type is still an image.
@@ -348,7 +345,11 @@ fn choose_type(properties: &vk::PhysicalDeviceMemoryProperties, wanted: u32) -> 
 /// different tilings must not share. One where the adapter reports none.
 fn buffer_image_granularity(device: &Device) -> u64 {
     // SAFETY: the adapter belongs to the instance this device came from.
-    let properties = unsafe { device.instance().get_physical_device_properties(device.physical()) };
+    let properties = unsafe {
+        device
+            .instance()
+            .get_physical_device_properties(device.physical())
+    };
     properties.limits.buffer_image_granularity.max(1)
 }
 
@@ -401,10 +402,7 @@ mod tests {
     fn a_zero_sized_or_formatless_image_is_refused_before_vulkan_sees_it() {
         let ok = Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 64, 64);
         assert_eq!(ok.validate(), Ok(()));
-        let flat = Description {
-            width: 0,
-            ..ok
-        };
+        let flat = Description { width: 0, ..ok };
         assert!(flat.validate().is_err());
         let undefined = Description {
             format: vk::Format::UNDEFINED,

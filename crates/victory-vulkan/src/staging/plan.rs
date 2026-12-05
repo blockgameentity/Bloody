@@ -32,7 +32,10 @@ pub struct Limits {
 
 impl Limits {
     /// The values of a device that has no preference.
-    pub const NONE: Limits = Limits { offset: 1, row_pitch: 1 };
+    pub const NONE: Limits = Limits {
+        offset: 1,
+        row_pitch: 1,
+    };
 }
 
 /// A rectangle of one mip level, in texels.
@@ -47,7 +50,12 @@ pub struct Rect {
 impl Rect {
     /// The whole of a `width` x `height` level.
     pub fn whole(width: u32, height: u32) -> Rect {
-        Rect { x: 0, y: 0, width, height }
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
     }
 }
 
@@ -114,7 +122,13 @@ impl Plan {
 ///
 /// `None` for a format with no block size, a rectangle that is empty or lies
 /// outside the level.
-pub fn plan(format: vk::Format, level_width: u32, level_height: u32, rect: Rect, limits: Limits) -> Option<Plan> {
+pub fn plan(
+    format: vk::Format,
+    level_width: u32,
+    level_height: u32,
+    rect: Rect,
+    limits: Limits,
+) -> Option<Plan> {
     let (bw, bh, element) = crate::footprint::block_size(format)?;
     let (bw, bh) = (u64::from(bw), u64::from(bh));
     if rect.width == 0 || rect.height == 0 {
@@ -154,7 +168,12 @@ pub fn plan(format: vk::Format, level_width: u32, level_height: u32, rect: Rect,
         row_length,
         src_first,
         src_pitch,
-        rect: Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
+        rect: Rect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
         align: buffer_align(limits, element),
     })
 }
@@ -174,7 +193,11 @@ pub fn copy_rows(plan: &Plan, src: &[u8], dst: &mut [u8]) -> Option<()> {
         dst[..size].copy_from_slice(src.get(first..first.checked_add(size)?)?);
         return Some(());
     }
-    let (row, pitch, src_pitch) = (plan.row_bytes as usize, plan.pitch as usize, plan.src_pitch as usize);
+    let (row, pitch, src_pitch) = (
+        plan.row_bytes as usize,
+        plan.pitch as usize,
+        plan.src_pitch as usize,
+    );
     for r in 0..plan.rows as usize {
         let from = first.checked_add(r.checked_mul(src_pitch)?)?;
         let to = r * pitch;
@@ -189,7 +212,12 @@ pub fn copy_rows(plan: &Plan, src: &[u8], dst: &mut [u8]) -> Option<()> {
 /// # Safety
 ///
 /// `src` must be readable for `src_len` bytes.
-pub unsafe fn copy_rows_raw(plan: &Plan, src: *const u8, src_len: usize, dst: &mut [u8]) -> Option<()> {
+pub unsafe fn copy_rows_raw(
+    plan: &Plan,
+    src: *const u8,
+    src_len: usize,
+    dst: &mut [u8],
+) -> Option<()> {
     // SAFETY: the caller vouches for `src..src + src_len`.
     let src = unsafe { std::slice::from_raw_parts(src, src_len) };
     copy_rows(plan, src, dst)
@@ -197,12 +225,20 @@ pub unsafe fn copy_rows_raw(plan: &Plan, src: *const u8, src_len: usize, dst: &m
 
 /// The mip level `mip` of a `width` x `height` image: `(width, height)`.
 pub fn level_extent(width: u32, height: u32, mip: u32) -> (u32, u32) {
-    ((width >> mip.min(31)).max(1), (height >> mip.min(31)).max(1))
+    (
+        (width >> mip.min(31)).max(1),
+        (height >> mip.min(31)).max(1),
+    )
 }
 
 /// The `VkBufferImageCopy` for a planned copy at `buffer_offset` into
 /// `(mip, layer)` of an image of `format`.
-pub fn region(plan: &Plan, buffer_offset: u64, format: vk::Format, (mip, layer): (u32, u32)) -> vk::BufferImageCopy {
+pub fn region(
+    plan: &Plan,
+    buffer_offset: u64,
+    format: vk::Format,
+    (mip, layer): (u32, u32),
+) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .buffer_offset(buffer_offset)
         .buffer_row_length(plan.row_length)
@@ -213,8 +249,16 @@ pub fn region(plan: &Plan, buffer_offset: u64, format: vk::Format, (mip, layer):
             base_array_layer: layer,
             layer_count: 1,
         })
-        .image_offset(vk::Offset3D { x: plan.rect.x as i32, y: plan.rect.y as i32, z: 0 })
-        .image_extent(vk::Extent3D { width: plan.rect.width, height: plan.rect.height, depth: 1 })
+        .image_offset(vk::Offset3D {
+            x: plan.rect.x as i32,
+            y: plan.rect.y as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width: plan.rect.width,
+            height: plan.rect.height,
+            depth: 1,
+        })
 }
 
 #[cfg(test)]
@@ -232,11 +276,53 @@ mod tests {
     fn the_offset_alignment_covers_block_four_and_the_device() {
         assert_eq!(buffer_align(Limits::NONE, 16), 16, "a BC7 block");
         assert_eq!(buffer_align(Limits::NONE, 8), 8, "a BC1 block");
-        assert_eq!(buffer_align(Limits::NONE, 1), 4, "R8: still a multiple of 4");
-        assert_eq!(buffer_align(Limits { offset: 64, row_pitch: 1 }, 16), 64);
-        assert_eq!(buffer_align(Limits { offset: 4, row_pitch: 1 }, 16), 16);
-        assert_eq!(buffer_align(Limits { offset: 24, row_pitch: 1 }, 16), 48, "lcm(24, 16)");
-        assert_eq!(buffer_align(Limits { offset: 0, row_pitch: 0 }, 2), 4, "zero is no requirement");
+        assert_eq!(
+            buffer_align(Limits::NONE, 1),
+            4,
+            "R8: still a multiple of 4"
+        );
+        assert_eq!(
+            buffer_align(
+                Limits {
+                    offset: 64,
+                    row_pitch: 1
+                },
+                16
+            ),
+            64
+        );
+        assert_eq!(
+            buffer_align(
+                Limits {
+                    offset: 4,
+                    row_pitch: 1
+                },
+                16
+            ),
+            16
+        );
+        assert_eq!(
+            buffer_align(
+                Limits {
+                    offset: 24,
+                    row_pitch: 1
+                },
+                16
+            ),
+            48,
+            "lcm(24, 16)"
+        );
+        assert_eq!(
+            buffer_align(
+                Limits {
+                    offset: 0,
+                    row_pitch: 0
+                },
+                2
+            ),
+            4,
+            "zero is no requirement"
+        );
     }
 
     /// A whole BC7 mip 0 is one tight copy of its blocks: 2048x2048 is 512x512
@@ -257,13 +343,31 @@ mod tests {
     fn mips_are_measured_at_their_own_size() {
         let (w, h) = level_extent(2048, 2048, 3);
         assert_eq!((w, h), (256, 256));
-        assert_eq!(plan(BC7, w, h, Rect::whole(w, h), Limits::NONE).unwrap().size, 64 * 64 * 16);
+        assert_eq!(
+            plan(BC7, w, h, Rect::whole(w, h), Limits::NONE)
+                .unwrap()
+                .size,
+            64 * 64 * 16
+        );
         for mip in [10, 11, 12] {
             let (w, h) = level_extent(2048, 2048, mip);
-            assert_eq!((w, h), (if mip == 10 { 2 } else { 1 }, if mip == 10 { 2 } else { 1 }));
-            assert_eq!(plan(BC7, w, h, Rect::whole(w, h), Limits::NONE).unwrap().size, 16, "one block");
+            assert_eq!(
+                (w, h),
+                (if mip == 10 { 2 } else { 1 }, if mip == 10 { 2 } else { 1 })
+            );
+            assert_eq!(
+                plan(BC7, w, h, Rect::whole(w, h), Limits::NONE)
+                    .unwrap()
+                    .size,
+                16,
+                "one block"
+            );
         }
-        assert_eq!(level_extent(4096, 64, 7), (32, 1), "the short side stops at one texel");
+        assert_eq!(
+            level_extent(4096, 64, 7),
+            (32, 1),
+            "the short side stops at one texel"
+        );
     }
 
     /// A level whose edge is not a multiple of four still copies whole blocks
@@ -272,7 +376,11 @@ mod tests {
     fn an_odd_edge_copies_a_whole_block_with_its_own_extent() {
         let p = plan(BC1, 5, 5, Rect::whole(5, 5), Limits::NONE).unwrap();
         assert_eq!((p.rows, p.row_bytes, p.size), (2, 16, 32));
-        assert_eq!((p.rect.width, p.rect.height), (5, 5), "Vulkan wants the edge, not 8");
+        assert_eq!(
+            (p.rect.width, p.rect.height),
+            (5, 5),
+            "Vulkan wants the edge, not 8"
+        );
     }
 
     /// A rectangle inside a BC7 level starts at its block's byte and reads
@@ -280,11 +388,23 @@ mod tests {
     /// 16..48.
     #[test]
     fn a_rectangle_is_found_by_block_row_and_column() {
-        let r = Rect { x: 16, y: 8, width: 32, height: 8 };
+        let r = Rect {
+            x: 16,
+            y: 8,
+            width: 32,
+            height: 8,
+        };
         let p = plan(BC7, 64, 64, r, Limits::NONE).unwrap();
         assert_eq!((p.rows, p.row_bytes, p.src_pitch), (2, 8 * 16, 16 * 16));
-        assert_eq!(p.src_first, 2 * (16 * 16) + 4 * 16, "block row 2, block column 4");
-        assert!(!p.is_contiguous(), "a narrower rectangle skips bytes between its rows");
+        assert_eq!(
+            p.src_first,
+            2 * (16 * 16) + 4 * 16,
+            "block row 2, block column 4"
+        );
+        assert!(
+            !p.is_contiguous(),
+            "a narrower rectangle skips bytes between its rows"
+        );
         assert_eq!(p.rect, r);
     }
 
@@ -292,8 +412,28 @@ mod tests {
     /// block edges (never narrowed): x 5..9 is blocks 1..3 = texels 4..12.
     #[test]
     fn a_rectangle_inside_a_block_is_widened() {
-        let p = plan(BC1, 64, 64, Rect { x: 5, y: 6, width: 4, height: 1 }, Limits::NONE).unwrap();
-        assert_eq!(p.rect, Rect { x: 4, y: 4, width: 8, height: 4 });
+        let p = plan(
+            BC1,
+            64,
+            64,
+            Rect {
+                x: 5,
+                y: 6,
+                width: 4,
+                height: 1,
+            },
+            Limits::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            p.rect,
+            Rect {
+                x: 4,
+                y: 4,
+                width: 8,
+                height: 4
+            }
+        );
         assert_eq!((p.rows, p.row_bytes), (1, 2 * 8));
     }
 
@@ -302,11 +442,35 @@ mod tests {
     /// first row.
     #[test]
     fn a_band_of_whole_rows_is_contiguous_from_its_first_row() {
-        let p = plan(RGBA8, 256, 100, Rect { x: 0, y: 30, width: 256, height: 12 }, Limits::NONE).unwrap();
+        let p = plan(
+            RGBA8,
+            256,
+            100,
+            Rect {
+                x: 0,
+                y: 30,
+                width: 256,
+                height: 12,
+            },
+            Limits::NONE,
+        )
+        .unwrap();
         assert_eq!((p.rows, p.row_bytes, p.src_first), (12, 1024, 30 * 1024));
         assert!(p.is_contiguous());
         assert_eq!(p.size, 12 * 1024);
-        let a8 = plan(vk::Format::A8_UNORM, 2048, 2048, Rect { x: 0, y: 7, width: 2048, height: 3 }, Limits::NONE).unwrap();
+        let a8 = plan(
+            vk::Format::A8_UNORM,
+            2048,
+            2048,
+            Rect {
+                x: 0,
+                y: 7,
+                width: 2048,
+                height: 3,
+            },
+            Limits::NONE,
+        )
+        .unwrap();
         assert_eq!((a8.src_first, a8.size, a8.align), (7 * 2048, 3 * 2048, 4));
     }
 
@@ -314,44 +478,134 @@ mod tests {
     /// last row unpadded in `size`; one that does not gets tight rows.
     #[test]
     fn a_row_pitch_recommendation_pads_rows_in_whole_blocks() {
-        let limits = Limits { offset: 1, row_pitch: 256 };
+        let limits = Limits {
+            offset: 1,
+            row_pitch: 256,
+        };
         let p = plan(RGBA8, 100, 10, Rect::whole(100, 10), limits).unwrap();
-        assert_eq!((p.row_bytes, p.pitch, p.row_length), (400, 512, 128), "128 texels of 4 bytes");
+        assert_eq!(
+            (p.row_bytes, p.pitch, p.row_length),
+            (400, 512, 128),
+            "128 texels of 4 bytes"
+        );
         assert_eq!(p.size, 512 * 9 + 400);
         assert!(!p.is_contiguous());
-        let bc7 = plan(BC7, 100, 100, Rect::whole(100, 100), Limits { offset: 1, row_pitch: 64 }).unwrap();
-        assert_eq!((bc7.row_bytes, bc7.pitch, bc7.row_length), (25 * 16, 448, 28 * 4), "28 blocks of 16 bytes = 112 texels");
+        let bc7 = plan(
+            BC7,
+            100,
+            100,
+            Rect::whole(100, 100),
+            Limits {
+                offset: 1,
+                row_pitch: 64,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (bc7.row_bytes, bc7.pitch, bc7.row_length),
+            (25 * 16, 448, 28 * 4),
+            "28 blocks of 16 bytes = 112 texels"
+        );
         let one = plan(RGBA8, 100, 1, Rect::whole(100, 1), limits).unwrap();
-        assert_eq!((one.pitch, one.row_length, one.size), (400, 0, 400), "one row needs no padding");
+        assert_eq!(
+            (one.pitch, one.row_length, one.size),
+            (400, 0, 400),
+            "one row needs no padding"
+        );
         let tight = plan(RGBA8, 128, 10, Rect::whole(128, 10), limits).unwrap();
-        assert_eq!((tight.pitch, tight.row_length), (512, 0), "already a multiple");
+        assert_eq!(
+            (tight.pitch, tight.row_length),
+            (512, 0),
+            "already a multiple"
+        );
     }
 
     /// Nothing outside the level, nothing empty, no unknown format.
     #[test]
     fn a_bad_rectangle_has_no_plan() {
-        assert!(plan(BC7, 64, 64, Rect { x: 60, y: 0, width: 8, height: 4 }, Limits::NONE).is_none());
-        assert!(plan(BC7, 64, 64, Rect { x: 0, y: 0, width: 0, height: 4 }, Limits::NONE).is_none());
-        assert!(plan(vk::Format::UNDEFINED, 64, 64, Rect::whole(64, 64), Limits::NONE).is_none());
+        assert!(
+            plan(
+                BC7,
+                64,
+                64,
+                Rect {
+                    x: 60,
+                    y: 0,
+                    width: 8,
+                    height: 4
+                },
+                Limits::NONE
+            )
+            .is_none()
+        );
+        assert!(
+            plan(
+                BC7,
+                64,
+                64,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 4
+                },
+                Limits::NONE
+            )
+            .is_none()
+        );
+        assert!(
+            plan(
+                vk::Format::UNDEFINED,
+                64,
+                64,
+                Rect::whole(64, 64),
+                Limits::NONE
+            )
+            .is_none()
+        );
     }
 
     /// The copied bytes are the source's rows, tight or padded.
     #[test]
     fn rows_are_copied_from_the_source_into_the_planned_layout() {
         // 8x4 RGBA8: row r holds the byte r+1, 32 bytes a row.
-        let src: Vec<u8> = (0..4u8).flat_map(|r| std::iter::repeat_n(r + 1, 32)).collect();
+        let src: Vec<u8> = (0..4u8)
+            .flat_map(|r| std::iter::repeat_n(r + 1, 32))
+            .collect();
         let whole = plan(RGBA8, 8, 4, Rect::whole(8, 4), Limits::NONE).unwrap();
         let mut dst = vec![0u8; whole.size as usize];
         copy_rows(&whole, &src, &mut dst).unwrap();
         assert_eq!(dst, src);
         // rows 1..3, columns 2..6: 16 bytes of each of rows 2 and 3.
-        let part = plan(RGBA8, 8, 4, Rect { x: 2, y: 1, width: 4, height: 2 }, Limits::NONE).unwrap();
+        let part = plan(
+            RGBA8,
+            8,
+            4,
+            Rect {
+                x: 2,
+                y: 1,
+                width: 4,
+                height: 2,
+            },
+            Limits::NONE,
+        )
+        .unwrap();
         let mut dst = vec![0u8; part.size as usize];
         copy_rows(&part, &src, &mut dst).unwrap();
         assert_eq!(&dst[..16], &[2u8; 16]);
         assert_eq!(&dst[16..], &[3u8; 16]);
         // padded to 64-byte rows.
-        let padded = plan(RGBA8, 8, 4, Rect::whole(8, 4), Limits { offset: 1, row_pitch: 64 }).unwrap();
+        let padded = plan(
+            RGBA8,
+            8,
+            4,
+            Rect::whole(8, 4),
+            Limits {
+                offset: 1,
+                row_pitch: 64,
+            },
+        )
+        .unwrap();
         let mut dst = vec![0xEEu8; padded.size as usize];
         copy_rows(&padded, &src, &mut dst).unwrap();
         assert_eq!(&dst[..32], &[1u8; 32]);
@@ -367,12 +621,43 @@ mod tests {
     /// length in texels and the staging offset.
     #[test]
     fn the_region_states_the_plan() {
-        let p = plan(BC7, 64, 64, Rect { x: 16, y: 8, width: 32, height: 8 }, Limits { offset: 1, row_pitch: 256 }).unwrap();
+        let p = plan(
+            BC7,
+            64,
+            64,
+            Rect {
+                x: 16,
+                y: 8,
+                width: 32,
+                height: 8,
+            },
+            Limits {
+                offset: 1,
+                row_pitch: 256,
+            },
+        )
+        .unwrap();
         let r = region(&p, 4096, BC7, (3, 1));
-        assert_eq!((r.buffer_offset, r.buffer_row_length, r.buffer_image_height), (4096, p.row_length, 0));
-        assert_eq!((r.image_subresource.mip_level, r.image_subresource.base_array_layer), (3, 1));
+        assert_eq!(
+            (r.buffer_offset, r.buffer_row_length, r.buffer_image_height),
+            (4096, p.row_length, 0)
+        );
+        assert_eq!(
+            (
+                r.image_subresource.mip_level,
+                r.image_subresource.base_array_layer
+            ),
+            (3, 1)
+        );
         assert_eq!((r.image_offset.x, r.image_offset.y), (16, 8));
-        assert_eq!((r.image_extent.width, r.image_extent.height, r.image_extent.depth), (32, 8, 1));
+        assert_eq!(
+            (
+                r.image_extent.width,
+                r.image_extent.height,
+                r.image_extent.depth
+            ),
+            (32, 8, 1)
+        );
         assert_eq!(r.buffer_row_length % 4, 0, "a multiple of the block width");
     }
 }

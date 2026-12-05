@@ -115,7 +115,10 @@ impl<'a> Emitter<'a> {
     pub(crate) fn bounded_loop_of(&self, block: usize) -> Option<(Id, Id, Id)> {
         // `loops` maps a header to its continue target (the back edge's
         // source). This block is a continue target when some header names it.
-        let header = self.loops.iter().find_map(|(h, cont)| (*cont == block).then_some(*h))?;
+        let header = self
+            .loops
+            .iter()
+            .find_map(|(h, cont)| (*cont == block).then_some(*h))?;
         let counter = self.loop_steps.get(&header).copied()?;
         Some((counter.steps, counter.merge, self.labels[header]))
     }
@@ -145,7 +148,12 @@ impl<'a> Emitter<'a> {
         // a header from outside its loop must not be charged against the
         // budget. The CFG's own order tells the two apart: a back edge goes
         // to a block no later than its source in reverse postorder.
-        let at = |b| self.order.iter().position(|&i| i == b).unwrap_or(usize::MAX);
+        let at = |b| {
+            self.order
+                .iter()
+                .position(|&i| i == b)
+                .unwrap_or(usize::MAX)
+        };
         at(header) <= at(from)
     }
 
@@ -199,7 +207,8 @@ impl<'a> Emitter<'a> {
         match exit {
             Exit::Jump(target) => {
                 if self.is_back_edge(i, target)
-                    && let (Some(over), Some((_, merge, header))) = (self.loop_over, self.bounded_loop_of(i))
+                    && let (Some(over), Some((_, merge, header))) =
+                        (self.loop_over, self.bounded_loop_of(i))
                 {
                     // An unconditional back edge: over budget, leave at the
                     // merge instead of branching to the header.

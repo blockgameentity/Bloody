@@ -64,7 +64,10 @@ pub extern "win64" fn CoInitializeEx(_reserved: *mut c_void, model: u32) -> i32 
         _ => COINIT_MULTITHREADED,
     };
     let mut apartments = APARTMENT.lock();
-    match apartments.iter().find(|(thread, ..)| *thread == this_thread()) {
+    match apartments
+        .iter()
+        .find(|(thread, ..)| *thread == this_thread())
+    {
         Some((_, joined)) if *joined == model => S_FALSE,
         Some(..) => RPC_E_CHANGED_MODE,
         None => {
@@ -185,7 +188,9 @@ pub unsafe extern "win64" fn CoCreateGuid(out: *mut Guid) -> i32 {
         u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
         u16::from_be_bytes([bytes[4], bytes[5]]),
         u16::from_be_bytes([bytes[6], bytes[7]]),
-        [bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]],
+        [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
     );
     // SAFETY: the caller passes room for a GUID, checked above.
     unsafe { out.write_unaligned(made) };
@@ -214,7 +219,10 @@ pub unsafe extern "win64" fn PropVariantClear(variant: *mut c_void) -> i32 {
     // SAFETY: the caller's own PROPVARIANT; the type word is its first two
     // bytes and the payload starts at offset 8.
     let (kind, payload) = unsafe {
-        (*variant.cast::<u16>(), variant.cast::<usize>().add(1).read_unaligned())
+        (
+            *variant.cast::<u16>(),
+            variant.cast::<usize>().add(1).read_unaligned(),
+        )
     };
     match kind {
         // VT_BSTR: a wide string from the COM allocator.
@@ -273,7 +281,9 @@ pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     if !algorithm.is_null() {
         // SAFETY: the title passes a NUL-terminated wide string.
         let name = unsafe {
-            let len = (0..64).take_while(|&i| algorithm.add(i).read_unaligned() != 0).count();
+            let len = (0..64)
+                .take_while(|&i| algorithm.add(i).read_unaligned() != 0)
+                .count();
             String::from_utf16_lossy(std::slice::from_raw_parts(algorithm, len))
         };
         // The one provider there is: `BCryptGenRandom` ignores its handle
@@ -361,4 +371,3 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests;
-

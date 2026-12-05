@@ -48,7 +48,10 @@ fn run(device: &Device, which: Option<&[usize]>, limit: Option<usize>) -> Result
     let shaders = cfg.cache_subdir("shaders").map_err(anyhow::Error::msg)?;
     victory_gpu::pipeline::record::use_translations(shaders);
     let cache = run_cache(device)?;
-    println!("recorded       {recorded} pipelines in {}", folder.display());
+    println!(
+        "recorded       {recorded} pipelines in {}",
+        folder.display()
+    );
     let mut jobs = Vec::new();
     let mut skipped = Vec::new();
     let cap = limit.unwrap_or(usize::MAX);
@@ -109,8 +112,14 @@ fn run(device: &Device, which: Option<&[usize]>, limit: Option<usize>) -> Result
     let bytes = cache.data().map_err(anyhow::Error::msg)?.len();
     println!(
         "cache          {} ({bytes} bytes{})",
-        cache.path().map_or_else(|| "(no file)".into(), |p| p.display().to_string()),
-        if written { ", written" } else { ", nothing to write" }
+        cache
+            .path()
+            .map_or_else(|| "(no file)".into(), |p| p.display().to_string()),
+        if written {
+            ", written"
+        } else {
+            ", nothing to write"
+        }
     );
     // `warm-bad.txt` is what a second warm (and a bug report) reads, so it
     // holds both what the driver refused and what the emitter could not
@@ -135,10 +144,7 @@ fn run(device: &Device, which: Option<&[usize]>, limit: Option<usize>) -> Result
 
 /// One recording as a job, or why not. The containers are already read, so
 /// this is pure CPU and can run on any thread.
-fn job_of(
-    shaders: Vec<(u8, Vec<u8>)>,
-    recording: &Recording,
-) -> Result<victory_vulkan::warm::Job> {
+fn job_of(shaders: Vec<(u8, Vec<u8>)>, recording: &Recording) -> Result<victory_vulkan::warm::Job> {
     let mut modules = Vec::with_capacity(shaders.len());
     for (stage, container) in &shaders {
         let translated = victory_spirv_emit::driver::translate(container).map_err(|e| {
@@ -166,10 +172,9 @@ fn job_of(
         // a pipeline with one is warmed again by the run that first uses it.
         depth: None,
         modules,
-        state: recording.state.map_or_else(
-            victory_vulkan::pipeline::Graphics::default,
-            state_of,
-        ),
+        state: recording
+            .state
+            .map_or_else(victory_vulkan::pipeline::Graphics::default, state_of),
         name: recording.key.clone(),
     })
 }
@@ -185,7 +190,12 @@ fn state_of(state: victory_gpu::pipeline::record::State) -> victory_vulkan::pipe
             translate::blend_factor(dst),
             translate::blend_op(op),
         ) {
-            (Ok(src), Ok(dst), Ok(op)) => Some(victory_vulkan::pipeline::Blend { src, dst, op, alpha: None }),
+            (Ok(src), Ok(dst), Ok(op)) => Some(victory_vulkan::pipeline::Blend {
+                src,
+                dst,
+                op,
+                alpha: None,
+            }),
             // A factor this backend cannot express is no blend rather than the
             // wrong one: the run will make the pipeline itself if it needs it.
             _ => None,
@@ -225,7 +235,8 @@ pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
     else {
         anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
     };
-    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     match victory_gpu::pipeline::library_precompile::libraries(&device, threads, limit) {
         Ok(report) => report.lines().iter().for_each(|line| println!("{line}")),
         Err(why) => println!("libraries      none made: {why}"),

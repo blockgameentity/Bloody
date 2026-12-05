@@ -146,7 +146,9 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 /// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
 /// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
 pub fn home_override() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or

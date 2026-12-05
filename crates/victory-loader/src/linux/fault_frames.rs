@@ -24,10 +24,16 @@ pub(super) fn host_backtrace() {
         } else {
             // SAFETY: dladdr reads the loader's link map.
             let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
-            if unsafe { libc::dladdr(pc as *const libc::c_void, &mut dl) } != 0 && !dl.dli_fname.is_null() {
+            if unsafe { libc::dladdr(pc as *const libc::c_void, &mut dl) } != 0
+                && !dl.dli_fname.is_null()
+            {
                 let name = unsafe { std::ffi::CStr::from_ptr(dl.dli_fname) }.to_string_lossy();
                 let short = name.rsplit('/').next().unwrap_or(&name);
-                let _ = writeln!(line, "VIctory:   #{i:<2} {short}+{:#x}", pc.wrapping_sub(dl.dli_fbase as u64));
+                let _ = writeln!(
+                    line,
+                    "VIctory:   #{i:<2} {short}+{:#x}",
+                    pc.wrapping_sub(dl.dli_fbase as u64)
+                );
             } else {
                 let _ = writeln!(line, "VIctory:   #{i:<2} {pc:#x}");
             }
@@ -47,8 +53,7 @@ pub(super) fn name_shared_object(rip: u64) {
     };
     // SAFETY: dladdr reads the loader's link map; the process is dying.
     let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
-    if unsafe { libc::dladdr(rip as *const libc::c_void, &mut dl) } != 0
-        && !dl.dli_fname.is_null()
+    if unsafe { libc::dladdr(rip as *const libc::c_void, &mut dl) } != 0 && !dl.dli_fname.is_null()
     {
         let name = unsafe { std::ffi::CStr::from_ptr(dl.dli_fname) };
         let symbol = if dl.dli_sname.is_null() {

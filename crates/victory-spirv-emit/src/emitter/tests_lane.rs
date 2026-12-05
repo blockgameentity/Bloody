@@ -17,7 +17,11 @@ fn v_readlane_is_a_shuffle_to_the_lane_its_sgpr_names() {
     words.extend(vop3(0x360, 2, [V0, 4, 0]));
     words.push(0xBF81_0000); // s_endpgm
     let module = compute_module(&words, 8);
-    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1, "one shuffle to lane s4");
+    assert_eq!(
+        count(&module, Op::GroupNonUniformShuffle),
+        1,
+        "one shuffle to lane s4"
+    );
     assert_eq!(count(&module, Op::GroupNonUniformBroadcastFirst), 0);
 }
 
@@ -70,7 +74,10 @@ fn dpp_row_shl_selects_the_lanes_the_control_does_not_write() {
     // One select zeroes the bounded lanes, one restores the old word outside
     // the row and bank masks.
     let selects = count(&module, Op::Select);
-    assert!(selects >= 2, "bound and write masks both selected, got {selects}");
+    assert!(
+        selects >= 2,
+        "bound and write masks both selected, got {selects}"
+    );
 }
 
 /// `row_bcast15` (0x142) and `row_bcast31` (0x143) were not `dpp::known`, so a

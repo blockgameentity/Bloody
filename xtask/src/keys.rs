@@ -35,10 +35,7 @@ pub enum Action {
     },
     /// Check every signature in a file against a title's file. Fails on one
     /// that matches nowhere or matches twice.
-    Verify {
-        file: PathBuf,
-        signatures: PathBuf,
-    },
+    Verify { file: PathBuf, signatures: PathBuf },
 }
 
 /// Runs one action.
@@ -111,12 +108,11 @@ mod tests {
         let title = dir.path().join("title.bin");
         std::fs::write(&title, [0xDE, 0xAD, 0xBE, 0xEF, 0, 0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
         let signatures = dir.path().join("signatures.txt");
-        std::fs::write(
-            &signatures,
-            "[twice]\npattern = DE AD BE EF\n",
-        )
-        .unwrap();
-        assert!(verify(&title, &signatures).is_err(), "ambiguous is a failure");
+        std::fs::write(&signatures, "[twice]\npattern = DE AD BE EF\n").unwrap();
+        assert!(
+            verify(&title, &signatures).is_err(),
+            "ambiguous is a failure"
+        );
     }
 
     #[test]

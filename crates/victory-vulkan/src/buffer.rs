@@ -146,7 +146,9 @@ impl Buffer {
         let address = unsafe { device.get_buffer_device_address(&address_info) };
         // SAFETY: the heap range starting at `offset` is inside its mapping
         // (checked by `reserve`), so the pointer arithmetic stays in bounds.
-        let mapped = heap.pointer().map(|base| unsafe { base.as_ptr().add(offset as usize) });
+        let mapped = heap
+            .pointer()
+            .map(|base| unsafe { base.as_ptr().add(offset as usize) });
         Ok(Buffer {
             device: device.clone(),
             buffer,

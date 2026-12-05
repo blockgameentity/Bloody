@@ -195,8 +195,7 @@ type Unknown = *mut c_void;
 
 #[repr(C)]
 struct Methods {
-    query_interface:
-        extern "win64" fn(*mut Resolver, *const [u8; 16], *mut *mut c_void) -> HRESULT,
+    query_interface: extern "win64" fn(*mut Resolver, *const [u8; 16], *mut *mut c_void) -> HRESULT,
     add_ref: extern "win64" fn(*mut Resolver) -> u32,
     release: extern "win64" fn(*mut Resolver) -> u32,
     create_from_url: extern "win64" fn(

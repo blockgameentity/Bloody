@@ -24,9 +24,9 @@ pub(super) fn layer_in_force() -> bool {
         "VK_LOADER_LAYERS_ENABLE",
         "VK_LOADER_LAYERS_FORCE_ENABLE",
     ];
-    ASKED.iter().any(|name| {
-        std::env::var(name).is_ok_and(|v| v.to_uppercase().contains("VALIDATION"))
-    })
+    ASKED
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|v| v.to_uppercase().contains("VALIDATION")))
 }
 
 /// Closes an instance no device was created from.
@@ -126,9 +126,12 @@ pub(super) fn surface_offered(entry: &ash::Entry) -> Option<&'static CStr> {
     // output list.
     let available = unsafe { entry.enumerate_instance_extension_properties(None) }.ok()?;
     let wanted = vk::KHR_SURFACE_NAME.to_bytes();
-    available.iter().any(|p| {
-        // SAFETY: the loader fills `extension_name` with a NUL-terminated
-        // name, which is what `CStr::from_ptr` requires.
-        unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }.to_bytes() == wanted
-    }).then_some(vk::KHR_SURFACE_NAME)
+    available
+        .iter()
+        .any(|p| {
+            // SAFETY: the loader fills `extension_name` with a NUL-terminated
+            // name, which is what `CStr::from_ptr` requires.
+            unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }.to_bytes() == wanted
+        })
+        .then_some(vk::KHR_SURFACE_NAME)
 }

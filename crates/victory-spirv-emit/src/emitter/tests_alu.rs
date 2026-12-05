@@ -15,7 +15,12 @@ fn vcc() -> Reg {
 /// `(b + c) << a`, which sent every glyph quad of a string off the screen.
 #[test]
 fn v_lshl_add_u32_shifts_the_first_source_by_the_second() {
-    let r = run(&[mov(0, 1), mov(1, 5), mov(2, 100), vop3(0x346, 3, [V0, V1, V2])]);
+    let r = run(&[
+        mov(0, 1),
+        mov(1, 5),
+        mov(2, 100),
+        vop3(0x346, 3, [V0, V1, V2]),
+    ]);
     assert_eq!(r.v(3), (1 << 5) + 100);
 }
 
@@ -45,7 +50,11 @@ fn the_cube_instructions_pick_the_face_and_its_coordinates() {
             vop3(0x146, 5, [V0, V1, V2]),
             vop3(0x147, 6, [V0, V1, V2]),
         ]);
-        assert_eq!([r.f(3), r.f(4), r.f(5), r.f(6)], want, "direction {direction:?}");
+        assert_eq!(
+            [r.f(3), r.f(4), r.f(5), r.f(6)],
+            want,
+            "direction {direction:?}"
+        );
     }
 }
 
@@ -74,9 +83,17 @@ fn v_mul_hi_i32_is_the_signed_high_half() {
         (i32::MAX, 2, 0),
         (-1, -1, 0),
         (i32::MIN, 2, -1),
-        (123_456_789, -987_654_321, ((123_456_789i64 * -987_654_321i64) >> 32) as i32),
+        (
+            123_456_789,
+            -987_654_321,
+            ((123_456_789i64 * -987_654_321i64) >> 32) as i32,
+        ),
     ] {
-        let r = run(&[mov(0, a as u32), mov(1, b as u32), vop3(0x16C, 2, [V0, V1, 128])]);
+        let r = run(&[
+            mov(0, a as u32),
+            mov(1, b as u32),
+            vop3(0x16C, 2, [V0, V1, 128]),
+        ]);
         assert_eq!(r.v(2) as i32, hi, "{a} * {b}");
     }
 }
@@ -127,7 +144,12 @@ fn floor_ceil_trunc_fract_round_the_right_way() {
 /// The input of `v_sin_f32` and `v_cos_f32` is in turns, not radians.
 #[test]
 fn sin_and_cos_take_turns() {
-    let r = run(&[mov_f(0, 0.25), mov_f(1, 0.5), vop1(0x35, 2, V0), vop1(0x36, 3, V1)]);
+    let r = run(&[
+        mov_f(0, 0.25),
+        mov_f(1, 0.5),
+        vop1(0x35, 2, V0),
+        vop1(0x36, 3, V1),
+    ]);
     assert!((r.f(2) - 1.0).abs() < 1e-6, "sin(1/4 turn) = {}", r.f(2));
     assert!((r.f(3) + 1.0).abs() < 1e-6, "cos(1/2 turn) = {}", r.f(3));
 }
@@ -135,8 +157,16 @@ fn sin_and_cos_take_turns() {
 /// A VOP3 operand's negate applies to the fused forms too.
 #[test]
 fn v_fma_f32_honours_the_negate_modifier() {
-    let m = Mods { neg: 1, ..Mods::default() };
-    let r = run(&[mov_f(0, 3.0), mov_f(1, 4.0), mov_f(2, 10.0), vop3m(0x14B, 3, [V0, V1, V2], m)]);
+    let m = Mods {
+        neg: 1,
+        ..Mods::default()
+    };
+    let r = run(&[
+        mov_f(0, 3.0),
+        mov_f(1, 4.0),
+        mov_f(2, 10.0),
+        vop3m(0x14B, 3, [V0, V1, V2], m),
+    ]);
     assert_eq!(r.f(3), -2.0);
 }
 
@@ -159,7 +189,7 @@ fn the_multiply_accumulates_add_to_the_destination() {
 #[test]
 fn a_scalar_load_from_the_programs_own_table_reads_the_code() {
     // Words: 0 getpc; 1-2 s_load_dword s4, s[8:9], 0x10; 3 waitcnt; 4 endpgm
-        // from the end of the getpc (byte 4).
+    // from the end of the getpc (byte 4).
     let load = vec![0xF400_0104, 0xFA00_0010];
     let r = run_tail(
         &[vec![0xBE88_1F00], load, vec![0xBF8C_C07F]],
@@ -180,7 +210,15 @@ fn double_arithmetic_works_on_register_pairs() {
         pair(2, 2.25),
         vop3(0x164, 4, [V0, V2, 128]), // v_add_f64 v[4:5], v[0:1], v[2:3]
         vop3(0x165, 6, [V0, V2, 128]), // v_mul_f64 v[6:7]
-        vop3m(0x164, 8, [V0, V2, 128], Mods { neg: 0b10, ..Mods::default() }), // 1.5 - 2.25
+        vop3m(
+            0x164,
+            8,
+            [V0, V2, 128],
+            Mods {
+                neg: 0b10,
+                ..Mods::default()
+            },
+        ), // 1.5 - 2.25
         vop1(0x0F, 10, 256 + 4),       // v_cvt_f32_f64 v10, v[4:5]
         vop1(0x03, 11, 256 + 4),       // v_cvt_i32_f64 v11, v[4:5]
         vop1(0x10, 12, 244),           // v_cvt_f64_f32 v[12:13], 2.0
@@ -199,7 +237,15 @@ fn double_arithmetic_works_on_register_pairs() {
 #[test]
 fn carries_travel_through_vcc() {
     // v_add_co_u32 v2, vcc, v0, v1 (VOP3B: the carry register is bits 14:8).
-    let add = vop3m(0x30F, 2, [V0, V1, 128], Mods { abs: u32::from(victory_shader::ir::VCC), ..Mods::default() });
+    let add = vop3m(
+        0x30F,
+        2,
+        [V0, V1, 128],
+        Mods {
+            abs: u32::from(victory_shader::ir::VCC),
+            ..Mods::default()
+        },
+    );
     let r = run(&[
         mov(0, 0xFFFF_FFFF),
         mov(1, 1),
@@ -216,7 +262,10 @@ fn carries_travel_through_vcc() {
     assert_eq!(r.get(vcc()), 0);
     // 3 - 10 - 1 borrows, and the reversed form computes 10 - 3 - 1.
     let r = run(&[mov(0, 3), mov(1, 10), smov(106, 1), vop2(0x29, 3, V0, V1)]);
-    assert_eq!((r.v(3), r.get(vcc())), (3u32.wrapping_sub(10).wrapping_sub(1), 1));
+    assert_eq!(
+        (r.v(3), r.get(vcc())),
+        (3u32.wrapping_sub(10).wrapping_sub(1), 1)
+    );
     let r = run(&[mov(0, 3), mov(1, 10), smov(106, 1), vop2(0x2A, 3, V0, V1)]);
     assert_eq!((r.v(3), r.get(vcc())), (6, 0));
     // 0 - 0 - 1 borrows although the operands are equal.

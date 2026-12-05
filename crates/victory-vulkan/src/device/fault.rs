@@ -116,7 +116,11 @@ fn store_to_garbage() -> Vec<u32> {
     let name = b"SPV_KHR_physical_storage_buffer\0";
     let words: Vec<u32> = name
         .chunks(4)
-        .map(|c| c.iter().enumerate().fold(0, |w, (i, b)| w | u32::from(*b) << (8 * i)))
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0, |w, (i, b)| w | u32::from(*b) << (8 * i))
+        })
         .collect();
     op(&mut m, 10, &words); // Extension
     op(&mut m, 14, &[5348, 1]); // MemoryModel PhysicalStorageBuffer64 GLSL450
@@ -224,7 +228,10 @@ mod tests {
         }
         let waited = device.provoke_fault();
         eprintln!("wait after the bad store: {waited:?}");
-        assert!(waited.is_err(), "the store to 0xdead0000 did not lose the device");
+        assert!(
+            waited.is_err(),
+            "the store to 0xdead0000 did not lose the device"
+        );
         let report = device.fault_report().expect("device_fault is enabled");
         for line in &report {
             eprintln!("{line}");
@@ -232,7 +239,9 @@ mod tests {
         assert!(!report.is_empty());
         // Both forms name the garbage store's address (measured on NVIDIA 620.73).
         assert!(
-            report.iter().any(|l| l.contains("0xdead0000") && l.contains("WRITE_INVALID")),
+            report
+                .iter()
+                .any(|l| l.contains("0xdead0000") && l.contains("WRITE_INVALID")),
             "the write to 0xdead0000 is not named: {report:?}"
         );
     }

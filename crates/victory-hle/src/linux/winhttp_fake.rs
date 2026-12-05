@@ -74,7 +74,13 @@ pub fn connect(server: &str, port: u16, callback: usize, notifications: u32) -> 
     let h = NEXT.fetch_add(4, Ordering::Relaxed);
     tracing::info!(server, port, "WinHttpConnect: fake server");
     handles(|m| {
-        m.insert(h, Kind::Connection { server: server.into(), port });
+        m.insert(
+            h,
+            Kind::Connection {
+                server: server.into(),
+                port,
+            },
+        );
     });
     // Remembered for the requests opened on it.
     CALLBACK.lock().insert(h, (callback, notifications));
@@ -84,7 +90,12 @@ pub fn connect(server: &str, port: u16, callback: usize, notifications: u32) -> 
 static CALLBACK: Mutex<std::collections::BTreeMap<Hinternet, (usize, u32)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-pub fn open_request(conn: Hinternet, verb: *const u16, object: *const u16, flags: u32) -> Hinternet {
+pub fn open_request(
+    conn: Hinternet,
+    verb: *const u16,
+    object: *const u16,
+    flags: u32,
+) -> Hinternet {
     let Some((server, port)) = handles(|m| match m.get(&conn) {
         Some(Kind::Connection { server, port }) => Some((server.clone(), *port)),
         _ => None,
@@ -93,12 +104,23 @@ pub fn open_request(conn: Hinternet, verb: *const u16, object: *const u16, flags
         return 0;
     };
     let secure = flags & 0x0080_0000 != 0;
-    let scheme = if secure || port == 443 { "https" } else { "http" };
-    let port_text = if port == 0 || port == 443 || port == 80 { String::new() } else { format!(":{port}") };
+    let scheme = if secure || port == 443 {
+        "https"
+    } else {
+        "http"
+    };
+    let port_text = if port == 0 || port == 443 || port == 80 {
+        String::new()
+    } else {
+        format!(":{port}")
+    };
     let (callback, notifications) = CALLBACK.lock().get(&conn).copied().unwrap_or((0, 0));
     let request = Request {
         verb: wide(verb).unwrap_or_else(|| "GET".into()),
-        url: format!("{scheme}://{server}{port_text}{}", wide(object).unwrap_or_default()),
+        url: format!(
+            "{scheme}://{server}{port_text}{}",
+            wide(object).unwrap_or_default()
+        ),
         callback,
         notifications,
         ..Request::default()
@@ -133,10 +155,17 @@ pub fn add_headers(h: Hinternet, headers: *const u16, len: u32) -> i32 {
 
 /// Runs `status` for `h` on a thread of ours when the title subscribed.
 fn notify(h: Hinternet, status: u32, info: usize, len: u32) {
-    let Some((cb, mask, ctx)) = with_request(h, |r| (r.callback, r.notifications, r.context)) else {
+    let Some((cb, mask, ctx)) = with_request(h, |r| (r.callback, r.notifications, r.context))
+    else {
         return;
     };
-    tracing::debug!(h, status = format_args!("{status:#x}"), cb = format_args!("{cb:#x}"), mask = format_args!("{mask:#x}"), "fake WinHTTP notify");
+    tracing::debug!(
+        h,
+        status = format_args!("{status:#x}"),
+        cb = format_args!("{cb:#x}"),
+        mask = format_args!("{mask:#x}"),
+        "fake WinHTTP notify"
+    );
     if cb == 0 || mask & status == 0 {
         return;
     }
@@ -200,7 +229,9 @@ pub fn write(h: Hinternet, buffer: *const c_void, len: u32, written: *mut u32) -
     let ok = with_request(h, |r| {
         if !buffer.is_null() {
             // SAFETY: the title's `len` bytes.
-            r.body.extend_from_slice(unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len as usize) });
+            r.body.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(buffer.cast::<u8>(), len as usize)
+            });
         }
     });
     if ok.is_none() {
@@ -259,7 +290,10 @@ pub fn query_headers(h: Hinternet, level: u32, buffer: *mut c_void, len: *mut u3
         return 0;
     };
     let kind = level & !QUERY_FLAG_NUMBER;
-    let raw = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", body.len());
+    let raw = format!(
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
     if level & QUERY_FLAG_NUMBER != 0 {
         let value = match kind {
             QUERY_STATUS_CODE => status,
@@ -293,7 +327,10 @@ pub fn query_headers(h: Hinternet, level: u32, buffer: *mut c_void, len: *mut u3
 
 pub fn available(h: Hinternet, out: *mut u32) -> i32 {
     let Some(n) = with_request(h, |r| {
-        let left = r.answer.as_ref().map_or(0, |a| a.1.len().saturating_sub(r.read)) as u32;
+        let left = r
+            .answer
+            .as_ref()
+            .map_or(0, |a| a.1.len().saturating_sub(r.read)) as u32;
         r.avail = left;
         left
     }) else {
@@ -315,7 +352,9 @@ pub fn read(h: Hinternet, buffer: *mut c_void, len: u32, out: *mut u32) -> i32 {
         let n = data.len().saturating_sub(r.read).min(len as usize);
         if !buffer.is_null() {
             // SAFETY: the title's `len` bytes; `n <= len`.
-            unsafe { std::ptr::copy_nonoverlapping(data[r.read..].as_ptr(), buffer.cast::<u8>(), n) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(data[r.read..].as_ptr(), buffer.cast::<u8>(), n)
+            };
         }
         r.read += n;
         n as u32
@@ -375,4 +414,3 @@ pub fn close(h: Hinternet) -> bool {
     }
     true
 }
-

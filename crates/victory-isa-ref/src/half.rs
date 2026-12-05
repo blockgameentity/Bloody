@@ -80,7 +80,11 @@ pub fn to_f32(h: u16) -> f32 {
 /// the input's high half with its quiet bit set.
 pub fn to_f16_bits(x: f32, canonical: bool) -> u16 {
     if x.is_nan() {
-        return if canonical { QUIET_NAN } else { (x.to_bits() >> 16) as u16 | 0x0200 };
+        return if canonical {
+            QUIET_NAN
+        } else {
+            (x.to_bits() >> 16) as u16 | 0x0200
+        };
     }
     let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
     let bits = x.to_bits();
@@ -143,7 +147,11 @@ pub struct Mode {
 
 impl Default for Mode {
     fn default() -> Self {
-        Mode { denorm: DenormMode::Dependent, canonical_nan: true, clamp: false }
+        Mode {
+            denorm: DenormMode::Dependent,
+            canonical_nan: true,
+            clamp: false,
+        }
     }
 }
 
@@ -161,7 +169,11 @@ pub fn read(h: u16, mode: Mode) -> f32 {
 /// A computed value on its way to a half: the clamp bit, the result flush, then
 /// the rounding.
 pub fn store(x: f32, mode: Mode) -> u16 {
-    let x = if mode.clamp { crate::float::clamp_01(x) } else { x };
+    let x = if mode.clamp {
+        crate::float::clamp_01(x)
+    } else {
+        x
+    };
     let x = if mode.denorm == DenormMode::Dependent || !is_denormal(x) {
         x
     } else {

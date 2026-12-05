@@ -37,7 +37,12 @@ impl Registry {
             return false;
         }
         tracing::info!(slot = self.entries.len(), pad = name, "gamepad connected");
-        self.entries.push(Entry { id, name: name.to_owned(), pad: Pad::new(), heard: false });
+        self.entries.push(Entry {
+            id,
+            name: name.to_owned(),
+            pad: Pad::new(),
+            heard: false,
+        });
         true
     }
 
@@ -56,7 +61,10 @@ impl Registry {
     /// pad's first input when this was it.
     pub fn apply(&mut self, id: usize, name: &str, event: gilrs::EventType) -> Option<String> {
         use gilrs::EventType;
-        if matches!(event, EventType::Connected | EventType::Disconnected | EventType::Dropped) {
+        if matches!(
+            event,
+            EventType::Connected | EventType::Disconnected | EventType::Dropped
+        ) {
             return None;
         }
         self.connected(id, name);
@@ -118,7 +126,10 @@ mod tests {
         let mut registry = Registry::default();
         assert!(registry.connected(7, "Xbox Wireless Controller"));
         assert!(registry.connected(3, "DualSense"));
-        assert!(!registry.connected(7, "Xbox Wireless Controller"), "a repeat is not a second pad");
+        assert!(
+            !registry.connected(7, "Xbox Wireless Controller"),
+            "a repeat is not a second pad"
+        );
         assert_eq!(registry.names(), ["Xbox Wireless Controller", "DualSense"]);
         assert!(registry.disconnected(7));
         assert!(!registry.disconnected(7));
@@ -142,11 +153,20 @@ mod tests {
     #[test]
     fn the_first_input_is_described_by_what_changed() {
         let idle = PadState::default();
-        let pressed = PadState { buttons: bits::A, ..idle };
+        let pressed = PadState {
+            buttons: bits::A,
+            ..idle
+        };
         assert!(describe(idle, pressed).contains("0x1000"));
-        let pushed = PadState { left: (100, 0), ..idle };
+        let pushed = PadState {
+            left: (100, 0),
+            ..idle
+        };
         assert!(describe(idle, pushed).contains("left stick"));
-        let pulled = PadState { right_trigger: 9, ..idle };
+        let pulled = PadState {
+            right_trigger: 9,
+            ..idle
+        };
         assert!(describe(idle, pulled).contains("right trigger 9"));
     }
 }

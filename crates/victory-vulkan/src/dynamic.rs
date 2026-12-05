@@ -88,16 +88,28 @@ pub enum DynamicState {
     StencilCompareMask(u32),
     StencilWriteMask(u32),
     BlendConstants([f32; 4]),
-    ColorBlendEnable { first: u32, enable: Vec<bool> },
-    ColorBlendEquation { first: u32, equations: Vec<BlendEquation> },
-    ColorWriteMask { first: u32, masks: Vec<vk::ColorComponentFlags> },
+    ColorBlendEnable {
+        first: u32,
+        enable: Vec<bool>,
+    },
+    ColorBlendEquation {
+        first: u32,
+        equations: Vec<BlendEquation>,
+    },
+    ColorWriteMask {
+        first: u32,
+        masks: Vec<vk::ColorComponentFlags>,
+    },
     PolygonMode(vk::PolygonMode),
     LogicOpEnable(bool),
     VertexInput {
         bindings: Vec<VertexBinding>,
         attributes: Vec<VertexAttribute>,
     },
-    BindVertexBuffers2 { first: u32, buffers: Vec<VertexBuffer> },
+    BindVertexBuffers2 {
+        first: u32,
+        buffers: Vec<VertexBuffer>,
+    },
 }
 
 impl DynamicState {
@@ -161,17 +173,24 @@ impl DynamicState {
                 Ok(())
             }
             DynamicState::ColorBlendEnable { enable, .. } if enable.is_empty() => Ok(()),
-            DynamicState::ColorBlendEnable { first, enable } => commands.set_color_blend_enable(*first, enable),
+            DynamicState::ColorBlendEnable { first, enable } => {
+                commands.set_color_blend_enable(*first, enable)
+            }
             DynamicState::ColorBlendEquation { equations, .. } if equations.is_empty() => Ok(()),
             DynamicState::ColorWriteMask { masks, .. } if masks.is_empty() => Ok(()),
             DynamicState::ColorBlendEquation { first, equations } => {
                 let raw: Vec<_> = equations.iter().map(BlendEquation::raw).collect();
                 commands.set_color_blend_equation(*first, &raw)
             }
-            DynamicState::ColorWriteMask { first, masks } => commands.set_color_write_mask(*first, masks),
+            DynamicState::ColorWriteMask { first, masks } => {
+                commands.set_color_write_mask(*first, masks)
+            }
             DynamicState::PolygonMode(mode) => commands.set_polygon_mode(*mode),
             DynamicState::LogicOpEnable(on) => commands.set_logic_op_enable(*on),
-            DynamicState::VertexInput { bindings, attributes } => {
+            DynamicState::VertexInput {
+                bindings,
+                attributes,
+            } => {
                 let bindings: Vec<_> = bindings
                     .iter()
                     .map(|b| {
@@ -203,18 +222,29 @@ impl DynamicState {
                 let offsets: Vec<_> = buffers.iter().map(|b| b.offset).collect();
                 // Sizes and strides are all-or-nothing arrays: `WHOLE_SIZE`
                 // and the buffer's own stride fill the gaps.
-                let sizes: Option<Vec<_>> = buffers
-                    .iter()
-                    .any(|b| b.size.is_some())
-                    .then(|| buffers.iter().map(|b| b.size.unwrap_or(vk::WHOLE_SIZE)).collect());
+                let sizes: Option<Vec<_>> = buffers.iter().any(|b| b.size.is_some()).then(|| {
+                    buffers
+                        .iter()
+                        .map(|b| b.size.unwrap_or(vk::WHOLE_SIZE))
+                        .collect()
+                });
                 let strides: Option<Vec<_>> = match buffers.iter().all(|b| b.stride.is_some()) {
                     true => Some(buffers.iter().map(|b| b.stride.unwrap_or(0)).collect()),
                     false if buffers.iter().any(|b| b.stride.is_some()) => {
-                        return Err("a vertex bind sets the stride of some of its buffers and not others".to_owned());
+                        return Err(
+                            "a vertex bind sets the stride of some of its buffers and not others"
+                                .to_owned(),
+                        );
                     }
                     false => None,
                 };
-                commands.bind_vertex_buffers2(*first, &handles, &offsets, sizes.as_deref(), strides.as_deref())
+                commands.bind_vertex_buffers2(
+                    *first,
+                    &handles,
+                    &offsets,
+                    sizes.as_deref(),
+                    strides.as_deref(),
+                )
             }
         }
     }
@@ -262,9 +292,18 @@ pub fn missing(device: &crate::device::Device) -> Vec<&'static str> {
     [
         ("extendedDynamicState", e.extended_dynamic_state),
         ("vertexInputDynamicState", e.vertex_input_dynamic_state),
-        ("extendedDynamicState3ColorBlendEnable", e.eds3.color_blend_enable),
-        ("extendedDynamicState3ColorBlendEquation", e.eds3.color_blend_equation),
-        ("extendedDynamicState3ColorWriteMask", e.eds3.color_write_mask),
+        (
+            "extendedDynamicState3ColorBlendEnable",
+            e.eds3.color_blend_enable,
+        ),
+        (
+            "extendedDynamicState3ColorBlendEquation",
+            e.eds3.color_blend_equation,
+        ),
+        (
+            "extendedDynamicState3ColorWriteMask",
+            e.eds3.color_write_mask,
+        ),
     ]
     .into_iter()
     .filter(|(_, on)| !on)
@@ -304,7 +343,11 @@ impl crate::pipeline::Blend {
 /// The eight depth and stencil calls of one title state, in a fixed order:
 /// test, write, compare, stencil test, front op, back op, compare mask, write
 /// mask. A target with no depth attachment tests nothing.
-pub fn depth_stencil_states(own: Option<crate::depth_stencil::DepthStencil>, has_depth: bool, default_op: vk::CompareOp) -> [DynamicState; 8] {
+pub fn depth_stencil_states(
+    own: Option<crate::depth_stencil::DepthStencil>,
+    has_depth: bool,
+    default_op: vk::CompareOp,
+) -> [DynamicState; 8] {
     let keep = |faces| DynamicState::StencilOp {
         faces,
         fail: vk::StencilOp::KEEP,

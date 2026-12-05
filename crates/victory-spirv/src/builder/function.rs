@@ -170,7 +170,13 @@ impl Builder {
     /// `result_ty` is the type of the pointer the chain produces and
     /// `pointer_ty` is the type of `base`; a heap index is the first of
     /// `indices`.
-    pub fn untyped_access_chain(&mut self, result_ty: Id, pointer_ty: Id, base: Id, indices: &[Id]) -> Id {
+    pub fn untyped_access_chain(
+        &mut self,
+        result_ty: Id,
+        pointer_ty: Id,
+        base: Id,
+        indices: &[Id],
+    ) -> Id {
         let id = self.module.id();
         self.module
             .op_with(Op::UntypedAccessChainKHR, Some(result_ty), Some(id), |o| {

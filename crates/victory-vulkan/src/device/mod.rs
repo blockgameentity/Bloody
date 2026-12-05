@@ -9,8 +9,8 @@
 //! the loader is missing or no adapter qualifies, so every test skips
 //! cleanly on a machine with no Vulkan at all.
 
-mod caps;
 mod adapter;
+mod caps;
 mod create;
 mod dynamic_state;
 mod extras;

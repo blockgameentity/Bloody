@@ -47,7 +47,11 @@ fn shifts_of_32_or_more_saturate() {
     assert_eq!(lane(Op::VLshrrevB32, &[33, 0xffff_ffff], 0), 0);
     // shl: zero.
     assert_eq!(lane(Op::VLshlrevB32, &[32, 0xffff_ffff], 0), 0);
-    assert_eq!(lane(Op::VLshlrevB32, &[0xffff_ffff, 1], 0), 0, "count is the full value");
+    assert_eq!(
+        lane(Op::VLshlrevB32, &[0xffff_ffff, 1], 0),
+        0,
+        "count is the full value"
+    );
     // ashr: the sign bit fills.
     assert_eq!(lane(Op::VAshrrevI32, &[32, 0xffff_ffff], 0) as i32, -1);
     assert_eq!(lane(Op::VAshrrevI32, &[64, INT_MIN], 0), 0xffff_ffff);
@@ -89,14 +93,23 @@ fn carry_and_borrow_land_in_scc_and_vcc() {
     assert!(!scc(Op::SAddU32, 1, 1));
     assert!(scc(Op::SSubU32, 0, 1));
     // s_addc_u32 folds the incoming carry in.
-    let out = run_one(Op::SAddcU32, &Operands::with(&[0xffff_ffff.into(), 0.into()]).scc(true));
+    let out = run_one(
+        Op::SAddcU32,
+        &Operands::with(&[0xffff_ffff.into(), 0.into()]).scc(true),
+    );
     assert_eq!(out.scalar, 0);
     assert!(out.scc);
-    let out = run_one(Op::SSubbU32, &Operands::with(&[0.into(), 0.into()]).scc(true));
+    let out = run_one(
+        Op::SSubbU32,
+        &Operands::with(&[0.into(), 0.into()]).scc(true),
+    );
     assert_eq!(out.scalar, 0xffff_ffff);
     assert!(out.scc);
     // The vector carries go to VCC's lane bit, not to SCC.
-    let out = run_one(Op::VAddCoU32, &Operands::with(&[0xffff_ffff.into(), 1.into()]).lane(3));
+    let out = run_one(
+        Op::VAddCoU32,
+        &Operands::with(&[0xffff_ffff.into(), 1.into()]).lane(3),
+    );
     assert_eq!(out.vector[3], 0);
     assert_eq!(out.vcc >> 3 & 1, 1);
     assert!(!out.scc);
@@ -104,7 +117,10 @@ fn carry_and_borrow_land_in_scc_and_vcc() {
 
 #[test]
 fn mul_hi_is_the_wide_product() {
-    assert_eq!(lane(Op::VMulHiU32, &[0xffff_ffff, 0xffff_ffff], 0), 0xffff_fffe);
+    assert_eq!(
+        lane(Op::VMulHiU32, &[0xffff_ffff, 0xffff_ffff], 0),
+        0xffff_fffe
+    );
     assert_eq!(lane(Op::VMulHiU32, &[0xffff_ffff, 2], 0), 1);
     assert_eq!(lane(Op::VMulLoU32, &[0xffff_ffff, 2], 0), 0xffff_fffe);
     // All-ones squared as a signed product is +1, so the high word is zero.
@@ -145,20 +161,36 @@ fn bitfield_extract_insert_and_field_mask() {
     assert_eq!(lane(Op::VBfeI32, &[0x0000_00f0, control], 0), 0xffff_ffff);
     // size 0 extracts nothing; size >= 32 is sign-extended as the whole word.
     assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 0], 0), 0);
-    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 0x7f << 16], 0), 0xffff_ffff);
+    assert_eq!(
+        lane(Op::VBfeU32, &[0xffff_ffff, 0x7f << 16], 0),
+        0xffff_ffff
+    );
     // v_bfm_b32(size, offset)
     assert_eq!(lane(Op::VBfmB32, &[8, 8], 0), 0x0000_ff00);
     assert_eq!(lane(Op::VBfmB32, &[32, 0], 0), 0xffff_ffff);
     assert_eq!(lane(Op::VBfmB32, &[0, 5], 0), 0);
     assert_eq!(one(Op::SBfmB32, &[4, 28]), 0xf000_0000);
     // v_bfi_b32(base, mask, insert): the mask's clear bits come from the base.
-    assert_eq!(lane(Op::VBfiB32, &[0x0f0f_0f0f, 0xffff_0000, 0x0000_ffff], 0), 0x0000_0f0f);
-    assert_eq!(lane(Op::VBfiB32, &[0xdead_beef, 0xff00_ff00, 0x1234_5678], 0), 0x12ad_56ef);
-    assert_eq!(lane(Op::VBfiB32, &[0, 0xffff_ffff, 0xabcd_1234], 0), 0xabcd_1234);
+    assert_eq!(
+        lane(Op::VBfiB32, &[0x0f0f_0f0f, 0xffff_0000, 0x0000_ffff], 0),
+        0x0000_0f0f
+    );
+    assert_eq!(
+        lane(Op::VBfiB32, &[0xdead_beef, 0xff00_ff00, 0x1234_5678], 0),
+        0x12ad_56ef
+    );
+    assert_eq!(
+        lane(Op::VBfiB32, &[0, 0xffff_ffff, 0xabcd_1234], 0),
+        0xabcd_1234
+    );
     // s_bitset0/1 take the bit index from the second source, modulo 32.
     assert_eq!(one(Op::SBitset1B32, &[0, 31]), INT_MIN);
     assert_eq!(one(Op::SBitset0B32, &[0xffff_ffff, 31]), 0x7fff_ffff);
-    assert_eq!(one(Op::SBitset1B32, &[0, 32]), 1, "index is taken modulo 32");
+    assert_eq!(
+        one(Op::SBitset1B32, &[0, 32]),
+        1,
+        "index is taken modulo 32"
+    );
     // s_sext
     assert_eq!(one(Op::SSextI32I8, &[0x80]), 0xffff_ff80);
     assert_eq!(one(Op::SSextI32I16, &[0x8000]), 0xffff_8000);
@@ -206,7 +238,10 @@ fn min_max_median_signed_is_not_unsigned() {
     assert_eq!(lane(Op::VMed3I32, &[x, y, z], 0), 0);
     assert_eq!(lane(Op::VMed3U32, &[x, y, z], 0), 1);
     assert_eq!(lane(Op::VMed3U32, &[5, 5, 5], 0), 5);
-    assert_eq!(lane(Op::VMed3U32, &[0xffff_ffff, 0, 0x8000_0000], 0), 0x8000_0000);
+    assert_eq!(
+        lane(Op::VMed3U32, &[0xffff_ffff, 0, 0x8000_0000], 0),
+        0x8000_0000
+    );
     assert_eq!(lane(Op::VMin3I32, &[x, y, z], 0), INT_MIN);
     assert_eq!(lane(Op::VMax3I32, &[x, y, z], 0), 1);
 }
@@ -217,7 +252,11 @@ fn min_max_median_signed_is_not_unsigned() {
 fn shift_add_is_shift_of_the_second_source() {
     // v_lshl_add_u32(shift, value, addend) = (value << shift) + addend
     assert_eq!(lane(Op::VLshlAddU32, &[4, 1, 3], 0), 19);
-    assert_eq!(lane(Op::VLshlAddU32, &[32, 1, 7], 0), 7, "shift 32 zeroes the shifted term");
+    assert_eq!(
+        lane(Op::VLshlAddU32, &[32, 1, 7], 0),
+        7,
+        "shift 32 zeroes the shifted term"
+    );
     assert_eq!(lane(Op::VLshlAddU32, &[0, 0xffff_ffff, 1], 0), 0);
     assert_eq!(lane(Op::VAddLshlU32, &[0xffff_ffff, 1, 1], 0), 0);
     assert_eq!(lane(Op::VLshlOrB32, &[4, 1, 3], 0), 19);
@@ -244,10 +283,15 @@ fn compares_set_the_scalar_bit_and_the_lane_mask() {
     // Lanes outside EXEC do not execute, so their VCC bit keeps its old value.
     let out = run_one(
         Op::VCmpEqI32,
-        &Operands::with(&[5.into(), 5.into()]).exec(0b1111).vcc(u64::MAX & !0b1111),
+        &Operands::with(&[5.into(), 5.into()])
+            .exec(0b1111)
+            .vcc(u64::MAX & !0b1111),
     );
     assert_eq!(out.vcc, u64::MAX);
-    let out = run_one(Op::VCmpEqI32, &Operands::with(&[5.into(), 6.into()]).exec(0b1111));
+    let out = run_one(
+        Op::VCmpEqI32,
+        &Operands::with(&[5.into(), 6.into()]).exec(0b1111),
+    );
     assert_eq!(out.vcc, 0);
 
     // s_cmpk_* compares one scalar against the immediate.
@@ -261,7 +305,11 @@ fn compares_set_the_scalar_bit_and_the_lane_mask() {
 
 #[test]
 fn lanes_outside_exec_keep_their_value() {
-    let vgpr = Source { scalar: 0, lanes: [10; WAVE_LANES], high: [0; WAVE_LANES] };
+    let vgpr = Source {
+        scalar: 0,
+        lanes: [10; WAVE_LANES],
+        high: [0; WAVE_LANES],
+    };
     let addend = Source::of(1);
     let before: Lanes = [0; WAVE_LANES];
     let exec: u64 = 0b1011;
@@ -300,18 +348,32 @@ fn cmpx_narrows_exec_and_cndmask_reads_vcc() {
     // A per-lane pattern: (0, 1, 2, 3) == 1 selects only lane 1.
     let a: Source = Source {
         scalar: 0,
-        lanes: [0, 1, 2, 3].into_iter().chain([0; 60]).collect::<Vec<_>>().try_into().unwrap(),
+        lanes: [0, 1, 2, 3]
+            .into_iter()
+            .chain([0; 60])
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
         high: [0; WAVE_LANES],
     };
-    let out = run_one(Op::VCmpxEqI32, &Operands::with(&[a, Source::of(1)]).exec(exec));
+    let out = run_one(
+        Op::VCmpxEqI32,
+        &Operands::with(&[a, Source::of(1)]).exec(exec),
+    );
     assert_eq!(out.exec, 0b0010);
 
     // `v_cndmask_b32 vdst, src0, src1, vcc`: two values, and VCC as the
     // operand the manual spells last.
     let sources = [Source::of(0xaa), Source::of(0xbb)];
-    let out = run_one(Op::VCndmaskB32, &Operands::with(&sources).lane(2).vcc(1 << 2));
+    let out = run_one(
+        Op::VCndmaskB32,
+        &Operands::with(&sources).lane(2).vcc(1 << 2),
+    );
     assert_eq!(out.vector[2], 0xaa, "VCC set picks src0");
-    let out = run_one(Op::VCndmaskB32, &Operands::with(&sources).lane(2).vcc(1 << 1));
+    let out = run_one(
+        Op::VCndmaskB32,
+        &Operands::with(&sources).lane(2).vcc(1 << 1),
+    );
     assert_eq!(out.vector[2], 0xbb, "VCC clear picks src1");
 }
 
@@ -364,26 +426,48 @@ fn every_opcode_runs_through_the_wave_entry_point() {
 #[test]
 fn run_wave_answers_lanes_scc_vcc_and_exec() {
     // A value instruction: one word per executing lane, the rest untouched.
-    let a: Source = Source { scalar: 0, lanes: [7; WAVE_LANES], high: [0; WAVE_LANES] };
+    let a: Source = Source {
+        scalar: 0,
+        lanes: [7; WAVE_LANES],
+        high: [0; WAVE_LANES],
+    };
     let out = run_wave(Op::VNotB32, &Operands::with(&[a]).exec(0b101), 64);
     assert_eq!(out.vector[0], !7);
     assert_eq!(out.vector[1], 7, "lane 1 does not execute");
     assert_eq!(out.vector[2], !7);
     // A scalar compare: the condition code, whatever EXEC says.
-    let out = run_wave(Op::SCmpLtU32, &Operands::with(&[1.into(), 2.into()]).exec(0), 32);
+    let out = run_wave(
+        Op::SCmpLtU32,
+        &Operands::with(&[1.into(), 2.into()]).exec(0),
+        32,
+    );
     assert!(out.scc, "a scalar instruction is uniform");
     // A vector compare: VCC over the wave, lanes outside EXEC keeping theirs.
-    let out = run_wave(Op::VCmpEqU32, &Operands::with(&[5.into(), 5.into()]).exec(0b111).vcc(1u64 << 9), 32);
+    let out = run_wave(
+        Op::VCmpEqU32,
+        &Operands::with(&[5.into(), 5.into()])
+            .exec(0b111)
+            .vcc(1u64 << 9),
+        32,
+    );
     assert_eq!(out.vcc, 0b111 | 1 << 9);
     // ... and a wave32 compare cannot set a lane above 31.
     let out = run_wave(Op::VCmpEqU32, &Operands::with(&[5.into(), 5.into()]), 32);
     assert_eq!(out.vcc, 0xffff_ffff);
     // A `v_cmpx_*` narrows EXEC.
-    let out = run_wave(Op::VCmpxLtU32, &Operands::with(&[1.into(), 2.into()]).exec(0b1111), 32);
+    let out = run_wave(
+        Op::VCmpxLtU32,
+        &Operands::with(&[1.into(), 2.into()]).exec(0b1111),
+        32,
+    );
     assert_eq!(out.exec, 0b1111);
     // The carries fold from lane to lane: 0xffff_ffff + 1 at every lane is
     // zero with every lane carrying.
-    let out = run_wave(Op::VAddCoU32, &Operands::with(&[0xffff_ffff.into(), 1.into()]), 64);
+    let out = run_wave(
+        Op::VAddCoU32,
+        &Operands::with(&[0xffff_ffff.into(), 1.into()]),
+        64,
+    );
     assert!(out.vector.iter().all(|&word| word == 0));
     assert_eq!(out.vcc, u64::MAX);
     // A lane count past the wave's width is clamped, and zero is clamped up.

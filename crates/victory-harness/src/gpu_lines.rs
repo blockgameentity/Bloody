@@ -135,7 +135,9 @@ mod tests {
         let mut tail = VecDeque::new();
         tail.push_back("frame: 47.7 ms/frame, 7,517 draws/frame, preparing 36.2 ms".into());
         tail.push_back("frame: 51.1 ms/frame, 7,651 draws/frame, preparing 38.9 ms".into());
-        tail.push_back("the views' lock wait: 18.4 ms, the texture queue's lock wait: 226.4 ms".into());
+        tail.push_back(
+            "the views' lock wait: 18.4 ms, the texture queue's lock wait: 226.4 ms".into(),
+        );
         let g = GpuSummary::from_output(&tail).expect("parsed");
         assert_eq!(g.windows, 2);
         assert_eq!(g.median_frame_ms, Some(47.7));

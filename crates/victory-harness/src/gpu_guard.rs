@@ -83,7 +83,10 @@ fn xid(line: &str) -> Option<(u32, Option<u32>)> {
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     let xid = digits.parse().ok()?;
     let pid = rest.find("pid=").and_then(|at| {
-        let n: String = rest[at + 4..].chars().take_while(char::is_ascii_digit).collect();
+        let n: String = rest[at + 4..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
         n.parse().ok()
     });
     Some((xid, pid))
@@ -97,10 +100,24 @@ fn disabled() -> bool {
 /// to and including the first card-level one: a boot that ran BAR1 out holds
 /// millions of lines, and scanning them all took 56 s. `None`: not readable.
 fn kernel_log() -> Option<String> {
-    let card = CARD_LINES.iter().map(|p| regex_quote(p)).collect::<Vec<_>>().join("|");
+    let card = CARD_LINES
+        .iter()
+        .map(|p| regex_quote(p))
+        .collect::<Vec<_>>()
+        .join("|");
     let pattern = format!("NVRM: (Xid |.*({card}))");
     let mut child = Command::new("journalctl")
-        .args(["-k", "-b", "0", "-o", "short-unix", "-q", "--no-pager", "-g", &pattern])
+        .args([
+            "-k",
+            "-b",
+            "0",
+            "-o",
+            "short-unix",
+            "-q",
+            "--no-pager",
+            "-g",
+            &pattern,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -108,7 +125,10 @@ fn kernel_log() -> Option<String> {
     let out = child.stdout.take()?;
     let mut log = String::new();
     let mut card_seen = false;
-    for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+    for line in BufReader::new(out)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
         card_seen = classify(&line) == Some(Trouble::Card);
         log.push_str(&line);
         log.push('\n');
@@ -126,7 +146,13 @@ fn kernel_log() -> Option<String> {
 
 fn regex_quote(text: &str) -> String {
     text.chars()
-        .flat_map(|c| if "\\.+*?()|[]{}^$".contains(c) { vec!['\\', c] } else { vec![c] })
+        .flat_map(|c| {
+            if "\\.+*?()|[]{}^$".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
         .collect()
 }
 
@@ -140,7 +166,10 @@ pub fn assess(log: &str, strikes: &[Strike], limit: usize) -> std::result::Resul
     for line in log.lines() {
         match classify(line) {
             Some(Trouble::Card) => {
-                return Err(format!("card-level trouble earlier this boot:\n  {}\n{reboot}", line.trim()));
+                return Err(format!(
+                    "card-level trouble earlier this boot:\n  {}\n{reboot}",
+                    line.trim()
+                ));
             }
             Some(Trouble::Fault { pid, .. }) => {
                 runs.insert(pid.map_or_else(|| line.to_owned(), |p| format!("pid {p}")));
@@ -151,9 +180,16 @@ pub fn assess(log: &str, strikes: &[Strike], limit: usize) -> std::result::Resul
     }
     for strike in strikes {
         if strike.kind == Kind::Card {
-            return Err(format!("card-level trouble earlier this boot: {}\n{reboot}", strike.detail));
+            return Err(format!(
+                "card-level trouble earlier this boot: {}\n{reboot}",
+                strike.detail
+            ));
         }
-        runs.insert(strike.pid.map_or_else(|| strike.detail.clone(), |p| format!("pid {p}")));
+        runs.insert(
+            strike
+                .pid
+                .map_or_else(|| strike.detail.clone(), |p| format!("pid {p}")),
+        );
         last.clone_from(&strike.detail);
     }
     if runs.len() >= limit {
@@ -188,7 +224,9 @@ pub fn preflight() -> Result<()> {
             println!("gpu guard      REFUSED: {why}");
             bail!("gpu guard: {why}");
         }
-        Ok(0) => println!("gpu guard      ok (no faults this boot; limit {limit} faulting runs per boot)"),
+        Ok(0) => println!(
+            "gpu guard      ok (no faults this boot; limit {limit} faulting runs per boot)"
+        ),
         Ok(n) => println!(
             "gpu guard      ok, but {n} of {limit} strikes this boot: {} more faulting run ends GPU work until a reboot",
             limit - n
@@ -208,7 +246,10 @@ impl Watch {
     pub fn start(child: u32) -> Watch {
         let found = Arc::new(Mutex::new(None));
         if disabled() {
-            return Watch { follower: None, found };
+            return Watch {
+                follower: None,
+                found,
+            };
         }
         let spawned = Command::new("journalctl")
             .args(["-k", "-f", "-n", "0", "-q", "--no-pager"])
@@ -217,14 +258,20 @@ impl Watch {
             .spawn();
         let Ok(mut follower) = spawned else {
             tracing::warn!("gpu guard: could not follow the kernel log during the run");
-            return Watch { follower: None, found };
+            return Watch {
+                follower: None,
+                found,
+            };
         };
         if let Some(out) = follower.stdout.take() {
             let found = Arc::clone(&found);
             std::thread::Builder::new()
                 .name("gpu-guard".into())
                 .spawn(move || {
-                    for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                    for line in BufReader::new(out)
+                        .lines()
+                        .map_while(std::result::Result::ok)
+                    {
                         let ours = match classify(&line) {
                             Some(Trouble::Card) => true,
                             Some(Trouble::Fault { pid: Some(pid), .. }) => in_group(pid, child),
@@ -237,7 +284,10 @@ impl Watch {
                 })
                 .ok();
         }
-        Watch { follower: Some(follower), found }
+        Watch {
+            follower: Some(follower),
+            found,
+        }
     }
 
     /// The first kernel line that should end this run, once there is one.
@@ -261,9 +311,15 @@ fn in_group(pid: u32, leader: u32) -> bool {
     if pid == leader {
         return true;
     }
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
     let after_name = stat.rfind(')').map_or("", |at| &stat[at + 1..]);
-    after_name.split_whitespace().nth(2).and_then(|g| g.parse::<u32>().ok()) == Some(leader)
+    after_name
+        .split_whitespace()
+        .nth(2)
+        .and_then(|g| g.parse::<u32>().ok())
+        == Some(leader)
 }
 
 #[cfg(test)]
@@ -275,7 +331,9 @@ mod tests {
     const TLB: &str = "1796365448.3 desktop kernel: NVRM: GPU0 kgmmuInvalidateTlb_GM107: TLB invalidation failed waiting for completion (status=0x00000065)";
 
     fn fault(pid: u32, xid: u32) -> String {
-        format!("1.0 desktop kernel: NVRM: Xid (PCI:0000:01:00): {xid}, pid={pid}, name=vulkan-init, channel 0x00000014")
+        format!(
+            "1.0 desktop kernel: NVRM: Xid (PCI:0000:01:00): {xid}, pid={pid}, name=vulkan-init, channel 0x00000014"
+        )
     }
 
     #[test]
@@ -285,8 +343,17 @@ mod tests {
             classify("NVRM: Xid (PCI:0000:01:00): 8, pid=51200, name=wayfire, channel 0x00000002"),
             Some(Trouble::Card)
         );
-        assert_eq!(classify("NVRM: Xid (PCI:0000:01:00): 175, GPU memory subsystem timeout"), Some(Trouble::Card));
-        assert_eq!(classify(&fault(27287, 31)), Some(Trouble::Fault { xid: 31, pid: Some(27287) }));
+        assert_eq!(
+            classify("NVRM: Xid (PCI:0000:01:00): 175, GPU memory subsystem timeout"),
+            Some(Trouble::Card)
+        );
+        assert_eq!(
+            classify(&fault(27287, 31)),
+            Some(Trouble::Fault {
+                xid: 31,
+                pid: Some(27287)
+            })
+        );
         assert_eq!(classify(TLB), Some(Trouble::Card));
         assert_eq!(classify("NVRM: Xid (PCI:0000:01:00): 999, pid=1"), None);
         assert_eq!(classify("usb 1-4: new device"), None);
@@ -298,7 +365,11 @@ mod tests {
             let why = assess(line, &[], 2).expect_err("card-level is reported");
             assert!(why.contains("reboot"), "{why}");
         }
-        let stuck = Strike { kind: Kind::Card, pid: Some(9), detail: "did not die".into() };
+        let stuck = Strike {
+            kind: Kind::Card,
+            pid: Some(9),
+            detail: "did not die".into(),
+        };
         assert!(assess("", &[stuck], 2).is_err());
     }
 
@@ -320,7 +391,11 @@ mod tests {
         assert_eq!(assess(&one, &[], 2), Ok(1));
         let two = [one, fault(2, 109)].join("\n");
         assert!(assess(&two, &[], 2).is_err());
-        assert_eq!(assess(&two, &[], 3), Ok(2), "VICTORY_GPU_STRIKES is the user's hand");
+        assert_eq!(
+            assess(&two, &[], 3),
+            Ok(2),
+            "VICTORY_GPU_STRIKES is the user's hand"
+        );
     }
 
     /// 07:12 Xid 31 (pid 787756), 07:17 Xid 109 + 31 (pid 798824): the
@@ -339,7 +414,11 @@ mod tests {
     /// run in both the ledger and the kernel log counts once.
     #[test]
     fn frozen_runs_count_and_pids_are_not_counted_twice() {
-        let frozen = |pid| Strike { kind: Kind::Frozen, pid: Some(pid), detail: "froze".into() };
+        let frozen = |pid| Strike {
+            kind: Kind::Frozen,
+            pid: Some(pid),
+            detail: "froze".into(),
+        };
         assert_eq!(assess(&fault(5, 109), &[frozen(5)], 2), Ok(1));
         assert!(assess(&fault(5, 109), &[frozen(6)], 2).is_err());
         assert!(assess("", &[frozen(1), frozen(2)], 2).is_err());

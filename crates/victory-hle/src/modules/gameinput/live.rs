@@ -140,8 +140,14 @@ mod tests {
     fn live_input_is_chosen_only_with_a_window_and_no_script() {
         assert!(wanted(None, true));
         assert!(wanted(Some("live"), true));
-        assert!(!wanted(None, false), "a headless run keeps the scripted pad");
-        assert!(!wanted(Some("2.8:A"), true), "a script keeps the scripted pad");
+        assert!(
+            !wanted(None, false),
+            "a headless run keeps the scripted pad"
+        );
+        assert!(
+            !wanted(Some("2.8:A"), true),
+            "a script keeps the scripted pad"
+        );
         assert!(!wanted(Some("off"), true));
     }
 
@@ -155,7 +161,10 @@ mod tests {
             right_trigger: 0,
         };
         let state = pad_state(&pad);
-        assert_eq!(state.buttons, A | MENU | RIGHT | LEFT_SHOULDER | RIGHT_STICK);
+        assert_eq!(
+            state.buttons,
+            A | MENU | RIGHT | LEFT_SHOULDER | RIGHT_STICK
+        );
         assert_eq!((state.left_x, state.left_y), (1.0, -1.0));
         assert!((state.right_y - 0.5).abs() < 1e-3);
         assert_eq!((state.left_trigger, state.right_trigger), (1.0, 0.0));

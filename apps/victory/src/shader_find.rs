@@ -47,7 +47,12 @@ pub fn needles() -> Vec<Needle> {
 }
 
 /// Prints each needle `program` matches; `found` marks them.
-pub fn check(needles: &[Needle], found: &mut [bool], program: &NativeProgram, label: impl Fn() -> String) {
+pub fn check(
+    needles: &[Needle],
+    found: &mut [bool],
+    program: &NativeProgram,
+    label: impl Fn() -> String,
+) {
     if program.code.len() < HEADER {
         return;
     }
@@ -81,7 +86,11 @@ pub fn report(needles: &[Needle], found: &[bool]) {
         .filter(|(_, f)| !**f)
         .map(|(n, _)| n.path.display().to_string())
         .collect();
-    println!("code blocks: {} matched, {} not", needles.len() - missing.len(), missing.len());
+    println!(
+        "code blocks: {} matched, {} not",
+        needles.len() - missing.len(),
+        missing.len()
+    );
     for path in missing {
         println!("  no container: {path}");
     }

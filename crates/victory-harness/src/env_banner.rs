@@ -234,8 +234,14 @@ mod tests {
     use crate::cli;
 
     fn default_opts() -> Options {
-        cli::parse([std::ffi::OsString::from("--"), std::ffi::OsString::from("true")].into_iter())
-            .unwrap()
+        cli::parse(
+            [
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("true"),
+            ]
+            .into_iter(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -244,7 +250,10 @@ mod tests {
         let env = vec![
             ("VICTORY_FRAGMENT_TEST".into(), "1,0,0,1".into()),
             ("VICTORY_LOG_FILE".into(), "/tmp/run.log".into()),
-            ("VK_INSTANCE_LAYERS".into(), "VK_LAYER_KHRONOS_validation".into()),
+            (
+                "VK_INSTANCE_LAYERS".into(),
+                "VK_LAYER_KHRONOS_validation".into(),
+            ),
             ("PATH".into(), "/usr/bin".into()),
         ];
         let got = collect_from(&opts, env);
@@ -275,7 +284,10 @@ mod tests {
             )],
         );
         assert_eq!(got, vec!["VICTORY_RANGE_PROBE=range-probe-a1-1.txt"]);
-        assert_eq!(probe_entry(Some("1")).as_deref(), Some("VICTORY_RANGE_PROBE=1"));
+        assert_eq!(
+            probe_entry(Some("1")).as_deref(),
+            Some("VICTORY_RANGE_PROBE=1")
+        );
         assert_eq!(probe_entry(None), None);
     }
 
@@ -291,7 +303,10 @@ mod tests {
 
     #[test]
     fn states_the_arena_cap_the_parent_applied() {
-        assert_eq!(arena_entry(Some("4")), Some("VICTORY_ARENA_MAX=4".to_owned()));
+        assert_eq!(
+            arena_entry(Some("4")),
+            Some("VICTORY_ARENA_MAX=4".to_owned())
+        );
         // A value the parent refused is not an override in force.
         assert_eq!(arena_entry(None), None);
         assert_eq!(arena_entry(Some("0")), None);
@@ -310,7 +325,10 @@ mod tests {
         assert_eq!(caps_mask_entry(Some("")), None);
         assert_eq!(caps_mask_entry(Some("  ")), None);
         // The preset keeps its name.
-        assert_eq!(caps_mask_entry(Some("pascal")), Some("VICTORY_CAPS_MASK=pascal".to_owned()));
+        assert_eq!(
+            caps_mask_entry(Some("pascal")),
+            Some("VICTORY_CAPS_MASK=pascal".to_owned())
+        );
         // A list is canonicalised: case and extension spellings resolved, in
         // the mask's own order.
         assert_eq!(
@@ -336,7 +354,9 @@ mod tests {
             Some(204)
         );
         assert_eq!(
-            parse_frame_number("INFO victory_gpu::screenshot: a screenshot was written frame=201 path=x"),
+            parse_frame_number(
+                "INFO victory_gpu::screenshot: a screenshot was written frame=201 path=x"
+            ),
             Some(201)
         );
         assert_eq!(parse_frame_number("unrelated frame=999"), None);

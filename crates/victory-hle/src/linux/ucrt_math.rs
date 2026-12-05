@@ -231,7 +231,11 @@ fn step_double(x: f64, toward: f64) -> f64 {
         bits.checked_sub(1).unwrap_or(0)
     };
     // The step from -0.0 down is -0.0's predecessor, which is its negation.
-    f64::from_bits(if x == 0.0 && toward < x { next | 1 << 63 } else { next })
+    f64::from_bits(if x == 0.0 && toward < x {
+        next | 1 << 63
+    } else {
+        next
+    })
 }
 
 /// The next representable float in `toward`'s direction.
@@ -248,7 +252,11 @@ fn step_float(x: f32, toward: f32) -> f32 {
     } else {
         bits.checked_sub(1).unwrap_or(0)
     };
-    f32::from_bits(if x == 0.0 && toward < x { next | 1 << 31 } else { next })
+    f32::from_bits(if x == 0.0 && toward < x {
+        next | 1 << 31
+    } else {
+        next
+    })
 }
 
 /// `nextafter`: the next representable double, in `y`'s direction.
@@ -440,30 +448,94 @@ pub(crate) fn module() -> HleModule {
             "ucrtbase.dll",
         ],
         exports: vec![
-            hle_export!(acos), hle_export!(acosf), hle_export!(asin), hle_export!(asinf),
-            hle_export!(atan), hle_export!(atanf), hle_export!(atan2), hle_export!(atan2f),
-            hle_export!(cos), hle_export!(cosf), hle_export!(sin), hle_export!(sinf),
-            hle_export!(tan), hle_export!(tanf), hle_export!(cosh), hle_export!(coshf),
-            hle_export!(sinh), hle_export!(sinhf), hle_export!(tanh), hle_export!(tanhf),
-            hle_export!(exp), hle_export!(expf), hle_export!(exp2), hle_export!(exp2f),
-            hle_export!(expm1), hle_export!(expm1f), hle_export!(log), hle_export!(logf),
-            hle_export!(log2), hle_export!(log2f), hle_export!(log10), hle_export!(log10f),
-            hle_export!(log1p), hle_export!(log1pf), hle_export!(pow), hle_export!(powf),
-            hle_export!(sqrt), hle_export!(sqrtf), hle_export!(cbrt), hle_export!(cbrtf),
-            hle_export!(ceil), hle_export!(ceilf), hle_export!(floor), hle_export!(floorf),
-            hle_export!(trunc), hle_export!(truncf), hle_export!(round), hle_export!(roundf),
-            hle_export!(nearbyint), hle_export!(nearbyintf), hle_export!(rint), hle_export!(rintf),
-            hle_export!(fmod), hle_export!(fmodf), hle_export!(remainder), hle_export!(remainderf),
-            hle_export!(modf), hle_export!(modff), hle_export!(frexp), hle_export!(frexpf),
-            hle_export!(ldexp), hle_export!(ldexpf), hle_export!(nextafter), hle_export!(nextafterf),
-            hle_export!(nexttowardf), hle_export!(lroundf), hle_export!(llround),
-            hle_export!(hypot), hle_export!(copysign), hle_export!(fabs), hle_export!(fabsf),
-            hle_export!(_isnan), hle_export!(_isnanf), hle_export!(_finite), hle_export!(_finitef),
-            hle_export!(_dtest), hle_export!(_fdtest), hle_export!(_fdsign),
-            hle_export!(__setusermatherr), hle_export!(_copysign), hle_export!(_copysignf),
-            hle_export!(_chgsign), hle_export!(_chgsignf),
-            hle_export!(tgamma), hle_export!(lgamma),
-            hle_export!(erff), hle_export!(erf), hle_export!(erfc),
+            hle_export!(acos),
+            hle_export!(acosf),
+            hle_export!(asin),
+            hle_export!(asinf),
+            hle_export!(atan),
+            hle_export!(atanf),
+            hle_export!(atan2),
+            hle_export!(atan2f),
+            hle_export!(cos),
+            hle_export!(cosf),
+            hle_export!(sin),
+            hle_export!(sinf),
+            hle_export!(tan),
+            hle_export!(tanf),
+            hle_export!(cosh),
+            hle_export!(coshf),
+            hle_export!(sinh),
+            hle_export!(sinhf),
+            hle_export!(tanh),
+            hle_export!(tanhf),
+            hle_export!(exp),
+            hle_export!(expf),
+            hle_export!(exp2),
+            hle_export!(exp2f),
+            hle_export!(expm1),
+            hle_export!(expm1f),
+            hle_export!(log),
+            hle_export!(logf),
+            hle_export!(log2),
+            hle_export!(log2f),
+            hle_export!(log10),
+            hle_export!(log10f),
+            hle_export!(log1p),
+            hle_export!(log1pf),
+            hle_export!(pow),
+            hle_export!(powf),
+            hle_export!(sqrt),
+            hle_export!(sqrtf),
+            hle_export!(cbrt),
+            hle_export!(cbrtf),
+            hle_export!(ceil),
+            hle_export!(ceilf),
+            hle_export!(floor),
+            hle_export!(floorf),
+            hle_export!(trunc),
+            hle_export!(truncf),
+            hle_export!(round),
+            hle_export!(roundf),
+            hle_export!(nearbyint),
+            hle_export!(nearbyintf),
+            hle_export!(rint),
+            hle_export!(rintf),
+            hle_export!(fmod),
+            hle_export!(fmodf),
+            hle_export!(remainder),
+            hle_export!(remainderf),
+            hle_export!(modf),
+            hle_export!(modff),
+            hle_export!(frexp),
+            hle_export!(frexpf),
+            hle_export!(ldexp),
+            hle_export!(ldexpf),
+            hle_export!(nextafter),
+            hle_export!(nextafterf),
+            hle_export!(nexttowardf),
+            hle_export!(lroundf),
+            hle_export!(llround),
+            hle_export!(hypot),
+            hle_export!(copysign),
+            hle_export!(fabs),
+            hle_export!(fabsf),
+            hle_export!(_isnan),
+            hle_export!(_isnanf),
+            hle_export!(_finite),
+            hle_export!(_finitef),
+            hle_export!(_dtest),
+            hle_export!(_fdtest),
+            hle_export!(_fdsign),
+            hle_export!(__setusermatherr),
+            hle_export!(_copysign),
+            hle_export!(_copysignf),
+            hle_export!(_chgsign),
+            hle_export!(_chgsignf),
+            hle_export!(tgamma),
+            hle_export!(lgamma),
+            hle_export!(erff),
+            hle_export!(erf),
+            hle_export!(erfc),
         ],
     }
 }

@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use ash::vk::Handle as _;
 use ash::vk;
+use ash::vk::Handle as _;
 
 use super::blocks::{
-    best_fit, heap_bytes, homes_images, is_large_bar, size_class, Block, Key, Kind, Request,
-    BLOCK, CLASS, DEDICATED_ABOVE,
+    BLOCK, Block, CLASS, DEDICATED_ABOVE, Key, Kind, Request, best_fit, heap_bytes, homes_images,
+    is_large_bar, size_class,
 };
 use super::{MemoryMode, image_mode};
 
@@ -38,11 +38,19 @@ fn key(memory_type: u32, id: u64) -> Key {
 
 #[test]
 fn a_request_rounds_up_to_a_64_kib_class_and_never_to_zero() {
-    assert_eq!(size_class(0, CLASS), CLASS, "a zero-byte image is one class");
+    assert_eq!(
+        size_class(0, CLASS),
+        CLASS,
+        "a zero-byte image is one class"
+    );
     assert_eq!(size_class(1, CLASS), CLASS);
     assert_eq!(size_class(CLASS, CLASS), CLASS, "a class is its own class");
     assert_eq!(size_class(CLASS + 1, CLASS), 2 * CLASS);
-    assert_eq!(size_class(u64::MAX, CLASS), u64::MAX, "no wrapping to nothing");
+    assert_eq!(
+        size_class(u64::MAX, CLASS),
+        u64::MAX,
+        "no wrapping to nothing"
+    );
 }
 
 #[test]
@@ -75,15 +83,25 @@ fn the_block_with_the_least_room_left_is_chosen_first() {
 
 #[test]
 fn a_request_bigger_than_a_block_is_an_allocation_of_its_own() {
-    assert!(!request(DEDICATED_ABOVE, 1, 1).dedicated(), "at 64 MiB it shares");
-    assert!(request(DEDICATED_ABOVE + 1, 1, 1).dedicated(), "above 64 MiB it does not");
+    assert!(
+        !request(DEDICATED_ABOVE, 1, 1).dedicated(),
+        "at 64 MiB it shares"
+    );
+    assert!(
+        request(DEDICATED_ABOVE + 1, 1, 1).dedicated(),
+        "above 64 MiB it does not"
+    );
     // A block-sized image is already above 64 MiB, so it owns its memory and
     // a block of that size is never made for it.
     assert!(request(BLOCK, 1, 1).dedicated());
     assert!(request(BLOCK + 1, 1, 1).dedicated());
     assert!(request(2 * BLOCK, 1, 1).dedicated());
     assert_eq!(size_class(DEDICATED_ABOVE, CLASS), DEDICATED_ABOVE);
-    assert_eq!(BLOCK / DEDICATED_ABOVE, 4, "four 64 MiB images made a block");
+    assert_eq!(
+        BLOCK / DEDICATED_ABOVE,
+        4,
+        "four 64 MiB images made a block"
+    );
 }
 
 #[test]
@@ -154,8 +172,15 @@ fn a_freed_range_is_reused_and_an_empty_block_is_one_hole() {
         None,
         "and the hole is one class, not four"
     );
-    assert_eq!(one.place(&request(CLASS, 1, 1)), Some(0), "the next image lands there");
-    assert!(!one.free(3 * CLASS, CLASS), "a range never handed out is no free");
+    assert_eq!(
+        one.place(&request(CLASS, 1, 1)),
+        Some(0),
+        "the next image lands there"
+    );
+    assert!(
+        !one.free(3 * CLASS, CLASS),
+        "a range never handed out is no free"
+    );
     assert!(!one.is_empty(), "two ranges are live");
     assert!(one.free(0, CLASS));
     assert!(one.free(CLASS, CLASS));
@@ -244,20 +269,29 @@ fn a_pascals_256_mib_window_is_not_where_a_texture_lives() {
     // The 256 MiB window is device-local *and* CPU-visible, which is what a
     // naive chooser takes; 256 MiB of a 6 GiB heap is not a large BAR.
     assert!(
-        bus.memory_types[1]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+        bus.memory_types[1].property_flags.contains(
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE
+        )
     );
     assert!(!is_large_bar(&bus, 1), "a 256 MiB window is not ReBAR");
-    assert!(!homes_images(&bus, 1), "so no title memory goes in it (§2.1)");
+    assert!(
+        !homes_images(&bus, 1),
+        "so no title memory goes in it (§2.1)"
+    );
     // The plain device-local type is where the image goes instead, and that
     // is a path: a block of it places images.
     assert!(homes_images(&bus, 0));
-    assert!(!is_large_bar(&bus, 0), "not CPU-visible, so not a BAR at all");
+    assert!(
+        !is_large_bar(&bus, 0),
+        "not CPU-visible, so not a BAR at all"
+    );
     let mut fallback = block(BLOCK);
     assert_eq!(fallback.place(&request(CLASS, 1, 1)), Some(0));
     assert_eq!(fallback.place(&request(CLASS, 1, 1)), Some(CLASS));
-    assert!(fallback.place(&request(BLOCK, 1, 1)).is_none(), "a 6 GiB card's block is finite");
+    assert!(
+        fallback.place(&request(BLOCK, 1, 1)).is_none(),
+        "a 6 GiB card's block is finite"
+    );
 }
 
 #[test]
@@ -270,9 +304,17 @@ fn a_rebar_card_homes_images_in_its_visible_heap() {
 
 #[test]
 fn image_blocks_are_on_unless_the_switch_says_off() {
-    assert_eq!(image_mode(None), MemoryMode::Blocks, "PLAN §10 is the default");
+    assert_eq!(
+        image_mode(None),
+        MemoryMode::Blocks,
+        "PLAN §10 is the default"
+    );
     assert_eq!(image_mode(Some("1")), MemoryMode::Blocks);
-    assert_eq!(image_mode(Some("")), MemoryMode::Blocks, "an empty value is unset");
+    assert_eq!(
+        image_mode(Some("")),
+        MemoryMode::Blocks,
+        "an empty value is unset"
+    );
     for off in ["0", "off", "false", "no"] {
         assert_eq!(image_mode(Some(off)), MemoryMode::Dedicated, "{off}");
     }

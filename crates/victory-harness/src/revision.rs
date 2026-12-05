@@ -10,7 +10,9 @@ pub struct Revision {
 }
 
 pub fn current() -> Revision {
-    let Some(root) = root() else { return Revision::default() };
+    let Some(root) = root() else {
+        return Revision::default();
+    };
     let commit = git(&root, &["rev-parse", "HEAD"])
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
@@ -19,13 +21,19 @@ pub fn current() -> Revision {
 }
 
 fn root() -> Option<PathBuf> {
-    git(Path::new("."), &["rev-parse", "--show-toplevel"])
-        .map(|text| PathBuf::from(text.trim()))
+    git(Path::new("."), &["rev-parse", "--show-toplevel"]).map(|text| PathBuf::from(text.trim()))
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).current_dir(root).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

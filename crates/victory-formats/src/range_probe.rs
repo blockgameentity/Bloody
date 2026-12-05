@@ -369,5 +369,5 @@ impl Reduction {
 mod reduce;
 mod report;
 
-pub use reduce::{probe, Channel, Probe};
+pub use reduce::{Channel, Probe, probe};
 pub use report::{Pass, Report, Stats};

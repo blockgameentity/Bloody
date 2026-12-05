@@ -42,7 +42,10 @@ impl Press {
         match (self.from, self.to) {
             // An interval, on one clock or across both.
             (Some(from), Some(to)) => {
-                matches!((reached(from, now, frame), reached(to, now, frame)), (Some(true), Some(false)))
+                matches!(
+                    (reached(from, now, frame), reached(to, now, frame)),
+                    (Some(true), Some(false))
+                )
             }
             (Some(When::Seconds(start)), None) => (start..start + HOLD).contains(&now),
             (Some(When::Frame(first)), None) => {
@@ -78,7 +81,9 @@ impl Script {
     pub fn frames(&self) -> usize {
         self.presses
             .iter()
-            .filter(|p| matches!(p.from, Some(When::Frame(_))) || matches!(p.to, Some(When::Frame(_))))
+            .filter(|p| {
+                matches!(p.from, Some(When::Frame(_))) || matches!(p.to, Some(When::Frame(_)))
+            })
             .count()
     }
 
@@ -98,19 +103,31 @@ impl Script {
 pub fn parse(raw: &str, step: bool) -> Script {
     let mut script = Script::default();
     for entry in raw.split(',') {
-        let Some((at, btn)) = entry.trim().split_once(':') else { continue };
+        let Some((at, btn)) = entry.trim().split_once(':') else {
+            continue;
+        };
         let Some(bit) = button(btn) else { continue };
         if let Some(frame) = frame_at(at) {
             if !step {
                 refused(&mut script, entry.trim());
             } else {
-                script.presses.push(Press { bit, from: Some(When::Frame(frame)), to: None });
+                script.presses.push(Press {
+                    bit,
+                    from: Some(When::Frame(frame)),
+                    to: None,
+                });
             }
             continue;
         }
-        let Some((from, to)) = interval(at) else { continue };
+        let Some((from, to)) = interval(at) else {
+            continue;
+        };
         let ends = (Some(When::Seconds(from)), to.map(When::Seconds));
-        script.presses.push(Press { bit, from: ends.0, to: ends.1 });
+        script.presses.push(Press {
+            bit,
+            from: ends.0,
+            to: ends.1,
+        });
     }
     script
 }
@@ -239,12 +256,25 @@ mod tests {
 
     #[test]
     fn a_bad_frame_entry_is_skipped() {
-        for raw in ["f:A", "f:", "Fx:B", "f-1:A", "f+1:A", "f1.5:A", "f: A", "f:A,2.8:B"] {
+        for raw in [
+            "f:A",
+            "f:",
+            "Fx:B",
+            "f-1:A",
+            "f+1:A",
+            "f1.5:A",
+            "f: A",
+            "f:A,2.8:B",
+        ] {
             let s = parse(raw, true);
             assert!(s.refused.is_empty(), "{raw:?} is not a frame");
             assert_eq!(s.frames(), 0, "{raw:?}");
             // The times around it still run.
-            assert_eq!(s.presses.len(), usize::from(raw.ends_with("2.8:B")), "{raw:?}");
+            assert_eq!(
+                s.presses.len(),
+                usize::from(raw.ends_with("2.8:B")),
+                "{raw:?}"
+            );
         }
     }
 

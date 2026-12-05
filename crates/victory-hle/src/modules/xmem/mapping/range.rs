@@ -33,8 +33,12 @@ fn gaps(lowest: usize, highest: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = lowest;
     for line in maps.lines() {
-        let Some((range, _)) = line.split_once(' ') else { continue };
-        let Some((a, b)) = range.split_once('-') else { continue };
+        let Some((range, _)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((a, b)) = range.split_once('-') else {
+            continue;
+        };
         let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
             continue;
         };

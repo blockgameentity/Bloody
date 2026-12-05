@@ -14,10 +14,7 @@ const MAX_HITS: usize = 64;
 pub fn find_string(data: &[u8], info: &ImageInfo, needle: &str) -> Result<()> {
     anyhow::ensure!(!needle.is_empty(), "--find-string wants a non-empty string");
     let utf8_finder = memmem::Finder::new(needle.as_bytes());
-    let utf16_bytes: Vec<u8> = needle
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let utf16_bytes: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let utf16_finder = memmem::Finder::new(&utf16_bytes);
 
     let mut total = 0usize;
@@ -151,8 +148,12 @@ fn scan_range(
     end_rva: u32,
     target_vas: &Want,
 ) -> Vec<(u32, u32, u32, String)> {
-    let Some(bytes) = slice_rva(data, info, begin_rva, end_rva.saturating_sub(begin_rva) as usize)
-    else {
+    let Some(bytes) = slice_rva(
+        data,
+        info,
+        begin_rva,
+        end_rva.saturating_sub(begin_rva) as usize,
+    ) else {
         return Vec::new();
     };
     let start_va = info.image_base + begin_rva as u64;
@@ -164,10 +165,13 @@ fn scan_range(
         let hit = match target_vas {
             Want::Targets(vas) => {
                 (instr.is_ip_rel_memory_operand() && vas.contains(&instr.ip_rel_memory_address()))
-                    || (instr.near_branch_target() != 0 && vas.contains(&instr.near_branch_target()))
+                    || (instr.near_branch_target() != 0
+                        && vas.contains(&instr.near_branch_target()))
             }
             Want::Disp(value) => (0..instr.op_count()).any(|i| match instr.op_kind(i) {
-                OpKind::Memory => !instr.is_ip_rel_memory_operand() && instr.memory_displacement64() == *value,
+                OpKind::Memory => {
+                    !instr.is_ip_rel_memory_operand() && instr.memory_displacement64() == *value
+                }
                 OpKind::Immediate8
                 | OpKind::Immediate16
                 | OpKind::Immediate32
@@ -266,7 +270,11 @@ fn pdata_gaps(info: &ImageInfo, funcs: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut sorted = funcs.to_vec();
     sorted.sort_unstable();
     let mut gaps = Vec::new();
-    for s in info.sections.iter().filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 && s.file_size > 0) {
+    for s in info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 && s.file_size > 0)
+    {
         let (start, end) = (s.rva, s.rva + s.file_size);
         let mut at = start;
         for &(b, e) in sorted.iter().filter(|(b, e)| *e > start && *b < end) {
@@ -348,7 +356,10 @@ mod tests {
         assert_eq!(expand_ascii_start(ascii, 7), 1);
         assert_eq!(read_ascii_preview(&ascii[1..]), "hello world");
 
-        let utf16: Vec<u8> = "GameInput\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16: Vec<u8> = "GameInput\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         assert_eq!(expand_utf16_start(&utf16, 8), 0);
         assert_eq!(read_utf16_preview(&utf16), "GameInput");
     }

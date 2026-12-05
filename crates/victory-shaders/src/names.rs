@@ -40,7 +40,9 @@ pub fn scan(data: &[u8], threads: usize) -> Vec<(String, String)> {
             s.spawn(|| {
                 let mut local = Vec::new();
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Source::Packed(record) = job else { continue };
+                    let Source::Packed(record) = job else {
+                        continue;
+                    };
                     let Some(name) = record.name else { continue };
                     let Some(bytes) = job.bytes() else { continue };
                     local.push((hash16(&bytes), clean(name)));
@@ -62,13 +64,25 @@ pub fn hash16(container: &[u8]) -> String {
 
 /// A record name as a line can carry it (no whitespace, no control bytes).
 fn clean(name: &str) -> String {
-    name.chars().map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c }).collect()
+    name.chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The archive's size and modification time.
 pub fn stamp(archive: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(archive).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
     Some((meta.len(), modified.as_secs()))
 }
 
@@ -118,7 +132,9 @@ pub fn load(path: &Path, archive: &Path) -> Option<HashMap<String, String>> {
 pub fn short(name: &str) -> &str {
     let name = name.strip_suffix("_Wrapped").unwrap_or(name);
     match name.rsplit_once('_') {
-        Some((head, tail)) if tail.len() >= 8 && tail.chars().all(|c| c.is_ascii_hexdigit()) => head,
+        Some((head, tail)) if tail.len() >= 8 && tail.chars().all(|c| c.is_ascii_hexdigit()) => {
+            head
+        }
         _ => name,
     }
 }
@@ -133,7 +149,10 @@ pub fn prefix(name: &str) -> Option<&str> {
     if let Some((module, _)) = name.split_once(':') {
         return (!module.is_empty()).then_some(module);
     }
-    let name = STAGES.iter().find_map(|s| name.strip_prefix(s)).unwrap_or(name);
+    let name = STAGES
+        .iter()
+        .find_map(|s| name.strip_prefix(s))
+        .unwrap_or(name);
     let head = name.split(['_', ' ']).next().unwrap_or("");
     (!head.is_empty()).then_some(head)
 }
@@ -154,7 +173,11 @@ fn open() -> Option<HashMap<String, String>> {
     if let Some(saved) = &saved
         && let Some(table) = load(saved, &archive)
     {
-        tracing::info!(tables = table.len(), ms = began.elapsed().as_millis() as u64, "shader names");
+        tracing::info!(
+            tables = table.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "shader names"
+        );
         return Some(table);
     }
     let file = std::fs::File::open(&archive).ok()?;
@@ -196,7 +219,12 @@ pub fn use_archive(saved: Option<PathBuf>, archive: PathBuf) {
 
 /// The title's name for `hash16`, short form, if the table has one yet.
 pub fn name_of(hash: &str) -> Option<String> {
-    INDEX.get().as_ref()?.as_ref()?.get(hash).map(|n| short(n).to_owned())
+    INDEX
+        .get()
+        .as_ref()?
+        .as_ref()?
+        .get(hash)
+        .map(|n| short(n).to_owned())
 }
 
 /// A hash as a line should carry it: `5983e7a1cb6cacb2`, or
@@ -228,7 +256,9 @@ pub fn archive_under(roots: &[PathBuf]) -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
-        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
         for entry in entries.filter_map(Result::ok) {
             let candidate = entry.path().join("shaders.rpf");
             if candidate.is_file() {
@@ -246,8 +276,14 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_a_stale_stamp_is_refused() {
         let entries = vec![
-            ("0123456789abcdef".to_owned(), "PS_A_0011223344556677_Wrapped".to_owned()),
-            ("fedcba9876543210".to_owned(), "meshlet_culling:CS_Batch".to_owned()),
+            (
+                "0123456789abcdef".to_owned(),
+                "PS_A_0011223344556677_Wrapped".to_owned(),
+            ),
+            (
+                "fedcba9876543210".to_owned(),
+                "meshlet_culling:CS_Batch".to_owned(),
+            ),
         ];
         let text = render((10, 20), &entries);
         let table = parse(&text, (10, 20)).expect("current");
@@ -259,15 +295,24 @@ mod tests {
 
     #[test]
     fn short_names_drop_the_title_suffix_only() {
-        assert_eq!(short("PS_IntegrateEnvBRDF_9f8e7d6c5b4a3921_Wrapped"), "PS_IntegrateEnvBRDF");
+        assert_eq!(
+            short("PS_IntegrateEnvBRDF_9f8e7d6c5b4a3921_Wrapped"),
+            "PS_IntegrateEnvBRDF"
+        );
         assert_eq!(short("PS_IntegrateEnvBRDF_Wrapped"), "PS_IntegrateEnvBRDF");
-        assert_eq!(short("meshlet_culling:CS_BatchCullBatchCSMeshlets"), "meshlet_culling:CS_BatchCullBatchCSMeshlets");
+        assert_eq!(
+            short("meshlet_culling:CS_BatchCullBatchCSMeshlets"),
+            "meshlet_culling:CS_BatchCullBatchCSMeshlets"
+        );
         assert_eq!(short("CS_Blur_H"), "CS_Blur_H");
     }
 
     #[test]
     fn an_effect_drops_the_stage_and_the_words_after_the_first() {
-        assert_eq!(prefix("PS_IntegrateEnvBRDF_9f8e7d6c5b4a3921_Wrapped"), Some("IntegrateEnvBRDF"));
+        assert_eq!(
+            prefix("PS_IntegrateEnvBRDF_9f8e7d6c5b4a3921_Wrapped"),
+            Some("IntegrateEnvBRDF")
+        );
         assert_eq!(prefix("CS_Bloom_Down"), Some("Bloom"));
         assert_eq!(prefix("meshlet_culling:CS_Batch"), Some("meshlet_culling"));
         assert_eq!(prefix("Untitled"), Some("Untitled"));

@@ -53,7 +53,9 @@ impl<'a> Operands<'a> {
         // `align_of::<u32>()` is 4 and the module's start is at least
         // 4-aligned (a `Vec<u8>`'s allocation), but the operand range's
         // offset is a whole number of words, so it is 4-aligned too.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u32>(), self.words.len() / 4) }
+        unsafe {
+            std::slice::from_raw_parts(self.words.as_ptr().cast::<u32>(), self.words.len() / 4)
+        }
     }
 }
 

@@ -136,7 +136,12 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
     }
     drop(t);
     victory_gpu::counters::memory::physical_allocated(flags, n as u64);
-    tracing::debug!(n, flags = format_args!("{flags:#x}"), first, "XMemAllocatePhysicalPages");
+    tracing::debug!(
+        n,
+        flags = format_args!("{flags:#x}"),
+        first,
+        "XMemAllocatePhysicalPages"
+    );
     for index in 0..n {
         // SAFETY: caller provides room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -239,7 +244,12 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         let t = table().read();
         numbers.iter().map(|&num| t.get(num).cloned()).collect()
     };
-    note_map("XMemMapPhysicalPagesScatter", addrs.first().map_or(0, |a| *a as usize), numbers, &slices);
+    note_map(
+        "XMemMapPhysicalPagesScatter",
+        addrs.first().map_or(0, |a| *a as usize),
+        numbers,
+        &slices,
+    );
     #[cfg(target_os = "linux")]
     {
         for (&addr, slice) in addrs.iter().zip(&slices) {
@@ -347,7 +357,11 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     #[cfg(target_os = "linux")]
     if let Some(first) = slices.first() {
         let at = super::alias::shown_at(first).first().copied().unwrap_or(0);
-        victory_gpu::counters::memory::wrote(victory_gpu::counters::memory::Writer::DStorage, at as u64, data.len() as u64);
+        victory_gpu::counters::memory::wrote(
+            victory_gpu::counters::memory::Writer::DStorage,
+            at as u64,
+            data.len() as u64,
+        );
     }
     #[cfg(target_os = "linux")]
     for slice in &slices {
@@ -365,7 +379,12 @@ fn write_page(slice: &PageSlice, within: usize, bytes: &[u8]) -> bool {
         let position = (slice.index * PAGE + within + at) as libc::off_t;
         // SAFETY: an owned memfd, and a buffer that lives across the call.
         let n = unsafe {
-            libc::pwrite(slice.backing.fd, bytes[at..].as_ptr().cast(), bytes.len() - at, position)
+            libc::pwrite(
+                slice.backing.fd,
+                bytes[at..].as_ptr().cast(),
+                bytes.len() - at,
+                position,
+            )
         };
         if n <= 0 {
             return false;

@@ -358,16 +358,26 @@ fn s_cmpk_eq_i32_compares_with_its_immediate() {
         vgprs: 8,
         layout: vec![],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let translation = crate::driver::translate_program(&program).expect("it translates");
-    let bytes: Vec<u8> = translation.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = translation
+        .spirv
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     let Some(text) = crate::disasm::disassemble_spv(&bytes) else {
         return; // no spirv-dis on this machine
     };
     assert!(text.contains("OpIEqual"), "no compare:\n{text}");
-    assert!(text.contains("1024"), "the immediate is not the compared constant:\n{text}");
+    assert!(
+        text.contains("1024"),
+        "the immediate is not the compared constant:\n{text}"
+    );
 }
 
 /// A compute program of `words`, translated to a module `spirv-val` accepts.
@@ -456,7 +466,10 @@ fn m0_relative_vgpr_moves_select_over_the_register_range() {
     );
     // movreld selects over v2..v7 (6), movrels over v4..v7 (4).
     let selects = count(&module, Op::Select);
-    assert!(selects >= 10, "one select per register in range, got {selects}");
+    assert!(
+        selects >= 10,
+        "one select per register in range, got {selects}"
+    );
 }
 
 /// `ds_swizzle_b32` is a subgroup shuffle in both its modes.
@@ -596,4 +609,3 @@ fn a_wave64_program_declares_the_width_of_its_subgroup() {
          and every group operation covers half the wave"
     );
 }
-

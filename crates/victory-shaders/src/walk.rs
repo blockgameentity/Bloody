@@ -68,7 +68,11 @@ pub trait Translator: Send + Sync {
     /// it does and I cannot read it" — a claim a reader cannot follow is a
     /// refusal, not an empty answer.
     fn split<'a>(&self, bytes: &'a [u8]) -> std::result::Result<Vec<Cow<'a, [u8]>>, String> {
-        Ok(if bytes.is_empty() { Vec::new() } else { vec![Cow::Borrowed(bytes)] })
+        Ok(if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![Cow::Borrowed(bytes)]
+        })
     }
 
     /// Optional direct cache path: when `Some`, translates and caches into the
@@ -86,7 +90,8 @@ pub trait Translator: Send + Sync {
     /// `Ok` is every module it produced; `Err` is the reason it produced none,
     /// and a refusal is the only way to say "I could not", because `Ok` with no
     /// modules means "there was no shader here".
-    fn translate(&self, path: &Path, container: &[u8]) -> std::result::Result<Vec<Vec<u8>>, String>;
+    fn translate(&self, path: &Path, container: &[u8])
+    -> std::result::Result<Vec<Vec<u8>>, String>;
 }
 
 /// A pre-compile run: its roots, its cache and the translator.
@@ -263,7 +268,9 @@ impl Precompile {
             key: Some(key),
             files: records.into_iter().collect(),
         };
-        manifest.write(&self.manifest).context("writing the manifest")?;
+        manifest
+            .write(&self.manifest)
+            .context("writing the manifest")?;
 
         for (path, reason) in state.failures.lock().iter() {
             tracing::warn!(path = %path.display(), reason = %reason, "shader refused");
@@ -489,7 +496,10 @@ impl State {
         // which worker finished first.
         let results: Vec<_> = {
             use rayon::prelude::*;
-            containers.par_iter().map(|container| self.container(path, container)).collect()
+            containers
+                .par_iter()
+                .map(|container| self.container(path, container))
+                .collect()
         };
         let (mut refusals, mut first) = (0usize, None);
         for (container, result) in containers.iter().zip(results) {
@@ -507,13 +517,18 @@ impl State {
                 }
             }
         }
-        self.containers.fetch_add(containers.len(), Ordering::Relaxed);
-        self.refused_containers.fetch_add(refusals, Ordering::Relaxed);
+        self.containers
+            .fetch_add(containers.len(), Ordering::Relaxed);
+        self.refused_containers
+            .fetch_add(refusals, Ordering::Relaxed);
         // One bad container in a file is that file's refusal, and the record
         // names it: a run must never pass because a failure was averaged away
         // with a success. What did translate is kept.
         if let Some(reason) = first {
-            let mut entry = refused(format!("{refusals} of {} container(s) refused; the first: {reason}", containers.len()));
+            let mut entry = refused(format!(
+                "{refusals} of {} container(s) refused; the first: {reason}",
+                containers.len()
+            ));
             entry.entries = entries;
             return entry;
         }
@@ -546,7 +561,9 @@ impl State {
         }
         // A container already in the store is a hit even when the file is new:
         // the same shader reached through two containers is one entry.
-        if let Some(stored) = self.cache.read(&CacheKey::new(&Converter0(&self.translator), container))
+        if let Some(stored) = self
+            .cache
+            .read(&CacheKey::new(&Converter0(&self.translator), container))
         {
             return Ok((modules(&stored).map_or(0, |m| m.len()), None));
         }
@@ -570,8 +587,6 @@ impl State {
             }
         }
     }
-
-
 }
 
 /// The translation already in hand, in the shape `Cache` stores: one entry per
@@ -698,7 +713,11 @@ mod tests {
         fn key(&self) -> [u8; 16] {
             self.key
         }
-        fn translate(&self, _path: &Path, bytes: &[u8]) -> std::result::Result<Vec<Vec<u8>>, String> {
+        fn translate(
+            &self,
+            _path: &Path,
+            bytes: &[u8],
+        ) -> std::result::Result<Vec<Vec<u8>>, String> {
             self.runs.fetch_add(1, Ordering::Relaxed);
             if bytes.starts_with(b"REFUSE") {
                 return Err("test refusal".into());
@@ -756,7 +775,10 @@ mod tests {
         let translator = Upper::new(1, b"v1");
         let (first, _) = fixture.run(Arc::clone(&translator));
         assert_eq!(first.considered, 4);
-        assert_eq!(first.translated, 3, "three files read: two shaders and the empty one");
+        assert_eq!(
+            first.translated, 3,
+            "three files read: two shaders and the empty one"
+        );
         assert_eq!(first.refused, 1, "the refusal is recorded, not fatal");
         assert!(first.read_bytes > 0, "the first run reads the files");
         assert_eq!(
@@ -863,7 +885,10 @@ mod tests {
         let second = Upper::new(2, b"v2");
         let (stats, _) = fixture.run(Arc::clone(&second));
         assert_eq!(stats.cached, 0, "no record is current for a new key");
-        assert_eq!(stats.translated, 3, "the key changed, so the files are read");
+        assert_eq!(
+            stats.translated, 3,
+            "the key changed, so the files are read"
+        );
         assert!(stats.read_bytes > 0);
     }
 
@@ -876,7 +901,10 @@ mod tests {
         // the cache again rather than trusting the record.
         let second = Upper::new(2, b"v1");
         let (stats, _) = fixture.run(Arc::clone(&second));
-        assert_eq!(stats.cached, 4, "the key is unchanged, so the records stand");
+        assert_eq!(
+            stats.cached, 4,
+            "the key is unchanged, so the records stand"
+        );
     }
 
     #[test]
@@ -953,7 +981,10 @@ mod tests {
         assert_eq!(stats.considered, 0);
         let read = Manifest::read(&manifest);
         assert!(read.is_empty());
-        assert!(read.key.is_some(), "the manifest names the translator it is for");
+        assert!(
+            read.key.is_some(),
+            "the manifest names the translator it is for"
+        );
     }
 
     #[test]
@@ -972,7 +1003,10 @@ mod tests {
     fn a_truncated_entry_reads_as_none_rather_than_a_short_slice() {
         assert!(modules(&[]).unwrap().is_empty());
         assert!(modules(&[1, 0, 0, 0]).is_none(), "a length with no bytes");
-        assert!(modules(&[5, 0, 0, 0, b'a']).is_none(), "a length past the end");
+        assert!(
+            modules(&[5, 0, 0, 0, b'a']).is_none(),
+            "a length past the end"
+        );
     }
 
     /// `modules` is the reader; this alias keeps the test readable.

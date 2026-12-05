@@ -109,7 +109,10 @@ mod tests {
 
     #[test]
     fn a_truncated_or_oversized_header_is_refused_by_name() {
-        assert_eq!(Blob::from_bytes(vec![1, 2], 1024), Err(BlobError::Truncated));
+        assert_eq!(
+            Blob::from_bytes(vec![1, 2], 1024),
+            Err(BlobError::Truncated)
+        );
         let blob = Blob::compress(&[0u8; 8192]);
         assert!(matches!(
             Blob::from_bytes(blob.as_bytes().to_vec(), 1024),

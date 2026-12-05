@@ -17,9 +17,9 @@
 //! display or no event loop, and the caller falls back to whatever it does
 //! without one.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -182,8 +182,7 @@ impl Screen {
 
     /// Whether the window should close itself now.
     fn should_close(&self) -> bool {
-        self.finished
-            .is_some_and(|at| at.elapsed() >= CLOSE_AFTER)
+        self.finished.is_some_and(|at| at.elapsed() >= CLOSE_AFTER)
     }
 
     /// Puts the current line in the title.

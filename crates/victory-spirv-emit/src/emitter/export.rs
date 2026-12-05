@@ -41,10 +41,7 @@ impl<'a> Emitter<'a> {
         // all. Said out loud rather than dropped, because the silence was a
         // whole black frame.
         let Some(row) = self.interface.output(&export.target).cloned() else {
-            if matches!(
-                export.target,
-                victory_shader::io::Target::Position(_)
-            ) {
+            if matches!(export.target, victory_shader::io::Target::Position(_)) {
                 return Err(Error::Unsupported {
                     offset: inst.machine.offset,
                     what: "a position export with no gl_Position to write",
@@ -109,7 +106,9 @@ impl<'a> Emitter<'a> {
         // `VICTORY_FRAGMENT_TEST_ONLY=<hash>[,<hash>]`: paint only those
         // programs, so a draw that adds nothing to a frame whose last pass is a
         // full-screen blit (red everywhere) shows where its own fragments land.
-        let only = std::env::var("VICTORY_FRAGMENT_TEST_ONLY").ok().filter(|v| !v.is_empty());
+        let only = std::env::var("VICTORY_FRAGMENT_TEST_ONLY")
+            .ok()
+            .filter(|v| !v.is_empty());
         let chosen = only.as_deref().is_none_or(|list| {
             let program = victory_shader::emit::program();
             !program.is_empty() && list.split(',').any(|h| program.starts_with(h.trim()))
@@ -257,7 +256,8 @@ impl<'a> Emitter<'a> {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                    let mapped: Vec<(String, Option<String>)> = export.values
+                    let mapped: Vec<(String, Option<String>)> = export
+                        .values
                         .iter()
                         .take(n as usize)
                         .map(|v| {
@@ -277,8 +277,7 @@ impl<'a> Emitter<'a> {
             let zero = b.constant_i32(0);
             let mut parts = Vec::with_capacity(n as usize);
             for k in 0..n {
-                let present = export.values[k as usize]
-                    .and_then(|value| self.load_i32(b, value));
+                let present = export.values[k as usize].and_then(|value| self.load_i32(b, value));
                 let id = match present {
                     Some(bits) => {
                         // `bits != 0` as 0.0 or 1.0: no float interpretation.

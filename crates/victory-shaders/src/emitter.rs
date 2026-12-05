@@ -172,7 +172,8 @@ fn refused(reason: String) -> String {
 
 /// Answers whether a DXBC header's total size is usable.
 fn total_size(header: &[u8]) -> Option<usize> {
-    let size = u32::from_le_bytes([header[0x18], header[0x19], header[0x1A], header[0x1B]]) as usize;
+    let size =
+        u32::from_le_bytes([header[0x18], header[0x19], header[0x1A], header[0x1B]]) as usize;
     (size >= 0x20).then_some(size)
 }
 
@@ -209,8 +210,9 @@ pub fn split(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
                 rest.len()
             ));
         }
-        let size = total_size(rest)
-            .ok_or_else(|| format!("a DXBC container at {at:#x} states an impossible total size"))?;
+        let size = total_size(rest).ok_or_else(|| {
+            format!("a DXBC container at {at:#x} states an impossible total size")
+        })?;
         if size > rest.len() {
             return Err(format!(
                 "a DXBC container at {at:#x} states {size} bytes but only {} remain",
@@ -249,7 +251,8 @@ impl Translator for Emitter {
         // as is found by their magic -- or the gate sees none of a title that
         // packs its shaders (this one: all of them, in `shaders.rpf`).
         if bytes.starts_with(b"DXBC") {
-            return split(bytes).map(|all| all.into_iter().map(std::borrow::Cow::Borrowed).collect());
+            return split(bytes)
+                .map(|all| all.into_iter().map(std::borrow::Cow::Borrowed).collect());
         }
         // Unpacked in parallel: an archive's records are independent deflate
         // streams, ~26,000 of them in this title's `shaders.rpf`.
@@ -257,9 +260,9 @@ impl Translator for Emitter {
         crate::sources::sources(bytes)
             .par_iter()
             .map(|source| {
-                source
-                    .bytes()
-                    .ok_or_else(|| format!("a packed shader record {} does not unpack", source.label()))
+                source.bytes().ok_or_else(|| {
+                    format!("a packed shader record {} does not unpack", source.label())
+                })
             })
             .collect()
     }

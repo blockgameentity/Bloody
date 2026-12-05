@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::budget::Budget;
 use crate::cli::Options;
-use crate::report::{json_list, json_quoted};
 use crate::gpu_bisect::failed;
+use crate::report::{json_list, json_quoted};
 
 pub fn run(options: &Options, budget: &Budget, good: &str, bad: &str) -> Result<()> {
     let root = workspace_root()?;
@@ -23,15 +23,30 @@ pub fn run(options: &Options, budget: &Budget, good: &str, bad: &str) -> Result<
         options.out = root.join(&options.out);
     }
     std::fs::create_dir_all(&options.out)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
     let mut log = Vec::new();
-    check_revision(&options, budget, &root, good, "known-good", true, now, &mut log)?;
+    check_revision(
+        &options,
+        budget,
+        &root,
+        good,
+        "known-good",
+        true,
+        now,
+        &mut log,
+    )?;
     let revisions = revisions(&root, good, bad)?;
     if revisions.is_empty() {
         bail!("--bisect {good}: there are no commits between it and HEAD");
     }
-    let Some((last, rest)) = revisions.split_last() else { unreachable!() };
-    if !check_revision(&options, budget, &root, last, "current", false, now, &mut log)? {
+    let Some((last, rest)) = revisions.split_last() else {
+        unreachable!()
+    };
+    if !check_revision(
+        &options, budget, &root, last, "current", false, now, &mut log,
+    )? {
         bail!("--bisect current HEAD {last} is not bad: there is no regression to find");
     }
     if rest.is_empty() {
@@ -41,7 +56,16 @@ pub fn run(options: &Options, budget: &Budget, good: &str, bad: &str) -> Result<
     let mut upper = rest.len() - 1;
     while lower < upper {
         let middle = lower + (upper - lower) / 2;
-        if check_revision(&options, budget, &root, &rest[middle], "candidate", false, now, &mut log)? {
+        if check_revision(
+            &options,
+            budget,
+            &root,
+            &rest[middle],
+            "candidate",
+            false,
+            now,
+            &mut log,
+        )? {
             upper = middle;
         } else {
             lower = middle + 1;
@@ -79,7 +103,10 @@ fn check_revision(
     now: u128,
     log: &mut Vec<String>,
 ) -> Result<bool> {
-    let safe: String = revision.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let safe: String = revision
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
     let out = base.out.join(format!("{role}-{safe}-{now}"));
     let worktree = out.join("checkout");
     remove_worktree(root, &worktree)?;
@@ -105,7 +132,11 @@ fn check_revision(
     std::fs::write(out.join("build.stdout"), &built.stdout)?;
     std::fs::write(out.join("build.stderr"), &built.stderr)?;
     let mut bad = !built.status.success();
-    let mut verdict = if bad { "BUILD FAILED".to_owned() } else { String::new() };
+    let mut verdict = if bad {
+        "BUILD FAILED".to_owned()
+    } else {
+        String::new()
+    };
     if !bad {
         match crate::soak_run::soak(&options, budget.max_rss << 20, 1) {
             Ok(report) => {
@@ -119,19 +150,27 @@ fn check_revision(
             }
         }
     }
-    log.push(format!("step          {revision} {verdict} ({})", if bad { "bad" } else { "good" }));
+    log.push(format!(
+        "step          {revision} {verdict} ({})",
+        if bad { "bad" } else { "good" }
+    ));
     if worktree.join(".git").exists() {
         std::fs::remove_dir_all(worktree.join("target"))?;
     }
     remove_worktree(root, &worktree)?;
     if expect_good && bad {
-        bail!("--bisect good revision {revision} is not good: {verdict}; see {}", out.display());
+        bail!(
+            "--bisect good revision {revision} is not good: {verdict}; see {}",
+            out.display()
+        );
     }
     Ok(bad)
 }
 
 fn workspace_root() -> Result<PathBuf> {
-    let output = Command::new("git").args(["rev-parse", "--show-toplevel"]).output()?;
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
     success(output).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_owned()))
 }
 
@@ -146,7 +185,10 @@ fn ensure_clean(root: &Path) -> Result<()> {
 fn revisions(root: &Path, good: &str, bad: &str) -> Result<Vec<String>> {
     let output = git(root, &["rev-list", "--reverse", &format!("{good}..{bad}")]).output()?;
     let output = success(output)?;
-    Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn remove_worktree(root: &Path, path: &Path) -> Result<()> {
@@ -162,7 +204,10 @@ fn remove_worktree(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn map_command(command: &[OsString], root: &Path, worktree: &Path) -> Vec<OsString> {
-    command.iter().map(|arg| map_arg(arg, root, worktree)).collect()
+    command
+        .iter()
+        .map(|arg| map_arg(arg, root, worktree))
+        .collect()
 }
 
 fn map_arg(arg: &OsStr, root: &Path, worktree: &Path) -> OsString {
@@ -198,9 +243,25 @@ mod tests {
     fn maps_workspace_binaries_and_leaves_title_data_alone() {
         let root = Path::new("/work/repo");
         let checkout = Path::new("/tmp/checkout");
-        assert_eq!(map_arg(OsStr::new("target/debug/victory"), root, checkout), OsString::from("/tmp/checkout/target/debug/victory"));
-        assert_eq!(map_arg(OsStr::new("victory"), root, checkout), OsString::from("victory"));
-        assert_eq!(map_arg(OsStr::new("/data/game.exe"), root, checkout), OsString::from("/data/game.exe"));
-        assert_eq!(map_arg(OsStr::new("/work/repo/target/debug/victory"), root, checkout), OsString::from("/tmp/checkout/target/debug/victory"));
+        assert_eq!(
+            map_arg(OsStr::new("target/debug/victory"), root, checkout),
+            OsString::from("/tmp/checkout/target/debug/victory")
+        );
+        assert_eq!(
+            map_arg(OsStr::new("victory"), root, checkout),
+            OsString::from("victory")
+        );
+        assert_eq!(
+            map_arg(OsStr::new("/data/game.exe"), root, checkout),
+            OsString::from("/data/game.exe")
+        );
+        assert_eq!(
+            map_arg(
+                OsStr::new("/work/repo/target/debug/victory"),
+                root,
+                checkout
+            ),
+            OsString::from("/tmp/checkout/target/debug/victory")
+        );
     }
 }

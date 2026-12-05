@@ -77,7 +77,9 @@ pub fn soak_with_env(
             options.out.join(path)
         }
     });
-    let _ = timeline_path.as_ref().map(|path| std::fs::remove_file(path));
+    let _ = timeline_path
+        .as_ref()
+        .map(|path| std::fs::remove_file(path));
 
     let frame_dump_path = options.frame_dump.then(|| {
         let p = options.out.join("frame-dump.txt");
@@ -93,7 +95,6 @@ pub fn soak_with_env(
     let fault_path = &paths.device_fault;
     let range_probe_path = &paths.range_probe;
     let trace_dt_path = &paths.trace_dt;
-
 
     let mut cmd = Command::new(&options.command[0]);
     // `--window` is the one way a soak child is not headless: it says nothing, and
@@ -132,16 +133,21 @@ pub fn soak_with_env(
                 .as_ref()
                 .map(|path| ("VICTORY_SCENARIO", path)),
         )
+        .envs(options.break_rva.as_ref().map(|v| ("VICTORY_BREAK_RVA", v)))
         .envs(
             options
-                .break_rva
+                .watch_write
                 .as_ref()
-                .map(|v| ("VICTORY_BREAK_RVA", v)),
+                .map(|v| ("VICTORY_WATCH_WRITE", v)),
         )
-        .envs(options.watch_write.as_ref().map(|v| ("VICTORY_WATCH_WRITE", v)))
         .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
         .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
-        .envs(options.screenshot.as_ref().map(|v| ("VICTORY_SCREENSHOT", v)))
+        .envs(
+            options
+                .screenshot
+                .as_ref()
+                .map(|v| ("VICTORY_SCREENSHOT", v)),
+        )
         // The directory is always stated, never left to the child's default
         // ("."): `Report::picture` reads `current.png` from this directory, and
         // a run whose capture landed in the child's working directory was a run
@@ -160,9 +166,18 @@ pub fn soak_with_env(
                 PathBuf::from(screenshot_dir(options)).join("window.png"),
             )
         }))
-        .envs(options.skip_movie.as_ref().map(|v| ("VICTORY_SKIP_MOVIE", v)))
+        .envs(
+            options
+                .skip_movie
+                .as_ref()
+                .map(|v| ("VICTORY_SKIP_MOVIE", v)),
+        )
         .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
-        .envs(options.frame_step.map(|ms| ("VICTORY_FRAME_STEP", ms.to_string())))
+        .envs(
+            options
+                .frame_step
+                .map(|ms| ("VICTORY_FRAME_STEP", ms.to_string())),
+        )
         .envs(
             options
                 .draw_limit
@@ -175,14 +190,19 @@ pub fn soak_with_env(
     // never show which way movies were asked for.
     println!(
         "movies         VICTORY_SKIP_MOVIE={}",
-        options.skip_movie.as_deref().unwrap_or("(unset: the title's own)")
+        options
+            .skip_movie
+            .as_deref()
+            .unwrap_or("(unset: the title's own)")
     );
     if let Some(line) = crate::data_dir::warning() {
         println!("{line}");
     }
     println!(
         "speed          VICTORY_SPEED={}",
-        options.speed_setting().unwrap_or_else(|| "1 (real time)".to_owned())
+        options
+            .speed_setting()
+            .unwrap_or_else(|| "1 (real time)".to_owned())
     );
     #[cfg(unix)]
     cmd.process_group(0);
@@ -249,7 +269,9 @@ pub fn soak_with_env(
         Arc::clone(&timeline_wait),
     );
 
-    let profiled = options.cpu.then(|| crate::env_banner::Hotspots::start(options));
+    let profiled = options
+        .cpu
+        .then(|| crate::env_banner::Hotspots::start(options));
     let cost_start = sample::Sample::take(child.id()).unwrap_or_default();
     let mut cost_last = cost_start;
     let mut cost_sampled = Instant::now();
@@ -303,9 +325,7 @@ pub fn soak_with_env(
         } else {
             procfs::resident_of(child.id())
         };
-        rss_peak = rss_peak
-            .max(current_rss)
-            .max(peak.load(Ordering::Relaxed));
+        rss_peak = rss_peak.max(current_rss).max(peak.load(Ordering::Relaxed));
 
         if !options.watches.is_empty() {
             let base = {
@@ -356,7 +376,11 @@ pub fn soak_with_env(
             println!("gpu guard      stopped the run: {line}");
             tracing::error!(%line, "gpu guard: the GPU driver reported trouble, run stopped");
             let card = crate::gpu_guard::classify(&line) == Some(crate::gpu_guard::Trouble::Card);
-            let kind = if card { crate::gpu_strikes::Kind::Card } else { crate::gpu_strikes::Kind::Fault };
+            let kind = if card {
+                crate::gpu_strikes::Kind::Card
+            } else {
+                crate::gpu_strikes::Kind::Fault
+            };
             crate::gpu_strikes::record(kind, Some(child.id()), &line);
             vram_sampler.halt();
             end(&mut child);
@@ -383,12 +407,25 @@ pub fn soak_with_env(
             stall_kind = crate::stall_fmt::classify_stall(delta.cpu_ticks, delta.read_bytes);
             if frozen {
                 let ms = timeline_wait.load(Ordering::Acquire);
-                stall_kind = format!("GPU TIMELINE FROZEN ({ms} ms on one submission; {stall_kind})");
+                stall_kind =
+                    format!("GPU TIMELINE FROZEN ({ms} ms on one submission; {stall_kind})");
                 // A frozen timeline is a hung channel whether or not the driver
                 // logged an Xid (07:22:53 logged none, and the card died at 07:24).
                 vram_sampler.halt();
-                let what = format!("GPU timeline frozen {ms} ms: {}", options.command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
-                crate::gpu_strikes::record(crate::gpu_strikes::Kind::Frozen, Some(child.id()), &what);
+                let what = format!(
+                    "GPU timeline frozen {ms} ms: {}",
+                    options
+                        .command
+                        .iter()
+                        .map(|a| a.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                crate::gpu_strikes::record(
+                    crate::gpu_strikes::Kind::Frozen,
+                    Some(child.id()),
+                    &what,
+                );
             }
             waiting_in = procfs::wchan_of(child.id());
             waiting_threads = procfs::threads_of(child.id());
@@ -397,21 +434,29 @@ pub fn soak_with_env(
                 &procfs::capture_stall_stacks(child.id(), &tail),
             );
             end(&mut child);
-            stopped = Some(if frozen { "stalled: GPU timeline frozen" } else { "stalled: no output" });
+            stopped = Some(if frozen {
+                "stalled: GPU timeline frozen"
+            } else {
+                "stalled: no output"
+            });
             break crate::run::reap(&mut child);
         }
-        std::thread::sleep(if options.period_set || began.elapsed() >= Duration::from_secs(2) {
-            options.period
-        } else {
-            options.period.min(Duration::from_millis(5))
-        });
+        std::thread::sleep(
+            if options.period_set || began.elapsed() >= Duration::from_secs(2) {
+                options.period
+            } else {
+                options.period.min(Duration::from_millis(5))
+            },
+        );
     };
 
     let ran = began.elapsed();
     // A child still in the kernel after SIGKILL is tearing down a hung GPU
     // channel; with the desktop on the card that is the moment to stop all GPU work.
     if status.is_none()
-        && let Some(why) = stopped.and_then(|s| crate::gpu_strikes::unkillable(child.id(), s.contains("gpu") || s.contains("GPU")))
+        && let Some(why) = stopped.and_then(|s| {
+            crate::gpu_strikes::unkillable(child.id(), s.contains("gpu") || s.contains("GPU"))
+        })
     {
         tracing::error!(%why, "gpu guard: the run could not be killed");
         stopped = Some("the run could not be killed: stuck in the GPU driver");
@@ -450,8 +495,7 @@ pub fn soak_with_env(
         }
     });
     let panicked = tail.iter().any(|l| l.contains("panicked at"));
-    let crashed = (stopped.is_none()
-        && (signal.is_some() || status.is_some_and(|s| !s.success())))
+    let crashed = (stopped.is_none() && (signal.is_some() || status.is_some_and(|s| !s.success())))
         || panicked;
 
     if let Some(profiler) = profiled {
@@ -489,7 +533,9 @@ pub fn soak_with_env(
     let mut lost = crate::picture::losses(tail.iter());
     let capture = (
         options.screenshot.clone(),
-        tail.iter().filter(|l| l.contains("a screenshot was written")).count(),
+        tail.iter()
+            .filter(|l| l.contains("a screenshot was written"))
+            .count(),
         tail.iter()
             .filter(|l| l.contains("a screenshot could not be written"))
             .count(),
@@ -528,7 +574,7 @@ pub fn soak_with_env(
         lost.first = device_fault[0].chars().take(160).collect();
     }
 
-    let frame_dump =frame_dump_path
+    let frame_dump = frame_dump_path
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|text| text.lines().map(str::to_owned).collect())
@@ -587,4 +633,3 @@ pub fn soak_with_env(
         revision: crate::revision::current(),
     })
 }
-

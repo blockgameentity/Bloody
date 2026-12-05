@@ -80,7 +80,10 @@ impl Ctx {
         cmd.args(&self.argv[1..])
             .env("VICTORY_SCENARIO", &path)
             .envs(self.headless().map(|v| ("VICTORY_HEADLESS", v)))
-            .env("VICTORY_TRACE_FILE", self.out.join(format!("calls-{seed}.txt")))
+            .env(
+                "VICTORY_TRACE_FILE",
+                self.out.join(format!("calls-{seed}.txt")),
+            )
             .env("RUST_BACKTRACE", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -93,8 +96,10 @@ impl Ctx {
     fn cached(&self, seed: u64) -> (Command, PathBuf) {
         let path = self.out.join(format!("trial-{seed}.txt"));
         let mut cmd = self.base(self.headless_once());
-        cmd.env("VICTORY_SCENARIO", &path)
-            .env("VICTORY_TRACE_FILE", self.out.join(format!("calls-{seed}.txt")));
+        cmd.env("VICTORY_SCENARIO", &path).env(
+            "VICTORY_TRACE_FILE",
+            self.out.join(format!("calls-{seed}.txt")),
+        );
         (cmd, path)
     }
 }
@@ -112,11 +117,18 @@ fn sample(mut f: impl FnMut()) -> (f64, f64, f64) {
         *sample = start.elapsed().as_secs_f64() * 1000.0 / TRIALS as f64;
     }
     samples.sort_by(f64::total_cmp);
-    (samples[samples.len() / 2], samples[0], samples[samples.len() - 1])
+    (
+        samples[samples.len() / 2],
+        samples[0],
+        samples[samples.len() - 1],
+    )
 }
 
 fn report(name: &str, (m, lo, hi): (f64, f64, f64)) {
-    println!("{name:<22} {m:8.3} ms/trial   (min {lo:.3}, max {hi:.3}, spread {:.3})", hi - lo);
+    println!(
+        "{name:<22} {m:8.3} ms/trial   (min {lo:.3}, max {hi:.3}, spread {:.3})",
+        hi - lo
+    );
 }
 
 fn main() {
@@ -126,24 +138,39 @@ fn main() {
     // so this is the child with no per-trial setup at all.
     let mut built = ctx.base(ctx.headless_once());
 
-    report("fresh setup", sample(|| {
-        black_box(ctx.fresh(black_box(0)));
-    }));
-    report("cached-env setup", sample(|| {
-        black_box(ctx.cached(black_box(0)));
-    }));
-    report("child only", sample(|| {
-        let mut child = built.spawn().expect("true");
-        black_box(child.wait().expect("reaped"));
-    }));
-    report("fresh + child", sample(|| {
-        let (mut cmd, path) = ctx.fresh(black_box(0));
-        let mut child = cmd.spawn().expect("true");
-        black_box((child.wait().expect("reaped"), path));
-    }));
-    report("cached-env + child", sample(|| {
-        let (mut cmd, path) = ctx.cached(black_box(0));
-        let mut child = cmd.spawn().expect("true");
-        black_box((child.wait().expect("reaped"), path));
-    }));
+    report(
+        "fresh setup",
+        sample(|| {
+            black_box(ctx.fresh(black_box(0)));
+        }),
+    );
+    report(
+        "cached-env setup",
+        sample(|| {
+            black_box(ctx.cached(black_box(0)));
+        }),
+    );
+    report(
+        "child only",
+        sample(|| {
+            let mut child = built.spawn().expect("true");
+            black_box(child.wait().expect("reaped"));
+        }),
+    );
+    report(
+        "fresh + child",
+        sample(|| {
+            let (mut cmd, path) = ctx.fresh(black_box(0));
+            let mut child = cmd.spawn().expect("true");
+            black_box((child.wait().expect("reaped"), path));
+        }),
+    );
+    report(
+        "cached-env + child",
+        sample(|| {
+            let (mut cmd, path) = ctx.cached(black_box(0));
+            let mut child = cmd.spawn().expect("true");
+            black_box((child.wait().expect("reaped"), path));
+        }),
+    );
 }

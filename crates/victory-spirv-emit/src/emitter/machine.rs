@@ -167,7 +167,7 @@ impl<'a> Emitter<'a> {
         // may be named before it is defined -- and `machine_tail` writes it
         // after the blocks.
         Machine {
-            header: header,
+            header,
             pc,
             continue_at,
             after,

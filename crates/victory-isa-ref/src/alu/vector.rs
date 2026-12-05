@@ -6,11 +6,11 @@
 //! lane outside EXEC is not executed and keeps its old value, which
 //! [`Outputs::masked`] applies on the caller's side.
 
-use crate::float::{clamp_01, frexp_exp, frexp_mant, ldexp, max_num, min_num, mul_legacy};
 use crate::bits::{
     alignbit_b32, alignbyte_b32, ashr32, bfe, bfm_b32, lshr32, med_u32, perm_b32, reverse_bits32,
     shl32, sign_extend,
 };
+use crate::float::{clamp_01, frexp_exp, frexp_mant, ldexp, max_num, min_num, mul_legacy};
 use crate::op::{Dest, Op};
 use crate::reg::{Mask, WAVE_LANES};
 use crate::run::{Field, Operands, Outputs};
@@ -79,7 +79,10 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // upper 32 lanes, so the pair composes a full mask popcount below the
         // lane. `a` is a whole mask word here, not `a`'s bit of this lane.
         VMbcntLoU32B32 => (mbcnt(operands.qword(0) & 0xffff_ffff, lane) | b, None),
-        VMbcntHiU32B32 => (mbcnt(operands.qword(0) & 0xffff_ffff_0000_0000, lane) | b, None),
+        VMbcntHiU32B32 => (
+            mbcnt(operands.qword(0) & 0xffff_ffff_0000_0000, lane) | b,
+            None,
+        ),
 
         VAdd3U32 => (a.wrapping_add(b).wrapping_add(c), None),
         VLshlAddU32 => (shl32(b, a).wrapping_add(c), None),
@@ -116,14 +119,32 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // what the manual says these do, and `mul_add` is `v_fma_f32`'s single
         // rounding. Min/max are *not* Rust's builtins — see [`crate::float`] —
         // and the legacy multiply flushes denormals where `v_mul_f32` does not.
-        VAddF32 => (finish(operands, f32::from_bits(a) + f32::from_bits(b)), None),
-        VSubF32 => (finish(operands, f32::from_bits(a) - f32::from_bits(b)), None),
-        VMulF32 => (finish(operands, f32::from_bits(a) * f32::from_bits(b)), None),
-        VMulLegacyF32 => (finish(operands, mul_legacy(f32::from_bits(a), f32::from_bits(b))), None),
+        VAddF32 => (
+            finish(operands, f32::from_bits(a) + f32::from_bits(b)),
+            None,
+        ),
+        VSubF32 => (
+            finish(operands, f32::from_bits(a) - f32::from_bits(b)),
+            None,
+        ),
+        VMulF32 => (
+            finish(operands, f32::from_bits(a) * f32::from_bits(b)),
+            None,
+        ),
+        VMulLegacyF32 => (
+            finish(operands, mul_legacy(f32::from_bits(a), f32::from_bits(b))),
+            None,
+        ),
         // `minNum`/`maxNum`: a NaN is ignored unless both are, and -0.0 sorts
         // below +0.0.
-        VMinF32 => (finish(operands, min_num(f32::from_bits(a), f32::from_bits(b))), None),
-        VMaxF32 => (finish(operands, max_num(f32::from_bits(a), f32::from_bits(b))), None),
+        VMinF32 => (
+            finish(operands, min_num(f32::from_bits(a), f32::from_bits(b))),
+            None,
+        ),
+        VMaxF32 => (
+            finish(operands, max_num(f32::from_bits(a), f32::from_bits(b))),
+            None,
+        ),
         // `v_fma_f32` multiplies and adds with one rounding; `v_mad_f32` rounds
         // the product before adding. They differ only where the fused one is
         // not already exact, which is the whole reason both exist.
@@ -176,7 +197,11 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
 /// The clamp is `min(1.0, max(0.0, x))` on the hardware's own min/max, so a
 /// NaN result clamps to `0.0` rather than passing through.
 fn finish(operands: &Operands, value: f32) -> u32 {
-    let value = if operands.clamp() { clamp_01(value) } else { value };
+    let value = if operands.clamp() {
+        clamp_01(value)
+    } else {
+        value
+    };
     value.to_bits()
 }
 
@@ -301,7 +326,11 @@ fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
         let hit = if wide {
             predicate_u64(op, operands.qword(0), operands.qword(1))
         } else {
-            predicate(op, operands.sources[0].lane(lane), operands.sources[1].lane(lane))
+            predicate(
+                op,
+                operands.sources[0].lane(lane),
+                operands.sources[1].lane(lane),
+            )
         };
         if hit {
             mask |= 1 << lane;

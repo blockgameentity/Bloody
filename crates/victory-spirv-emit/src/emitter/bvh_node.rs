@@ -86,7 +86,10 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         }
         let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
-        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else {
+        let Fields::Image {
+            data, addr, rsrc, ..
+        } = &inst.fields
+        else {
             return Err(unsupported(inst));
         };
         let (Operand::Vector { reg, .. }, Some(first), Operand::Scalar { code, .. }) =
@@ -271,7 +274,12 @@ impl<'a> Emitter<'a> {
         ray: &[Id; 10],
         sort: Id,
     ) -> [Id; 4] {
-        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let (u32_, i32_, f32_, bool_) = (
+            self.types.u32_,
+            self.types.i32_,
+            self.types.f32_,
+            self.types.bool_,
+        );
         let glsl = self.glsl_set;
         let extent = ray[0];
         let origin = [ray[1], ray[2], ray[3]];
@@ -359,7 +367,6 @@ impl<'a> Emitter<'a> {
         let full = self.node_word_f(b, node, 4 + at);
         b.select(f32_, wide, full, half)
     }
-
 }
 
 #[cfg(test)]

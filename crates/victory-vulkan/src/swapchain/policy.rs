@@ -69,7 +69,10 @@ pub fn choose_present_mode(available: &[vk::PresentModeKHR]) -> vk::PresentModeK
         Some("mailbox") => &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
         // FIFO that drops a stale queued image for the newest (VK_KHR_present_mode_
         // fifo_latest_ready); plain FIFO when the surface does not list it.
-        Some("latest") => &[vk::PresentModeKHR::FIFO_LATEST_READY, vk::PresentModeKHR::FIFO],
+        Some("latest") => &[
+            vk::PresentModeKHR::FIFO_LATEST_READY,
+            vk::PresentModeKHR::FIFO,
+        ],
         Some("immediate") => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
         Some("vsync-off") | Some("off") => {
             &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
@@ -195,7 +198,10 @@ mod mode_tests {
     fn modes_are_named_the_way_the_switches_spell_them() {
         assert_eq!(parse_mode("fifo"), Some(vk::PresentModeKHR::FIFO));
         assert_eq!(parse_mode(" mailbox"), Some(vk::PresentModeKHR::MAILBOX));
-        assert_eq!(parse_mode("latest"), Some(vk::PresentModeKHR::FIFO_LATEST_READY));
+        assert_eq!(
+            parse_mode("latest"),
+            Some(vk::PresentModeKHR::FIFO_LATEST_READY)
+        );
         assert_eq!(parse_mode("nope"), None);
     }
 }

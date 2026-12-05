@@ -115,9 +115,7 @@ impl Button {
 
     /// The button a binding file's name means.
     pub fn from_name(name: &str) -> Option<Button> {
-        Button::ALL
-            .into_iter()
-            .find(|button| button.name() == name)
+        Button::ALL.into_iter().find(|button| button.name() == name)
     }
 
     /// The glyph a button is drawn with: the face buttons are a letter, the
@@ -162,7 +160,12 @@ mod tests {
             assert_eq!(Button::from_name(button.name()), Some(button));
             let bit = button.bit();
             assert_ne!(bit, 0, "{} has a bit", button.name());
-            assert_eq!(bits & bit, 0, "{} shares no bit with another", button.name());
+            assert_eq!(
+                bits & bit,
+                0,
+                "{} shares no bit with another",
+                button.name()
+            );
             bits |= bit;
         }
         assert_eq!(bits.count_ones(), Button::ALL.len() as u32);

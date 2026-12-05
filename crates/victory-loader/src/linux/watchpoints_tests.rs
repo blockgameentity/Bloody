@@ -2,19 +2,48 @@ use super::*;
 
 #[test]
 fn parses_watch_specs() {
-    let s = |base, deref, off, len, hits| Some(Spec { base, deref, off, len, hits });
-    assert_eq!(parse_spec("*+0x98448a8+8"), s(Base::Rva(0x98448a8), true, 8, 8, DEFAULT_HITS));
-    assert_eq!(parse_spec("+0x98448a8:8:3"), s(Base::Rva(0x98448a8), false, 0, 8, 3));
-    assert_eq!(parse_spec("0x1498448a8+0x10:4"), s(Base::Va(0x1498448a8), false, 0x10, 4, DEFAULT_HITS));
-    assert_eq!(parse_spec("*0x7f00:2::"), s(Base::Va(0x7f00), true, 0, 2, DEFAULT_HITS));
+    let s = |base, deref, off, len, hits| {
+        Some(Spec {
+            base,
+            deref,
+            off,
+            len,
+            hits,
+        })
+    };
+    assert_eq!(
+        parse_spec("*+0x98448a8+8"),
+        s(Base::Rva(0x98448a8), true, 8, 8, DEFAULT_HITS)
+    );
+    assert_eq!(
+        parse_spec("+0x98448a8:8:3"),
+        s(Base::Rva(0x98448a8), false, 0, 8, 3)
+    );
+    assert_eq!(
+        parse_spec("0x1498448a8+0x10:4"),
+        s(Base::Va(0x1498448a8), false, 0x10, 4, DEFAULT_HITS)
+    );
+    assert_eq!(
+        parse_spec("*0x7f00:2::"),
+        s(Base::Va(0x7f00), true, 0, 2, DEFAULT_HITS)
+    );
     assert_eq!(parse_spec("+0x10:3"), None);
     assert_eq!(parse_spec("nothex"), None);
 }
 
 #[test]
 fn resolves_and_aligns() {
-    let spec = Spec { base: Base::Rva(0x10), deref: false, off: 0x7f0003, len: 8, hits: 1 };
-    assert_eq!(resolve(&spec, 0x1_4000_0000), Some(0x1_4000_0000 + 0x7f0010));
+    let spec = Spec {
+        base: Base::Rva(0x10),
+        deref: false,
+        off: 0x7f0003,
+        len: 8,
+        hits: 1,
+    };
+    assert_eq!(
+        resolve(&spec, 0x1_4000_0000),
+        Some(0x1_4000_0000 + 0x7f0010)
+    );
 }
 
 static TARGET: AtomicU64 = AtomicU64::new(0);
@@ -51,7 +80,9 @@ fn a_watched_write_traps_the_writer_and_threads_made_later() {
     TARGET.store(0x1234, Ordering::Relaxed);
     assert_eq!(WATCHES[0].hits.load(Ordering::Relaxed), 1);
     assert_eq!(WATCHES[0].last.load(Ordering::Relaxed), 0x1234);
-    std::thread::spawn(|| TARGET.store(0x5678, Ordering::Relaxed)).join().unwrap();
+    std::thread::spawn(|| TARGET.store(0x5678, Ordering::Relaxed))
+        .join()
+        .unwrap();
     assert_eq!(WATCHES[0].hits.load(Ordering::Relaxed), 2);
     assert_eq!(WATCHES[0].last.load(Ordering::Relaxed), 0x5678);
     // A read is not a write.

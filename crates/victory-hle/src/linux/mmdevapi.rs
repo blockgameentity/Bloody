@@ -95,7 +95,10 @@ mod tests {
     fn the_sub_format_guids_are_the_headers() {
         assert_eq!(KSDATAFORMAT_SUBTYPE_PCM.data1, 1);
         assert_eq!(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data1, 3);
-        assert_eq!(KSDATAFORMAT_SUBTYPE_PCM.data4, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data4);
+        assert_eq!(
+            KSDATAFORMAT_SUBTYPE_PCM.data4,
+            KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data4
+        );
         assert_eq!(WAVE_FORMAT_EXTENSIBLE, 0xFFFE);
     }
 }

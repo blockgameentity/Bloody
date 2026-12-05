@@ -62,7 +62,11 @@ pub unsafe extern "win64" fn RegOpenKeyExW(
 }
 
 /// `RegOpenKeyW`: the two-argument form, which asks for all access.
-pub unsafe extern "win64" fn RegOpenKeyW(key: usize, sub_key: *const u16, result: *mut usize) -> u32 {
+pub unsafe extern "win64" fn RegOpenKeyW(
+    key: usize,
+    sub_key: *const u16,
+    result: *mut usize,
+) -> u32 {
     // SAFETY: forwarded, with the access word `RegOpenKeyExW`'s default.
     unsafe { RegOpenKeyExW(key, sub_key, 0, 0x20019, result) }
 }

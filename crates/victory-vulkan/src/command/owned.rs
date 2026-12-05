@@ -170,9 +170,7 @@ impl Drop for Ring {
         // buffers with it. The device is dropped after this field, so the
         // pool is destroyed while its device is still alive.
         unsafe {
-            self.device
-                .device()
-                .destroy_command_pool(self.pool, None);
+            self.device.device().destroy_command_pool(self.pool, None);
         }
     }
 }

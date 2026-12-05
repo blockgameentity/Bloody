@@ -88,7 +88,10 @@ pub fn cached() -> Option<Vram> {
 
 /// Asks `nvidia-smi` and parses the answer.
 fn fresh() -> Option<Vram> {
-    let output = crate::gpu_strikes::nvidia_smi(&["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"])?;
+    let output = crate::gpu_strikes::nvidia_smi(&[
+        "--query-gpu=memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ])?;
     if !output.status.success() {
         return None;
     }

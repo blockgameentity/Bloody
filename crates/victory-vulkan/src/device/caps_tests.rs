@@ -56,11 +56,19 @@ fn the_pascal_preset_hides_the_whole_table() {
     // And the mask on its own hides it without touching the fallback.
     let named = apply("descriptor_heap", everything()).expect("a known name");
     assert!(!named.descriptor_heap);
-    assert!(named.host_image_copy, "one feature hidden, the rest untouched");
+    assert!(
+        named.host_image_copy,
+        "one feature hidden, the rest untouched"
+    );
     // The banner states the preset by its name rather than by 14 tokens, and a
     // preset plus one more is spelled out.
     assert_eq!(mask.describe(), "pascal");
-    assert!(CapsMask::parse("pascal,ray_query").expect("preset plus one").describe().ends_with(",ray_query"));
+    assert!(
+        CapsMask::parse("pascal,ray_query")
+            .expect("preset plus one")
+            .describe()
+            .ends_with(",ray_query")
+    );
     // The preset is made of names, not a magic number: every feature but the
     // query alone, and nothing else.
     let table: Vec<&str> = Feature::ALL
@@ -106,7 +114,10 @@ fn a_name_the_device_does_not_have_is_a_no_op() {
     let pascal = Caps::default();
     let caps = apply("descriptor_heap,mesh_shader", pascal).expect("valid names");
     assert_eq!(caps, pascal);
-    assert_eq!(CapsMask::parse("mesh_shader").expect("valid").names(), vec!["mesh_shader"]);
+    assert_eq!(
+        CapsMask::parse("mesh_shader").expect("valid").names(),
+        vec!["mesh_shader"]
+    );
     // ... and the same on a device that does have it: only the field goes.
     let caps = apply("memory_priority", everything()).expect("valid");
     assert!(!caps.extras.memory_priority);
@@ -121,7 +132,13 @@ fn a_name_the_device_does_not_have_is_a_no_op() {
 /// left over from an unknown name.
 #[test]
 fn a_malformed_mask_is_refused() {
-    for text in ["pascal ray_query", "pascal,", ",pascal", "pascal,,x", "rebar=1"] {
+    for text in [
+        "pascal ray_query",
+        "pascal,",
+        ",pascal",
+        "pascal,,x",
+        "rebar=1",
+    ] {
         match CapsMask::parse(text) {
             Err(MaskError::Malformed { .. }) => {}
             other => panic!("{text:?} should be malformed, got {other:?}"),
@@ -138,7 +155,11 @@ fn an_unknown_name_lists_the_valid_names() {
     assert_eq!(err.name(), "whatever");
     let text = err.to_string();
     for feature in Feature::ALL {
-        assert!(text.contains(feature.name()), "{} missing from {text}", feature.name());
+        assert!(
+            text.contains(feature.name()),
+            "{} missing from {text}",
+            feature.name()
+        );
     }
     assert!(text.contains("pascal"), "{text}");
     assert!(apply("descriptor_heaps", everything()).is_err());
@@ -158,7 +179,9 @@ fn extension_names_and_case_are_accepted() {
     assert!(!both.ray_tracing.ray_query);
     assert!(!both.ray_tracing.acceleration_structure);
     assert_eq!(
-        CapsMask::parse("pascal,ray_query").expect("preset plus one").count(),
+        CapsMask::parse("pascal,ray_query")
+            .expect("preset plus one")
+            .count(),
         15
     );
 }

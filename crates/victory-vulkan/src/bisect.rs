@@ -75,7 +75,9 @@ impl Filter {
     }
 
     fn contains(&self, index: usize) -> bool {
-        self.indices.as_ref().is_none_or(|range| range.contains(&index))
+        self.indices
+            .as_ref()
+            .is_none_or(|range| range.contains(&index))
     }
 }
 
@@ -83,7 +85,11 @@ static FILTER: OnceLock<Option<Filter>> = OnceLock::new();
 
 fn active() -> Option<&'static Filter> {
     FILTER
-        .get_or_init(|| std::env::var("VICTORY_GPU_FILTER").ok().and_then(|text| Filter::parse(&text)))
+        .get_or_init(|| {
+            std::env::var("VICTORY_GPU_FILTER")
+                .ok()
+                .and_then(|text| Filter::parse(&text))
+        })
         .as_ref()
 }
 
@@ -104,14 +110,23 @@ pub fn enabled(command: &Command, index: usize) -> bool {
     }
     match filter.group {
         Group::All => false,
-        Group::Passes => !matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. }),
+        Group::Passes => !matches!(
+            command,
+            Command::BeginTarget { .. } | Command::BeginRendering { .. }
+        ),
         Group::Draws => !is_draw(command),
-        Group::Clears => !matches!(command, Command::ClearTarget { .. } | Command::ClearColorImage { .. }),
+        Group::Clears => !matches!(
+            command,
+            Command::ClearTarget { .. } | Command::ClearColorImage { .. }
+        ),
         Group::Barriers => !matches!(command, Command::Barrier(_)),
         // The other half of the card's work: a compute dispatch is the one
         // class of command the draw/clear/barrier filters never touch, and a
         // fault that survives all three is either a dispatch or a copy.
-        Group::Dispatches => !matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. }),
+        Group::Dispatches => !matches!(
+            command,
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+        ),
     }
 }
 
@@ -140,7 +155,10 @@ mod tests {
         assert!(Filter::parse("draws:4..2").is_none());
         assert!(Filter::parse("unknown:all").is_none());
         assert!(Filter::parse("draws").is_none());
-        assert_eq!(Filter::parse("dispatches:all").unwrap().spec(), "dispatches:all");
+        assert_eq!(
+            Filter::parse("dispatches:all").unwrap().spec(),
+            "dispatches:all"
+        );
         assert_eq!(Filter::parse("all:all").unwrap().indices, None);
         assert_eq!(Filter::parse("all:0..0").unwrap().spec(), "all:0..0");
         assert_eq!(Filter::parse("all:0").unwrap().spec(), "all:0..0");

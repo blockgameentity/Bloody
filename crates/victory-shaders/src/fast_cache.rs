@@ -53,8 +53,8 @@ where
         >,
     >,
 {
-    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(value)
-        .map_err(|e| format!("rkyv serialize: {e}"))?;
+    let raw =
+        rkyv::to_bytes::<rkyv::rancor::Error>(value).map_err(|e| format!("rkyv serialize: {e}"))?;
     zstd::encode_all(raw.as_slice(), 3).map_err(|e| format!("zstd encode: {e}"))
 }
 
@@ -62,9 +62,8 @@ where
 pub fn decode_zstd<T>(compressed: &[u8]) -> Result<T, String>
 where
     T: Archive,
-    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        > + Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let raw = zstd::decode_all(compressed).map_err(|e| format!("zstd decode: {e}"))?;
     let mut aligned = rkyv::util::AlignedVec::<16>::new();
@@ -146,8 +145,19 @@ pub fn cached_hashes() -> Vec<String> {
         .flatten()
         .filter_map(Result::ok)
         .filter(|prefix| prefix.file_type().is_ok_and(|t| t.is_dir()))
-        .flat_map(|prefix| std::fs::read_dir(prefix.path()).into_iter().flatten().filter_map(Result::ok))
-        .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".zst").map(str::to_owned))
+        .flat_map(|prefix| {
+            std::fs::read_dir(prefix.path())
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+        })
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".zst")
+                .map(str::to_owned)
+        })
         .collect();
     hashes.sort_unstable();
     hashes
@@ -157,7 +167,10 @@ pub fn cached_hashes() -> Vec<String> {
 /// vertex, 3 geometry, 4 fragment, 5 compute. `None` when it has none.
 pub fn execution_model(spirv: &[u8]) -> Option<u32> {
     const OP_ENTRY_POINT: u32 = 15;
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
     let mut at = 5; // the header
     while let Some(&first) = words.get(at) {
         let (count, opcode) = ((first >> 16) as usize, first & 0xffff);
@@ -245,10 +258,28 @@ mod tests {
     fn the_entry_point_names_the_stage() {
         let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         // Header, OpCapability Shader (2 words), OpEntryPoint Fragment %1 "m".
-        let fragment = words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1, 0x0004_000f, 4, 1, 0x6d]);
+        let fragment = words(&[
+            0x0723_0203,
+            0x10000,
+            0,
+            2,
+            0,
+            0x0002_0011,
+            1,
+            0x0004_000f,
+            4,
+            1,
+            0x6d,
+        ]);
         assert_eq!(execution_model(&fragment), Some(4));
-        assert_eq!(execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1])), None);
+        assert_eq!(
+            execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1])),
+            None
+        );
         // A zero word count ends the walk rather than looping.
-        assert_eq!(execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0])), None);
+        assert_eq!(
+            execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0])),
+            None
+        );
     }
 }

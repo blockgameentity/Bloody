@@ -41,9 +41,12 @@ fn every_arithmetic_op_propagates_a_nan() {
         assert!(f(op, &[q, q]).is_nan(), "{} with both NaN", op.name());
     }
     // A fused multiply-add propagates from any of its three sources.
-    for (args, which) in
-        [([q, 1.0, 1.0], 0), ([1.0, q, 1.0], 1), ([1.0, 1.0, q], 2), ([q, q, q], 3)]
-    {
+    for (args, which) in [
+        ([q, 1.0, 1.0], 0),
+        ([1.0, q, 1.0], 1),
+        ([1.0, 1.0, q], 2),
+        ([q, q, q], 3),
+    ] {
         assert!(f(Op::VFmaF32, &args).is_nan(), "v_fma_f32 NaN src{}", which);
         assert!(f(Op::VMadF32, &args).is_nan(), "v_mad_f32 NaN src{}", which);
     }
@@ -94,7 +97,10 @@ fn compares_see_the_two_zeroes_as_equal() {
             assert!(cmp(Op::VCmpEqF32, lhs, rhs));
             assert!(cmp(Op::VCmpLeF32, lhs, rhs));
             assert!(cmp(Op::VCmpGeF32, lhs, rhs));
-            assert!(!cmp(Op::VCmpLtF32, lhs, rhs), "-0.0 is not above +0.0 either");
+            assert!(
+                !cmp(Op::VCmpLtF32, lhs, rhs),
+                "-0.0 is not above +0.0 either"
+            );
             assert!(!cmp(Op::VCmpGtF32, lhs, rhs));
             assert!(!cmp(Op::VCmpLgF32, lhs, rhs));
         }
@@ -146,16 +152,28 @@ fn a_nan_makes_every_ordered_predicate_false() {
 #[test]
 fn legacy_multiply_flushes_denormals_and_plain_multiply_does_not() {
     // A denormal input: exact in `v_mul_f32`, zero in `v_mul_legacy_f32`.
-    assert_eq!(bits(Op::VMulF32, &[HALF_MIN_NORMAL, 1.0]), HALF_MIN_NORMAL.to_bits());
+    assert_eq!(
+        bits(Op::VMulF32, &[HALF_MIN_NORMAL, 1.0]),
+        HALF_MIN_NORMAL.to_bits()
+    );
     assert_eq!(bits(Op::VMulLegacyF32, &[HALF_MIN_NORMAL, 1.0]), 0);
     assert_eq!(bits(Op::VMulLegacyF32, &[1.0, D_MIN]), 0);
     // The flush keeps the sign of -0.0.
-    assert_eq!(bits(Op::VMulLegacyF32, &[-HALF_MIN_NORMAL, 1.0]), (-0.0f32).to_bits());
+    assert_eq!(
+        bits(Op::VMulLegacyF32, &[-HALF_MIN_NORMAL, 1.0]),
+        (-0.0f32).to_bits()
+    );
     // A denormal *result*: the smallest normal halved, from normal inputs.
-    assert_eq!(bits(Op::VMulF32, &[f32::MIN_POSITIVE, 0.5]), HALF_MIN_NORMAL.to_bits());
+    assert_eq!(
+        bits(Op::VMulF32, &[f32::MIN_POSITIVE, 0.5]),
+        HALF_MIN_NORMAL.to_bits()
+    );
     assert_eq!(bits(Op::VMulLegacyF32, &[f32::MIN_POSITIVE, 0.5]), 0);
     // Everything else multiplies the same in both.
-    assert_eq!(bits(Op::VMulLegacyF32, &[3.0, 4.0]), bits(Op::VMulF32, &[3.0, 4.0]));
+    assert_eq!(
+        bits(Op::VMulLegacyF32, &[3.0, 4.0]),
+        bits(Op::VMulF32, &[3.0, 4.0])
+    );
     assert!(f(Op::VMulLegacyF32, &[PINF, 2.0]).is_infinite());
 }
 
@@ -171,13 +189,20 @@ fn fma_is_fused_and_mad_is_not() {
     let fused = f(Op::VFmaF32, &[a, b, -1.0]);
     let split = f(Op::VMadF32, &[a, b, -1.0]);
     assert_eq!(fused.to_bits(), 0x337f_fffe, "2^-24 - 2^-47");
-    assert_eq!(split.to_bits(), 0, "the product rounded to 1.0, then to +0.0");
+    assert_eq!(
+        split.to_bits(),
+        0,
+        "the product rounded to 1.0, then to +0.0"
+    );
     assert_ne!(fused, split);
     // The two against Rust's own expressions, which is the same claim.
     assert_eq!(fused.to_bits(), a.mul_add(b, -1.0).to_bits());
     assert_eq!(split.to_bits(), (a * b - 1.0).to_bits());
     // Where the product is exact anyway, the two agree.
-    assert_eq!(f(Op::VFmaF32, &[2.0, 3.0, 1.0]), f(Op::VMadF32, &[2.0, 3.0, 1.0]));
+    assert_eq!(
+        f(Op::VFmaF32, &[2.0, 3.0, 1.0]),
+        f(Op::VMadF32, &[2.0, 3.0, 1.0])
+    );
     assert_eq!(f(Op::VFmaF32, &[2.0, 3.0, 1.0]), 7.0);
     // The accumulator's own sign survives: -0.0 + 0.0 is +0.0.
     assert_eq!(f(Op::VFmaF32, &[0.0, 2.0, -0.0]).to_bits(), 0);
@@ -187,8 +212,16 @@ fn fma_is_fused_and_mad_is_not() {
 
 /// The mantissa and the exponent of one `f32`, through the two instructions.
 fn frexp(x: f32) -> (u32, i32) {
-    let mant = run_one(Op::VFrexpMantF32, &Operands::with(&[Source::of(x.to_bits())])).vector[0];
-    let exp = run_one(Op::VFrexpExpI32F32, &Operands::with(&[Source::of(x.to_bits())])).vector[0];
+    let mant = run_one(
+        Op::VFrexpMantF32,
+        &Operands::with(&[Source::of(x.to_bits())]),
+    )
+    .vector[0];
+    let exp = run_one(
+        Op::VFrexpExpI32F32,
+        &Operands::with(&[Source::of(x.to_bits())]),
+    )
+    .vector[0];
     (mant, exp as i32)
 }
 
@@ -255,7 +288,10 @@ fn ldexp_scales_by_a_power_of_two() {
     assert_eq!(ldexp_of(3.0, 4).to_bits(), 48.0f32.to_bits());
     // A negative count, as the two's complement word a shader would pass.
     assert_eq!(ldexp_of(1.0, (-1i32) as u32).to_bits(), 0.5f32.to_bits());
-    assert_eq!(ldexp_of(1.0, (-149i32) as u32).to_bits(), f32::from_bits(1).to_bits());
+    assert_eq!(
+        ldexp_of(1.0, (-149i32) as u32).to_bits(),
+        f32::from_bits(1).to_bits()
+    );
     // Past the top of the range: an infinity, and past the bottom: a zero.
     assert_eq!(ldexp_of(1.0, 128), f32::INFINITY);
     assert_eq!(ldexp_of(1.0, (-150i32) as u32), 0.0);
@@ -284,7 +320,11 @@ fn ldexp_scales_by_a_power_of_two() {
 // --- med3/min3/max3 on floats ---------------------------------------------
 
 fn med3(op: Op, a: f32, b: f32, c: f32) -> f32 {
-    let sources = [Source::of(a.to_bits()), Source::of(b.to_bits()), Source::of(c.to_bits())];
+    let sources = [
+        Source::of(a.to_bits()),
+        Source::of(b.to_bits()),
+        Source::of(c.to_bits()),
+    ];
     f32::from_bits(run_one(op, &Operands::with(&sources)).vector[0])
 }
 
@@ -297,10 +337,24 @@ fn float_median_of_three() {
     // A NaN is dropped by minNum/maxNum, so it is never the median unless it
     // is in every operand.
     assert_eq!(med3(Op::VMed3F32, f32::from_bits(NAN), 1.0, 2.0), 1.0);
-    assert!(med3(Op::VMed3F32, f32::from_bits(NAN), f32::from_bits(NAN), f32::from_bits(NAN)).is_nan());
+    assert!(
+        med3(
+            Op::VMed3F32,
+            f32::from_bits(NAN),
+            f32::from_bits(NAN),
+            f32::from_bits(NAN)
+        )
+        .is_nan()
+    );
     // -0.0 sorts below +0.0 throughout.
-    assert_eq!(med3(Op::VMed3F32, -0.0, 0.0, 1.0).to_bits(), 0.0f32.to_bits());
-    assert_eq!(med3(Op::VMed3F32, -1.0, -0.0, 0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(
+        med3(Op::VMed3F32, -0.0, 0.0, 1.0).to_bits(),
+        0.0f32.to_bits()
+    );
+    assert_eq!(
+        med3(Op::VMed3F32, -1.0, -0.0, 0.0).to_bits(),
+        (-0.0f32).to_bits()
+    );
     // min3/max3, the same two rules composed.
     assert_eq!(med3(Op::VMin3F32, 2.0, -1.0, 3.0), -1.0);
     assert_eq!(med3(Op::VMax3F32, 2.0, -1.0, 3.0), 3.0);
@@ -314,7 +368,11 @@ fn float_median_of_three() {
 fn the_new_float_ops_run_over_a_whole_wave() {
     // A `v_frexp_*` pair leaves the lanes outside EXEC alone, and answers the
     // exponent as a signed word in the low bits.
-    let x = Source { scalar: 0, lanes: [0x4000_0000; 64], high: [0; 64] };
+    let x = Source {
+        scalar: 0,
+        lanes: [0x4000_0000; 64],
+        high: [0; 64],
+    };
     let out = run_wave(Op::VFrexpExpI32F32, &Operands::with(&[x]).exec(0b11), 32);
     assert_eq!(out.vector[0], 2, "2.0 has exponent 2");
     assert_eq!(out.vector[1], 2);
@@ -338,15 +396,29 @@ fn the_clamp_bit_limits_a_float_result_to_0_1() {
         f32::from_bits(run_one(op, &Operands::with(&srcs).with_clamp(true)).vector[0])
     };
     assert_eq!(clamped(Op::VAddF32, &[2.0, 2.0]), 1.0);
-    assert_eq!(clamped(Op::VAddF32, &[2.0, 2.0]).to_bits(), 1.0f32.to_bits());
-    assert_eq!(clamped(Op::VSubF32, &[1.0, 3.0]).to_bits(), 0.0f32.to_bits());
-    assert_eq!(clamped(Op::VMulF32, &[0.5, 0.5]), 0.25, "inside the range: untouched");
+    assert_eq!(
+        clamped(Op::VAddF32, &[2.0, 2.0]).to_bits(),
+        1.0f32.to_bits()
+    );
+    assert_eq!(
+        clamped(Op::VSubF32, &[1.0, 3.0]).to_bits(),
+        0.0f32.to_bits()
+    );
+    assert_eq!(
+        clamped(Op::VMulF32, &[0.5, 0.5]),
+        0.25,
+        "inside the range: untouched"
+    );
     assert_eq!(clamped(Op::VMulLegacyF32, &[0.5, 0.5]), 0.25);
     // Cleared, the same instruction answers what it computed.
     assert_eq!(f(Op::VAddF32, &[2.0, 2.0]), 4.0);
     // The new float ops take the same bit.
     assert_eq!(clamped(Op::VMed3F32, &[0.0, 0.5, 2.0]), 0.5);
-    assert_eq!(clamped(Op::VMax3F32, &[0.0, 0.5, 2.0]), 1.0, "clamped to 1.0");
+    assert_eq!(
+        clamped(Op::VMax3F32, &[0.0, 0.5, 2.0]),
+        1.0,
+        "clamped to 1.0"
+    );
     let out = run_one(
         Op::VFrexpMantF32,
         &Operands::with(&[Source::of(3.0f32.to_bits())]).with_clamp(true),

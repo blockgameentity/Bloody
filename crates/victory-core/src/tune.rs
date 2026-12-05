@@ -192,8 +192,14 @@ pub fn cores() -> Option<Vec<Core>> {
         let e_cpus = parse_cpu_list(&e_text);
         if !p_cpus.is_empty() && !e_cpus.is_empty() {
             let mut cores = Vec::with_capacity(p_cpus.len() + e_cpus.len());
-            cores.extend(p_cpus.into_iter().map(|cpu| Core { cpu, kind: CoreKind::Performance }));
-            cores.extend(e_cpus.into_iter().map(|cpu| Core { cpu, kind: CoreKind::Efficiency }));
+            cores.extend(p_cpus.into_iter().map(|cpu| Core {
+                cpu,
+                kind: CoreKind::Performance,
+            }));
+            cores.extend(e_cpus.into_iter().map(|cpu| Core {
+                cpu,
+                kind: CoreKind::Efficiency,
+            }));
             cores.sort_by_key(|core| core.cpu);
             return Some(cores);
         }
@@ -210,9 +216,7 @@ pub fn cores() -> Option<Vec<Core>> {
         else {
             continue;
         };
-        let kind = match std::fs::read_to_string(
-            entry.path().join("topology/core_type"),
-        ) {
+        let kind = match std::fs::read_to_string(entry.path().join("topology/core_type")) {
             Ok(text) => match text.trim() {
                 "1" => {
                     saw_kind = true;
@@ -365,7 +369,10 @@ mod tests {
         assert_eq!(rustflags().is_some(), cpu().is_tuned());
         if let Some(flags) = rustflags() {
             assert!(flags.starts_with("-C target-cpu="), "{flags}");
-            assert!(!flags.contains("native"), "a tuned build names the part: {flags}");
+            assert!(
+                !flags.contains("native"),
+                "a tuned build names the part: {flags}"
+            );
         }
     }
 
@@ -387,13 +394,28 @@ mod tests {
     #[test]
     fn gpu_tuning_is_off_for_every_adapter_but_the_measured_one() {
         let portable = GpuTuning::default();
-        assert_eq!(gpu("llvmpipe (LLVM 18.1.8, 256 bits)", false, true), GpuTuning { present_wait: false, unified_memory: true });
-        assert_eq!(gpu("AMD Radeon RX 7900 XTX", true, false).present_wait, false);
-        assert_eq!(gpu("Intel(R) UHD Graphics 770", false, true).present_wait, false);
+        assert_eq!(
+            gpu("llvmpipe (LLVM 18.1.8, 256 bits)", false, true),
+            GpuTuning {
+                present_wait: false,
+                unified_memory: true
+            }
+        );
+        assert_eq!(
+            gpu("AMD Radeon RX 7900 XTX", true, false).present_wait,
+            false
+        );
+        assert_eq!(
+            gpu("Intel(R) UHD Graphics 770", false, true).present_wait,
+            false
+        );
         // A discrete NVIDIA Ada part opts in.
         assert!(gpu("NVIDIA GeForce RTX 4090", true, false).present_wait);
         // The same driver name without the chip family does not.
-        assert!(!gpu("NVIDIA GeForce RTX 3090", true, false).present_wait, "Ampere is not measured");
+        assert!(
+            !gpu("NVIDIA GeForce RTX 3090", true, false).present_wait,
+            "Ampere is not measured"
+        );
         // A 4090 name on an integrated adapter (a spoofed string) does not.
         assert!(!gpu("NVIDIA GeForce RTX 4090", false, false).present_wait);
         assert_ne!(portable.unified_memory, true);

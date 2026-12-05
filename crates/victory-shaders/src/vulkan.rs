@@ -92,7 +92,6 @@ impl Shaders {
     }
 }
 
-
 impl Shaders {
     /// The container's modules, created as Vulkan shader modules on `device`.
     ///
@@ -152,7 +151,10 @@ mod tests {
         // What a pre-compile would have written.
         let container = b"a container";
         let modules = vec![b"a spir-v module".to_vec()];
-        shaders.store.publish(container, &modules).expect("published");
+        shaders
+            .store
+            .publish(container, &modules)
+            .expect("published");
         assert_eq!(shaders.modules(container).expect("a hit"), modules);
         assert_eq!(shaders.counts(), (1, 0, 1), "a hit, no translation");
         // And again, so the hit counter is a rate and not a flag.

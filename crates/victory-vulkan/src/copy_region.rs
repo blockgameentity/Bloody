@@ -36,13 +36,21 @@ pub fn region(r: &ImageRegion) -> vk::ImageCopy {
         base_array_layer: layer,
         layer_count: 1,
     };
-    let offset = |(x, y): (u32, u32)| vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
+    let offset = |(x, y): (u32, u32)| vk::Offset3D {
+        x: x as i32,
+        y: y as i32,
+        z: 0,
+    };
     vk::ImageCopy::default()
         .src_subresource(layers(r.from_format, r.from_sub))
         .src_offset(offset(r.from_offset))
         .dst_subresource(layers(r.to_format, r.to_sub))
         .dst_offset(offset(r.to_offset))
-        .extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 })
+        .extent(vk::Extent3D {
+            width: r.extent.0,
+            height: r.extent.1,
+            depth: 1,
+        })
 }
 
 /// Records the copy. A pass must not be open (the stream closes it first).
@@ -69,10 +77,26 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
         src_access,
         dst_access,
     };
-    let src_from = if src_was == L::UNDEFINED { L::GENERAL } else { src_was };
+    let src_from = if src_was == L::UNDEFINED {
+        L::GENERAL
+    } else {
+        src_was
+    };
     let before = [
-        to(r.from, r.from_format, src_from, A::MEMORY_WRITE, A::TRANSFER_READ),
-        to(r.to, r.to_format, dst_was, A::MEMORY_WRITE, A::TRANSFER_WRITE),
+        to(
+            r.from,
+            r.from_format,
+            src_from,
+            A::MEMORY_WRITE,
+            A::TRANSFER_READ,
+        ),
+        to(
+            r.to,
+            r.to_format,
+            dst_was,
+            A::MEMORY_WRITE,
+            A::TRANSFER_WRITE,
+        ),
     ];
     commands.barrier(&before);
     commands.copy_image_regions(r.from, r.to, &[region(r)]);
@@ -109,11 +133,17 @@ mod tests {
             extent: (64, 32),
         };
         let c = region(&r);
-        assert_eq!((c.src_subresource.mip_level, c.dst_subresource.mip_level), (2, 3));
+        assert_eq!(
+            (c.src_subresource.mip_level, c.dst_subresource.mip_level),
+            (2, 3)
+        );
         assert_eq!(c.dst_subresource.base_array_layer, 1);
         assert_eq!((c.src_offset.x, c.src_offset.y), (4, 8));
         assert_eq!((c.dst_offset.x, c.dst_offset.y), (16, 32));
-        assert_eq!((c.extent.width, c.extent.height, c.extent.depth), (64, 32, 1));
+        assert_eq!(
+            (c.extent.width, c.extent.height, c.extent.depth),
+            (64, 32, 1)
+        );
         assert_eq!(c.dst_subresource.aspect_mask, vk::ImageAspectFlags::COLOR);
     }
 }

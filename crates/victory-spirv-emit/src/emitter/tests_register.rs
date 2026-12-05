@@ -59,9 +59,14 @@ fn an_address_joined_by_control_flow_translates() {
         0x037D_0001, // 0x18: global_load_dword v3, v[1:2], off
         0xBF81_0000, // s_endpgm
     ];
-    let module = super::tests_ptr::with_ptr_check(false, || with_address_phi(true, || compute_module(&words, 8)));
+    let module = super::tests_ptr::with_ptr_check(false, || {
+        with_address_phi(true, || compute_module(&words, 8))
+    });
     assert_eq!(count(&module, Op::ConvertUToPtr), 1, "one physical pointer");
-    assert!(count(&module, Op::Load) >= 2, "the guarded node read and the dwords");
+    assert!(
+        count(&module, Op::Load) >= 2,
+        "the guarded node read and the dwords"
+    );
 }
 
 /// A `global_load_dword` each lane addresses with its own computed VGPR pair
@@ -79,13 +84,23 @@ fn a_register_address_load_translates() {
         0x037D_0001, // global_load_dword v3, v[1:2], off
         0xBF81_0000, // s_endpgm
     ];
-    let module = super::tests_ptr::with_ptr_check(false, || with_register_address(true, || compute_module(&words, 8)));
+    let module = super::tests_ptr::with_ptr_check(false, || {
+        with_register_address(true, || compute_module(&words, 8))
+    });
     // The address is the register pair, formed the way a root parameter's is:
     // zero-extended, shifted by 32 and OR-ed together, then converted to a
     // physical pointer and read through the null guard.
-    assert!(count(&module, Op::UConvert) >= 1, "the low address dword widened");
-    assert!(count(&module, Op::ShiftLeftLogical) >= 1, "the high dword moved up");
+    assert!(
+        count(&module, Op::UConvert) >= 1,
+        "the low address dword widened"
+    );
+    assert!(
+        count(&module, Op::ShiftLeftLogical) >= 1,
+        "the high dword moved up"
+    );
     assert_eq!(count(&module, Op::ConvertUToPtr), 1, "one physical pointer");
-    assert!(count(&module, Op::Load) >= 2, "the guarded node read and the dwords");
+    assert!(
+        count(&module, Op::Load) >= 2,
+        "the guarded node read and the dwords"
+    );
 }
-

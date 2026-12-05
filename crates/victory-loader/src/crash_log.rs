@@ -221,7 +221,12 @@ mod tests {
     #[test]
     fn a_header_names_what_happened() {
         let mut report = Report::default();
-        report.header("unhandled exception", ACCESS_VIOLATION, "game+0x1234".into(), &[1, 0xdead]);
+        report.header(
+            "unhandled exception",
+            ACCESS_VIOLATION,
+            "game+0x1234".into(),
+            &[1, 0xdead],
+        );
         let text = report.0.clone();
         assert!(text.contains("(write 0xdead)"), "{text}");
         assert!(text.contains("game+0x1234"), "{text}");
@@ -229,7 +234,11 @@ mod tests {
         let mut plain = Report::default();
         plain.header("unhandled exception", 0x8000_0003, "game+0x10".into(), &[]);
         // A breakpoint says whose it is: the title's own assert is not ours.
-        assert!(plain.0.contains("the title's own debug break"), "{}", plain.0);
+        assert!(
+            plain.0.contains("the title's own debug break"),
+            "{}",
+            plain.0
+        );
         let mut other = Report::default();
         other.header("unhandled exception", 0xe06d_7363, "game+0x10".into(), &[]);
         assert!(!other.0.contains('('), "{}", other.0);
@@ -246,6 +255,9 @@ mod tests {
         let said = title_output();
         assert!(!said.contains("line 3"), "{said}");
         assert!(said.contains("line 11"), "{said}");
-        assert!(!said.contains("line \n"), "an empty line is not kept: {said}");
+        assert!(
+            !said.contains("line \n"),
+            "an empty line is not kept: {said}"
+        );
     }
 }

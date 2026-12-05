@@ -51,7 +51,6 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use parking_lot::Mutex;
 
-
 use crate::device::Device;
 use crate::image::Image;
 use crate::submit2::{self, Sem};
@@ -114,7 +113,10 @@ impl Device {
     /// The staging ring texture uploads go through, made on first use; the
     /// error of a failed first use is kept and returned again.
     pub fn uploads(&self) -> Result<&Uploads, String> {
-        self.uploads.get_or_init(|| Uploads::new(self)).as_ref().map_err(Clone::clone)
+        self.uploads
+            .get_or_init(|| Uploads::new(self))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Whether images are made with `HOST_TRANSFER` (host image copy):
@@ -127,7 +129,11 @@ impl Device {
 }
 
 fn env_mib(name: &str, default: u64, min: u64, max: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(default).clamp(min, max)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
 }
 
 /// A one-off staging buffer for a copy that found no room in the ring.
@@ -191,7 +197,11 @@ impl Uploads {
     /// objects. Made on first use: a run that never uploads allocates nothing.
     pub fn new(device: &Device) -> Result<Uploads, String> {
         // SAFETY: the adapter belongs to the instance of this device.
-        let props = unsafe { device.instance().get_physical_device_properties(device.physical()) };
+        let props = unsafe {
+            device
+                .instance()
+                .get_physical_device_properties(device.physical())
+        };
         let limits = Limits {
             offset: props.limits.optimal_buffer_copy_offset_alignment,
             row_pitch: props.limits.optimal_buffer_copy_row_pitch_alignment,
@@ -201,7 +211,10 @@ impl Uploads {
         let overflow_max = env_mib("VICTORY_STAGING_OVERFLOW_MIB", 512, 0, 16384) << 20;
         let timeline = Timeline::new(device)?;
         let info = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            )
             .queue_family_index(device.queue_family());
         // SAFETY: the family is this device's own.
         let pool = unsafe { device.device().create_command_pool(&info, None) }
@@ -217,10 +230,19 @@ impl Uploads {
         Ok(Uploads {
             device: device.device().clone(),
             limits,
-            state: Mutex::new(State { ring: Ring::new(capacity), overflow: Vec::new(), overflow_bytes: 0, next_overflow: 0 }),
+            state: Mutex::new(State {
+                ring: Ring::new(capacity),
+                overflow: Vec::new(),
+                overflow_bytes: 0,
+                next_overflow: 0,
+            }),
             ring: Arc::new(ring),
             overflow_max,
-            submit: Mutex::new(Submit { pool, free: Vec::new(), next: 0 }),
+            submit: Mutex::new(Submit {
+                pool,
+                free: Vec::new(),
+                next: 0,
+            }),
             timeline,
         })
     }
@@ -236,13 +258,31 @@ impl Uploads {
     /// every later submission sees the finished image.
     pub fn upload(&self, device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
         let d = image.description();
-        let plan = plan::plan(d.format, d.width, d.height, Rect::whole(d.width, d.height), self.limits)
-            .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
+        let plan = plan::plan(
+            d.format,
+            d.width,
+            d.height,
+            Rect::whole(d.width, d.height),
+            self.limits,
+        )
+        .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
         let need = plan.src_pitch * plan.rows;
         if (bytes.len() as u64) < need {
-            return Err(format!("{} bytes for an image that needs {need}", bytes.len()));
+            return Err(format!(
+                "{} bytes for an image that needs {need}",
+                bytes.len()
+            ));
         }
-        self.copy(device, Job { image, from: vk::ImageLayout::UNDEFINED, sub: (0, 0), plan, src: bytes })?;
+        self.copy(
+            device,
+            Job {
+                image,
+                from: vk::ImageLayout::UNDEFINED,
+                sub: (0, 0),
+                plan,
+                src: bytes,
+            },
+        )?;
         UPLOADS.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -264,21 +304,53 @@ impl Uploads {
         (x, y, width, height): (u32, u32, u32, u32),
     ) -> Result<(), String> {
         let d = image.description();
-        let level = plan::plan(d.format, d.width, d.height, Rect::whole(d.width, d.height), self.limits)
-            .ok_or_else(|| format!("{:?} has no known block size", d.format))?;
-        let rect = Rect { x, y, width, height };
-        let plan = plan::plan(d.format, d.width, d.height, rect, self.limits)
-            .ok_or_else(|| format!("({x}, {y}) + {width}x{height} is outside {}x{}", d.width, d.height))?;
+        let level = plan::plan(
+            d.format,
+            d.width,
+            d.height,
+            Rect::whole(d.width, d.height),
+            self.limits,
+        )
+        .ok_or_else(|| format!("{:?} has no known block size", d.format))?;
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let plan = plan::plan(d.format, d.width, d.height, rect, self.limits).ok_or_else(|| {
+            format!(
+                "({x}, {y}) + {width}x{height} is outside {}x{}",
+                d.width, d.height
+            )
+        })?;
         // SAFETY: the caller vouches for the whole of mip 0.
-        let src = unsafe { std::slice::from_raw_parts(mip0, (level.src_pitch * level.rows) as usize) };
-        self.copy(device, Job { image, from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, sub: (0, 0), plan, src })?;
+        let src =
+            unsafe { std::slice::from_raw_parts(mip0, (level.src_pitch * level.rows) as usize) };
+        self.copy(
+            device,
+            Job {
+                image,
+                from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                sub: (0, 0),
+                plan,
+                src,
+            },
+        )?;
         REFRESHES.fetch_add(1, Relaxed);
         Ok(())
     }
 
     /// The whole of mip `mip`, layer `layer`, from `rows` (tight rows of
     /// blocks) into an image [`upload`](Self::upload) filled.
-    pub fn refresh_level(&self, device: &Device, image: &Image, mip: u32, layer: u32, rows: &[u8]) -> Result<(), String> {
+    pub fn refresh_level(
+        &self,
+        device: &Device,
+        image: &Image,
+        mip: u32,
+        layer: u32,
+        rows: &[u8],
+    ) -> Result<(), String> {
         let d = image.description();
         if mip >= d.mips || layer >= d.layers {
             return Err(format!("mip {mip} layer {layer} is outside the image"));
@@ -288,16 +360,30 @@ impl Uploads {
             .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
         let need = plan.src_pitch * plan.rows;
         if (rows.len() as u64) < need {
-            return Err(format!("{} bytes for a level that needs {need}", rows.len()));
+            return Err(format!(
+                "{} bytes for a level that needs {need}",
+                rows.len()
+            ));
         }
-        self.copy(device, Job { image, from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, sub: (mip, layer), plan, src: rows })?;
+        self.copy(
+            device,
+            Job {
+                image,
+                from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                sub: (mip, layer),
+                plan,
+                src: rows,
+            },
+        )?;
         REFRESHES.fetch_add(1, Relaxed);
         Ok(())
     }
 
     /// Frees what the timeline has passed.
     fn retire(&self) {
-        let Ok(done) = self.timeline.value() else { return };
+        let Ok(done) = self.timeline.value() else {
+            return;
+        };
         let gone: Vec<Arc<HostBuffer>> = {
             let mut state = self.state.lock();
             state.ring.retire(done);
@@ -345,7 +431,11 @@ impl Uploads {
                     (slot, state.ring.oldest_value())
                 };
                 if let Some(slot) = slot {
-                    return Ok(Staged { buffer: Arc::clone(&self.ring), offset: slot.offset, home: Home::Ring { id: slot.id } });
+                    return Ok(Staged {
+                        buffer: Arc::clone(&self.ring),
+                        offset: slot.offset,
+                        home: Home::Ring { id: slot.id },
+                    });
                 }
                 if !MAY_WAIT.with(Cell::get) || started.elapsed() >= RING_WAIT {
                     break;
@@ -384,10 +474,18 @@ impl Uploads {
         let id = state.next_overflow;
         state.next_overflow += 1;
         state.overflow_bytes += buffer.size();
-        state.overflow.push(Overflow { id, buffer: Arc::clone(&buffer), value: None });
+        state.overflow.push(Overflow {
+            id,
+            buffer: Arc::clone(&buffer),
+            value: None,
+        });
         OVERFLOWS.fetch_add(1, Relaxed);
         OVERFLOW_BYTES.fetch_add(size, Relaxed);
-        Ok(Staged { buffer, offset: 0, home: Home::Overflow { id } })
+        Ok(Staged {
+            buffer,
+            offset: 0,
+            home: Home::Overflow { id },
+        })
     }
 
     fn seal(&self, home: &Home, value: u64) {
@@ -410,7 +508,8 @@ impl Uploads {
             // GPU reads it only after the submission below.
             let dst = unsafe { staged.buffer.bytes_mut(staged.offset, job.plan.size) }
                 .ok_or_else(|| "the staging range is outside its buffer".to_owned())?;
-            plan::copy_rows(&job.plan, job.src, dst).ok_or_else(|| "the source is shorter than its rows".to_owned())
+            plan::copy_rows(&job.plan, job.src, dst)
+                .ok_or_else(|| "the source is shorter than its rows".to_owned())
         })();
         let sent = written.and_then(|()| self.submit_copy(device, &job, &staged));
         match sent {
@@ -436,8 +535,11 @@ impl Uploads {
                 let (_, cb) = submit.free.swap_remove(at);
                 // SAFETY: the timeline passed its last submission, and the
                 // pool is externally synchronised by `submit`'s lock.
-                unsafe { self.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }
-                    .map_err(|e| format!("vkResetCommandBuffer (staging): {e}"))?;
+                unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                }
+                .map_err(|e| format!("vkResetCommandBuffer (staging): {e}"))?;
                 cb
             }
             None => {
@@ -451,10 +553,25 @@ impl Uploads {
             }
         };
         let value = submit.next + 1;
-        let recorded = commands::record(device, cb, job.image, job.from, job.sub, &job.plan, staged.buffer.buffer(), staged.offset);
+        let recorded = commands::record(
+            device,
+            cb,
+            job.image,
+            job.from,
+            job.sub,
+            &job.plan,
+            staged.buffer.buffer(),
+            staged.offset,
+        );
         let sent = recorded.and_then(|()| {
             let _queue = device.queue_access();
-            submit2::submit(device, &[cb], &[], &[Sem::timeline(self.timeline.handle(), value)], vk::Fence::null())
+            submit2::submit(
+                device,
+                &[cb],
+                &[],
+                &[Sem::timeline(self.timeline.handle(), value)],
+                vk::Fence::null(),
+            )
         });
         match sent {
             Ok(()) => {
@@ -476,7 +593,8 @@ impl Drop for Uploads {
         // everything below is ours. Idle first: a copy may still be reading.
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_command_pool(self.submit.get_mut().pool, None);
+            self.device
+                .destroy_command_pool(self.submit.get_mut().pool, None);
             for o in self.state.get_mut().overflow.drain(..) {
                 if let Some(buffer) = Arc::into_inner(o.buffer) {
                     buffer.destroy(&self.device);

@@ -90,7 +90,12 @@ impl Replacement {
     /// most significant bit on the left. A key whose name is longer than one
     /// character (`LeftShift`) draws its first character, because a 64-pixel
     /// tile has room for one glyph and a player recognises the letter.
-    pub fn letter(button: Button, size: u32, ink: [u8; 4], paper: [u8; 4]) -> Result<Replacement, GlyphError> {
+    pub fn letter(
+        button: Button,
+        size: u32,
+        ink: [u8; 4],
+        paper: [u8; 4],
+    ) -> Result<Replacement, GlyphError> {
         let text = button.glyph();
         let first = text.chars().next().unwrap_or('?').to_ascii_uppercase();
         let bitmap = glyph_5x7(first);
@@ -194,16 +199,8 @@ mod tests {
         let paper = [0, 0, 0, 255];
         let glyph = Replacement::letter(Button::A, 64, ink, paper).unwrap();
         assert_eq!(glyph.len(), 64 * 64 * 4);
-        let ink_count = glyph
-            .pixels
-            .chunks(4)
-            .filter(|px| *px == ink)
-            .count();
-        let paper_count = glyph
-            .pixels
-            .chunks(4)
-            .filter(|px| *px == paper)
-            .count();
+        let ink_count = glyph.pixels.chunks(4).filter(|px| *px == ink).count();
+        let paper_count = glyph.pixels.chunks(4).filter(|px| *px == paper).count();
         assert_eq!(ink_count + paper_count, 64 * 64, "only two colours");
         assert!(ink_count > 20, "the letter is drawn: {ink_count} pixels");
         assert!(ink_count < 64 * 64 / 2, "and it is a letter, not a block");
@@ -226,12 +223,12 @@ mod tests {
     fn a_wrong_length_image_is_refused_by_name() {
         assert_eq!(
             Replacement::new(Button::A, 8, vec![0; 10]),
-            Err(GlyphError::WrongLength {
-                size: 8,
-                got: 10
-            })
+            Err(GlyphError::WrongLength { size: 8, got: 10 })
         );
-        assert_eq!(Replacement::new(Button::A, 0, Vec::new()), Err(GlyphError::Empty));
+        assert_eq!(
+            Replacement::new(Button::A, 0, Vec::new()),
+            Err(GlyphError::Empty)
+        );
         assert_eq!(
             Replacement::new(Button::A, Replacement::MAX + 1, Vec::new()),
             Err(GlyphError::TooLarge(Replacement::MAX + 1))

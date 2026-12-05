@@ -95,7 +95,10 @@ pub struct Support {
 
 impl Support {
     /// A device with no bias control at all: Vulkan core, format-scaled.
-    pub const NONE: Self = Self { control: false, exact: false };
+    pub const NONE: Self = Self {
+        control: false,
+        exact: false,
+    };
 
     /// What this device offers. `exact` needs the extension itself, so a
     /// feature bit without it is not an exact path.
@@ -190,7 +193,11 @@ pub fn translate(
             // range units, which is what `FLOAT` representation adds as-is.
             let depth_units = bias.constant * 2f32.powi(max_z_exponent - mantissa);
             if support.exact {
-                (depth_units, Representation::Float, Exactness::ExponentAssumed)
+                (
+                    depth_units,
+                    Representation::Float,
+                    Exactness::ExponentAssumed,
+                )
             } else {
                 // Undo an assumed `r` of `2^-(mantissa + 1)`: the console's
                 // fixed-point unit, so an exponent of -1 reproduces the
@@ -261,7 +268,10 @@ mod tests {
     #[test]
     fn a_bias_is_the_formats_unit_and_the_exponents_power() {
         let bias = DepthBias::from_d3d12(-3.0, 0.0, 1.25);
-        let exact = Support { control: true, exact: true };
+        let exact = Support {
+            control: true,
+            exact: true,
+        };
         // Every fixed-point format: the number is the console's own.
         for format in [F::D16_UNORM, F::D24_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32] {
             let t = translate(bias, f(format), 7, exact).unwrap();
@@ -273,7 +283,10 @@ mod tests {
         }
         assert_eq!(unit(f(F::D16_UNORM)), Ok(Unit::Unorm { bits: 16 }));
         assert_eq!(unit(f(F::D24_UNORM_S8_UINT)), Ok(Unit::Unorm { bits: 24 }));
-        assert_eq!(unit(f(F::D32_SFLOAT)), Ok(Unit::Float { mantissa_bits: 23 }));
+        assert_eq!(
+            unit(f(F::D32_SFLOAT)),
+            Ok(Unit::Float { mantissa_bits: 23 })
+        );
 
         // A float format, with the exponent known and the extension present:
         // D3D12's own product, stated in depth units.
@@ -288,16 +301,26 @@ mod tests {
         // Without the extension: the depth-space number divided by the
         // assumed `r` of 2^-24, so an exponent of -1 is the console's number.
         let plain = translate(bias, f(F::D32_SFLOAT), -1, Support::NONE).unwrap();
-        assert_eq!(plain.constant_factor, -3.0, "the console's number, unscaled");
+        assert_eq!(
+            plain.constant_factor, -3.0,
+            "the console's number, unscaled"
+        );
         assert_eq!(plain.representation, Representation::Format);
         assert_eq!(plain.exactness, Exactness::UnormUnitAssumed);
         let plain = translate(bias, f(F::D32_SFLOAT), 0, Support::NONE).unwrap();
-        assert_eq!(plain.constant_factor, -6.0, "one exponent up, so twice the bias");
+        assert_eq!(
+            plain.constant_factor, -6.0,
+            "one exponent up, so twice the bias"
+        );
         // The two paths differ by exactly the assumed unit, and neither is
         // the console's number passed through untouched.
         assert_eq!(
-            translate(bias, f(F::D32_SFLOAT), 0, Support::NONE).unwrap().constant_factor
-                / translate(bias, f(F::D32_SFLOAT), 0, exact).unwrap().constant_factor,
+            translate(bias, f(F::D32_SFLOAT), 0, Support::NONE)
+                .unwrap()
+                .constant_factor
+                / translate(bias, f(F::D32_SFLOAT), 0, exact)
+                    .unwrap()
+                    .constant_factor,
             2f32.powi(24)
         );
         // No bias at all is no bias on any format.
@@ -312,17 +335,35 @@ mod tests {
     fn the_exact_path_needs_the_extension_and_its_exact_bit() {
         use crate::device::Extensions;
         assert_eq!(Support::of(&Extensions::default()), Support::NONE);
-        let control = Extensions { depth_bias_control: true, ..Extensions::default() };
-        assert_eq!(Support::of(&control), Support { control: true, exact: false });
+        let control = Extensions {
+            depth_bias_control: true,
+            ..Extensions::default()
+        };
+        assert_eq!(
+            Support::of(&control),
+            Support {
+                control: true,
+                exact: false
+            }
+        );
         let exact = Extensions {
             depth_bias_control: true,
             depth_bias_exact: true,
             ..Extensions::default()
         };
-        assert_eq!(Support::of(&exact), Support { control: true, exact: true });
+        assert_eq!(
+            Support::of(&exact),
+            Support {
+                control: true,
+                exact: true
+            }
+        );
         // A feature bit that claims exactness without the extension is not a
         // path this backend takes.
-        let orphan = Extensions { depth_bias_exact: true, ..Extensions::default() };
+        let orphan = Extensions {
+            depth_bias_exact: true,
+            ..Extensions::default()
+        };
         assert!(!Support::of(&orphan).exact);
     }
 
@@ -330,22 +371,33 @@ mod tests {
     /// and zero is "no clamp" (`D3D12_DEFAULT_DEPTH_BIAS_CLAMP`).
     #[test]
     fn the_clamp_and_the_slope_are_depth_values_not_units() {
-        let exact = Support { control: true, exact: true };
+        let exact = Support {
+            control: true,
+            exact: true,
+        };
         let clamped = DepthBias::from_d3d12(-0.5, 0.25, 2.0);
         for format in [F::D24_UNORM_S8_UINT, F::D32_SFLOAT] {
             let t = translate(clamped, f(format), 0, exact).unwrap();
             assert_eq!(t.clamp, Some(0.25), "{format:?}: the clamp is unscaled");
-            assert_eq!(t.slope_factor, 2.0, "{format:?}: the slope is a float in both");
+            assert_eq!(
+                t.slope_factor, 2.0,
+                "{format:?}: the slope is a float in both"
+            );
         }
         // The constant moved by 2^23 and the clamp did not.
         assert_ne!(
-            translate(clamped, f(F::D32_SFLOAT), 0, exact).unwrap().constant_factor,
+            translate(clamped, f(F::D32_SFLOAT), 0, exact)
+                .unwrap()
+                .constant_factor,
             clamped.constant
         );
         // Zero is no clamp; a negative clamp is its magnitude; a clamp that
         // is not a number is no clamp.
         assert_eq!(DepthBias::from_d3d12(0.0, 0.0, 0.0).clamp_factor(), None);
-        assert_eq!(translate(clamped, f(F::D16_UNORM), 0, exact).unwrap().clamp, Some(0.25));
+        assert_eq!(
+            translate(clamped, f(F::D16_UNORM), 0, exact).unwrap().clamp,
+            Some(0.25)
+        );
         let negative = DepthBias::from_d3d12(1.0, -1.5, 0.0);
         assert_eq!(negative.clamp_factor(), Some(1.5));
         assert_eq!(bias_nan_clamp(), None);
@@ -394,7 +446,11 @@ mod tests {
         ];
         for (d3d, op, reversed, ordinary) in table {
             assert_eq!(compare(d3d).unwrap(), op, "D3D12 function {d3d}");
-            assert_eq!(passes(op, 0.9, far), reversed, "{op:?} over a reversed clear");
+            assert_eq!(
+                passes(op, 0.9, far),
+                reversed,
+                "{op:?} over a reversed clear"
+            );
             assert_eq!(passes(op, 0.9, range(false).1), ordinary, "{op:?} over 1.0");
             // A far fragment is the near one's opposite only where the two
             // values straddle the stored one, which 0.1 and 0.9 both do.

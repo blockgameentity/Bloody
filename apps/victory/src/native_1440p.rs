@@ -75,10 +75,14 @@ fn settings_cave_bytes() -> Result<Vec<u8>> {
     cave.extend_from_slice(&pair(WIDTH, HEIGHT));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
     cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
-    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64
+        - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
     cave.push(0xe9); // jmp back
     cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
-    ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    ensure!(
+        cave.len() <= SETTINGS_CAVE_LEN,
+        "settings cave code too long"
+    );
     Ok(cave)
 }
 
@@ -118,7 +122,10 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // The SDR mode stays at stock 3840x2160: the pause map's targets and the
     // title's screen size follow the layout size, which stays 4K as on
     // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    ensure!(
+        same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE),
+        "unexpected Series X SDR mode"
+    );
 
     // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
     // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
@@ -127,11 +134,15 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // the legacy surfaces (the title's allocator asserted, `int3` at
     // `0x56A2AFD`).
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(WIDTH, HEIGHT)? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2
+            + ui_surface_bytes(WIDTH, HEIGHT)? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;
-    ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
+    ensure!(
+        *pool == [0xb9, 0, 0, 0, 4],
+        "unexpected Series X UI pool size"
+    );
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
@@ -139,16 +150,29 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // title's settings each time they are stored. The rest of the preset
     // stays Series X.
     let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
-    ensure!(same(&site[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
+    ensure!(
+        same(&site[..], STOCK_SETTINGS_COPY),
+        "unexpected settings copy"
+    );
     let cave = field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?;
-    ensure!(cave.iter().all(|b| *b == 0xcc), "settings cave is not free padding");
+    ensure!(
+        cave.iter().all(|b| *b == 0xcc),
+        "settings cave is not free padding"
+    );
     let code = settings_cave_bytes()?;
     cave[..code.len()].copy_from_slice(&code);
     *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = settings_copy_bytes()?;
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
-    ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
+    ensure!(
+        *scale == (2.0f32 / 3.0).to_le_bytes(),
+        "unexpected Series X temporal scene scale"
+    );
+    let (render_width, render_height) = if render_1080p {
+        (1920, 1080)
+    } else {
+        (WIDTH, HEIGHT)
+    };
     *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
@@ -185,7 +209,13 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the renderer selection is only known for the retail build {RETAIL_BUILD}"
     );
-    ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
+    ensure!(
+        same(
+            &field::<8>(image, RENDERER_SELECTION)?[..],
+            STOCK_RENDERER_SELECTION
+        ),
+        "unexpected renderer selection"
+    );
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90];
     Ok(())
 }
@@ -208,11 +238,32 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the upscaler path is only known for the retail build {RETAIL_BUILD}"
     );
-    ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
-    ensure!(same(&field::<14>(image, UPSCALER_SIZING)?[..], STOCK_UPSCALER_SIZING), "unexpected upscaler render size selection");
-    ensure!(same(&field::<10>(image, NATIVE_LOAD)?[..], STOCK_NATIVE_LOAD), "unexpected upscaler native scale load");
-    ensure!(same(&field::<8>(image, SCALED_LOAD)?[..], STOCK_SCALED_LOAD), "unexpected upscaler scaled load");
-    ensure!(*field::<4>(image, UPSCALER_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected upscaler scale");
+    ensure!(
+        same(
+            &field::<8>(image, RENDERER_SELECTION)?[..],
+            STOCK_RENDERER_SELECTION
+        ),
+        "unexpected renderer selection"
+    );
+    ensure!(
+        same(
+            &field::<14>(image, UPSCALER_SIZING)?[..],
+            STOCK_UPSCALER_SIZING
+        ),
+        "unexpected upscaler render size selection"
+    );
+    ensure!(
+        same(&field::<10>(image, NATIVE_LOAD)?[..], STOCK_NATIVE_LOAD),
+        "unexpected upscaler native scale load"
+    );
+    ensure!(
+        same(&field::<8>(image, SCALED_LOAD)?[..], STOCK_SCALED_LOAD),
+        "unexpected upscaler scaled load"
+    );
+    ensure!(
+        *field::<4>(image, UPSCALER_SCALE)? == (2.0f32 / 3.0).to_le_bytes(),
+        "unexpected upscaler scale"
+    );
     let temporal = f32::from_le_bytes(*field::<4>(image, TEMPORAL_SCALE)?);
     ensure!(
         temporal == 2.0 / 3.0 || temporal == 1.0,
@@ -221,7 +272,22 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     // Renderer 7 every time it is asked (the console check has run).
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
-    *field::<14>(image, UPSCALER_SIZING)? = [0xb8, mode.ffx_mode(), 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
+    *field::<14>(image, UPSCALER_SIZING)? = [
+        0xb8,
+        mode.ffx_mode(),
+        0,
+        0,
+        0,
+        0x41,
+        0x89,
+        0x86,
+        0x90,
+        0,
+        0,
+        0,
+        0xeb,
+        0x0a,
+    ];
     if mode != Mode::Quality {
         // The jump leaves the native branch unreached: its load's operand
         // becomes a literal of ours, which the scaled branch loads.
@@ -235,7 +301,10 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
 }
 
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
-    let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
+    let offset = image
+        .info
+        .rva_to_file_offset(rva)
+        .context("display profile field missing")? as usize;
     image
         .bytes
         .get_mut(offset..offset + N)
@@ -260,19 +329,31 @@ mod tests {
         for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
-            assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+            assert!(same(
+                &field::<16>(&mut image, SDR_MODE).unwrap()[..],
+                STOCK_SDR_MODE
+            ));
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
             assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
             // The UI pool holds two legacy surfaces and two 1440p targets.
-            assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
+            assert_eq!(
+                *field::<5>(&mut image, UI_POOL).unwrap(),
+                [0xb9, 0x00, 0x00, 0xe0, 0x05]
+            );
             // The settings copy jumps to the cave, whose jump comes back
             // right after the patched site.
-            assert_eq!(*field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap(), settings_copy_bytes().unwrap());
+            assert_eq!(
+                *field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap(),
+                settings_copy_bytes().unwrap()
+            );
             let code = settings_cave_bytes().unwrap();
             let cave = *field::<SETTINGS_CAVE_LEN>(&mut image, SETTINGS_CAVE).unwrap();
             assert_eq!(cave[..code.len()], code[..]);
             let back = i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
-            assert_eq!((SETTINGS_CAVE + code.len() as u32).wrapping_add_signed(back), SETTINGS_COPY + SETTINGS_COPY_LEN as u32);
+            assert_eq!(
+                (SETTINGS_CAVE + code.len() as u32).wrapping_add_signed(back),
+                SETTINGS_COPY + SETTINGS_COPY_LEN as u32
+            );
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }
@@ -288,7 +369,10 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         let mut image = victory_loader::prepare(&bytes).unwrap();
         prepare_temporal(&mut image).unwrap();
-        assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
+        assert_eq!(
+            *field::<8>(&mut image, RENDERER_SELECTION).unwrap(),
+            [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]
+        );
         assert!(prepare_temporal(&mut image).is_err());
     }
 
@@ -303,13 +387,22 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for native in [false, true] {
-            for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            for mode in [
+                Mode::Dlaa,
+                Mode::Quality,
+                Mode::Balanced,
+                Mode::Performance,
+                Mode::UltraPerformance,
+            ] {
                 let mut image = victory_loader::prepare(&bytes).unwrap();
                 if native {
                     prepare(&mut image, false).unwrap();
                 }
                 prepare_upscaler(&mut image, mode).unwrap();
-                assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
+                assert_eq!(
+                    *field::<8>(&mut image, RENDERER_SELECTION).unwrap(),
+                    [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]
+                );
                 let sizing = *field::<14>(&mut image, UPSCALER_SIZING).unwrap();
                 assert_eq!(sizing[1], mode.ffx_mode());
                 assert_eq!(sizing[12..], [0xeb, 0x0a]);
@@ -317,10 +410,19 @@ mod tests {
                 assert_eq!(UPSCALER_SIZING + 14 + 0x0a, SCALED_LOAD);
                 let disp = i32::from_le_bytes(*field::<4>(&mut image, SCALED_LOAD + 4).unwrap());
                 let loaded = (SCALED_LOAD + 8).wrapping_add_signed(disp);
-                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()), mode.scale());
-                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), mode.scale());
+                assert_eq!(
+                    f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()),
+                    mode.scale()
+                );
+                assert_eq!(
+                    f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()),
+                    mode.scale()
+                );
                 // The shared constant stays as it was.
-                assert_eq!(*field::<4>(&mut image, UPSCALER_SCALE).unwrap(), (2.0f32 / 3.0).to_le_bytes());
+                assert_eq!(
+                    *field::<4>(&mut image, UPSCALER_SCALE).unwrap(),
+                    (2.0f32 / 3.0).to_le_bytes()
+                );
                 // Patched once, refused.
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }

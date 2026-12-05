@@ -51,7 +51,10 @@ pub(crate) fn threads_of(pid: u32) -> Vec<String> {
             .ok()
             .and_then(|text| {
                 let close = text.rfind(')')?;
-                text[close + 1..].split_whitespace().next().map(str::to_owned)
+                text[close + 1..]
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
             })
             .unwrap_or_default();
         if syscall == "running" || syscall.is_empty() {
@@ -128,10 +131,7 @@ const STACK_DUMP_WAIT: Duration = Duration::from_secs(8);
 ///    resolved stacks for every thread to stderr (captured into `tail`).
 ///    If `VIctory: stacks of` arrives, those richer symbolized stacks replace the
 ///    raw `ptrace` lines.
-pub(crate) fn capture_stall_stacks(
-    pid: u32,
-    tail: &Arc<Mutex<VecDeque<String>>>,
-) -> Vec<String> {
+pub(crate) fn capture_stall_stacks(pid: u32, tail: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
     let ptrace_lines = ptrace_fallback_stacks(pid);
     let before_len = tail.lock().len();
     #[cfg(unix)]

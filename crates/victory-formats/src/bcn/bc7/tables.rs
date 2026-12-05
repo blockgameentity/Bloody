@@ -115,6 +115,4 @@ pub(super) const PARTITION2: [[u8; 16]; 64] = [
     [0x80 | 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0x80 | 1], // 63
 ];
 
-
-
 pub(super) use super::partitions::PARTITION3;

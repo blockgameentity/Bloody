@@ -69,11 +69,21 @@ impl Books {
             let shown = self.shown.entry(page).or_default();
             if let Some(&other) = shown.first() {
                 // A page already shown elsewhere: an alias, counted by the class of both.
-                victory_gpu::counters::memory::aliased((start + k * PAGE) as u64, other as u64, PAGE as u64);
+                victory_gpu::counters::memory::aliased(
+                    (start + k * PAGE) as u64,
+                    other as u64,
+                    PAGE as u64,
+                );
             }
             shown.push(start + k * PAGE);
         }
-        self.views.insert(start, Run { first: first.clone(), pages });
+        self.views.insert(
+            start,
+            Run {
+                first: first.clone(),
+                pages,
+            },
+        );
     }
 
     /// Cuts `[start, start + len)` out of the runs, keeping what is either
@@ -103,7 +113,10 @@ impl Books {
             };
             let run_end = s + run.pages * PAGE;
             for at in (s.max(start)..run_end.min(end)).step_by(PAGE) {
-                let page = (Arc::as_ptr(&run.first.backing) as usize, run.first.index + (at - s) / PAGE);
+                let page = (
+                    Arc::as_ptr(&run.first.backing) as usize,
+                    run.first.index + (at - s) / PAGE,
+                );
                 if let Some(list) = self.shown.get_mut(&page) {
                     list.retain(|&a| a != at);
                     if list.is_empty() {
@@ -113,7 +126,13 @@ impl Books {
             }
             if s < start {
                 let pages = (start - s) / PAGE;
-                self.views.insert(s, Run { first: run.first.clone(), pages });
+                self.views.insert(
+                    s,
+                    Run {
+                        first: run.first.clone(),
+                        pages,
+                    },
+                );
             }
             if run_end > end {
                 let skip = (end - s) / PAGE;
@@ -121,7 +140,13 @@ impl Books {
                     backing: Arc::clone(&run.first.backing),
                     index: run.first.index + skip,
                 };
-                self.views.insert(end, Run { first, pages: run.pages - skip });
+                self.views.insert(
+                    end,
+                    Run {
+                        first,
+                        pages: run.pages - skip,
+                    },
+                );
             }
         }
     }
@@ -145,7 +170,10 @@ impl Books {
         }
         // Backwards: a view that ends where this one starts, one page run before.
         while let Some((&p, prev)) = self.views.range(..start).next_back() {
-            if p + prev.pages * PAGE != start || !same(&prev.first, &first) || prev.first.index + prev.pages != first.index {
+            if p + prev.pages * PAGE != start
+                || !same(&prev.first, &first)
+                || prev.first.index + prev.pages != first.index
+            {
                 break;
             }
             (start, first, pages) = (p, prev.first.clone(), pages + prev.pages);
@@ -243,8 +271,9 @@ fn alias(to: usize, from: usize, len: usize) -> bool {
         return zeros(to, len);
     }
     // Every source page first: the source may overlap the destination.
-    let slices: Vec<Option<PageSlice>> =
-        (0..len / PAGE).map(|k| books.slice_at(from + k * PAGE)).collect();
+    let slices: Vec<Option<PageSlice>> = (0..len / PAGE)
+        .map(|k| books.slice_at(from + k * PAGE))
+        .collect();
     books.forget(to, len);
     let mut ok = true;
     let mut k = 0;
@@ -286,7 +315,9 @@ fn alias(to: usize, from: usize, len: usize) -> bool {
 }
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    ranges.iter().fold(true, |ok, &(to, from, len)| map_alias(to, from, len) & ok)
+    ranges
+        .iter()
+        .fold(true, |ok, &(to, from, len)| map_alias(to, from, len) & ok)
 }
 
 /// Fresh zero pages at `[at, at + len)`.
@@ -339,7 +370,10 @@ mod tests {
     use super::*;
 
     fn slice(index: usize, backing: &Arc<super::super::pages::Backing>) -> PageSlice {
-        PageSlice { backing: Arc::clone(backing), index }
+        PageSlice {
+            backing: Arc::clone(backing),
+            index,
+        }
     }
 
     /// Cutting a hole in a run keeps both sides, each with the right pages,
@@ -353,10 +387,25 @@ mod tests {
         books.forget(0x10_0000 + 2 * PAGE, 3 * PAGE);
         assert_eq!(books.slice_at(0x10_0000 + PAGE).map(|s| s.index), Some(5));
         assert!(books.slice_at(0x10_0000 + 3 * PAGE).is_none(), "the hole");
-        assert_eq!(books.slice_at(0x10_0000 + 5 * PAGE).map(|s| s.index), Some(9));
-        assert_eq!(books.slice_at(0x10_0000 + 7 * PAGE).map(|s| s.index), Some(11));
-        assert!(books.slice_at(0x10_0000 + 8 * PAGE).is_none(), "past the run");
-        let at = |i| books.shown.get(&key(&slice(i, &backing))).cloned().unwrap_or_default();
+        assert_eq!(
+            books.slice_at(0x10_0000 + 5 * PAGE).map(|s| s.index),
+            Some(9)
+        );
+        assert_eq!(
+            books.slice_at(0x10_0000 + 7 * PAGE).map(|s| s.index),
+            Some(11)
+        );
+        assert!(
+            books.slice_at(0x10_0000 + 8 * PAGE).is_none(),
+            "past the run"
+        );
+        let at = |i| {
+            books
+                .shown
+                .get(&key(&slice(i, &backing)))
+                .cloned()
+                .unwrap_or_default()
+        };
         assert_eq!(at(9), vec![0x10_0000 + 5 * PAGE, 0x80_0000], "shown twice");
         assert!(at(7).is_empty(), "page 7 was in the hole");
     }
@@ -377,7 +426,11 @@ mod tests {
         let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
         assert_eq!(get("alias.cached_over_wc.maps"), Some(1));
         assert_eq!(get("alias.cached_over_wc.bytes"), Some(PAGE as u64));
-        assert_eq!(get("alias.wc_over_wc.maps"), None, "first views are not second ones");
+        assert_eq!(
+            get("alias.wc_over_wc.maps"),
+            None,
+            "first views are not second ones"
+        );
         assert!(get("mem.mapped.wc.bytes").unwrap() >= 2 * PAGE as u64);
         released(wc);
         released(cached);
@@ -399,14 +452,23 @@ mod tests {
         books.insert(base + 6 * PAGE, &slice(0, &other), 1); // another backing
         books.insert(base + 8 * PAGE, &slice(10, &backing), 1); // after a gap
         let run = books.run_at(base + 4 * PAGE).expect("shown");
-        assert_eq!((run.va as usize, run.offset as usize, run.len as usize), (base - 2 * PAGE, 0, 7 * PAGE));
+        assert_eq!(
+            (run.va as usize, run.offset as usize, run.len as usize),
+            (base - 2 * PAGE, 0, 7 * PAGE)
+        );
         assert_eq!(run.size as usize, 16 * PAGE);
         assert_eq!(run.backing, Arc::as_ptr(&backing) as u64);
         // Any address of the run gives the same run.
         let again = books.run_at(base - 2 * PAGE).unwrap();
-        assert_eq!((again.va, again.offset, again.len), (run.va, run.offset, run.len));
+        assert_eq!(
+            (again.va, again.offset, again.len),
+            (run.va, run.offset, run.len)
+        );
         let lone = books.run_at(base + 5 * PAGE + 7).unwrap();
-        assert_eq!((lone.va as usize, lone.offset as usize, lone.len as usize), (base + 5 * PAGE, 9 * PAGE, PAGE));
+        assert_eq!(
+            (lone.va as usize, lone.offset as usize, lone.len as usize),
+            (base + 5 * PAGE, 9 * PAGE, PAGE)
+        );
         assert_ne!(books.run_at(base + 6 * PAGE).unwrap().backing, run.backing);
         assert!(books.run_at(base + 7 * PAGE).is_none(), "the gap");
         assert!(books.run_at(base - 3 * PAGE).is_none(), "before everything");

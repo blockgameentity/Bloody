@@ -121,7 +121,9 @@ fn entry(device: &Device) -> Result<Entry, String> {
             };
             Ok(Entry {
                 draw_multi: unsafe {
-                    std::mem::transmute::<*const std::ffi::c_void, DrawMulti>(want(c"vkCmdDrawMultiEXT")?)
+                    std::mem::transmute::<*const std::ffi::c_void, DrawMulti>(want(
+                        c"vkCmdDrawMultiEXT",
+                    )?)
                 },
                 draw_indexed_multi: unsafe {
                     std::mem::transmute::<*const std::ffi::c_void, DrawIndexedMulti>(want(
@@ -150,12 +152,7 @@ impl CommandBuffer<'_> {
     }
 
     /// Draws indexed geometry whose arguments are read from `buffer`.
-    pub fn draw_indexed_indirect(
-        &self,
-        buffer: vk::Buffer,
-        offset: vk::DeviceSize,
-        count: u32,
-    ) {
+    pub fn draw_indexed_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize, count: u32) {
         // SAFETY: recording is open; `buffer` holds `count` valid
         // `VkDrawIndexedIndirectCommand` at `offset`, and the stride is the
         // command's own size.
@@ -236,7 +233,10 @@ impl CommandBuffer<'_> {
     pub fn dispatch_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize) {
         // SAFETY: recording is open with a compute pipeline bound and
         // `buffer` holds one `VkDispatchIndirectCommand` at `offset`.
-        unsafe { self.device().cmd_dispatch_indirect(self.raw(), buffer, offset) };
+        unsafe {
+            self.device()
+                .cmd_dispatch_indirect(self.raw(), buffer, offset)
+        };
     }
 
     /// Draws every draw in `draws` with one call: `VK_EXT_multi_draw`.

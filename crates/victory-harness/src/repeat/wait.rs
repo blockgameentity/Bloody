@@ -65,7 +65,10 @@ mod tests {
         let (n, ms, worst) = timeline_waits(&tail);
         assert_eq!(n, 1);
         assert_eq!(ms, 30000, "the time is read out of the coloured line");
-        assert!(!worst.contains('\u{1b}'), "and the summary is plain text: {worst}");
+        assert!(
+            !worst.contains('\u{1b}'),
+            "and the summary is plain text: {worst}"
+        );
     }
 
     /// A wait that resolved is not a freeze.

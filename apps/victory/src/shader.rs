@@ -36,9 +36,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     // `VICTORY_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
     // digits a run's log names a shader by); `VICTORY_SHADER_SAVE=<folder>`: each one's
     // bytes written there as `<hash>.bin`.
-    let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY")
-        .ok()
-        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+    let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY").ok().map(|v| {
+        v.split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
     let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
     // `VICTORY_FIND_CODE=<file or folder>`: report every native program whose
     // code starts as each file does (its 24-byte hash header): a console
@@ -82,7 +85,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
+                let dxil = container
+                    .part(FourCC::DXIL)
+                    .or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -162,7 +167,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = victory_core::hash::hash(&bytes).to_hex();
-                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    println!(
+                        "{}{} #{}: {line}",
+                        path.display(),
+                        source.label(),
+                        &hash[..16]
+                    );
                     for l in &listing {
                         println!("{l}");
                     }

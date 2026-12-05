@@ -191,9 +191,7 @@ impl Inner {
     fn insert_reservation(&mut self, reservation: Reservation) -> u64 {
         let base = reservation.base;
         let key = self.reservations.insert(reservation);
-        let at = self
-            .by_base
-            .partition_point(|(other, _)| *other < base);
+        let at = self.by_base.partition_point(|(other, _)| *other < base);
         self.by_base.insert(at, (base, key));
         base
     }
@@ -384,14 +382,14 @@ impl Table {
         let mut inner = self.inner.write();
         // The index, not a scan of every reservation: the same reason as
         // `query`, and this is on the commit path.
-        let key = inner
-            .find_key(base)
-            .ok_or(RegionError::InvalidAddress)?;
+        let key = inner.find_key(base).ok_or(RegionError::InvalidAddress)?;
         let reservation = inner
             .reservations
             .get_mut(key)
             .ok_or(RegionError::InvalidAddress)?;
-        let last_address = base.checked_add(size).ok_or(RegionError::InvalidParameter)?;
+        let last_address = base
+            .checked_add(size)
+            .ok_or(RegionError::InvalidParameter)?;
         if last_address > reservation.end() {
             return Err(RegionError::InvalidAddress);
         }
@@ -442,12 +440,16 @@ impl Inner {
                     break;
                 }
                 if base + len > start {
-                    start = round_up(base + len, GRANULARITY).ok_or(RegionError::NotEnoughMemory)?;
+                    start =
+                        round_up(base + len, GRANULARITY).ok_or(RegionError::NotEnoughMemory)?;
                 }
             }
             match found {
                 Some(start) => Some(start),
-                None => start.checked_add(size).filter(|&e| e <= HIGHEST).map(|_| start),
+                None => start
+                    .checked_add(size)
+                    .filter(|&e| e <= HIGHEST)
+                    .map(|_| start),
             }
         };
         let base = candidate.ok_or(RegionError::NotEnoughMemory)?;
@@ -457,7 +459,6 @@ impl Inner {
         Ok(base)
     }
 }
-
 
 #[cfg(test)]
 mod tests;

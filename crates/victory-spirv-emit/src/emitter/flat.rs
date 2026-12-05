@@ -45,7 +45,8 @@ impl<'a> Emitter<'a> {
                 };
                 let mut vals = Vec::with_capacity(usize::from(n));
                 for k in 0..n {
-                    let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
+                    let value =
+                        self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
                     let Some(value) = value else {
                         return Err(unsupported(inst));
                     };

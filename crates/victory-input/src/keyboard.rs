@@ -111,9 +111,19 @@ mod tests {
             bits_set |= bit;
         }
         for bit in [
-            bits::A, bits::B, bits::X, bits::Y, bits::DPAD_UP, bits::DPAD_DOWN,
-            bits::DPAD_LEFT, bits::DPAD_RIGHT, bits::LEFT_BUMPER, bits::RIGHT_BUMPER,
-            bits::LEFT_STICK, bits::START, bits::BACK,
+            bits::A,
+            bits::B,
+            bits::X,
+            bits::Y,
+            bits::DPAD_UP,
+            bits::DPAD_DOWN,
+            bits::DPAD_LEFT,
+            bits::DPAD_RIGHT,
+            bits::LEFT_BUMPER,
+            bits::RIGHT_BUMPER,
+            bits::LEFT_STICK,
+            bits::START,
+            bits::BACK,
         ] {
             assert!(bits_set & bit != 0, "{bit:#x} is unbound");
         }

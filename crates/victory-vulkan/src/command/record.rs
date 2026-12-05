@@ -314,8 +314,12 @@ impl<'a> CommandBuffer<'a> {
         // SAFETY: the buffer came from a live pool, was not recording (a
         // second begin would be a lost `end`), and nothing else records
         // into it.
-        unsafe { self.device.device().begin_command_buffer(self.buffer, &info) }
-            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
+        unsafe {
+            self.device
+                .device()
+                .begin_command_buffer(self.buffer, &info)
+        }
+        .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
         self.recording = true;
         self.index_buffer.set(false);
         Ok(())
@@ -340,8 +344,9 @@ impl<'a> CommandBuffer<'a> {
         // SAFETY: the pool allows individual resets, and the caller holds
         // the only reference to this buffer.
         unsafe {
-            self.device.device()
-            .reset_command_buffer(self.buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device()
+                .reset_command_buffer(self.buffer, vk::CommandBufferResetFlags::empty())
         }
         .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
         self.recording = false;
@@ -376,7 +381,9 @@ impl CommandBuffer<'_> {
         // SAFETY: recording is open (every recording command of this type is
         // reached between `begin` and `end`), and the slices outlive it.
         unsafe {
-            self.device.device().cmd_pipeline_barrier2(self.buffer, &dependency);
+            self.device
+                .device()
+                .cmd_pipeline_barrier2(self.buffer, &dependency);
         }
     }
 
@@ -402,7 +409,10 @@ impl CommandBuffer<'_> {
         // unimplemented creation slot answers `E_NOTIMPL` -- records the bind
         // anyway, so this is where that has to stop.
         if pipeline == vk::Pipeline::null() {
-            tracing::warn!(?bind_point, "a null host pipeline was bound: the bind is dropped");
+            tracing::warn!(
+                ?bind_point,
+                "a null host pipeline was bound: the bind is dropped"
+            );
             if bind_point == vk::PipelineBindPoint::GRAPHICS {
                 self.bind_graphics(false);
             } else {
@@ -428,7 +438,8 @@ impl CommandBuffer<'_> {
         // SAFETY: recording is open, and the pipeline was created on this
         // device from a layout compatible with `layout`.
         unsafe {
-            self.device.device()
+            self.device
+                .device()
                 .cmd_bind_pipeline(self.buffer, bind_point, pipeline)
         };
     }
@@ -491,7 +502,9 @@ impl CommandBuffer<'_> {
     ) {
         let device = self.backend_device();
         if !device.extensions.descriptor_heap {
-            tracing::warn!("descriptor heaps for a device without VK_EXT_descriptor_heap were dropped");
+            tracing::warn!(
+                "descriptor heaps for a device without VK_EXT_descriptor_heap were dropped"
+            );
             return;
         }
         let Ok(api) = crate::desc_heap::loader(device) else {
@@ -519,7 +532,10 @@ impl CommandBuffer<'_> {
         // As above: a null layout here is a null dereference inside the
         // driver's validation-free path, and it is how the device is lost.
         if layout == vk::PipelineLayout::null() {
-            tracing::warn!(?bind_point, "descriptor sets for a null layout were dropped");
+            tracing::warn!(
+                ?bind_point,
+                "descriptor sets for a null layout were dropped"
+            );
             return;
         }
         if sets.is_empty() {

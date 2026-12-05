@@ -31,11 +31,11 @@ pub mod tls;
 pub mod windows;
 pub mod write_sites;
 
+#[cfg(feature = "diagnostics")]
+pub use crash::save_on_crash;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-#[cfg(feature = "diagnostics")]
-pub use crash::save_on_crash;
 #[cfg(feature = "diagnostics")]
 pub use profile::profile_on_schedule;
 #[cfg(feature = "diagnostics")]

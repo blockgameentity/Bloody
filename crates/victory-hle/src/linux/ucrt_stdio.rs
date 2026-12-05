@@ -296,7 +296,11 @@ pub unsafe extern "win64" fn _wfopen(path: *const u16, mode: *const u16) -> *mut
 }
 
 /// `fopen_s`: a null `FILE*` and an `errno` on failure, as `fopen_s` promises.
-pub unsafe extern "win64" fn fopen_s(out: *mut *mut c_void, path: *const c_char, mode: *const c_char) -> i32 {
+pub unsafe extern "win64" fn fopen_s(
+    out: *mut *mut c_void,
+    path: *const c_char,
+    mode: *const c_char,
+) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
@@ -312,7 +316,11 @@ pub unsafe extern "win64" fn fopen_s(out: *mut *mut c_void, path: *const c_char,
 }
 
 /// `_wfopen_s`: as [`fopen_s`], with a wide path.
-pub unsafe extern "win64" fn _wfopen_s(out: *mut *mut c_void, path: *const u16, mode: *const u16) -> i32 {
+pub unsafe extern "win64" fn _wfopen_s(
+    out: *mut *mut c_void,
+    path: *const u16,
+    mode: *const u16,
+) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
@@ -356,7 +364,12 @@ pub extern "win64" fn fflush(file: usize) -> i32 {
 }
 
 /// `fread`: up to `count * size` bytes, answering the items finished.
-pub unsafe extern "win64" fn fread(buffer: *mut u8, size: usize, count: usize, file: usize) -> usize {
+pub unsafe extern "win64" fn fread(
+    buffer: *mut u8,
+    size: usize,
+    count: usize,
+    file: usize,
+) -> usize {
     if buffer.is_null() || size == 0 || count == 0 {
         return 0;
     }
@@ -375,7 +388,12 @@ pub unsafe extern "win64" fn fread(buffer: *mut u8, size: usize, count: usize, f
 }
 
 /// `fwrite`: the bytes go through the stream's buffer.
-pub unsafe extern "win64" fn fwrite(buffer: *const u8, size: usize, count: usize, file: usize) -> usize {
+pub unsafe extern "win64" fn fwrite(
+    buffer: *const u8,
+    size: usize,
+    count: usize,
+    file: usize,
+) -> usize {
     if buffer.is_null() || size == 0 || count == 0 {
         return 0;
     }
@@ -563,7 +581,10 @@ pub extern "win64" fn _pclose(_file: usize) -> i32 {
 /// Where a formatted string is going.
 enum Sink<'a> {
     /// A byte buffer with a count, and whether it was big enough.
-    Counted { buffer: &'a mut Vec<u16>, limit: Option<usize> },
+    Counted {
+        buffer: &'a mut Vec<u16>,
+        limit: Option<usize>,
+    },
     /// A stream.
     Stream { file: usize },
 }
@@ -663,7 +684,11 @@ fn format_f(value: f64, precision: usize, alternate: bool) -> String {
     let mut text = format!("{:.*}", precision, value.abs());
     if !alternate && precision == 0 {
         // Rust keeps no point for zero precision, as C does without `#`.
-        return if value.is_sign_negative() { format!("-{text}") } else { text };
+        return if value.is_sign_negative() {
+            format!("-{text}")
+        } else {
+            text
+        };
     }
     if value.is_sign_negative() {
         text.insert(0, '-');
@@ -1010,7 +1035,12 @@ fn format(specifier: &[u16], arguments: &mut Arguments, sink: &mut Sink<'_>) -> 
 
 /// The tail every `__stdio_common_*` shares: format `specifier` into `sink`,
 /// and answer the count (or `-1` past the limit).
-fn run(specifier: *const u16, narrow_format: bool, arguments: *const u8, sink: &mut Sink<'_>) -> i32 {
+fn run(
+    specifier: *const u16,
+    narrow_format: bool,
+    arguments: *const u8,
+    sink: &mut Sink<'_>,
+) -> i32 {
     if specifier.is_null() {
         return -1;
     }
@@ -1102,7 +1132,9 @@ pub unsafe extern "win64" fn __stdio_common_vsprintf_s(
     arguments: *const u8,
 ) -> i32 {
     // SAFETY: forwarded; the SIG form is the same work with the same limit.
-    unsafe { __stdio_common_vsnprintf_s(options, buffer, count, count, specifier, locale, arguments) }
+    unsafe {
+        __stdio_common_vsnprintf_s(options, buffer, count, count, specifier, locale, arguments)
+    }
 }
 
 /// Copies the formatted units out as bytes, NUL-terminated when there is room.
@@ -1233,7 +1265,13 @@ pub unsafe extern "win64" fn _open(path: *const c_char, flags: i32, mode: i32) -
     let mut terminated = bytes;
     terminated.push(0);
     // SAFETY: a NUL-terminated path and the caller's own flags.
-    let fd = unsafe { libc::open(terminated.as_ptr().cast(), flags | libc::O_CLOEXEC, mode as u32) };
+    let fd = unsafe {
+        libc::open(
+            terminated.as_ptr().cast(),
+            flags | libc::O_CLOEXEC,
+            mode as u32,
+        )
+    };
     if fd < 0 { -1 } else { fd }
 }
 
@@ -1247,7 +1285,13 @@ pub unsafe extern "win64" fn _wopen(path: *const u16, flags: i32, mode: i32) -> 
     let mut terminated = bytes;
     terminated.push(0);
     // SAFETY: a NUL-terminated path and the caller's own flags.
-    let fd = unsafe { libc::open(terminated.as_ptr().cast(), flags | libc::O_CLOEXEC, mode as u32) };
+    let fd = unsafe {
+        libc::open(
+            terminated.as_ptr().cast(),
+            flags | libc::O_CLOEXEC,
+            mode as u32,
+        )
+    };
     if fd < 0 { -1 } else { fd }
 }
 
@@ -1315,11 +1359,7 @@ pub unsafe extern "win64" fn _wfsopen(
 /// byte widened — the stream is UTF-8 and a title's own text is ASCII.
 pub extern "win64" fn fgetwc(file: usize) -> u32 {
     let byte = fgetc(file);
-    if byte == EOF {
-        0xFFFF
-    } else {
-        byte as u32
-    }
+    if byte == EOF { 0xFFFF } else { byte as u32 }
 }
 
 /// `fputwc`: the low byte of a unit.
@@ -1400,4 +1440,3 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 #[path = "ucrt_stdio/tests.rs"]
 mod tests;
-

@@ -33,7 +33,9 @@ pub(super) fn bc7_block(mip: u32, bx: u32, by: u32) -> (Vec<u32>, u32) {
 }
 
 pub(super) fn bc1_block(mip: u32, bx: u32, by: u32) -> (Vec<u32>, u32) {
-    let c = (((bx * 2 + mip) & 31) << 11) | (((by * 4 + bx + mip * 9) & 63) << 5) | ((bx + by * 3 + mip * 5) & 31);
+    let c = (((bx * 2 + mip) & 31) << 11)
+        | (((by * 4 + bx + mip * 9) & 63) << 5)
+        | ((bx + by * 3 + mip * 5) & 31);
     (bc1_solid(c).to_vec(), bc1_colour(c))
 }
 
@@ -45,7 +47,14 @@ pub(super) fn mip_base(mip: usize) -> u32 {
     (0..mip).map(|m| blocks_at(m) * blocks_at(m)).sum()
 }
 
-fn view(g: &Gate, image: vk::Image, format: vk::Format, base: u32, levels: u32, usage: vk::ImageUsageFlags) -> vk::ImageView {
+fn view(
+    g: &Gate,
+    image: vk::Image,
+    format: vk::Format,
+    base: u32,
+    levels: u32,
+    usage: vk::ImageUsageFlags,
+) -> vk::ImageView {
     let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
     let mut info = vk::ImageViewCreateInfo::default()
         .image(image)
@@ -84,7 +93,9 @@ fn set_layout(g: &Gate, first: vk::DescriptorType) -> vk::DescriptorSetLayout {
 }
 
 fn run(g: &Gate, c: &Case) -> Result<String, String> {
-    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
+    let usage = vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::STORAGE
+        | vk::ImageUsageFlags::TRANSFER_SRC;
     let flags = vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
         | vk::ImageCreateFlags::MUTABLE_FORMAT
         | vk::ImageCreateFlags::EXTENDED_USAGE;
@@ -92,19 +103,31 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
         .flags(flags)
         .image_type(vk::ImageType::TYPE_2D)
         .format(c.format)
-        .extent(vk::Extent3D { width: SIDE, height: SIDE, depth: 1 })
+        .extent(vk::Extent3D {
+            width: SIDE,
+            height: SIDE,
+            depth: 1,
+        })
         .mip_levels(MIPS as u32)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .usage(usage);
     // SAFETY: a valid create info on a live device; everything below is freed at the end.
-    let image = unsafe { g.device.create_image(&info, None) }.map_err(|e| format!("create_image: {e}"))?;
+    let image =
+        unsafe { g.device.create_image(&info, None) }.map_err(|e| format!("create_image: {e}"))?;
     // SAFETY: as above.
     let (memory, size) = unsafe {
         let req = g.device.get_image_memory_requirements(image);
-        let ty = g.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).expect("type");
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
-        let memory = g.device.allocate_memory(&alloc, None).expect("image memory");
+        let ty = g
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .expect("type");
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        let memory = g
+            .device
+            .allocate_memory(&alloc, None)
+            .expect("image memory");
         g.device.bind_image_memory(image, memory, 0).expect("bind");
         (memory, req.size)
     };
@@ -115,19 +138,25 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
     let (blocks_b, blocks_m) = g.buffer_with_memory(u64::from(total) * 16, storage, host);
     let (out_b, out_m) = g.buffer_with_memory(u64::from(total) * 4, storage, host);
     let copy_bytes = u64::from(total) * c.block_bytes as u64;
-    let (copy_b, copy_m) = g.buffer_with_memory(copy_bytes, vk::BufferUsageFlags::TRANSFER_DST, host);
+    let (copy_b, copy_m) =
+        g.buffer_with_memory(copy_bytes, vk::BufferUsageFlags::TRANSFER_DST, host);
     let mut expect_words = Vec::new();
     let mut expect_colour = Vec::new();
     // SAFETY: the mappings are exactly the sizes the buffers were made with.
     let (outp, copyp) = unsafe {
-        let bp = g.device.map_memory(blocks_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap().cast::<u32>();
+        let bp = g
+            .device
+            .map_memory(blocks_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u32>();
         for m in 0..MIPS {
             for by in 0..blocks_at(m) {
                 for bx in 0..blocks_at(m) {
                     let (words, colour) = (c.block)(m as u32, bx, by);
                     let slot = (mip_base(m) + by * blocks_at(m) + bx) as usize;
                     for k in 0..4 {
-                        bp.add(slot * 4 + k).write(words.get(k).copied().unwrap_or(0));
+                        bp.add(slot * 4 + k)
+                            .write(words.get(k).copied().unwrap_or(0));
                     }
                     expect_words.extend_from_slice(&words);
                     expect_colour.push(colour);
@@ -135,11 +164,19 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
             }
         }
         g.device.unmap_memory(blocks_m);
-        let op = g.device.map_memory(out_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap().cast::<u32>();
+        let op = g
+            .device
+            .map_memory(out_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u32>();
         for i in 0..total as usize {
             op.add(i).write(0xDEAD_BEEF);
         }
-        let cp = g.device.map_memory(copy_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap().cast::<u8>();
+        let cp = g
+            .device
+            .map_memory(copy_m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u8>();
         std::ptr::write_bytes(cp, 0xCD, copy_bytes as usize);
         (op, cp)
     };
@@ -151,11 +188,19 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
     let (w_pipe, w_pl) = g.compute(&w_spv, 16, &[w_layout], None);
     let (r_pipe, r_pl) = g.compute(&r_spv, 16, &[r_layout], None);
     let sizes = [
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(MIPS as u32),
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1),
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(MIPS as u32 + 1),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(MIPS as u32),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(MIPS as u32 + 1),
     ];
-    let pool_info = vk::DescriptorPoolCreateInfo::default().max_sets(MIPS as u32 + 1).pool_sizes(&sizes);
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(MIPS as u32 + 1)
+        .pool_sizes(&sizes);
     let sampler_info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::NEAREST)
         .min_filter(vk::Filter::NEAREST)
@@ -167,24 +212,45 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
     // SAFETY: valid create infos on a live device.
     let (pool, sampler) = unsafe {
         (
-            g.device.create_descriptor_pool(&pool_info, None).expect("pool"),
-            g.device.create_sampler(&sampler_info, None).expect("sampler"),
+            g.device
+                .create_descriptor_pool(&pool_info, None)
+                .expect("pool"),
+            g.device
+                .create_sampler(&sampler_info, None)
+                .expect("sampler"),
         )
     };
     let mut layouts = vec![w_layout; MIPS];
     layouts.push(r_layout);
-    let alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+    let alloc = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
     // SAFETY: the pool has room for exactly these sets.
     let sets = unsafe { g.device.allocate_descriptor_sets(&alloc) }.expect("sets");
     let storage_views: Vec<_> = (0..MIPS as u32)
         .map(|m| view(g, image, c.view_format, m, 1, vk::ImageUsageFlags::STORAGE))
         .collect();
-    let sampled = view(g, image, c.format, 0, MIPS as u32, vk::ImageUsageFlags::SAMPLED);
-    let blocks_info = [vk::DescriptorBufferInfo::default().buffer(blocks_b).range(vk::WHOLE_SIZE)];
-    let out_info = [vk::DescriptorBufferInfo::default().buffer(out_b).range(vk::WHOLE_SIZE)];
+    let sampled = view(
+        g,
+        image,
+        c.format,
+        0,
+        MIPS as u32,
+        vk::ImageUsageFlags::SAMPLED,
+    );
+    let blocks_info = [vk::DescriptorBufferInfo::default()
+        .buffer(blocks_b)
+        .range(vk::WHOLE_SIZE)];
+    let out_info = [vk::DescriptorBufferInfo::default()
+        .buffer(out_b)
+        .range(vk::WHOLE_SIZE)];
     let store_infos: Vec<_> = storage_views
         .iter()
-        .map(|v| [vk::DescriptorImageInfo::default().image_view(*v).image_layout(vk::ImageLayout::GENERAL)])
+        .map(|v| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(*v)
+                .image_layout(vk::ImageLayout::GENERAL)]
+        })
         .collect();
     let sample_info = [vk::DescriptorImageInfo::default()
         .sampler(sampler)
@@ -236,7 +302,11 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
                 .dst_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ)
                 .image(image)
                 .subresource_range(range)];
-            let mem = |s, d| [vk::MemoryBarrier::default().src_access_mask(s).dst_access_mask(d)];
+            let mem = |s, d| {
+                [vk::MemoryBarrier::default()
+                    .src_access_mask(s)
+                    .dst_access_mask(d)]
+            };
             let push = |layout, m: usize, lod: u32| {
                 let w = blocks_at(m);
                 let mut bytes = [0_u8; 16];
@@ -244,7 +314,15 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
                     bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
                 }
                 // SAFETY: recording into the command buffer being built.
-                unsafe { g.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes) };
+                unsafe {
+                    g.device.cmd_push_constants(
+                        cb,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &bytes,
+                    )
+                };
             };
             // SAFETY: recording into a command buffer of this device.
             unsafe {
@@ -257,26 +335,55 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
                     &[],
                     &to_general,
                 );
-                g.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, w_pipe);
+                g.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, w_pipe);
                 for m in 0..MIPS {
-                    g.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, w_pl, 0, &[sets[m]], &[]);
+                    g.device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        w_pl,
+                        0,
+                        &[sets[m]],
+                        &[],
+                    );
                     push(w_pl, m, 0);
-                    g.device.cmd_dispatch(cb, blocks_at(m).div_ceil(8), blocks_at(m).div_ceil(8), 1);
+                    g.device.cmd_dispatch(
+                        cb,
+                        blocks_at(m).div_ceil(8),
+                        blocks_at(m).div_ceil(8),
+                        1,
+                    );
                 }
                 g.device.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
-                    &mem(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ),
+                    &mem(
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                    ),
                     &[],
                     &[],
                 );
-                g.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, r_pipe);
-                g.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, r_pl, 0, &[sets[MIPS]], &[]);
+                g.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, r_pipe);
+                g.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    r_pl,
+                    0,
+                    &[sets[MIPS]],
+                    &[],
+                );
                 for m in 0..MIPS {
                     push(r_pl, m, m as u32);
-                    g.device.cmd_dispatch(cb, blocks_at(m).div_ceil(8), blocks_at(m).div_ceil(8), 1);
+                    g.device.cmd_dispatch(
+                        cb,
+                        blocks_at(m).div_ceil(8),
+                        blocks_at(m).div_ceil(8),
+                        1,
+                    );
                 }
                 for m in 0..MIPS {
                     let side = SIDE >> m;
@@ -288,15 +395,28 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
                                 .mip_level(m as u32)
                                 .layer_count(1),
                         )
-                        .image_extent(vk::Extent3D { width: side, height: side, depth: 1 });
-                    g.device.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, copy_b, &[region]);
+                        .image_extent(vk::Extent3D {
+                            width: side,
+                            height: side,
+                            depth: 1,
+                        });
+                    g.device.cmd_copy_image_to_buffer(
+                        cb,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        copy_b,
+                        &[region],
+                    );
                 }
                 g.device.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::HOST,
                     vk::DependencyFlags::empty(),
-                    &mem(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::HOST_READ),
+                    &mem(
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::HOST_READ,
+                    ),
                     &[],
                     &[],
                 );
@@ -357,13 +477,23 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
         bad_bytes,
         expect_words.len()
     );
-    if bad_sample == 0 && bad_bytes == 0 { Ok(summary) } else { Err(format!("{summary} ({first})")) }
+    if bad_sample == 0 && bad_bytes == 0 {
+        Ok(summary)
+    } else {
+        Err(format!("{summary} ({first})"))
+    }
 }
 
 #[test]
 fn g5_block_texel_views() {
-    let Some(g) = Gate::open("G5", &[]) else { return };
-    if std::process::Command::new("glslangValidator").arg("--version").output().is_err() {
+    let Some(g) = Gate::open("G5", &[]) else {
+        return;
+    };
+    if std::process::Command::new("glslangValidator")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         say("G5", "SKIP", "no glslangValidator on PATH");
         return;
     }
@@ -387,7 +517,10 @@ fn g5_block_texel_views() {
     ];
     let results: Vec<Result<String, String>> = cases.iter().map(|c| run(&g, c)).collect();
     let ok = results.iter().all(Result::is_ok);
-    let text: Vec<String> = results.into_iter().map(|r| r.unwrap_or_else(|e| format!("FAILED {e}"))).collect();
+    let text: Vec<String> = results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|e| format!("FAILED {e}")))
+        .collect();
     say("G5", if ok { "PASS" } else { "FAIL" }, &text.join(" | "));
     assert!(ok, "G5: {text:?}");
 }

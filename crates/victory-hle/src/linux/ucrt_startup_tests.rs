@@ -55,7 +55,10 @@ mod tests {
 
         // Null range: nothing, no failure.
         // SAFETY: both are null, which the function refuses.
-        assert_eq!(unsafe { _initterm_e(std::ptr::null(), std::ptr::null()) }, 0);
+        assert_eq!(
+            unsafe { _initterm_e(std::ptr::null(), std::ptr::null()) },
+            0
+        );
     }
 
     /// The application type is remembered, which is what a report reads.
@@ -87,7 +90,9 @@ mod tests {
         let p = _get_narrow_winmain_command_line();
         assert!(!p.is_null());
         // SAFETY: `p` is a NUL-terminated string this module allocated.
-        let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        let text = unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned();
         assert!(!text.is_empty(), "{text}");
         assert_eq!(_get_narrow_winmain_command_line(), p, "built once");
     }

@@ -314,8 +314,8 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -382,7 +382,8 @@ mod host {
     /// Paths found to be a pad already open over its other transport, with
     /// its address: not opened again on every scan (two feature reports
     /// and a log line each time) while that pad stays open.
-    static TWINS: parking_lot::Mutex<Vec<(Vec<u16>, [u8; 6])>> = parking_lot::Mutex::new(Vec::new());
+    static TWINS: parking_lot::Mutex<Vec<(Vec<u16>, [u8; 6])>> =
+        parking_lot::Mutex::new(Vec::new());
 
     /// The open pads' latest states with their connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
@@ -544,9 +545,9 @@ mod host {
             let pads = lock();
             // A twin whose pad went away is opened again: over USB, say,
             // after the Bluetooth link dropped with the cable still in.
-            TWINS
-                .lock()
-                .retain(|(path, mac)| paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac)));
+            TWINS.lock().retain(|(path, mac)| {
+                paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
+            });
         }
         for path in paths {
             // Cheap filter before opening anything: Sony's vendor id is in

@@ -31,7 +31,9 @@ fn fft() -> &'static Fft {
     static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
-        let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
+        let rev = (0..N)
+            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+            .collect();
         let (cos, sin) = (0..N / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
@@ -128,7 +130,11 @@ impl Convolver {
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
-        self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
+        self.quiet = if silent {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
         if silent {
@@ -207,16 +213,27 @@ mod tests {
 
     #[test]
     fn matches_a_direct_convolution_across_blocks() {
-        let ir: Vec<f32> = (0..2500).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp()).collect();
+        let ir: Vec<f32> = (0..2500)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp())
+            .collect();
         let mut c = Convolver::new(&layout(&ir)).unwrap();
-        let input: Vec<f32> = (0..B * 5).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
+        let input: Vec<f32> = (0..B * 5)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0)
+            .collect();
         let mut got = vec![0f32; B * 5];
         for (i, o) in input.chunks(B).zip(got.chunks_mut(B)) {
             c.process(i, o, 1.0);
         }
         for n in 0..B * 5 {
-            let want: f32 = (0..=n).filter(|&m| n - m < ir.len()).map(|m| input[m] * ir[n - m]).sum();
-            assert!((got[n] - want).abs() < 2e-3, "sample {n}: {} vs {want}", got[n]);
+            let want: f32 = (0..=n)
+                .filter(|&m| n - m < ir.len())
+                .map(|m| input[m] * ir[n - m])
+                .sum();
+            assert!(
+                (got[n] - want).abs() < 2e-3,
+                "sample {n}: {} vs {want}",
+                got[n]
+            );
         }
     }
 

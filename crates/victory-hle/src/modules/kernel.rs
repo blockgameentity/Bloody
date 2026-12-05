@@ -174,8 +174,8 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        let found = host_override(module, name)
-            .unwrap_or_else(|| host::get_proc_address(module, name));
+        let found =
+            host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
         if std::env::var_os("VICTORY_TRACE_CALLS").is_some() {
             // The host branch used to return before any log, so a lookup that
             // went there — and answered null — was invisible, and the trace
@@ -560,8 +560,13 @@ fn title_priority(asked: i32) -> i32 {
 /// [`title_priority`].
 pub extern "win64" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let as_set = *AS_SET
+        .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set {
+        priority
+    } else {
+        title_priority(priority)
+    };
     // SAFETY: the title passes a thread handle.
     #[cfg(windows)]
     unsafe {
@@ -822,8 +827,10 @@ mod host {
             let ord_base = (exp.add(0x10) as *const u32).read_unaligned();
             let num_funcs = (exp.add(0x14) as *const u32).read_unaligned() as usize;
             let num_names = (exp.add(0x18) as *const u32).read_unaligned() as usize;
-            let funcs = p.add((exp.add(0x1c) as *const u32).read_unaligned() as usize) as *const u32;
-            let names = p.add((exp.add(0x20) as *const u32).read_unaligned() as usize) as *const u32;
+            let funcs =
+                p.add((exp.add(0x1c) as *const u32).read_unaligned() as usize) as *const u32;
+            let names =
+                p.add((exp.add(0x20) as *const u32).read_unaligned() as usize) as *const u32;
             let ords = p.add((exp.add(0x24) as *const u32).read_unaligned() as usize) as *const u16;
             if (name as usize) < 0x1_0000 {
                 let Some(idx) = (name as u32).checked_sub(ord_base) else {
@@ -833,7 +840,11 @@ mod host {
                     return std::ptr::null_mut();
                 }
                 let rva = funcs.add(idx as usize).read_unaligned() as usize;
-                return if rva == 0 { std::ptr::null_mut() } else { p.add(rva) as *mut c_void };
+                return if rva == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    p.add(rva) as *mut c_void
+                };
             }
             let target = std::ffi::CStr::from_ptr(name.cast()).to_bytes();
             for i in 0..num_names {
@@ -845,7 +856,11 @@ mod host {
                         return std::ptr::null_mut();
                     }
                     let rva = funcs.add(ord).read_unaligned() as usize;
-                    return if rva == 0 { std::ptr::null_mut() } else { p.add(rva) as *mut c_void };
+                    return if rva == 0 {
+                        std::ptr::null_mut()
+                    } else {
+                        p.add(rva) as *mut c_void
+                    };
                 }
             }
             std::ptr::null_mut()
@@ -891,7 +906,10 @@ mod tests {
     /// it sets them.
     #[test]
     fn no_title_thread_waits_for_idle_processors() {
-        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15]
+            .into_iter()
+            .map(title_priority)
+            .collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
         #[cfg(windows)]
         {

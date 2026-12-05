@@ -81,7 +81,11 @@ fn limits(device: &Device) -> Limits {
     q.p_next = std::ptr::from_mut(&mut p).cast();
     // SAFETY: both are locals that outlive the call, and the extension is
     // enabled (the caller checked `descriptor_heap`).
-    unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut q) };
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_properties2(device.physical(), &mut q)
+    };
     Limits {
         sampler_heap_alignment: p.sampler_heap_alignment,
         resource_heap_alignment: p.resource_heap_alignment,
@@ -117,8 +121,8 @@ impl Slab {
             ));
         }
         let dev = device.device();
-        let usage = vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let usage =
+            vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let info = vk::BufferCreateInfo::default()
             .size(layout.size)
             .usage(usage)
@@ -143,8 +147,10 @@ impl Slab {
             | vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let Some(memory_type) = crate::resource::memory_type(req.memory_type_bits, &all.memory_types, want)
-            .or_else(|| crate::resource::memory_type(req.memory_type_bits, &all.memory_types, host))
+        let Some(memory_type) =
+            crate::resource::memory_type(req.memory_type_bits, &all.memory_types, want).or_else(
+                || crate::resource::memory_type(req.memory_type_bits, &all.memory_types, host),
+            )
         else {
             // SAFETY: created just above and never bound.
             unsafe { dev.destroy_buffer(buffer, None) };
@@ -152,8 +158,8 @@ impl Slab {
                 "no memory type holds a {memory_size}-byte host-visible descriptor heap"
             ));
         };
-        let mut flags = vk::MemoryAllocateFlagsInfo::default()
-            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(memory_size)
             .memory_type_index(memory_type);
@@ -181,7 +187,9 @@ impl Slab {
             }
             // SAFETY: the buffer is bound and asks for `SHADER_DEVICE_ADDRESS`.
             let address = unsafe {
-                dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+                dev.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+                )
             };
             if address.is_multiple_of(layout.alignment) {
                 placed = Some((offset, address));
@@ -201,18 +209,19 @@ impl Slab {
             ));
         };
         // SAFETY: host-visible memory, mapped once for the heap's life.
-        let mapped = match unsafe { dev.map_memory(memory, 0, memory_size, vk::MemoryMapFlags::empty()) } {
-            Ok(p) => p.cast::<u8>(),
-            Err(e) => {
-                // SAFETY: allocated above and nothing is bound to it in a way
-                // that outlives this function.
-                unsafe {
-                    dev.destroy_buffer(buffer, None);
-                    dev.free_memory(memory, None);
+        let mapped =
+            match unsafe { dev.map_memory(memory, 0, memory_size, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p.cast::<u8>(),
+                Err(e) => {
+                    // SAFETY: allocated above and nothing is bound to it in a way
+                    // that outlives this function.
+                    unsafe {
+                        dev.destroy_buffer(buffer, None);
+                        dev.free_memory(memory, None);
+                    }
+                    return Err(format!("vkMapMemory({memory_size} bytes): {e}"));
                 }
-                return Err(format!("vkMapMemory({memory_size} bytes): {e}"));
-            }
-        };
+            };
         // SAFETY: the mapping is `offset` bytes longer than the heap, which is
         // what the placement above reserved.
         let mapped = unsafe { mapped.add(offset as usize) };
@@ -311,7 +320,12 @@ impl Mirror {
         if lim.max_sampler_heap == 0 {
             return Err("the adapter reports no sampler heap size".to_owned());
         }
-        let resources = Slab::allocate(device, size, lim.min_resource_reserved, lim.resource_heap_alignment)?;
+        let resources = Slab::allocate(
+            device,
+            size,
+            lim.min_resource_reserved,
+            lim.resource_heap_alignment,
+        )?;
         let samplers = match Slab::allocate(
             device,
             lim.max_sampler_heap,
@@ -398,7 +412,11 @@ impl Mirror {
     }
 
     /// The resource heap's destination for `index`, or why it has none.
-    fn resource_dest(&self, index: u32, size: u64) -> Result<vk::HostAddressRangeEXT<'static>, String> {
+    fn resource_dest(
+        &self,
+        index: u32,
+        size: u64,
+    ) -> Result<vk::HostAddressRangeEXT<'static>, String> {
         self.resources.dest(index, size).ok_or_else(|| {
             format!(
                 "descriptor heap index {index} is past the last slot ({} slots of {STRIDE} bytes)",
@@ -409,7 +427,12 @@ impl Mirror {
 
     /// Writes a storage-buffer descriptor at `index`, for a caller in another
     /// crate that should not need `ash` to name the descriptor type.
-    pub fn write_storage_buffer(&mut self, index: u32, address: u64, bytes: u64) -> Result<(), String> {
+    pub fn write_storage_buffer(
+        &mut self,
+        index: u32,
+        address: u64,
+        bytes: u64,
+    ) -> Result<(), String> {
         self.write_buffer(index, vk::DescriptorType::STORAGE_BUFFER, address, bytes)
     }
 
@@ -454,8 +477,8 @@ impl Mirror {
         let image = vk::ImageDescriptorInfoEXT::default()
             .view(view)
             .layout(layout);
-        let mut info = vk::ResourceDescriptorInfoEXT::default()
-            .ty(vk::DescriptorType::SAMPLED_IMAGE);
+        let mut info =
+            vk::ResourceDescriptorInfoEXT::default().ty(vk::DescriptorType::SAMPLED_IMAGE);
         info.data = vk::ResourceDescriptorDataEXT { p_image: &image };
         // SAFETY: `dest` is inside the bound resource heap's user range, and
         // every pointee outlives the call.
@@ -467,13 +490,20 @@ impl Mirror {
 
     /// Writes a sampler descriptor into the sampler heap: a sampler descriptor
     /// is a `VkSamplerCreateInfo`, not a `VkSampler`.
-    pub fn write_sampler(&mut self, index: u32, sampler: &vk::SamplerCreateInfo<'_>) -> Result<(), String> {
-        let dest = self.samplers.dest(index, self.sizes.sampler).ok_or_else(|| {
-            format!(
-                "sampler heap index {index} is past the last slot ({} slots)",
-                self.samplers.layout.slots()
-            )
-        })?;
+    pub fn write_sampler(
+        &mut self,
+        index: u32,
+        sampler: &vk::SamplerCreateInfo<'_>,
+    ) -> Result<(), String> {
+        let dest = self
+            .samplers
+            .dest(index, self.sizes.sampler)
+            .ok_or_else(|| {
+                format!(
+                    "sampler heap index {index} is past the last slot ({} slots)",
+                    self.samplers.layout.slots()
+                )
+            })?;
         // SAFETY: `dest` is inside the bound sampler heap's user range, and
         // the create info outlives the call.
         unsafe { self.api.write_sampler_descriptors(&[*sampler], &[dest]) }

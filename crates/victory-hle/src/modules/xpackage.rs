@@ -324,4 +324,3 @@ static VTABLE: Methods<40> = Methods([
 #[cfg(test)]
 #[cfg(test)]
 mod tests;
-

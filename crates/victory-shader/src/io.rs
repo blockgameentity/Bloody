@@ -352,13 +352,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             if let Some(Input::Barycentric { kind, index }) = input_of(value) {
                 return Some((kind, index));
             }
-            let Some(&(b, i)) = defs.get(&value) else { break };
+            let Some(&(b, i)) = defs.get(&value) else {
+                break;
+            };
             let inst = &p.blocks[b].insts[i];
             let Fields::Valu(f) = &inst.fields else { break };
             if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() {
                 break;
             }
-            let Some(&Operand::Vector { reg: source, .. }) = f.src.first() else { break };
+            let Some(&Operand::Vector { reg: source, .. }) = f.src.first() else {
+                break;
+            };
             if let Some(found) = place(Some(source)) {
                 return Some(found);
             }

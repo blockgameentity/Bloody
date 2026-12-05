@@ -86,7 +86,12 @@ fn sign(v: i64) -> i32 {
 unsafe fn compare<T: Unit>(a: *const T, b: *const T, count: usize, difference: bool) -> i32 {
     for i in 0..count {
         // SAFETY: both strings are readable up to their terminators.
-        let (x, y): (u32, u32) = unsafe { ((a.add(i).read_unaligned()).into(), (b.add(i).read_unaligned()).into()) };
+        let (x, y): (u32, u32) = unsafe {
+            (
+                (a.add(i).read_unaligned()).into(),
+                (b.add(i).read_unaligned()).into(),
+            )
+        };
         if x != y || x == 0 {
             let d = i64::from(x) - i64::from(y);
             return if difference { d as i32 } else { sign(d) };
@@ -99,7 +104,12 @@ unsafe fn compare<T: Unit>(a: *const T, b: *const T, count: usize, difference: b
 unsafe fn compare_folded<T: Unit>(a: *const T, b: *const T, count: usize) -> i32 {
     for i in 0..count {
         // SAFETY: both strings are readable up to their terminators.
-        let (x, y) = unsafe { (ascii_lower(a.add(i).read_unaligned()), ascii_lower(b.add(i).read_unaligned())) };
+        let (x, y) = unsafe {
+            (
+                ascii_lower(a.add(i).read_unaligned()),
+                ascii_lower(b.add(i).read_unaligned()),
+            )
+        };
         if x != y || x == 0 {
             return x as i32 - y as i32;
         }
@@ -781,6 +791,6 @@ mod tests {
         // SAFETY: a NUL-terminated copy.
         assert_eq!(unsafe { units(dup) }, &w("dup")[..3]);
         // SAFETY: `dup` is this module's own allocation.
-    unsafe { crate::linux::ucrt_heap::free(dup.cast()) };
+        unsafe { crate::linux::ucrt_heap::free(dup.cast()) };
     }
 }

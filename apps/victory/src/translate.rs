@@ -1,20 +1,20 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use victory_shader::emit;
-use victory_spirv_emit::driver::Translation;
-use victory_spirv_emit::validate::{self, Validity};
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
 use victory_shader::{io, resource};
+use victory_spirv_emit::driver::Translation;
+use victory_spirv_emit::validate::{self, Validity};
 
 use crate::shader::{MAX_FILE, Source, sources};
 
@@ -173,11 +173,17 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                 }
             }
         }
-        anyhow::ensure!(!wanted.is_empty(), "no 16-digit shader hash in {}", file.display());
+        anyhow::ensure!(
+            !wanted.is_empty(),
+            "no 16-digit shader hash in {}",
+            file.display()
+        );
     }
     // `VICTORY_WARM_SECONDS=<n>`: stop taking new shaders after n seconds
     // (what is done stays in the cache; the next warm-up goes on from there).
-    let limit = std::env::var("VICTORY_WARM_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let limit = std::env::var("VICTORY_WARM_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -186,7 +192,10 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
@@ -207,7 +216,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !done.lock().insert(hash.clone()) {
+                            if (!all && !wanted.contains(&hash))
+                                || !done.lock().insert(hash.clone())
+                            {
                                 continue;
                             }
                             // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
@@ -215,11 +226,17 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
                                 && victory_core::ensure_outside_repo(Path::new(&dir)).is_ok()
                             {
-                                let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.cdxil")), &bytes);
+                                let _ = std::fs::write(
+                                    Path::new(&dir).join(format!("{hash}.cdxil")),
+                                    &bytes,
+                                );
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                                println!(
+                                    "warm-up      {n} shaders so far, {:.0} s",
+                                    began.elapsed().as_secs_f64()
+                                );
                             }
                             let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
                                 Ok(true) => 0,
@@ -234,8 +251,16 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         }
     }
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
-    let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
-    let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
+    let asked = if all {
+        "all".to_owned()
+    } else {
+        wanted.len().to_string()
+    };
+    let stopped = if counts[3].load(Ordering::Relaxed) > 0 {
+        " (stopped at the time limit)"
+    } else {
+        ""
+    };
     println!(
         "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
         translated + there + failed,
@@ -258,11 +283,16 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         victory_shader::emit::set_host_max_wave(n);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    victory_shader::emit::set_host_rdna(
+        std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"),
+    );
     if validate {
         // The emitter validates with `spirv-val` on the way out
         // (`victory_spirv_emit::validate`); a machine without the tool
@@ -270,7 +300,11 @@ pub fn run(
         let probe = Validity::Unavailable;
         println!(
             "validator    spirv-val ({})",
-            if probe.reason().is_none() { "in the emitter" } else { "?" }
+            if probe.reason().is_none() {
+                "in the emitter"
+            } else {
+                "?"
+            }
         );
     }
     // A pipeline needs a device; `--pipelines` counts what the emitter
@@ -380,7 +414,10 @@ pub fn run(
             // translator's own.
             let made = match (find(v), find(p)) {
                 (Some((_, vs, _)), Some((_, ps, _))) => {
-                    match (validate::validate(&vs.spirv).reason(), validate::validate(&ps.spirv).reason()) {
+                    match (
+                        validate::validate(&vs.spirv).reason(),
+                        validate::validate(&ps.spirv).reason(),
+                    ) {
                         (None, None) => "both stages emitted and valid".to_owned(),
                         (Some(why), _) => format!("mesh module invalid: {why}"),
                         (_, Some(why)) => format!("pixel module invalid: {why}"),
@@ -425,7 +462,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let index_dir = cfg.cache_subdir("native-index")?;
     let mut indexed = 0usize;
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             if !entry.file_type().is_file()
                 || !may_hold_shaders(entry.path())
                 || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
@@ -457,12 +497,18 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        println!(
+                                            "{n} shaders in the cache, {:.0} s",
+                                            started.elapsed().as_secs_f64()
+                                        );
                                     }
                                 }
                                 Err(why) => {
                                     let mut failed = failed.lock();
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                    failed
+                                        .entry(why)
+                                        .or_insert_with(|| (0, hash.to_hex()[..16].to_owned()))
+                                        .0 += 1;
                                 }
                             }
                         }
@@ -481,7 +527,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
         }
     }
-    println!("{indexed} native programs indexed by header in {}", index_dir.display());
+    println!(
+        "{indexed} native programs indexed by header in {}",
+        index_dir.display()
+    );
     // The title's names for those same containers, by hash, beside them
     // (`PLAN` §24 R2): what turns a hash in a run's log into an effect.
     if let Some(archive) = victory_shaders::names::archive_under(&paths)
@@ -498,7 +547,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {})", victory_shaders::names::label(&hash));
+        println!(
+            "  {n:>5}  {why}  (e.g. {})",
+            victory_shaders::names::label(&hash)
+        );
     }
     Ok(())
 }
@@ -512,8 +564,13 @@ fn note_headers(
 ) {
     use victory_gpu::pipeline::native_index::{Place, headers};
     let place = match job {
-        Source::Raw { offset, data } => Place::Raw { offset: *offset as u64, size: data.len() as u32 },
-        Source::Packed(record) => Place::Packed { offset: record.offset as u64 },
+        Source::Raw { offset, data } => Place::Raw {
+            offset: *offset as u64,
+            size: data.len() as u32,
+        },
+        Source::Packed(record) => Place::Packed {
+            offset: record.offset as u64,
+        },
     };
     let found = headers(bytes);
     if !found.is_empty() {
@@ -554,7 +611,11 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
+    let Some(dxil) = container
+        .part(FourCC::DXIL)
+        .or(container.part(FourCC::ACCC))
+        .map(|p| p.data)
+    else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -568,7 +629,10 @@ fn translate(
         && let Some((dir, texts)) = spec.split_once(';')
     {
         let line = example();
-        if texts.split('|').any(|text| !text.is_empty() && line.contains(text)) {
+        if texts
+            .split('|')
+            .any(|text| !text.is_empty() && line.contains(text))
+        {
             let name: String = source
                 .label()
                 .chars()
@@ -577,7 +641,10 @@ fn translate(
                 .take(70)
                 .collect();
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
+            let _ = std::fs::write(
+                std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")),
+                &bytes[..],
+            );
         }
     }
     if !seen.lock().insert(code) {
@@ -594,15 +661,24 @@ fn translate(
     // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    let before: Option<BTreeMap<String, usize>> = dump
+        .as_ref()
+        .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     translate_programs(&container, &bytes, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
             if *n > was && was < 3 {
-                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
+                let stem: String = reason
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .take(60)
+                    .collect();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
+                let _ = std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")),
+                    &bytes[..],
+                );
             }
         }
     }
@@ -720,7 +796,11 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &Tr
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(out) = OUT.get_or_init(|| {
         let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
         Some(Mutex::new(file))
     }) else {
         return;
@@ -746,7 +826,12 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &Tr
         console[k] += 1;
     }
     let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
-    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
+    for (name, n) in [
+        "c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other",
+    ]
+    .iter()
+    .zip(console)
+    {
         line.push_str(&format!("\t{name}={n}"));
     }
     line.push_str(&format!("\th_words={words}"));
@@ -764,7 +849,11 @@ fn check(
 ) {
     if let Some(keep) = &checks.keep {
         let name = label();
-        if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
+        if checks
+            .pairs
+            .iter()
+            .any(|(vs, ps)| name.contains(vs) || name.contains(ps))
+        {
             keep.lock().push((name, shader.clone(), source.to_vec()));
         }
     }
@@ -772,7 +861,8 @@ fn check(
     // to show which shaders a change to the translator touches.
     if t.list {
         let hash = victory_core::hash::hash(format!("{shader:?}").as_bytes()).to_hex();
-        t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
+        t.lines
+            .push(format!("{}  emitted {}", label(), &hash[..16]));
     }
     // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list

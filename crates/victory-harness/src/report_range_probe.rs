@@ -369,7 +369,10 @@ mod tests {
         assert_eq!(probe.rows().len(), 2);
         let text = probe.lines().join("\n");
         assert!(text.contains("2 passes"), "{text}");
-        assert!(text.contains("PS_Fullscreen") && text.contains("R11G11B10"), "{text}");
+        assert!(
+            text.contains("PS_Fullscreen") && text.contains("R11G11B10"),
+            "{text}"
+        );
         // Every row is unprobed: no reduction ran, so no number here.
         assert_eq!(text.matches("not probed").count(), 2, "{text}");
         assert!(probe.json().contains("\"probed\":false"));
@@ -386,7 +389,13 @@ mod tests {
         let stats = rows[0].stats.as_ref().expect("probed");
         assert_eq!((stats.nan, stats.inf), (4211, 7));
         assert_eq!(stats.channels.len(), 3);
-        assert_eq!(stats.channels[1], Channel { min: -1.5, max: 1.5 });
+        assert_eq!(
+            stats.channels[1],
+            Channel {
+                min: -1.5,
+                max: 1.5
+            }
+        );
         assert!(rows[1].stats.is_none());
         let text = probe.lines().join("\n");
         assert!(text.contains("ch0 0.000..8.000"), "{text}");
@@ -407,13 +416,19 @@ mod tests {
         assert_eq!(stats.nan, 99);
         assert!(integer.first_nan().is_none());
         let text = integer.lines().join("\n");
-        assert!(text.contains("R32_UINT") && text.contains("nan -"), "{text}");
+        assert!(
+            text.contains("R32_UINT") && text.contains("nan -"),
+            "{text}"
+        );
         assert!(text.contains("no ranges"), "{text}");
         // A probed row with no channels at all is a ranged format with nothing
         // to range, not a malformed line: the row survives.
         let bare = RangeProbe::parse("2|CS_Clear|8|8|42|0|0\n");
         assert_eq!(bare.rows().len(), 1);
-        assert_eq!(bare.rows()[0].stats.as_ref().map(|s| s.channels.len()), Some(0));
+        assert_eq!(
+            bare.rows()[0].stats.as_ref().map(|s| s.channels.len()),
+            Some(0)
+        );
     }
 
     #[test]

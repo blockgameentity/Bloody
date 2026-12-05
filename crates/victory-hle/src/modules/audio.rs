@@ -16,10 +16,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -498,9 +498,10 @@ impl Xma {
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
+            if let (Some(context), Some(voice)) = (
+                self.context(index),
+                &mut *lock(&self.voices[index as usize]),
+            ) {
                 pump(context, voice);
                 active += 1;
             }
@@ -680,7 +681,10 @@ fn dump_input(index: u32, context: Context) {
     );
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    let _ = std::fs::write(
+        dir.join(format!("{n:02}-{index}.xma")),
+        input.unwrap_or_default(),
+    );
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
@@ -866,7 +870,11 @@ extern "win64" fn submit(
     match command {
         REGISTER_MESSAGES => {
             state.mask |= word(0).unwrap_or(0);
-            tracing::info!(mask = state.mask, capacity = state.capacity, "coprocessor messages registered");
+            tracing::info!(
+                mask = state.mask,
+                capacity = state.capacity,
+                "coprocessor messages registered"
+            );
         }
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
@@ -899,7 +907,11 @@ extern "win64" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if polls < 3 || polls.is_power_of_two() {
-        tracing::info!(polls, queued = state(this).messages.len(), "the title polls the coprocessor's messages");
+        tracing::info!(
+            polls,
+            queued = state(this).messages.len(),
+            "the title polls the coprocessor's messages"
+        );
     }
     let Some(message) = state(this).messages.pop_front() else {
         return false;
@@ -915,7 +927,10 @@ extern "win64" fn message_count(this: *mut Acp) -> u32 {
     static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if polls < 3 || polls.is_power_of_two() {
-        tracing::info!(polls, "the title asks how many coprocessor messages are queued");
+        tracing::info!(
+            polls,
+            "the title asks how many coprocessor messages are queued"
+        );
     }
     state(this).messages.len() as u32
 }
@@ -966,4 +981,3 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 #[path = "audio/tests.rs"]
 mod tests;
-

@@ -33,7 +33,9 @@ pub(crate) struct CodeTable {
 /// The lowest code offset a `source` reads.
 fn lowest(source: &Source, start: &mut u32) {
     match source {
-        Source::Built { address, .. } if address.param == CODE => *start = (*start).min(address.offset),
+        Source::Built { address, .. } if address.param == CODE => {
+            *start = (*start).min(address.offset)
+        }
         Source::Phi { args, .. } | Source::Select { args, .. } => {
             args.iter().for_each(|arg| lowest(arg, start));
         }
@@ -78,11 +80,18 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_u32(0);
         words.resize((end as usize + 1).next_multiple_of(ROW), zero);
         let row_type = b.array(u32_, ROW as u32);
-        let rows: Vec<Id> = words.chunks(ROW).map(|row| b.constant_composite(row_type, row)).collect();
+        let rows: Vec<Id> = words
+            .chunks(ROW)
+            .map(|row| b.constant_composite(row_type, row))
+            .collect();
         let array = b.array(row_type, rows.len() as u32);
         let init = b.constant_composite(array, &rows);
         let variable = b.variable(array, StorageClass::Private, Some(init));
-        let table = CodeTable { variable, end, start };
+        let table = CodeTable {
+            variable,
+            end,
+            start,
+        };
         self.code_table = Some(table);
         table
     }

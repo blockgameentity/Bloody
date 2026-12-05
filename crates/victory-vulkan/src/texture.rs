@@ -136,9 +136,8 @@ impl Texture {
 /// sampled image is a caller whose root signature and whose resource
 /// description disagree, and that is worth saying before a `VkImage` exists.
 pub fn check_kind(kind: Kind) -> Result<vk::DescriptorType, String> {
-    descriptor_type(kind).map_err(|why| {
-        format!("this texture cannot be written as {kind:?}: {why}")
-    })
+    descriptor_type(kind)
+        .map_err(|why| format!("this texture cannot be written as {kind:?}: {why}"))
 }
 
 /// What a texture's image is used for, which is what an uploader and a
@@ -220,6 +219,9 @@ mod tests {
     fn the_byte_count_follows_the_description() {
         let texture = crate::translate::Content::texture(28, 8, 8);
         assert_eq!(texture.image_bytes(), Some(8 * 8 * 4));
-        assert_eq!(crate::translate::Content::texture(71, 8, 8).image_bytes(), None);
+        assert_eq!(
+            crate::translate::Content::texture(71, 8, 8).image_bytes(),
+            None
+        );
     }
 }

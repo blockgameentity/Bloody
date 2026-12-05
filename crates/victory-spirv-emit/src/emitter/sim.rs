@@ -151,15 +151,22 @@ pub fn run(module: &[u8]) -> Outcome {
             }
             43 => {
                 let v = match &types[&o[0]] {
-                    Ty::Int(64) => Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32),
+                    Ty::Int(64) => {
+                        Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32)
+                    }
                     Ty::Float => Val::Float(f32::from_bits(o[2])),
-                    Ty::Double => Val::Double(f64::from_bits(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32)),
+                    Ty::Double => Val::Double(f64::from_bits(
+                        u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32,
+                    )),
                     _ => Val::Int(o[2]),
                 };
                 vals.insert(o[1], v);
             }
             44 => {
-                vals.insert(o[1], Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect()));
+                vals.insert(
+                    o[1],
+                    Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect()),
+                );
             }
             46 => {
                 let zero = zero_of(&types, o[0]);
@@ -168,7 +175,9 @@ pub fn run(module: &[u8]) -> Outcome {
             // Images and samplers (`UniformConstant`) are not simulated.
             59 if body.is_none() && o[2] == 0 => {}
             59 if body.is_none() => {
-                let Ty::Pointer(pointee) = types[&o[0]].clone() else { panic!("variable of a non-pointer") };
+                let Ty::Pointer(pointee) = types[&o[0]].clone() else {
+                    panic!("variable of a non-pointer")
+                };
                 let init = match o.get(3) {
                     Some(c) => vals[c].clone(),
                     None => zero_of(&types, pointee),
@@ -199,7 +208,11 @@ pub fn run(module: &[u8]) -> Outcome {
         let i = &insts[pc];
         let o = &i.operands;
         pc += 1;
-        let get = |vals: &HashMap<u32, Val>, id: u32| -> Val { vals.get(&id).unwrap_or_else(|| panic!("no value %{id}")).clone() };
+        let get = |vals: &HashMap<u32, Val>, id: u32| -> Val {
+            vals.get(&id)
+                .unwrap_or_else(|| panic!("no value %{id}"))
+                .clone()
+        };
         match i.op {
             248 => {
                 prev = current;
@@ -207,7 +220,9 @@ pub fn run(module: &[u8]) -> Outcome {
             }
             // Variables inside the function: declared where they are.
             59 => {
-                let Ty::Pointer(pointee) = types[&o[0]].clone() else { panic!("variable of a non-pointer") };
+                let Ty::Pointer(pointee) = types[&o[0]].clone() else {
+                    panic!("variable of a non-pointer")
+                };
                 vars.insert(o[1], zero_of(&types, pointee));
                 vals.insert(o[1], Val::Ptr(o[1], vec![]));
                 var_types.insert(o[1], pointee);
@@ -230,26 +245,40 @@ pub fn run(module: &[u8]) -> Outcome {
             }
             255 => panic!("reached OpUnreachable"),
             245 => {
-                let value = o[2..].chunks(2).find(|p| p[1] == prev).map(|p| get(&vals, p[0]));
-                vals.insert(o[1], value.expect("a phi with no edge from the previous block"));
+                let value = o[2..]
+                    .chunks(2)
+                    .find(|p| p[1] == prev)
+                    .map(|p| get(&vals, p[0]));
+                vals.insert(
+                    o[1],
+                    value.expect("a phi with no edge from the previous block"),
+                );
             }
             246 | 247 | 71 | 72 | 5 | 6 => {}
             61 => {
-                let Val::Ptr(var, path) = get(&vals, o[2]) else { panic!("load through a non-pointer") };
+                let Val::Ptr(var, path) = get(&vals, o[2]) else {
+                    panic!("load through a non-pointer")
+                };
                 let mut at = &vars[&var];
                 for &k in &path {
-                    let Val::Comp(parts) = at else { panic!("indexing a scalar") };
+                    let Val::Comp(parts) = at else {
+                        panic!("indexing a scalar")
+                    };
                     at = &parts[k];
                 }
                 vals.insert(o[1], at.clone());
             }
             62 => {
-                let Val::Ptr(var, path) = get(&vals, o[0]) else { panic!("store through a non-pointer") };
+                let Val::Ptr(var, path) = get(&vals, o[0]) else {
+                    panic!("store through a non-pointer")
+                };
                 let value = get(&vals, o[1]);
                 store(vars.get_mut(&var).expect("a variable"), &path, value);
             }
             65 | 66 => {
-                let Val::Ptr(var, mut path) = get(&vals, o[2]) else { panic!("access chain of a non-pointer") };
+                let Val::Ptr(var, mut path) = get(&vals, o[2]) else {
+                    panic!("access chain of a non-pointer")
+                };
                 for index in &o[3..] {
                     path.push(get(&vals, *index).u() as usize);
                 }
@@ -286,7 +315,9 @@ fn store(at: &mut Val, path: &[usize], value: Val) {
     match path.split_first() {
         None => *at = value,
         Some((k, rest)) => {
-            let Val::Comp(parts) = at else { panic!("indexing a scalar") };
+            let Val::Comp(parts) = at else {
+                panic!("indexing a scalar")
+            };
             store(&mut parts[*k], rest, value);
         }
     }

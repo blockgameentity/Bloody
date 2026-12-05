@@ -217,11 +217,7 @@ impl Rng {
 
     /// A number in `0..bound` (0 for a bound of 0).
     pub fn below(&mut self, bound: u64) -> u64 {
-        if bound == 0 {
-            0
-        } else {
-            self.next() % bound
-        }
+        if bound == 0 { 0 } else { self.next() % bound }
     }
 }
 
@@ -257,7 +253,11 @@ pub fn mutate(base: &Scenario, seed: u64) -> Scenario {
             }
             // An axis is yanked to an extreme, which no recording does.
             Event::Axis(axis, _) if roll < 25 => {
-                let extreme = if rng.below(2) == 0 { i16::MAX } else { i16::MIN };
+                let extreme = if rng.below(2) == 0 {
+                    i16::MAX
+                } else {
+                    i16::MIN
+                };
                 scenario.record(*frame, Event::Axis(*axis, extreme));
                 continue;
             }

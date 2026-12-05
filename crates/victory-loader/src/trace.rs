@@ -102,7 +102,8 @@ pub fn tracing() -> bool {
 /// Never reads the environment, never allocates. Off until [`tracing`] has
 /// answered, which happens before any stub is emitted.
 fn enabled() -> bool {
-    ON.load(std::sync::atomic::Ordering::Relaxed) == 1 && !REPORTING.load(std::sync::atomic::Ordering::Relaxed)
+    ON.load(std::sync::atomic::Ordering::Relaxed) == 1
+        && !REPORTING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set while a crash report is being written.
@@ -172,7 +173,10 @@ pub extern "C" fn trace_enter(
     let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = slot % TRACE_DEPTH;
     HAS_RET[at].store(false, std::sync::atomic::Ordering::Relaxed);
-    CALLS[at].store(site as *const TraceSite as usize, std::sync::atomic::Ordering::Relaxed);
+    CALLS[at].store(
+        site as *const TraceSite as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     CALLERS[at].store(orig_ret, std::sync::atomic::Ordering::Relaxed);
     for (i, word) in [a, b, c, d].into_iter().enumerate() {
         ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
@@ -369,7 +373,10 @@ pub fn write_trace() {
             }
             if HAS_RET[idx].load(std::sync::atomic::Ordering::Relaxed) {
                 let mut hex = [0u8; 22];
-                let slice = fmt_ret_hex(RETVALS[idx].load(std::sync::atomic::Ordering::Relaxed), &mut hex);
+                let slice = fmt_ret_hex(
+                    RETVALS[idx].load(std::sync::atomic::Ordering::Relaxed),
+                    &mut hex,
+                );
                 let _ = f.write_all(slice);
             }
             let _ = f.write_all(b"\n");

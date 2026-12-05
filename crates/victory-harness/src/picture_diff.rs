@@ -58,7 +58,12 @@ fn write_rgb(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), Str
 
 /// Every second pixel of every second row, alpha dropped: what the display
 /// shows, small enough to open.
-fn half(width: u32, height: u32, rgba: &[u8], mut colour: impl FnMut(usize) -> [u8; 3]) -> (u32, u32, Vec<u8>) {
+fn half(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    mut colour: impl FnMut(usize) -> [u8; 3],
+) -> (u32, u32, Vec<u8>) {
     let (w, h) = (width.div_ceil(2), height.div_ceil(2));
     let mut out = Vec::with_capacity((w * h * 3) as usize);
     for y in (0..height).step_by(2) {
@@ -75,7 +80,9 @@ fn half(width: u32, height: u32, rgba: &[u8], mut colour: impl FnMut(usize) -> [
 /// half size. Returns its path.
 pub fn write_shown(capture: &Path) -> Result<PathBuf, String> {
     let (width, height, rgba) = read(capture)?;
-    let (w, h, rgb) = half(width, height, &rgba, |at| [rgba[at * 4], rgba[at * 4 + 1], rgba[at * 4 + 2]]);
+    let (w, h, rgb) = half(width, height, &rgba, |at| {
+        [rgba[at * 4], rgba[at * 4 + 1], rgba[at * 4 + 2]]
+    });
     let path = capture.with_file_name("shown.png");
     write_rgb(&path, w, h, &rgb)?;
     Ok(path)
@@ -87,7 +94,9 @@ pub fn compare(before: &Path, after: &Path, diff_png: &Path) -> Result<Moved, St
     let (bw, bh, old) = read(before)?;
     let (width, height, new) = read(after)?;
     if (bw, bh) != (width, height) {
-        return Err(format!("{bw}x{bh} against {width}x{height}: not the same frame size"));
+        return Err(format!(
+            "{bw}x{bh} against {width}x{height}: not the same frame size"
+        ));
     }
     let moved = |at: usize| (0..3).any(|c| old[at * 4 + c].abs_diff(new[at * 4 + c]) > THRESHOLD);
     let (mut pixels, mut bbox) = (0u64, None::<(u32, u32, u32, u32)>);
@@ -106,9 +115,9 @@ pub fn compare(before: &Path, after: &Path, diff_png: &Path) -> Result<Moved, St
     // change is not lost to the sampling.
     let marked = |at: usize| {
         let (x, y) = ((at as u32) % width, (at as u32) / width);
-        [(0, 0), (1, 0), (0, 1), (1, 1)]
-            .iter()
-            .any(|&(dx, dy)| x + dx < width && y + dy < height && moved(((y + dy) * width + x + dx) as usize))
+        [(0, 0), (1, 0), (0, 1), (1, 1)].iter().any(|&(dx, dy)| {
+            x + dx < width && y + dy < height && moved(((y + dy) * width + x + dx) as usize)
+        })
     };
     let (w, h, rgb) = half(width, height, &new, |at| {
         if marked(at) {
@@ -118,7 +127,11 @@ pub fn compare(before: &Path, after: &Path, diff_png: &Path) -> Result<Moved, St
         }
     });
     write_rgb(diff_png, w, h, &rgb)?;
-    Ok(Moved { pixels, total: u64::from(width) * u64::from(height), bbox })
+    Ok(Moved {
+        pixels,
+        total: u64::from(width) * u64::from(height),
+        bbox,
+    })
 }
 
 #[cfg(test)]
@@ -131,7 +144,10 @@ mod tests {
         let mut e = png::Encoder::new(file, width, pixels.len() as u32 / width);
         e.set_color(png::ColorType::Rgba);
         e.set_depth(png::BitDepth::Eight);
-        e.write_header().unwrap().write_image_data(&pixels.concat()).unwrap();
+        e.write_header()
+            .unwrap()
+            .write_image_data(&pixels.concat())
+            .unwrap();
         path
     }
 
@@ -141,8 +157,28 @@ mod tests {
     fn alpha_is_ignored_and_a_moved_pixel_is_boxed() {
         let dir = std::env::temp_dir().join(format!("picture-diff-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let a = png(&dir, "a.png", &[[0, 0, 0, 0], [10, 10, 10, 255], [0, 0, 0, 255], [0, 0, 0, 255]], 2);
-        let b = png(&dir, "b.png", &[[0, 0, 0, 255], [10, 10, 10, 255], [0, 200, 0, 255], [0, 0, 0, 255]], 2);
+        let a = png(
+            &dir,
+            "a.png",
+            &[
+                [0, 0, 0, 0],
+                [10, 10, 10, 255],
+                [0, 0, 0, 255],
+                [0, 0, 0, 255],
+            ],
+            2,
+        );
+        let b = png(
+            &dir,
+            "b.png",
+            &[
+                [0, 0, 0, 255],
+                [10, 10, 10, 255],
+                [0, 200, 0, 255],
+                [0, 0, 0, 255],
+            ],
+            2,
+        );
         let moved = compare(&a, &b, &dir.join("d.png")).unwrap();
         assert_eq!(moved.pixels, 1);
         assert_eq!(moved.bbox, Some((0, 1, 0, 1)));

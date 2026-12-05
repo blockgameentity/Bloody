@@ -64,13 +64,15 @@ impl Handles {
     }
 }
 
-pub mod progress;
 pub mod keys;
+pub mod progress;
 pub mod title;
 
 /// The event loop, with nothing of ours on top of it.
 pub use winit::event_loop::EventLoop;
 
+pub use winit::application::ApplicationHandler;
+pub use winit::dpi::LogicalSize;
 /// The traits an [`ApplicationHandler`](winit::application::ApplicationHandler)
 /// implementation needs, re-exported so a caller does not depend on `winit`.
 ///
@@ -83,9 +85,7 @@ pub use winit::event_loop::EventLoop;
 /// command-line front end to write one file.
 pub use winit::event::{KeyEvent, WindowEvent};
 pub use winit::event_loop::ActiveEventLoop;
-pub use winit::dpi::LogicalSize;
 pub use winit::window::{Window, WindowId};
-pub use winit::application::ApplicationHandler;
 
 /// Whether the process is running headless (`VICTORY_HEADLESS` set and not `"0"`).
 ///

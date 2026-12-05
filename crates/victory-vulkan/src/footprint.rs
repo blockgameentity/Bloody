@@ -186,15 +186,30 @@ mod tests {
         assert_eq!(chain.len(), 3, "a 4x4 image has three mips");
         assert_eq!(chain[0].offset, 0);
         assert_eq!(chain[0].size, 4 * 4 * 4);
-        assert_eq!(chain[1].extent, vk::Extent2D { width: 2, height: 2 });
+        assert_eq!(
+            chain[1].extent,
+            vk::Extent2D {
+                width: 2,
+                height: 2
+            }
+        );
         assert_eq!(chain[1].size, 2 * 2 * 4);
-        assert_eq!(chain[2].extent, vk::Extent2D { width: 1, height: 1 });
+        assert_eq!(
+            chain[2].extent,
+            vk::Extent2D {
+                width: 1,
+                height: 1
+            }
+        );
         assert_eq!(chain[2].size, 4);
         // Every offset is a multiple of the alignment a copy may name.
         for mip in &chain {
             assert_eq!(mip.offset % ALIGNMENT, 0, "{mip:?}");
         }
-        assert_eq!(total(vk::Format::R8G8B8A8_UNORM, 4, 4, 3), chain[2].offset + 4);
+        assert_eq!(
+            total(vk::Format::R8G8B8A8_UNORM, 4, 4, 3),
+            chain[2].offset + 4
+        );
     }
 
     /// A compressed mip is measured in blocks, so its row length is the block

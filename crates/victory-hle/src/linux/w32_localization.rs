@@ -146,8 +146,14 @@ pub unsafe extern "win64" fn CompareStringEx(
     // `NORM_IGNORECASE` is 1.
     let fold_case = flags & 1 != 0;
     for index in 0..left.len().max(right.len()) {
-        let a = left.get(index).copied().map(|u| if fold_case { fold(u) } else { u });
-        let b = right.get(index).copied().map(|u| if fold_case { fold(u) } else { u });
+        let a = left
+            .get(index)
+            .copied()
+            .map(|u| if fold_case { fold(u) } else { u });
+        let b = right
+            .get(index)
+            .copied()
+            .map(|u| if fold_case { fold(u) } else { u });
         match a.cmp(&b) {
             std::cmp::Ordering::Less => return LESS,
             std::cmp::Ordering::Greater => return GREATER,
@@ -246,17 +252,17 @@ pub unsafe extern "win64" fn GetLocaleInfoEx(
 ) -> i32 {
     // The `LOCALE_S*` names a title asks for, and their invariant answers.
     let text: &str = match kind & 0xFFFF {
-        0x0002 => "English",                 // LOCALE_SLANGUAGE
-        0x0001 => "en-US",                   // LOCALE_SNAME
-        0x0059 => "United States",           // LOCALE_SCOUNTRY
-        0x1003 => "MM/dd/yyyy",              // LOCALE_SSHORTDATE
-        0x1006 => "h:mm:ss tt",              // LOCALE_STIMEFORMAT
-        0x000E => "AM",                      // LOCALE_S1159
-        0x000F => "PM",                      // LOCALE_S2359
-        0x0004 => "3",                       // LOCALE_SGROUPING
-        0x0014 => "2",                       // LOCALE_IDIGITS
-        0x000D => ",",                       // LOCALE_STHOUSAND
-        0x0016 => ".",                       // LOCALE_SDECIMAL
+        0x0002 => "English",       // LOCALE_SLANGUAGE
+        0x0001 => "en-US",         // LOCALE_SNAME
+        0x0059 => "United States", // LOCALE_SCOUNTRY
+        0x1003 => "MM/dd/yyyy",    // LOCALE_SSHORTDATE
+        0x1006 => "h:mm:ss tt",    // LOCALE_STIMEFORMAT
+        0x000E => "AM",            // LOCALE_S1159
+        0x000F => "PM",            // LOCALE_S2359
+        0x0004 => "3",             // LOCALE_SGROUPING
+        0x0014 => "2",             // LOCALE_IDIGITS
+        0x000D => ",",             // LOCALE_STHOUSAND
+        0x0016 => ".",             // LOCALE_SDECIMAL
         _ => "",
     };
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -305,7 +311,11 @@ pub unsafe extern "win64" fn GetUserDefaultGeoName(out: *mut u16, count: i32) ->
 pub unsafe extern "win64" fn LocaleNameToLCID(name: *const u16, _flags: u32) -> u32 {
     let units = wide(name, -1);
     let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
-    if text.starts_with("en") { 0x0409 } else { 0x0409 }
+    if text.starts_with("en") {
+        0x0409
+    } else {
+        0x0409
+    }
 }
 
 /// `FormatMessageA`: the system's own text for an error code.
@@ -533,7 +543,17 @@ mod tests {
         let right: Vec<u16> = "abc".encode_utf16().chain([0]).collect();
         // SAFETY: as above.
         let answer = unsafe {
-            CompareStringEx(std::ptr::null(), 1, left.as_ptr(), -1, right.as_ptr(), -1, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            CompareStringEx(
+                std::ptr::null(),
+                1,
+                left.as_ptr(),
+                -1,
+                right.as_ptr(),
+                -1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
         };
         assert_eq!(answer, EQUAL);
     }
@@ -551,7 +571,10 @@ mod tests {
     /// The system's own text for the commonest failure.
     #[test]
     fn a_missing_file_has_its_sentence() {
-        assert_eq!(system_message(2), "The system cannot find the file specified.");
+        assert_eq!(
+            system_message(2),
+            "The system cannot find the file specified."
+        );
         assert!(system_message(0x1234).contains("0x1234"));
     }
 }

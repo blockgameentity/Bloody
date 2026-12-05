@@ -330,7 +330,7 @@ fn half(bits: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pixel::{pack_r11g11b10, pack_r9g9b9e5, R9G9B9E5_MAX};
+    use crate::pixel::{R9G9B9E5_MAX, pack_r9g9b9e5, pack_r11g11b10};
 
     fn lanes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()

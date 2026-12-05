@@ -326,7 +326,6 @@ pub fn set_process_heap(heap: usize) {
 #[cfg(test)]
 mod tests;
 
-
 thread_local! {
     /// TLS slots of a thread without a TEB.
     static NO_TEB_SLOTS: std::cell::UnsafeCell<[usize; TLS_SLOTS]> =

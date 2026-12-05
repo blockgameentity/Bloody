@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 /// One block's numbers: [`crate::image_alloc`] owns them, so the portable
 /// allocator and this device side cannot disagree about what a block is.
-pub use crate::image_alloc::{size_class, Arena, BLOCK, CLASS, DEDICATED_ABOVE};
+pub use crate::image_alloc::{Arena, BLOCK, CLASS, DEDICATED_ABOVE, size_class};
 
 /// The tiling of a range, which is what `bufferImageGranularity` separates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,7 +75,10 @@ pub fn is_large_bar(properties: &vk::PhysicalDeviceMemoryProperties, index: u32)
     let largest = properties
         .memory_types
         .iter()
-        .filter(|ty| ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        .filter(|ty| {
+            ty.property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
         .map(|ty| {
             properties
                 .memory_heaps
@@ -206,7 +209,8 @@ impl Block {
             if !kind.conflicting(other_kind) {
                 continue;
             }
-            let (other_first, other_last) = (page(other), page(other + other_size.saturating_sub(1)));
+            let (other_first, other_last) =
+                (page(other), page(other + other_size.saturating_sub(1)));
             if other_first > last || other_last < first {
                 continue;
             }

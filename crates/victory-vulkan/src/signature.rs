@@ -334,15 +334,14 @@ impl State {
                 // One and zero is the console's "no blending": there is no
                 // enabled bit to read, and a pipeline that blended anyway
                 // would composite the target differently.
-                crate::translate::blends(src, dst)
-                    .then(|| {
-                        Ok::<crate::pipeline::Blend, String>(crate::pipeline::Blend {
-                            src: crate::translate::blend_factor(src)?,
-                            dst: crate::translate::blend_factor(dst)?,
-                            op: crate::translate::blend_op(op)?,
-                            alpha: None,
-                        })
+                crate::translate::blends(src, dst).then(|| {
+                    Ok::<crate::pipeline::Blend, String>(crate::pipeline::Blend {
+                        src: crate::translate::blend_factor(src)?,
+                        dst: crate::translate::blend_factor(dst)?,
+                        op: crate::translate::blend_op(op)?,
+                        alpha: None,
                     })
+                })
             }
             None => None,
         }
@@ -446,7 +445,9 @@ mod tests {
     #[test]
     fn an_inline_block_forces_the_direct_form() {
         let mut signature = a_signature();
-        signature.parameters.push(Parameter::Constants { dwords: 4 });
+        signature
+            .parameters
+            .push(Parameter::Constants { dwords: 4 });
         let lowered = signature.lower(true).expect("still lowerable");
         assert_eq!(lowered.shape, Shape::Direct { bindings: 3 });
         assert_eq!(lowered.push_constants, 16);

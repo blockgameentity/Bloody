@@ -47,18 +47,31 @@ struct Measured {
 /// Runs the ladder and writes `bisect-hidden.txt`.
 pub fn run(options: &Options, max_rss: u64) -> Result<()> {
     let named = options.bisect_hidden.clone().unwrap_or_default();
-    let switches: Vec<String> =
-        if named.is_empty() { DEFAULT.iter().map(|s| (*s).to_owned()).collect() } else { named };
+    let switches: Vec<String> = if named.is_empty() {
+        DEFAULT.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        named
+    };
     let mut stages = vec![
-        Stage { name: "0-baseline".to_owned(), env: None },
-        Stage { name: "1-baseline-again".to_owned(), env: None },
+        Stage {
+            name: "0-baseline".to_owned(),
+            env: None,
+        },
+        Stage {
+            name: "1-baseline-again".to_owned(),
+            env: None,
+        },
     ];
     for (i, switch) in switches.iter().enumerate() {
         let Some((key, value)) = switch.split_once('=') else {
             anyhow::bail!("--bisect-hidden: `{switch}` is not VAR=value");
         };
         stages.push(Stage {
-            name: format!("{}-{}", i + 2, key.trim_start_matches("VICTORY_").to_lowercase()),
+            name: format!(
+                "{}-{}",
+                i + 2,
+                key.trim_start_matches("VICTORY_").to_lowercase()
+            ),
             env: Some((key.to_owned(), value.to_owned())),
         });
     }
@@ -78,7 +91,10 @@ pub fn run(options: &Options, max_rss: u64) -> Result<()> {
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a stage panicked"))))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("a stage panicked")))
+                })
                 .collect()
         });
         for (i, result) in results.into_iter().enumerate() {
@@ -102,11 +118,16 @@ pub fn run(options: &Options, max_rss: u64) -> Result<()> {
         .map(|(at, stage)| compare(stage, frames[at], pictures[at].as_deref(), &base, options))
         .collect();
     let noise = measured.first().map_or(0, |m| m.moved);
-    let mut lines = vec![
-        format!("bisect-hidden against {} ({} frames)", base.display(), frames[0]),
-    ];
+    let mut lines = vec![format!(
+        "bisect-hidden against {} ({} frames)",
+        base.display(),
+        frames[0]
+    )];
     for m in &measured {
-        lines.push(format!("  {:<27} frames={:<6} {}", m.name, m.frames, m.line));
+        lines.push(format!(
+            "  {:<27} frames={:<6} {}",
+            m.name, m.frames, m.line
+        ));
     }
     let best = measured.iter().skip(1).max_by_key(|m| m.moved);
     lines.push(match best {
@@ -126,7 +147,10 @@ pub fn run(options: &Options, max_rss: u64) -> Result<()> {
     for line in &lines {
         println!("{line}");
     }
-    std::fs::write(options.out.join("bisect-hidden.txt"), lines.join("\n") + "\n")?;
+    std::fs::write(
+        options.out.join("bisect-hidden.txt"),
+        lines.join("\n") + "\n",
+    )?;
     Ok(())
 }
 
@@ -145,27 +169,57 @@ fn run_stage(
     opts.screenshot_dir = None;
     opts.bisect_hidden = None;
     std::fs::create_dir_all(&opts.out)?;
-    let env: Vec<(&str, &str)> = stage.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env: Vec<(&str, &str)> = stage
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let report = soak_run::soak_with_env(&opts, max_rss, attempt, &env)?;
     crate::report::write_report(&opts.out, &report, &[], &[])?;
     Ok((report.presented(), report.picture.map(|p| p.path)))
 }
 
 /// A stage's picture against the baseline's.
-fn compare(stage: &Stage, frames: u64, picture: Option<&Path>, base: &Path, options: &Options) -> Measured {
-    let name = stage.env.as_ref().map_or_else(|| stage.name.clone(), |(k, v)| format!("{k}={v}"));
+fn compare(
+    stage: &Stage,
+    frames: u64,
+    picture: Option<&Path>,
+    base: &Path,
+    options: &Options,
+) -> Measured {
+    let name = stage
+        .env
+        .as_ref()
+        .map_or_else(|| stage.name.clone(), |(k, v)| format!("{k}={v}"));
     let Some(picture) = picture else {
-        return Measured { name, frames, line: "no picture".to_owned(), moved: 0 };
+        return Measured {
+            name,
+            frames,
+            line: "no picture".to_owned(),
+            moved: 0,
+        };
     };
     let diff = options.out.join(&stage.name).join("picture-diff.png");
     match picture_diff::compare(base, picture, &diff) {
         Ok(m) => {
             let line = match m.bbox {
-                Some((x0, y0, x1, y1)) => format!("{} px moved, bbox ({x0},{y0})..({x1},{y1})", m.pixels),
+                Some((x0, y0, x1, y1)) => {
+                    format!("{} px moved, bbox ({x0},{y0})..({x1},{y1})", m.pixels)
+                }
                 None => "no pixel moved".to_owned(),
             };
-            Measured { name, frames, line, moved: m.pixels }
+            Measured {
+                name,
+                frames,
+                line,
+                moved: m.pixels,
+            }
         }
-        Err(why) => Measured { name, frames, line: format!("not compared: {why}"), moved: 0 },
+        Err(why) => Measured {
+            name,
+            frames,
+            line: format!("not compared: {why}"),
+            moved: 0,
+        },
     }
 }

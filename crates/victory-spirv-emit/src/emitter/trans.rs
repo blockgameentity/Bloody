@@ -325,7 +325,15 @@ impl<'a> Emitter<'a> {
     /// the extended set's three-input forms are not in the subset every
     /// driver validates. `med3` is the median, which is `max(min(a, c),
     /// min(max(a, c), d))`.
-    pub(super) fn three(&mut self, b: &mut Builder, name: &str, a: Id, c: Id, d: Id, float: bool) -> Id {
+    pub(super) fn three(
+        &mut self,
+        b: &mut Builder,
+        name: &str,
+        a: Id,
+        c: Id,
+        d: Id,
+        float: bool,
+    ) -> Id {
         let bool_ = self.types.bool_;
         let ty = if float {
             self.types.f32_

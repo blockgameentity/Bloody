@@ -1,7 +1,6 @@
 //! MUBUF `buffer_atomic_*`: the 32-bit read-modify-writes through a
 //! descriptor's address.
 
-
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -11,9 +10,6 @@ use super::memory_guard::DWORD;
 use super::names::ReadValue;
 use super::{Emitter, unsupported};
 use crate::Error;
-
-
-
 
 /// `Scope::Device`: a buffer atomic is visible to every workgroup.
 const DEVICE: u32 = 1;

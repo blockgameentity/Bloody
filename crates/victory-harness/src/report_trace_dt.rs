@@ -255,8 +255,14 @@ mod tests {
         let trace = TraceDt::parse("0 16666667\n1 16666667\n2 0\n3 40000000\n");
         let lines = trace.lines().join("\n");
         assert!(lines.contains("4 frames"), "{lines}");
-        assert!(lines.contains("0.000/16.667/40.000 ms min/median/max"), "{lines}");
-        assert!(lines.contains("1 zero, 1 spike (>2x median) at frames 3"), "{lines}");
+        assert!(
+            lines.contains("0.000/16.667/40.000 ms min/median/max"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("1 zero, 1 spike (>2x median) at frames 3"),
+            "{lines}"
+        );
         assert!(lines.contains(SWITCH), "{lines}");
         let json = trace.json();
         assert!(json.contains("\"frames\":4"), "{json}");

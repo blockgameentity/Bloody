@@ -8,8 +8,8 @@
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::bvh_node::{nmax, nmin, pick};
 use super::Emitter;
+use super::bvh_node::{nmax, nmin, pick};
 
 impl<'a> Emitter<'a> {
     /// The triangle test: the watertight one `victory_shader::bvh::triangle`
@@ -61,7 +61,12 @@ impl<'a> Emitter<'a> {
     /// names: `TRIANGLE_VERTICES[kind][slot]`, a small constant per triangle
     /// selected on the run-time kind and slot.
     fn node_vertex(&mut self, b: &mut Builder, node: Id, kind: Id, slot: Id, c: u32) -> Id {
-        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let (u32_, i32_, f32_, bool_) = (
+            self.types.u32_,
+            self.types.i32_,
+            self.types.f32_,
+            self.types.bool_,
+        );
         // `TRIANGLE_VERTICES`: {0, 1, 2}, {1, 3, 2}, {2, 3, 4}, {2, 4, 0}.
         const MAPS: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
         let mut out = b.constant_f32(0.0);
@@ -90,7 +95,12 @@ impl<'a> Emitter<'a> {
         ray: &[Id; 10],
         vertices: &[Id; 9],
     ) -> [Id; 4] {
-        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let (u32_, i32_, f32_, bool_) = (
+            self.types.u32_,
+            self.types.i32_,
+            self.types.f32_,
+            self.types.bool_,
+        );
         let glsl = self.glsl_set;
         let origin = [ray[1], ray[2], ray[3]];
         let direction = [ray[4], ray[5], ray[6]];
@@ -188,12 +198,7 @@ impl<'a> Emitter<'a> {
         let ahead = b.logical_or(bool_, ahead_pos, ahead_neg);
         let hit = b.logical_and(bool_, inside, ahead);
         let values = [t, det, v, w];
-        let miss = [
-            f32::INFINITY.to_bits(),
-            1.0f32.to_bits(),
-            0u32,
-            0u32,
-        ];
+        let miss = [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0u32, 0u32];
         let _ = (u32_, i32_);
         std::array::from_fn(|k| {
             let wanted = b.constant_i32(miss[k] as i32);

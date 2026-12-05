@@ -135,13 +135,19 @@ impl Presenter {
             let device = self.device.device();
             let mut fences = vec![self.in_flight];
             fences.extend(
-                self.fences.iter().zip(&self.fence_busy).filter(|(_, busy)| **busy).map(|(f, _)| *f),
+                self.fences
+                    .iter()
+                    .zip(&self.fence_busy)
+                    .filter(|(_, busy)| **busy)
+                    .map(|(f, _)| *f),
             );
             // SAFETY: all of them are ours.
             match unsafe { device.wait_for_fences(&fences, true, RETIRE_TIMEOUT) } {
                 Ok(()) => {}
                 Err(vk::Result::TIMEOUT) => {
-                    tracing::warn!("the old swapchain's presents did not finish: replacing it anyway");
+                    tracing::warn!(
+                        "the old swapchain's presents did not finish: replacing it anyway"
+                    );
                 }
                 Err(e) => return Err(format!("vkWaitForFences (retire): {e}")),
             }
@@ -155,11 +161,16 @@ impl Presenter {
     /// What a present of image `index` carries: its fence (and marks it busy
     /// once the present is queued) and the mode when one was chosen.
     pub(super) fn present_extras(&self, index: usize) -> PresentExtras {
-        let mode = self
-            .mode_wanted
-            .filter(|m| self.swapchain.compatible_modes().len() > 1 && self.swapchain.compatible_modes().contains(m));
+        let mode = self.mode_wanted.filter(|m| {
+            self.swapchain.compatible_modes().len() > 1
+                && self.swapchain.compatible_modes().contains(m)
+        });
         let fence = self.fences.get(index).copied().filter(|_| fences_wanted());
-        PresentExtras { fence, mode, id: None }
+        PresentExtras {
+            fence,
+            mode,
+            id: None,
+        }
     }
 
     /// Marks image `index`'s fence as submitted with a present.

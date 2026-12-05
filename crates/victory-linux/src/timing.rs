@@ -82,7 +82,10 @@ mod tests {
         }
         let (p50, p99, _) = times.percentiles_us();
         assert!((7.9..8.1).contains(&p50), "the median is 8 ms, was {p50}");
-        assert!((39.9..40.1).contains(&p99), "the p99 is the hitch, was {p99}");
+        assert!(
+            (39.9..40.1).contains(&p99),
+            "the p99 is the hitch, was {p99}"
+        );
         assert_eq!(times.count(), 1000);
     }
 
@@ -92,7 +95,10 @@ mod tests {
         times.record_duration(std::time::Duration::from_millis(16));
         assert_eq!(times.count(), 1);
         let (p50, _, _) = times.percentiles_us();
-        assert!((15_900.0..16_100.0).contains(&p50), "16 ms is 16 000 us, was {p50}");
+        assert!(
+            (15_900.0..16_100.0).contains(&p50),
+            "16 ms is 16 000 us, was {p50}"
+        );
         times.reset();
         assert_eq!(times.count(), 0);
     }

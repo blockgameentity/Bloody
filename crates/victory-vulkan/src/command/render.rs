@@ -173,9 +173,16 @@ impl CommandBuffer<'_> {
     /// Clears attachments of the open pass (`vkCmdClearAttachments`), over
     /// the whole `extent`: a title clearing the target it is drawing into.
     pub fn clear_attachments(&self, clears: &[vk::ClearAttachment], extent: vk::Extent2D) {
-        let rects = [vk::ClearRect { rect: render_area(extent), base_array_layer: 0, layer_count: 1 }];
+        let rects = [vk::ClearRect {
+            rect: render_area(extent),
+            base_array_layer: 0,
+            layer_count: 1,
+        }];
         // SAFETY: a pass is open (the caller checked) and names the attachments.
-        unsafe { self.device().cmd_clear_attachments(self.raw(), clears, &rects) };
+        unsafe {
+            self.device()
+                .cmd_clear_attachments(self.raw(), clears, &rects)
+        };
     }
 
     /// Clears a depth/stencil image outside a pass; `layout` is `GENERAL`
@@ -192,7 +199,10 @@ impl CommandBuffer<'_> {
             .level_count(vk::REMAINING_MIP_LEVELS)
             .layer_count(vk::REMAINING_ARRAY_LAYERS)];
         // SAFETY: recording is open, outside a pass, the image in a layout a clear may write.
-        unsafe { self.device().cmd_clear_depth_stencil_image(self.raw(), image, layout, &value, &ranges) };
+        unsafe {
+            self.device()
+                .cmd_clear_depth_stencil_image(self.raw(), image, layout, &value, &ranges)
+        };
     }
 
     /// Closes the rendering pass `begin_rendering` opened.
@@ -240,8 +250,11 @@ impl CommandBuffer<'_> {
     pub fn set_stencil_reference(&self, reference: u32) {
         // SAFETY: recording is open; this is state, legal in or out of a pass.
         unsafe {
-            self.device()
-                .cmd_set_stencil_reference(self.raw(), vk::StencilFaceFlags::FRONT_AND_BACK, reference)
+            self.device().cmd_set_stencil_reference(
+                self.raw(),
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                reference,
+            )
         };
     }
 
@@ -279,8 +292,12 @@ impl CommandBuffer<'_> {
             // SAFETY: recording is open; both arrays live for the call and
             // Vulkan reads exactly `n` of each.
             unsafe {
-                self.device()
-                    .cmd_bind_vertex_buffers(self.raw(), first, &handles[..n], &offsets[..n])
+                self.device().cmd_bind_vertex_buffers(
+                    self.raw(),
+                    first,
+                    &handles[..n],
+                    &offsets[..n],
+                )
             };
             return;
         }

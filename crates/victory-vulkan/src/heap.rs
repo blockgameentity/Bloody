@@ -196,12 +196,7 @@ impl Heap {
         // range the winner just took.
         if self
             .cursor
-            .compare_exchange(
-                start,
-                start + span,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
+            .compare_exchange(start, start + span, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return self.reserve(bytes, alignment);
@@ -301,7 +296,11 @@ impl Heap {
 }
 
 /// A buffer spanning `size` bytes, and the device address it reports.
-fn create_address_buffer(device: &ash::Device, memory: vk::DeviceMemory, size: u64) -> Result<(vk::Buffer, u64), String> {
+fn create_address_buffer(
+    device: &ash::Device,
+    memory: vk::DeviceMemory,
+    size: u64,
+) -> Result<(vk::Buffer, u64), String> {
     // The address buffer stands for every suballocation of the heap, and a
     // suballocation is whatever the console asked for: a copy's source or
     // destination (`VUID-vkCmdCopyBufferToImage-srcBuffer-00174`) as often as

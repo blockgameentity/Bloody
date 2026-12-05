@@ -99,4 +99,3 @@ fn a_guarded_d16_load_counts_its_refusal() {
     assert_eq!(count(&off, Op::AtomicIAdd), 0);
     assert_eq!(count(&on, Op::AtomicIAdd), 2);
 }
-

@@ -97,7 +97,10 @@ mod tests {
             let entries = sources(carrier);
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].label(), label);
-            assert_eq!(victory_core::hash::hash(&entries[0].bytes().unwrap()), runtime_hash);
+            assert_eq!(
+                victory_core::hash::hash(&entries[0].bytes().unwrap()),
+                runtime_hash
+            );
         }
     }
 }

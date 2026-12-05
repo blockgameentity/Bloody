@@ -24,7 +24,10 @@ pub struct Sem {
 impl Sem {
     /// A binary semaphore.
     pub fn binary(semaphore: vk::Semaphore) -> Sem {
-        Sem { semaphore, value: 0 }
+        Sem {
+            semaphore,
+            value: 0,
+        }
     }
 
     /// A timeline semaphore at `value`.
@@ -66,8 +69,12 @@ pub fn submit(
     // SAFETY: the queue is this device's and its lock is held by the caller;
     // the infos are locals that outlive the call, and the buffers were
     // recorded before they got here.
-    unsafe { device.device().queue_submit2(device.queue(), &[info], fence) }
-        .map_err(|e| format!("vkQueueSubmit2: {e}"))
+    unsafe {
+        device
+            .device()
+            .queue_submit2(device.queue(), &[info], fence)
+    }
+    .map_err(|e| format!("vkQueueSubmit2: {e}"))
 }
 
 /// The v1 form of [`submit`], for a device with no `synchronization2`.
@@ -93,8 +100,12 @@ fn submit_v1(
         .signal_semaphores(&signal_semaphores);
     submit.p_next = std::ptr::from_ref(&timeline).cast();
     // SAFETY: as `submit`.
-    unsafe { device.device().queue_submit(device.queue(), &[submit], fence) }
-        .map_err(|e| format!("vkQueueSubmit: {e}"))
+    unsafe {
+        device
+            .device()
+            .queue_submit(device.queue(), &[submit], fence)
+    }
+    .map_err(|e| format!("vkQueueSubmit: {e}"))
 }
 
 #[cfg(test)]
@@ -110,8 +121,14 @@ mod tests {
         };
         let timeline = crate::sync::Timeline::new(&device).expect("a timeline");
         let _queue = device.queue_access();
-        submit(&device, &[], &[], &[Sem::timeline(timeline.handle(), 5)], vk::Fence::null())
-            .expect("submit2");
+        submit(
+            &device,
+            &[],
+            &[],
+            &[Sem::timeline(timeline.handle(), 5)],
+            vk::Fence::null(),
+        )
+        .expect("submit2");
         drop(_queue);
         timeline.wait(5).expect("reached");
         assert!(timeline.value().unwrap() >= 5);

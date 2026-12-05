@@ -407,8 +407,8 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// locations, printable ASCII/UTF-16LE strings, or C++ vtable hints.
 fn annotate_registers(report: &mut crate::crash_log::Report, gpr: &[u64; 16]) {
     const NAMES: [&str; 16] = [
-        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
     ];
     for (idx, &val) in gpr.iter().enumerate() {
         if val < 0x10000 || idx == 4 {
@@ -416,7 +416,11 @@ fn annotate_registers(report: &mut crate::crash_log::Report, gpr: &[u64; 16]) {
         }
         if let Some(base) = image_base(val as usize) {
             let name = image_name(base).unwrap_or_default();
-            report.line(format!("  {} -> {name}+{:#x}", NAMES[idx], val as usize - base));
+            report.line(format!(
+                "  {} -> {name}+{:#x}",
+                NAMES[idx],
+                val as usize - base
+            ));
             continue;
         }
         let mut buf = [0u8; 32];
@@ -431,7 +435,10 @@ fn annotate_registers(report: &mut crate::crash_log::Report, gpr: &[u64; 16]) {
         if !ok {
             continue;
         }
-        let ascii_len = buf.iter().take_while(|&&b| (0x20..0x7f).contains(&b)).count();
+        let ascii_len = buf
+            .iter()
+            .take_while(|&&b| (0x20..0x7f).contains(&b))
+            .count();
         if ascii_len >= 4 {
             if let Ok(s) = std::str::from_utf8(&buf[..ascii_len]) {
                 report.line(format!("  {} -> \"{s}\"", NAMES[idx]));
@@ -493,7 +500,10 @@ pub unsafe fn report_unhandled(info: *const ExceptionPointers) {
     // are already printed for the faulting pc; for the rest, an offset is the
     // honest answer and the cheap one.
     for (i, &pc) in frames[..n].iter().enumerate() {
-        report.line(format!("  #{i:<2} {}", crate::trace::plain_location(pc as usize)));
+        report.line(format!(
+            "  #{i:<2} {}",
+            crate::trace::plain_location(pc as usize)
+        ));
     }
     // What the process was doing, in the runtime's own words: the last calls
     // into us, oldest first, across every thread. A stack names the title's

@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use super::image_alloc::{
-    align, size_class, Arena, Config, Placement, Pool, Request, BLOCK, CLASS, DEDICATED_ABOVE,
+    Arena, BLOCK, CLASS, Config, DEDICATED_ABOVE, Placement, Pool, Request, align, size_class,
 };
 
 /// xorshift64*: a seeded generator small enough to read, so a failing seed is
@@ -55,14 +55,21 @@ fn an_exact_fit_uses_the_whole_block_and_the_next_request_opens_one() {
     assert_eq!(arena.allocate(4 * CLASS, CLASS), Some(0), "the whole of it");
     assert_eq!(arena.free_bytes(), 0);
     assert_eq!(arena.holes(), 0, "nothing is left over");
-    assert_eq!(arena.allocate(1, 1), None, "a full block holds nothing more");
+    assert_eq!(
+        arena.allocate(1, 1),
+        None,
+        "a full block holds nothing more"
+    );
 
     let mut pool = small_pool();
     let first = pool.allocate(&request(8 * CLASS, CLASS, 0));
     assert_eq!(first.size(), 8 * CLASS, "the class a block holds exactly");
     let report = pool.report();
     assert_eq!(report.blocks.len(), 1);
-    assert_eq!((report.bytes, report.used, report.free), (8 * CLASS, 8 * CLASS, 0));
+    assert_eq!(
+        (report.bytes, report.used, report.free),
+        (8 * CLASS, 8 * CLASS, 0)
+    );
     assert_eq!((report.holes, report.fragmented_per_mille), (0, 0));
     let second = pool.allocate(&request(CLASS, 1, 0));
     assert_eq!(second.block(), Some(1), "no room, so a second block");
@@ -75,7 +82,11 @@ fn a_zero_size_request_is_one_byte_class_and_never_aliases() {
     assert_eq!(size_class(0, 0), 1, "a class of zero is one byte");
     let mut arena = Arena::new(16);
     assert_eq!(arena.allocate(0, 0), Some(0));
-    assert_eq!(arena.allocate(0, 0), Some(1), "one byte, not the same offset");
+    assert_eq!(
+        arena.allocate(0, 0),
+        Some(1),
+        "one byte, not the same offset"
+    );
     assert_eq!(arena.used(), 2, "each took a byte");
     assert_eq!(
         arena.allocate(1, u64::MAX),
@@ -98,7 +109,11 @@ fn an_image_above_the_dedicated_line_gets_its_own_block() {
     let at = pool.allocate(&request(DEDICATED_ABOVE, 1, 0));
     assert!(at.block().is_some(), "64 MiB still shares");
     let above = pool.allocate(&request(DEDICATED_ABOVE + 1, 1, 0));
-    assert_eq!(above.block(), None, "one byte over the line owns its memory");
+    assert_eq!(
+        above.block(),
+        None,
+        "one byte over the line owns its memory"
+    );
     assert_eq!(above.size(), DEDICATED_ABOVE + 1);
     assert_eq!(above.memory_type(), 0);
     assert!(above.reservation().is_some(), "and it has an identity");
@@ -106,10 +121,17 @@ fn an_image_above_the_dedicated_line_gets_its_own_block() {
     let huge = pool.allocate(&request(2 * BLOCK, 1, 0));
     assert_eq!(huge.block(), None, "a 512 MiB image owns its memory");
     let asked = pool.allocate(&request(CLASS, 1, 0).dedicated());
-    assert_eq!((asked.block(), asked.size()), (None, CLASS), "the caller asked");
+    assert_eq!(
+        (asked.block(), asked.size()),
+        (None, CLASS),
+        "the caller asked"
+    );
     let report = pool.report();
     assert_eq!(report.dedicated_count, 3);
-    assert_eq!(report.dedicated_bytes, DEDICATED_ABOVE + 1 + 2 * BLOCK + CLASS);
+    assert_eq!(
+        report.dedicated_bytes,
+        DEDICATED_ABOVE + 1 + 2 * BLOCK + CLASS
+    );
     assert_eq!(report.blocks.len(), 1, "only the 64 MiB image shares");
     assert_eq!(report.bytes, BLOCK, "a block, not one allocation per image");
     assert!(pool.free(above), "an own allocation goes back too");
@@ -137,9 +159,17 @@ fn an_alignment_past_the_block_granularity_is_honoured() {
     let wide = pool.allocate(&request(CLASS, 5 * CLASS, 0));
     assert_eq!(wide.block(), Some(0));
     assert_eq!(wide.size(), CLASS);
-    assert_eq!(pool.report().bytes, 8 * CLASS, "the block held its own size");
+    assert_eq!(
+        pool.report().bytes,
+        8 * CLASS,
+        "the block held its own size"
+    );
     let second = pool.allocate(&request(CLASS, 5 * CLASS, 0));
-    assert_eq!(second.block(), Some(0), "the next aligned hole, not a new block");
+    assert_eq!(
+        second.block(),
+        Some(0),
+        "the next aligned hole, not a new block"
+    );
     assert_eq!(pool.report().used, 2 * CLASS);
     assert_ne!(second, wide, "the same alignment, a different offset");
 }
@@ -161,7 +191,10 @@ fn thousands_of_seeded_allocs_and_frees_keep_every_range_separate() {
             assert!(pool.free(placement), "step {step}: a live range frees");
             allocated -= placement.size();
             if let Placement::Shared {
-                block, offset, size, ..
+                block,
+                offset,
+                size,
+                ..
             } = placement
             {
                 assert_eq!(live.remove(&(block, offset)), Some(offset + size));
@@ -182,7 +215,12 @@ fn thousands_of_seeded_allocs_and_frees_keep_every_range_separate() {
             Placement::Dedicated { .. } => {
                 unreachable!("no request above is over the dedicated line")
             }
-            Placement::Shared { block, offset, size, .. } => {
+            Placement::Shared {
+                block,
+                offset,
+                size,
+                ..
+            } => {
                 assert_eq!(
                     offset % alignment.max(1),
                     0,
@@ -204,7 +242,11 @@ fn thousands_of_seeded_allocs_and_frees_keep_every_range_separate() {
                         "step {step}: overlaps the range after"
                     );
                 }
-                assert_eq!(live.insert((block, offset), end), None, "step {step}: aliased");
+                assert_eq!(
+                    live.insert((block, offset), end),
+                    None,
+                    "step {step}: aliased"
+                );
             }
         }
         allocated += placement.size();
@@ -218,7 +260,10 @@ fn thousands_of_seeded_allocs_and_frees_keep_every_range_separate() {
         report.holes,
         report.blocks.iter().map(|block| block.holes).sum::<usize>()
     );
-    assert!(report.fragmented_per_mille <= 1000, "a per-mille, not a ratio");
+    assert!(
+        report.fragmented_per_mille <= 1000,
+        "a per-mille, not a ratio"
+    );
     assert_eq!(report.dedicated_count, 0, "nothing here is dedicated");
     assert!(checksum != 0, "the run produced placements");
     // The same seed places the same bytes: the report is deterministic.
@@ -243,7 +288,10 @@ fn thousands_of_seeded_allocs_and_frees_keep_every_range_separate() {
             .wrapping_add(placement.memory_type() as u64);
         held.push(placement);
     }
-    assert_eq!(replay, checksum, "the checksum is the seed's, not the run's");
+    assert_eq!(
+        replay, checksum,
+        "the checksum is the seed's, not the run's"
+    );
     for placement in held {
         assert!(again.free(placement));
     }
@@ -272,15 +320,25 @@ fn a_free_alternating_block_is_reused_and_fragmentation_is_bounded() {
     let ninth = pool.allocate(&request(CLASS, CLASS, 0));
     assert_eq!(ninth.block(), Some(1), "a full block is not a fit");
     assert!(pool.free(ninth));
-    assert_eq!(pool.report().blocks.len(), 1, "an empty block goes back at once");
+    assert_eq!(
+        pool.report().blocks.len(),
+        1,
+        "an empty block goes back at once"
+    );
     // Every other one freed: four one-class holes, and the free bytes are all
     // of them, so best fit reuses them before another block is opened.
     for placement in held.iter().skip(1).step_by(2) {
         assert!(pool.free(*placement));
     }
-    assert!(!pool.free(held[1]), "a second free of a live range is refused");
+    assert!(
+        !pool.free(held[1]),
+        "a second free of a live range is refused"
+    );
     let report = pool.report();
-    assert_eq!((report.blocks.len(), report.holes, report.largest_free), (1, 4, CLASS));
+    assert_eq!(
+        (report.blocks.len(), report.holes, report.largest_free),
+        (1, 4, CLASS)
+    );
     assert_eq!(report.free, 4 * CLASS);
     assert_eq!(
         report.fragmented_per_mille, 750,
@@ -291,7 +349,11 @@ fn a_free_alternating_block_is_reused_and_fragmentation_is_bounded() {
         again.push(pool.allocate(&request(CLASS, 1, 0)));
     }
     let reused = pool.report();
-    assert_eq!(reused.blocks.len(), 1, "the holes were reused, not grown over");
+    assert_eq!(
+        reused.blocks.len(),
+        1,
+        "the holes were reused, not grown over"
+    );
     assert_eq!(reused.free, 0);
     assert_eq!(reused.holes, 0);
     for (index, placement) in held.into_iter().enumerate() {
@@ -323,6 +385,10 @@ fn a_configuration_that_would_divide_by_zero_is_normalised() {
     assert_eq!(pool.report().bytes, 0);
     let mut sharing = Pool::new(Config::with_block(0));
     let small = sharing.allocate(&request(CLASS, CLASS, 0));
-    assert_eq!(small.block(), Some(0), "a block of zero still holds one class");
+    assert_eq!(
+        small.block(),
+        Some(0),
+        "a block of zero still holds one class"
+    );
     assert_eq!(sharing.report().bytes, CLASS);
 }

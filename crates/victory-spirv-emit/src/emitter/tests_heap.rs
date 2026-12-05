@@ -33,7 +33,9 @@ fn loads_through_s0(root: RootType, slot: u8) -> Vec<u8> {
 
 fn names_block_slot(module: &[u8], slot: u32) -> bool {
     let instructions = parse(module).expect("it parses");
-    instructions.iter().any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&slot))
+    instructions
+        .iter()
+        .any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&slot))
 }
 
 /// The layout gives the heap parameter slot 0, which is also the title's

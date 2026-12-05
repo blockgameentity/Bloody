@@ -2,7 +2,10 @@ use super::*;
 
 /// A formatted buffer as text: up to its NUL, which is what a caller reads.
 fn terminated(buffer: &[u8]) -> String {
-    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
     String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
@@ -38,21 +41,23 @@ fn integers_have_their_width_and_sign() {
 #[test]
 fn strings_and_precision() {
     let text = b"hello\0";
-    let (_, out) = sprintf(32, "%.2s|%5s|%-5s|", &[text.as_ptr() as u64, text.as_ptr() as u64, text.as_ptr() as u64]);
-    assert_eq!(
-        terminated(&out),
-        "he|hello|hello|"
+    let (_, out) = sprintf(
+        32,
+        "%.2s|%5s|%-5s|",
+        &[
+            text.as_ptr() as u64,
+            text.as_ptr() as u64,
+            text.as_ptr() as u64,
+        ],
     );
+    assert_eq!(terminated(&out), "he|hello|hello|");
 }
 
 #[test]
 fn a_double_is_passed_in_its_integer_slot() {
     let value = 3.5f64.to_bits();
     let (_, out) = sprintf(32, "%.2f|%e", &[value, value]);
-    assert_eq!(
-        terminated(&out),
-        "3.50|3.500000e+00"
-    );
+    assert_eq!(terminated(&out), "3.50|3.500000e+00");
 }
 
 #[test]

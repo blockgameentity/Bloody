@@ -45,7 +45,10 @@ pub(super) fn limits(g: &Gate) -> Limits {
     let mut q = vk::PhysicalDeviceProperties2::default();
     q.p_next = std::ptr::from_mut(&mut p).cast();
     // SAFETY: locals outlive the call.
-    unsafe { g.instance.get_physical_device_properties2(g.physical, &mut q) };
+    unsafe {
+        g.instance
+            .get_physical_device_properties2(g.physical, &mut q)
+    };
     Limits {
         sampler_heap_alignment: p.sampler_heap_alignment,
         resource_heap_alignment: p.resource_heap_alignment,
@@ -79,17 +82,22 @@ pub(super) struct Heap {
 
 impl Heap {
     pub fn new(g: &Gate, size: u64, reserved: u64, reserved_align: u64) -> Heap {
-        let usage = vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let usage =
+            vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
             | vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT;
         let (buffer, memory) = g.buffer_with_memory(size, usage, want);
         // SAFETY: host-visible memory, mapped once for the heap's life.
-        let ptr = unsafe { g.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-            .expect("map the heap")
-            .cast::<u8>();
+        let ptr = unsafe {
+            g.device
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .expect("map the heap")
+        .cast::<u8>();
         let reserved_size = align_up(reserved, reserved_align);
-        let reserved_offset = (size - reserved_size) / reserved_align.max(1) * reserved_align.max(1);
+        let reserved_offset =
+            (size - reserved_size) / reserved_align.max(1) * reserved_align.max(1);
         Heap {
             buffer,
             memory,
@@ -103,7 +111,10 @@ impl Heap {
 
     pub fn bind_info(&self) -> vk::BindHeapInfoEXT<'static> {
         vk::BindHeapInfoEXT::default()
-            .heap_range(vk::DeviceAddressRangeKHR { address: self.address, size: self.size })
+            .heap_range(vk::DeviceAddressRangeKHR {
+                address: self.address,
+                size: self.size,
+            })
             .reserved_range_offset(self.reserved_offset)
             .reserved_range_size(self.reserved_size)
     }
@@ -123,7 +134,11 @@ pub(super) fn make_image(g: &Gate, base: u32) -> (vk::Image, vk::DeviceMemory) {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(vk::Format::R32_UINT)
-        .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
+        .extent(vk::Extent3D {
+            width: 4,
+            height: 4,
+            depth: 1,
+        })
         .mip_levels(1)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -135,9 +150,16 @@ pub(super) fn make_image(g: &Gate, base: u32) -> (vk::Image, vk::DeviceMemory) {
         let ty = g
             .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .expect("device local type");
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
-        let memory = g.device.allocate_memory(&alloc, None).expect("image memory");
-        g.device.bind_image_memory(image, memory, 0).expect("bind image");
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        let memory = g
+            .device
+            .allocate_memory(&alloc, None)
+            .expect("image memory");
+        g.device
+            .bind_image_memory(image, memory, 0)
+            .expect("bind image");
         (image, memory)
     };
     let (staging, smem) = g.buffer_with_memory(
@@ -147,7 +169,11 @@ pub(super) fn make_image(g: &Gate, base: u32) -> (vk::Image, vk::DeviceMemory) {
     );
     // SAFETY: 64 mapped bytes of a host-visible allocation.
     unsafe {
-        let p = g.device.map_memory(smem, 0, 64, vk::MemoryMapFlags::empty()).expect("map").cast::<u32>();
+        let p = g
+            .device
+            .map_memory(smem, 0, 64, vk::MemoryMapFlags::empty())
+            .expect("map")
+            .cast::<u32>();
         for i in 0..16 {
             p.add(i).write(base + i as u32);
         }
@@ -169,9 +195,15 @@ pub(super) fn make_image(g: &Gate, base: u32) -> (vk::Image, vk::DeviceMemory) {
     g.submit_wait(|cb| {
         let region = vk::BufferImageCopy::default()
             .image_subresource(
-                vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
             )
-            .image_extent(vk::Extent3D { width: 4, height: 4, depth: 1 });
+            .image_extent(vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            });
         // SAFETY: recording into a command buffer of this device.
         unsafe {
             let to_dst = [barrier(
@@ -189,7 +221,13 @@ pub(super) fn make_image(g: &Gate, base: u32) -> (vk::Image, vk::DeviceMemory) {
                 &[],
                 &to_dst,
             );
-            g.device.cmd_copy_buffer_to_image(cb, staging, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            g.device.cmd_copy_buffer_to_image(
+                cb,
+                staging,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
             let to_read = [barrier(
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -223,12 +261,19 @@ pub(super) fn view_info(image: vk::Image) -> vk::ImageViewCreateInfo<'static> {
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(vk::Format::R32_UINT)
         .subresource_range(
-            vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1),
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
         )
 }
 
 pub(super) fn range(at: *mut u8, size: u64) -> vk::HostAddressRangeEXT<'static> {
-    vk::HostAddressRangeEXT { address: at.cast(), size: size as usize, _marker: PhantomData }
+    vk::HostAddressRangeEXT {
+        address: at.cast(),
+        size: size as usize,
+        _marker: PhantomData,
+    }
 }
 
 /// `info` as a sampled-image resource descriptor.
@@ -242,9 +287,13 @@ pub(super) fn image_resource<'a>(
 }
 
 /// `span` as a buffer resource descriptor.
-pub(super) fn buffer_resource<'a>(span: &'a vk::DeviceAddressRangeKHR) -> vk::ResourceDescriptorInfoEXT<'a> {
+pub(super) fn buffer_resource<'a>(
+    span: &'a vk::DeviceAddressRangeKHR,
+) -> vk::ResourceDescriptorInfoEXT<'a> {
     let mut r = vk::ResourceDescriptorInfoEXT::default().ty(vk::DescriptorType::STORAGE_BUFFER);
-    r.data = vk::ResourceDescriptorDataEXT { p_address_range: span };
+    r.data = vk::ResourceDescriptorDataEXT {
+        p_address_range: span,
+    };
     r
 }
 
@@ -271,8 +320,14 @@ fn run_once(
     // SAFETY: 4096 mapped bytes each, host-coherent.
     let (inp, outp) = unsafe {
         (
-            g.device.map_memory(inm, 0, 4096, vk::MemoryMapFlags::empty()).expect("map in").cast::<u32>(),
-            g.device.map_memory(outm, 0, 4096, vk::MemoryMapFlags::empty()).expect("map out").cast::<u32>(),
+            g.device
+                .map_memory(inm, 0, 4096, vk::MemoryMapFlags::empty())
+                .expect("map in")
+                .cast::<u32>(),
+            g.device
+                .map_memory(outm, 0, 4096, vk::MemoryMapFlags::empty())
+                .expect("map out")
+                .cast::<u32>(),
         )
     };
     for i in 0..1024 {
@@ -286,12 +341,22 @@ fn run_once(
     // The descriptors: no VkImageView, no VkBuffer in any of them.
     let (va, vb) = (view_info(img_a), view_info(img_b));
     let (ia, ib) = (
-        vk::ImageDescriptorInfoEXT::default().view(&va).layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-        vk::ImageDescriptorInfoEXT::default().view(&vb).layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::ImageDescriptorInfoEXT::default()
+            .view(&va)
+            .layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::ImageDescriptorInfoEXT::default()
+            .view(&vb)
+            .layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
     );
     let (in_span, out_span) = (
-        vk::DeviceAddressRangeKHR { address: g.address(inb), size: 4096 },
-        vk::DeviceAddressRangeKHR { address: g.address(outb), size: 4096 },
+        vk::DeviceAddressRangeKHR {
+            address: g.address(inb),
+            size: 4096,
+        },
+        vk::DeviceAddressRangeKHR {
+            address: g.address(outb),
+            size: 4096,
+        },
     );
     let at = |idx: u32, stride: u64| unsafe { res.ptr.add((idx as u64 * stride) as usize) };
     let resources = [
@@ -307,16 +372,21 @@ fn run_once(
         range(at(BUF_OUT, stride_buf), lim.buffer_size),
     ];
     // SAFETY: the destinations are inside the mapped heap's user range.
-    unsafe { dev.write_resource_descriptors(&resources, &dests) }.map_err(|e| format!("write resources: {e}"))?;
+    unsafe { dev.write_resource_descriptors(&resources, &dests) }
+        .map_err(|e| format!("write resources: {e}"))?;
     let sampler = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::NEAREST)
         .min_filter(vk::Filter::NEAREST)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-    let sdest = range(unsafe { smp.ptr.add((SMP as u64 * stride_smp) as usize) }, lim.sampler_size);
+    let sdest = range(
+        unsafe { smp.ptr.add((SMP as u64 * stride_smp) as usize) },
+        lim.sampler_size,
+    );
     // SAFETY: inside the mapped sampler heap's user range.
-    unsafe { dev.write_sampler_descriptors(&[sampler], &[sdest]) }.map_err(|e| format!("write sampler: {e}"))?;
+    unsafe { dev.write_sampler_descriptors(&[sampler], &[sdest]) }
+        .map_err(|e| format!("write sampler: {e}"))?;
 
     let spv = g4_shader::assemble(&g4_shader::source(stride)).ok_or("spirv-as missing")?;
     let push_values = [IMG_A, idx_b, SMP, BUF_IN, BUF_OUT, 0_u32];
@@ -327,7 +397,10 @@ fn run_once(
     // SAFETY: a heap pipeline has no layout (flag in a flags2 node); the module
     // is only needed while the pipeline is made.
     let pipeline = unsafe {
-        let module = g.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None).expect("module");
+        let module = g
+            .device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None)
+            .expect("module");
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -349,12 +422,17 @@ fn run_once(
         .submit_wait(|cb| {
             let push_info = vk::PushDataInfoEXT {
                 offset: 0,
-                data: vk::HostAddressRangeConstEXT { address: push.as_ptr().cast(), size: push.len(), _marker: PhantomData },
+                data: vk::HostAddressRangeConstEXT {
+                    address: push.as_ptr().cast(),
+                    size: push.len(),
+                    _marker: PhantomData,
+                },
                 ..Default::default()
             };
             // SAFETY: recording into a command buffer of this device.
             unsafe {
-                g.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                g.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_resource_heap(cb, &res.bind_info());
                 dev.cmd_bind_sampler_heap(cb, &smp.bind_info());
                 dev.cmd_push_data(cb, &push_info);
@@ -363,7 +441,16 @@ fn run_once(
         })
         .map_err(|e| format!("submit: {e}"))?;
 
-    let want = [0xA000 + 9, 0xA000 + 9, 0xB000 + 7, 0x1234_5005, 0x1234_5000 + 0x1234_5001, IMG_A, idx_b, MAGIC];
+    let want = [
+        0xA000 + 9,
+        0xA000 + 9,
+        0xB000 + 7,
+        0x1234_5005,
+        0x1234_5000 + 0x1234_5001,
+        IMG_A,
+        idx_b,
+        MAGIC,
+    ];
     let got: Vec<u32> = (0..OUT_WORDS)
         // SAFETY: inside the output mapping; the submission finished.
         .map(|i| unsafe { outp.add(i).read() })
@@ -384,13 +471,21 @@ fn run_once(
     if got == want {
         Ok(took)
     } else {
-        Err(format!("{stride:?} idx_b {idx_b}: got {got:x?}, want {want:x?}"))
+        Err(format!(
+            "{stride:?} idx_b {idx_b}: got {got:x?}, want {want:x?}"
+        ))
     }
 }
 
 #[test]
 fn g4_descriptor_heap() {
-    let Some(g) = Gate::open("G4", &[vk::EXT_DESCRIPTOR_HEAP_NAME, vk::KHR_SHADER_UNTYPED_POINTERS_NAME]) else {
+    let Some(g) = Gate::open(
+        "G4",
+        &[
+            vk::EXT_DESCRIPTOR_HEAP_NAME,
+            vk::KHR_SHADER_UNTYPED_POINTERS_NAME,
+        ],
+    ) else {
         return;
     };
     let mut feat = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
@@ -402,7 +497,11 @@ fn g4_descriptor_heap() {
         say("G4", "SKIP", "descriptorHeap is false");
         return;
     }
-    if std::process::Command::new("spirv-as").arg("--version").output().is_err() {
+    if std::process::Command::new("spirv-as")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         say("G4", "SKIP", "no spirv-as on PATH");
         return;
     }
@@ -416,16 +515,24 @@ fn g4_descriptor_heap() {
         ("STORAGE_IMAGE", vk::DescriptorType::STORAGE_IMAGE),
         ("UNIFORM_BUFFER", vk::DescriptorType::UNIFORM_BUFFER),
         ("STORAGE_BUFFER", vk::DescriptorType::STORAGE_BUFFER),
-        ("UNIFORM_TEXEL_BUFFER", vk::DescriptorType::UNIFORM_TEXEL_BUFFER),
+        (
+            "UNIFORM_TEXEL_BUFFER",
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+        ),
     ]
     .iter()
     // SAFETY: a handle the instance listed.
-    .map(|(n, t)| format!("{n}={}", unsafe { inst.get_physical_device_descriptor_size(g.physical, *t) }))
+    .map(|(n, t)| {
+        format!("{n}={}", unsafe {
+            inst.get_physical_device_descriptor_size(g.physical, *t)
+        })
+    })
     .collect();
 
     let res = Heap::new(&g, lim.max_resource_heap, lim.min_resource_reserved, 256);
     let smp = Heap::new(&g, lim.max_sampler_heap, lim.min_sampler_reserved, 256);
-    let aligned = res.address.is_multiple_of(lim.resource_heap_alignment) && smp.address.is_multiple_of(lim.sampler_heap_alignment);
+    let aligned = res.address.is_multiple_of(lim.resource_heap_alignment)
+        && smp.address.is_multiple_of(lim.sampler_heap_alignment);
     let user32 = res.reserved_offset / 32;
     let user_last = (user32 - 1) as u32;
     let mut results = Vec::new();
@@ -435,8 +542,12 @@ fn g4_descriptor_heap() {
         (Stride::Const32, TITLE_HIGHEST),
         (Stride::Const32, user_last),
     ] {
-        if stride == Stride::Const32 && lim.image_size.max(lim.buffer_size).max(lim.sampler_size) > 32 {
-            results.push(format!("{stride:?}@{idx_b} skipped: a descriptor is larger than 32 B"));
+        if stride == Stride::Const32
+            && lim.image_size.max(lim.buffer_size).max(lim.sampler_size) > 32
+        {
+            results.push(format!(
+                "{stride:?}@{idx_b} skipped: a descriptor is larger than 32 B"
+            ));
             continue;
         }
         match run_once(&g, &dev, &lim, &res, &smp, stride, idx_b) {

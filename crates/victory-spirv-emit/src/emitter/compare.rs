@@ -38,7 +38,10 @@ impl<'a> Emitter<'a> {
         if half && name.contains("_class_") {
             return Err(unsupported(inst));
         }
-        let wide = name.replace("_f16", "_f32").replace("_u16", "_u32").replace("_i16", "_i32");
+        let wide = name
+            .replace("_f16", "_f32")
+            .replace("_u16", "_u32")
+            .replace("_i16", "_i32");
         let name = wide.as_str();
         let float = name.contains("_f32");
         if float {
@@ -164,7 +167,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// The second dword of the pair an operand names, read as `i32`.
-    pub(crate) fn high_dword(&mut self, b: &mut Builder, inst: &Inst, operand: victory_shader::gfx10::Operand) -> Id {
+    pub(crate) fn high_dword(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        operand: victory_shader::gfx10::Operand,
+    ) -> Id {
         let reg = super::operands::register_of(operand);
         let next = match reg {
             Reg::V(code) => Reg::V(code.wrapping_add(1)),
@@ -197,7 +205,11 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let signed = name.ends_with("_i32");
         let raw = imm.unwrap_or(0);
-        let value = if signed { i32::from(raw as i16) } else { i32::from(raw) };
+        let value = if signed {
+            i32::from(raw as i16)
+        } else {
+            i32::from(raw)
+        };
         let c = b.constant_i32(value);
         let bool_ = self.types.bool_;
         let condition = match (&name["s_cmpk_".len()..name.len() - 4], signed) {

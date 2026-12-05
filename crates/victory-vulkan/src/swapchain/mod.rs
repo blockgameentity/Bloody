@@ -10,5 +10,6 @@ mod policy;
 
 pub use object::{Options, Status, Surface, Swapchain};
 pub use policy::{
-    choose_blit_format, choose_format, choose_present_mode, parse_mode, composite_alpha, enclosing_extent, image_count,
+    choose_blit_format, choose_format, choose_present_mode, composite_alpha, enclosing_extent,
+    image_count, parse_mode,
 };

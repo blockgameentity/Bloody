@@ -174,7 +174,10 @@ mod tests {
 
     /// The title's loop, as written: for each `j > i`, any page in common.
     fn by_pairs(pages: &[&[u64]], i: usize) -> Vec<u32> {
-        (i + 1..pages.len()).filter(|&j| overlap(pages[i], pages[j])).map(|j| j as u32).collect()
+        (i + 1..pages.len())
+            .filter(|&j| overlap(pages[i], pages[j]))
+            .map(|j| j as u32)
+            .collect()
     }
 
     #[test]
@@ -197,7 +200,11 @@ mod tests {
         let mut index = Index::default();
         index.build(&pages);
         for i in 0..pages.len() {
-            assert_eq!(index.after(i, pages[i]), by_pairs(&pages, i).as_slice(), "entry {i}");
+            assert_eq!(
+                index.after(i, pages[i]),
+                by_pairs(&pages, i).as_slice(),
+                "entry {i}"
+            );
         }
     }
 
@@ -225,8 +232,9 @@ mod tests {
         };
         for _ in 0..20 {
             let n = (next() % 120) as usize + 1;
-            let lists: Vec<Vec<u64>> =
-                (0..n).map(|_| (0..next() % 6).map(|_| next() % 40).collect()).collect();
+            let lists: Vec<Vec<u64>> = (0..n)
+                .map(|_| (0..next() % 6).map(|_| next() % 40).collect())
+                .collect();
             let pages: Vec<&[u64]> = lists.iter().map(Vec::as_slice).collect();
             let mut index = Index::default();
             index.build(&pages);
@@ -246,7 +254,8 @@ mod tests {
         let mut entries = vec![0u8; 24 * lists.len()];
         for (j, list) in lists.iter().enumerate() {
             entries[j * 24..j * 24 + 8].copy_from_slice(&(holders[j] as u64).to_le_bytes());
-            entries[j * 24 + 8..j * 24 + 12].copy_from_slice(&((list.len() as u32) << 16).to_le_bytes());
+            entries[j * 24 + 8..j * 24 + 12]
+                .copy_from_slice(&((list.len() as u32) << 16).to_le_bytes());
         }
         let list_ptrs: Vec<*const u64> = lists.iter().map(|l| l.as_ptr()).collect();
         let mut out = vec![0u64; lists.len()];

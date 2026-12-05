@@ -97,7 +97,8 @@ pub fn by_effect() -> Vec<(String, Vec<(String, usize)>)> {
     let mut all: Vec<(String, Vec<(String, usize)>)> = effects
         .iter()
         .map(|(reason, names)| {
-            let mut names: Vec<(String, usize)> = names.iter().map(|(k, n)| (k.clone(), *n)).collect();
+            let mut names: Vec<(String, usize)> =
+                names.iter().map(|(k, n)| (k.clone(), *n)).collect();
             names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             (reason.clone(), names)
         })

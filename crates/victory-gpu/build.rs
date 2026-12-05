@@ -34,8 +34,16 @@ fn main() {
     for path in &all {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let bytes: Vec<u8> = std::fs::read(path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&b| b != 13)
+            .collect();
         hash.update(name.as_bytes());
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
@@ -60,17 +68,33 @@ fn main() {
             println!("cargo:rerun-if-changed={p}");
         }
     }
-    let build = std::env::var("VICTORY_BUILD_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
-        match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
-            // tag-commits-gHASH
-            Some(d) => {
-                let mut parts = d.rsplitn(3, '-');
-                let (_, since, tag) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(&d));
-                if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
+    let build = std::env::var("VICTORY_BUILD_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
+                // tag-commits-gHASH
+                Some(d) => {
+                    let mut parts = d.rsplitn(3, '-');
+                    let (_, since, tag) = (
+                        parts.next(),
+                        parts.next().unwrap_or("0"),
+                        parts.next().unwrap_or(&d),
+                    );
+                    if since == "0" {
+                        tag.to_owned()
+                    } else {
+                        format!("{tag}-{since}")
+                    }
+                }
+                None => {
+                    git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned())
+                }
             }
-            None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
-        }
-    });
+        });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", format_args!("{:032x}", hash.digest128()));
+    println!(
+        "cargo:rustc-env=VICTORY_TRANSLATOR={}",
+        format_args!("{:032x}", hash.digest128())
+    );
 }

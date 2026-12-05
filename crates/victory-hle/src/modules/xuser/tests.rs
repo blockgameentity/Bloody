@@ -4,8 +4,7 @@ use crate::modules::xgameruntime::method as slot;
 
 #[test]
 fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {
-    type Gamertag =
-        extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+    type Gamertag = extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
     let this: This = &OBJECT;
     let user = std::ptr::null();
     // Classic, modern, modern suffix, unique modern; through both slots.
@@ -26,8 +25,7 @@ fn startup_adds_the_user_and_reads_its_id() {
     type Add = extern "win64" fn(This, u32, *mut AsyncBlock) -> HRESULT;
     type AddResult = extern "win64" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
     type GetId = extern "win64" fn(This, Handle, *mut u64) -> HRESULT;
-    type Gamertag =
-        extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+    type Gamertag = extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
     let this: This = &OBJECT;
     let mut block = AsyncBlock {
         queue: std::ptr::null(),

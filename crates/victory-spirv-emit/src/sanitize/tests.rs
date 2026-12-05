@@ -360,15 +360,21 @@ fn the_switch_unset_emits_the_words_it_always_did() {
     use super::super::emitter::tests_ptr::{guarded_load_program, with_ptr_check};
     let off = with_ptr_check(false, guarded_load_program);
     let on = with_ptr_check(true, guarded_load_program);
-    assert_eq!(off, with_ptr_check(false, guarded_load_program), "explicitly off");
+    assert_eq!(
+        off,
+        with_ptr_check(false, guarded_load_program),
+        "explicitly off"
+    );
     assert_ne!(off, on, "the guard is emitted when the switch is set");
     // The unset module declares no push constant: nothing can carry the
     // table's address to it.
     let words = victory_spirv::parse::parse(&off).expect("it parses");
     let push_constant = victory_spirv::enums::StorageClass::PushConstant as u32;
     assert!(
-        !words.iter().any(|i| i.op == victory_spirv::ops::Op::Variable as u32
-            && i.operands.get(2) == Some(&push_constant)),
+        !words
+            .iter()
+            .any(|i| i.op == victory_spirv::ops::Op::Variable as u32
+                && i.operands.get(2) == Some(&push_constant)),
         "a module the switch did not touch declares no push constant"
     );
 }
@@ -411,7 +417,10 @@ fn the_switch_on_declares_the_table_and_counts_the_misses() {
     // No push constant any more (`9643ebb`): the table's address is read from
     // the parameter block's `POINTER_CHECK_SLOT`, which every draw already
     // carries, so the layout needs no range nothing writes.
-    assert_eq!(carried, 0, "no push constant: the address rides the parameter block");
+    assert_eq!(
+        carried, 0,
+        "no push constant: the address rides the parameter block"
+    );
     let counted = instructions
         .iter()
         .filter(|i| i.op == victory_spirv::ops::Op::AtomicIAdd as u32)

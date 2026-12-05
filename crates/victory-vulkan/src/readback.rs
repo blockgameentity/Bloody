@@ -115,7 +115,11 @@ pub fn read_image_rgba_in(
     } else {
         staged_readback(device, image, current, width, height, size)?
     };
-    let mut rgba = if floats { float_rgba(format, &copied) } else { copied };
+    let mut rgba = if floats {
+        float_rgba(format, &copied)
+    } else {
+        copied
+    };
     if swizzle {
         for texel in rgba.chunks_exact_mut(4) {
             texel.swap(0, 2);
@@ -228,7 +232,7 @@ fn staged_readback(
         // read before the preceding writes are visible.
         commands.barrier(&[Barrier::Image {
             image: image.handle(),
- aspect: image.aspects(),
+            aspect: image.aspects(),
             from: current,
             to: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             src: vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -257,7 +261,7 @@ fn staged_readback(
         // image next is not reading a layout this left behind.
         commands.barrier(&[Barrier::Image {
             image: image.handle(),
- aspect: image.aspects(),
+            aspect: image.aspects(),
             from: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             to: vk::ImageLayout::GENERAL,
             src: vk::PipelineStageFlags2::TRANSFER,

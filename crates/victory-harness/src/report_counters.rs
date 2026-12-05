@@ -10,7 +10,15 @@
 use std::path::Path;
 
 const STAGES: [&str; 10] = [
-    "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
+    "import",
+    "import_maps",
+    "import_vulkan",
+    "readable",
+    "image_create",
+    "image_view",
+    "detile",
+    "upload",
+    "texture",
     "publish",
 ];
 const CLASSES: [&str; 4] = ["wc", "uc", "cached", "other"];
@@ -30,7 +38,10 @@ impl Counters {
     }
 
     pub fn get(&self, name: &str) -> u64 {
-        self.fields.iter().find(|(n, _)| n == name).map_or(0, |(_, v)| *v)
+        self.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0, |(_, v)| *v)
     }
 
     fn has(&self, name: &str) -> bool {
@@ -78,7 +89,10 @@ impl Counters {
             }
             out.push(format!("  {stage:<14} all   {}", self.timing(stage, "all")));
             for thread in self.threads(stage) {
-                out.push(format!("    {thread:<14}   {}", self.timing(stage, &thread)));
+                out.push(format!(
+                    "    {thread:<14}   {}",
+                    self.timing(stage, &thread)
+                ));
             }
         }
         let g = |n: &str| self.get(n);
@@ -90,7 +104,10 @@ impl Counters {
             mib(g("import.live_bytes")),
             g("import.hits"),
         ));
-        out.push(format!("  stamps        {} descriptor slots looked at (`stamp_slot` calls)", g("stamp.calls")));
+        out.push(format!(
+            "  stamps        {} descriptor slots looked at (`stamp_slot` calls)",
+            g("stamp.calls")
+        ));
         out.push(format!(
             "  images        {} made ({:.0} MiB of mip 0), {} live ({:.0} MiB)",
             g("image.made"),
@@ -119,41 +136,102 @@ impl Counters {
         out
     }
 
-    fn memory_lines(&self, out: &mut Vec<String>, gib: impl Fn(u64) -> f64, mib: impl Fn(u64) -> f64) {
+    fn memory_lines(
+        &self,
+        out: &mut Vec<String>,
+        gib: impl Fn(u64) -> f64,
+        mib: impl Fn(u64) -> f64,
+    ) {
         let g = |n: &str| self.get(n);
         let row = |label: &str, f: &dyn Fn(&str) -> String| {
             let cells: Vec<String> = CLASSES.iter().map(|c| format!("{c} {}", f(c))).collect();
             format!("  {label:<13} {}", cells.join("  |  "))
         };
         out.push(row("title virtual", &|c| {
-            format!("{:.2} GiB live ({} res.), {:.2} GiB ever", gib(g(&format!("mem.virtual_live.{c}.bytes"))), g(&format!("mem.virtual_live.{c}.count")), gib(g(&format!("mem.reserved.{c}.bytes"))))
+            format!(
+                "{:.2} GiB live ({} res.), {:.2} GiB ever",
+                gib(g(&format!("mem.virtual_live.{c}.bytes"))),
+                g(&format!("mem.virtual_live.{c}.count")),
+                gib(g(&format!("mem.reserved.{c}.bytes")))
+            )
         }));
         out.push(row("physical", &|c| {
-            format!("{:.2} GiB shown, {:.2} GiB mapped in all", gib(g(&format!("phys.shown.{c}.bytes"))), gib(g(&format!("mem.mapped.{c}.bytes"))))
+            format!(
+                "{:.2} GiB shown, {:.2} GiB mapped in all",
+                gib(g(&format!("phys.shown.{c}.bytes"))),
+                gib(g(&format!("mem.mapped.{c}.bytes")))
+            )
         }));
         out.push(row("aliased", &|c| {
-            format!("{} pages ({} extra views, {} mixed-class)", g(&format!("phys.aliased.{c}.pages")), g(&format!("phys.aliased.{c}.extra_views")), g(&format!("phys.aliased.{c}.mixed_class_pages")))
+            format!(
+                "{} pages ({} extra views, {} mixed-class)",
+                g(&format!("phys.aliased.{c}.pages")),
+                g(&format!("phys.aliased.{c}.extra_views")),
+                g(&format!("phys.aliased.{c}.mixed_class_pages"))
+            )
         }));
-        let total: u64 = CLASSES.iter().map(|c| g(&format!("tex.made.{c}.bytes"))).sum();
+        let total: u64 = CLASSES
+            .iter()
+            .map(|c| g(&format!("tex.made.{c}.bytes")))
+            .sum();
         out.push(row("textures made", &|c| {
             let b = g(&format!("tex.made.{c}.bytes"));
-            format!("{} ({:.0} MiB, {:.1} %)", g(&format!("tex.made.{c}.count")), mib(b), 100.0 * b as f64 / total.max(1) as f64)
+            format!(
+                "{} ({:.0} MiB, {:.1} %)",
+                g(&format!("tex.made.{c}.count")),
+                mib(b),
+                100.0 * b as f64 / total.max(1) as f64
+            )
         }));
-        for (kind, names) in [("read", ["descriptor", "heap_scan", "detile", "upload", "copy_rows", "mapped_compare"].as_slice()), ("write", ["dstorage", "stamp", "copy_rows", "retile"].as_slice())] {
+        for (kind, names) in [
+            (
+                "read",
+                [
+                    "descriptor",
+                    "heap_scan",
+                    "detile",
+                    "upload",
+                    "copy_rows",
+                    "mapped_compare",
+                ]
+                .as_slice(),
+            ),
+            (
+                "write",
+                ["dstorage", "stamp", "copy_rows", "retile"].as_slice(),
+            ),
+        ] {
             for name in names {
-                if CLASSES.iter().all(|c| !self.has(&format!("{kind}.{name}.{c}.bytes"))) {
+                if CLASSES
+                    .iter()
+                    .all(|c| !self.has(&format!("{kind}.{name}.{c}.bytes")))
+                {
                     continue;
                 }
                 out.push(row(&format!("{kind} {name}"), &|c| {
-                    format!("{:.1} MiB in {}", mib(g(&format!("{kind}.{name}.{c}.bytes"))), g(&format!("{kind}.{name}.{c}.count")))
+                    format!(
+                        "{:.1} MiB in {}",
+                        mib(g(&format!("{kind}.{name}.{c}.bytes"))),
+                        g(&format!("{kind}.{name}.{c}.count"))
+                    )
                 }));
             }
         }
-        let shapes: Vec<&str> = self.fields.iter().filter_map(|(n, _)| n.strip_prefix("shape.")?.strip_suffix(".calls")).collect();
+        let shapes: Vec<&str> = self
+            .fields
+            .iter()
+            .filter_map(|(n, _)| n.strip_prefix("shape.")?.strip_suffix(".calls"))
+            .collect();
         if !shapes.is_empty() {
             let cells: Vec<String> = shapes
                 .iter()
-                .map(|s| format!("prot/attrs {s}: {} x {:.0} MiB", g(&format!("shape.{s}.calls")), mib(g(&format!("shape.{s}.bytes")))))
+                .map(|s| {
+                    format!(
+                        "prot/attrs {s}: {} x {:.0} MiB",
+                        g(&format!("shape.{s}.calls")),
+                        mib(g(&format!("shape.{s}.bytes")))
+                    )
+                })
                 .collect();
             out.push(format!("  asked for     {}", cells.join("; ")));
         }
@@ -163,7 +241,12 @@ impl Counters {
         let mut marks: Vec<u64> = self
             .fields
             .iter()
-            .filter_map(|(n, _)| n.strip_prefix("smaps.t")?.strip_suffix(".pss_kb")?.parse().ok())
+            .filter_map(|(n, _)| {
+                n.strip_prefix("smaps.t")?
+                    .strip_suffix(".pss_kb")?
+                    .parse()
+                    .ok()
+            })
             .collect();
         marks.sort_unstable();
         marks.dedup();
@@ -172,7 +255,9 @@ impl Counters {
             let mut classes: Vec<String> = Vec::new();
             let mut seen: Vec<&str> = Vec::new();
             for (n, v) in &self.fields {
-                if let Some(rest) = n.strip_prefix(&format!("smaps.t{t}.")).and_then(|r| r.strip_suffix(".pss_kb"))
+                if let Some(rest) = n
+                    .strip_prefix(&format!("smaps.t{t}."))
+                    .and_then(|r| r.strip_suffix(".pss_kb"))
                     && rest.contains('.')
                     && !seen.contains(&rest)
                 {
@@ -194,7 +279,11 @@ impl Counters {
 
     /// The `"counters"` object for `report.json`.
     pub fn json(&self) -> String {
-        let body: Vec<String> = self.fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
+        let body: Vec<String> = self
+            .fields
+            .iter()
+            .map(|(n, v)| format!("\"{n}\":{v}"))
+            .collect();
         format!("{{{}}}", body.join(","))
     }
 }
@@ -204,7 +293,9 @@ mod tests {
     use super::*;
 
     fn counters(text: &str) -> Counters {
-        Counters { fields: crate::report_pipelines::parse(text) }
+        Counters {
+            fields: crate::report_pipelines::parse(text),
+        }
     }
 
     #[test]
@@ -216,23 +307,43 @@ mod tests {
         );
         assert_eq!(c.threads("upload"), vec!["guest-23"]);
         let lines = c.lines();
-        assert!(lines[1].contains("upload") && lines[1].contains("n       4") && lines[1].contains("p99     3000 us"), "{lines:?}");
+        assert!(
+            lines[1].contains("upload")
+                && lines[1].contains("n       4")
+                && lines[1].contains("p99     3000 us"),
+            "{lines:?}"
+        );
         assert!(lines[2].contains("guest-23"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.contains("  detile")), "stages with no samples are left out");
+        assert!(
+            !lines.iter().any(|l| l.contains("  detile")),
+            "stages with no samples are left out"
+        );
     }
 
     #[test]
     fn texture_bytes_are_given_as_a_share_by_class() {
-        let c = counters("{\"tex.made.wc.count\":3,\"tex.made.wc.bytes\":3145728,\"tex.made.cached.count\":1,\"tex.made.cached.bytes\":1048576}");
+        let c = counters(
+            "{\"tex.made.wc.count\":3,\"tex.made.wc.bytes\":3145728,\"tex.made.cached.count\":1,\"tex.made.cached.bytes\":1048576}",
+        );
         let text = c.lines().join("\n");
-        assert!(text.contains("wc 3 (3 MiB, 75.0 %)") && text.contains("cached 1 (1 MiB, 25.0 %)"), "{text}");
+        assert!(
+            text.contains("wc 3 (3 MiB, 75.0 %)") && text.contains("cached 1 (1 MiB, 25.0 %)"),
+            "{text}"
+        );
     }
 
     #[test]
     fn a_smaps_sample_prints_its_classes() {
-        let c = counters("{\"smaps.t40.pss_kb\":2097152,\"smaps.t40.rss_kb\":3145728,\"smaps.t40.mappings\":900,\"smaps.t40.age_ms\":40100,\"smaps.t40.wc.memfd_xmem.pss_kb\":1048576,\"smaps.t40.wc.memfd_xmem.rss_kb\":1048576}");
+        let c = counters(
+            "{\"smaps.t40.pss_kb\":2097152,\"smaps.t40.rss_kb\":3145728,\"smaps.t40.mappings\":900,\"smaps.t40.age_ms\":40100,\"smaps.t40.wc.memfd_xmem.pss_kb\":1048576,\"smaps.t40.wc.memfd_xmem.rss_kb\":1048576}",
+        );
         let text = c.lines().join("\n");
-        assert!(text.contains("smaps t=40") && text.contains("PSS 2048 MiB") && text.contains("wc.memfd_xmem 1024 MiB"), "{text}");
+        assert!(
+            text.contains("smaps t=40")
+                && text.contains("PSS 2048 MiB")
+                && text.contains("wc.memfd_xmem 1024 MiB"),
+            "{text}"
+        );
         assert!(c.json().contains("\"smaps.t40.mappings\":900"));
     }
 

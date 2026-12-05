@@ -26,13 +26,11 @@ pub(crate) fn screenshot_file(options: &Options) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-
 pub(crate) fn resident() -> u64 {
     memory_stats::memory_stats()
         .map(|stats| stats.physical_mem as u64)
         .unwrap_or(0)
 }
-
 
 /// Every per-run file a soak writes, so two runs of one `--repeat` never share
 /// one (the child appends, and the run is ended with SIGKILL: a file left by an

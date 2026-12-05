@@ -159,9 +159,7 @@ impl Device {
         if !supports(&device, &config) {
             // Not offered at this rate: keep the device's own, and let the
             // title's rate land on the engine's resampler above us.
-            let default = device
-                .default_output_config()
-                .map_err(|e| format!("{e}"))?;
+            let default = device.default_output_config().map_err(|e| format!("{e}"))?;
             tracing::info!(
                 name,
                 asked = rate,
@@ -355,7 +353,11 @@ mod tests {
         dead.store(true, Ordering::Relaxed);
         let began = Instant::now();
         prod.write(&vec![0.0f32; QUEUED * 2], 2);
-        assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+        assert!(
+            began.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            began.elapsed()
+        );
     }
 
     /// The downmix folds each speaker to left and right by position.
@@ -368,8 +370,18 @@ mod tests {
         assert_eq!(stereo_gains(0, 2), (0.5, 0.5));
         assert_eq!(stereo_gains(0x4, 2), (0.5, 0.5));
         assert_eq!(stereo_gains(0x8, 2).0, 0.5, "LFE at -6 dB");
-        assert_eq!(stereo_gains(0x10, 2), (std::f32::consts::FRAC_1_SQRT_2, 0.0));
-        assert_eq!(stereo_gains(0x20, 2), (0.0, std::f32::consts::FRAC_1_SQRT_2));
-        assert_eq!(stereo_gains(0x100, 2), (0.0, 0.0), "a speaker with no place");
+        assert_eq!(
+            stereo_gains(0x10, 2),
+            (std::f32::consts::FRAC_1_SQRT_2, 0.0)
+        );
+        assert_eq!(
+            stereo_gains(0x20, 2),
+            (0.0, std::f32::consts::FRAC_1_SQRT_2)
+        );
+        assert_eq!(
+            stereo_gains(0x100, 2),
+            (0.0, 0.0),
+            "a speaker with no place"
+        );
     }
 }

@@ -125,7 +125,6 @@ fn break_into_debugger() {
     }
 }
 
-
 // Return trampoline for traced HLE calls: saves `rax`, `rdx`, Win64 callee-saved
 // `rdi`/`rsi` and `xmm0` + `xmm6..xmm15` (which SysV `trace_leave` may clobber),
 // keeps `%rsp` 16-byte aligned before `callq`, records the return value, restores
@@ -187,7 +186,7 @@ pub fn trace_ret_addr() -> u64 {
 }
 
 pub use crate::trace::{
-    recent, recent_with_arguments, trace_enter, tracing, write_trace, TraceSite,
+    TraceSite, recent, recent_with_arguments, trace_enter, tracing, write_trace,
 };
 
 // The tracing trampoline's template, assembled into `.rodata` so `emit_trace`
@@ -267,7 +266,8 @@ victory_trace_template_end:\n",
 unsafe extern "C" {
     static victory_trace_template: u8;
     static victory_trace_template_end: u8;
-}/// Replaces the one little-endian occurrence of `from` in `code` with `to`.
+}
+/// Replaces the one little-endian occurrence of `from` in `code` with `to`.
 ///
 /// The template's placeholders are chosen so they cannot appear as part of an
 /// instruction: 0x1111_1111_1111_1111 and its siblings are immediate values
@@ -374,8 +374,16 @@ impl ThunkBlock {
             )
         };
         let mut code = template.to_vec();
-        patch(&mut code, 0x1111_1111_1111_1111, site as *const TraceSite as u64);
-        patch(&mut code, 0x2222_2222_2222_2222, trace_enter as *const () as u64);
+        patch(
+            &mut code,
+            0x1111_1111_1111_1111,
+            site as *const TraceSite as u64,
+        );
+        patch(
+            &mut code,
+            0x2222_2222_2222_2222,
+            trace_enter as *const () as u64,
+        );
         patch(&mut code, 0x3333_3333_3333_3333, site.target as u64);
         let len = code.len();
         if self.used + len > self.memory.len() {
@@ -402,7 +410,11 @@ impl ThunkBlock {
             // life of the process, so the mapping is never released.
             Ok(executable) => {
                 std::mem::forget(executable);
-                tracing::debug!(bytes = len, stubs = used / THUNK_SIZE, "import stubs sealed");
+                tracing::debug!(
+                    bytes = len,
+                    stubs = used / THUNK_SIZE,
+                    "import stubs sealed"
+                );
                 Ok(())
             }
             Err(e) => bail!("making {len} bytes of import stubs executable: {e}"),
@@ -440,7 +452,10 @@ fn parse_hle_ret_spec(spec: &str, dll: &str, symbol: &str) -> Option<u64> {
         };
         if matched {
             let trimmed = val_str.trim();
-            let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            let parsed = if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
                 u64::from_str_radix(hex, 16).ok()
             } else {
                 trimmed.parse::<u64>().ok()
@@ -506,14 +521,24 @@ mod tests {
         block6.seal().expect("seal6");
         let f6: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(at6) };
-        assert_eq!(f6(1, 2, 3, 4, 5, 6), 21, "stack args and return value preserved");
+        assert_eq!(
+            f6(1, 2, 3, 4, 5, 6),
+            21,
+            "stack args and return value preserved"
+        );
     }
 
     #[test]
     fn hle_ret_override_parses_bare_and_qualified_names() {
         let spec = "XGameRuntimeInitialize=0,kernel32.dll!GetLastError=0x5";
-        assert_eq!(parse_hle_ret_spec(spec, "xgameruntime.dll", "XGameRuntimeInitialize"), Some(0));
-        assert_eq!(parse_hle_ret_spec(spec, "KERNEL32.dll", "GetLastError"), Some(5));
+        assert_eq!(
+            parse_hle_ret_spec(spec, "xgameruntime.dll", "XGameRuntimeInitialize"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_hle_ret_spec(spec, "KERNEL32.dll", "GetLastError"),
+            Some(5)
+        );
         assert_eq!(parse_hle_ret_spec(spec, "other.dll", "GetLastError"), None);
     }
     /// A stub is the bytes the module header says: `mov rdi`, `mov rax`,
@@ -555,7 +580,9 @@ mod tests {
     fn a_sealed_block_is_executable() {
         let mut block = ThunkBlock::new(2).expect("two stubs");
         block.emit(a_site()).expect("room");
-        block.seal().expect("executable memory is what a thunk needs");
+        block
+            .seal()
+            .expect("executable memory is what a thunk needs");
     }
 
     /// A call reaches the stub's handler and is counted, without trapping:

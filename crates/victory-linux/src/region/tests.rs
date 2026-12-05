@@ -11,7 +11,10 @@ fn a_reservation_is_granular_and_queryable() {
     let info = table.query(base).expect("the reservation it just made");
     assert_eq!(info.state, MEM_RESERVE);
     assert_eq!(info.protect, PAGE_NOACCESS);
-    assert_eq!(info.region_size, GRANULARITY, "rounded up to the granularity");
+    assert_eq!(
+        info.region_size, GRANULARITY,
+        "rounded up to the granularity"
+    );
     assert_eq!(info.allocation_base, base);
     assert_eq!(info.kind, MEM_PRIVATE);
 }
@@ -20,13 +23,21 @@ fn a_reservation_is_granular_and_queryable() {
 fn commit_protects_and_decommit_reports_no_access_again() {
     let table = Table::new();
     let base = table.reserve(LARGE_PAGE, false).expect("2 MiB");
-    table.commit(base, 2 * PAGE, PAGE_READWRITE).expect("commit");
+    table
+        .commit(base, 2 * PAGE, PAGE_READWRITE)
+        .expect("commit");
     let info = table.query(base).expect("committed");
     assert_eq!(info.state, MEM_COMMIT);
     assert_eq!(info.protect, PAGE_READWRITE);
-    assert_eq!(info.region_size, 2 * PAGE, "the run stops at the uncommitted page");
+    assert_eq!(
+        info.region_size,
+        2 * PAGE,
+        "the run stops at the uncommitted page"
+    );
 
-    table.protect(base, PAGE, PAGE_EXECUTE_READ).expect("protect");
+    table
+        .protect(base, PAGE, PAGE_EXECUTE_READ)
+        .expect("protect");
     assert_eq!(table.query(base).unwrap().protect, PAGE_EXECUTE_READ);
     assert_eq!(table.query(base + PAGE).unwrap().protect, PAGE_READWRITE);
 
@@ -42,7 +53,9 @@ fn protecting_an_uncommitted_page_is_refused() {
         table.protect(base, PAGE, PAGE_READONLY),
         Err(RegionError::InvalidAddress)
     );
-    table.commit(base, GRANULARITY, PAGE_READWRITE).expect("all of it");
+    table
+        .commit(base, GRANULARITY, PAGE_READWRITE)
+        .expect("all of it");
     assert_eq!(
         table.commit(base, GRANULARITY + PAGE, PAGE_READWRITE),
         Err(RegionError::InvalidAddress)
@@ -54,10 +67,15 @@ fn reservations_do_not_overlap_and_release_frees_the_range() {
     let table = Table::new();
     let a = table.reserve(2 * GRANULARITY, false).expect("two pages");
     let b = table.reserve(GRANULARITY, false).expect("one page");
-    assert!(b >= a + 2 * GRANULARITY, "the second does not overlap the first");
+    assert!(
+        b >= a + 2 * GRANULARITY,
+        "the second does not overlap the first"
+    );
     assert_eq!(table.release(a).expect("released"), 2 * GRANULARITY);
     assert_eq!(table.reservations(), 1);
-    let c = table.reserve(GRANULARITY, false).expect("the freed range is reused");
+    let c = table
+        .reserve(GRANULARITY, false)
+        .expect("the freed range is reused");
     assert_eq!(c, a, "the lowest free range is taken again");
 }
 
@@ -83,7 +101,9 @@ fn an_address_the_table_never_handed_out_is_unknown() {
 fn a_guard_bit_is_kept_apart_from_the_access_bits() {
     let table = Table::new();
     let base = table.reserve(GRANULARITY, false).expect("one page");
-    table.commit(base, GRANULARITY, PAGE_READWRITE).expect("commit");
+    table
+        .commit(base, GRANULARITY, PAGE_READWRITE)
+        .expect("commit");
     table
         .protect(base, GRANULARITY, PAGE_READWRITE | PAGE_GUARD)
         .expect("guard it");
@@ -150,7 +170,11 @@ fn a_reservation_lands_in_the_first_gap_that_fits() {
     // And nothing smaller fits either, so it goes after everything.
     let huge = table.reserve(1024 * GRANULARITY, false).expect("a lot");
     assert_eq!(huge, wide + 3 * GRANULARITY, "no gap fits it");
-    assert_eq!(table.reservations(), 5, "first, the gap refilled, c, wide, huge");
+    assert_eq!(
+        table.reservations(),
+        5,
+        "first, the gap refilled, c, wide, huge"
+    );
 }
 
 #[test]

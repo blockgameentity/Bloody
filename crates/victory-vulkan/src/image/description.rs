@@ -125,7 +125,10 @@ pub(super) fn clamp_mips(mips: u32, extent: u32) -> u32 {
 /// output, and a block-compressed, 5:6:5, 4:4:4:4 or `A8_UNORM` texture is
 /// neither on most adapters -- `vkCreateImage` refuses the image outright
 /// (`VUID-VkImageCreateInfo-usage-00964`-family) rather than dropping the bit.
-pub(super) fn supported_usage(usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags2) -> vk::ImageUsageFlags {
+pub(super) fn supported_usage(
+    usage: vk::ImageUsageFlags,
+    features: vk::FormatFeatureFlags2,
+) -> vk::ImageUsageFlags {
     use vk::{FormatFeatureFlags2 as F, ImageUsageFlags as U};
     let mut usage = usage;
     for (bit, needs) in [
@@ -149,15 +152,18 @@ pub(super) fn optimal_features(device: &Device, format: vk::Format) -> vk::Forma
     // SAFETY: `device.physical()` belongs to `device.instance()` and both
     // output structs live for the duration of the call.
     unsafe {
-        device
-            .instance()
-            .get_physical_device_format_properties2(device.physical(), format, &mut props2);
+        device.instance().get_physical_device_format_properties2(
+            device.physical(),
+            format,
+            &mut props2,
+        );
     }
     props3.optimal_tiling_features
 }
 
 /// What a sampled texture is used for, and what an upload needs.
 pub fn default_usage() -> vk::ImageUsageFlags {
-    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
+    vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_DST
+        | vk::ImageUsageFlags::TRANSFER_SRC
 }
-

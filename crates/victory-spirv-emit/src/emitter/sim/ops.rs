@@ -11,17 +11,23 @@ fn int(v: u32) -> Val {
 }
 
 fn read(vars: &HashMap<u32, Val>, pointer: &Val) -> Val {
-    let Val::Ptr(var, path) = pointer else { panic!("a pointer") };
+    let Val::Ptr(var, path) = pointer else {
+        panic!("a pointer")
+    };
     let mut at = &vars[var];
     for k in path {
-        let Val::Comp(parts) = at else { panic!("indexing a scalar") };
+        let Val::Comp(parts) = at else {
+            panic!("indexing a scalar")
+        };
         at = &parts[*k];
     }
     at.clone()
 }
 
 fn write(vars: &mut HashMap<u32, Val>, pointer: &Val, value: Val) {
-    let Val::Ptr(var, path) = pointer else { panic!("a pointer") };
+    let Val::Ptr(var, path) = pointer else {
+        panic!("a pointer")
+    };
     super::store(vars.get_mut(var).expect("a variable"), path, value);
 }
 
@@ -46,25 +52,54 @@ fn glsl(which: u32, a: &[Val]) -> Val {
         30 => float(f(0).log2()),
         31 => float(f(0).sqrt()),
         32 => float(1.0 / f(0).sqrt()),
-        37 | 79 => float(if f(0).is_nan() { f(1) } else if f(1).is_nan() { f(0) } else { f(0).min(f(1)) }),
-        40 | 80 => float(if f(0).is_nan() { f(1) } else if f(1).is_nan() { f(0) } else { f(0).max(f(1)) }),
+        37 | 79 => float(if f(0).is_nan() {
+            f(1)
+        } else if f(1).is_nan() {
+            f(0)
+        } else {
+            f(0).min(f(1))
+        }),
+        40 | 80 => float(if f(0).is_nan() {
+            f(1)
+        } else if f(1).is_nan() {
+            f(0)
+        } else {
+            f(0).max(f(1))
+        }),
         50 => float(f(0).mul_add(f(1), f(2))),
         58 => {
-            let Val::Comp(parts) = &a[0] else { panic!("a vec2") };
+            let Val::Comp(parts) = &a[0] else {
+                panic!("a vec2")
+            };
             int(f32_to_f16(parts[0].f()) | f32_to_f16(parts[1].f()) << 16)
         }
         62 => {
             let bits = a[0].u();
-            Val::Comp(vec![Val::Float(f16_to_f32(bits & 0xFFFF)), Val::Float(f16_to_f32(bits >> 16))])
+            Val::Comp(vec![
+                Val::Float(f16_to_f32(bits & 0xFFFF)),
+                Val::Float(f16_to_f32(bits >> 16)),
+            ])
         }
-        73 => int(if a[0].u() == 0 { u32::MAX } else { a[0].u().trailing_zeros() }),
+        73 => int(if a[0].u() == 0 {
+            u32::MAX
+        } else {
+            a[0].u().trailing_zeros()
+        }),
         // The highest bit that differs from the sign.
         74 => {
             let v = a[0].u() as i32;
             let x = if v < 0 { !v } else { v } as u32;
-            int(if x == 0 { u32::MAX } else { 31 - x.leading_zeros() })
+            int(if x == 0 {
+                u32::MAX
+            } else {
+                31 - x.leading_zeros()
+            })
         }
-        75 => int(if a[0].u() == 0 { u32::MAX } else { 31 - a[0].u().leading_zeros() }),
+        75 => int(if a[0].u() == 0 {
+            u32::MAX
+        } else {
+            31 - a[0].u().leading_zeros()
+        }),
         other => panic!("GLSL.std.450 instruction {other} is not simulated"),
     }
 }
@@ -77,7 +112,11 @@ pub(super) fn exec(
     op: u32,
     o: &[u32],
 ) -> Result2 {
-    let v = |k: usize| -> Val { vals.get(&o[k]).unwrap_or_else(|| panic!("no value %{}", o[k])).clone() };
+    let v = |k: usize| -> Val {
+        vals.get(&o[k])
+            .unwrap_or_else(|| panic!("no value %{}", o[k]))
+            .clone()
+    };
     let id = o.get(1).copied().unwrap_or(0);
     let ty = o.first().copied().unwrap_or(0);
     let signed = |k: usize| v(k).u() as i32;
@@ -90,7 +129,10 @@ pub(super) fn exec(
             _ => int(0),
         }),
         12 => {
-            assert!(glsl_sets.contains(&o[2]), "an extended set that is not GLSL.std.450");
+            assert!(
+                glsl_sets.contains(&o[2]),
+                "an extended set that is not GLSL.std.450"
+            );
             let args: Vec<Val> = o[4..].iter().map(|a| vals[a].clone()).collect();
             out(glsl(o[3], &args))
         }
@@ -98,7 +140,9 @@ pub(super) fn exec(
         81 => {
             let mut at = v(2);
             for k in &o[3..] {
-                let Val::Comp(parts) = at else { panic!("extract from a scalar") };
+                let Val::Comp(parts) = at else {
+                    panic!("extract from a scalar")
+                };
                 at = parts[*k as usize].clone();
             }
             out(at)
@@ -230,7 +274,11 @@ pub(super) fn exec(
             let new = match op {
                 229 => v(5).u(),
                 230 => {
-                    if o_u == v(7).u() { v(6).u() } else { o_u }
+                    if o_u == v(7).u() {
+                        v(6).u()
+                    } else {
+                        o_u
+                    }
                 }
                 232 => o_u.wrapping_add(1),
                 233 => o_u.wrapping_sub(1),

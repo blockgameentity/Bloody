@@ -27,7 +27,10 @@ pub fn run(dir: &Path, prefix: &str, words: Option<&str>) -> Result<()> {
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("{}", dir.display()))? {
         let path = entry?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         if !name.ends_with(".bin") || name.ends_with("-desc.bin") {
             continue;
         }
@@ -86,12 +89,18 @@ fn varying(blocks: &[Vec<u8>]) -> Result<()> {
 fn combinations(blocks: &[Vec<u8>], words: &str) -> Result<()> {
     let offsets: Vec<usize> = words
         .split(',')
-        .map(|w| w.trim().parse::<usize>().with_context(|| format!("`{w}` is not a byte offset")))
+        .map(|w| {
+            w.trim()
+                .parse::<usize>()
+                .with_context(|| format!("`{w}` is not a byte offset"))
+        })
         .collect::<Result<_>>()?;
     let mut counts: HashMap<Vec<u32>, usize> = HashMap::new();
     for block in blocks {
         if offsets.iter().all(|&at| at + 4 <= block.len()) {
-            *counts.entry(offsets.iter().map(|&at| word(block, at)).collect()).or_default() += 1;
+            *counts
+                .entry(offsets.iter().map(|&at| word(block, at)).collect())
+                .or_default() += 1;
         }
     }
     let mut sorted: Vec<(Vec<u32>, usize)> = counts.into_iter().collect();

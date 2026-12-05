@@ -26,11 +26,11 @@
 //! code written anew for VIctory's loader), as carried in
 //! CuteBooty/victory-8gb; moved under `modules` for this tree.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use parking_lot::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -209,9 +209,7 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = mode != Mode::Off as u8
-            && m.frames > 0
-            && (!looping || mode == Mode::All as u8);
+        let skip = mode != Mode::Off as u8 && m.frames > 0 && (!looping || mode == Mode::All as u8);
         // The movie is on screen from the first player call until BinkClose,
         // including skipped movies held on their last frame and long gaps
         // between wrapped calls. Keep frame generation off for all of it.
@@ -311,4 +309,3 @@ impl ImportResolver for SkipMovies<'_> {
 
 #[cfg(test)]
 mod tests;
-

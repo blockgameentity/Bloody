@@ -301,4 +301,3 @@ pub(crate) fn module() -> crate::HleModule {
 
 #[cfg(test)]
 mod tests;
-

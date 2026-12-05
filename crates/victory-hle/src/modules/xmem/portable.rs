@@ -43,18 +43,18 @@ use parking_lot::Mutex;
 
 use crate::{HleModule, hle_export};
 
-#[path = "portable_pages.rs"]
-mod pages;
 #[cfg(target_os = "linux")]
 #[path = "portable_alias.rs"]
 mod alias;
+#[path = "portable_pages.rs"]
+mod pages;
 #[cfg(target_os = "linux")]
 #[path = "portable_readable.rs"]
 mod readable;
 #[cfg(target_os = "linux")]
-pub(crate) use readable::protected as host_protected;
-#[cfg(target_os = "linux")]
 pub use alias::{map_alias, map_aliases};
+#[cfg(target_os = "linux")]
+pub(crate) use readable::protected as host_protected;
 
 pub(crate) use pages::write_physical;
 pub use pages::{
@@ -310,10 +310,7 @@ pub struct WorkingSet {
 }
 
 /// `XMemGetWorkingSetStatistics`.
-pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(
-    _which: u32,
-    out: *mut WorkingSet,
-) -> i32 {
+pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> i32 {
     if out.is_null() {
         return 0;
     }
@@ -402,7 +399,11 @@ pub(crate) fn module() -> HleModule {
         // The memory API set too: `VirtualAlloc` and its siblings are the
         // same calls as `XMemVirtualAlloc`'s, and a title imports them from
         // both names.
-        dlls: &["xmem.dll", "api-ms-win-core-memory-l1-1-0.dll", "kernel32.dll"],
+        dlls: &[
+            "xmem.dll",
+            "api-ms-win-core-memory-l1-1-0.dll",
+            "kernel32.dll",
+        ],
         exports: vec![
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

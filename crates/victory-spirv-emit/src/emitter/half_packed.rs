@@ -19,15 +19,29 @@ impl<'a> Emitter<'a> {
     /// The half source `at` gives `lane` (`false` the low lane): `op_sel` or
     /// `op_sel_hi` picks the half, and the lane's own negate applies.
     fn lane_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize, high: bool) -> Id {
-        let from_high = if high { v.opsel_hi >> at & 1 } else { v.opsel >> at & 1 } != 0;
+        let from_high = if high {
+            v.opsel_hi >> at & 1
+        } else {
+            v.opsel >> at & 1
+        } != 0;
         let field = self.half_field(b, inst, v, at, from_high);
         let value = self.unpack_half(b, field);
-        let negate = if high { v.neg_hi >> at & 1 } else { v.neg >> at & 1 } != 0;
+        let negate = if high {
+            v.neg_hi >> at & 1
+        } else {
+            v.neg >> at & 1
+        } != 0;
         self.apply_modifiers(b, value, negate, false)
     }
 
     /// `v_pk_*`: the low and the high lane, then both halves in one dword.
-    pub(crate) fn packed(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, name: &str) -> Result<Id, Error> {
+    pub(crate) fn packed(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
         let u32_ = self.types.u32_;
         let stem = name.strip_prefix("v_pk_").unwrap_or(name);
@@ -58,14 +72,21 @@ impl<'a> Emitter<'a> {
         }
         // The 16-bit integer forms, lane by lane.
         let signed = stem.ends_with("_i16");
-        let op = stem.trim_end_matches("_u16").trim_end_matches("_i16").trim_end_matches("_b16");
+        let op = stem
+            .trim_end_matches("_u16")
+            .trim_end_matches("_i16")
+            .trim_end_matches("_b16");
         let mask = b.constant_u32(0xFFFF);
         let sixteen = b.constant_u32(16);
         let mut parts = [None; 2];
         for (n, slot) in parts.iter_mut().enumerate() {
             let mut operands = Vec::with_capacity(3);
             for at in 0..v.src.len().min(3) {
-                let from_high = if n == 1 { v.opsel_hi >> at & 1 } else { v.opsel >> at & 1 } != 0;
+                let from_high = if n == 1 {
+                    v.opsel_hi >> at & 1
+                } else {
+                    v.opsel >> at & 1
+                } != 0;
                 let field = self.half_field(b, inst, v, at, from_high);
                 operands.push(self.widen16(b, field, signed));
             }
@@ -108,7 +129,8 @@ impl<'a> Emitter<'a> {
                 let bits = self.src_bits(b, inst, v, at);
                 b.bitcast(f32_, bits)
             };
-            *slot = Some(self.apply_modifiers(b, value, v.neg >> at & 1 != 0, v.neg_hi >> at & 1 != 0));
+            *slot =
+                Some(self.apply_modifiers(b, value, v.neg >> at & 1 != 0, v.neg_hi >> at & 1 != 0));
         }
         let [Some(a), Some(c), Some(d)] = operands else {
             return Err(unsupported(inst));

@@ -22,8 +22,8 @@
 //!   MAX_PATH. That form turns off the host's own clean-up, so `/` becomes
 //!   `\` and `.`/`..` are resolved here instead.
 
-use std::path::Path;
 use parking_lot::{Mutex, MutexGuard};
+use std::path::Path;
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
@@ -359,9 +359,15 @@ mod tests {
         // `translate` takes the path without its NUL, so the width is the
         // encoded length, not the byte length.
         let tr = |s: &str| translate(&w(s)[..s.encode_utf16().count()]).map(|v| text(&v));
-        assert_eq!(tr(&format!("{letter}:/a/b.txt")), Some(format!("{root}/a/b.txt")));
+        assert_eq!(
+            tr(&format!("{letter}:/a/b.txt")),
+            Some(format!("{root}/a/b.txt"))
+        );
         let lower = letter.to_ascii_lowercase();
-        assert_eq!(tr(&format!("{lower}:\\a")), Some(host(format!("{root}\\a"))));
+        assert_eq!(
+            tr(&format!("{lower}:\\a")),
+            Some(host(format!("{root}\\a")))
+        );
         assert_eq!(tr(&format!("{letter}:")), Some(host(format!("{root}\\"))));
         assert_eq!(
             tr(&format!(r"\\?\{letter}:/a/b")),
@@ -423,8 +429,14 @@ mod tests {
         let host = translate(&w(&title)[..width]).map(|v| text(&v)).unwrap();
         // The verbatim form has no separators but `\` on the host that has
         // them; on Linux the whole path is the host's spelling.
-        assert!(host.starts_with(r"\\?\") || host.starts_with(r"//?/"), "{host}");
-        assert!(host.ends_with(r"\y\f.txt") || host.ends_with("/y/f.txt"), "{host}");
+        assert!(
+            host.starts_with(r"\\?\") || host.starts_with(r"//?/"),
+            "{host}"
+        );
+        assert!(
+            host.ends_with(r"\y\f.txt") || host.ends_with("/y/f.txt"),
+            "{host}"
+        );
         assert!(!host.contains(".."), "{host}");
         assert!(!host.contains("/x/"), "the popped part is gone: {host}");
     }
@@ -442,7 +454,10 @@ mod tests {
         let host = translate(&w(&title)[..width]).map(|v| text(&v)).unwrap();
         assert!(host.ends_with("/a/./b/../c"), "{host}");
         if !cfg!(windows) {
-            assert!(!host.contains('\\'), "no console separators survive: {host}");
+            assert!(
+                !host.contains('\\'),
+                "no console separators survive: {host}"
+            );
         }
     }
 
@@ -457,7 +472,10 @@ mod tests {
         let width = title.encode_utf16().count();
         let host = path_of(&w(title)[..width]).expect("on a virtual drive");
         assert_eq!(host, dir.path().join("saves").join("slot.dat"));
-        assert!(!host.to_string_lossy().contains('\\') || cfg!(windows), "{host:?}");
+        assert!(
+            !host.to_string_lossy().contains('\\') || cfg!(windows),
+            "{host:?}"
+        );
 
         // The file does not exist yet, then it does.
         assert_eq!(attributes(&w(title)[..width]), INVALID);

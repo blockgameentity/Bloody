@@ -87,7 +87,11 @@ pub unsafe extern "win64" fn SubmitThreadpoolWork(handle: *mut c_void) {
             victory_loader::linux::thread::attach_current();
             callback(at as *mut c_void, parameter as *mut c_void);
             // SAFETY: `at` is a leaked box this module made.
-            unsafe { (*(at as *const Work)).requested.store(false, Ordering::SeqCst) };
+            unsafe {
+                (*(at as *const Work))
+                    .requested
+                    .store(false, Ordering::SeqCst)
+            };
         });
 }
 
@@ -122,11 +126,7 @@ pub extern "win64" fn DisassociateCurrentThreadFromCallback() {}
 
 /// `FreeLibraryWhenCallbackReturns`: the libraries stay mapped for the life of
 /// the process here, so this is already true.
-pub unsafe extern "win64" fn FreeLibraryWhenCallbackReturns(
-    _work: *mut c_void,
-    _module: usize,
-) {
-}
+pub unsafe extern "win64" fn FreeLibraryWhenCallbackReturns(_work: *mut c_void, _module: usize) {}
 
 /// A timer: what to call, how often, and whether it is armed.
 struct Timer {
@@ -168,7 +168,12 @@ pub unsafe extern "win64" fn CreateThreadpoolTimer(
 /// `SetThreadpoolTimer`: `due` in 100-ns units from now, and a period in
 /// milliseconds. A negative due time (a relative one, as every caller passes)
 /// is a delay; zero fires at once.
-pub unsafe extern "win64" fn SetThreadpoolTimer(handle: *mut c_void, due: *const i64, period: u32, _window: u32) {
+pub unsafe extern "win64" fn SetThreadpoolTimer(
+    handle: *mut c_void,
+    due: *const i64,
+    period: u32,
+    _window: u32,
+) {
     let Some(found) = timer(handle) else {
         return;
     };
@@ -337,9 +342,15 @@ mod tests {
         let mut second = [0u64; 2];
         // SAFETY: the header is four words and each entry is two.
         unsafe {
-            assert!(InterlockedPushEntrySList(header.as_mut_ptr().cast(), first.as_mut_ptr().cast()).is_null());
+            assert!(
+                InterlockedPushEntrySList(header.as_mut_ptr().cast(), first.as_mut_ptr().cast())
+                    .is_null()
+            );
             InterlockedPushEntrySList(header.as_mut_ptr().cast(), second.as_mut_ptr().cast());
-            assert_eq!(InterlockedFlushSList(header.as_mut_ptr().cast()), second.as_mut_ptr().cast());
+            assert_eq!(
+                InterlockedFlushSList(header.as_mut_ptr().cast()),
+                second.as_mut_ptr().cast()
+            );
             assert!(header[0] == 0, "the header is empty again");
         }
     }
@@ -352,9 +363,8 @@ mod tests {
             RAN.store(true, Ordering::SeqCst);
         }
         // SAFETY: the callback lives for the whole test.
-        let handle = unsafe {
-            CreateThreadpoolWork(Some(work), std::ptr::null_mut(), std::ptr::null_mut())
-        };
+        let handle =
+            unsafe { CreateThreadpoolWork(Some(work), std::ptr::null_mut(), std::ptr::null_mut()) };
         assert!(!handle.is_null());
         // SAFETY: a handle this module made.
         unsafe {

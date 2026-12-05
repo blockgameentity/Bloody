@@ -136,7 +136,8 @@ fn enabled() -> bool {
 /// can start from (host default, ABI, console); a ninth distinct value is
 /// dropped rather than flooding the log.
 const SLOTS: usize = 8;
-static SEEN: [std::sync::atomic::AtomicU64; SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; SLOTS];
+static SEEN: [std::sync::atomic::AtomicU64; SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SLOTS];
 
 /// Logs the calling thread's FP state once per distinct value, when
 /// `VICTORY_FP_STATE` is set: one line per value seen in the whole process,
@@ -171,7 +172,11 @@ pub fn probe() {
         tracing::warn!(
             x87 = format_args!("{x87:#06x}"),
             mxcsr = format_args!("{mxcsr:#06x}"),
-            console = format_args!("{:#06x}/{:#06x}", FpState::CONSOLE.x87_control, FpState::CONSOLE.mxcsr),
+            console = format_args!(
+                "{:#06x}/{:#06x}",
+                FpState::CONSOLE.x87_control,
+                FpState::CONSOLE.mxcsr
+            ),
             "guest thread FP state: not the console's"
         );
     }
@@ -193,9 +198,19 @@ mod tests {
         // Rounding bits 13-14 are zero, both denormal bits are set, and
         // every exception is masked.
         assert_eq!(console.mxcsr & 0b11 << 13, 0, "round to nearest");
-        assert_eq!(console.mxcsr & (MXCSR_FTZ | MXCSR_DAZ), MXCSR_FTZ | MXCSR_DAZ);
-        assert_eq!(console.mxcsr & MXCSR_EXCEPTIONS_MASKED, MXCSR_EXCEPTIONS_MASKED);
-        assert_eq!(console.x87_control & 0x0F00, 0, "no double-precision control");
+        assert_eq!(
+            console.mxcsr & (MXCSR_FTZ | MXCSR_DAZ),
+            MXCSR_FTZ | MXCSR_DAZ
+        );
+        assert_eq!(
+            console.mxcsr & MXCSR_EXCEPTIONS_MASKED,
+            MXCSR_EXCEPTIONS_MASKED
+        );
+        assert_eq!(
+            console.x87_control & 0x0F00,
+            0,
+            "no double-precision control"
+        );
     }
 
     #[test]

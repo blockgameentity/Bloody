@@ -54,7 +54,10 @@ fn clock() -> Option<&'static Clock> {
     CLOCK
         .get_or_init(|| {
             let ms = parse_step(std::env::var("VICTORY_FRAME_STEP").ok().as_deref())?;
-            tracing::info!(ms, "the title's clock advances one step per present (VICTORY_FRAME_STEP)");
+            tracing::info!(
+                ms,
+                "the title's clock advances one step per present (VICTORY_FRAME_STEP)"
+            );
             Some(Clock::new((ms * 1.0e6) as u64))
         })
         .as_ref()
@@ -62,7 +65,11 @@ fn clock() -> Option<&'static Clock> {
 
 /// `"16.667"` -> 16.667; anything not a positive finite number is off.
 pub fn parse_step(text: Option<&str>) -> Option<f64> {
-    text?.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.01)
+    text?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.01)
 }
 
 /// Whether the frame clock is on.
@@ -73,7 +80,10 @@ pub fn enabled() -> bool {
 /// Real ns since the first use: the one clock presents and queries share.
 fn real_ns() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }
 
 /// Called once per title present.
@@ -128,7 +138,8 @@ pub fn break_after(step: u64) -> u64 {
 /// breaks a physics step, and a report of min/median/max asks this file.
 /// Unset, nothing opens and nothing is written.
 pub fn trace_dt(text: Option<&str>) -> Option<std::path::PathBuf> {
-    text.filter(|t| !t.trim().is_empty()).map(std::path::PathBuf::from)
+    text.filter(|t| !t.trim().is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// The trace's file, opened once and appended to from the presenting thread.
@@ -138,7 +149,9 @@ impl Sink {
     /// The file at `path`, created or replaced: a second run into the same
     /// path is that run's trace, not the two runs'.
     fn open(path: &std::path::Path) -> Option<Sink> {
-        std::fs::File::create(path).ok().map(|f| Sink(std::sync::Mutex::new(f)))
+        std::fs::File::create(path)
+            .ok()
+            .map(|f| Sink(std::sync::Mutex::new(f)))
     }
 
     fn write(&self, line: &str) {
@@ -175,7 +188,8 @@ impl Clock {
         // written before the floor moves so it is this frame's step.
         self.note_delta(high);
         // Above anything returned, so no thread sees time go back.
-        self.floor.store((floor + self.step).max(high + TICK_NS), Ordering::Release);
+        self.floor
+            .store((floor + self.step).max(high + TICK_NS), Ordering::Release);
         self.last_present.store(real_ns, Ordering::Release);
         self.presents.fetch_add(1, Ordering::AcqRel);
     }
@@ -245,7 +259,11 @@ mod tests {
                 c.present(real);
                 seen.push(c.now(real));
             }
-            assert_eq!(seen, vec![16 * MS, 32 * MS, 48 * MS, 64 * MS], "gap {gap} ms");
+            assert_eq!(
+                seen,
+                vec![16 * MS, 32 * MS, 48 * MS, 64 * MS],
+                "gap {gap} ms"
+            );
         }
     }
 

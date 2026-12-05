@@ -97,9 +97,27 @@ fn loading_sleep_code(_at: usize) -> Vec<u8> {
 
 /// The sites.
 pub const SITES: [Site; 3] = [
-    Site { name: "pairs", at: 0x24741f2, len: 0xc3, hash: "84fd079033582903aa0a4973f2f64cf7", code: pairs_code },
-    Site { name: "frame-sync", at: 0x5ab1460, len: 0x28, hash: "842babc9ce2d0c0aa9f7ea8def691061", code: frame_sync_code },
-    Site { name: "loading-sleep", at: 0x21b709b, len: 10, hash: "029ec25c21ee90ef6b357c93a874bda9", code: loading_sleep_code },
+    Site {
+        name: "pairs",
+        at: 0x24741f2,
+        len: 0xc3,
+        hash: "84fd079033582903aa0a4973f2f64cf7",
+        code: pairs_code,
+    },
+    Site {
+        name: "frame-sync",
+        at: 0x5ab1460,
+        len: 0x28,
+        hash: "842babc9ce2d0c0aa9f7ea8def691061",
+        code: frame_sync_code,
+    },
+    Site {
+        name: "loading-sleep",
+        at: 0x21b709b,
+        len: 10,
+        hash: "029ec25c21ee90ef6b357c93a874bda9",
+        code: loading_sleep_code,
+    },
 ];
 
 /// What became of a site.
@@ -177,7 +195,13 @@ mod tests {
     fn the_codes_fit_their_sites_and_jump_where_they_should() {
         for site in &SITES {
             let code = (site.code)(0x1_4000_0000 + site.at);
-            assert!(code.len() <= site.len, "{}: {} bytes in {}", site.name, code.len(), site.len);
+            assert!(
+                code.len() <= site.len,
+                "{}: {} bytes in {}",
+                site.name,
+                code.len(),
+                site.len
+            );
         }
         // The pairs code ends in a jump to +0x24742b5.
         let at = 0x1_4000_0000 + 0x24741f2;

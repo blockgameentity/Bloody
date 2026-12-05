@@ -166,9 +166,7 @@ impl Applied {
     pub fn undo(&self, target: &mut impl Target) -> usize {
         let mut undone = 0;
         for (address, was) in self.original.iter().rev() {
-            if target.writable(*address, was.len())
-                && target.write(*address, was).is_ok()
-            {
+            if target.writable(*address, was.len()) && target.write(*address, was).is_ok() {
                 undone += 1;
             } else {
                 tracing::warn!(address = *address, "a patch could not be undone");
@@ -273,7 +271,9 @@ mod tests {
         let at = stale.locate(&target.bytes).expect("located");
         let error = stale.apply(&mut target, at + 2).expect_err("refused");
         match error {
-            Refused::Mismatch { found, expected, .. } => {
+            Refused::Mismatch {
+                found, expected, ..
+            } => {
                 assert_eq!(found, vec![0xCC, 0xDD], "the bytes it found are reported");
                 assert_eq!(expected, vec![0x34, 0x56]);
             }
@@ -308,7 +308,10 @@ mod tests {
         let at = patch.locate(&memory.bytes).expect("located");
         assert_eq!(
             patch.apply(&mut memory, at + 2),
-            Err(Refused::NotWritable { address: 0x12, len: 2 })
+            Err(Refused::NotWritable {
+                address: 0x12,
+                len: 2
+            })
         );
         assert_eq!(memory.bytes[0x12], 0xCC, "nothing changed");
     }

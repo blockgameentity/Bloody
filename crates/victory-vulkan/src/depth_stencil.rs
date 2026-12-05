@@ -39,7 +39,11 @@ impl DepthStencil {
         let front = self.face(d >> 8 & 7, self.ops);
         // Back faces use their own function and ops only when
         // `BACKFACE_ENABLE` (bit 7) says so.
-        let back = if bit(7) { self.face(d >> 20 & 7, self.ops >> 12) } else { front };
+        let back = if bit(7) {
+            self.face(d >> 20 & 7, self.ops >> 12)
+        } else {
+            front
+        };
         vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(bit(1))
             .depth_write_enable(bit(1) && bit(2))

@@ -7,7 +7,10 @@ use crate::sanitize::{
 
 /// Sorted by base, no two ranges overlapping, and none touching either.
 fn assert_maximal(table: &ImportTable) {
-    assert!(table.len() <= MAX_ENTRIES, "more entries than the scan reads");
+    assert!(
+        table.len() <= MAX_ENTRIES,
+        "more entries than the scan reads"
+    );
     for pair in table.ranges().windows(2) {
         assert!(
             pair[0].end() < pair[1].base(),
@@ -111,7 +114,10 @@ fn a_range_that_ends_exactly_at_the_address_does_not_hold_it() {
 #[test]
 fn an_address_past_every_range_is_refused() {
     let t = table(&[(0x1000, 0x100), (0x2000, 0x100)]);
-    assert!(!t.contains(0x2100, 1), "one past the last byte of the last range");
+    assert!(
+        !t.contains(0x2100, 1),
+        "one past the last byte of the last range"
+    );
     assert!(!t.contains(0x3000, 4));
     assert!(!t.contains(u64::MAX, 1));
     assert!(!t.contains(u64::MAX - 1, 2), "an access whose end wraps");
@@ -143,7 +149,9 @@ fn the_table_keeps_the_widest_ranges_when_there_are_too_many() {
     // MAX_ENTRIES + 2 disjoint ranges: the two widest are kept, the narrowest
     // two dropped. With the table at 64, a full world load's chunk imports fit
     // without dropping anything, so this is the overflow path only.
-    let mut ranges: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 10)).collect();
+    let mut ranges: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64)
+        .map(|i| (0x1000 * (i + 1), 10))
+        .collect();
     ranges.push((0x9000_0000, 0x100));
     ranges.push((0xa000_0000, 0x100));
     let t = table(&ranges);
@@ -152,17 +160,16 @@ fn the_table_keeps_the_widest_ranges_when_there_are_too_many() {
     assert!(t.contains(0x9000_0000, 0x100), "a wide range was kept");
     assert!(t.contains(0xa000_0000, 0x100), "a wide range was kept");
     // Exactly MAX_ENTRIES merged ranges is not a truncation.
-    let exact: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64).map(|i| (0x1000 * (i + 1), 4)).collect();
+    let exact: Vec<(u64, u64)> = (0..MAX_ENTRIES as u64)
+        .map(|i| (0x1000 * (i + 1), 4))
+        .collect();
     let t = table(&exact);
     assert_eq!((t.len(), t.dropped()), (MAX_ENTRIES, 0));
 }
 
 #[test]
 fn the_encoder_writes_the_entries_then_the_count_and_a_zero_counter() {
-    let t = table(&[
-        (0x7f00_1234_5678_9abc, 0x2000_0030),
-        (0x1000, 0x100),
-    ]);
+    let t = table(&[(0x7f00_1234_5678_9abc, 0x2000_0030), (0x1000, 0x100)]);
     let words = t.words();
     assert_eq!(words.len(), TABLE_WORDS);
     // Address order: the low range is entry 0, low dword first.
@@ -178,7 +185,11 @@ fn the_encoder_writes_the_entries_then_the_count_and_a_zero_counter() {
     // thing that keeps them out of the answer.
     assert!(words[8..COUNT_AT / 4].iter().all(|w| *w == 0));
     assert_eq!(words[COUNT_AT / 4], 2, "the entry count");
-    assert_eq!(words[COUNTER_AT / 4], 0, "the counter the shader increments");
+    assert_eq!(
+        words[COUNTER_AT / 4],
+        0,
+        "the counter the shader increments"
+    );
     assert_eq!(ENTRY_BYTES, 4 * 4);
 }
 
@@ -201,8 +212,16 @@ fn the_layout_matches_the_emitters() {
     assert_eq!(MAX_ENTRIES, 64, "the emitter's MAX_RANGES");
     assert_eq!(COUNT_AT, 64 * 16, "64 16-byte entries");
     assert_eq!(COUNTER_AT, COUNT_AT + 4, "the count, then the counter");
-    assert_eq!(sanitize::TABLE_BYTES, COUNTER_AT + 4, "the buffer the push points at");
-    assert_eq!(TABLE_WORDS, sanitize::TABLE_BYTES / 4, "its words, as a push would carry");
+    assert_eq!(
+        sanitize::TABLE_BYTES,
+        COUNTER_AT + 4,
+        "the buffer the push points at"
+    );
+    assert_eq!(
+        TABLE_WORDS,
+        sanitize::TABLE_BYTES / 4,
+        "its words, as a push would carry"
+    );
 }
 
 /// An import is in the table the shader would read, and a retired one is not:
@@ -221,7 +240,10 @@ fn an_import_is_rebuilt_into_the_table_and_retired_from_it() {
     sanitize::imported(base, bytes);
     assert!(sanitize::table().contains(base, bytes));
     sanitize::retired_at(base);
-    assert!(!sanitize::table().contains(base, 8), "the retired range is gone");
+    assert!(
+        !sanitize::table().contains(base, 8),
+        "the retired range is gone"
+    );
     // A retire of something never recorded changes nothing and does not
     // panic.
     sanitize::retired_at(base);
@@ -240,7 +262,9 @@ fn a_publish_banks_what_the_guard_had_already_refused() {
         banked.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
     };
     let total = |now: u32| {
-        banked.load(std::sync::atomic::Ordering::Relaxed).saturating_add(u64::from(now)) as u32
+        banked
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(u64::from(now)) as u32
     };
     publish(7);
     assert_eq!(total(0), 7, "a publish after seven refusals keeps them");

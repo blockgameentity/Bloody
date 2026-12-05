@@ -17,16 +17,16 @@ mod descriptions;
 mod frames;
 mod inspect;
 mod run;
-mod windowed;
 mod shader;
 mod shader_find;
 mod shader_names;
 mod translate;
+mod windowed;
 // The Vulkan half of precompile: every host but Windows, which builds D3D12.
-#[cfg(not(windows))]
-mod warm_vulkan;
 #[cfg(windows)]
 mod warm;
+#[cfg(not(windows))]
+mod warm_vulkan;
 
 use std::path::PathBuf;
 
@@ -86,7 +86,12 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     let offset = |rva: u32| -> Option<usize> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            let (size, va, raw_size, raw) = (
+                u32_at(s + 8)?,
+                u32_at(s + 12)?,
+                u32_at(s + 16)?,
+                u32_at(s + 20)?,
+            );
             (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
         })
     };
@@ -117,7 +122,9 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
 /// unreadable (Windows older than 10 2004 reads no `D3D12SDKVersion`), 4.
 #[cfg(windows)]
 fn os_runtime() -> u32 {
-    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let system = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| r"C:\Windows".into());
     std::fs::read(system.join("System32").join("D3D12Core.dll"))
         .ok()
         .and_then(|dll| exported_sdk_version(&dll))
@@ -129,7 +136,10 @@ fn os_runtime() -> u32 {
 /// `VICTORY_WINDOWS_BUILD` stands in for it (to try Windows 10's path).
 #[cfg(windows)]
 pub(crate) fn windows_build() -> Option<u32> {
-    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
+    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+    {
         return Some(build);
     }
     #[repr(C)]
@@ -145,7 +155,14 @@ pub(crate) fn windows_build() -> Option<u32> {
     unsafe extern "system" {
         fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
     }
-    let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
+    let mut info = OsVersionInfo {
+        size: size_of::<OsVersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
     // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
     (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
 }
@@ -158,7 +175,10 @@ pub(crate) fn on_wine() -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
-        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *const core::ffi::c_void;
     }
     let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
     // SAFETY: both names end in NUL; ntdll is loaded in every process.
@@ -175,7 +195,9 @@ pub(crate) fn on_wine() -> bool {
 #[cfg(windows)]
 pub(crate) fn match_d3d12_core() {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(core) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
+    let Some(core) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
     else {
         return;
     };
@@ -186,13 +208,19 @@ pub(crate) fn match_d3d12_core() {
     match agility_version(&bytes) {
         Some(v) => {
             if v != 614 {
-                println!("{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.", core.display());
+                println!(
+                    "{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.",
+                    core.display()
+                );
             }
             D3D12SDKVersion.store(v, Relaxed);
         }
         None => {
             D3D12SDKVersion.store(os_runtime(), Relaxed);
-            println!("{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.", core.display());
+            println!(
+                "{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.",
+                core.display()
+            );
         }
     }
 }
@@ -417,7 +445,6 @@ fn pin_layout() {
 
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
-
     pin_layout();
 
     // PLAN §16 P10: glibc gives each thread its own arena and the soak measured
@@ -485,11 +512,17 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
                 victory_shader::emit::set_view_heap_limit(n);
             }
             // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
@@ -510,10 +543,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::Config => show_config(),
-        Command::Frames {
-            for_seconds,
-            clear,
-        } => {
+        Command::Frames { for_seconds, clear } => {
             let parts: Vec<f32> = clear
                 .split(',')
                 .map(|part| part.trim().parse::<f32>())
@@ -555,11 +585,23 @@ fn precompile(options: args::Precompile) -> Result<()> {
     // started as `precompile --these <numbers>`.
     #[cfg(windows)]
     if options.these.is_some() {
-        return warm::run(options.jobs, options.limit, options.again, options.used, options.these);
+        return warm::run(
+            options.jobs,
+            options.limit,
+            options.again,
+            options.used,
+            options.these,
+        );
     }
     let jobs = options
         .jobs
-        .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
+        .or_else(|| {
+            std::env::var("VICTORY_PRELOAD_JOBS")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        })
         .filter(|&n| n > 0);
     if let Some(n) = jobs {
         println!("Precompiling on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
@@ -662,9 +704,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_own_runtime_tells_its_version() {
-        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
+        let system = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap();
         if let Ok(dll) = std::fs::read(system.join("System32").join("D3D12Core.dll")) {
-            let v = super::exported_sdk_version(&dll).expect("System32's D3D12Core.dll exports D3D12SDKVersion");
+            let v = super::exported_sdk_version(&dll)
+                .expect("System32's D3D12Core.dll exports D3D12SDKVersion");
             // Older Windows runtimes may export versions below 4.
             assert_eq!(super::os_runtime(), v.min(614));
         }

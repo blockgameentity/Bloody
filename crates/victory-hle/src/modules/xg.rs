@@ -164,7 +164,9 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     // Offsets are from the texture's start, which the title places on a
     // block boundary.
     for plane in &mut texture.planes {
-        plane.layout.configure_xor(crate::console::current().pipes());
+        plane
+            .layout
+            .configure_xor(crate::console::current().pipes());
     }
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -592,19 +594,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    add_ref as *const (),        // 0x00
+    release as *const (),        // 0x08
+    layout as *const (),         // 0x10
+    unused as *const (),         // 0x18 size
+    unused as *const (),         // 0x20 alignment
+    unused as *const (),         // 0x28 mip offset
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    unused as *const (),         // 0x38 element coordinate
+    copy_into as *const (),      // 0x40
+    copy_from as *const (),      // 0x48
+    tiling as *const (),         // 0x50
+    unused as *const (),         // 0x58 view descriptor
+    unused as *const (),         // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -717,8 +719,7 @@ mod tests {
         assert!(p.mips[..9].iter().all(|m| m.swizzle == 10));
 
         type Into = extern "win64" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
-        type From =
-            extern "win64" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type From = extern "win64" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
         let (into, from): (Into, From) = (slot(c, 8), slot(c, 9));
         let mut tiled = vec![0u8; l.size as usize];
         for mip in 0..9u32 {

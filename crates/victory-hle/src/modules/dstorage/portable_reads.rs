@@ -66,7 +66,14 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
         let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
         if failed <= 16 || failed.is_power_of_two() {
             let (hr, options) = (format!("{:#010x}", hr as u32), format!("{options:#x}"));
-            tracing::warn!(failed, hr, options, source, destination, "dstorage(portable): a read failed");
+            tracing::warn!(
+                failed,
+                hr,
+                options,
+                source,
+                destination,
+                "dstorage(portable): a read failed"
+            );
         }
     }
     if total.is_power_of_two() || total.is_multiple_of(4096) {

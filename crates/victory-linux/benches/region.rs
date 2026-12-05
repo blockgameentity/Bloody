@@ -20,7 +20,9 @@ fn table() -> Table {
 fn deep(count: usize) -> Table {
     let table = Table::new();
     for _ in 0..count {
-        let base = table.reserve(4 * GRANULARITY, false).expect("a reservation");
+        let base = table
+            .reserve(4 * GRANULARITY, false)
+            .expect("a reservation");
         table
             .commit(base, 4 * GRANULARITY, PAGE_READWRITE)
             .expect("committed");
@@ -61,7 +63,9 @@ fn query_the_last_reservation(bencher: divan::Bencher) {
     // reserve state, which is what a title's heap reservation looks like.
     // A query into that free region has to find the end of a run of pages
     // that were never committed -- the case a per-page scan pays in full.
-    let base = table.reserve(1024 * GRANULARITY, false).expect("1024 pages");
+    let base = table
+        .reserve(1024 * GRANULARITY, false)
+        .expect("1024 pages");
     let address = base + 512 * PAGE;
     bencher.bench_local(|| divan::black_box(table.query(address)));
 }

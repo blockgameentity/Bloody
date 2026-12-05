@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{size_class, Arena, Config, Request};
+use super::{Arena, Config, Request, size_class};
 
 /// One block as the report sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +165,8 @@ impl Pool {
             let size = request.size.max(1);
             let reservation = self.next_id;
             self.next_id += 1;
-            self.dedicated.insert(reservation, (request.memory_type, size));
+            self.dedicated
+                .insert(reservation, (request.memory_type, size));
             return Placement::Dedicated {
                 reservation,
                 memory_type: request.memory_type,

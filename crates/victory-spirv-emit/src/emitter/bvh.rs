@@ -20,8 +20,8 @@ use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 
-use super::body::unsupported;
 use super::Emitter;
+use super::body::unsupported;
 use crate::Error;
 
 /// Whether `VICTORY_BVH_MISS=1` asks for the node test as a miss.
@@ -32,7 +32,10 @@ pub(crate) fn miss_on() -> bool {
 
 /// Whether `name` is one of the two node-test instructions.
 pub(crate) fn is_node_test(name: &str) -> bool {
-    matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
+    matches!(
+        name,
+        "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+    )
 }
 
 /// The four result dwords of a node test that enters nothing, for the node

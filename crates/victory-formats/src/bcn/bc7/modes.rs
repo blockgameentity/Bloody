@@ -156,7 +156,11 @@ pub(super) const LAYOUT: [Layout; 8] = [
 pub(super) fn decode(layout: &Layout, bits: &mut Bits, out: &mut Texels) {
     let subsets = usize::from(layout.subsets);
     let partition = bits.get(layout.partition_bits) as usize;
-    let rotation = if layout.rotation { bits.get(2) as usize } else { 0 };
+    let rotation = if layout.rotation {
+        bits.get(2) as usize
+    } else {
+        0
+    };
     let selection = if layout.index_selection {
         bits.get(1) as usize
     } else {

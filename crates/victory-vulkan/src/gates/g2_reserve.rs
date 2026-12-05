@@ -14,14 +14,23 @@ const SIZE: u64 = 16 << 20;
 
 #[test]
 fn g2_unmap_reserve_keeps_the_range() {
-    let Some(g) = Gate::open("G2", &[vk::EXT_MAP_MEMORY_PLACED_NAME]) else { return };
+    let Some(g) = Gate::open("G2", &[vk::EXT_MAP_MEMORY_PLACED_NAME]) else {
+        return;
+    };
     let mut features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = std::ptr::from_mut(&mut features).cast();
     // SAFETY: locals outlive the call.
-    unsafe { g.instance.get_physical_device_features2(g.physical, &mut query) };
+    unsafe {
+        g.instance
+            .get_physical_device_features2(g.physical, &mut query)
+    };
     if features.memory_map_placed != vk::TRUE || features.memory_unmap_reserve != vk::TRUE {
-        say("G2", "SKIP", "memoryMapPlaced or memoryUnmapReserve is false");
+        say(
+            "G2",
+            "SKIP",
+            "memoryMapPlaced or memoryUnmapReserve is false",
+        );
         return;
     }
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -40,11 +49,17 @@ fn g2_unmap_reserve_keeps_the_range() {
         // SAFETY: inside the mapping.
         unsafe { a.cast::<u64>().add(i).write(pattern(i as u64, 1)) };
     }
-    notes.push(format!("mapped: [{}]", host::maps_line(at).unwrap_or_default().trim()));
+    notes.push(format!(
+        "mapped: [{}]",
+        host::maps_line(at).unwrap_or_default().trim()
+    ));
     g.unmap(mem_a, true).expect("unmap with RESERVE");
     let after = host::maps_line(at).unwrap_or_else(|| "(no mapping)".to_owned());
     let claim = host::try_claim(at, 4096);
-    notes.push(format!("after unmap+RESERVE: [{}], claim {claim:?}", after.trim()));
+    notes.push(format!(
+        "after unmap+RESERVE: [{}], claim {claim:?}",
+        after.trim()
+    ));
     let held = matches!(claim, Err(e) if e == libc::EEXIST);
 
     // B at the same VA; its own pattern, not A's.
@@ -62,7 +77,9 @@ fn g2_unmap_reserve_keeps_the_range() {
         let dst = unsafe { b.add(SIZE as usize / 2) }.cast::<u64>();
         data_ok = check_transformed(dst, SIZE as usize / 16, 2).is_ok();
     }
-    notes.push(format!("B placed at the reserved VA again: {placed_again}, GPU transform correct: {data_ok}"));
+    notes.push(format!(
+        "B placed at the reserved VA again: {placed_again}, GPU transform correct: {data_ok}"
+    ));
 
     // The window: while the main thread cycles A and B over the VA with
     // RESERVE, a second thread tries to claim the VA with MAP_FIXED_NOREPLACE.
@@ -104,7 +121,9 @@ fn g2_unmap_reserve_keeps_the_range() {
     let _ = g.map_placed(mem_a, reserved);
     g.unmap(mem_a, false).expect("plain unmap");
     let plain = host::try_claim(at, 4096);
-    notes.push(format!("after a plain unmap, claim {plain:?} (Ok = the range was released)"));
+    notes.push(format!(
+        "after a plain unmap, claim {plain:?} (Ok = the range was released)"
+    ));
 
     let ok = held && placed_again && data_ok && cycle_errors == 0;
     say(

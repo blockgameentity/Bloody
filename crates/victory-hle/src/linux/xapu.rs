@@ -377,7 +377,10 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
 }
 
 /// `XApuDequeueResult`: the oldest result, in the order the commands came.
-pub unsafe extern "win64" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> i32 {
+pub unsafe extern "win64" fn XApuDequeueResult(
+    handle: *mut Connection,
+    out: *mut ApuResult,
+) -> i32 {
     if handle.is_null() || out.is_null() {
         return E_INVALIDARG;
     }

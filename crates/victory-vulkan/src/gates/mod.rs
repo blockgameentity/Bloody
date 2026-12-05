@@ -86,7 +86,11 @@ impl Gate {
     pub fn open(name: &'static str, extensions: &[&'static CStr]) -> Option<Gate> {
         let wanted = std::env::var("VICTORY_GATES").unwrap_or_default();
         if wanted != "all" && !wanted.split(',').any(|w| w.trim() == name) {
-            say(name, "SKIP", "opt-in: VICTORY_GATES=<name>[,...] (check `victory-soak gpu-check` first)");
+            say(
+                name,
+                "SKIP",
+                "opt-in: VICTORY_GATES=<name>[,...] (check `victory-soak gpu-check` first)",
+            );
             return None;
         }
         let entry = crate::loader::entry().ok()?;
@@ -117,7 +121,11 @@ impl Gate {
                 .any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == want))
         };
         if let Some(missing) = extensions.iter().find(|e| !has(e)) {
-            say(name, "SKIP", &format!("the adapter lacks {}", missing.to_string_lossy()));
+            say(
+                name,
+                "SKIP",
+                &format!("the adapter lacks {}", missing.to_string_lossy()),
+            );
             // SAFETY: nothing was made from the instance.
             unsafe { instance.destroy_instance(None) };
             return None;
@@ -141,7 +149,15 @@ impl Gate {
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: a handle the instance listed.
         let mem = unsafe { instance.get_physical_device_memory_properties(physical) };
-        Some(Gate { instance, physical, device, queue, family, mem, name })
+        Some(Gate {
+            instance,
+            physical,
+            device,
+            queue,
+            family,
+            mem,
+            name,
+        })
     }
 
     /// The device: the named extensions, and the features each one and the
@@ -241,7 +257,11 @@ impl Gate {
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem.memory_type_count)
             .filter(|i| bits & (1 << i) != 0)
-            .filter(|i| self.mem.memory_types[*i as usize].property_flags.contains(want))
+            .filter(|i| {
+                self.mem.memory_types[*i as usize]
+                    .property_flags
+                    .contains(want)
+            })
             .max_by_key(|i| {
                 let heap = self.mem.memory_types[*i as usize].heap_index as usize;
                 self.mem.memory_heaps[heap].size
@@ -272,9 +292,11 @@ impl Gate {
         let buffer = unsafe { self.device.create_buffer(&info, None) }.expect("create_buffer");
         // SAFETY: as above.
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let ty = self.memory_type(req.memory_type_bits, want).expect("a memory type");
-        let mut flags = vk::MemoryAllocateFlagsInfo::default()
-            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ty = self
+            .memory_type(req.memory_type_bits, want)
+            .expect("a memory type");
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty);
@@ -296,7 +318,10 @@ impl Gate {
     }
 
     /// Records `f` into a one-time command buffer, submits it and waits.
-    pub fn submit_wait(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<std::time::Duration, vk::Result> {
+    pub fn submit_wait(
+        &self,
+        f: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<std::time::Duration, vk::Result> {
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
         // SAFETY: objects made and destroyed in this call, on a live device.
         unsafe {
@@ -310,7 +335,9 @@ impl Gate {
             self.device.begin_command_buffer(cb, &begin)?;
             f(cb);
             self.device.end_command_buffer(cb)?;
-            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?;
             let cbs = [cb];
             let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
             let start = Instant::now();
@@ -344,15 +371,23 @@ impl Gate {
         // SAFETY: valid create infos on a live device; the module is only
         // needed during pipeline creation.
         unsafe {
-            let layout = self.device.create_pipeline_layout(&layout_info, None).expect("layout");
+            let layout = self
+                .device
+                .create_pipeline_layout(&layout_info, None)
+                .expect("layout");
             let module_info = vk::ShaderModuleCreateInfo::default().code(spv);
-            let module = self.device.create_shader_module(&module_info, None).expect("module");
+            let module = self
+                .device
+                .create_shader_module(&module_info, None)
+                .expect("module");
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
             let mut flags_node = vk::PipelineCreateFlags2CreateInfoKHR::default();
-            let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let mut info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
             if let Some(flags) = flags2 {
                 flags_node = flags_node.flags(flags);
                 info.p_next = std::ptr::from_ref(&flags_node).cast();
@@ -387,10 +422,21 @@ pub(crate) fn glsl(source: &str, stage: &str) -> Option<Vec<u32>> {
     let out = std::env::temp_dir().join(format!(
         "victory-gate-{}-{:x}.spv",
         std::process::id(),
-        source.len() ^ source.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+        source.len()
+            ^ source
+                .bytes()
+                .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
     ));
     let mut child = Command::new("glslangValidator")
-        .args(["-V", "--target-env", "vulkan1.4", "--stdin", "-S", stage, "-o"])
+        .args([
+            "-V",
+            "--target-env",
+            "vulkan1.4",
+            "--stdin",
+            "-S",
+            stage,
+            "-o",
+        ])
         .arg(&out)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -407,7 +453,12 @@ pub(crate) fn glsl(source: &str, stage: &str) -> Option<Vec<u32>> {
     );
     let bytes = std::fs::read(&out).ok()?;
     let _ = std::fs::remove_file(&out);
-    Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
 }
 
 /// A fill that is cheap to check: word `i` of region `salt` is `i * K + salt`.

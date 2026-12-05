@@ -123,19 +123,19 @@ impl<'a> Upload<'a> {
             src_access: vk::AccessFlags2::empty(),
             dst_access: vk::AccessFlags2::TRANSFER_WRITE,
         }]);
-        let copy = [self.copy.buffer_offset(self.copy.buffer_offset + staging_offset)];
+        let copy = [self
+            .copy
+            .buffer_offset(self.copy.buffer_offset + staging_offset)];
         // SAFETY: recording is open, the image is in a transfer destination
         // layout (the barrier above), and the copy borrows for the call.
         unsafe {
-            commands
-                .device()
-                .cmd_copy_buffer_to_image(
-                    commands.raw(),
-                    staging,
-                    self.image.handle(),
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copy,
-                )
+            commands.device().cmd_copy_buffer_to_image(
+                commands.raw(),
+                staging,
+                self.image.handle(),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            )
         };
         if after != vk::ImageLayout::UNDEFINED {
             commands.barrier(&[crate::command::Barrier::Image {
@@ -173,7 +173,9 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
     if crate::host_copy::usable(device, image) {
         return crate::host_copy::host_upload(device, image, &bytes[..needed as usize]);
     }
-    device.uploads()?.upload(device, image, &bytes[..needed as usize])
+    device
+        .uploads()?
+        .upload(device, image, &bytes[..needed as usize])
 }
 
 /// Re-copies the texel rectangle `(x, y, width, height)` of mip 0 from
@@ -215,11 +217,19 @@ pub fn level_bytes(format: vk::Format, width: u32, height: u32, mip: u32) -> Opt
 /// already filled (so it is in `SHADER_READ_ONLY_OPTIMAL`, every mip of it):
 /// what a title's GPU wrote into the texture's memory after the image was
 /// made reaches the image's own level.
-pub fn refresh_level(device: &Device, image: &Image, mip: u32, layer: u32, rows: &[u8]) -> Result<(), String> {
+pub fn refresh_level(
+    device: &Device,
+    image: &Image,
+    mip: u32,
+    layer: u32,
+    rows: &[u8],
+) -> Result<(), String> {
     if crate::host_copy::usable(device, image) {
         return crate::host_copy::host_refresh_level(device, image, mip, layer, rows);
     }
-    device.uploads()?.refresh_level(device, image, mip, layer, rows)
+    device
+        .uploads()?
+        .refresh_level(device, image, mip, layer, rows)
 }
 
 #[cfg(test)]
@@ -234,7 +244,11 @@ mod tests {
         let bc7 = vk::Format::BC7_UNORM_BLOCK;
         assert_eq!(level_bytes(bc7, 2048, 2048, 0), Some(512 * 512 * 16));
         assert_eq!(level_bytes(bc7, 2048, 2048, 3), Some(64 * 64 * 16));
-        assert_eq!(level_bytes(bc7, 2048, 2048, 10), Some(16), "2x2 texels is one block");
+        assert_eq!(
+            level_bytes(bc7, 2048, 2048, 10),
+            Some(16),
+            "2x2 texels is one block"
+        );
         assert_eq!(level_bytes(bc7, 2048, 2048, 11), Some(16));
     }
 
@@ -252,7 +266,10 @@ mod tests {
         );
         // An image whose edge is not a multiple of four still needs a whole
         // block there: 5x5 BC1 is 2x2 blocks, not 1x1.
-        assert_eq!(byte_size(vk::Format::BC1_RGBA_UNORM_BLOCK, 5, 5), Some(4 * 8));
+        assert_eq!(
+            byte_size(vk::Format::BC1_RGBA_UNORM_BLOCK, 5, 5),
+            Some(4 * 8)
+        );
     }
 
     #[test]

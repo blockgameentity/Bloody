@@ -45,13 +45,23 @@ mod tests {
     fn a_mapping_is_queryable_where_it_is() {
         // SAFETY: a fresh reservation.
         let base = unsafe {
-            XMemVirtualAlloc(std::ptr::null_mut(), 8192, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE)
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                8192,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
         };
         assert!(!base.is_null());
         let mut information: MemoryBasicInformation = unsafe { std::mem::zeroed() };
         // SAFETY: room for the structure.
         let written = unsafe {
-            XMemVirtualQuery(base, &mut information, std::mem::size_of::<MemoryBasicInformation>())
+            XMemVirtualQuery(
+                base,
+                &mut information,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
         };
         assert_eq!(written, std::mem::size_of::<MemoryBasicInformation>());
         assert_eq!(information.base_address, base);
@@ -61,7 +71,11 @@ mod tests {
         let inside = unsafe { (base as *mut u8).add(4096) };
         // SAFETY: room for the structure.
         unsafe {
-            XMemVirtualQuery(inside.cast(), &mut information, std::mem::size_of::<MemoryBasicInformation>())
+            XMemVirtualQuery(
+                inside.cast(),
+                &mut information,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
         };
         assert_eq!(information.base_address, base);
         assert_eq!(information.region_size, 4096, "the rest of the region");
@@ -69,7 +83,11 @@ mod tests {
         assert_eq!(unsafe { XMemVirtualFree(base, 0, MEM_RELEASE) }, 1);
         // SAFETY: room for the structure.
         unsafe {
-            XMemVirtualQuery(base, &mut information, std::mem::size_of::<MemoryBasicInformation>())
+            XMemVirtualQuery(
+                base,
+                &mut information,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
         };
         assert!(information.base_address.is_null(), "released");
     }
@@ -82,7 +100,13 @@ mod tests {
         for size in [4096usize, 8192, 3 << 16, (1 << 20) + 4096] {
             // SAFETY: a fresh reservation, released below.
             let base = unsafe {
-                XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE)
+                XMemVirtualAlloc(
+                    std::ptr::null_mut(),
+                    size,
+                    MEM_RESERVE | MEM_COMMIT,
+                    0,
+                    PAGE_READWRITE,
+                )
             };
             assert!(!base.is_null());
             assert_eq!(base as usize % (64 << 10), 0, "size {size}");
@@ -98,7 +122,10 @@ mod tests {
     fn physical_pages_allocate_and_free() {
         let mut count: usize = 4;
         let mut pages = [0usize; 4];
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
         assert_eq!(count, 4);
         for &p in &pages {
             assert!(p != 0 && p % 16 == 0, "unexpected page number {p:#x}");
@@ -116,11 +143,17 @@ mod tests {
         const PAGE: usize = 64 * 1024;
         let mut count: usize = 2;
         let mut pages = [0usize; 2];
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
         let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         let offset = PAGE - 400;
         assert!(super::write_physical(&pages, offset, &data));
-        assert!(!super::write_physical(&[0x7fff_fff0], 0, &data), "a page never handed out");
+        assert!(
+            !super::write_physical(&[0x7fff_fff0], 0, &data),
+            "a page never handed out"
+        );
         // SAFETY: a fresh anonymous reservation, replaced by the mapping.
         let base = unsafe {
             libc::mmap(
@@ -158,7 +191,6 @@ mod tests {
         unsafe { XMemFree(std::ptr::null_mut(), 0) };
     }
 
-
     /// Every accepted alignment round-trips through the real allocator: the
     /// payload satisfies the alignment the title asked for, a fresh block is
     /// zeroed, and `XMemFree` recovers the block and the layout. This is the
@@ -190,5 +222,4 @@ mod tests {
             unsafe { XMemFree(block, attributes) };
         }
     }
-
 }

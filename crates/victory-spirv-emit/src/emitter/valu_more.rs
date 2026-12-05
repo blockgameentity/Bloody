@@ -43,7 +43,11 @@ impl<'a> Emitter<'a> {
             // `v_ffbh_i32` looks for the first bit that differs from the sign
             // instead, and answers -1 for both 0 and -1.
             "v_ffbh_u32" | "v_ffbh_i32" => {
-                let which = if name == "v_ffbh_u32" { Glsl::FindUMsb } else { Glsl::FindSMsb };
+                let which = if name == "v_ffbh_u32" {
+                    Glsl::FindUMsb
+                } else {
+                    Glsl::FindSMsb
+                };
                 let a = self.src_bits(b, inst, v, 0);
                 let msb = self.glsl(b, i32_, which, &[a]);
                 let minus_one = b.constant_i32(-1);
@@ -135,7 +139,8 @@ impl<'a> Emitter<'a> {
         let z_neg = b.ford_less_than(bool_, z, zero);
         let out = match name {
             "v_cubeid_f32" => {
-                let [c0, c1, c2, c3, c4, c5] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|n| b.constant_f32(n));
+                let [c0, c1, c2, c3, c4, c5] =
+                    [0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|n| b.constant_f32(n));
                 let face_x = b.select(f32_, x_neg, c1, c0);
                 let face_y = b.select(f32_, y_neg, c3, c2);
                 let face_z = b.select(f32_, z_neg, c5, c4);
@@ -190,7 +195,13 @@ impl<'a> Emitter<'a> {
     /// `v_sub_co_ci_u32` (`S0 - S1 - carry`) and `v_subrev_co_ci_u32`
     /// (`S1 - S0 - carry`): the carry in is the third source's low bit, and
     /// the borrow out goes to the carry register.
-    fn sub_co_ci(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, name: &str) -> Result<Id, Error> {
+    fn sub_co_ci(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        name: &str,
+    ) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let bool_ = self.types.bool_;
         let first = self.src_bits(b, inst, v, 0);

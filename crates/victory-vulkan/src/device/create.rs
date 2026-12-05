@@ -9,12 +9,12 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+use super::Chosen;
+use super::adapter;
 use super::caps::{self, CapsMask};
 use super::dynamic_state;
 use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
-use super::adapter;
-use super::Chosen;
 use super::queue;
 use super::ray_tracing;
 
@@ -158,7 +158,11 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     {
         wanted.push(surface);
     }
-    for name in extras::instance_extensions().into_iter().filter(|n| !wanted.contains(n)).collect::<Vec<_>>() {
+    for name in extras::instance_extensions()
+        .into_iter()
+        .filter(|n| !wanted.contains(n))
+        .collect::<Vec<_>>()
+    {
         wanted.push(name); // the swapchain maintenance pair (`device/extras.rs`)
     }
     // Vulkan wants the extension names as a slice of raw pointers.
@@ -220,7 +224,8 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         device: logical,
         physical: chosen.physical,
         queue_family: chosen.family,
-        queue, queue_access: parking_lot::Mutex::new(()),
+        queue,
+        queue_access: parking_lot::Mutex::new(()),
         uploads: std::sync::OnceLock::new(),
     }))
 }
@@ -283,7 +288,12 @@ fn open(
     // the adapter reports its extension and its feature bit.
     let dynamic_offered = dynamic_state::query(instance, chosen.physical, &available);
     enabled.extend(dynamic_offered.extensions());
-    let extras_offered = extras::plan(instance, chosen.physical, &available, enabled.contains(&ROBUSTNESS_2_NAME));
+    let extras_offered = extras::plan(
+        instance,
+        chosen.physical,
+        &available,
+        enabled.contains(&ROBUSTNESS_2_NAME),
+    );
     enabled.extend(extras_offered.extensions());
     let offered = available_features(instance, chosen.physical);
     // Ray tracing (`device/ray_tracing.rs`): each group only when the
@@ -476,7 +486,8 @@ fn open(
         ray_tracing: offered.ray_tracing,
         ..Extensions::default()
     }
-    .with_dynamic(&dynamic_offered).with_extras(extras_offered);
+    .with_dynamic(&dynamic_offered)
+    .with_extras(extras_offered);
     // `VICTORY_CAPS_MASK` (§2.1 rule 3): the fast paths this run is told to do
     // without, hidden from the one value every phase asks, here and once. A
     // name this build does not know is loud rather than ignored -- a fallback
@@ -514,4 +525,3 @@ fn open(
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };
     Ok((device, queue, extensions))
 }
-

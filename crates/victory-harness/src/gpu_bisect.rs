@@ -13,7 +13,13 @@ use crate::cli::Options;
 use crate::report::{Report, json_list, json_quoted};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Group { All, Passes, Draws, Clears, Barriers }
+enum Group {
+    All,
+    Passes,
+    Draws,
+    Clears,
+    Barriers,
+}
 
 impl Group {
     fn name(self) -> &'static str {
@@ -40,7 +46,10 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
     let mut log = Vec::new();
     let baseline = trial(options, budget, "baseline", None)?;
     if !baseline.bad {
-        bail!("--bisect-gpu needs a failing baseline; this run was {}", baseline.verdict);
+        bail!(
+            "--bisect-gpu needs a failing baseline; this run was {}",
+            baseline.verdict
+        );
     }
     log.push(line(&baseline));
     if !baseline.submission.is_empty() {
@@ -84,12 +93,22 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
     std::fs::write(options.out.join("gpu-bisect.txt"), &text)?;
     std::fs::write(
         options.out.join("gpu-bisect.json"),
-        format!("{{\"baseline\":{},\"steps\":{}}}", json_quoted(&baseline.verdict), json_list(&log)),
+        format!(
+            "{{\"baseline\":{},\"steps\":{}}}",
+            json_quoted(&baseline.verdict),
+            json_list(&log)
+        ),
     )?;
     Ok(())
 }
 
-fn isolate(options: &Options, budget: &Budget, group: Group, count: usize, log: &mut Vec<String>) -> Result<(String, String)> {
+fn isolate(
+    options: &Options,
+    budget: &Budget,
+    group: Group,
+    count: usize,
+    log: &mut Vec<String>,
+) -> Result<(String, String)> {
     let mut lower = 0usize;
     let mut upper = count - 1;
     while lower < upper {
@@ -107,7 +126,9 @@ fn isolate(options: &Options, budget: &Budget, group: Group, count: usize, log: 
     let result = trial(options, budget, &spec, Some(&spec))?;
     log.push(line(&result));
     if result.bad {
-        log.push(format!("note          {spec} is required to reproduce, not sufficient alone"));
+        log.push(format!(
+            "note          {spec} is required to reproduce, not sufficient alone"
+        ));
     }
     Ok((group.name().to_owned(), lower.to_string()))
 }
@@ -122,7 +143,9 @@ fn trial(base: &Options, budget: &Budget, name: &str, filter: Option<&str>) -> R
     options.baseline = None;
     options.frame_dump = true;
     std::fs::create_dir_all(&options.out)?;
-    let env = filter.map(|value| vec![("VICTORY_GPU_FILTER", value)]).unwrap_or_default();
+    let env = filter
+        .map(|value| vec![("VICTORY_GPU_FILTER", value)])
+        .unwrap_or_default();
     let report = crate::soak_run::soak_with_env(&options, budget.max_rss << 20, 1, &env)?;
     crate::report::write_report(&options.out, &report, &[], &[])?;
     let bad = failed(&report, &options);
@@ -160,7 +183,10 @@ fn command_count(submission: &str, group: Group) -> usize {
         .split(',')
         .filter_map(|part| {
             let (name, count) = part.trim().split_once('=')?;
-            let is_draw = matches!(name, "draw" | "draw_indexed" | "multi_draw" | "multi_draw_indexed");
+            let is_draw = matches!(
+                name,
+                "draw" | "draw_indexed" | "multi_draw" | "multi_draw_indexed"
+            );
             (name == needle || (group == Group::Draws && is_draw))
                 .then(|| count.parse::<usize>().ok())
                 .flatten()
@@ -169,11 +195,19 @@ fn command_count(submission: &str, group: Group) -> usize {
 }
 
 fn line(trial: &Trial) -> String {
-    format!("step          {:<24} {:<12} frames={} {}", trial.spec, if trial.bad { "bad" } else { "good" }, trial.frames, trial.verdict)
+    format!(
+        "step          {:<24} {:<12} frames={} {}",
+        trial.spec,
+        if trial.bad { "bad" } else { "good" },
+        trial.frames,
+        trial.verdict
+    )
 }
 
 fn safe_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 #[cfg(test)]
@@ -202,10 +236,14 @@ mod tests {
         let mut report = Report::empty_for_tests();
         report.stopped = Some("ran past --for");
         report.status = Command::new("false").status().ok();
-        let options = crate::cli::parse([
-            std::ffi::OsString::from("--"),
-            std::ffi::OsString::from("false"),
-        ].into_iter()).unwrap();
+        let options = crate::cli::parse(
+            [
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("false"),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
         assert!(!failed(&report, &options));
         report.stalled = true;
         assert!(failed(&report, &options));
@@ -219,5 +257,4 @@ mod tests {
         assert_eq!(command_count("", Group::Draws), 0);
         assert_eq!(command_count("begin_target=1", Group::Draws), 0);
     }
-
 }

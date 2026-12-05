@@ -136,7 +136,9 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         let mut caller = 0usize;
         // SAFETY: at entry the guest's return address is at the top of the
         // stack; reading it is how a refusal names the call that asked.
-        unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) caller, options(nostack, preserves_flags)) };
+        unsafe {
+            std::arch::asm!("mov {}, [rsp]", out(reg) caller, options(nostack, preserves_flags))
+        };
         tracing::warn!(
             size,
             allocation,
@@ -217,7 +219,13 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                     granted = try_size,
                     "XMemVirtualAlloc: reservation smaller than asked (address space)"
                 );
-                return record(mapped, try_size, protection, attributes, protection_bits == libc::PROT_NONE);
+                return record(
+                    mapped,
+                    try_size,
+                    protection,
+                    attributes,
+                    protection_bits == libc::PROT_NONE,
+                );
             }
             try_size /= 2;
         }
@@ -242,7 +250,13 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: a large reservation"
         );
     }
-    record(mapped, size, protection, attributes, protection_bits == libc::PROT_NONE)
+    record(
+        mapped,
+        size,
+        protection,
+        attributes,
+        protection_bits == libc::PROT_NONE,
+    )
 }
 
 /// Records a mapping this module made, so a query about it answers.
@@ -264,13 +278,9 @@ fn record(
     }
     let _ = host_none;
     victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
-    MAPPINGS.lock().insert(
-        mapped as usize,
-        Mapping {
-            size,
-            protection,
-        },
-    );
+    MAPPINGS
+        .lock()
+        .insert(mapped as usize, Mapping { size, protection });
     // The *result* is what a crash needs: a title that dereferences a null
     // answers "why was it null" with the call that returned one. The request is
     // already traced above; the answer is not, and the answer is the field an
@@ -386,4 +396,3 @@ pub unsafe extern "win64" fn XMemVirtualQuery(
     }
     std::mem::size_of::<MemoryBasicInformation>()
 }
-

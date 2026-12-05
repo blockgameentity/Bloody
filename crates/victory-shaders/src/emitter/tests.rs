@@ -23,8 +23,16 @@ fn a_switch_value_changes_the_key_and_its_absence_is_its_own_value() {
     off.insert("VICTORY_WAVE_WIDE".into(), "0".into());
 
     let base = key_of(&unset, None);
-    assert_ne!(base, key_of(&on, None), "an unset switch is not the same as 1");
-    assert_ne!(base, key_of(&off, None), "an unset switch is not the same as 0");
+    assert_ne!(
+        base,
+        key_of(&on, None),
+        "an unset switch is not the same as 1"
+    );
+    assert_ne!(
+        base,
+        key_of(&off, None),
+        "an unset switch is not the same as 0"
+    );
     assert_ne!(key_of(&on, None), key_of(&off, None), "1 and 0 differ");
     assert_eq!(base, key_of(&unset, None));
 }
@@ -52,10 +60,16 @@ fn an_unrelated_variable_does_not_move_the_key() {
 fn every_keyed_switch_is_named_once() {
     let mut seen = std::collections::BTreeSet::new();
     for name in KEYED {
-        assert!(name.starts_with("VICTORY_"), "{name} is not a VICTORY_ switch");
+        assert!(
+            name.starts_with("VICTORY_"),
+            "{name} is not a VICTORY_ switch"
+        );
         assert!(seen.insert(*name), "{name} is listed twice");
     }
-    assert!(seen.len() >= 30, "the list covers the translator's switches");
+    assert!(
+        seen.len() >= 30,
+        "the list covers the translator's switches"
+    );
 }
 
 #[test]
@@ -65,7 +79,11 @@ fn the_cache_id_is_the_one_the_runtime_uses() {
     // different id here would write entries nothing ever reads.
     assert_eq!(emitter.id(), "shader.spirv");
     assert!(emitter.version() >= 1);
-    assert_eq!(emitter.key(), Emitter::new().key(), "stable within a process");
+    assert_eq!(
+        emitter.key(),
+        Emitter::new().key(),
+        "stable within a process"
+    );
 }
 
 #[test]

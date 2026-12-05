@@ -83,7 +83,12 @@ impl Sample {
                 (field("read_bytes:"), field("write_bytes:"))
             })
             .unwrap_or((0, 0));
-        Some(Sample { cpu_ticks, read_bytes, write_bytes, rss })
+        Some(Sample {
+            cpu_ticks,
+            read_bytes,
+            write_bytes,
+            rss,
+        })
     }
 
     /// The difference from an earlier sample, saturating at zero.
@@ -187,7 +192,11 @@ impl Frames {
     /// rate the run never held.
     pub fn fps(&self) -> f64 {
         let total: f64 = self.durations_ms.iter().sum();
-        if total <= 0.0 { 0.0 } else { self.durations_ms.len() as f64 * 1000.0 / total }
+        if total <= 0.0 {
+            0.0
+        } else {
+            self.durations_ms.len() as f64 * 1000.0 / total
+        }
     }
 }
 
@@ -254,7 +263,9 @@ mod tests {
     fn fps_is_the_count_over_the_span() {
         let mut durations = vec![16.0; 99];
         durations.push(400.0);
-        let frames = Frames { durations_ms: durations };
+        let frames = Frames {
+            durations_ms: durations,
+        };
         let expected = 100.0 * 1000.0 / (99.0 * 16.0 + 400.0);
         assert!((frames.fps() - expected).abs() < 1e-9, "{}", frames.fps());
         assert!(frames.fps() < 60.0, "the hitch must count against the rate");
@@ -270,11 +281,26 @@ mod tests {
     /// number larger than the process's whole life.
     #[test]
     fn a_counter_that_went_backwards_differences_to_zero() {
-        let earlier = Sample { cpu_ticks: 500, read_bytes: 900, write_bytes: 700, rss: 4096 };
-        let later = Sample { cpu_ticks: 100, read_bytes: 200, write_bytes: 300, rss: 8192 };
+        let earlier = Sample {
+            cpu_ticks: 500,
+            read_bytes: 900,
+            write_bytes: 700,
+            rss: 4096,
+        };
+        let later = Sample {
+            cpu_ticks: 100,
+            read_bytes: 200,
+            write_bytes: 300,
+            rss: 8192,
+        };
         assert_eq!(
             later.since(&earlier),
-            Sample { cpu_ticks: 0, read_bytes: 0, write_bytes: 0, rss: 8192 },
+            Sample {
+                cpu_ticks: 0,
+                read_bytes: 0,
+                write_bytes: 0,
+                rss: 8192
+            },
             "a backwards counter is zero, and rss is a level so it is the later one"
         );
     }
@@ -312,7 +338,11 @@ mod tests {
             assert!((got - want).abs() < 1e-6, "{got} is not {want}");
         }
         // 3 presents over a 0.984 s span.
-        assert!((frames.fps() - 2.0 / 0.984).abs() < 1e-9, "{}", frames.fps());
+        assert!(
+            (frames.fps() - 2.0 / 0.984).abs() < 1e-9,
+            "{}",
+            frames.fps()
+        );
     }
 
     /// A timeline with nothing to difference -- an empty file, or one holding
@@ -359,7 +389,11 @@ pub fn frame_line(frames: &Frames) -> Option<String> {
         return None;
     }
     let mut d = frames.durations_ms.clone();
-    let (p50, p95, p99) = (percentile(&mut d, 50.0), percentile(&mut d, 95.0), percentile(&mut d, 99.0));
+    let (p50, p95, p99) = (
+        percentile(&mut d, 50.0),
+        percentile(&mut d, 95.0),
+        percentile(&mut d, 99.0),
+    );
     Some(format!(
         "{:.1} fps over {} frames: p50 {p50:.2} ms, p95 {p95:.2} ms, p99 {p99:.2} ms",
         frames.fps(),

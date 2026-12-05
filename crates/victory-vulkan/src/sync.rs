@@ -204,7 +204,8 @@ impl Timeline {
             vk::Fence::null(),
         )
         .map_err(|e| format!("{e} (signal)"))?;
-        self.next.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        self.next
+            .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

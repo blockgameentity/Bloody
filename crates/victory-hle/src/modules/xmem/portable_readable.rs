@@ -37,8 +37,13 @@ impl Holes {
     fn add(&mut self, start: usize, len: usize) {
         let (mut lo, mut hi) = round(start, len);
         // Swallow every hole that overlaps or touches the new one.
-        let touching: Vec<usize> =
-            self.0.range(..=hi).rev().take_while(|&(_, &e)| e >= lo).map(|(&s, _)| s).collect();
+        let touching: Vec<usize> = self
+            .0
+            .range(..=hi)
+            .rev()
+            .take_while(|&(_, &e)| e >= lo)
+            .map(|(&s, _)| s)
+            .collect();
         for s in touching {
             if let Some(e) = self.0.remove(&s) {
                 lo = lo.min(s);
@@ -50,8 +55,13 @@ impl Holes {
 
     fn cut(&mut self, start: usize, len: usize) {
         let (lo, hi) = round(start, len);
-        let hit: Vec<usize> =
-            self.0.range(..hi).rev().take_while(|&(_, &e)| e > lo).map(|(&s, _)| s).collect();
+        let hit: Vec<usize> = self
+            .0
+            .range(..hi)
+            .rev()
+            .take_while(|&(_, &e)| e > lo)
+            .map(|(&s, _)| s)
+            .collect();
         for s in hit {
             let Some(e) = self.0.remove(&s) else { continue };
             if s < lo {
@@ -76,7 +86,10 @@ impl Holes {
 
 /// `[start, start + len)` widened to host pages.
 fn round(start: usize, len: usize) -> (usize, usize) {
-    (start & !(HOST_PAGE - 1), start.saturating_add(len).next_multiple_of(HOST_PAGE))
+    (
+        start & !(HOST_PAGE - 1),
+        start.saturating_add(len).next_multiple_of(HOST_PAGE),
+    )
 }
 
 static HOLES: Mutex<Holes> = Mutex::new(Holes(BTreeMap::new()));
@@ -103,7 +116,12 @@ pub(super) fn backed(start: usize, len: usize) {
 /// What `mprotect(start, len, ..)` makes of the range, for the title's own
 /// `VirtualProtect`: readable or not. Called around the host call, `none`
 /// first and `backed` after, so the answer is never longer than the truth.
-pub(crate) fn protected(start: usize, len: usize, readable: bool, host_call: impl FnOnce() -> bool) -> bool {
+pub(crate) fn protected(
+    start: usize,
+    len: usize,
+    readable: bool,
+    host_call: impl FnOnce() -> bool,
+) -> bool {
     if !readable {
         none(start, len);
     }
@@ -200,8 +218,20 @@ mod tests {
         const PAGE: usize = 64 << 10;
         // SAFETY: fresh reservations of our own.
         let (a, b) = unsafe {
-            let a = XMemVirtualAlloc(std::ptr::null_mut(), 16 * PAGE, MEM_RESERVE, 0, PAGE_READWRITE);
-            let b = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+            let a = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                16 * PAGE,
+                MEM_RESERVE,
+                0,
+                PAGE_READWRITE,
+            );
+            let b = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            );
             (a as usize, b as usize)
         };
         assert!(a != 0 && b != 0);
@@ -213,7 +243,11 @@ mod tests {
                     let mut f = l.split(' ');
                     let (r, p) = (f.next()?, f.next()?);
                     let (lo, hi) = r.split_once('-')?;
-                    Some((usize::from_str_radix(lo, 16).ok()?, usize::from_str_radix(hi, 16).ok()?, p.starts_with('r')))
+                    Some((
+                        usize::from_str_radix(lo, 16).ok()?,
+                        usize::from_str_radix(hi, 16).ok()?,
+                        p.starts_with('r'),
+                    ))
                 })
                 .collect();
             let i = rows.iter().position(|r| r.0 <= at && at < r.1 && r.2)?;
@@ -237,16 +271,32 @@ mod tests {
             P::Unreadable => None,
             P::Unknown => panic!("an arena is known"),
         };
-        for at in [a, a + 3 * PAGE + 4095, hole - 1, hole, hole + PAGE, hole + 2 * PAGE, a + 15 * PAGE, b, b + 4 * PAGE - 1] {
+        for at in [
+            a,
+            a + 3 * PAGE + 4095,
+            hole - 1,
+            hole,
+            hole + PAGE,
+            hole + 2 * PAGE,
+            a + 15 * PAGE,
+            b,
+            b + 4 * PAGE - 1,
+        ] {
             let (o, f) = (ours(at), file(at));
             match (o, f) {
                 (None, None) => {}
-                (Some(o), Some(f)) => assert!(o <= f, "{at:#x}: probe {o:#x} must not pass the file's {f:#x}"),
+                (Some(o), Some(f)) => assert!(
+                    o <= f,
+                    "{at:#x}: probe {o:#x} must not pass the file's {f:#x}"
+                ),
                 _ => panic!("{at:#x}: probe {o:x?} file {f:x?}"),
             }
         }
         assert_eq!(ours(a), Some(hole), "up to the hole");
-        assert!(ours(hole + 2 * PAGE).unwrap() >= a + 16 * PAGE, "after the hole");
+        assert!(
+            ours(hole + 2 * PAGE).unwrap() >= a + 16 * PAGE,
+            "after the hole"
+        );
         assert_eq!(probe(1), P::Unknown, "not an arena");
         // Backed again: the hole closes.
         // SAFETY: as above.

@@ -7,11 +7,7 @@
 
 /// `_wassert`: the CRT's assertion. The report names the expression, the file
 /// and the line, and then the process ends as a debug build's assert does.
-pub unsafe extern "win64" fn _wassert(
-    expression: *const u16,
-    file: *const u16,
-    line: u32,
-) -> ! {
+pub unsafe extern "win64" fn _wassert(expression: *const u16, file: *const u16, line: u32) -> ! {
     let read = |text: *const u16| {
         let mut units = Vec::new();
         let mut at = 0usize;

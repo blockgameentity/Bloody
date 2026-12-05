@@ -103,16 +103,16 @@ pub fn file_vtable() -> &'static [usize] {
                 query_instance::<QueueState> as usize,
                 add_ref_instance::<QueueState> as usize,
                 release_instance::<QueueState> as usize,
-                enqueue_request as usize,  // 0x18
-                enqueue_status as usize,   // 0x20
-                enqueue_signal as usize,   // 0x28
-                submit as usize,           // 0x30
-                file_stub as usize,        // 0x38 cancel
-                queue_close as usize,      // 0x40
-                error_event as usize,      // 0x48
-                error_record as usize,     // 0x50
-                query_queue as usize,      // 0x58
-                file_stub as usize,        // 0x60
+                enqueue_request as usize, // 0x18
+                enqueue_status as usize,  // 0x20
+                enqueue_signal as usize,  // 0x28
+                submit as usize,          // 0x30
+                file_stub as usize,       // 0x38 cancel
+                queue_close as usize,     // 0x40
+                error_event as usize,     // 0x48
+                error_record as usize,    // 0x50
+                query_queue as usize,     // 0x58
+                file_stub as usize,       // 0x60
                 file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,
@@ -238,7 +238,11 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
         add_ref_instance(req.source.cast::<Instance<DStorageFile>>());
     }
     super::portable_reads::unsubmitted(1);
-    unsafe { &*this }.state.pending.lock().push(Command::Read(req));
+    unsafe { &*this }
+        .state
+        .pending
+        .lock()
+        .push(Command::Read(req));
 }
 
 /// Whether `pointer` could be a COM object at all: non-null and 8-byte
@@ -260,10 +264,14 @@ extern "win64" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
     }
     add_ref_instance(array);
     super::portable_reads::unsubmitted(1);
-    unsafe { &*this }.state.pending.lock().push(Command::Status {
-        array: array as usize,
-        index,
-    });
+    unsafe { &*this }
+        .state
+        .pending
+        .lock()
+        .push(Command::Status {
+            array: array as usize,
+            index,
+        });
 }
 
 extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) {
@@ -284,10 +292,11 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
     let f = fence as usize;
     unsafe { com::<extern "win64" fn(usize) -> u32>(f, 0x08)(f) };
     super::portable_reads::unsubmitted(1);
-    unsafe { &*this }.state.pending.lock().push(Command::Signal {
-        fence: f,
-        value,
-    });
+    unsafe { &*this }
+        .state
+        .pending
+        .lock()
+        .push(Command::Signal { fence: f, value });
 }
 
 extern "win64" fn submit(this: QueueRef) {
@@ -313,7 +322,9 @@ extern "win64" fn submit(this: QueueRef) {
             Command::Signal { fence, value } => {
                 batch_err = run_reads(q, &mut reads, batch_err);
                 // ID3D12Fence::Signal is at vtable offset 0x48 (slot 9).
-                let _ = unsafe { com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x48)(fence, value) };
+                let _ = unsafe {
+                    com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x48)(fence, value)
+                };
                 let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
             }
         }
@@ -332,7 +343,12 @@ fn run_reads(q: &QueueState, reads: &mut Vec<Request>, mut batch_err: i32) -> i3
     }
     let results = execute_all(reads);
     for (req, res) in reads.drain(..).zip(results) {
-        super::portable_reads::note_read(req.options, u64::from(req.source_size), u64::from(req.destination_size), res);
+        super::portable_reads::note_read(
+            req.options,
+            u64::from(req.source_size),
+            u64::from(req.destination_size),
+            res,
+        );
         if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
             release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
         }
@@ -411,16 +427,16 @@ pub fn queue_vtable() -> &'static [usize] {
                 query_instance::<QueueState> as usize,
                 add_ref_instance::<QueueState> as usize,
                 release_instance::<QueueState> as usize,
-                enqueue_request as usize,  // 0x18
-                enqueue_status as usize,   // 0x20
-                enqueue_signal as usize,   // 0x28
-                submit as usize,           // 0x30
-                file_stub as usize,        // 0x38 cancel
-                queue_close as usize,      // 0x40
-                error_event as usize,      // 0x48
-                error_record as usize,     // 0x50
-                query_queue as usize,      // 0x58
-                file_stub as usize,        // 0x60
+                enqueue_request as usize, // 0x18
+                enqueue_status as usize,  // 0x20
+                enqueue_signal as usize,  // 0x28
+                submit as usize,          // 0x30
+                file_stub as usize,       // 0x38 cancel
+                queue_close as usize,     // 0x40
+                error_event as usize,     // 0x48
+                error_record as usize,    // 0x50
+                query_queue as usize,     // 0x58
+                file_stub as usize,       // 0x60
                 file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,

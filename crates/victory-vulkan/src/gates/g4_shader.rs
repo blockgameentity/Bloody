@@ -185,7 +185,11 @@ pub fn assemble(text: &str) -> Option<Vec<u32>> {
         "spirv-as refused the module:\n{}\n{text}",
         String::from_utf8_lossy(&done.stderr)
     );
-    if let Ok(val) = Command::new("spirv-val").args(["--target-env", "vulkan1.4"]).arg(&out).output() {
+    if let Ok(val) = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.4"])
+        .arg(&out)
+        .output()
+    {
         assert!(
             val.status.success(),
             "spirv-val refused the module:\n{}",
@@ -194,7 +198,12 @@ pub fn assemble(text: &str) -> Option<Vec<u32>> {
     }
     let bytes = std::fs::read(&out).ok()?;
     let _ = std::fs::remove_file(&out);
-    Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
 }
 
 /// Assembles both variants without a device: the CPU side of the gate

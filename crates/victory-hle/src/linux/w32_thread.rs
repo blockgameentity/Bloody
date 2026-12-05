@@ -258,7 +258,9 @@ pub unsafe extern "win64" fn GetExitCodeThread(handle: usize, code: *mut u32) ->
 
 /// `GetThreadPriority`: what the title last set.
 pub extern "win64" fn GetThreadPriority(handle: usize) -> i32 {
-    thread(handle).map_or(THREAD_PRIORITY_NORMAL, |t| t.priority.load(Ordering::SeqCst))
+    thread(handle).map_or(THREAD_PRIORITY_NORMAL, |t| {
+        t.priority.load(Ordering::SeqCst)
+    })
 }
 
 /// `SetThreadPriority`: remembered, and not applied — the host's scheduler has

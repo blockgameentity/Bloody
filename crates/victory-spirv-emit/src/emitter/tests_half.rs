@@ -34,7 +34,10 @@ fn half_arithmetic_reads_and_writes_the_low_half() {
         vop2(0x3A, 6, V0, V1), // v_min_f16
     ]);
     // 3.0, 1.0, 2.0, 2.0, 1.0, and the add cleared the high half.
-    assert_eq!([r.v(2), r.v(3), r.v(4), r.v(5), r.v(6)], [0x4200, ONE_HALF, TWO_HALF, TWO_HALF, ONE_HALF]);
+    assert_eq!(
+        [r.v(2), r.v(3), r.v(4), r.v(5), r.v(6)],
+        [0x4200, ONE_HALF, TWO_HALF, TWO_HALF, ONE_HALF]
+    );
 }
 
 /// An inline float constant of a 16-bit instruction is a half (`1.0` is
@@ -50,8 +53,16 @@ fn inline_constants_are_halves() {
 fn op_sel_picks_the_half_each_operand_reads_and_where_the_result_goes() {
     // v_add_f16 v2, v0, v1 with op_sel = 0b1001: src0 from the high half, the
     // result in the high half and the low half of v2 kept.
-    let m = Mods { opsel: 0b1001, ..Mods::default() };
-    let r = run(&[mov(0, TWO_HALF << 16 | ONE_HALF), mov(1, ONE_HALF), mov(2, 0x1234_5678), vop3m(0x132, 2, [V0, V1, 0], m)]);
+    let m = Mods {
+        opsel: 0b1001,
+        ..Mods::default()
+    };
+    let r = run(&[
+        mov(0, TWO_HALF << 16 | ONE_HALF),
+        mov(1, ONE_HALF),
+        mov(2, 0x1234_5678),
+        vop3m(0x132, 2, [V0, V1, 0], m),
+    ]);
     // high(v0) = 2.0, low(v1) = 1.0: 3.0 in the high half.
     assert_eq!(r.v(2), 0x4200_0000 | 0x5678);
 }
@@ -79,7 +90,12 @@ fn conversions_between_half_and_single() {
 
 #[test]
 fn half_reciprocal_and_square_root() {
-    let r = run(&[mov(0, TWO_HALF), mov(1, 0x4400), vop1(0x54, 2, V0), vop1(0x55, 3, V1)]);
+    let r = run(&[
+        mov(0, TWO_HALF),
+        mov(1, 0x4400),
+        vop1(0x54, 2, V0),
+        vop1(0x55, 3, V1),
+    ]);
     assert_eq!((r.v(2), r.v(3)), (0x3800, TWO_HALF));
 }
 
@@ -139,13 +155,22 @@ fn sixteen_bit_integer_arithmetic() {
 
 #[test]
 fn v_mad_u32_u16_widens() {
-    let r = run(&[mov(0, 0xABCD_FFFF), mov(1, 0x10), mov(2, 7), vop3(0x373, 3, [V0, V1, V2])]);
+    let r = run(&[
+        mov(0, 0xABCD_FFFF),
+        mov(1, 0x10),
+        mov(2, 7),
+        vop3(0x373, 3, [V0, V1, V2]),
+    ]);
     assert_eq!(r.v(3), 0xFFFF * 0x10 + 7);
 }
 
 #[test]
 fn v_pack_b32_f16_moves_two_halves() {
-    let r = run(&[mov(0, 0xFFFF_AAAA), mov(1, 0x0000_BBBB), vop3(0x311, 2, [V0, V1, 128])]);
+    let r = run(&[
+        mov(0, 0xFFFF_AAAA),
+        mov(1, 0x0000_BBBB),
+        vop3(0x311, 2, [V0, V1, 128]),
+    ]);
     assert_eq!(r.v(2), 0xBBBB_AAAA);
 }
 
@@ -155,7 +180,11 @@ fn v_pack_b32_f16_moves_two_halves() {
 #[test]
 fn packed_half_arithmetic_works_a_lane_at_a_time() {
     let setup = |extra: Vec<u32>| {
-        run(&[mov(0, TWO_HALF << 16 | ONE_HALF), mov(1, 0x3800_3800), extra])
+        run(&[
+            mov(0, TWO_HALF << 16 | ONE_HALF),
+            mov(1, 0x3800_3800),
+            extra,
+        ])
     };
     // {1.0, 2.0} + {0.5, 0.5}
     let r = setup(vop3p(0x0F, 2, [V0, V1, 0], 0, 0b011, 0, 0));
@@ -177,10 +206,18 @@ fn packed_half_arithmetic_works_a_lane_at_a_time() {
 #[test]
 fn packed_integer_and_fused_forms() {
     // v_pk_add_u16: {1, 2} + {10, 20}.
-    let r = run(&[mov(0, 2 << 16 | 1), mov(1, 20 << 16 | 10), vop3p(0x0A, 2, [V0, V1, 0], 0, 0b011, 0, 0)]);
+    let r = run(&[
+        mov(0, 2 << 16 | 1),
+        mov(1, 20 << 16 | 10),
+        vop3p(0x0A, 2, [V0, V1, 0], 0, 0b011, 0, 0),
+    ]);
     assert_eq!(r.v(2), 22 << 16 | 11);
     // v_pk_lshrrev_b16: the amount is src0's lane, the value src1's.
-    let r = run(&[mov(0, 1 << 16 | 4), mov(1, 0x8000_1000), vop3p(0x05, 2, [V0, V1, 0], 0, 0b011, 0, 0)]);
+    let r = run(&[
+        mov(0, 1 << 16 | 4),
+        mov(1, 0x8000_1000),
+        vop3p(0x05, 2, [V0, V1, 0], 0, 0b011, 0, 0),
+    ]);
     assert_eq!(r.v(2), 0x4000_0100);
     // v_pk_fma_f16: {1, 2} * {2, 2} + {0.5, 0.5}.
     let r = run(&[

@@ -108,23 +108,26 @@ impl Layout {
             if set_index == PARAMETERS_SET as usize && push_parameters {
                 set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR);
             }
-            let flags = [
-                vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                    | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
-            ];
-            let mut partial = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
-                .binding_flags(&flags);
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
+            let mut partial =
+                vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             if b.binding == SAMPLED_BINDING
                 && b.descriptor_count == SAMPLED_COUNT
                 && device.extensions.descriptor_indexing
             {
-                set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
+                set_info =
+                    set_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
                 partial.p_next = set_info.p_next;
                 set_info.p_next = std::ptr::from_mut(&mut partial).cast();
             }
             // SAFETY: the create info borrows `one` and `flags`, which live
             // for the call, and the device outlives every set made here.
-            let set = match unsafe { device.device().create_descriptor_set_layout(&set_info, None) } {
+            let set = match unsafe {
+                device
+                    .device()
+                    .create_descriptor_set_layout(&set_info, None)
+            } {
                 Ok(set) => set,
                 Err(e) => {
                     for set in sets {
@@ -167,7 +170,10 @@ impl Layout {
     /// lowering a signature at all: the numbers a title wrote end up in a
     /// `VkDescriptorSetLayout`, with its inline constants as the push
     /// constant range.
-    pub fn from_signature(device: &Device, lowered: &crate::signature::Lowered) -> Result<Layout, String> {
+    pub fn from_signature(
+        device: &Device,
+        lowered: &crate::signature::Lowered,
+    ) -> Result<Layout, String> {
         let mut set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&lowered.bindings);
         // The heap form indexes a runtime-sized array, which is only legal
         // with this flag; the direct form has no array and is unaffected.
@@ -179,13 +185,19 @@ impl Layout {
         }
         // SAFETY: the create info borrows `lowered.bindings`, which outlives
         // the call, and the device is live.
-        let set = unsafe { device.device().create_descriptor_set_layout(&set_info, None) }
-            .map_err(|e| format!("vkCreateDescriptorSetLayout (signature): {e}"))?;
+        let set = unsafe {
+            device
+                .device()
+                .create_descriptor_set_layout(&set_info, None)
+        }
+        .map_err(|e| format!("vkCreateDescriptorSetLayout (signature): {e}"))?;
         let sets = vec![set];
-        let mut ranges = vec![vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::ALL)
-            .offset(0)
-            .size(lowered.push_constants)];
+        let mut ranges = vec![
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::ALL)
+                .offset(0)
+                .size(lowered.push_constants),
+        ];
         // `VICTORY_PTR_CHECK`: the guard's table address lives past the
         // title's own inline constants (`command::POINTER_CHECK_OFFSET`), in a
         // range of its own. Declared only when the switch is on, so a layout
@@ -337,7 +349,12 @@ impl Sets {
     /// after the root parameters it carries rather than taking a generic
     /// `WriteDescriptorSet`: a caller cannot pass the wrong binding, and the
     /// range is the buffer's own.
-    pub fn set_parameters(&self, index: usize, buffer: vk::Buffer, size: vk::DeviceSize) -> Result<(), String> {
+    pub fn set_parameters(
+        &self,
+        index: usize,
+        buffer: vk::Buffer,
+        size: vk::DeviceSize,
+    ) -> Result<(), String> {
         let Some(set) = self.get(index) else {
             return Err(format!(
                 "no descriptor set at {index}: the pool holds {}",
@@ -442,8 +459,7 @@ impl StandIn {
     /// A `1x1` `R8G8B8A8_UNORM` image filled white, its view, and a clamped
     /// sampler — the layout the upload leaves it in.
     fn new(device: &Device) -> Result<StandIn, String> {
-        let description =
-            crate::image::Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 1, 1);
+        let description = crate::image::Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 1, 1);
         let image = Image::new(device, description)?;
         // `upload` submits and waits, so the texel is there before the
         // descriptor can name it and the layout is `SHADER_READ_ONLY_OPTIMAL`.
@@ -638,7 +654,10 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
                 slice = off / PARAMETERS_SLICE_BYTES as u32,
                 stamp = last_stamp(),
                 words = words.len(),
-                first = words.first().map(|(slot, at)| format!("{slot}:{at:#x}")).unwrap_or_default(),
+                first = words
+                    .first()
+                    .map(|(slot, at)| format!("{slot}:{at:#x}"))
+                    .unwrap_or_default(),
                 "the block a frame reads was written"
             );
         }
@@ -656,7 +675,10 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
-            tracing::warn!(words = words.len(), "root arguments written before the block exists");
+            tracing::warn!(
+                words = words.len(),
+                "root arguments written before the block exists"
+            );
         }
         return 0;
     };
@@ -694,7 +716,9 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
             && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
             && let Some(address) = crate::sanitize::table_address()
         {
-            u64_ptr.add(POINTER_CHECK_SLOT as usize).write_unaligned(address);
+            u64_ptr
+                .add(POINTER_CHECK_SLOT as usize)
+                .write_unaligned(address);
         }
         if stamping()
             && !words
@@ -710,11 +734,7 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
                 .add(SLICE_INDEX_SLOT as usize)
                 .write_unaligned(seq_index);
         }
-        if stamping()
-            && !words
-                .iter()
-                .any(|(slot, _)| *slot == SLICE_SERIAL_SLOT)
-        {
+        if stamping() && !words.iter().any(|(slot, _)| *slot == SLICE_SERIAL_SLOT) {
             u64_ptr
                 .add(SLICE_SERIAL_SLOT as usize)
                 .write_unaligned(serial);
@@ -768,11 +788,8 @@ impl Bound {
                 .get_physical_device_memory_properties(device.physical())
         };
         let want = crate::resource::Class::Upload.properties();
-        let index = crate::resource::memory_type(
-            needs.memory_type_bits,
-            &properties.memory_types,
-            want,
-        );
+        let index =
+            crate::resource::memory_type(needs.memory_type_bits, &properties.memory_types, want);
         // What the allocator asked for, against what the driver returned: a
         // non-coherent mapping needs a flush per write, and without one the
         // shader reads the allocation's initial zeros.
@@ -937,12 +954,7 @@ impl Bound {
     }
 
     /// Writes a real title texture into slot `slot` (`0..SAMPLED_COUNT`) of Set 1.
-    pub fn update_sampled(
-        &self,
-        slot: u32,
-        image: vk::ImageView,
-        layout: vk::ImageLayout,
-    ) {
+    pub fn update_sampled(&self, slot: u32, image: vk::ImageView, layout: vk::ImageLayout) {
         let Some(set) = self.sampled_set() else {
             return;
         };
@@ -981,7 +993,9 @@ impl Bound {
         if self.push_parameters {
             return None;
         }
-        self.sets.as_ref().and_then(|sets| sets.get(PARAMETERS_SET as usize))
+        self.sets
+            .as_ref()
+            .and_then(|sets| sets.get(PARAMETERS_SET as usize))
     }
 }
 
@@ -1150,7 +1164,8 @@ impl Blend {
 impl Graphics {
     /// The topology to record, with the console's default filled in.
     pub fn topology(&self) -> vk::PrimitiveTopology {
-        self.topology.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST)
+        self.topology
+            .unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST)
     }
 
     /// The depth-stencil state for this description.
@@ -1280,7 +1295,10 @@ impl Pipeline {
         // Blend enable and equation are dynamic; every channel is written.
         let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
             .iter()
-            .map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA))
+            .map(|_| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+            })
             .collect();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
         // `p_next` is written by hand because this fork's `ash` has no
@@ -1398,7 +1416,11 @@ impl Pipeline {
 
     /// A graphics pipeline (or library) another module made: wraps the handle so
     /// it is destroyed with the object, like any other.
-    pub(crate) fn from_raw(device: &Device, pipeline: vk::Pipeline, layout: vk::PipelineLayout) -> Pipeline {
+    pub(crate) fn from_raw(
+        device: &Device,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+    ) -> Pipeline {
         Pipeline {
             device: device.device().clone(),
             pipeline,
@@ -1437,7 +1459,8 @@ impl Pipeline {
         // SAFETY: `buffer` is recording (the caller records between begin and
         // end) and both handles were created on this pipeline's device.
         unsafe {
-            self.device.cmd_bind_pipeline(buffer, self.point, self.pipeline);
+            self.device
+                .cmd_bind_pipeline(buffer, self.point, self.pipeline);
             self.device.cmd_bind_descriptor_sets(
                 buffer,
                 self.point,
@@ -1467,7 +1490,11 @@ mod tests {
     #[test]
     fn the_layout_offers_the_parameter_block_the_emitter_declares() {
         let bindings = bindings();
-        assert_eq!(bindings.len(), 2, "the parameter block and the sampled images");
+        assert_eq!(
+            bindings.len(),
+            2,
+            "the parameter block and the sampled images"
+        );
         let binding = &bindings[0];
         assert_eq!(binding.binding, PARAMETERS_BINDING);
         assert_eq!(
@@ -1559,7 +1586,11 @@ mod tests {
         .lower(true)
         .expect("a heap signature");
         assert!(matches!(heap.shape, Shape::Heap { parameters: 2 }));
-        assert_eq!(heap.bindings.len(), 1, "one array, not one binding per parameter");
+        assert_eq!(
+            heap.bindings.len(),
+            1,
+            "one array, not one binding per parameter"
+        );
         assert_eq!(heap.push_constants, 0, "no inline block, so no range");
     }
 
@@ -1575,7 +1606,10 @@ mod tests {
         };
         let attachment = blend.attachment();
         assert_eq!(attachment.blend_enable, vk::TRUE);
-        assert_eq!(attachment.src_color_blend_factor, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(
+            attachment.src_color_blend_factor,
+            vk::BlendFactor::SRC_ALPHA
+        );
         assert_eq!(
             attachment.dst_color_blend_factor,
             vk::BlendFactor::ONE_MINUS_SRC_ALPHA

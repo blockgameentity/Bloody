@@ -67,8 +67,8 @@ impl GpuAllocator {
             buffer_device_address,
             allocation_sizes: Default::default(),
         };
-        let allocator = Allocator::new(&desc)
-            .map_err(|e| format!("gpu-allocator init failed: {e}"))?;
+        let allocator =
+            Allocator::new(&desc).map_err(|e| format!("gpu-allocator init failed: {e}"))?;
         Ok(Self {
             inner: Mutex::new(allocator),
         })

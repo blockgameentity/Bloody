@@ -404,7 +404,10 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // table alive for the device's life. It holds a `NonNull`, which is why it
     // cannot be stored in the static itself.
     std::mem::forget(heap);
-    let mut table = TableBuffer { mapped: at.as_ptr() as usize, address };
+    let mut table = TableBuffer {
+        mapped: at.as_ptr() as usize,
+        address,
+    };
     write_table(&mut table);
     *held = Some(table);
     crate::stats::pointer_table_published(self::table().len());
@@ -434,7 +437,11 @@ pub fn refused() -> Option<u32> {
     // Added up here: the number a report prints is "refused this run", not
     // "refused since the last of 100 publishes".
     let since = refused_now(table);
-    Some(REFUSED_TOTAL.load(std::sync::atomic::Ordering::Relaxed).saturating_add(u64::from(since)) as u32)
+    Some(
+        REFUSED_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(u64::from(since)) as u32,
+    )
 }
 
 /// The counter as the shader last left it: what one publish's worth of the
@@ -445,7 +452,8 @@ fn refused_now(table: &TableBuffer) -> u32 {
     // shader may write it while this reads: the read is one aligned word, and
     // a torn read of a counter is a count from one side or the other of the
     // increment, which is what a tally of races can say.
-    let bytes = unsafe { std::slice::from_raw_parts((table.mapped as *const u8).add(COUNTER_AT), 4) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts((table.mapped as *const u8).add(COUNTER_AT), 4) };
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 

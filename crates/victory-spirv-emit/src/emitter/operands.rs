@@ -42,7 +42,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// Every lane's copy of the first active lane's value.
-    pub(crate) fn first_lane(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+    pub(crate) fn first_lane(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+    ) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let group = b.constant_u32(3);
         let value = self.bits_of(b, inst, v.src[0]);
@@ -59,7 +64,12 @@ impl<'a> Emitter<'a> {
     /// The index is masked to the wave's own width — 0-63 for a wave64
     /// program, 0-31 for a wave32 one — so a program that names lane 33 in a
     /// wave64 wave reads lane 33 and not lane 1 of a half-wave.
-    pub(crate) fn read_lane(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+    pub(crate) fn read_lane(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+    ) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let u32_ = self.types.u32_;
         let value = self.bits_of(b, inst, v.src[0]);
@@ -77,7 +87,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// Applies a VOP3 output modifier and clamp to a float result.
-    pub(crate) fn output_modifier(&mut self, b: &mut Builder, value: Id, v: &Valu) -> Result<Id, Error> {
+    pub(crate) fn output_modifier(
+        &mut self,
+        b: &mut Builder,
+        value: Id,
+        v: &Valu,
+    ) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
         let mut out = value;
         // 1: ×2, 2: ×4, 3: ÷2.
@@ -102,7 +117,6 @@ impl<'a> Emitter<'a> {
         }
         Ok(out)
     }
-
 
     /// An operand's `i32` bits, with the VOP3 integer negation if the
     /// instruction negates it.
@@ -138,11 +152,9 @@ impl<'a> Emitter<'a> {
             && let Ok(lane) = self.lane_index(b)
         {
             let index = match v.dpp {
-                Some(victory_shader::gfx10::Dpp::Row { ctrl, bound_ctrl, .. })
-                    if super::dpp::known(ctrl) =>
-                {
-                    self.dpp_index(b, ctrl, bound_ctrl, lane)
-                }
+                Some(victory_shader::gfx10::Dpp::Row {
+                    ctrl, bound_ctrl, ..
+                }) if super::dpp::known(ctrl) => self.dpp_index(b, ctrl, bound_ctrl, lane),
                 Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => {
                     Some(self.dpp8_index(b, sel, lane))
                 }
@@ -223,7 +235,6 @@ impl<'a> Emitter<'a> {
         }
         Ok(out)
     }
-
 }
 
 /// The register an operand names.
@@ -266,4 +277,3 @@ pub(crate) fn const_value(code: u8) -> i32 {
         _ => 0,
     }
 }
-

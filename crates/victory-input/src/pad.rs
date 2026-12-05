@@ -240,9 +240,20 @@ mod tests {
     #[test]
     fn every_bit_is_distinct_and_matches_the_console() {
         let all = [
-            bits::DPAD_UP, bits::DPAD_DOWN, bits::DPAD_LEFT, bits::DPAD_RIGHT,
-            bits::START, bits::BACK, bits::LEFT_STICK, bits::RIGHT_STICK,
-            bits::LEFT_BUMPER, bits::RIGHT_BUMPER, bits::A, bits::B, bits::X, bits::Y,
+            bits::DPAD_UP,
+            bits::DPAD_DOWN,
+            bits::DPAD_LEFT,
+            bits::DPAD_RIGHT,
+            bits::START,
+            bits::BACK,
+            bits::LEFT_STICK,
+            bits::RIGHT_STICK,
+            bits::LEFT_BUMPER,
+            bits::RIGHT_BUMPER,
+            bits::A,
+            bits::B,
+            bits::X,
+            bits::Y,
         ];
         let mut seen = 0u16;
         for bit in all {
@@ -309,6 +320,9 @@ mod tests {
             return;
         };
         let state = Pad::from_gilrs(&pad);
-        assert_eq!(state.buttons, 0, "a fresh read has no events to have set a bit");
+        assert_eq!(
+            state.buttons, 0,
+            "a fresh read has no events to have set a bit"
+        );
     }
 }

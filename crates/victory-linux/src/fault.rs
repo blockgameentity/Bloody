@@ -162,7 +162,9 @@ impl Bus {
             dropped: AtomicU64::new(0),
             // 1 ns to 10 s, three significant figures: `hdrhistogram` keeps
             // the percentiles without keeping the samples.
-            histogram: Mutex::new(Histogram::new_with_bounds(1, 10_000_000_000, 3).expect("bounds")),
+            histogram: Mutex::new(
+                Histogram::new_with_bounds(1, 10_000_000_000, 3).expect("bounds"),
+            ),
         }
     }
 
@@ -252,7 +254,10 @@ mod tests {
         guards.guard(first + 2 * crate::region::GRANULARITY, 1);
         let set = guards.in_range(8, 4);
         assert_eq!(set.ones().collect::<Vec<_>>(), vec![0, 2]);
-        assert!(guards.in_range(100, 4).is_clear(), "nothing guarded up there");
+        assert!(
+            guards.in_range(100, 4).is_clear(),
+            "nothing guarded up there"
+        );
     }
 
     #[test]
@@ -284,7 +289,13 @@ mod tests {
             bus.record(nanos);
         }
         let (p50, p99, _) = bus.percentiles();
-        assert!((450..=550).contains(&p50), "the median is near 500 ns, was {p50}");
-        assert!((950..=1000).contains(&p99), "the 99th is near 990 ns, was {p99}");
+        assert!(
+            (450..=550).contains(&p50),
+            "the median is near 500 ns, was {p50}"
+        );
+        assert!(
+            (950..=1000).contains(&p99),
+            "the 99th is near 990 ns, was {p99}"
+        );
     }
 }

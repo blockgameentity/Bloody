@@ -36,13 +36,27 @@ fn every_state() -> Vec<DynamicState> {
         DynamicState::StencilCompareMask(0xff),
         DynamicState::StencilWriteMask(0xff),
         DynamicState::BlendConstants([0.25, 0.5, 0.75, 1.0]),
-        DynamicState::ColorBlendEnable { first: 0, enable: vec![true, false] },
-        DynamicState::ColorBlendEquation { first: 0, equations: vec![equation] },
-        DynamicState::ColorWriteMask { first: 0, masks: vec![vk::ColorComponentFlags::RGBA] },
+        DynamicState::ColorBlendEnable {
+            first: 0,
+            enable: vec![true, false],
+        },
+        DynamicState::ColorBlendEquation {
+            first: 0,
+            equations: vec![equation],
+        },
+        DynamicState::ColorWriteMask {
+            first: 0,
+            masks: vec![vk::ColorComponentFlags::RGBA],
+        },
         DynamicState::PolygonMode(vk::PolygonMode::FILL),
         DynamicState::LogicOpEnable(false),
         DynamicState::VertexInput {
-            bindings: vec![VertexBinding { binding: 0, stride: 16, per_instance: false, divisor: 1 }],
+            bindings: vec![VertexBinding {
+                binding: 0,
+                stride: 16,
+                per_instance: false,
+                divisor: 1,
+            }],
             attributes: vec![VertexAttribute {
                 location: 0,
                 binding: 0,
@@ -50,7 +64,10 @@ fn every_state() -> Vec<DynamicState> {
                 offset: 0,
             }],
         },
-        DynamicState::BindVertexBuffers2 { first: 0, buffers: vec![] },
+        DynamicState::BindVertexBuffers2 {
+            first: 0,
+            buffers: vec![],
+        },
     ]
 }
 
@@ -82,7 +99,9 @@ fn dynamic_state_records_where_the_device_has_it_or_refuses() {
     let Ok(Some(device)) = crate::device::create(c"victory dynamic state test", &[]) else {
         return; // no loader or no adapter here
     };
-    let pool = device.pool().expect("a device that exists must give a pool");
+    let pool = device
+        .pool()
+        .expect("a device that exists must give a pool");
     let mut buffer = pool.buffer().expect("a live pool must allocate");
     buffer.begin().expect("recording opens");
     let e = &device.extensions;
@@ -99,7 +118,9 @@ fn dynamic_state_records_where_the_device_has_it_or_refuses() {
             | DynamicState::StencilTest(_)
             | DynamicState::StencilOp { .. }
             | DynamicState::BindVertexBuffers2 { .. } => e.extended_dynamic_state,
-            DynamicState::PrimitiveRestart(_) | DynamicState::DepthBiasEnable(_) => e.extended_dynamic_state2,
+            DynamicState::PrimitiveRestart(_) | DynamicState::DepthBiasEnable(_) => {
+                e.extended_dynamic_state2
+            }
             DynamicState::ColorBlendEnable { .. } => e.eds3.color_blend_enable,
             DynamicState::ColorBlendEquation { .. } => e.eds3.color_blend_equation,
             DynamicState::ColorWriteMask { .. } => e.eds3.color_write_mask,
@@ -115,8 +136,18 @@ fn dynamic_state_records_where_the_device_has_it_or_refuses() {
     let mixed = DynamicState::BindVertexBuffers2 {
         first: 0,
         buffers: vec![
-            VertexBuffer { buffer: null, offset: 0, size: None, stride: Some(16) },
-            VertexBuffer { buffer: null, offset: 0, size: None, stride: None },
+            VertexBuffer {
+                buffer: null,
+                offset: 0,
+                size: None,
+                stride: Some(16),
+            },
+            VertexBuffer {
+                buffer: null,
+                offset: 0,
+                size: None,
+                stride: None,
+            },
         ],
     };
     assert!(mixed.record(&buffer).is_err());

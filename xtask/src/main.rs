@@ -1,17 +1,15 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod keys;
+mod policy;
 mod rt;
 mod split;
-mod policy;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-
-
 
 #[derive(Parser)]
 #[command(name = "xtask")]
@@ -170,8 +168,8 @@ fn main() -> Result<()> {
                 stats.hit_rate(),
                 started.elapsed().as_secs_f64()
             );
-            let shown_cache = victory_shaders::fast_cache::spirv_cache_dir()
-                .unwrap_or_else(|| cache_dir.clone());
+            let shown_cache =
+                victory_shaders::fast_cache::spirv_cache_dir().unwrap_or_else(|| cache_dir.clone());
             println!("  cache: {}", shown_cache.display());
             // What to implement next, in order. A refusal count says a build
             // is not done; this says which instruction, so the top line is
@@ -206,7 +204,8 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(path) = report {
-                let manifest = victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
+                let manifest =
+                    victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
                 let refused: Vec<_> = manifest
                     .files
                     .iter()
@@ -271,7 +270,9 @@ fn main() -> Result<()> {
                     println!("  a build made with it runs on this part only; never ship it");
                 }
                 None => {
-                    println!("tuned build: none (unrecognised CPU, so the portable build is the only one)");
+                    println!(
+                        "tuned build: none (unrecognised CPU, so the portable build is the only one)"
+                    );
                 }
             }
             match victory_core::tune::preferred_cpus() {
@@ -280,7 +281,10 @@ fn main() -> Result<()> {
             }
             match victory_core::tune::cores() {
                 Some(cores) => {
-                    let p = cores.iter().filter(|c| format!("{:?}", c.kind) == "Performance").count();
+                    let p = cores
+                        .iter()
+                        .filter(|c| format!("{:?}", c.kind) == "Performance")
+                        .count();
                     println!("cores: {} total, {} performance", cores.len(), p);
                 }
                 None => println!("cores: the host does not report a hybrid split"),

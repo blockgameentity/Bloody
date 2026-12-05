@@ -112,8 +112,11 @@ type GetMemoryFdProperties = unsafe extern "system" fn(
     RawFd,
     *mut vk::MemoryFdPropertiesKHR<'_>,
 ) -> vk::Result;
-type ImportMemoryFd =
-    unsafe extern "system" fn(vk::Device, *const vk::ImportMemoryFdInfoKHR<'_>, *mut vk::DeviceMemory) -> vk::Result;
+type ImportMemoryFd = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::ImportMemoryFdInfoKHR<'_>,
+    *mut vk::DeviceMemory,
+) -> vk::Result;
 
 /// Resolves one extension entry point on `device`, as the raw pointer the
 /// call below turns into a typed function.
@@ -163,7 +166,10 @@ pub fn export(device: &Device, memory: vk::DeviceMemory) -> Result<OwnedFd, Stri
     // SAFETY: the driver's own prototype, resolved on this device, which is
     // what the type mirrors.
     let get: GetMemoryFd = unsafe {
-        std::mem::transmute::<*const std::ffi::c_void, GetMemoryFd>(pointer(device, c"vkGetMemoryFdKHR")?)
+        std::mem::transmute::<*const std::ffi::c_void, GetMemoryFd>(pointer(
+            device,
+            c"vkGetMemoryFdKHR",
+        )?)
     };
     let info = GetFdInfo {
         s_type: GET_FD_INFO,
@@ -278,7 +284,10 @@ pub fn import(
 /// `DEDICATED_ONLY` allocation is the only kind a DMA-BUF export is defined
 /// for, and both pieces are here so a caller cannot chain one and forget the
 /// other.
-pub fn export_info() -> (vk::ExternalMemoryBufferCreateInfo<'static>, vk::MemoryDedicatedAllocateInfo<'static>) {
+pub fn export_info() -> (
+    vk::ExternalMemoryBufferCreateInfo<'static>,
+    vk::MemoryDedicatedAllocateInfo<'static>,
+) {
     (
         vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type()),
         vk::MemoryDedicatedAllocateInfo::default(),
@@ -324,7 +333,10 @@ mod tests {
     #[test]
     fn a_refusal_names_the_missing_piece() {
         let no_extension = NotViable::NoExtension.to_string();
-        assert!(no_extension.contains("VK_EXT_external_memory_dma_buf"), "{no_extension}");
+        assert!(
+            no_extension.contains("VK_EXT_external_memory_dma_buf"),
+            "{no_extension}"
+        );
         let no_type = NotViable::NoMemoryType.to_string();
         assert!(no_type.contains("memory type"), "{no_type}");
         let no_entry = NotViable::NoEntryPoint("vkGetMemoryFdKHR").to_string();
@@ -337,9 +349,19 @@ mod tests {
     #[test]
     fn export_info_asks_for_a_dedicated_dma_buf() {
         let (external, dedicated) = export_info();
-        assert!(external.handle_types.contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT));
-        assert_eq!(dedicated.s_type, vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO);
-        assert_eq!(external.s_type, vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+        assert!(
+            external
+                .handle_types
+                .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        );
+        assert_eq!(
+            dedicated.s_type,
+            vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO
+        );
+        assert_eq!(
+            external.s_type,
+            vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO
+        );
     }
 
     /// The struct handed to `vkGetMemoryFdKHR` is the extension's own layout:

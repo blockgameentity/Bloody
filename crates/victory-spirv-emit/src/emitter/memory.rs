@@ -51,12 +51,13 @@ impl<'a> Emitter<'a> {
             // none of which this emitter can state yet; refusing is the only
             // honest answer.
             Fields::Image { .. }
-                if super::bvh_node::node_test_on()
-                    && super::bvh::is_node_test(inst.name()) =>
+                if super::bvh_node::node_test_on() && super::bvh::is_node_test(inst.name()) =>
             {
                 self.node_test(b, inst)
             }
-            Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => self.image_bvh(b, inst),
+            Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => {
+                self.image_bvh(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
@@ -132,7 +133,11 @@ impl<'a> Emitter<'a> {
         };
         let name = inst.name();
         let storing = name.starts_with("buffer_store_");
-        let d16 = if format.is_none() { d16_channels(name) } else { None };
+        let d16 = if format.is_none() {
+            d16_channels(name)
+        } else {
+            None
+        };
         let rmw = if name.starts_with("buffer_atomic_") {
             Some(Rmw::of(name).ok_or_else(|| unsupported(inst))?)
         } else {
@@ -477,8 +482,7 @@ impl<'a> Emitter<'a> {
         {
             use std::collections::HashSet;
             use std::sync::OnceLock;
-            static SAID: OnceLock<std::sync::Mutex<HashSet<(usize, u32)>>> =
-                OnceLock::new();
+            static SAID: OnceLock<std::sync::Mutex<HashSet<(usize, u32)>>> = OnceLock::new();
             let seen = SAID.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
             let first = seen
                 .lock()
@@ -577,4 +581,3 @@ fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<Acce
         _ => None,
     })
 }
-

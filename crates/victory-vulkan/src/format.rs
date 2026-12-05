@@ -166,7 +166,11 @@ pub fn to_console(format: vk::Format) -> Option<u32> {
         .filter(|value| !TYPELESS.contains(value))
         .find(|value| from_console(*value) == Some(format))
         .map(|v| v as u32)
-        .or_else(|| (0..=u32::from(u16::MAX)).find(|v| from_console(*v) == Some(format)).map(|v| v as u32))
+        .or_else(|| {
+            (0..=u32::from(u16::MAX))
+                .find(|v| from_console(*v) == Some(format))
+                .map(|v| v as u32)
+        })
 }
 
 #[cfg(test)]
@@ -183,7 +187,11 @@ mod tests {
         // asks instead of assuming.
         assert_eq!(vk::Format::R32G32B32A32_SFLOAT.as_raw(), 109);
         assert_eq!(to_console(vk::Format::R32G32B32A32_SFLOAT), Some(2));
-        assert_eq!(to_console(vk::Format::R8G8B8A8_UNORM), Some(28), "the typed entry, not 27");
+        assert_eq!(
+            to_console(vk::Format::R8G8B8A8_UNORM),
+            Some(28),
+            "the typed entry, not 27"
+        );
         assert_eq!(to_console(vk::Format::R8G8B8A8_SRGB), Some(29));
         assert_eq!(
             to_console(vk::Format::D32_SFLOAT_S8_UINT),

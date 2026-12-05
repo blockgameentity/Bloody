@@ -3,7 +3,7 @@
 use crate::module::Id;
 use crate::ops::Op;
 
-use super::{hash_of, Builder, ConstantKey};
+use super::{Builder, ConstantKey, hash_of};
 
 impl Builder {
     /// The unsigned 32-bit constant `value`.

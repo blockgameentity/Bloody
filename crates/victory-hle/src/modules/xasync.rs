@@ -870,7 +870,10 @@ pub fn pending_with(
     // Its own parking_lot lock: this state is shared with a spawned thread and
     // a cancel, and neither should be able to poison the other's result. The
     // Condvar-paired locks in this file stay std::sync (see `Port`).
-    type Data = parking_lot::Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+    type Data = parking_lot::Mutex<(
+        Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>,
+        Vec<u8>,
+    )>;
     extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is the
         // shared state until cleanup releases it.
@@ -1032,12 +1035,7 @@ extern "win64" fn m_get_result(
 ) -> HRESULT {
     XAsyncGetResult(b, identity, size, buffer, used)
 }
-extern "win64" fn m_create(
-    _: This,
-    work: u32,
-    completion: u32,
-    out: *mut *const Queue,
-) -> HRESULT {
+extern "win64" fn m_create(_: This, work: u32, completion: u32, out: *mut *const Queue) -> HRESULT {
     XTaskQueueCreate(work, completion, out)
 }
 extern "win64" fn m_create_composite(
@@ -1455,7 +1453,13 @@ mod tests {
         };
         let identity = 0x77 as *const c_void;
         assert_eq!(
-            XAsyncBegin(&mut block, std::ptr::null_mut(), identity, std::ptr::null(), Some(provider)),
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                identity,
+                std::ptr::null(),
+                Some(provider)
+            ),
             S_OK
         );
         assert!(XTaskQueueDispatch(q, WORK, 0));
@@ -1466,11 +1470,20 @@ mod tests {
         let mut value = 0u64;
         let mut used = 0;
         assert_eq!(
-            XAsyncGetResult(&mut block, identity, 8, (&mut value as *mut u64).cast(), &mut used),
+            XAsyncGetResult(
+                &mut block,
+                identity,
+                8,
+                (&mut value as *mut u64).cast(),
+                &mut used
+            ),
             S_OK
         );
         assert_eq!((value, used), (0x1234, 8));
-        assert!(call(&raw mut block).is_none(), "the call ends with its result");
+        assert!(
+            call(&raw mut block).is_none(),
+            "the call ends with its result"
+        );
         XTaskQueueCloseHandle(q);
     }
 

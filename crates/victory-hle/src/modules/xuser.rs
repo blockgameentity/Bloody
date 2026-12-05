@@ -230,8 +230,13 @@ extern "win64" fn token_async(
     let url = text(url).unwrap_or_default();
     let request = token::describe(text(method), header_count, headers, body_size, body);
     // SAFETY: the title's async block.
-    let callback = unsafe { block.as_ref() }.and_then(|b| b.callback).map_or(0, |c| c as usize);
-    tracing::info!(callback = format_args!("{callback:#x}"), "token and signature: completion callback");
+    let callback = unsafe { block.as_ref() }
+        .and_then(|b| b.callback)
+        .map_or(0, |c| c as usize);
+    tracing::info!(
+        callback = format_args!("{callback:#x}"),
+        "token and signature: completion callback"
+    );
     if token::online() {
         tracing::info!(%url, %request, "token and signature: fake");
         return xasync::finished_with(block, (&raw const TOKEN).cast(), Ok(token::data(&url)));
@@ -302,7 +307,10 @@ extern "win64" fn register_user(
     let result = register(this, queue, context, callback, out);
     let asked = std::env::var("VICTORY_XUSER_EVENT").ok().and_then(|v| {
         let (event, ms) = v.split_once('@').unwrap_or((v.as_str(), "0"));
-        Some((event.trim().parse::<u32>().ok()?, ms.trim().parse::<u32>().ok()?))
+        Some((
+            event.trim().parse::<u32>().ok()?,
+            ms.trim().parse::<u32>().ok()?,
+        ))
     });
     if let Some((event, ms)) = asked
         && !callback.is_null()
@@ -332,7 +340,12 @@ extern "win64" fn register_user(
             event,
         }));
         let submitted = xasync::submit_completion(queue, ms, raised.cast(), raise);
-        tracing::info!(event, ms, submitted, "a user change event will be raised (VICTORY_XUSER_EVENT)");
+        tracing::info!(
+            event,
+            ms,
+            submitted,
+            "a user change event will be raised (VICTORY_XUSER_EVENT)"
+        );
     }
     result
 }
@@ -413,4 +426,3 @@ mod token;
 #[cfg(test)]
 #[path = "xuser/tests.rs"]
 mod tests;
-

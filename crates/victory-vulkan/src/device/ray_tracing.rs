@@ -169,7 +169,8 @@ impl Chain {
             vk::Bool32::from(r.acceleration_structure_indirect_build);
         self.acceleration.acceleration_structure_host_commands =
             vk::Bool32::from(r.acceleration_structure_host_commands);
-        self.acceleration.descriptor_binding_acceleration_structure_update_after_bind =
+        self.acceleration
+            .descriptor_binding_acceleration_structure_update_after_bind =
             vk::Bool32::from(r.descriptor_binding_acceleration_structure_update_after_bind);
         self.pipeline.ray_tracing_pipeline = vk::Bool32::from(r.ray_tracing_pipeline);
         self.query.ray_query = vk::Bool32::from(r.ray_query);
@@ -191,7 +192,10 @@ mod tests {
         let none = RayTracing::default();
         assert!(none.extensions().is_empty());
         assert!(none.describe().starts_with("acceleration_structure=NO"));
-        assert!(none.describe().ends_with("ray_query=NO ray_tracing_pipeline=NO"));
+        assert!(
+            none.describe()
+                .ends_with("ray_query=NO ray_tracing_pipeline=NO")
+        );
         let mut chain = Chain::default();
         assert!(chain.link(&none, std::ptr::null_mut()).is_null());
     }
@@ -201,20 +205,62 @@ mod tests {
     #[test]
     fn every_bit_has_its_own_field() {
         let bits: [(&str, RayTracing); 7] = [
-            ("acceleration_structure", RayTracing { acceleration_structure: true, ..Default::default() }),
-            ("capture_replay", RayTracing { acceleration_structure_capture_replay: true, ..Default::default() }),
-            ("indirect_build", RayTracing { acceleration_structure_indirect_build: true, ..Default::default() }),
-            ("host_commands", RayTracing { acceleration_structure_host_commands: true, ..Default::default() }),
-            ("descriptor_update_after_bind", RayTracing {
-                descriptor_binding_acceleration_structure_update_after_bind: true,
-                ..Default::default()
-            }),
-            ("ray_query", RayTracing { ray_query: true, ..Default::default() }),
-            ("ray_tracing_pipeline", RayTracing { ray_tracing_pipeline: true, ..Default::default() }),
+            (
+                "acceleration_structure",
+                RayTracing {
+                    acceleration_structure: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "capture_replay",
+                RayTracing {
+                    acceleration_structure_capture_replay: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "indirect_build",
+                RayTracing {
+                    acceleration_structure_indirect_build: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "host_commands",
+                RayTracing {
+                    acceleration_structure_host_commands: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "descriptor_update_after_bind",
+                RayTracing {
+                    descriptor_binding_acceleration_structure_update_after_bind: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ray_query",
+                RayTracing {
+                    ray_query: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ray_tracing_pipeline",
+                RayTracing {
+                    ray_tracing_pipeline: true,
+                    ..Default::default()
+                },
+            ),
         ];
         for (name, value) in bits {
             let text = value.describe();
-            assert!(text.contains(&format!("{name}=yes")), "{name} missing from {text}");
+            assert!(
+                text.contains(&format!("{name}=yes")),
+                "{name} missing from {text}"
+            );
             assert_eq!(text.matches("yes").count(), 1, "{name} in {text}");
         }
     }
@@ -255,8 +301,15 @@ mod tests {
         assert_eq!(all.hide(CapsMask::none()), all);
         // A structure alone names its own two extensions, never the query's.
         assert_eq!(
-            RayTracing { acceleration_structure: true, ..Default::default() }.extensions(),
-            vec![vk::KHR_DEFERRED_HOST_OPERATIONS_NAME, vk::KHR_ACCELERATION_STRUCTURE_NAME]
+            RayTracing {
+                acceleration_structure: true,
+                ..Default::default()
+            }
+            .extensions(),
+            vec![
+                vk::KHR_DEFERRED_HOST_OPERATIONS_NAME,
+                vk::KHR_ACCELERATION_STRUCTURE_NAME
+            ]
         );
     }
 

@@ -19,11 +19,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use victory_loader::linux::teb;

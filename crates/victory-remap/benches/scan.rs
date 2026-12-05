@@ -40,9 +40,8 @@ fn sixteen_signatures_over_64_mib(bencher: divan::Bencher) {
     let bytes = corpus();
     // One real signature and fifteen that cannot match, so the cost is a walk
     // rather than a hundred matches.
-    let mut signatures = vec![
-        Signature::parse("48 8B 0D ?? ?? ?? ?? E8", "the needle", 0).expect("parses"),
-    ];
+    let mut signatures =
+        vec![Signature::parse("48 8B 0D ?? ?? ?? ?? E8", "the needle", 0).expect("parses")];
     for n in 0..15u8 {
         let text = format!("00 00 00 {:02X} DE AD BE EF", 0xF0 + n);
         signatures.push(Signature::parse(&text, "absent", 0).expect("parses"));

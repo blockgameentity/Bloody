@@ -43,7 +43,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use super::ucrt_heap::malloc;
-use super::ucrt_runtime::{EINVAL, errno, fail, errno_set};
+use super::ucrt_runtime::{EINVAL, errno, errno_set, fail};
 use crate::{HleModule, hle_export};
 
 #[path = "ucrt_assert.rs"]
@@ -52,7 +52,10 @@ pub use ucrt_assert::_wassert;
 #[path = "ucrt_onexit.rs"]
 mod ucrt_onexit;
 // The `atexit` entry points, re-exported where `hle_export!` looks for them.
-pub use ucrt_onexit::{_crt_at_quick_exit, _crt_atexit, _execute_onexit_table, _initialize_onexit_table, _register_onexit_function, OnexitTable};
+pub use ucrt_onexit::{
+    _crt_at_quick_exit, _crt_atexit, _execute_onexit_table, _initialize_onexit_table,
+    _register_onexit_function, OnexitTable,
+};
 
 /// `_set_app_type`'s argument: a console application.
 pub const CONSOLE: i32 = 0;
@@ -68,7 +71,6 @@ static INVALID_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// The per-process locale `_configthreadlocale` reports.
 static LOCALE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-
 /// What `_initterm`/`_initterm_e` walk: a NULL-terminated array of function
 /// pointers from the image’s `.CRT` section.
 type InitTerm = unsafe extern "win64" fn();
@@ -76,10 +78,7 @@ type InitTerm = unsafe extern "win64" fn();
 /// `_initterm_e`: call each initialiser, answering non-zero if one fails.
 ///
 /// This is the one that can fail, and a DLL's static constructors run here.
-pub unsafe extern "win64" fn _initterm_e(
-    first: *const InitTerm,
-    last: *const InitTerm,
-) -> c_int {
+pub unsafe extern "win64" fn _initterm_e(first: *const InitTerm, last: *const InitTerm) -> c_int {
     unsafe { run_initterm(first, last, true) }
 }
 
@@ -270,7 +269,10 @@ extern "win64" fn _exit_impl(code: c_int, _: usize, _: usize, _: usize, caller: 
         let host: Vec<String> = std::backtrace::Backtrace::force_capture()
             .to_string()
             .lines()
-            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()) || l.trim_start().starts_with("at "))
+            .filter(|l| {
+                l.trim_start().starts_with(|c: char| c.is_ascii_digit())
+                    || l.trim_start().starts_with("at ")
+            })
             .take(12)
             .map(str::to_owned)
             .collect();
@@ -279,7 +281,10 @@ extern "win64" fn _exit_impl(code: c_int, _: usize, _: usize, _: usize, caller: 
         // that asked us to exit, which neither unwinder can.
         // SAFETY: `caller` is this thread's live context, captured by the stub.
         let scanned = unsafe {
-            victory_loader::linux::seh::stack_scan(&*caller.cast::<victory_loader::linux::context::Context>(), 512)
+            victory_loader::linux::seh::stack_scan(
+                &*caller.cast::<victory_loader::linux::context::Context>(),
+                512,
+            )
         };
         eprintln!("VIctory: _exit({code:#x}) guest: {}", guest.join(" <- "));
         eprintln!("VIctory:   stack: {}", scanned.join(" | "));
@@ -333,8 +338,7 @@ pub extern "win64" fn _configthreadlocale(mode: c_int) -> c_int {
 
 /// `__setusermatherr`: the math error handler, kept and never called (a
 /// floating-point exception is the guest's, and the loader reports it).
-pub extern "win64" fn __setusermatherr(_handler: *const c_void) {
-}
+pub extern "win64" fn __setusermatherr(_handler: *const c_void) {}
 
 /// `_get_stream_buffer_pointers`: there are no CRT streams here, so the answer
 /// is null buffers, which is what a title that asks gets.
@@ -397,7 +401,6 @@ static COMMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 static ACMDLN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static ARGC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-
 /// The process's own command line as a stable C string, built once.
 fn acmdln() -> *const std::ffi::c_char {
     *ACMDLN.get_or_init(|| {
@@ -443,7 +446,10 @@ pub extern "win64" fn __p___argc() -> *mut i32 {
     // The count is this process's own, recorded on first read: a title that
     // asks for it wants its command line's length, and reading it is not the
     // place to build one.
-    let _ = ARGC.swap(std::env::args().count() as i32, std::sync::atomic::Ordering::Relaxed);
+    let _ = ARGC.swap(
+        std::env::args().count() as i32,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // SAFETY: the static lives for the process.
     unsafe { (&raw const ARGC as *mut std::sync::atomic::AtomicI32).cast::<i32>() }
 }
@@ -459,7 +465,6 @@ pub extern "win64" fn __acrt_iob_func(which: u32) -> *mut c_void {
     let index = usize::try_from(which).unwrap_or(0).min(STREAMS.len() - 1);
     STREAMS[index] as *mut c_void
 }
-
 
 /// The C runtime's `stdio`, over this process's own streams.
 ///
@@ -576,7 +581,7 @@ mod stdio {
 
 // The stdio entry points, at this module's own scope, which is where
 // `hle_export!` looks for them.
-pub use stdio::{fclose, feof, ferror, fflush, fputc, fputs, fwrite, _lock_file, _unlock_file};
+pub use stdio::{_lock_file, _unlock_file, fclose, feof, ferror, fflush, fputc, fputs, fwrite};
 // The runtime's own error text and `errno`'s address live with the rest of the
 // C runtime, and are exported from here because this is the module the title's
 // `api-ms-win-crt-runtime` imports land in.
@@ -599,7 +604,16 @@ pub unsafe extern "win64" fn _beginthreadex(
 ) -> usize {
     // SAFETY: the caller's own entry point and argument, and the same
     // `CreateThread` this runtime serves.
-    unsafe { crate::linux::w32_thread::CreateThread(std::ptr::null_mut(), stack_size as usize, start, argument, flags, thread_id) }
+    unsafe {
+        crate::linux::w32_thread::CreateThread(
+            std::ptr::null_mut(),
+            stack_size as usize,
+            start,
+            argument,
+            flags,
+            thread_id,
+        )
+    }
 }
 
 /// `_endthreadex`: end this thread with `code`.
@@ -618,7 +632,6 @@ pub extern "win64" fn _endthreadex(code: u32) -> ! {
     unsafe { libc::pthread_exit(code as usize as *mut c_void) };
 }
 
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "ucrt-startup",
@@ -634,64 +647,63 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-crt-locale-l1-1-0.dll",
         ],
         exports: vec![
-    hle_export!(_beginthreadex),
-    hle_export!(_endthreadex),
-    hle_export!(_wassert),
-    hle_export!(_errno),
-    hle_export!(strerror),
-    hle_export!(_initialize_onexit_table),
-    hle_export!(_register_onexit_function),
-    hle_export!(_execute_onexit_table),
-    hle_export!(_crt_atexit),
-    hle_export!(_crt_at_quick_exit),
-    hle_export!(_initterm),
-    hle_export!(_initterm_e),
-    hle_export!(_initialize_narrow_environment),
-    hle_export!(_configure_narrow_argv),
-    hle_export!(_set_app_type),
-    hle_export!(_get_narrow_winmain_command_line),
-    hle_export!(_register_thread_local_exe_atexit_callback),
-    hle_export!(_seh_filter_dll),
-    hle_export!(_seh_filter_exe),
-    hle_export!(_set_invalid_parameter_handler),
-    hle_export!(_invalid_parameter_noinfo),
-    hle_export!(_invoke_watson),
-    hle_export!(_get_errno),
-    hle_export!(_set_errno),
-    // The stub, not a Rust function: see `_exit_impl`.
-    crate::HleExport {
-        name: "_exit",
-        address: _exit_address(),
-    },
-    hle_export!(_cexit),
-    hle_export!(_c_exit),
-    hle_export!(_set_new_mode),
-    hle_export!(_callnewh),
-    hle_export!(_configthreadlocale),
-    hle_export!(__setusermatherr),
+            hle_export!(_beginthreadex),
+            hle_export!(_endthreadex),
+            hle_export!(_wassert),
+            hle_export!(_errno),
+            hle_export!(strerror),
+            hle_export!(_initialize_onexit_table),
+            hle_export!(_register_onexit_function),
+            hle_export!(_execute_onexit_table),
+            hle_export!(_crt_atexit),
+            hle_export!(_crt_at_quick_exit),
+            hle_export!(_initterm),
+            hle_export!(_initterm_e),
+            hle_export!(_initialize_narrow_environment),
+            hle_export!(_configure_narrow_argv),
+            hle_export!(_set_app_type),
+            hle_export!(_get_narrow_winmain_command_line),
+            hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export!(_seh_filter_dll),
+            hle_export!(_seh_filter_exe),
+            hle_export!(_set_invalid_parameter_handler),
+            hle_export!(_invalid_parameter_noinfo),
+            hle_export!(_invoke_watson),
+            hle_export!(_get_errno),
+            hle_export!(_set_errno),
+            // The stub, not a Rust function: see `_exit_impl`.
+            crate::HleExport {
+                name: "_exit",
+                address: _exit_address(),
+            },
+            hle_export!(_cexit),
+            hle_export!(_c_exit),
+            hle_export!(_set_new_mode),
+            hle_export!(_callnewh),
+            hle_export!(_configthreadlocale),
+            hle_export!(__setusermatherr),
             hle_export!(_get_stream_buffer_pointers),
-        hle_export!(_set_fmode),
-        hle_export!(__p__commode),
-        hle_export!(__p__fmode),
-        hle_export!(__p__acmdln),
-        hle_export!(__p___argc),
-        hle_export!(_get_fmode),
-        hle_export!(__acrt_iob_func),
-        // `stdio`, over this process's own streams: the `FILE*` values this
-        // layer hands out are not the host's, so its `fwrite` cannot be used.
-        hle_export!(fwrite),
-        hle_export!(fputc),
-        hle_export!(fputs),
-        hle_export!(fflush),
-        hle_export!(fclose),
-        hle_export!(feof),
-        hle_export!(ferror),
-        hle_export!(_lock_file),
-        hle_export!(_unlock_file),
+            hle_export!(_set_fmode),
+            hle_export!(__p__commode),
+            hle_export!(__p__fmode),
+            hle_export!(__p__acmdln),
+            hle_export!(__p___argc),
+            hle_export!(_get_fmode),
+            hle_export!(__acrt_iob_func),
+            // `stdio`, over this process's own streams: the `FILE*` values this
+            // layer hands out are not the host's, so its `fwrite` cannot be used.
+            hle_export!(fwrite),
+            hle_export!(fputc),
+            hle_export!(fputs),
+            hle_export!(fflush),
+            hle_export!(fclose),
+            hle_export!(feof),
+            hle_export!(ferror),
+            hle_export!(_lock_file),
+            hle_export!(_unlock_file),
         ],
     }
 }
-
 
 #[cfg(test)]
 #[path = "ucrt_startup_tests.rs"]

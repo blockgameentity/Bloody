@@ -473,8 +473,7 @@ impl<'a> Emitter<'a> {
                 b.fmul(f32_, a, c)
             }
             // `f32(byte n)` of a dword: bits 7:0, 15:8, 23:16, 31:24.
-            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
-            | "v_cvt_f32_ubyte3" => {
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
                 self.cvt_ubyte(b, inst, &v, byte)
             }
@@ -521,9 +520,13 @@ impl<'a> Emitter<'a> {
         // `bound_ctrl` allows, reading zero in them when it is set. The lanes
         // it does not write keep the destination's old word.
         let result = match v.dpp {
-            Some(victory_shader::gfx10::Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, .. })
-                if super::dpp::known(ctrl) =>
-            {
+            Some(victory_shader::gfx10::Dpp::Row {
+                ctrl,
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                ..
+            }) if super::dpp::known(ctrl) => {
                 self.dpp_write(b, ctrl, row_mask, bank_mask, bound_ctrl, inst, dst, result)?
             }
             _ => result,
@@ -541,5 +544,4 @@ impl<'a> Emitter<'a> {
         let _ = zero;
         Ok(())
     }
-
 }

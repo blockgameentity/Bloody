@@ -62,8 +62,10 @@ impl Lcg {
 
     /// The next state, 64 bits.
     pub fn next_u64(&mut self) -> u64 {
-        self.state =
-            self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.state
     }
 
@@ -194,7 +196,11 @@ impl Case {
             if i == 1 {
                 lanes = varied;
             }
-            *src = Source { scalar: self.sources[i], lanes, high: [self.high[i]; WAVE_LANES] };
+            *src = Source {
+                scalar: self.sources[i],
+                lanes,
+                high: [self.high[i]; WAVE_LANES],
+            };
         }
         out
     }
@@ -215,7 +221,13 @@ pub fn cases(mut lcg: Lcg, count: usize) -> Vec<Case> {
         };
         let sources = [lcg.word(), lcg.word(), lcg.word()];
         let high = [lcg.word(), lcg.word(), lcg.word()];
-        out.push(Case { sources, high, exec, vcc: lcg.next_u64(), scc: lcg.next_u32() & 1 == 1 });
+        out.push(Case {
+            sources,
+            high,
+            exec,
+            vcc: lcg.next_u64(),
+            scc: lcg.next_u32() & 1 == 1,
+        });
     }
     out
 }

@@ -9,7 +9,6 @@
 
 use std::time::{Duration, Instant};
 
-
 pub const EXIT_OK: i32 = 0;
 /// Anything the caller has to act on: a crash, a stall, a run we stopped, a
 /// disagreement between repeats, a refusal, bad arguments -- and the watchdog.

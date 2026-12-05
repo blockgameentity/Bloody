@@ -46,8 +46,8 @@ pub use linux::image::{
 #[cfg(target_os = "linux")]
 pub use linux::thread::disable_thread_calls;
 pub use prepare::{PrepareError, PreparedImage, prepare};
-pub use thunks::{ImportSite, ThunkBlock, UnimplementedPolicy, unimplemented_call_count};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use thunks::{ImportSite, ThunkBlock, UnimplementedPolicy, unimplemented_call_count};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

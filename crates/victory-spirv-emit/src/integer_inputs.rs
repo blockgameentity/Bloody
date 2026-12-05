@@ -34,7 +34,11 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
         .iter()
         .filter(|i| i.class.opcode == Op::Decorate)
         .filter_map(|i| match &i.operands[..] {
-            [Operand::IdRef(id), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(at)] if locations.contains(at) => Some(*id),
+            [
+                Operand::IdRef(id),
+                Operand::Decoration(Decoration::Location),
+                Operand::LiteralBit32(at),
+            ] if locations.contains(at) => Some(*id),
             _ => None,
         })
         .collect();
@@ -44,7 +48,10 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
             module.types_global_values.iter().any(|i| {
                 i.class.opcode == Op::Variable
                     && i.result_id == Some(id)
-                    && matches!(i.operands.first(), Some(Operand::StorageClass(StorageClass::Input)))
+                    && matches!(
+                        i.operands.first(),
+                        Some(Operand::StorageClass(StorageClass::Input))
+                    )
             })
         })
         .collect();
@@ -55,7 +62,10 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
     let only_loads = module.functions.iter().all(|f| {
         f.blocks.iter().flat_map(|b| &b.instructions).all(|i| {
             i.class.opcode == Op::Load
-                || !i.operands.iter().any(|o| matches!(o, Operand::IdRef(id) if inputs.contains(id)))
+                || !i
+                    .operands
+                    .iter()
+                    .any(|o| matches!(o, Operand::IdRef(id) if inputs.contains(id)))
         })
     });
     if !only_loads {
@@ -75,7 +85,12 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
             .and_then(|i| i.result_id)
     };
     let mut added: Vec<Instruction> = Vec::new();
-    let u32_ty = find(&module, Op::TypeInt, &[Operand::LiteralBit32(32), Operand::LiteralBit32(0)]).unwrap_or_else(|| {
+    let u32_ty = find(
+        &module,
+        Op::TypeInt,
+        &[Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+    )
+    .unwrap_or_else(|| {
         let id = fresh();
         added.push(Instruction::new(
             Op::TypeInt,
@@ -85,7 +100,12 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
         ));
         id
     });
-    let uvec4 = find(&module, Op::TypeVector, &[Operand::IdRef(u32_ty), Operand::LiteralBit32(4)]).unwrap_or_else(|| {
+    let uvec4 = find(
+        &module,
+        Op::TypeVector,
+        &[Operand::IdRef(u32_ty), Operand::LiteralBit32(4)],
+    )
+    .unwrap_or_else(|| {
         let id = fresh();
         added.push(Instruction::new(
             Op::TypeVector,
@@ -95,22 +115,35 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
         ));
         id
     });
-    let ptr = find(&module, Op::TypePointer, &[Operand::StorageClass(StorageClass::Input), Operand::IdRef(uvec4)])
-        .unwrap_or_else(|| {
-            let id = fresh();
-            added.push(Instruction::new(
-                Op::TypePointer,
-                None,
-                Some(id),
-                vec![Operand::StorageClass(StorageClass::Input), Operand::IdRef(uvec4)],
-            ));
-            id
-        });
+    let ptr = find(
+        &module,
+        Op::TypePointer,
+        &[
+            Operand::StorageClass(StorageClass::Input),
+            Operand::IdRef(uvec4),
+        ],
+    )
+    .unwrap_or_else(|| {
+        let id = fresh();
+        added.push(Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(id),
+            vec![
+                Operand::StorageClass(StorageClass::Input),
+                Operand::IdRef(uvec4),
+            ],
+        ));
+        id
+    });
     // The retyped variables move to the end, behind the types they now name
     // (the module's own `u32` may be declared after the variable).
-    let (moved, mut rest): (Vec<Instruction>, Vec<Instruction>) = std::mem::take(&mut module.types_global_values)
-        .into_iter()
-        .partition(|i| i.class.opcode == Op::Variable && i.result_id.is_some_and(|id| inputs.contains(&id)));
+    let (moved, mut rest): (Vec<Instruction>, Vec<Instruction>) =
+        std::mem::take(&mut module.types_global_values)
+            .into_iter()
+            .partition(|i| {
+                i.class.opcode == Op::Variable && i.result_id.is_some_and(|id| inputs.contains(&id))
+            });
     rest.extend(added);
     for mut variable in moved {
         variable.result_type = Some(ptr);
@@ -127,7 +160,8 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
                     out.push(instruction);
                     continue;
                 }
-                let (Some(float4), Some(result)) = (instruction.result_type, instruction.result_id) else {
+                let (Some(float4), Some(result)) = (instruction.result_type, instruction.result_id)
+                else {
                     out.push(instruction);
                     continue;
                 };
@@ -136,13 +170,24 @@ pub fn retype_as_uint(spirv: &[u8], locations: &[u32]) -> Option<Vec<u8>> {
                 load.result_type = Some(uvec4);
                 load.result_id = Some(raw);
                 out.push(load);
-                out.push(Instruction::new(Op::Bitcast, Some(float4), Some(result), vec![Operand::IdRef(raw)]));
+                out.push(Instruction::new(
+                    Op::Bitcast,
+                    Some(float4),
+                    Some(result),
+                    vec![Operand::IdRef(raw)],
+                ));
             }
             block.instructions = out;
         }
     }
     module.header.as_mut()?.bound = bound;
-    Some(module.assemble().iter().flat_map(|w| w.to_le_bytes()).collect())
+    Some(
+        module
+            .assemble()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -150,7 +195,9 @@ mod tests {
     use super::*;
     use rspirv::binary::Disassemble;
     use rspirv::dr::Builder;
-    use rspirv::spirv::{AddressingModel, Capability, ExecutionModel, FunctionControl, MemoryModel};
+    use rspirv::spirv::{
+        AddressingModel, Capability, ExecutionModel, FunctionControl, MemoryModel,
+    };
 
     fn vertex(location: u32) -> Vec<u8> {
         module(location, false)
@@ -165,19 +212,29 @@ mod tests {
         let v4 = b.type_vector(f32_, 4);
         let ptr = b.type_pointer(None, StorageClass::Input, v4);
         let input = b.variable(ptr, None, StorageClass::Input, None);
-        b.decorate(input, Decoration::Location, [Operand::LiteralBit32(location)]);
+        b.decorate(
+            input,
+            Decoration::Location,
+            [Operand::LiteralBit32(location)],
+        );
         if late_uint {
             b.type_int(32, 0);
         }
         let ty = b.type_function(void, vec![]);
-        let main = b.begin_function(void, None, FunctionControl::NONE, ty).unwrap();
+        let main = b
+            .begin_function(void, None, FunctionControl::NONE, ty)
+            .unwrap();
         b.begin_block(None).unwrap();
         let loaded = b.load(v4, None, input, None, []).unwrap();
         let _ = b.composite_extract(f32_, None, loaded, [0]).unwrap();
         b.ret().unwrap();
         b.end_function().unwrap();
         b.entry_point(ExecutionModel::Vertex, main, "main", [input]);
-        b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+        b.module()
+            .assemble()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
     }
 
     /// The named location becomes a `uvec4` read and bit-cast back; another
@@ -209,7 +266,11 @@ mod tests {
         let run = std::process::Command::new("spirv-val").arg(&path).output();
         let _ = std::fs::remove_file(&path);
         if let Ok(run) = run {
-            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
         }
     }
 }

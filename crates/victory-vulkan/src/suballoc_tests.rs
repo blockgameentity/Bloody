@@ -10,7 +10,9 @@ use super::suballoc::Suballoc;
 #[test]
 fn a_zero_size_request_is_one_byte_and_never_aliases() {
     let mut sub = Suballoc::new(16);
-    let first = sub.allocate(0, 0).expect("a heap with room serves anything");
+    let first = sub
+        .allocate(0, 0)
+        .expect("a heap with room serves anything");
     let second = sub.allocate(0, 0).expect("and the next");
     assert_ne!(first, second, "a zero-byte range is not another range");
     assert_eq!(sub.used(), 2, "each took a byte");

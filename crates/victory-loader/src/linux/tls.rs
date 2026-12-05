@@ -7,8 +7,8 @@
 //! Unlike Windows, nothing needs patching: the exe gets index 0 because we
 //! hand out the indices.
 
-use std::alloc::Layout;
 use parking_lot::Mutex;
+use std::alloc::Layout;
 
 use anyhow::{Result, bail};
 

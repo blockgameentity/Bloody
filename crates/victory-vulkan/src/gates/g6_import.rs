@@ -63,15 +63,21 @@ impl Gate {
         // adapter lists such a type for the pointer (the backend prefers it).
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let ty = self
-            .memory_type(props.memory_type_bits, want | vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .memory_type(
+                props.memory_type_bits,
+                want | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
             .or_else(|| self.memory_type(props.memory_type_bits, want))
             .ok_or_else(|| format!("no host-visible type in {:#x}", props.memory_type_bits))?;
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default();
         import.handle_type = handle_type();
         import.p_host_pointer = at.cast();
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         import.p_next = std::ptr::from_mut(&mut flags).cast();
-        let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+        let mut alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(ty);
         alloc.p_next = std::ptr::from_ref(&import).cast();
         let began = Instant::now();
         // SAFETY: the import and flags nodes are locals alive for the call; the
@@ -80,17 +86,26 @@ impl Gate {
             .map_err(|e| format!("vkAllocateMemory(import {size}): {e}"))?;
         let alloc_time = began.elapsed();
         let began = Instant::now();
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type());
-        let mut info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let mut external =
+            vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type());
+        let mut info = vk::BufferCreateInfo::default().size(size).usage(
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        );
         info.p_next = std::ptr::from_mut(&mut external).cast();
         // SAFETY: a valid create info on a live device; `memory` is the import.
-        let buffer = unsafe { self.device.create_buffer(&info, None) }.map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let buffer = unsafe { self.device.create_buffer(&info, None) }
+            .map_err(|e| format!("vkCreateBuffer: {e}"))?;
         // SAFETY: as above.
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| format!("vkBindBufferMemory: {e}"))?;
+        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
+            .map_err(|e| format!("vkBindBufferMemory: {e}"))?;
         let address = self.address(buffer);
-        Ok(Imported { memory, buffer, address, alloc: alloc_time, buffer_time: began.elapsed() })
+        Ok(Imported {
+            memory,
+            buffer,
+            address,
+            alloc: alloc_time,
+            buffer_time: began.elapsed(),
+        })
     }
 
     fn drop_import(&self, i: &Imported) {
@@ -112,8 +127,14 @@ fn limits(g: &Gate) -> (u64, u64) {
     let mut query = vk::PhysicalDeviceProperties2::default();
     query.p_next = tail;
     // SAFETY: locals outlive the call.
-    unsafe { g.instance.get_physical_device_properties2(g.physical, &mut query) };
-    (host_props.min_imported_host_pointer_alignment, v11.max_memory_allocation_size)
+    unsafe {
+        g.instance
+            .get_physical_device_properties2(g.physical, &mut query)
+    };
+    (
+        host_props.min_imported_host_pointer_alignment,
+        v11.max_memory_allocation_size,
+    )
 }
 
 fn median(mut v: Vec<Duration>) -> Duration {
@@ -125,7 +146,9 @@ fn median(mut v: Vec<Duration>) -> Duration {
 fn g6_host_pointer_import_of_a_shared_memfd_view() {
     const SIZES: [u64; 4] = [64 << 10, 1 << 20, 16 << 20, 256 << 20];
     const REPEATS: usize = 8;
-    let Some(g) = Gate::open("G6", &[vk::EXT_EXTERNAL_MEMORY_HOST_NAME]) else { return };
+    let Some(g) = Gate::open("G6", &[vk::EXT_EXTERNAL_MEMORY_HOST_NAME]) else {
+        return;
+    };
     let (alignment, max_alloc) = limits(&g);
     let alignment = alignment.max(4096);
     let total: u64 = SIZES.iter().sum::<u64>() + 2 * alignment * SIZES.len() as u64;
@@ -135,14 +158,19 @@ fn g6_host_pointer_import_of_a_shared_memfd_view() {
     let a_raw = host::map_shared(fd, total, None).expect("view A");
     let b = host::map_shared(fd, total, None).expect("view B");
     let mut notes = Vec::new();
-    notes.push(format!("min alignment {alignment}, max allocation {max_alloc}"));
+    notes.push(format!(
+        "min alignment {alignment}, max allocation {max_alloc}"
+    ));
     let mut worked = true;
     // The imported pointers must be aligned in the address space, not in the file.
     let lead = (a_raw as usize).next_multiple_of(alignment as usize) as u64 - a_raw as u64;
     let mut offset = lead;
     for size in SIZES {
         if size > max_alloc {
-            notes.push(format!("{} MiB: over maxMemoryAllocationSize, skipped", size >> 20));
+            notes.push(format!(
+                "{} MiB: over maxMemoryAllocationSize, skipped",
+                size >> 20
+            ));
             continue;
         }
         let start = lead + (offset - lead).next_multiple_of(alignment);
@@ -180,7 +208,9 @@ fn g6_host_pointer_import_of_a_shared_memfd_view() {
         g.drop_import(&first);
         let (mut allocs, mut buffers) = (Vec::new(), Vec::new());
         for _ in 0..REPEATS {
-            let again = g.import_host(at, size).expect("a second import of the same range");
+            let again = g
+                .import_host(at, size)
+                .expect("a second import of the same range");
             allocs.push(again.alloc);
             buffers.push(again.buffer_time);
             g.drop_import(&again);

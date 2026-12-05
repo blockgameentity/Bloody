@@ -24,7 +24,6 @@ mod tests;
 #[cfg(test)]
 mod untyped_tests;
 
-
 pub use function::{Block, Function};
 pub use images::Operands as ImageOperands;
 
@@ -180,8 +179,7 @@ impl ConstantCache {
     fn grow(&mut self) {
         let capacity = (self.slots.len() * 2).max(16);
         let mask = capacity - 1;
-        let mut slots: Vec<Option<Slot>> =
-            std::iter::repeat_with(|| None).take(capacity).collect();
+        let mut slots: Vec<Option<Slot>> = std::iter::repeat_with(|| None).take(capacity).collect();
         for slot in std::mem::take(&mut self.slots).into_iter().flatten() {
             let mut index = slot.tag as usize & mask;
             while slots[index].is_some() {
@@ -196,7 +194,7 @@ impl ConstantCache {
 
 /// The hash a key is looked up by: the type and the literal words, in order.
 pub(super) fn hash_of(key: &ConstantKey) -> u32 {
-    use std::hash::{Hasher, BuildHasher};
+    use std::hash::{BuildHasher, Hasher};
     let mut hasher = rustc_hash::FxBuildHasher.build_hasher();
     hasher.write(&key.words[0].to_le_bytes());
     hasher.write(&key.words[1].to_le_bytes());
@@ -438,7 +436,8 @@ impl Builder {
             return t;
         }
         let t = self.module.id();
-        self.module.op(Op::TypeUntypedPointerKHR, None, Some(t), &[key.0]);
+        self.module
+            .op(Op::TypeUntypedPointerKHR, None, Some(t), &[key.0]);
         self.declared.pointers.insert(key, t);
         t
     }
@@ -462,8 +461,12 @@ impl Builder {
         let ty = self.untyped_pointer(space);
         let v = self.module.id();
         let data = data.map_or(0, |d| d.0);
-        self.module
-            .op(Op::UntypedVariableKHR, Some(ty), Some(v), &[data, space as u32]);
+        self.module.op(
+            Op::UntypedVariableKHR,
+            Some(ty),
+            Some(v),
+            &[data, space as u32],
+        );
         v
     }
 

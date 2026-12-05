@@ -94,8 +94,16 @@ mod tests {
     #[test]
     fn bytes_are_printed_as_ida_would() {
         assert_eq!(bytes_at(&[0x48, 0x8B, 0x0D, 0x00], 0, 4), "48 8B 0D 00");
-        assert_eq!(bytes_at(&[0x48, 0x8B], 1, 4), "8B", "past the end is clamped");
-        assert_eq!(bytes_at(&[0x48], 9, 4), "", "an offset past the file is empty");
+        assert_eq!(
+            bytes_at(&[0x48, 0x8B], 1, 4),
+            "8B",
+            "past the end is clamped"
+        );
+        assert_eq!(
+            bytes_at(&[0x48], 9, 4),
+            "",
+            "an offset past the file is empty"
+        );
         assert_eq!(bytes_at(&[], 0, 0), "");
     }
 
@@ -107,8 +115,7 @@ mod tests {
         ];
         let signature = signature_at(&bytes, 0, bytes.len());
         assert_eq!(
-            signature,
-            "48 8B 0D 11 22 33 44 E8 ?? ?? ?? ?? 90",
+            signature, "48 8B 0D 11 22 33 44 E8 ?? ?? ?? ?? 90",
             "the call's displacement moves between builds; its opcode does not"
         );
         // And it still matches the same function when the displacement changes.
@@ -122,10 +129,7 @@ mod tests {
     fn a_conditional_jump_and_a_movabs_are_wildcarded_too() {
         let bytes = [0x0F, 0x84, 1, 2, 3, 4, 0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8];
         let signature = signature_at(&bytes, 0, bytes.len());
-        assert_eq!(
-            signature,
-            "0F 84 ?? ?? ?? ?? 48 B8 ?? ?? ?? ?? ?? ?? ?? ??"
-        );
+        assert_eq!(signature, "0F 84 ?? ?? ?? ?? 48 B8 ?? ?? ?? ?? ?? ?? ?? ??");
     }
 
     #[test]

@@ -28,7 +28,11 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     if (ptr as u64).saturating_add(texture.size) > end {
         return None;
     }
-    crate::counters::memory::read(crate::counters::memory::Reader::Detile, ptr as u64, texture.size);
+    crate::counters::memory::read(
+        crate::counters::memory::Reader::Detile,
+        ptr as u64,
+        texture.size,
+    );
     let mip = layout.mips.first()?;
     let row = mip.width as usize * layout.desc.element_bytes as usize;
     let rows = mip.height as usize;
@@ -38,7 +42,9 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     // SAFETY: the texture's whole layout lies in readable memory (checked).
     let tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
     let mut linear = vec![0u8; row * rows];
-    layout.detile(tiled, 0, 0, &mut linear, row, row * rows).ok()?;
+    layout
+        .detile(tiled, 0, 0, &mut linear, row, row * rows)
+        .ok()?;
     Some(linear)
 }
 
@@ -57,7 +63,10 @@ static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Notes that the image for `key` was just filled from `start..start + len`.
 pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
-    UPLOADED.lock().get_or_insert_with(Default::default).insert(key);
+    UPLOADED
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(key);
     // A texture the GPU writes is the GPU's: its memory is not what it
     // shows, and making it again from there would undo what was drawn (an
     // R8 target remade from memory every frame turned the picture black).
@@ -130,19 +139,25 @@ pub(crate) fn stale(key: usize) -> bool {
 /// memory as it is now. The old image may still be named by a list in flight,
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
 pub(crate) fn retire(key: usize) {
-    if !UPLOADED.lock().as_mut().is_some_and(|set| set.remove(&key)) {
-        return;
-    }
+    UPLOADED.lock().as_mut().map(|set| set.remove(&key));
     if let Some(made) = MADE_FROM.lock().as_mut() {
         made.remove(&key);
+    }
+    if let Some(descriptions) = super::DESCRIPTIONS.lock().as_mut() {
+        descriptions.remove(&key);
     }
     if let Some(shadows) = SHADOWS.lock().as_mut() {
         shadows.remove(&key);
     }
-    let target = TARGETS.lock().as_mut().and_then(|targets| targets.remove(&key));
+    let target = TARGETS
+        .lock()
+        .as_mut()
+        .and_then(|targets| targets.remove(&key));
     if let Some(target) = target {
         let d = target.image.description();
-        crate::counters::image_gone(victory_vulkan::upload::byte_size(d.format, d.width, d.height).unwrap_or(0));
+        crate::counters::image_gone(
+            victory_vulkan::upload::byte_size(d.format, d.width, d.height).unwrap_or(0),
+        );
         crate::remap::retire(Box::new(target));
     }
 }
@@ -154,11 +169,15 @@ static MAPPED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None
 
 /// What a mapped texture's image was made from: `(start, bytes, when last
 /// compared)`.
-static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> = Mutex::new(None);
+static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> =
+    Mutex::new(None);
 
 /// Notes that the title mapped the texture `key`.
 pub(crate) fn note_mapped(key: usize) {
-    MAPPED.lock().get_or_insert_with(Default::default).insert(key);
+    MAPPED
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(key);
 }
 
 /// Keeps the bytes a mapped texture's image was just made from.
@@ -187,13 +206,27 @@ fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
     if now == then {
         return None;
     }
-    let first_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).position(|(a, b)| a != b)?;
-    let last_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).rposition(|(a, b)| a != b)?;
+    let first_block = now
+        .chunks(BLOCK)
+        .zip(then.chunks(BLOCK))
+        .position(|(a, b)| a != b)?;
+    let last_block = now
+        .chunks(BLOCK)
+        .zip(then.chunks(BLOCK))
+        .rposition(|(a, b)| a != b)?;
     let within = |block: usize| (block * BLOCK, ((block + 1) * BLOCK).min(len));
     let (lo, hi) = within(first_block);
-    let first = lo + now[lo..hi].iter().zip(&then[lo..hi]).position(|(a, b)| a != b)?;
+    let first = lo
+        + now[lo..hi]
+            .iter()
+            .zip(&then[lo..hi])
+            .position(|(a, b)| a != b)?;
     let (lo, hi) = within(last_block);
-    let last = lo + now[lo..hi].iter().zip(&then[lo..hi]).rposition(|(a, b)| a != b)?;
+    let last = lo
+        + now[lo..hi]
+            .iter()
+            .zip(&then[lo..hi])
+            .rposition(|(a, b)| a != b)?;
     Some((first, last))
 }
 
@@ -233,7 +266,9 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // gets one per frame.
         const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(4);
         static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if checked.elapsed() < CHECK_EVERY && !*EVERY.get_or_init(|| std::env::var_os("VICTORY_GLYPH_EVERY").is_some()) {
+        if checked.elapsed() < CHECK_EVERY
+            && !*EVERY.get_or_init(|| std::env::var_os("VICTORY_GLYPH_EVERY").is_some())
+        {
             return;
         }
         *checked = std::time::Instant::now();
@@ -241,7 +276,11 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // which the title keeps alive while it is in use; the length is the
         // one it was uploaded with.
         let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
-        crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, *start, bytes.len() as u64);
+        crate::counters::memory::read(
+            crate::counters::memory::Reader::MappedCompare,
+            *start,
+            bytes.len() as u64,
+        );
         let Some((first, last)) = changed_span(now, bytes) else {
             return;
         };
@@ -249,13 +288,14 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // on writing the memory meanwhile.
         (now.to_vec(), first, last)
     };
-    let linear = crate::resource::texture_memory(key as crate::object::This).is_some_and(|(_, desc)| {
-        crate::resource::texture_layout(&desc).is_none_or(|t| {
-            t.planes
-                .first()
-                .is_none_or(|p| p.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR)
-        })
-    });
+    let linear =
+        crate::resource::texture_memory(key as crate::object::This).is_some_and(|(_, desc)| {
+            crate::resource::texture_layout(&desc).is_none_or(|t| {
+                t.planes.first().is_none_or(|p| {
+                    p.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+                })
+            })
+        });
     if !linear {
         return;
     }
@@ -278,7 +318,12 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         let block_h = d.height.div_ceil((whole / row) as u32).max(1);
         let (top, bottom) = (first as u64 / row, last as u64 / row + 1);
         let y = top as u32 * block_h;
-        let rect = (0, y, d.width, ((bottom - top) as u32 * block_h).min(d.height - y));
+        let rect = (
+            0,
+            y,
+            d.width,
+            ((bottom - top) as u32 * block_h).min(d.height - y),
+        );
         // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
         unsafe { victory_vulkan::upload::refresh_region(device, image, snapshot.as_ptr(), rect) }
             .map(|()| (rect.1, rect.1 + rect.3))
@@ -291,7 +336,13 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() || std::env::var_os("VICTORY_GLYPH_TRACE").is_some() {
-                tracing::info!(n, frame = crate::frame::current(), key = format_args!("{key:#x}"), ?rows, "a mapped texture's written rows reached its image");
+                tracing::info!(
+                    n,
+                    frame = crate::frame::current(),
+                    key = format_args!("{key:#x}"),
+                    ?rows,
+                    "a mapped texture's written rows reached its image"
+                );
             }
         }
         Err(why) => {
@@ -334,6 +385,10 @@ mod tests {
         assert!(!stale(7), "taken once");
         assert!(!stale(8));
         retire(8);
-        assert_eq!(memory_changed(0x4000, 0x5000), 0, "retired: no longer made from it");
+        assert_eq!(
+            memory_changed(0x4000, 0x5000),
+            0,
+            "retired: no longer made from it"
+        );
     }
 }

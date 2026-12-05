@@ -211,7 +211,11 @@ impl Bindings {
     pub fn to_toml(&self) -> String {
         let mut out = String::from("# victory keyboard bindings\n\n[keys]\n");
         for button in Button::ALL {
-            out.push_str(&format!("{} = \"{}\"\n", button.name(), self.key(button).name()));
+            out.push_str(&format!(
+                "{} = \"{}\"\n",
+                button.name(),
+                self.key(button).name()
+            ));
         }
         out.push_str("\n[look]\n");
         out.push_str(&format!("mouse = {}\n", self.look.mouse));

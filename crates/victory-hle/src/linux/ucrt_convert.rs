@@ -71,7 +71,9 @@ fn parse_int(byte_at: impl Fn(usize) -> u8, base: i32) -> Parsed {
         if digit >= base as u32 {
             break;
         }
-        value = value.saturating_mul(base as u128).saturating_add(u128::from(digit));
+        value = value
+            .saturating_mul(base as u128)
+            .saturating_add(u128::from(digit));
         at += 1;
     }
     Parsed {
@@ -85,7 +87,12 @@ fn parse_int(byte_at: impl Fn(usize) -> u8, base: i32) -> Parsed {
 #[inline]
 unsafe fn parse_narrow(text: *const u8, base: i32) -> Parsed {
     if text.is_null() {
-        return Parsed { value: 0, negative: false, at: 0, empty: true };
+        return Parsed {
+            value: 0,
+            negative: false,
+            at: 0,
+            empty: true,
+        };
     }
     parse_int(|i| unsafe { *text.add(i) }, base)
 }
@@ -93,12 +100,21 @@ unsafe fn parse_narrow(text: *const u8, base: i32) -> Parsed {
 #[inline]
 unsafe fn parse_wide(text: *const u16, base: i32) -> Parsed {
     if text.is_null() {
-        return Parsed { value: 0, negative: false, at: 0, empty: true };
+        return Parsed {
+            value: 0,
+            negative: false,
+            at: 0,
+            empty: true,
+        };
     }
     parse_int(
         |i| {
             let u = unsafe { text.add(i).read_unaligned() };
-            if u == 0 { 0 } else { u8::try_from(u).unwrap_or(b'?') }
+            if u == 0 {
+                0
+            } else {
+                u8::try_from(u).unwrap_or(b'?')
+            }
         },
         base,
     )
@@ -172,7 +188,10 @@ unsafe fn parse_double_narrow(text: *const u8) -> (f64, usize) {
     }
     // SAFETY: `start..exponent_end` is all ASCII bytes before NUL inside `text`.
     let slice = unsafe { std::slice::from_raw_parts(text.add(start), exponent_end - start) };
-    match std::str::from_utf8(slice).ok().and_then(|s| s.parse::<f64>().ok()) {
+    match std::str::from_utf8(slice)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
         Some(value) => (value, exponent_end),
         None => (0.0, start),
     }
@@ -221,15 +240,13 @@ fn narrow_to(parsed: &Parsed, bits: u32, signed: bool) -> i64 {
         parsed.value
     };
     let value = if parsed.negative {
-        i128::try_from(magnitude).unwrap_or(i128::MAX).wrapping_neg()
+        i128::try_from(magnitude)
+            .unwrap_or(i128::MAX)
+            .wrapping_neg()
     } else {
         i128::try_from(magnitude).unwrap_or(i128::MAX)
     };
-    let low = if signed {
-        -(limit as i128)
-    } else {
-        0
-    };
+    let low = if signed { -(limit as i128) } else { 0 };
     let high = if signed {
         limit as i128 - 1
     } else {
@@ -269,7 +286,11 @@ pub unsafe extern "win64" fn strtoll(text: *const c_char, end: *mut *mut c_char,
 }
 
 /// `strtoull`.
-pub unsafe extern "win64" fn strtoull(text: *const c_char, end: *mut *mut c_char, base: i32) -> u64 {
+pub unsafe extern "win64" fn strtoull(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: i32,
+) -> u64 {
     let ptr = text.cast::<u8>();
     // SAFETY: the title's own NUL-terminated string.
     let parsed = unsafe { parse_narrow(ptr, base) };
@@ -278,7 +299,11 @@ pub unsafe extern "win64" fn strtoull(text: *const c_char, end: *mut *mut c_char
 }
 
 /// `_strtoi64`: the CRT's own name for [`strtoll`].
-pub unsafe extern "win64" fn _strtoi64(text: *const c_char, end: *mut *mut c_char, base: i32) -> i64 {
+pub unsafe extern "win64" fn _strtoi64(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: i32,
+) -> i64 {
     // SAFETY: forwarded.
     unsafe { strtoll(text, end, base) }
 }
@@ -378,7 +403,11 @@ unsafe fn itoa(value: i32, buffer: *mut c_char, size: usize, radix: i32) -> *mut
     }
     while left > 0 {
         let digit = (left % radix as u32) as u8;
-        digits[len] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+        digits[len] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
         len += 1;
         left /= radix as u32;
     }
@@ -423,11 +452,7 @@ pub unsafe extern "win64" fn _itoa_s(
 ) -> i32 {
     // SAFETY: the caller's own buffer and its size.
     let done = unsafe { itoa(value, buffer, size, radix) };
-    if done.is_null() {
-        EINVAL
-    } else {
-        0
-    }
+    if done.is_null() { EINVAL } else { 0 }
 }
 
 /// `btowc`: one byte to one unit in the C locale; `WEOF` for a byte that is
@@ -440,7 +465,11 @@ pub extern "win64" fn btowc(byte: i32) -> u16 {
 }
 
 /// `wcstombs`: units to bytes, one at a time, up to `count`, NUL-terminated.
-pub unsafe extern "win64" fn wcstombs(buffer: *mut c_char, text: *const u16, count: usize) -> usize {
+pub unsafe extern "win64" fn wcstombs(
+    buffer: *mut c_char,
+    text: *const u16,
+    count: usize,
+) -> usize {
     if text.is_null() {
         return 0;
     }
@@ -512,10 +541,7 @@ pub unsafe extern "win64" fn wcstombs_s(
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "ucrt-convert",
-        dlls: &[
-            "api-ms-win-crt-convert-l1-1-0.dll",
-            "ucrtbase.dll",
-        ],
+        dlls: &["api-ms-win-crt-convert-l1-1-0.dll", "ucrtbase.dll"],
         exports: vec![
             hle_export!(strtol),
             hle_export!(strtoul),

@@ -94,13 +94,7 @@ impl PixelStats {
     /// Writes a 32-px-padded crop PNG (`<stem>-crop.png`) around `non_common_bbox`
     /// when non-background pixels cover a small region (`0% < pct < 25%`) of a
     /// real frame (`>= 64x64`), so UI elements in a 4K screenshot are legible 1:1.
-    pub fn write_crop(
-        &mut self,
-        source: &std::path::Path,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) {
+    pub fn write_crop(&mut self, source: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
         let Some([x0, y0, x1, y1]) = self.non_common_bbox else {
             return;
         };

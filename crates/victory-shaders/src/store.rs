@@ -152,7 +152,10 @@ mod tests {
         let store = Store::open(dir.path().join("shaders")).expect("a store");
         store.publish(b"one", &[b"m".to_vec()]).expect("published");
         assert!(store.modules(b"one").is_some());
-        assert!(store.modules(b"two").is_none(), "content-addressed, not by name");
+        assert!(
+            store.modules(b"two").is_none(),
+            "content-addressed, not by name"
+        );
         assert!(!store.contains(b"two"));
     }
 

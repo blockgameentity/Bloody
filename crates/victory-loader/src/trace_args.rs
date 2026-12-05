@@ -53,17 +53,9 @@ pub fn kind_of(name: &str) -> PreviewKind {
         | "OpenFileMappingW"
         | "_wfopen" => PreviewKind::Utf16A,
 
-        "GetFileAttributesA"
-        | "CreateFileA"
-        | "DeleteFileA"
-        | "CreateDirectoryA"
-        | "FindFirstFileA"
-        | "LoadLibraryA"
-        | "LoadLibraryExA"
-        | "GetModuleHandleA"
-        | "OutputDebugStringA"
-        | "fopen"
-        | "getenv" => PreviewKind::AsciiA,
+        "GetFileAttributesA" | "CreateFileA" | "DeleteFileA" | "CreateDirectoryA"
+        | "FindFirstFileA" | "LoadLibraryA" | "LoadLibraryExA" | "GetModuleHandleA"
+        | "OutputDebugStringA" | "fopen" | "getenv" => PreviewKind::AsciiA,
 
         "GetProcAddress" => PreviewKind::AsciiB,
         "MultiByteToWideChar" => PreviewKind::AsciiC,

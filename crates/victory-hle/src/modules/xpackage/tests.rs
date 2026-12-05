@@ -41,8 +41,7 @@ fn the_installation_is_complete_and_alone() {
         this
     ));
 
-    type Find =
-        extern "win64" fn(This, *const c_char, u32, *const c_void, *mut u32) -> HRESULT;
+    type Find = extern "win64" fn(This, *const c_char, u32, *const c_void, *mut u32) -> HRESULT;
     let mut availability = 9;
     let ours = format!("{}\0", identifier());
     let find = method::<Find>(&OBJECT, 0x60);

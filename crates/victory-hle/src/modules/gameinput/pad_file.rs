@@ -50,20 +50,39 @@ fn button(name: &str) -> Option<u32> {
 fn line(text: &str, read: Instant) -> Option<Press> {
     let mut words = text.split_whitespace();
     let bit = button(words.next()?)?;
-    let mut seconds = || words.next().and_then(|w| w.parse::<f64>().ok()).and_then(|s| Duration::try_from_secs_f64(s).ok());
-    let hold = seconds().unwrap_or(Duration::from_millis(500)).min(Duration::from_secs(60));
+    let mut seconds = || {
+        words
+            .next()
+            .and_then(|w| w.parse::<f64>().ok())
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+    };
+    let hold = seconds()
+        .unwrap_or(Duration::from_millis(500))
+        .min(Duration::from_secs(60));
     let after = seconds().unwrap_or_default().min(Duration::from_secs(600));
-    Some(Press { from: read + after, to: read + after + hold, bit })
+    Some(Press {
+        from: read + after,
+        to: read + after + hold,
+        bit,
+    })
 }
 
 /// The buttons the file holds down now (0 when `VICTORY_PAD_FILE` is unset).
 pub(super) fn buttons() -> u32 {
     let mut guard = LIVE.lock();
     if guard.is_none() {
-        let Some(path) = std::env::var_os("VICTORY_PAD_FILE") else { return 0 };
+        let Some(path) = std::env::var_os("VICTORY_PAD_FILE") else {
+            return 0;
+        };
         tracing::info!(file = %std::path::Path::new(&path).display(), "pad presses are read from a file as it grows (VICTORY_PAD_FILE)");
         let at = std::fs::metadata(&path).map_or(0, |m| m.len());
-        *guard = Some(Live { path: path.into(), at, rest: String::new(), checked: Instant::now(), held: Vec::new() });
+        *guard = Some(Live {
+            path: path.into(),
+            at,
+            rest: String::new(),
+            checked: Instant::now(),
+            held: Vec::new(),
+        });
     }
     let Some(live) = guard.as_mut() else { return 0 };
     let now = Instant::now();
@@ -89,7 +108,10 @@ pub(super) fn buttons() -> u32 {
         }
     }
     live.held.retain(|p| now < p.to);
-    live.held.iter().filter(|p| p.from <= now).fold(0, |bits, p| bits | p.bit)
+    live.held
+        .iter()
+        .filter(|p| p.from <= now)
+        .fold(0, |bits, p| bits | p.bit)
 }
 
 #[cfg(test)]
@@ -100,9 +122,19 @@ mod tests {
     fn lines() {
         let t = Instant::now();
         let p = line("A", t).unwrap();
-        assert_eq!((p.bit, p.to - p.from), (super::super::A, Duration::from_millis(500)));
+        assert_eq!(
+            (p.bit, p.to - p.from),
+            (super::super::A, Duration::from_millis(500))
+        );
         let p = line("menu 1.5 2", t).unwrap();
-        assert_eq!((p.bit, p.from - t, p.to - p.from), (super::super::MENU, Duration::from_secs(2), Duration::from_millis(1500)));
+        assert_eq!(
+            (p.bit, p.from - t, p.to - p.from),
+            (
+                super::super::MENU,
+                Duration::from_secs(2),
+                Duration::from_millis(1500)
+            )
+        );
         assert!(line("nope", t).is_none());
     }
 }

@@ -16,10 +16,19 @@ const REPORT_TIMEOUT_NS: u64 = 2_000_000_000;
 fn flags_text(flags: vk::DeviceFaultFlagsKHR) -> String {
     let names = [
         (vk::DeviceFaultFlagsKHR::FLAG_DEVICE_LOST, "DEVICE_LOST"),
-        (vk::DeviceFaultFlagsKHR::FLAG_MEMORY_ADDRESS, "MEMORY_ADDRESS"),
-        (vk::DeviceFaultFlagsKHR::FLAG_INSTRUCTION_ADDRESS, "INSTRUCTION_ADDRESS"),
+        (
+            vk::DeviceFaultFlagsKHR::FLAG_MEMORY_ADDRESS,
+            "MEMORY_ADDRESS",
+        ),
+        (
+            vk::DeviceFaultFlagsKHR::FLAG_INSTRUCTION_ADDRESS,
+            "INSTRUCTION_ADDRESS",
+        ),
         (vk::DeviceFaultFlagsKHR::FLAG_VENDOR, "VENDOR"),
-        (vk::DeviceFaultFlagsKHR::FLAG_WATCHDOG_TIMEOUT, "WATCHDOG_TIMEOUT"),
+        (
+            vk::DeviceFaultFlagsKHR::FLAG_WATCHDOG_TIMEOUT,
+            "WATCHDOG_TIMEOUT",
+        ),
         (vk::DeviceFaultFlagsKHR::FLAG_OVERFLOW, "OVERFLOW"),
     ];
     let on: Vec<&str> = names
@@ -27,7 +36,11 @@ fn flags_text(flags: vk::DeviceFaultFlagsKHR) -> String {
         .filter(|(bit, _)| flags.contains(*bit))
         .map(|(_, name)| *name)
         .collect();
-    if on.is_empty() { "none".to_owned() } else { on.join("|") }
+    if on.is_empty() {
+        "none".to_owned()
+    } else {
+        on.join("|")
+    }
 }
 
 fn address_line(what: &str, a: &vk::DeviceFaultAddressInfoKHR) -> String {
@@ -52,15 +65,27 @@ impl Device {
         // SAFETY: the extension is enabled on this device (checked above); a
         // null info array asks for the number of reports.
         let first = unsafe {
-            get(self.device().handle(), REPORT_TIMEOUT_NS, &mut count, std::ptr::null_mut())
+            get(
+                self.device().handle(),
+                REPORT_TIMEOUT_NS,
+                &mut count,
+                std::ptr::null_mut(),
+            )
         };
         if first != vk::Result::SUCCESS && first != vk::Result::INCOMPLETE {
-            return Some(vec![format!("vkGetDeviceFaultReportsKHR (count): {first:?}")]);
+            return Some(vec![format!(
+                "vkGetDeviceFaultReportsKHR (count): {first:?}"
+            )]);
         }
         let mut reports = vec![vk::DeviceFaultInfoKHR::default(); count as usize];
         // SAFETY: `reports` holds the `count` entries the first call named.
         let second = unsafe {
-            get(self.device().handle(), REPORT_TIMEOUT_NS, &mut count, reports.as_mut_ptr())
+            get(
+                self.device().handle(),
+                REPORT_TIMEOUT_NS,
+                &mut count,
+                reports.as_mut_ptr(),
+            )
         };
         let mut out = vec![format!(
             "device fault: KHR {count} report(s) ({second:?}, count call {first:?})"
@@ -68,17 +93,21 @@ impl Device {
         for (i, r) in reports.iter().take(count as usize).enumerate() {
             // SAFETY: the driver wrote NUL-terminated descriptions into the arrays.
             let description = unsafe { CStr::from_ptr(r.description.as_ptr()) }.to_string_lossy();
-            let vendor = unsafe { CStr::from_ptr(r.vendor_info.description.as_ptr()) }
-                .to_string_lossy();
+            let vendor =
+                unsafe { CStr::from_ptr(r.vendor_info.description.as_ptr()) }.to_string_lossy();
             out.push(format!(
                 "device fault: report {i} group {} flags {} {description}",
                 r.group_id,
                 flags_text(r.flags)
             ));
-            if r.flags.contains(vk::DeviceFaultFlagsKHR::FLAG_MEMORY_ADDRESS) {
+            if r.flags
+                .contains(vk::DeviceFaultFlagsKHR::FLAG_MEMORY_ADDRESS)
+            {
                 out.push(address_line("address", &r.fault_address_info));
             }
-            if r.flags.contains(vk::DeviceFaultFlagsKHR::FLAG_INSTRUCTION_ADDRESS) {
+            if r.flags
+                .contains(vk::DeviceFaultFlagsKHR::FLAG_INSTRUCTION_ADDRESS)
+            {
                 out.push(address_line("address", &r.instruction_address_info));
             }
             if r.flags.contains(vk::DeviceFaultFlagsKHR::FLAG_VENDOR) {

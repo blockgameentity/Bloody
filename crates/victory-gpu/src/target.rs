@@ -41,32 +41,40 @@ pub(crate) struct Target {
 /// The images made so far, by the title resource they stand for.
 static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
 
+/// The description each image was made for. A resource handle can be reused
+/// for another texture: answering with the old image then binds the wrong
+/// shape and leaves the new one leaking on every bind.
+static DESCRIPTIONS: Mutex<Option<HashMap<usize, ResourceDesc>>> = Mutex::new(None);
+
+/// Descriptions Vulkan cannot express, by resource. These cannot become
+/// valid on a later call, and retrying millions of them dominated world-load
+/// CPU and memory growth.
+static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mutex::new(None);
+
 /// The images whose content came from title memory ([`sampled_view`],
 /// [`sampled_placed_view`]), by the same key: only these may be refreshed
 /// from it ([`refresh`]). A render target's content is the GPU's, and copying
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+mod keep;
 #[cfg(not(windows))]
 mod level;
-mod keep;
 mod made;
 mod placed;
 mod refused;
 mod shown;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
-pub(crate) use shown::source as shown_source;
-pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
 use made::{linear_mip0, span, uploaded};
+pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
+pub(crate) use shown::source as shown_source;
 
 /// How many were made and how many could not be, for a run's report: a
 /// texture Vulkan cannot express is refused by
 /// [`ResourceDesc::vulkan_image`] and this is where that shows.
-static COUNTS: [std::sync::atomic::AtomicU64; 2] = [
-    const { std::sync::atomic::AtomicU64::new(0) };
-    2
-];
+static COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The image standing in for `resource`, made on `device` if it is not there
 /// yet.
@@ -81,16 +89,35 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     if key == 0 {
         return None;
     }
-    if let Some(targets) = TARGETS.lock().as_ref() {
-        // The title's resource outlives its image here: a released resource
-        // frees it with the image (`Drop`), so a key that is present is live.
-        if targets.contains_key(&key) {
+    let current = TARGETS
+        .lock()
+        .as_ref()
+        .is_some_and(|targets| targets.contains_key(&key));
+    if current {
+        let same = DESCRIPTIONS
+            .lock()
+            .as_ref()
+            .and_then(|descriptions| descriptions.get(&key))
+            == Some(desc);
+        if same {
             return Some(());
         }
+        made::retire(key);
+    }
+    if UNSUPPORTED
+        .lock()
+        .as_ref()
+        .is_some_and(|refused| refused.contains(desc))
+    {
+        return None;
     }
     let description = match desc.vulkan_image() {
         Ok(description) => description,
         Err(why) => {
+            UNSUPPORTED
+                .lock()
+                .get_or_insert_with(Default::default)
+                .insert(*desc);
             if COUNTS[1].fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(%why, "a title texture has no Vulkan image");
             }
@@ -129,7 +156,9 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     };
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let (format, width, height) = (description.format, description.width, description.height);
-    crate::counters::image_made(victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0));
+    crate::counters::image_made(
+        victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0),
+    );
     tracing::info!(
         resources = made,
         key = format_args!("{key:#x}"),
@@ -142,8 +171,17 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     // A second thread may have made the same key while this one was in the
     // driver: the first image stays (its staged copy may be on the queue),
     // and the loser is dropped here, before any list can name it.
-    if let Some(target) = keep::keep_first(TARGETS.lock().get_or_insert_with(HashMap::new), key, Target { image, view }) {
+    if let Some(target) = keep::keep_first(
+        TARGETS.lock().get_or_insert_with(HashMap::new),
+        key,
+        Target { image, view },
+    ) {
         drop(target);
+    } else {
+        DESCRIPTIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(key, *desc);
     }
     Some(())
 }
@@ -217,9 +255,9 @@ pub(crate) fn write_png_of(
     let presented = shown.filter(|key| {
         PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
     });
-    let key = presented
-        .or_else(|| *LAST_COLOR.lock())
-        .ok_or_else(|| "no pass has opened on a title target, so there is nothing to screenshot".to_owned())?;
+    let key = presented.or_else(|| *LAST_COLOR.lock()).ok_or_else(|| {
+        "no pass has opened on a title target, so there is nothing to screenshot".to_owned()
+    })?;
     tracing::info!(
         shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
         read = format_args!("{key:#x}"),
@@ -299,7 +337,11 @@ pub(crate) fn write_png_of(
         // them: a channel order or an alpha the reader dropped is invisible in
         // "colours=1", and every conclusion drawn from a picture depends on
         // this being the target's own bytes.
-        let head: Vec<String> = rgba.chunks_exact(4).take(4).map(|p| format!("{p:02x?}")).collect();
+        let head: Vec<String> = rgba
+            .chunks_exact(4)
+            .take(4)
+            .map(|p| format!("{p:02x?}"))
+            .collect();
         tracing::info!(
             key = format_args!("{key:#x}"),
             width,
@@ -355,7 +397,8 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     let targets = TARGETS.lock();
     let target = targets.as_ref()?.get(&key)?;
     let img_desc = target.image.description();
-    let needed = victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
+    let needed =
+        victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
     // The driver reads `needed` bytes from `ptr` on the host, so a texture
     // whose memory is not readable that far faults inside the driver
     // (libnvidia-glcore), where our handler cannot name it. Such a texture is
@@ -471,7 +514,6 @@ pub(crate) fn missed_count() -> u64 {
     MISSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// After a copy wrote texels `(x, y, width, height)` of mip 0 into a
 /// texture's memory at `mip0`, copies that rectangle into its image, if the
 /// image exists and was filled from memory ([`UPLOADED`]). An image made
@@ -517,7 +559,10 @@ pub(crate) fn probe_dump(resource: usize) {
     let ramp = which == "ramp"
         && crate::resource::texture_memory(resource as This)
             .and_then(|(_, d)| d.vulkan_image().ok())
-            .is_some_and(|i| (i.width == 256 && i.height == 1 || i.width == 2 && i.height == 2) && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT");
+            .is_some_and(|i| {
+                (i.width == 256 && i.height == 1 || i.width == 2 && i.height == 2)
+                    && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT"
+            });
     let named = usize::from_str_radix(which.trim_start_matches("0x"), 16).ok() == Some(resource);
     if !(named || ramp || (which == "a8" && a8)) || (!ramp && STARTED.swap(true, Relaxed)) {
         return;
@@ -539,17 +584,29 @@ pub(crate) fn probe_dump(resource: usize) {
             // SAFETY: a probe on a texture this backend already uploaded whole.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(format!("{dir}/{}{n:04}.bin", if ramp { format!("{resource:x}-") } else { String::new() }), bytes);
+            let _ = std::fs::write(
+                format!(
+                    "{dir}/{}{n:04}.bin",
+                    if ramp {
+                        format!("{resource:x}-")
+                    } else {
+                        String::new()
+                    }
+                ),
+                bytes,
+            );
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
 }
-
 
 /// Whether the image kept for `resource` was made from title memory (a
 /// sampled bind did): its content is a copy of what the memory held, not what
 /// the GPU drew.
 #[cfg(not(windows))]
 pub(crate) fn made_from_memory(resource: This) -> bool {
-    UPLOADED.lock().as_ref().is_some_and(|set| set.contains(&(resource as usize)))
+    UPLOADED
+        .lock()
+        .as_ref()
+        .is_some_and(|set| set.contains(&(resource as usize)))
 }

@@ -46,7 +46,10 @@ impl<'a> Emitter<'a> {
             let Some(source) = *addr else {
                 return Err(unsupported(inst));
             };
-            let Some(Operand::Vector { reg: source_reg, .. }) = Some(source) else {
+            let Some(Operand::Vector {
+                reg: source_reg, ..
+            }) = Some(source)
+            else {
                 return Err(unsupported(inst));
             };
             let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(source_reg))) else {
@@ -106,8 +109,10 @@ impl<'a> Emitter<'a> {
         // within each half of 32 lanes, which is a shuffle with the group of
         // 32 kept.
         if name == "ds_bpermute_b32" {
-            let (Some(Operand::Vector { reg: address, .. }), Some(Operand::Vector { reg: source, .. })) =
-                (*addr, data.first().copied())
+            let (
+                Some(Operand::Vector { reg: address, .. }),
+                Some(Operand::Vector { reg: source, .. }),
+            ) = (*addr, data.first().copied())
             else {
                 return Err(unsupported(inst));
             };

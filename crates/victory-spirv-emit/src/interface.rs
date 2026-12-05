@@ -97,9 +97,7 @@ impl Interface {
         // as an Input"). The two rules are exact opposites, so the decoration
         // is stage-conditional rather than unconditional.
         if stage == Stage::Pixel {
-            module
-                .builder()
-                .decorate(lane.id, Decoration::Flat, &[]);
+            module.builder().decorate(lane.id, Decoration::Flat, &[]);
         }
         this.subgroup_lane_id = Some(Row {
             location: None,
@@ -350,7 +348,11 @@ impl Interface {
 
     /// Every `Location` an output row of this interface declares, sorted.
     pub fn output_locations(&self) -> Vec<u32> {
-        let mut all: Vec<u32> = self.outputs.values().filter_map(|row| row.location).collect();
+        let mut all: Vec<u32> = self
+            .outputs
+            .values()
+            .filter_map(|row| row.location)
+            .collect();
         all.sort_unstable();
         all.dedup();
         all

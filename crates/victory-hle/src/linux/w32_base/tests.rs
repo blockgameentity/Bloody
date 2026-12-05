@@ -156,7 +156,6 @@ fn the_epoch_is_zero() {
     assert_eq!(filetime_of(unix), EPOCH_100NS);
 }
 
-
 /// `VICTORY_FRAME_STEP` for one test, put back afterwards: the frame clock is
 /// a process-wide `OnceLock` read on its first use and never unset again, so
 /// one test per process owns it (nextest runs each test in its own process).
@@ -363,7 +362,11 @@ fn readers(mode: &str) {
             });
             at_a_present!("tick_count64", 1_000_000, GetTickCount64());
             // A message's `time`, which is `GetTickCount64`'s instant.
-            at_a_present!("message_time", 1_000_000, crate::linux::user32::tick() as u64);
+            at_a_present!(
+                "message_time",
+                1_000_000,
+                crate::linux::user32::tick() as u64
+            );
             at_a_present!("deadline", 1, titled_ns());
 
             // A wait's timeout is on the title's clock: one present of 16 ms
@@ -372,7 +375,10 @@ fn readers(mode: &str) {
             assert!(deadline.left().is_some(), "1 ms is still to come");
             let real = std::time::Instant::now();
             victory_core::frame_clock::note_present();
-            assert!(deadline.left().is_none(), "a present is 16 ms of the title's time");
+            assert!(
+                deadline.left().is_none(),
+                "a present is 16 ms of the title's time"
+            );
             assert!(
                 real.elapsed() < std::time::Duration::from_millis(50),
                 "the deadline moved without the host waiting: {:?}",

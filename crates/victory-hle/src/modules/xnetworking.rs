@@ -207,7 +207,13 @@ fn level() -> u32 {
 }
 
 extern "win64" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
-    put(out, ConnectivityHint { level: level(), ..ONLINE })
+    put(
+        out,
+        ConnectivityHint {
+            level: level(),
+            ..ONLINE
+        },
+    )
 }
 
 /// The hint and preferred port never change offline, so callbacks never run.
@@ -278,13 +284,8 @@ mod tests {
         assert_eq!(method::<Port>(&OBJECT, 0x28)(this, &mut b, &mut port), S_OK);
         assert_eq!(port, 3074);
 
-        type Register = extern "win64" fn(
-            This,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *mut u64,
-        ) -> HRESULT;
+        type Register =
+            extern "win64" fn(This, *const c_void, *mut c_void, *const c_void, *mut u64) -> HRESULT;
         type Unregister = extern "win64" fn(This, u64, bool) -> bool;
         let mut token = 0;
         assert_eq!(

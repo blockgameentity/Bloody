@@ -10,7 +10,11 @@ use crate::upload::level_bytes;
 
 /// Whether `image` can be written by host image copy on `device`.
 pub(crate) fn usable(device: &Device, image: &Image) -> bool {
-    device.extensions.host_image_copy && image.description().usage.contains(vk::ImageUsageFlags::HOST_TRANSFER)
+    device.extensions.host_image_copy
+        && image
+            .description()
+            .usage
+            .contains(vk::ImageUsageFlags::HOST_TRANSFER)
 }
 
 /// Vulkan 1.4 `hostImageCopy` fast path: transitions the image on the host and
@@ -116,21 +120,40 @@ pub(crate) unsafe fn host_refresh_region(
     // and vouched for by the caller); the image is in the layout named.
     unsafe { device.device().copy_memory_to_image(&info) }
         .map_err(|e| format!("vkCopyMemoryToImage (region): {e}"))?;
-    crate::stats::host_copy(u64::from(height.div_ceil(block_h)) * u64::from(width.div_ceil(block_w)) * element);
+    crate::stats::host_copy(
+        u64::from(height.div_ceil(block_h)) * u64::from(width.div_ceil(block_w)) * element,
+    );
     Ok(())
 }
 
 /// [`crate::upload::refresh_level`] by host copy.
-pub(crate) fn host_refresh_level(device: &Device, image: &Image, mip: u32, layer: u32, rows: &[u8]) -> Result<(), String> {
+pub(crate) fn host_refresh_level(
+    device: &Device,
+    image: &Image,
+    mip: u32,
+    layer: u32,
+    rows: &[u8],
+) -> Result<(), String> {
     let description = image.description();
     if mip >= description.mips || layer >= description.layers {
         return Err(format!("mip {mip} layer {layer} is outside the image"));
     }
-    let (width, height) = ((description.width >> mip).max(1), (description.height >> mip).max(1));
-    let needed = level_bytes(description.format, description.width, description.height, mip)
-        .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
+    let (width, height) = (
+        (description.width >> mip).max(1),
+        (description.height >> mip).max(1),
+    );
+    let needed = level_bytes(
+        description.format,
+        description.width,
+        description.height,
+        mip,
+    )
+    .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
     if (rows.len() as u64) < needed {
-        return Err(format!("{} bytes for a level that needs {needed}", rows.len()));
+        return Err(format!(
+            "{} bytes for a level that needs {needed}",
+            rows.len()
+        ));
     }
     let region = [vk::MemoryToImageCopy::default()
         .host_pointer(rows.as_ptr().cast())
@@ -144,7 +167,11 @@ pub(crate) fn host_refresh_level(device: &Device, image: &Image, mip: u32, layer
                 .layer_count(1),
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-        .image_extent(vk::Extent3D { width, height, depth: 1 })];
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })];
     let info = vk::CopyMemoryToImageInfo::default()
         .dst_image(image.handle())
         .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -152,7 +179,8 @@ pub(crate) fn host_refresh_level(device: &Device, image: &Image, mip: u32, layer
     // SAFETY: `rows` covers the level (checked above) and outlives the
     // synchronous host copy; the image is in the layout named, and the level
     // and layer are inside it.
-    unsafe { device.device().copy_memory_to_image(&info) }.map_err(|e| format!("vkCopyMemoryToImage (level): {e}"))?;
+    unsafe { device.device().copy_memory_to_image(&info) }
+        .map_err(|e| format!("vkCopyMemoryToImage (level): {e}"))?;
     crate::stats::host_copy(needed);
     Ok(())
 }

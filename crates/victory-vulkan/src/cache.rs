@@ -191,7 +191,9 @@ impl Cache {
             return Ok(false);
         };
         let data = self.data()?;
-        if data.is_empty() || data.len() == self.saved_len.load(std::sync::atomic::Ordering::Relaxed) {
+        if data.is_empty()
+            || data.len() == self.saved_len.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Ok(false);
         }
         // The same fingerprint `open` checked, not a fresh one: `save`
@@ -200,8 +202,8 @@ impl Cache {
         let fingerprint = self.fingerprint;
         let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
         let written = (|| {
-            let file = fs::File::create(&temporary)
-                .map_err(|e| format!("creating {temporary:?}: {e}"))?;
+            let file =
+                fs::File::create(&temporary).map_err(|e| format!("creating {temporary:?}: {e}"))?;
             let mut file = std::io::BufWriter::new(file);
             file.write_all(MAGIC)
                 .and_then(|()| file.write_all(&VERSION.to_ne_bytes()))
@@ -222,7 +224,8 @@ impl Cache {
             let _ = fs::remove_file(&temporary);
             return Err(e);
         }
-        self.saved_len.store(data.len(), std::sync::atomic::Ordering::Relaxed);
+        self.saved_len
+            .store(data.len(), std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(?path, bytes = data.len(), "pipeline cache written");
         Ok(true)
     }
@@ -255,7 +258,9 @@ fn remove_orphans(directory: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let pid = name.strip_prefix("pipeline.cache.").and_then(|r| r.strip_suffix(".new"));
+        let pid = name
+            .strip_prefix("pipeline.cache.")
+            .and_then(|r| r.strip_suffix(".new"));
         if let Some(pid) = pid.and_then(|p| p.parse::<u32>().ok())
             && !Path::new(&format!("/proc/{pid}")).exists()
         {

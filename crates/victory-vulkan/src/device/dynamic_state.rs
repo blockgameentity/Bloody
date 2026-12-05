@@ -126,12 +126,18 @@ pub(super) fn query(
             }
         };
     }
-    let (has_eds, has_eds3) = (has(vk::EXT_EXTENDED_DYNAMIC_STATE_NAME), has(vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME));
+    let (has_eds, has_eds3) = (
+        has(vk::EXT_EXTENDED_DYNAMIC_STATE_NAME),
+        has(vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME),
+    );
     link!(has_eds, eds);
     link!(has(vk::EXT_EXTENDED_DYNAMIC_STATE2_NAME), eds2);
     link!(has_eds3, eds3);
     link!(has(vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME), vid);
-    link!(has(vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME), unused);
+    link!(
+        has(vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME),
+        unused
+    );
     link!(
         has(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME) && has(vk::KHR_PIPELINE_LIBRARY_NAME),
         gpl
@@ -166,7 +172,10 @@ pub(super) fn query(
     // The two properties the plan relies on, one query for both.
     let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
     let mut eds3_props = vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT::default();
-    let (has_gpl, mut ptail) = (gpl.graphics_pipeline_library == vk::TRUE, std::ptr::null_mut());
+    let (has_gpl, mut ptail) = (
+        gpl.graphics_pipeline_library == vk::TRUE,
+        std::ptr::null_mut(),
+    );
     if has_gpl {
         gpl_props.p_next = ptail;
         ptail = std::ptr::from_mut(&mut gpl_props).cast::<c_void>();
@@ -212,19 +221,31 @@ impl Offered {
                 names.push(name);
             }
         };
-        add(self.extended_dynamic_state, vk::EXT_EXTENDED_DYNAMIC_STATE_NAME);
+        add(
+            self.extended_dynamic_state,
+            vk::EXT_EXTENDED_DYNAMIC_STATE_NAME,
+        );
         add(
             self.extended_dynamic_state2 || self.extended_dynamic_state2_logic_op,
             vk::EXT_EXTENDED_DYNAMIC_STATE2_NAME,
         );
         add(self.eds3.count() > 0, vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME);
-        add(self.vertex_input_dynamic_state, vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME);
+        add(
+            self.vertex_input_dynamic_state,
+            vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME,
+        );
         add(
             self.dynamic_rendering_unused_attachments,
             vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME,
         );
-        add(self.graphics_pipeline_library, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME);
-        add(self.graphics_pipeline_library, vk::KHR_PIPELINE_LIBRARY_NAME);
+        add(
+            self.graphics_pipeline_library,
+            vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME,
+        );
+        add(
+            self.graphics_pipeline_library,
+            vk::KHR_PIPELINE_LIBRARY_NAME,
+        );
         add(self.shader_object, vk::EXT_SHADER_OBJECT_NAME);
         add(self.depth_clip_enable, vk::EXT_DEPTH_CLIP_ENABLE_NAME);
         add(self.depth_bias_control, vk::EXT_DEPTH_BIAS_CONTROL_NAME);
@@ -288,7 +309,10 @@ impl Chain {
         self.cache.pipeline_creation_cache_control =
             vk::Bool32::from(o.pipeline_creation_cache_control);
         link!(o.extended_dynamic_state, eds);
-        link!(o.extended_dynamic_state2 || o.extended_dynamic_state2_logic_op, eds2);
+        link!(
+            o.extended_dynamic_state2 || o.extended_dynamic_state2_logic_op,
+            eds2
+        );
         link!(e.count() > 0, eds3);
         link!(o.vertex_input_dynamic_state, vid);
         link!(o.dynamic_rendering_unused_attachments, unused);
@@ -318,7 +342,10 @@ mod tests {
         let some = Offered {
             extended_dynamic_state: true,
             graphics_pipeline_library: true,
-            eds3: Eds3 { polygon_mode: true, ..Eds3::default() },
+            eds3: Eds3 {
+                polygon_mode: true,
+                ..Eds3::default()
+            },
             ..Offered::default()
         };
         let names = some.extensions();
@@ -331,7 +358,10 @@ mod tests {
         let head = chain.link(&some, std::ptr::null_mut());
         assert!(!head.is_null());
         assert_eq!(chain.eds3.extended_dynamic_state3_polygon_mode, vk::TRUE);
-        assert_eq!(chain.eds3.extended_dynamic_state3_color_blend_enable, vk::FALSE);
+        assert_eq!(
+            chain.eds3.extended_dynamic_state3_color_blend_enable,
+            vk::FALSE
+        );
     }
 
     #[test]

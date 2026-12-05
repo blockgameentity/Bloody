@@ -71,11 +71,13 @@ impl Presenter {
         if !features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
             return Err(format!("{format:?} cannot be the source of a blit"));
         }
-        Ok(if features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
-            vk::Filter::LINEAR
-        } else {
-            vk::Filter::NEAREST
-        })
+        Ok(
+            if features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            },
+        )
     }
 
     /// Shows `source` in the window and presents.
@@ -224,7 +226,10 @@ impl Presenter {
         unsafe { device.begin_command_buffer(buffer, &begin) }
             .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
         let dst = self.swapchain.images()[index];
-        let (dw, dh) = (self.swapchain.extent().width, self.swapchain.extent().height);
+        let (dw, dh) = (
+            self.swapchain.extent().width,
+            self.swapchain.extent().height,
+        );
         let (x, y, w, h) = fit(source.extent.width, source.extent.height, dw, dh);
 
         let barrier = |image: vk::Image,
@@ -284,7 +289,9 @@ impl Presenter {
                 ),
             ],
         );
-        let black = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
+        let black = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        };
         // SAFETY: the image is ours and in the layout the clear names.
         unsafe {
             device.cmd_clear_color_image(
@@ -318,8 +325,16 @@ impl Presenter {
             ])
             .dst_subresource(layers())
             .dst_offsets([
-                vk::Offset3D { x: x as i32, y: y as i32, z: 0 },
-                vk::Offset3D { x: (x + w) as i32, y: (y + h) as i32, z: 1 },
+                vk::Offset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: 0,
+                },
+                vk::Offset3D {
+                    x: (x + w) as i32,
+                    y: (y + h) as i32,
+                    z: 1,
+                },
             ]);
         // SAFETY: both images are in the layouts named, with the usages the
         // swapchain and the title's targets were created with.
@@ -385,8 +400,7 @@ impl Presenter {
             )],
         );
         // SAFETY: the buffer is recording.
-        unsafe { device.end_command_buffer(buffer) }
-            .map_err(|e| format!("vkEndCommandBuffer: {e}"))
+        unsafe { device.end_command_buffer(buffer) }.map_err(|e| format!("vkEndCommandBuffer: {e}"))
     }
 }
 

@@ -251,7 +251,9 @@ pub fn admit(budget: &Budget) -> Result<Place, String> {
             budget.ram_per_run()
         ));
     }
-    Ok(Place { reserved_vram: budget.vram })
+    Ok(Place {
+        reserved_vram: budget.vram,
+    })
 }
 
 /// Takes a place for a run: the slot and the VRAM it was promised.

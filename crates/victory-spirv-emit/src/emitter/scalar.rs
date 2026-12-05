@@ -330,22 +330,26 @@ impl<'a> Emitter<'a> {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 // The second dword of each pair, read through the same
                 // register map the first came from.
-                let high_of = |this: &mut Self, b: &mut Builder, first: Id, operand: victory_shader::gfx10::Operand| {
-                    match operand {
-                        victory_shader::gfx10::Operand::Scalar { code, .. } => {
-                            let reg = super::operands::register_of(operand);
-                            let next = match reg {
-                                Reg::S(code) => Reg::S(code.wrapping_add(1)),
-                                other => other,
-                            };
-                            match inst.read(next).and_then(|v| this.load_i32(b, v)) {
-                                Some(id) => id,
-                                None => b.constant_i32(0),
+                let high_of =
+                    |this: &mut Self,
+                     b: &mut Builder,
+                     first: Id,
+                     operand: victory_shader::gfx10::Operand| {
+                        match operand {
+                            victory_shader::gfx10::Operand::Scalar { code, .. } => {
+                                let reg = super::operands::register_of(operand);
+                                let next = match reg {
+                                    Reg::S(code) => Reg::S(code.wrapping_add(1)),
+                                    other => other,
+                                };
+                                match inst.read(next).and_then(|v| this.load_i32(b, v)) {
+                                    Some(id) => id,
+                                    None => b.constant_i32(0),
+                                }
                             }
+                            _ => b.constant_i32(0),
                         }
-                        _ => b.constant_i32(0),
-                    }
-                };
+                    };
                 let a_high = high_of(self, b, a, src[0]);
                 let c_high = high_of(self, b, c, src.get(1).copied().unwrap_or(a_reg));
                 let low_a = b.bitcast(u32_, a);

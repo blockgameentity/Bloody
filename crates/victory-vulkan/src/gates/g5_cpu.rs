@@ -36,13 +36,26 @@ fn g5_cpu_side_is_in_bounds() {
 #[test]
 fn g5_shaders_validate() {
     for fmt in ["rgba32ui", "rg32ui"] {
-        let (Some(w), Some(r)) = (glsl(&writer(fmt), "comp"), glsl(READER, "comp")) else { return };
+        let (Some(w), Some(r)) = (glsl(&writer(fmt), "comp"), glsl(READER, "comp")) else {
+            return;
+        };
         for (name, words) in [("w", w), ("r", r)] {
-            let path = std::env::temp_dir().join(format!("victory-g5-{}-{fmt}-{name}.spv", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "victory-g5-{}-{fmt}-{name}.spv",
+                std::process::id()
+            ));
             let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(&path, bytes).unwrap();
-            if let Ok(out) = Command::new("spirv-val").args(["--target-env", "vulkan1.4"]).arg(&path).output() {
-                assert!(out.status.success(), "spirv-val {name} {fmt}: {}", String::from_utf8_lossy(&out.stderr));
+            if let Ok(out) = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.4"])
+                .arg(&path)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "spirv-val {name} {fmt}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
             let _ = std::fs::remove_file(path);
         }

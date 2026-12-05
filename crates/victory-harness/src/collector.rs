@@ -33,10 +33,14 @@ pub(crate) fn timeline_wait_ms(line: &str, wait: &AtomicU64) {
     let clean = strip_ansi(line);
     if clean.contains("the queue reached the value it was waiting for") {
         wait.store(0, Ordering::Release);
-    } else if let Some(at) = clean.find("still waiting for a timeline value")
+    } else if let Some(at) = clean
+        .find("still waiting for a timeline value")
         .and_then(|_| clean.find("waited_ms="))
     {
-        let digits: String = clean[at + 10..].chars().take_while(char::is_ascii_digit).collect();
+        let digits: String = clean[at + 10..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
         if let Ok(ms) = digits.parse() {
             wait.fetch_max(ms, Ordering::AcqRel);
         }
@@ -117,7 +121,6 @@ pub(crate) fn spawn_collector(
         }
     })
 }
-
 
 /// Everything one line of the child's output is checked against as it goes by,
 /// and where its text ends up. Borrowed by the read loop and by
@@ -226,7 +229,6 @@ fn parse_mapped_base(clean: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,13 +245,18 @@ mod tests {
     #[test]
     fn a_timeline_wait_grows_until_the_value_is_reached() {
         let wait = AtomicU64::new(0);
-        let still = |ms: u64| format!(
-            "\x1b[33m WARN\x1b[0m victory_gpu::record::shared: still waiting for a timeline value \x1b[3mwanted\x1b[0m=82 \x1b[3mat\x1b[0m=81 \x1b[3mwaited_ms\x1b[0m\x1b[2m=\x1b[0m{ms} submission=\"\""
-        );
+        let still = |ms: u64| {
+            format!(
+                "\x1b[33m WARN\x1b[0m victory_gpu::record::shared: still waiting for a timeline value \x1b[3mwanted\x1b[0m=82 \x1b[3mat\x1b[0m=81 \x1b[3mwaited_ms\x1b[0m\x1b[2m=\x1b[0m{ms} submission=\"\""
+            )
+        };
         timeline_wait_ms(&still(2000), &wait);
         timeline_wait_ms(&still(4000), &wait);
         assert_eq!(wait.load(Ordering::Acquire), 4000);
-        timeline_wait_ms("the queue reached the value it was waiting for wanted=82 after_ms=4100", &wait);
+        timeline_wait_ms(
+            "the queue reached the value it was waiting for wanted=82 after_ms=4100",
+            &wait,
+        );
         assert_eq!(wait.load(Ordering::Acquire), 0);
         timeline_wait_ms("frame presented frame=3", &wait);
         assert_eq!(wait.load(Ordering::Acquire), 0);

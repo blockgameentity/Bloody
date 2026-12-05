@@ -79,7 +79,10 @@ fn the_dynamic_state_groups_are_recorded_and_described() {
     let text = e.describe();
     assert!(text.contains(&format!("extended_dynamic_state3={}/10", e.eds3.count())));
     assert_eq!(text.contains("shader_object=yes"), e.shader_object);
-    assert_eq!(text.contains("graphics_pipeline_library=yes"), e.graphics_pipeline_library);
+    assert_eq!(
+        text.contains("graphics_pipeline_library=yes"),
+        e.graphics_pipeline_library
+    );
     // A fast link is only offered on a device that has libraries.
     assert!(!e.gpl_fast_linking || e.graphics_pipeline_library);
     // `vkCmdSetDepthClipEnableEXT` needs the feature behind it as well.

@@ -44,7 +44,11 @@ pub static SKIPPED: AtomicU32 = AtomicU32::new(0);
 
 /// How long the next wait is, after `unanswered` timeouts in a row.
 pub fn timeout_after(unanswered: u32) -> u32 {
-    if unanswered >= PATIENCE { 0 } else { TIMEOUT_MS }
+    if unanswered >= PATIENCE {
+        0
+    } else {
+        TIMEOUT_MS
+    }
 }
 
 /// What the counter becomes after a wait of `waited` ms that returned
@@ -76,7 +80,8 @@ pub unsafe extern "win64" fn wait(id: u32) -> u8 {
         let slot = ((context + 0xc8) as *const i32).read() as isize;
         let state = *((context as isize + slot * 40) as *const *const usize);
         let handle = *state;
-        let wait_for: extern "win64" fn(usize, u32) -> u32 = std::mem::transmute(*((base + WAIT_IMPORT) as *const usize));
+        let wait_for: extern "win64" fn(usize, u32) -> u32 =
+            std::mem::transmute(*((base + WAIT_IMPORT) as *const usize));
         let before = UNANSWERED.load(Ordering::Relaxed);
         let ms = timeout_after(before);
         if ms == 0 {

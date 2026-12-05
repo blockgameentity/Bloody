@@ -62,7 +62,10 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         VReadlaneB32 => (operands.sources[0].lane(crate::lane::readlane(b)), None),
         // `v_readfirstlane_b32`: the lowest lane EXEC enables, which is 32 or
         // more once the low half is disabled.
-        VReadfirstlaneB32 => (operands.sources[0].lane(crate::lane::first_active(operands.exec)), None),
+        VReadfirstlaneB32 => (
+            operands.sources[0].lane(crate::lane::first_active(operands.exec)),
+            None,
+        ),
 
         // Wrapping add/sub; carry out (unsigned) and overflow (signed) both
         // land in SCC on GFX10.

@@ -60,9 +60,20 @@ pub fn host_import_limits(device: &Device) -> Option<HostImportLimits> {
     query.p_next = std::ptr::from_mut(&mut host).cast();
     // SAFETY: the chain is locals that outlive the call; the extension is
     // enabled (checked above) and the instance is 1.1 or later.
-    unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut query) };
-    let max_size = if v11.max_memory_allocation_size == 0 { 1 << 30 } else { v11.max_memory_allocation_size };
-    Some(HostImportLimits { alignment: host.min_imported_host_pointer_alignment.max(4096), max_size })
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_properties2(device.physical(), &mut query)
+    };
+    let max_size = if v11.max_memory_allocation_size == 0 {
+        1 << 30
+    } else {
+        v11.max_memory_allocation_size
+    };
+    Some(HostImportLimits {
+        alignment: host.min_imported_host_pointer_alignment.max(4096),
+        max_size,
+    })
 }
 
 /// A heap of memory the CPU writes and the GPU reads, with no copy.
@@ -110,7 +121,8 @@ impl Mirror {
                 .instance()
                 .get_physical_device_memory_properties(device.physical())
         };
-        let Some(memory_type) = crate::resource::memory_type(u32::MAX, &properties.memory_types, want)
+        let Some(memory_type) =
+            crate::resource::memory_type(u32::MAX, &properties.memory_types, want)
         else {
             return Err(format!(
                 "no memory type is {want:?}: a title heap needs one the CPU writes and the GPU \
@@ -206,7 +218,6 @@ impl Mirror {
     }
 }
 
-
 /// A `VkBuffer` over a page range the *title* allocated, imported as device
 /// memory.
 ///
@@ -259,8 +270,8 @@ pub fn import(
     // ever be in a memory type that is host-visible, never `DEVICE_LOCAL`
     // (the pages are the title's own). The driver's list for this pointer is
     // the authority on which of its types can hold it.
-    let want = ash::vk::MemoryPropertyFlags::HOST_VISIBLE
-        | ash::vk::MemoryPropertyFlags::HOST_COHERENT;
+    let want =
+        ash::vk::MemoryPropertyFlags::HOST_VISIBLE | ash::vk::MemoryPropertyFlags::HOST_COHERENT;
     // SAFETY: the adapter belongs to this device's instance.
     let all = unsafe {
         device
@@ -292,8 +303,8 @@ pub fn import(
     // buffer whose `handleTypes` is empty). `p_next` is written by hand for
     // the same reason the device's feature chain is: this fork's `ash` has no
     // `push_next`.
-    let mut external = ash::vk::ExternalMemoryBufferCreateInfo::default()
-        .handle_types(external_type());
+    let mut external =
+        ash::vk::ExternalMemoryBufferCreateInfo::default().handle_types(external_type());
     let mut import = ash::vk::ImportMemoryHostPointerInfoEXT::default();
     // `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT` is 0x80: the
     // handle type `VK_EXT_external_memory_host` imports. 0x40000000 is not a
@@ -314,7 +325,11 @@ pub fn import(
     // memory type the driver said can have it, and `import` outlives the call.
     let memory = match unsafe { device.device().allocate_memory(&allocate, None) } {
         Ok(memory) => memory,
-        Err(e) => return Err(format!("vkAllocateMemory(import {bytes} bytes at {pointer:#x}): {e}")),
+        Err(e) => {
+            return Err(format!(
+                "vkAllocateMemory(import {bytes} bytes at {pointer:#x}): {e}"
+            ));
+        }
     };
     // The import needs a *device* address, not the host pointer: a shader
     // reaches this memory by `OpConvertUToPtr` on a device address, and a host

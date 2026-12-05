@@ -8,10 +8,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use parking_lot::Mutex;
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use parking_lot::Mutex;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};

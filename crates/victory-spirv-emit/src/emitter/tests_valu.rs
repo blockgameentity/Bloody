@@ -52,7 +52,15 @@ pub fn vop3m(op: u32, dst: u32, src: [u32; 3], m: Mods) -> Vec<u32> {
 }
 
 /// A VOP3P instruction: `opsel`/`opsel_hi`/`neg`/`neg_hi` as the ISA names them.
-pub fn vop3p(op: u32, dst: u32, src: [u32; 3], opsel: u32, opsel_hi: u32, neg: u32, neg_hi: u32) -> Vec<u32> {
+pub fn vop3p(
+    op: u32,
+    dst: u32,
+    src: [u32; 3],
+    opsel: u32,
+    opsel_hi: u32,
+    neg: u32,
+    neg_hi: u32,
+) -> Vec<u32> {
     vec![
         0xCC00_0000 | op << 16 | (opsel_hi >> 2 & 1) << 14 | opsel << 11 | neg_hi << 8 | dst,
         src[0] | src[1] << 9 | src[2] << 18 | (opsel_hi & 3) << 27 | neg << 29,
@@ -105,10 +113,14 @@ pub fn run_tail(parts: &[Vec<u32>], tail: &[u32]) -> Regs {
         vgprs: 16,
         layout: vec![],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let (module, registers) = crate::driver::translate_with_registers(&program).expect("it translates");
+    let (module, registers) =
+        crate::driver::translate_with_registers(&program).expect("it translates");
     if let Some(error) = super::tests::validate(&module) {
         panic!("the module is not valid SPIR-V: {error}");
     }
@@ -138,4 +150,3 @@ fn s_and_saveexec_b64_saves_the_whole_wave64_mask() {
     assert_eq!(r.get(Reg::S(2)), 1, "the saved pair as a register read");
     assert_eq!(r.get(Reg::S(3)), 1, "the restored exec_hi");
 }
-

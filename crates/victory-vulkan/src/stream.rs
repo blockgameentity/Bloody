@@ -566,7 +566,8 @@ impl Command {
                 offset,
                 stride,
             } => {
-                commands.copy_query_results_handle(*pool, *first, *count, *buffer, *offset, *stride);
+                commands
+                    .copy_query_results_handle(*pool, *first, *count, *buffer, *offset, *stride);
                 Some(())
             }
             _ => None,
@@ -690,7 +691,10 @@ impl Stream {
             if !crate::bisect::enabled(command, command_index) {
                 continue;
             }
-            let opens = matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. });
+            let opens = matches!(
+                command,
+                Command::BeginTarget { .. } | Command::BeginRendering { .. }
+            );
             if opens {
                 draws_in_pass = 0;
             }
@@ -706,7 +710,12 @@ impl Stream {
                 }
                 draws_in_pass += 1;
             }
-            if let Command::ClearTarget { image, format, value } = command {
+            if let Command::ClearTarget {
+                image,
+                format,
+                value,
+            } = command
+            {
                 // A title clear: inside the pass when it falls on one of the
                 // pass's attachments. Otherwise the pass is closed for the
                 // transfer clear and opened again over the same targets --
@@ -718,7 +727,13 @@ impl Stream {
                     crate::target_layout::record_clear(commands, *image, *format, *value, &open);
                     if let Some(begin) = last_begin {
                         begin.record(commands)?;
-                        if let Command::BeginTarget { color, depth, extent, .. } = begin {
+                        if let Command::BeginTarget {
+                            color,
+                            depth,
+                            extent,
+                            ..
+                        } = begin
+                        {
                             open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
                             open.depth = depth.map(|(i, _, f)| (i, f));
                             open.extent = *extent;
@@ -758,8 +773,7 @@ impl Stream {
                     | Command::DispatchIndirect { .. }
                     | Command::CopyImageRegion(_)
                     | Command::CopyImageToBuffer(_)
-            )
-                && commands.pass_is_open()
+            ) && commands.pass_is_open()
                 && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
                 && let Some(begin) = last_begin
             {
@@ -770,7 +784,13 @@ impl Stream {
                 run.clear();
                 command.record(commands)?;
                 begin.record(commands)?;
-                if let Command::BeginTarget { color, depth, extent, .. } = begin {
+                if let Command::BeginTarget {
+                    color,
+                    depth,
+                    extent,
+                    ..
+                } = begin
+                {
                     open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
                     open.depth = depth.map(|(i, _, f)| (i, f));
                     open.extent = *extent;
@@ -782,16 +802,31 @@ impl Stream {
                 commands.bind_graphics(last_bind.is_some());
                 continue;
             }
-            if let Command::BeginTarget { color, depth, extent, .. } = command {
+            if let Command::BeginTarget {
+                color,
+                depth,
+                extent,
+                ..
+            } = command
+            {
                 open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
                 open.depth = depth.map(|(i, _, f)| (i, f));
                 open.extent = *extent;
                 last_begin = Some(command);
             }
             match command {
-                Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, .. } => last_bind = Some(command),
-                Command::BindDescriptorSets { point: vk::PipelineBindPoint::GRAPHICS, .. }
-                | Command::PushDescriptorBuffer { point: vk::PipelineBindPoint::GRAPHICS, .. } => last_sets = Some(command),
+                Command::BindPipeline {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
+                } => last_bind = Some(command),
+                Command::BindDescriptorSets {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
+                }
+                | Command::PushDescriptorBuffer {
+                    point: vk::PipelineBindPoint::GRAPHICS,
+                    ..
+                } => last_sets = Some(command),
                 _ => {}
             }
             if let Command::SetStencilReference(reference) = command {
@@ -875,7 +910,11 @@ impl Command {
                 clears,
             } => commands.begin_rendering(color, *depth, *extent, clears),
             Command::EndRendering => commands.end_rendering(),
-            Command::ClearTarget { image, format, value } => crate::target_layout::record_clear(
+            Command::ClearTarget {
+                image,
+                format,
+                value,
+            } => crate::target_layout::record_clear(
                 commands,
                 *image,
                 *format,
@@ -939,7 +978,10 @@ impl Command {
                         crate::target_layout::load_op(from),
                         crate::format::aspect(*format).contains(vk::ImageAspectFlags::STENCIL),
                     ));
-                    crate::target_layout::set(*image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                    crate::target_layout::set(
+                        *image,
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    );
                 }
                 if crate::bisect::barriers_enabled() {
                     commands.barrier(&barriers);
@@ -1079,7 +1121,12 @@ impl Command {
                 instance_count,
                 first_vertex,
                 first_instance,
-            } => commands.draw(*vertex_count, *instance_count, *first_vertex, *first_instance),
+            } => commands.draw(
+                *vertex_count,
+                *instance_count,
+                *first_vertex,
+                *first_instance,
+            ),
             Command::DrawIndexed {
                 index_count,
                 instance_count,
@@ -1109,7 +1156,13 @@ impl Command {
                 count_buffer,
                 count_offset,
                 max_count,
-            } => commands.draw_indirect_count(*buffer, *offset, *count_buffer, *count_offset, *max_count),
+            } => commands.draw_indirect_count(
+                *buffer,
+                *offset,
+                *count_buffer,
+                *count_offset,
+                *max_count,
+            ),
             Command::DrawIndexedIndirectCount {
                 buffer,
                 offset,
@@ -1164,7 +1217,9 @@ impl Command {
             Command::CopyImageRegion(region) => crate::copy_region::record(commands, region),
             // Alone, with a barrier on each side; `Stream::record` gathers runs.
             Command::CopyMemory(copy) => crate::copy_memory::record_run(commands, &[copy]),
-            Command::CopyImageToBuffer(copy) => crate::copy_memory::record_to_buffer(commands, copy),
+            Command::CopyImageToBuffer(copy) => {
+                crate::copy_memory::record_to_buffer(commands, copy)
+            }
             Command::ClearColorImage {
                 image,
                 layout,
@@ -1333,22 +1388,26 @@ mod tests {
         let stream = a_stream();
         let work = stream.commands().iter().filter(|c| c.is_work()).count();
         assert_eq!(work, 1, "only the draw does work");
-        assert!(Command::CopyBuffer {
-            src: vk::Buffer::from_raw(1),
-            src_offset: 0,
-            dst: vk::Buffer::from_raw(2),
-            dst_offset: 0,
-            size: 16,
-        }
-        .is_work());
+        assert!(
+            Command::CopyBuffer {
+                src: vk::Buffer::from_raw(1),
+                src_offset: 0,
+                dst: vk::Buffer::from_raw(2),
+                dst_offset: 0,
+                size: 16,
+            }
+            .is_work()
+        );
         assert!(!Command::Barrier(Vec::new()).is_work());
-        assert!(!Command::PushConstants {
-            layout: vk::PipelineLayout::from_raw(1),
-            stages: vk::ShaderStageFlags::ALL,
-            offset: 0,
-            constants: vec![0],
-        }
-        .is_work());
+        assert!(
+            !Command::PushConstants {
+                layout: vk::PipelineLayout::from_raw(1),
+                stages: vk::ShaderStageFlags::ALL,
+                offset: 0,
+                constants: vec![0],
+            }
+            .is_work()
+        );
     }
 
     #[test]
@@ -1386,8 +1445,14 @@ mod tests {
         let mut stream = Stream::new();
         stream.push(Command::MultiDraw {
             draws: vec![
-                MultiDraw { first_vertex: 0, vertex_count: 3 },
-                MultiDraw { first_vertex: 3, vertex_count: 3 },
+                MultiDraw {
+                    first_vertex: 0,
+                    vertex_count: 3,
+                },
+                MultiDraw {
+                    first_vertex: 3,
+                    vertex_count: 3,
+                },
             ],
             instance_count: 2,
             first_instance: 0,

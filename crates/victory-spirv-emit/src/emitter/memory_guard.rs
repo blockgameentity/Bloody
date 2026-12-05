@@ -16,9 +16,9 @@
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::Address;
+use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
-use victory_spirv::Id;
 
 use super::body::unsupported;
 use super::{Emitter, SAMPLED_COUNT};

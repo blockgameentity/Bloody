@@ -10,37 +10,37 @@ use victory_core::scenario;
 
 mod bisect_blank;
 mod bisect_hidden;
-mod gpu_bisect;
-mod gpu_guard;
-mod gpu_strikes;
-mod revision_bisect;
 mod budget;
 mod cli;
 mod collector;
 mod data_dir;
 mod env_banner;
+mod gpu_bisect;
+mod gpu_guard;
 mod gpu_lines;
-mod soak_paths;
+mod gpu_strikes;
 mod kernel_fault;
-mod revision;
-mod procfs;
-mod repeat;
-mod report;
-mod report_extra;
-mod report_counters;
-mod report_gpu;
-mod report_window;
-mod report_pipelines;
-mod report_range_probe;
-mod report_trace_dt;
-mod run;
-mod sample;
 mod picture;
 mod picture_diff;
 mod picture_stats;
+mod procfs;
+mod repeat;
+mod report;
+mod report_counters;
 mod report_diff;
+mod report_extra;
+mod report_gpu;
+mod report_pipelines;
+mod report_range_probe;
+mod report_trace_dt;
+mod report_window;
+mod revision;
+mod revision_bisect;
+mod run;
+mod sample;
 mod screenshot;
 mod soak;
+mod soak_paths;
 mod soak_run;
 mod stacks_at;
 mod stall_fmt;
@@ -82,8 +82,7 @@ fn run() -> Result<()> {
     victory_core::limit_arenas();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     // `victory-soak picture <png>` prints a thumbnail and stats of a frame
@@ -129,9 +128,16 @@ fn run() -> Result<()> {
 
     {
         let per_trial = options.for_duration + options.stall;
-        let trials = options.trials.unwrap_or(options.repeat.unwrap_or(1)).saturating_add(u64::from(options.bisect.is_some()) * 8);
+        let trials = options
+            .trials
+            .unwrap_or(options.repeat.unwrap_or(1))
+            .saturating_add(u64::from(options.bisect.is_some()) * 8);
         let work = per_trial.saturating_mul(u32::try_from(trials).unwrap_or(u32::MAX));
-        let budget = work.saturating_add(Duration::from_secs(if options.bisect.is_some() { 3600 } else { 60 }));
+        let budget = work.saturating_add(Duration::from_secs(if options.bisect.is_some() {
+            3600
+        } else {
+            60
+        }));
         let _watchdog = Watchdog::arm(budget);
         std::mem::forget(_watchdog);
     }
@@ -260,7 +266,10 @@ fn run() -> Result<()> {
         gated &= line.contains("PASSED");
         println!("{line}");
     }
-    let before = options.diff.as_deref().or(options.baseline.as_deref().and_then(|path| path.to_str()));
+    let before = options
+        .diff
+        .as_deref()
+        .or(options.baseline.as_deref().and_then(|path| path.to_str()));
     if let Some(before) = before {
         for line in report_diff::against(std::path::Path::new(before), &report) {
             println!("{line}");
@@ -269,9 +278,17 @@ fn run() -> Result<()> {
         // when half the menu text appeared.
         if let Some(picture) = &report.picture {
             let before = std::path::Path::new(before);
-            let dir = if before.is_dir() { before } else { before.parent().unwrap_or(before) };
+            let dir = if before.is_dir() {
+                before
+            } else {
+                before.parent().unwrap_or(before)
+            };
             let old = dir.join(picture.path.file_name().unwrap_or_default());
-            let line = match picture_diff::compare(&old, &picture.path, &options.out.join("picture-diff.png")) {
+            let line = match picture_diff::compare(
+                &old,
+                &picture.path,
+                &options.out.join("picture-diff.png"),
+            ) {
                 Ok(moved) => moved.line(&old),
                 Err(why) => format!("diff picture  not compared: {why}"),
             };
@@ -288,4 +305,3 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
-

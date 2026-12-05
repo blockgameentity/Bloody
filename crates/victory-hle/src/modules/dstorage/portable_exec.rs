@@ -48,12 +48,16 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
             tracing::info!("dstorage(portable): VICTORY_DSTORAGE_SERIAL=1, reads run inline");
             return None;
         }
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 16);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 16);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("dstorage-{i}"))
             .build()
-            .inspect_err(|e| tracing::warn!(%e, "dstorage(portable): no read pool, reads run inline"))
+            .inspect_err(
+                |e| tracing::warn!(%e, "dstorage(portable): no read pool, reads run inline"),
+            )
             .ok()
     })
     .as_ref()
@@ -126,7 +130,10 @@ fn execute_read_inner(req: &Request) -> Result<(), i32> {
         // SAFETY: as above; the decoder writes at most `destination_size` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len) };
         let written = if use_zlib && bc_fmt != 0 {
-            let mid = inflate_to_vec(&src, req.intermediate_size.max(req.destination_size) as usize)?;
+            let mid = inflate_to_vec(
+                &src,
+                req.intermediate_size.max(req.destination_size) as usize,
+            )?;
             unpack_bcpack(&mid, bc_fmt, out)?;
             dst_len
         } else if use_zlib {
@@ -141,7 +148,10 @@ fn execute_read_inner(req: &Request) -> Result<(), i32> {
     }
 
     let payload = if use_zlib && bc_fmt != 0 {
-        let mid = inflate_to_vec(&src, req.intermediate_size.max(req.destination_size) as usize)?;
+        let mid = inflate_to_vec(
+            &src,
+            req.intermediate_size.max(req.destination_size) as usize,
+        )?;
         let mut out = vec![0u8; dst_len];
         unpack_bcpack(&mid, bc_fmt, &mut out)?;
         out
@@ -200,7 +210,10 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
             return Err(E_INVALIDARG);
         }
         unsafe {
-            out.copy_from_slice(std::slice::from_raw_parts(req.source.cast::<u8>(), out.len()));
+            out.copy_from_slice(std::slice::from_raw_parts(
+                req.source.cast::<u8>(),
+                out.len(),
+            ));
         }
         return Ok(());
     }
@@ -307,20 +320,36 @@ mod tests {
     /// same as one at a time -- and a bad one fails alone, in its place.
     #[test]
     fn parallel_reads_inflate_into_their_own_destinations() {
-        let plain: Vec<Vec<u8>> =
-            (0..64u32).map(|i| (0..65536u32).map(|b| (b.wrapping_mul(i + 1) >> 3) as u8).collect()).collect();
+        let plain: Vec<Vec<u8>> = (0..64u32)
+            .map(|i| {
+                (0..65536u32)
+                    .map(|b| (b.wrapping_mul(i + 1) >> 3) as u8)
+                    .collect()
+            })
+            .collect();
         let packed: Vec<Vec<u8>> = plain.iter().map(|p| deflate(p)).collect();
         let mut outs: Vec<Vec<u8>> = plain.iter().map(|p| vec![0u8; p.len()]).collect();
         let garbage = [0xffu8; 32];
         let mut bad_out = vec![0u8; 1024];
-        let mut reads: Vec<Request> =
-            packed.iter().zip(outs.iter_mut()).map(|(s, d)| memory_read(s, d, ZLIB)).collect();
+        let mut reads: Vec<Request> = packed
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|(s, d)| memory_read(s, d, ZLIB))
+            .collect();
         reads.insert(10, memory_read(&garbage, &mut bad_out, ZLIB));
         let results = execute_all(&reads);
         assert_eq!(results.len(), 65);
         assert_eq!(results[10], Err(INVALID_DATA));
-        assert!(results.iter().enumerate().all(|(i, r)| i == 10 || r.is_ok()));
-        assert!(outs.iter().zip(&plain).all(|(o, p)| o == p), "every chunk inflated in place");
+        assert!(
+            results
+                .iter()
+                .enumerate()
+                .all(|(i, r)| i == 10 || r.is_ok())
+        );
+        assert!(
+            outs.iter().zip(&plain).all(|(o, p)| o == p),
+            "every chunk inflated in place"
+        );
     }
 
     /// A plain copy is read straight into its destination, the whole source.
@@ -328,7 +357,10 @@ mod tests {
     fn a_plain_read_copies_the_source() {
         let source: Vec<u8> = (0..300u32).map(|b| b as u8).collect();
         let mut out = vec![0u8; 512];
-        assert_eq!(execute_all(&[memory_read(&source, &mut out, 0)]), vec![Ok(())]);
+        assert_eq!(
+            execute_all(&[memory_read(&source, &mut out, 0)]),
+            vec![Ok(())]
+        );
         assert_eq!(&out[..300], &source[..]);
         assert!(out[300..].iter().all(|&b| b == 0));
     }

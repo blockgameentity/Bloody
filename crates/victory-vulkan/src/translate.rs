@@ -113,10 +113,7 @@ impl Content {
     /// The texture this describes, or why Vulkan cannot have it.
     pub fn image(&self) -> Result<Description, String> {
         if self.is_buffer() {
-            return Err(format!(
-                "a buffer of {} bytes is not an image",
-                self.width
-            ));
+            return Err(format!("a buffer of {} bytes is not an image", self.width));
         }
         // Only a 2D texture is expressible here: a 1D or 3D texture is a
         // shape `image::Description` does not carry yet, and guessing 2D for
@@ -180,11 +177,7 @@ impl Content {
         for level in 0..description.mips {
             let width = (description.width >> level).max(1);
             let height = (description.height >> level).max(1);
-            total = total.checked_add(format::byte_size(
-                description.format,
-                width,
-                height,
-            )?)?;
+            total = total.checked_add(format::byte_size(description.format, width, height)?)?;
         }
         total.checked_mul(u64::from(description.layers))
     }
@@ -382,7 +375,11 @@ pub fn gfx10_blend(control: u32) -> Option<crate::pipeline::Blend> {
     }
     let field = |at: u32, bits: u32| control >> at & ((1 << bits) - 1);
     let colour = (factor(field(0, 5))?, factor(field(8, 5))?, op(field(5, 3))?);
-    let alpha = (factor(field(16, 5))?, factor(field(24, 5))?, op(field(21, 3))?);
+    let alpha = (
+        factor(field(16, 5))?,
+        factor(field(24, 5))?,
+        op(field(21, 3))?,
+    );
     Some(crate::pipeline::Blend {
         src: colour.0,
         dst: colour.1,
@@ -401,14 +398,21 @@ mod gfx10_tests {
     #[test]
     fn a_blend_control_is_the_hardware_fields() {
         let text = gfx10_blend(0xe501_0504).expect("enabled");
-        assert_eq!((text.src, text.dst, text.op), (
-            vk::BlendFactor::SRC_ALPHA,
-            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-            vk::BlendOp::ADD
-        ));
+        assert_eq!(
+            (text.src, text.dst, text.op),
+            (
+                vk::BlendFactor::SRC_ALPHA,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                vk::BlendOp::ADD
+            )
+        );
         assert_eq!(
             text.alpha,
-            Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD))
+            Some((
+                vk::BlendFactor::ONE,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                vk::BlendOp::ADD
+            ))
         );
         let blit = gfx10_blend(0xe501_0501).expect("enabled");
         assert_eq!(blit.src, vk::BlendFactor::ONE);
@@ -424,7 +428,9 @@ mod tests {
     /// includes the transfer destination an upload needs.
     #[test]
     fn a_plain_texture_translates() {
-        let image = Content::texture(28, 256, 128).image().expect("rgba8 256x128");
+        let image = Content::texture(28, 256, 128)
+            .image()
+            .expect("rgba8 256x128");
         assert_eq!(image.format, vk::Format::R8G8B8A8_UNORM);
         assert_eq!((image.width, image.height), (256, 128));
         assert_eq!((image.mips, image.layers), (1, 1));
@@ -439,7 +445,11 @@ mod tests {
     fn a_depth_texture_is_a_depth_attachment() {
         let image = Content::texture(40, 64, 64).image().expect("d32");
         assert_eq!(image.format, vk::Format::D32_SFLOAT);
-        assert!(image.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(
+            image
+                .usage
+                .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        );
         assert!(!image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
     }
 
@@ -470,7 +480,10 @@ mod tests {
         let usage = content.buffer_usage();
         assert!(usage.storage && usage.transfer && usage.indirect);
         assert!(!usage.vertex && !usage.index);
-        assert_eq!(usage.flags() & vk::BufferUsageFlags::VERTEX_BUFFER, vk::BufferUsageFlags::empty());
+        assert_eq!(
+            usage.flags() & vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::BufferUsageFlags::empty()
+        );
     }
 
     /// Every refusal names the number it refused, because a bug report that
@@ -551,7 +564,10 @@ mod tests {
         // The constant's colour is a factor like any other: the constant
         // itself is a dynamic state, not a reason to refuse the pipeline.
         assert_eq!(blend_factor(14).unwrap(), vk::BlendFactor::CONSTANT_COLOR);
-        assert_eq!(blend_factor(15).unwrap(), vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR);
+        assert_eq!(
+            blend_factor(15).unwrap(),
+            vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR
+        );
         assert_eq!(blend_factor(18).unwrap(), vk::BlendFactor::SRC1_ALPHA);
         assert!(blend_factor(12).is_err(), "12 is not a D3D12 blend factor");
         assert!(blend_op(6).is_err());

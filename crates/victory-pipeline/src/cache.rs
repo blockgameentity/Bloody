@@ -321,7 +321,11 @@ mod tests {
         // A different version is a different entry, which is what makes a
         // changed converter miss rather than read a stale translation.
         assert!(!cache.contains(&CacheKey::keyed("test.upper", 2, b"abc")));
-        assert!(cache.read(&CacheKey::keyed("test.upper", 1, b"abd")).is_none());
+        assert!(
+            cache
+                .read(&CacheKey::keyed("test.upper", 1, b"abd"))
+                .is_none()
+        );
     }
 
     #[test]

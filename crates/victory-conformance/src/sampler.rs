@@ -41,10 +41,12 @@ pub fn address_mode(console: u32) -> Result<vk::SamplerAddressMode, String> {
         5 => return Err(half_border("mirror-once half border")),
         6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
         7 => {
-            return Err("address mode 7 is mirror once *with* a border colour: Vulkan has \
+            return Err(
+                "address mode 7 is mirror once *with* a border colour: Vulkan has \
                         mirror-once to edge and clamp to border, and no mode that mirrors a \
                         border"
-                .to_owned());
+                    .to_owned(),
+            );
         }
         other => return Err(format!("{other} is not a three-bit console address mode")),
     })
@@ -84,10 +86,16 @@ pub struct Filter {
 pub fn filter(d3d12: u32, minmax: bool) -> Result<Filter, String> {
     let unknown = d3d12 & !(POINT_BITS | ANISOTROPIC | REDUCTION_MASK);
     if unknown != 0 {
-        return Err(format!("0x{d3d12:x} sets 0x{unknown:x}, which is not a D3D12_FILTER bit"));
+        return Err(format!(
+            "0x{d3d12:x} sets 0x{unknown:x}, which is not a D3D12_FILTER bit"
+        ));
     }
     let linear = |bit: u32| {
-        if d3d12 & bit == 0 { vk::Filter::NEAREST } else { vk::Filter::LINEAR }
+        if d3d12 & bit == 0 {
+            vk::Filter::NEAREST
+        } else {
+            vk::Filter::LINEAR
+        }
     };
     let reduction = d3d12 & REDUCTION_MASK;
     if d3d12 & ANISOTROPIC != 0 && reduction != 0 {
@@ -102,7 +110,11 @@ pub fn filter(d3d12: u32, minmax: bool) -> Result<Filter, String> {
         // own, and the filter itself averages.
         0x80 => (vk::SamplerReductionMode::WEIGHTED_AVERAGE, true),
         field @ (0x100 | 0x180) if minmax => {
-            let mode = if field == 0x100 { vk::SamplerReductionMode::MIN } else { vk::SamplerReductionMode::MAX };
+            let mode = if field == 0x100 {
+                vk::SamplerReductionMode::MIN
+            } else {
+                vk::SamplerReductionMode::MAX
+            };
             (mode, false)
         }
         field => {
@@ -145,7 +157,11 @@ pub fn compare(d3d12: u32) -> Result<vk::CompareOp, String> {
         6 => vk::CompareOp::NOT_EQUAL,
         7 => vk::CompareOp::GREATER_OR_EQUAL,
         8 => vk::CompareOp::ALWAYS,
-        other => return Err(format!("{other} is not a D3D12_COMPARISON_FUNC (1..=8, 0 unstated)")),
+        other => {
+            return Err(format!(
+                "{other} is not a D3D12_COMPARISON_FUNC (1..=8, 0 unstated)"
+            ));
+        }
     })
 }
 
@@ -161,9 +177,11 @@ pub fn border(d3d12: u32) -> Result<vk::BorderColor, String> {
         1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
         2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
         3 => {
-            return Err("border colour 3 is a custom colour from a table entry, which a static \
+            return Err(
+                "border colour 3 is a custom colour from a table entry, which a static \
                         sampler cannot state in D3D12 or in Vulkan without an extension"
-                .to_owned());
+                    .to_owned(),
+            );
         }
         other => return Err(format!("{other} is not a D3D12_STATIC_BORDER_COLOR")),
     })
@@ -180,9 +198,11 @@ pub fn anisotropy(max_anisotropy: u32, limit: f32, anisotropic: bool) -> Result<
         return Err("anisotropy 0 is not a count: the least a sampler can ask for is 1".to_owned());
     }
     if anisotropic && max_anisotropy == 1 {
-        return Err("an anisotropic filter with a limit of 1 is point sampling: the console's \
+        return Err(
+            "an anisotropic filter with a limit of 1 is point sampling: the console's \
                     filter and its anisotropy disagree"
-            .to_owned());
+                .to_owned(),
+        );
     }
     if (max_anisotropy as f32) > limit {
         return Err(format!(
@@ -222,8 +242,16 @@ mod tests {
         }
         // The half-border rows name what Vulkan cannot state, so a reader is
         // told which of the two meanings differs and not just "unsupported".
-        assert!(address_mode(4).unwrap_err().contains("half the border colour"));
-        assert!(address_mode(5).unwrap_err().contains("half the border colour"));
+        assert!(
+            address_mode(4)
+                .unwrap_err()
+                .contains("half the border colour")
+        );
+        assert!(
+            address_mode(5)
+                .unwrap_err()
+                .contains("half the border colour")
+        );
         // A fourth bit, or a word that is not a mode at all, is refused too
         // rather than masked down to its low three bits.
         for console in [8, 15, u32::MAX] {
@@ -237,20 +265,59 @@ mod tests {
     fn every_filter_word_is_a_row_and_minmax_refuses_without_the_extension() {
         // (D3D12_FILTER, min, mag, mip, reduction, comparison)
         let table = [
-            (0x00u32, vk::Filter::NEAREST, vk::Filter::NEAREST, vk::SamplerMipmapMode::NEAREST),
+            (
+                0x00u32,
+                vk::Filter::NEAREST,
+                vk::Filter::NEAREST,
+                vk::SamplerMipmapMode::NEAREST,
+            ),
             // `D3D12_FILTER_MIN_LINEAR`, `_MAG_LINEAR`, `_MIP_LINEAR`, and all three.
-            (0x01, vk::Filter::LINEAR, vk::Filter::NEAREST, vk::SamplerMipmapMode::NEAREST),
-            (0x04, vk::Filter::NEAREST, vk::Filter::LINEAR, vk::SamplerMipmapMode::NEAREST),
-            (0x05, vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::NEAREST),
-            (0x10, vk::Filter::NEAREST, vk::Filter::NEAREST, vk::SamplerMipmapMode::LINEAR),
-            (0x15, vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR),
+            (
+                0x01,
+                vk::Filter::LINEAR,
+                vk::Filter::NEAREST,
+                vk::SamplerMipmapMode::NEAREST,
+            ),
+            (
+                0x04,
+                vk::Filter::NEAREST,
+                vk::Filter::LINEAR,
+                vk::SamplerMipmapMode::NEAREST,
+            ),
+            (
+                0x05,
+                vk::Filter::LINEAR,
+                vk::Filter::LINEAR,
+                vk::SamplerMipmapMode::NEAREST,
+            ),
+            (
+                0x10,
+                vk::Filter::NEAREST,
+                vk::Filter::NEAREST,
+                vk::SamplerMipmapMode::LINEAR,
+            ),
+            (
+                0x15,
+                vk::Filter::LINEAR,
+                vk::Filter::LINEAR,
+                vk::SamplerMipmapMode::LINEAR,
+            ),
             // `D3D12_FILTER_ANISOTROPIC`, all three bits set.
-            (0x55, vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR),
+            (
+                0x55,
+                vk::Filter::LINEAR,
+                vk::Filter::LINEAR,
+                vk::SamplerMipmapMode::LINEAR,
+            ),
         ];
         for (word, min, mag, mip) in table {
             let f = filter(word, false).unwrap();
             assert_eq!((f.min, f.mag, f.mip), (min, mag, mip), "filter 0x{word:x}");
-            assert_eq!(f.reduction, vk::SamplerReductionMode::WEIGHTED_AVERAGE, "0x{word:x}");
+            assert_eq!(
+                f.reduction,
+                vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+                "0x{word:x}"
+            );
             assert!(!f.comparison, "0x{word:x} does not compare");
             assert_eq!(filter(word, true), Ok(f), "0x{word:x} ignores its own word");
         }
@@ -258,7 +325,10 @@ mod tests {
         // The comparison bit averages and says it compares.
         let comparison = filter(0x95, false).unwrap();
         assert!(comparison.comparison);
-        assert_eq!(comparison.reduction, vk::SamplerReductionMode::WEIGHTED_AVERAGE);
+        assert_eq!(
+            comparison.reduction,
+            vk::SamplerReductionMode::WEIGHTED_AVERAGE
+        );
         assert_eq!(filter(0x94, false).unwrap().mag, vk::Filter::LINEAR);
 
         // A minimum or maximum filter is a different texel, so it is refused
@@ -268,15 +338,25 @@ mod tests {
             (0x180, vk::SamplerReductionMode::MAX),
         ] {
             assert_eq!(filter(word, true).unwrap().reduction, mode, "0x{word:x}");
-            assert!(!filter(word, true).unwrap().comparison, "min/max does not compare");
+            assert!(
+                !filter(word, true).unwrap().comparison,
+                "min/max does not compare"
+            );
             let why = filter(word, false).unwrap_err();
             assert!(why.contains("minmax"), "0x{word:x}: {why}");
-            assert_eq!(filter(word | 0x15, true).is_ok(), true, "0x{word:x} with linear bits");
+            assert_eq!(
+                filter(word | 0x15, true).is_ok(),
+                true,
+                "0x{word:x} with linear bits"
+            );
         }
 
         // Anisotropic with a reduction is not a `D3D12_FILTER`.
         for word in [0xd5u32, 0x155, 0x1d5] {
-            assert!(filter(word, true).is_err(), "0x{word:x} is anisotropic and reduced");
+            assert!(
+                filter(word, true).is_err(),
+                "0x{word:x} is anisotropic and reduced"
+            );
         }
         // A bit outside the ones D3D12 uses, and the two it leaves out.
         for word in [0x2u32, 0x8, 0x20, 0x200, 0x8000_0000] {
@@ -339,9 +419,17 @@ mod tests {
         assert_eq!(anisotropy(8, 16.0, true), Ok(8.0));
         // Above the device's limit, no count at all, and an anisotropic filter
         // whose limit says one sample.
-        assert!(anisotropy(16, 8.0, true).unwrap_err().contains("maxSamplerAnisotropy"));
+        assert!(
+            anisotropy(16, 8.0, true)
+                .unwrap_err()
+                .contains("maxSamplerAnisotropy")
+        );
         assert!(anisotropy(0, 16.0, false).is_err());
-        assert!(anisotropy(1, 16.0, true).unwrap_err().contains("point sampling"));
+        assert!(
+            anisotropy(1, 16.0, true)
+                .unwrap_err()
+                .contains("point sampling")
+        );
         // A sampler that does not claim anisotropy may still carry a limit of
         // one, which Vulkan accepts and ignores.
         assert_eq!(anisotropy(1, 1.0, false), Ok(1.0));

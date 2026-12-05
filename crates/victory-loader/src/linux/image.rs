@@ -93,7 +93,12 @@ fn in_traced_dlls(dll: &str) -> bool {
         std::env::var("VICTORY_TRACE_CALLS")
             .ok()
             .and_then(|v| v.strip_prefix("dll:").map(str::to_owned))
-            .map(|v| v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect())
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
             .unwrap_or_default()
     });
     let dll = dll.to_ascii_lowercase();
@@ -853,7 +858,11 @@ impl LoadedImage {
             end_of_sections = end_of_sections.max(s.rva as usize + len);
         }
         if end_of_sections < size {
-            set(end_of_sections, size - end_of_sections, SCN_MEM_READ | SCN_MEM_WRITE);
+            set(
+                end_of_sections,
+                size - end_of_sections,
+                SCN_MEM_READ | SCN_MEM_WRITE,
+            );
         }
     }
 
@@ -912,12 +921,20 @@ impl LoadedImage {
             // diagnostic, so the pair is logged: a boot that fails in the
             // first milliseconds should be able to say whether they happened.
             if std::env::var_os("VICTORY_TLS_TRACE").is_some() {
-                tracing::warn!(rva = format_args!("{rva:#x}"), reason, "TLS callback entering");
+                tracing::warn!(
+                    rva = format_args!("{rva:#x}"),
+                    reason,
+                    "TLS callback entering"
+                );
             }
             // SAFETY: the caller guarantees imports are bound.
             unsafe { callback(self.base, reason, reserved) };
             if std::env::var_os("VICTORY_TLS_TRACE").is_some() {
-                tracing::warn!(rva = format_args!("{rva:#x}"), reason, "TLS callback returned");
+                tracing::warn!(
+                    rva = format_args!("{rva:#x}"),
+                    reason,
+                    "TLS callback returned"
+                );
             }
         }
     }

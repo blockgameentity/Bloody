@@ -144,10 +144,13 @@ pub fn warm(
     let Some(layout) = Layout::new(device).ok() else {
         for (index, job) in jobs.iter().enumerate() {
             let outcome = Outcome::Refused("no pipeline layout could be made".to_owned());
-            report.failed.push((job.name.clone(), match &outcome {
-                Outcome::Refused(why) | Outcome::BadModule(why) => why.clone(),
-                Outcome::Made => String::new(),
-            }));
+            report.failed.push((
+                job.name.clone(),
+                match &outcome {
+                    Outcome::Refused(why) | Outcome::BadModule(why) => why.clone(),
+                    Outcome::Made => String::new(),
+                },
+            ));
             each(index, &outcome);
         }
         report.seconds = began.elapsed().as_secs_f64();

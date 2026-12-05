@@ -7,8 +7,8 @@
 //! title's frames without unwinding them, as Windows does.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::fp_state::{self, FpState};
 use super::image::LoadedImage;
@@ -189,7 +189,8 @@ static EXIT_HOOKS: parking_lot::Mutex<Vec<fn(&mut Teb)>> = parking_lot::Mutex::n
 
 /// Adds a hook every detaching thread runs; hooks are never removed.
 pub fn add_exit_hook(hook: fn(&mut Teb)) {
-    EXIT_HOOKS.lock().push(hook);}
+    EXIT_HOOKS.lock().push(hook);
+}
 
 /// The calling thread's TEB, its stack bounds, TLS blocks and GS base:
 /// everything of an attach but `DLL_THREAD_ATTACH`.

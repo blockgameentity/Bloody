@@ -22,8 +22,8 @@ use crate::swapchain::{Options, Status, Surface, Swapchain};
 mod blit;
 mod capture;
 mod retire;
-mod stream;
 pub mod stats;
+mod stream;
 
 pub use blit::Source;
 pub use retire::Switch;
@@ -92,7 +92,14 @@ impl Presenter {
         width: u32,
         height: u32,
     ) -> Result<Presenter, String> {
-        Presenter::build(Arc::new(device), vk::SurfaceKHR::from_raw(surface), None, false, width, height)
+        Presenter::build(
+            Arc::new(device),
+            vk::SurfaceKHR::from_raw(surface),
+            None,
+            false,
+            width,
+            height,
+        )
     }
 
     /// A presenter on a shared device, over a window's surface, for frames
@@ -161,7 +168,11 @@ impl Presenter {
             clear_color: [0.0, 0.0, 0.0, 1.0],
             blit,
             stats: stats::Stats::new(),
-            capture: if blit { capture::Capture::from_env() } else { None },
+            capture: if blit {
+                capture::Capture::from_env()
+            } else {
+                None
+            },
             maintenance,
             fences: Vec::new(),
             fence_busy: Vec::new(),

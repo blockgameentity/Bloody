@@ -54,39 +54,41 @@ fn batch(
             let fail_fast_hit = &fail_fast_hit;
             let collected = &collected;
             let failure = &failure;
-            scope.spawn(move || loop {
-                if fail_fast_hit.load(Ordering::Acquire) {
-                    break;
-                }
-                let attempt = next.fetch_add(1, Ordering::Relaxed);
-                if attempt > times || failure.lock().is_some() {
-                    break;
-                }
-                // One place per run in flight, not one per batch: `--parallel
-                // 8` is eight GPU contexts, and admitting the batch once let
-                // eight of them share one run's VRAM/RAM promise, so the card
-                // was over-subscribed and nothing said so (measured: one run
-                // in eight froze on a timeline value that never arrived, and
-                // the title's own watchdog aborted it). A worker waits for
-                // room rather than starting anyway.
-                let _place = match admitted(budget, fail_fast_hit) {
-                    Ok(Some(place)) => place,
-                    Ok(None) => break,
-                    Err(why) => {
-                        failure.lock().replace(anyhow::anyhow!("--budget: {why}"));
+            scope.spawn(move || {
+                loop {
+                    if fail_fast_hit.load(Ordering::Acquire) {
                         break;
                     }
-                };
-                match soak(&own_shots(options, attempt), budget.max_rss << 20, attempt) {
-                    Ok(report) => {
-                        if options.fail_fast && (report.crashed || report.stalled) {
-                            fail_fast_hit.store(true, Ordering::Release);
+                    let attempt = next.fetch_add(1, Ordering::Relaxed);
+                    if attempt > times || failure.lock().is_some() {
+                        break;
+                    }
+                    // One place per run in flight, not one per batch: `--parallel
+                    // 8` is eight GPU contexts, and admitting the batch once let
+                    // eight of them share one run's VRAM/RAM promise, so the card
+                    // was over-subscribed and nothing said so (measured: one run
+                    // in eight froze on a timeline value that never arrived, and
+                    // the title's own watchdog aborted it). A worker waits for
+                    // room rather than starting anyway.
+                    let _place = match admitted(budget, fail_fast_hit) {
+                        Ok(Some(place)) => place,
+                        Ok(None) => break,
+                        Err(why) => {
+                            failure.lock().replace(anyhow::anyhow!("--budget: {why}"));
+                            break;
                         }
-                        collected.lock().push((attempt, report));
-                    }
-                    Err(why) => {
-                        failure.lock().replace(why);
-                        break;
+                    };
+                    match soak(&own_shots(options, attempt), budget.max_rss << 20, attempt) {
+                        Ok(report) => {
+                            if options.fail_fast && (report.crashed || report.stalled) {
+                                fail_fast_hit.store(true, Ordering::Release);
+                            }
+                            collected.lock().push((attempt, report));
+                        }
+                        Err(why) => {
+                            failure.lock().replace(why);
+                            break;
+                        }
                     }
                 }
             });
@@ -179,8 +181,13 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
         if let Some(p) = &report.pipelines {
             println!(
                 "           pipelines {} made, {} (VS,PS) pairs, {} null binds, {} ms compiling{}",
-                p.made(), p.get("vs_ps_pairs"), p.null_binds.map_or_else(|| "?".to_owned(), |n| n.to_string()),
-                p.get("pipeline_ms_total"), p.libraries().map_or_else(String::new, |l| format!("\n           libraries {l}"))
+                p.made(),
+                p.get("vs_ps_pairs"),
+                p.null_binds
+                    .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                p.get("pipeline_ms_total"),
+                p.libraries()
+                    .map_or_else(String::new, |l| format!("\n           libraries {l}"))
             );
         }
         if let Some(picture) = &report.picture {
@@ -275,7 +282,11 @@ pub fn repeat(options: &Options, budget: &budget::Budget, times: u64) -> Result<
             lines.push(format!("picture       {} different frames across the batch (per-run captures in shot-<n>/):", frames.len()));
             for (key, runs) in &frames {
                 let runs: Vec<String> = runs.iter().map(u64::to_string).collect();
-                lines.push(format!("  {key} non-bg px in {} run(s): {}", runs.len(), runs.join(",")));
+                lines.push(format!(
+                    "  {key} non-bg px in {} run(s): {}",
+                    runs.len(),
+                    runs.join(",")
+                ));
             }
         }
     }
@@ -440,8 +451,20 @@ pub fn differential_calls(faulted: &[PathBuf], stalled: &[PathBuf]) -> Vec<Strin
         return Vec::new();
     };
     let mut out = Vec::new();
-    let f_tail: Vec<&str> = f_trace.iter().rev().take(4).rev().map(String::as_str).collect();
-    let s_tail: Vec<&str> = s_trace.iter().rev().take(4).rev().map(String::as_str).collect();
+    let f_tail: Vec<&str> = f_trace
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    let s_tail: Vec<&str> = s_trace
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(String::as_str)
+        .collect();
     if f_tail != s_tail {
         out.push(format!("faulted last: {}", f_tail.join(" -> ")));
         out.push(format!("stalled last: {}", s_tail.join(" -> ")));
@@ -500,9 +523,7 @@ pub fn compare(baseline: &Path, sites: &[(String, u64)], times: u64) -> Vec<Stri
     let mut gone = 0;
     for (old, old_count, old_total) in &before {
         if !sites.iter().any(|(site, _)| site.trim() == old) {
-            out.push(format!(
-                "  gone        {old} (was {old_count}/{old_total})"
-            ));
+            out.push(format!("  gone        {old} (was {old_count}/{old_total})"));
             gone += 1;
         }
     }
@@ -547,7 +568,12 @@ fn repeat_json(
         .collect();
     let fault_rows: Vec<String> = sites
         .iter()
-        .map(|(k, v)| format!("{{\"site\":{},\"count\":{v},\"of\":{times}}}", json_quoted(k)))
+        .map(|(k, v)| {
+            format!(
+                "{{\"site\":{},\"count\":{v},\"of\":{times}}}",
+                json_quoted(k)
+            )
+        })
         .collect();
     let wait_rows: Vec<String> = waits
         .iter()
@@ -583,15 +609,18 @@ mod tests {
             "game+0x123\t8\t8\ngame+0x999\t4\t8\n",
         )
         .unwrap();
-        let current = vec![
-            ("game+0x123".to_owned(), 2),
-            ("game+0x1234".to_owned(), 6),
-        ];
+        let current = vec![("game+0x123".to_owned(), 2), ("game+0x1234".to_owned(), 6)];
         let diff = compare(&dir, &current, 8);
         let joined = diff.join("\n");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(joined.contains("gone        game+0x999 (was 4/8)"), "{joined}");
-        assert!(joined.contains("still there game+0x123 (8/8 -> 2/8)"), "{joined}");
+        assert!(
+            joined.contains("gone        game+0x999 (was 4/8)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("still there game+0x123 (8/8 -> 2/8)"),
+            "{joined}"
+        );
         assert!(joined.contains("new         game+0x1234 (6/8)"), "{joined}");
     }
 }

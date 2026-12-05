@@ -110,20 +110,25 @@ impl Feature {
             "pageable_device_local_memory" | "vk_ext_pageable_device_local_memory" => {
                 Feature::PageableDeviceLocalMemory
             }
-            "sparse_residency_image2d" | "sparse_residency_image_2d" => Feature::SparseResidencyImage2D,
+            "sparse_residency_image2d" | "sparse_residency_image_2d" => {
+                Feature::SparseResidencyImage2D
+            }
             "memory_decompression"
             | "vk_ext_memory_decompression"
             | "vk_nv_memory_decompression" => Feature::MemoryDecompression,
-            "barycentrics" | "barycentric" | "fragment_shader_barycentric" | "fragment_shader_barycentric_khr" => {
-                Feature::Barycentrics
-            }
+            "barycentrics"
+            | "barycentric"
+            | "fragment_shader_barycentric"
+            | "fragment_shader_barycentric_khr" => Feature::Barycentrics,
             "mesh_shader" | "mesh_shaders" | "vk_ext_mesh_shader" => Feature::MeshShader,
             "pipeline_binary" | "vk_khr_pipeline_binary" => Feature::PipelineBinary,
             "graphics_pipeline_library" | "vk_ext_graphics_pipeline_library" => {
                 Feature::GraphicsPipelineLibrary
             }
             "device_fault" | "vk_khr_device_fault" | "vk_ext_device_fault" => Feature::DeviceFault,
-            "ray_tracing" | "ray_tracing_pipeline" | "acceleration_structure" => Feature::RayTracing,
+            "ray_tracing" | "ray_tracing_pipeline" | "acceleration_structure" => {
+                Feature::RayTracing
+            }
             "ray_query" | "vk_khr_ray_query" => Feature::RayQuery,
             _ => return None,
         })
@@ -223,7 +228,9 @@ impl CapsMask {
         for raw in text.split(',') {
             let token = raw.trim();
             if token.is_empty() || !token.chars().all(is_name_char) {
-                return Err(MaskError::Malformed { name: token.to_owned() });
+                return Err(MaskError::Malformed {
+                    name: token.to_owned(),
+                });
             }
             if token.eq_ignore_ascii_case("pascal") {
                 mask.hidden |= Self::pascal().hidden;

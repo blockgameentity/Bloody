@@ -51,7 +51,10 @@ fn block() -> &'static parking_lot::Mutex<Vec<Vec<u16>>> {
         let mut table: Vec<Vec<u16>> = SEED
             .iter()
             .map(|(name, value)| {
-                format!("{name}={value}").encode_utf16().chain([0]).collect()
+                format!("{name}={value}")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect()
             })
             .collect();
         // The terminating empty string, which is what makes the table a table.
@@ -108,7 +111,9 @@ pub extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
         let digest = table
             .iter()
             .map(|entry| entry.len())
-            .fold(0u64, |acc, len| acc.wrapping_mul(31).wrapping_add(len as u64));
+            .fold(0u64, |acc, len| {
+                acc.wrapping_mul(31).wrapping_add(len as u64)
+            });
         tracing::warn!(
             units = total,
             entries = table.len(),
@@ -177,7 +182,10 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(
         teb::set_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
-    let at = entry.iter().position(|unit| *unit == u16::from(b'=')).map_or(0, |at| at + 1);
+    let at = entry
+        .iter()
+        .position(|unit| *unit == u16::from(b'='))
+        .map_or(0, |at| at + 1);
     let value = &entry[at..entry.len().saturating_sub(1)];
     if buffer.is_null() || count as usize <= value.len() {
         return (value.len() + 1) as u32;
@@ -212,10 +220,15 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
         bytes.push(byte);
         at += 1;
     }
-    let wide_name: Vec<u16> = bytes.iter().map(|byte| u16::from(*byte)).chain([0]).collect();
+    let wide_name: Vec<u16> = bytes
+        .iter()
+        .map(|byte| u16::from(*byte))
+        .chain([0])
+        .collect();
     let mut wide_buffer = vec![0u16; count as usize];
     // SAFETY: the buffer is `count` units this frame owns.
-    let length = unsafe { GetEnvironmentVariableW(wide_name.as_ptr(), wide_buffer.as_mut_ptr(), count) };
+    let length =
+        unsafe { GetEnvironmentVariableW(wide_name.as_ptr(), wide_buffer.as_mut_ptr(), count) };
     if length == 0 || length >= count {
         return length;
     }
@@ -240,7 +253,10 @@ pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *c
     if !value.is_null() {
         let text = String::from_utf16_lossy(&wide(name));
         let worth = String::from_utf16_lossy(&wide(value));
-        let entry: Vec<u16> = format!("{text}={worth}").encode_utf16().chain([0]).collect();
+        let entry: Vec<u16> = format!("{text}={worth}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let at = table.len().saturating_sub(1);
         table.insert(at, entry);
     }
@@ -335,7 +351,10 @@ pub extern "win64" fn GetCommandLineA() -> *mut u8 {
 }
 
 /// `CommandLineToArgvW`: the line split back into arguments.
-pub unsafe extern "win64" fn CommandLineToArgvW(line: *const u16, count: *mut i32) -> *mut *mut u16 {
+pub unsafe extern "win64" fn CommandLineToArgvW(
+    line: *const u16,
+    count: *mut i32,
+) -> *mut *mut u16 {
     let text = String::from_utf16_lossy(&wide(line));
     let parts: Vec<String> = split_command_line(&text);
     let mut block: Vec<u16> = Vec::new();

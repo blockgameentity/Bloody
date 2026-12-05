@@ -322,7 +322,11 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 options.bisect_hidden = Some(if spec == "default" {
                     Vec::new()
                 } else {
-                    spec.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+                    spec.split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
                 });
             }
             "--bisect" => options.bisect = Some(value("--bisect")?),
@@ -342,8 +346,13 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--dump-passes" => options.dump_passes = true,
             "--stacks-at" => {
-                for part in value("--stacks-at")?.split(',').filter(|p| !p.trim().is_empty()) {
-                    options.stacks_at.push(duration_of("--stacks-at", part.trim())?);
+                for part in value("--stacks-at")?
+                    .split(',')
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    options
+                        .stacks_at
+                        .push(duration_of("--stacks-at", part.trim())?);
                 }
                 options.stacks_at.sort();
             }
@@ -361,8 +370,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--frame-step" => {
                 let text = value("--frame-step")?;
-                let ms = victory_core::frame_clock::parse_step(Some(&text))
-                    .with_context(|| format!("--frame-step wants milliseconds per present (>= 0.01), not `{text}`"))?;
+                let ms = victory_core::frame_clock::parse_step(Some(&text)).with_context(|| {
+                    format!("--frame-step wants milliseconds per present (>= 0.01), not `{text}`")
+                })?;
                 options.frame_step = Some(ms);
             }
             "--build" => options.build = true,
@@ -394,7 +404,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         + usize::from(options.bisect.is_some())
         + usize::from(options.bisect_gpu);
     if modes > 1 {
-        anyhow::bail!("--bisect, --bisect-gpu, --bisect-blank and --bisect-hidden are separate modes");
+        anyhow::bail!(
+            "--bisect, --bisect-gpu, --bisect-blank and --bisect-hidden are separate modes"
+        );
     }
     if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
         anyhow::bail!("bisection runs one command at a time, not --repeat or --trials");
@@ -460,7 +472,21 @@ mod tests {
                 std::ffi::OsString::from("true"),
             ]
         };
-        assert_eq!(parse([std::ffi::OsString::from("--bisect"), std::ffi::OsString::from("HEAD~1"), std::ffi::OsString::from("--"), std::ffi::OsString::from("true")].into_iter()).unwrap().bisect.as_deref(), Some("HEAD~1"));
+        assert_eq!(
+            parse(
+                [
+                    std::ffi::OsString::from("--bisect"),
+                    std::ffi::OsString::from("HEAD~1"),
+                    std::ffi::OsString::from("--"),
+                    std::ffi::OsString::from("true")
+                ]
+                .into_iter()
+            )
+            .unwrap()
+            .bisect
+            .as_deref(),
+            Some("HEAD~1")
+        );
         assert!(parse(args("--bisect-gpu").into_iter()).unwrap().bisect_gpu);
         let combined = vec![
             std::ffi::OsString::from("--bisect-gpu"),

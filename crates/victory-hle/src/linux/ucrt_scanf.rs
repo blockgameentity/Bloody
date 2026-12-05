@@ -368,7 +368,11 @@ fn parse_int(s: &[u8], mut base: u32) -> Option<(i64, usize)> {
     if i == start {
         return None;
     }
-    let signed = if neg { (val as i64).wrapping_neg() } else { val as i64 };
+    let signed = if neg {
+        (val as i64).wrapping_neg()
+    } else {
+        val as i64
+    };
     Some((signed, i))
 }
 

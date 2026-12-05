@@ -36,8 +36,20 @@ pub enum Action {
 }
 
 const KEYWORDS: [&str; 14] = [
-    "fn", "struct", "enum", "impl", "mod", "const", "static", "use", "type", "trait", "union",
-    "macro_rules", "extern", "pub",
+    "fn",
+    "struct",
+    "enum",
+    "impl",
+    "mod",
+    "const",
+    "static",
+    "use",
+    "type",
+    "trait",
+    "union",
+    "macro_rules",
+    "extern",
+    "pub",
 ];
 
 /// Whether `line` starts a top-level item: optionally `pub`, then a keyword.
@@ -65,9 +77,9 @@ fn starts_item(line: &str) -> bool {
     {
         rest = after[open + close + 2..].trim_start();
     }
-    KEYWORDS
-        .iter()
-        .any(|k| rest == *k || rest.starts_with(&format!("{k} ")) || rest.starts_with(&format!("{k}(")))
+    KEYWORDS.iter().any(|k| {
+        rest == *k || rest.starts_with(&format!("{k} ")) || rest.starts_with(&format!("{k}("))
+    })
 }
 
 /// Whether `line` decorates the item after it.
@@ -136,7 +148,8 @@ fn run_list(cap: usize, root: &Path) -> Result<()> {
         }) {
             continue;
         }
-        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let n = text.lines().count();
         if n > cap {
             rows.push((n, path.to_path_buf()));
@@ -163,14 +176,16 @@ fn run_plan(file: &Path) -> Result<()> {
 /// block carried `#[cfg(test)]`)`. `None` for anything else, which is then
 /// cut whole.
 fn inline_module(block: &[&str]) -> Option<(String, Vec<String>, bool)> {
-    let open = block.iter().position(|l| l.trim_start().starts_with("mod ") && l.trim_end().ends_with('{'))?;
+    let open = block
+        .iter()
+        .position(|l| l.trim_start().starts_with("mod ") && l.trim_end().ends_with('{'))?;
     // The last line of a block this tool cut is its closing brace.
     let close = block.len() - 1;
     if block[close].trim() != "}" || close <= open {
         return None;
     }
     let gated = block[..open].iter().any(|l| l.trim() == "#[cfg(test)]");
-        let body = block[open + 1..close]
+    let body = block[open + 1..close]
         .iter()
         .map(|l| (*l).to_owned())
         .collect();
@@ -243,7 +258,10 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
         body.push('\n');
     }
     fs::write(&part, body).with_context(|| format!("writing {}", part.display()))?;
-    let name = part.file_stem().and_then(|n| n.to_str()).context("a name")?;
+    let name = part
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .context("a name")?;
     let mut rest: Vec<&str> = lines[..s - 1].to_vec();
     // The declaration names the module the way this file can see it: the
     // inline module's own name (`mod tests;`, which finds `<name>/partK.rs`
@@ -257,11 +275,10 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
             // the caller keeps the module's own name as the directory.
             // `#[path]` is relative to this file's directory, so the part's
             // own path below it is what goes in.
-            let path = part.strip_prefix(file.parent().unwrap_or(Path::new("."))).ok();
-            let path = path
-                .and_then(|p| p.to_str())
-                .unwrap_or(name)
-                .to_owned();
+            let path = part
+                .strip_prefix(file.parent().unwrap_or(Path::new(".")))
+                .ok();
+            let path = path.and_then(|p| p.to_str()).unwrap_or(name).to_owned();
             if *gated {
                 format!("#[cfg(test)]\n#[path = \"{path}\"]\nmod {name};")
             } else {
@@ -276,7 +293,11 @@ fn run_cut(file: &Path, k: usize) -> Result<()> {
     let mut out = rest.join("\n");
     out.push('\n');
     fs::write(file, out).with_context(|| format!("writing {}", file.display()))?;
-    println!("moved {} line(s) to {}: {header}", e - s + 1, part.display());
+    println!(
+        "moved {} line(s) to {}: {header}",
+        e - s + 1,
+        part.display()
+    );
     Ok(())
 }
 

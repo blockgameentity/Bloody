@@ -144,7 +144,9 @@ impl Key {
     }
 
     pub fn to_hex(&self) -> String {
-        victory_core::hash::Hash::from_bytes(self.0).to_hex().to_string()
+        victory_core::hash::Hash::from_bytes(self.0)
+            .to_hex()
+            .to_string()
     }
 }
 
@@ -299,12 +301,19 @@ impl Manifest {
     pub fn format(&self) -> Vec<u8> {
         let mut out = String::with_capacity(self.files.len() * 128);
         out.push_str("victory-shaders manifest v2\n");
-        out.push_str(&format!("key {}\n", self.key.map_or_else(|| "-".into(), |k| k.to_hex())));
+        out.push_str(&format!(
+            "key {}\n",
+            self.key.map_or_else(|| "-".into(), |k| k.to_hex())
+        ));
         for (path, entry) in &self.files {
             let (tag, payload) = match &entry.outcome {
                 Outcome::Translated { modules, hash } => (
                     'M',
-                    format!("{} {}", modules, victory_core::hash::Hash::from_bytes(*hash).to_hex()),
+                    format!(
+                        "{} {}",
+                        modules,
+                        victory_core::hash::Hash::from_bytes(*hash).to_hex()
+                    ),
                 ),
                 Outcome::Refused { reason } => ('R', escape(reason)),
                 Outcome::Empty => ('E', String::new()),
@@ -408,7 +417,11 @@ impl Manifest {
             considered,
             cached,
             translated: 0,
-            refused: self.files.values().filter(|e| e.outcome.is_refused()).count(),
+            refused: self
+                .files
+                .values()
+                .filter(|e| e.outcome.is_refused())
+                .count(),
             read_bytes,
             entries: self.files.values().map(|e| e.entries.len()).sum(),
             ..Stats::default()
@@ -522,9 +535,21 @@ mod tests {
                 entries: Vec::new(),
             },
         );
-        assert!(manifest.current(&path, identity(1, 1), Key::of(b"v1")).is_some());
-        assert!(manifest.current(&path, identity(1, 1), Key::of(b"v2")).is_none());
-        assert!(manifest.current(&path, identity(2, 1), Key::of(b"v1")).is_none());
+        assert!(
+            manifest
+                .current(&path, identity(1, 1), Key::of(b"v1"))
+                .is_some()
+        );
+        assert!(
+            manifest
+                .current(&path, identity(1, 1), Key::of(b"v2"))
+                .is_none()
+        );
+        assert!(
+            manifest
+                .current(&path, identity(2, 1), Key::of(b"v1"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -566,7 +591,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
             .collect();
-        assert!(stray.is_empty(), "no staging file is left behind: {stray:?}");
+        assert!(
+            stray.is_empty(),
+            "no staging file is left behind: {stray:?}"
+        );
     }
 
     #[test]
@@ -610,7 +638,10 @@ mod tests {
             cached: 0,
         };
         assert_eq!(half.bar(4), "##..");
-        assert!(half.line().contains("5"), "the decided count is in the line");
+        assert!(
+            half.line().contains("5"),
+            "the decided count is in the line"
+        );
         assert!(half.line().contains("translated 4"));
 
         let all = Progress {

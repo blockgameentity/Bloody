@@ -137,7 +137,10 @@ impl Device {
             return Err("a submission needs at least one command buffer".to_owned());
         }
         let handle = timeline.handle();
-        let waits: Vec<Sem> = wait_value.map(|v| Sem::timeline(handle, v)).into_iter().collect();
+        let waits: Vec<Sem> = wait_value
+            .map(|v| Sem::timeline(handle, v))
+            .into_iter()
+            .collect();
         let signals = [Sem::timeline(handle, signal_value)];
         let _queue = self.queue_access();
         submit2::submit(self, buffers, &waits, &signals, vk::Fence::null())
@@ -159,7 +162,10 @@ impl Device {
         signal_value: u64,
     ) -> Result<(), String> {
         let handle = timeline.handle();
-        let waits: Vec<Sem> = wait_value.map(|v| Sem::timeline(handle, v)).into_iter().collect();
+        let waits: Vec<Sem> = wait_value
+            .map(|v| Sem::timeline(handle, v))
+            .into_iter()
+            .collect();
         let signals = [Sem::timeline(handle, signal_value)];
         let _queue = self.queue_access();
         submit2::submit(self, &[buffer.raw()], &waits, &signals, vk::Fence::null())

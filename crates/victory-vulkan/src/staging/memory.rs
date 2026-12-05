@@ -39,14 +39,18 @@ pub fn pick(types: &[vk::MemoryType], bits: u32) -> Option<(u32, Kind)> {
             .iter()
             .enumerate()
             .find(|(i, t)| {
-                bits & (1 << i) != 0 && t.property_flags.contains(want) && !t.property_flags.intersects(reject)
+                bits & (1 << i) != 0
+                    && t.property_flags.contains(want)
+                    && !t.property_flags.intersects(reject)
             })
             .map(|(i, _)| i as u32)
     };
     candidate(visible | F::HOST_CACHED, F::DEVICE_LOCAL)
         .map(|i| (i, Kind::SystemCached))
         .or_else(|| candidate(visible, F::DEVICE_LOCAL).map(|i| (i, Kind::SystemCoherent)))
-        .or_else(|| candidate(visible | F::HOST_CACHED, F::empty()).map(|i| (i, Kind::UnifiedCached)))
+        .or_else(|| {
+            candidate(visible | F::HOST_CACHED, F::empty()).map(|i| (i, Kind::UnifiedCached))
+        })
         .or_else(|| candidate(visible, F::empty()).map(|i| (i, Kind::DeviceBar)))
 }
 
@@ -70,9 +74,14 @@ impl HostBuffer {
         // SAFETY: created just above on this device.
         let need = unsafe { device.device().get_buffer_memory_requirements(buffer) };
         // SAFETY: the adapter belongs to the instance of this device.
-        let properties = unsafe { device.instance().get_physical_device_memory_properties(device.physical()) };
+        let properties = unsafe {
+            device
+                .instance()
+                .get_physical_device_memory_properties(device.physical())
+        };
         let count = properties.memory_type_count as usize;
-        let Some((index, kind)) = pick(&properties.memory_types[..count], need.memory_type_bits) else {
+        let Some((index, kind)) = pick(&properties.memory_types[..count], need.memory_type_bits)
+        else {
             // SAFETY: created above and unbound.
             unsafe { device.device().destroy_buffer(buffer, None) };
             return Err("no host-visible coherent memory type for a staging buffer".to_owned());
@@ -80,7 +89,13 @@ impl HostBuffer {
         // SAFETY: `index` came from the adapter's table and the heap is
         // destroyed by `destroy` before the device goes.
         let mut heap = match unsafe {
-            Heap::new(device.device(), index, Class::Readback, need.size.max(bytes), device.extensions.buffer_device_address)
+            Heap::new(
+                device.device(),
+                index,
+                Class::Readback,
+                need.size.max(bytes),
+                device.extensions.buffer_device_address,
+            )
         } {
             Ok(heap) => heap,
             Err(e) => {
@@ -138,7 +153,9 @@ impl HostBuffer {
             return None;
         }
         // SAFETY: inside the mapping (checked); exclusivity is the caller's.
-        Some(unsafe { std::slice::from_raw_parts_mut(base.as_ptr().add(offset as usize), len as usize) })
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(base.as_ptr().add(offset as usize), len as usize)
+        })
     }
 
     /// Frees the buffer and its memory.
@@ -183,7 +200,10 @@ mod tests {
     use vk::MemoryPropertyFlags as F;
 
     fn ty(flags: F) -> vk::MemoryType {
-        vk::MemoryType { property_flags: flags, heap_index: 0 }
+        vk::MemoryType {
+            property_flags: flags,
+            heap_index: 0,
+        }
     }
 
     /// An RTX 4090's layout on the driver measured here: VRAM, two uncached
@@ -200,9 +220,21 @@ mod tests {
             ty(F::DEVICE_LOCAL | hv),
         ];
         assert_eq!(pick(&types, u32::MAX), Some((3, Kind::SystemCached)));
-        assert_eq!(pick(&types, 0b10110), Some((1, Kind::SystemCoherent)), "the cached type is not allowed for this buffer");
-        assert_eq!(pick(&types, 0b10001), Some((4, Kind::DeviceBar)), "only the BAR and VRAM are allowed: the BAR");
-        assert_eq!(pick(&types, 0b00001), None, "VRAM alone is not host-visible");
+        assert_eq!(
+            pick(&types, 0b10110),
+            Some((1, Kind::SystemCoherent)),
+            "the cached type is not allowed for this buffer"
+        );
+        assert_eq!(
+            pick(&types, 0b10001),
+            Some((4, Kind::DeviceBar)),
+            "only the BAR and VRAM are allowed: the BAR"
+        );
+        assert_eq!(
+            pick(&types, 0b00001),
+            None,
+            "VRAM alone is not host-visible"
+        );
     }
 
     /// A card without a cached system type (a GTX 1060-style layout) stages
@@ -210,7 +242,12 @@ mod tests {
     #[test]
     fn an_old_card_uses_coherent_system_memory_before_its_small_bar() {
         let hv = F::HOST_VISIBLE | F::HOST_COHERENT;
-        let types = [ty(F::DEVICE_LOCAL), ty(hv), ty(hv | F::HOST_CACHED), ty(F::DEVICE_LOCAL | hv)];
+        let types = [
+            ty(F::DEVICE_LOCAL),
+            ty(hv),
+            ty(hv | F::HOST_CACHED),
+            ty(F::DEVICE_LOCAL | hv),
+        ];
         assert_eq!(pick(&types, u32::MAX), Some((2, Kind::SystemCached)));
         let no_cached = [ty(F::DEVICE_LOCAL), ty(hv), ty(F::DEVICE_LOCAL | hv)];
         assert_eq!(pick(&no_cached, u32::MAX), Some((1, Kind::SystemCoherent)));

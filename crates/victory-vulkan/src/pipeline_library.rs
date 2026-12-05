@@ -26,7 +26,8 @@ const LIBRARY: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(0x000
 
 /// `VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT`: the link compiles the
 /// whole pipeline again, with the parts known together.
-const LINK_TIME_OPTIMIZATION: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(0x0000_0400);
+const LINK_TIME_OPTIMIZATION: vk::PipelineCreateFlags =
+    vk::PipelineCreateFlags::from_raw(0x0000_0400);
 
 /// `VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT`: a part keeps
 /// what a link-time-optimised link needs.
@@ -54,8 +55,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] =
-        [Kind::VertexInput, Kind::PreRaster, Kind::Fragment, Kind::Output, Kind::Link, Kind::Optimized];
+    pub const ALL: [Kind; 6] = [
+        Kind::VertexInput,
+        Kind::PreRaster,
+        Kind::Fragment,
+        Kind::Output,
+        Kind::Link,
+        Kind::Optimized,
+    ];
 
     /// Its name in the report.
     pub fn name(self) -> &'static str {
@@ -128,7 +135,13 @@ pub fn missing(device: &Device) -> Vec<&'static str> {
 /// Which of the dynamic states each part carries.
 fn states(part: vk::GraphicsPipelineLibraryFlagsEXT) -> Vec<vk::DynamicState> {
     use vk::DynamicState as D;
-    let of = |wanted: &[D]| PIPELINE_STATES.iter().copied().filter(|s| wanted.contains(s)).collect();
+    let of = |wanted: &[D]| {
+        PIPELINE_STATES
+            .iter()
+            .copied()
+            .filter(|s| wanted.contains(s))
+            .collect()
+    };
     if part == vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE {
         of(&[D::VERTEX_INPUT_EXT, D::PRIMITIVE_TOPOLOGY])
     } else if part == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS {
@@ -165,7 +178,11 @@ fn states(part: vk::GraphicsPipelineLibraryFlagsEXT) -> Vec<vk::DynamicState> {
 fn inline_modules<'a>(stages: &[Stage<'a>]) -> Vec<Option<vk::ShaderModuleCreateInfo<'a>>> {
     stages
         .iter()
-        .map(|s| s.module.inline_code().map(|code| vk::ShaderModuleCreateInfo::default().code(code)))
+        .map(|s| {
+            s.module
+                .inline_code()
+                .map(|code| vk::ShaderModuleCreateInfo::default().code(code))
+        })
         .collect()
 }
 
@@ -187,7 +204,11 @@ fn create(
     let began = std::time::Instant::now();
     // SAFETY: every pointer inside `info` is a local of the caller or of this
     // function that outlives this call; the layout belongs to this device.
-    let made = unsafe { device.device().create_graphics_pipelines(cache, &[info], None) };
+    let made = unsafe {
+        device
+            .device()
+            .create_graphics_pipelines(cache, &[info], None)
+    };
     let us = began.elapsed().as_micros() as u64;
     let what = kind.name();
     match made {
@@ -196,8 +217,13 @@ fn create(
             MADE[at].fetch_add(1, Ordering::Relaxed);
             US[at].fetch_add(us, Ordering::Relaxed);
             US_MAX[at].fetch_max(us, Ordering::Relaxed);
-            let valid = feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
-            let hit = valid && feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+            let valid = feedback
+                .flags
+                .contains(vk::PipelineCreationFeedbackFlags::VALID);
+            let hit = valid
+                && feedback
+                    .flags
+                    .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
             LAST_HIT.set(hit);
             if hit {
                 HITS[at].fetch_add(1, Ordering::Relaxed);
@@ -233,7 +259,13 @@ pub fn vertex_input(
         .input_assembly_state(&assembly)
         .dynamic_state(&dynamic_state);
     info.p_next = std::ptr::from_mut(&mut kind).cast();
-    create(device, vk::PipelineLayout::null(), info, cache, Kind::VertexInput)
+    create(
+        device,
+        vk::PipelineLayout::null(),
+        info,
+        cache,
+        Kind::VertexInput,
+    )
 }
 
 /// The pre-rasterization shaders: `stages` are the vertex shader and, for a
@@ -260,7 +292,9 @@ pub fn pre_raster(
         .collect();
     let dynamic = states(part);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
     let raster = crate::pipeline::raster_state();
     let mut rendering = vk::PipelineRenderingCreateInfo::default();
     // `p_next` by hand, as everywhere here: the fork's `ash` has no `push_next`.
@@ -294,8 +328,11 @@ pub fn fragment_shader(
     let infos = [info_stage];
     let dynamic = states(part);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default().min_depth_bounds(0.0).max_depth_bounds(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .min_depth_bounds(0.0)
+        .max_depth_bounds(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let mut rendering = vk::PipelineRenderingCreateInfo::default();
     rendering.p_next = std::ptr::from_mut(&mut kind).cast();
     let mut info = vk::GraphicsPipelineCreateInfo::default()
@@ -321,10 +358,14 @@ pub fn fragment_output(
     let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
     let dynamic = states(part);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
         .iter()
-        .map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA))
+        .map(|_| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        })
         .collect();
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -343,7 +384,13 @@ pub fn fragment_output(
         .dynamic_state(&dynamic_state)
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, vk::PipelineLayout::null(), info, cache, Kind::Output)
+    create(
+        device,
+        vk::PipelineLayout::null(),
+        info,
+        cache,
+        Kind::Output,
+    )
 }
 
 /// The pipeline that is these four parts linked, in any order. Fast-linked
@@ -358,8 +405,24 @@ pub fn link(
 ) -> Result<Pipeline, String> {
     let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
     let libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-    let flags = if optimized { LINK_TIME_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() };
-    let mut info = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(layout.handle());
+    let flags = if optimized {
+        LINK_TIME_OPTIMIZATION
+    } else {
+        vk::PipelineCreateFlags::empty()
+    };
+    let mut info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
+        .layout(layout.handle());
     info.p_next = std::ptr::from_ref(&libraries).cast();
-    create(device, layout.handle(), info, cache, if optimized { Kind::Optimized } else { Kind::Link })
+    create(
+        device,
+        layout.handle(),
+        info,
+        cache,
+        if optimized {
+            Kind::Optimized
+        } else {
+            Kind::Link
+        },
+    )
 }

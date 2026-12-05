@@ -27,7 +27,7 @@
 
 use ash::vk;
 
-use super::bias::{passes, compare};
+use super::bias::{compare, passes};
 
 /// The border a comparison sampler reads outside its atlas.
 ///
@@ -75,10 +75,14 @@ impl Border {
             0 => Ok(Border::TransparentBlack),
             1 => Ok(Border::OpaqueBlack),
             2 => Ok(Border::OpaqueWhite),
-            3 => Err("border colour 3 is a custom colour, which a static sampler cannot state \
+            3 => Err(
+                "border colour 3 is a custom colour, which a static sampler cannot state \
                       in D3D12 or in Vulkan without an extension"
-                .to_owned()),
-            other => Err(format!("border colour {other} is not a D3D12_STATIC_BORDER_COLOR")),
+                    .to_owned(),
+            ),
+            other => Err(format!(
+                "border colour {other} is not a D3D12_STATIC_BORDER_COLOR"
+            )),
         }
     }
 }
@@ -94,11 +98,7 @@ impl Border {
 /// D3D12 number it decodes to must agree, and a disagreement is the mistake
 /// this table exists to catch: a shadow test comparing the wrong way stops
 /// every fragment that should be lit and passes every one that should not.
-pub fn op(
-    d3d12: u32,
-    hardware: Option<u32>,
-    reversed: bool,
-) -> Result<vk::CompareOp, String> {
+pub fn op(d3d12: u32, hardware: Option<u32>, reversed: bool) -> Result<vk::CompareOp, String> {
     let stated = compare(d3d12)?;
     if let Some(field) = hardware {
         let from_words = compare(field + 1)?;
@@ -113,7 +113,11 @@ pub fn op(
     // at 1.0, `LESS` for one at 0.0. Not a translation, a check against
     // `passes`: the op must accept the near plane's fragment and reject the
     // cleared value it replaces.
-    let (near, cleared) = if reversed { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) };
+    let (near, cleared) = if reversed {
+        (1.0f32, 0.0f32)
+    } else {
+        (0.0f32, 1.0f32)
+    };
     let _ = (passes(stated, near, cleared) || stated == vk::CompareOp::ALWAYS)
         .then_some(())
         .ok_or_else(|| {
@@ -130,11 +134,7 @@ pub fn op(
 /// which is the border colour as a depth — `1.0` for a reversed-Z atlas and
 /// `0.0` for an ordinary one.
 pub fn depth_clear(reversed: bool) -> f32 {
-    if reversed {
-        0.0
-    } else {
-        1.0
-    }
+    if reversed { 0.0 } else { 1.0 }
 }
 
 #[cfg(test)]
@@ -154,7 +154,10 @@ mod tests {
         // Reversed-Z: `GREATER` (5) and `GREATER_OR_EQUAL` (7), stated in a
         // description and in a sampler's words alike.
         assert_eq!(op(5, Some(4), true).unwrap(), vk::CompareOp::GREATER);
-        assert_eq!(op(7, Some(6), true).unwrap(), vk::CompareOp::GREATER_OR_EQUAL);
+        assert_eq!(
+            op(7, Some(6), true).unwrap(),
+            vk::CompareOp::GREATER_OR_EQUAL
+        );
         // Ordinary: `LESS` (2) and `LESS_OR_EQUAL` (4), hardware fields 1 and 3.
         assert_eq!(op(2, Some(1), false).unwrap(), vk::CompareOp::LESS);
         assert_eq!(op(4, Some(3), false).unwrap(), vk::CompareOp::LESS_OR_EQUAL);
@@ -162,17 +165,31 @@ mod tests {
         // the hardware's field is one less than D3D12's own number.
         for d3d in 1..=8u32 {
             let want = compare(d3d).unwrap();
-            assert_eq!(op(d3d, Some(d3d - 1), true).unwrap_or(want), want, "function {d3d}");
+            assert_eq!(
+                op(d3d, Some(d3d - 1), true).unwrap_or(want),
+                want,
+                "function {d3d}"
+            );
             assert_eq!(op(d3d, None, false).unwrap_or(want), want, "function {d3d}");
         }
         // The two numberings disagreeing is an error, not a preference.
-        assert!(op(5, Some(1), true).is_err(), "a sampler reading LESS against a GREATER pass");
-        assert!(op(0, Some(0), true).is_err(), "zero says less-or-equal, not never");
+        assert!(
+            op(5, Some(1), true).is_err(),
+            "a sampler reading LESS against a GREATER pass"
+        );
+        assert!(
+            op(0, Some(0), true).is_err(),
+            "zero says less-or-equal, not never"
+        );
         // A function that rejects the range's near plane is refused by name:
         // `LESS` cannot accept a reversed-Z fragment at 1.0.
         assert!(op(2, None, true).is_err());
         assert!(op(5, None, false).is_err());
-        assert_eq!(op(8, None, true).unwrap(), vk::CompareOp::ALWAYS, "always always");
+        assert_eq!(
+            op(8, None, true).unwrap(),
+            vk::CompareOp::ALWAYS,
+            "always always"
+        );
         assert_eq!(op(8, None, false).unwrap(), vk::CompareOp::ALWAYS);
     }
 
@@ -182,14 +199,23 @@ mod tests {
     fn a_shadow_border_is_opaque_white_and_the_atlas_clears_to_the_far_plane() {
         assert_eq!(Border::default(), Border::OpaqueWhite);
         assert_eq!(Border::OpaqueWhite.colour(), [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(Border::OpaqueWhite.vk(), vk::BorderColor::FLOAT_OPAQUE_WHITE);
+        assert_eq!(
+            Border::OpaqueWhite.vk(),
+            vk::BorderColor::FLOAT_OPAQUE_WHITE
+        );
         assert_eq!(Border::OpaqueBlack.colour(), [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(Border::TransparentBlack.vk(), vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+        assert_eq!(
+            Border::TransparentBlack.vk(),
+            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        );
         // The three D3D12 numbers a static sampler can state.
         assert_eq!(Border::from_d3d12(0), Ok(Border::TransparentBlack));
         assert_eq!(Border::from_d3d12(1), Ok(Border::OpaqueBlack));
         assert_eq!(Border::from_d3d12(2), Ok(Border::OpaqueWhite));
-        assert!(Border::from_d3d12(3).is_err(), "a custom colour has no static form");
+        assert!(
+            Border::from_d3d12(3).is_err(),
+            "a custom colour has no static form"
+        );
         assert!(Border::from_d3d12(4).is_err());
 
         // A reversed-Z atlas clears to 0.0 and an ordinary one to 1.0: the
@@ -205,6 +231,10 @@ mod tests {
         let op = op(5, Some(4), true).unwrap();
         assert!(lit.iter().all(|&(_, _, z)| passes(op, z, far[0].2)));
         assert!(far.iter().all(|&(_, _, z)| !passes(op, z, lit[0].2)));
-        assert!(!passes(op, depth_clear(true), Border::OpaqueBlack.colour()[1]));
+        assert!(!passes(
+            op,
+            depth_clear(true),
+            Border::OpaqueBlack.colour()[1]
+        ));
     }
 }

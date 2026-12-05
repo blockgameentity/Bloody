@@ -40,7 +40,11 @@ fn main() {
         files(&src, &mut list);
         list.sort();
         for p in &list {
-            let rel = p.strip_prefix(&crates).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            let rel = p
+                .strip_prefix(&crates)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
             fnv(&mut state, rel.as_bytes());
             fnv(&mut state, &std::fs::read(p).unwrap_or_default());
         }

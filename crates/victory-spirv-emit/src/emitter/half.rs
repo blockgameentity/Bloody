@@ -54,7 +54,13 @@ fn inline_half(code: u8) -> Option<u32> {
 impl<'a> Emitter<'a> {
     /// One 16-bit instruction: the result as the dword the destination
     /// receives (a float, for the forms whose result is a single).
-    pub(crate) fn half(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, dst: Reg) -> Result<Id, Error> {
+    pub(crate) fn half(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+    ) -> Result<Id, Error> {
         let name = inst.name();
         if name.starts_with("v_pk_") {
             return self.packed(b, inst, v, name);
@@ -146,7 +152,14 @@ impl<'a> Emitter<'a> {
 
     /// The 16 bits source `at` contributes (`high` for the upper half), as a
     /// dword in `0..=0xFFFF`. An inline float constant is the half itself.
-    pub(crate) fn half_field(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize, high: bool) -> Id {
+    pub(crate) fn half_field(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        at: usize,
+        high: bool,
+    ) -> Id {
         let u32_ = self.types.u32_;
         if let Operand::Const(code) = v.src[at]
             && let Some(bits) = inline_half(code)
@@ -187,7 +200,13 @@ impl<'a> Emitter<'a> {
 
     /// `-x` and `|x|`, in the order the hardware applies them (absolute
     /// value first, then the negate).
-    pub(super) fn apply_modifiers(&mut self, b: &mut Builder, value: Id, negate: bool, absolute: bool) -> Id {
+    pub(super) fn apply_modifiers(
+        &mut self,
+        b: &mut Builder,
+        value: Id,
+        negate: bool,
+        absolute: bool,
+    ) -> Id {
         let f32_ = self.types.f32_;
         let mut out = value;
         if absolute {
@@ -213,7 +232,14 @@ impl<'a> Emitter<'a> {
 
     /// A float result: the output modifier and clamp, rounded to a half and
     /// placed where the destination wants it.
-    fn finish_half_float(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, dst: Reg, value: Id) -> Result<Id, Error> {
+    fn finish_half_float(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+        value: Id,
+    ) -> Result<Id, Error> {
         let modified = self.output_modifier(b, value, v)?;
         let field = self.half_of_f32(b, modified);
         self.finish_half_field(b, inst, v, dst, field)
@@ -221,7 +247,14 @@ impl<'a> Emitter<'a> {
 
     /// A 16-bit result: the low half with the high one clear, or (`op_sel[3]`)
     /// the high half with the low one kept.
-    fn finish_half_field(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, dst: Reg, field: Id) -> Result<Id, Error> {
+    fn finish_half_field(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+        field: Id,
+    ) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let mask = b.constant_u32(0xFFFF);
         let low = b.bitwise_and(u32_, field, mask);
@@ -345,14 +378,23 @@ impl<'a> Emitter<'a> {
     }
 
     /// The 16-bit integer forms: the low 16 bits of the result.
-    fn half_int_op(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, stem: &str) -> Result<Id, Error> {
+    fn half_int_op(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        stem: &str,
+    ) -> Result<Id, Error> {
         let signed = stem.ends_with("_i16");
         let mut operands = Vec::with_capacity(3);
         for at in 0..v.src.len().min(3) {
             let field = self.half_field(b, inst, v, at, self.opsel(v, at));
             operands.push(self.widen16(b, field, signed));
         }
-        let op = stem.trim_end_matches("_u16").trim_end_matches("_i16").trim_end_matches("_b16");
+        let op = stem
+            .trim_end_matches("_u16")
+            .trim_end_matches("_i16")
+            .trim_end_matches("_b16");
         self.int16(b, inst, op, signed, &operands)
     }
 
@@ -376,8 +418,16 @@ impl<'a> Emitter<'a> {
             "mul_lo" => b.imul(u32_, operand(0)?, operand(1)?),
             "max" | "min" => {
                 let (a, c) = (operand(0)?, operand(1)?);
-                let less = if signed { b.slt(bool_, a, c) } else { b.ult(bool_, a, c) };
-                if op == "min" { b.select(u32_, less, a, c) } else { b.select(u32_, less, c, a) }
+                let less = if signed {
+                    b.slt(bool_, a, c)
+                } else {
+                    b.ult(bool_, a, c)
+                };
+                if op == "min" {
+                    b.select(u32_, less, a, c)
+                } else {
+                    b.select(u32_, less, c, a)
+                }
             }
             // The shifts take the amount first and the value second, and the
             // amount is the low four bits.
@@ -400,7 +450,11 @@ impl<'a> Emitter<'a> {
                 b.iadd(u32_, product, operand(2)?)
             }
             "med3" | "min3" | "max3" => {
-                let name = if signed { format!("v_{op}_i32") } else { format!("v_{op}_u32") };
+                let name = if signed {
+                    format!("v_{op}_i32")
+                } else {
+                    format!("v_{op}_u32")
+                };
                 let a = b.bitcast(i32_, operand(0)?);
                 let c = b.bitcast(i32_, operand(1)?);
                 let d = b.bitcast(i32_, operand(2)?);
@@ -411,4 +465,3 @@ impl<'a> Emitter<'a> {
         })
     }
 }
-

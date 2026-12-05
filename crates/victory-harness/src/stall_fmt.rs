@@ -64,10 +64,8 @@ pub fn extract_stall_guest_rvas(raw: &[String], exe_name: &str, max: usize) -> V
     let threads = parse_threads(raw);
     let prefix = format!("{exe_name}+0x");
     let mut out = Vec::new();
-    let mut ordered: Vec<&ThreadStack> = threads
-        .iter()
-        .filter(|t| t.name == "title-main")
-        .collect();
+    let mut ordered: Vec<&ThreadStack> =
+        threads.iter().filter(|t| t.name == "title-main").collect();
     ordered.extend(threads.iter().filter(|t| t.name != "title-main"));
 
     for t in ordered {
@@ -133,11 +131,7 @@ pub fn summarize_waiting_threads(threads: &[String]) -> String {
 pub fn is_stack_dump_line(trimmed: &str) -> bool {
     trimmed.starts_with("VIctory: stacks")
         || (trimmed.starts_with("thread ") && trimmed.contains('"'))
-        || (trimmed.starts_with('#')
-            && trimmed
-                .as_bytes()
-                .get(1)
-                .is_some_and(u8::is_ascii_digit))
+        || (trimmed.starts_with('#') && trimmed.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
 }
 
 fn parse_threads(raw: &[String]) -> Vec<ThreadStack> {
@@ -216,10 +210,7 @@ pub(crate) fn symbolize_offsets(bin: &Path, offsets: &[String]) -> HashMap<Strin
     map
 }
 
-fn symbolize_victory_frames(
-    bin: &OsString,
-    threads: &[ThreadStack],
-) -> HashMap<String, String> {
+fn symbolize_victory_frames(bin: &OsString, threads: &[ThreadStack]) -> HashMap<String, String> {
     let mut offsets: Vec<String> = Vec::new();
     for t in threads {
         for f in &t.frames {

@@ -49,7 +49,9 @@ pub fn asked_interval_ms() -> Option<f64> {
     let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
     let ms = parse_interval_ms(&spec);
     if ms.is_none() {
-        eprintln!("VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
+        eprintln!(
+            "VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000"
+        );
     }
     ms
 }
@@ -61,7 +63,9 @@ pub fn asked_interval_us() -> Option<u64> {
     let spec = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?;
     let us = parse_interval_us(&spec);
     if us.is_none() {
-        eprintln!("VIctory: VICTORY_FRAME_INTERVAL_US={spec}: expected microseconds from 1000 to 1000000");
+        eprintln!(
+            "VIctory: VICTORY_FRAME_INTERVAL_US={spec}: expected microseconds from 1000 to 1000000"
+        );
     }
     us
 }
@@ -74,7 +78,10 @@ pub fn parse_interval_us(spec: &str) -> Option<u64> {
 
 /// `16.667` â†’ 16.667; 0 is allowed (no wait), more than a second is not.
 pub fn parse_interval_ms(spec: &str) -> Option<f64> {
-    spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
+    spec.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
 /// The frame rate the title is given for an interval: `1000 / ms` rounded
@@ -93,17 +100,28 @@ pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
 /// The frame time the title derives from a rate, in microseconds, as its
 /// code computes it (single-precision division, truncated).
 pub fn title_frame_us(rate: u32) -> u32 {
-    let clamped = if rate == 0 || rate >= 1000 { 1000 } else { rate };
+    let clamped = if rate == 0 || rate >= 1000 {
+        1000
+    } else {
+        rate
+    };
     (1_000_000.0_f32 / clamped as f32) as u32
 }
 
 /// The interval the title then asks for (`SetFrameIntervalX`), in
 /// microseconds, on a display of 60 Hz (or 120 Hz).
 pub fn title_interval_us(rate: u32, display_120: bool) -> u32 {
-    const TABLE: [[u32; 5]; 2] = [[16667, 16667, 33333, 50000, 66667], [8333, 8333, 16667, 25000, 33333]];
+    const TABLE: [[u32; 5]; 2] = [
+        [16667, 16667, 33333, 50000, 66667],
+        [8333, 8333, 16667, 25000, 33333],
+    ];
     let fps = (1_000_000.0_f32 / title_frame_us(rate) as f32) as u32 & 0xffff;
     let display = if display_120 { 120 } else { 60 };
-    let index = if fps <= display { (display / fps.max(1)).min(4) } else { 1 };
+    let index = if fps <= display {
+        (display / fps.max(1)).min(4)
+    } else {
+        1
+    };
     TABLE[usize::from(display_120)][index as usize]
 }
 
@@ -161,7 +179,9 @@ pub const FRAME_US: usize = 0x98f84ac;
 pub const LIMITER_ON: usize = 0x7453ec9;
 /// The title's timers (each set up at +0x22261a9 with a step of 0.05 s and
 /// 50 ms): +0 and +4 times, +0xc the step in seconds, +0x10 in milliseconds.
-pub const TIMERS: [usize; 7] = [0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768];
+pub const TIMERS: [usize; 7] = [
+    0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768,
+];
 
 /// What goes at a site of `kind` for `rate`.
 pub fn replacement(kind: Kind, rate: u32) -> Vec<u8> {
@@ -278,11 +298,14 @@ mod tests {
         assert_eq!(title_interval_us(20, false), 50000);
     }
 
-
     #[test]
     fn the_replacements_load_the_rate_and_the_sites_are_hashes() {
         let code = replacement(Kind::SimRate, 60);
-        assert_eq!(code.len() + usize::from(code[6]), 20, "the jump lands 20 bytes on (the title's vcvtsi2ss)");
+        assert_eq!(
+            code.len() + usize::from(code[6]),
+            20,
+            "the jump lands 20 bytes on (the title's vcvtsi2ss)"
+        );
         assert_eq!(replacement(Kind::Load, 60), [0xb8, 60, 0, 0, 0, 0x90]);
         assert_eq!(replacement(Kind::SimRate, 0)[1..5], 1000u32.to_le_bytes());
         for site in &SITES {
@@ -294,19 +317,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sites_take_the_rate_and_others_are_left_alone() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         let site = |at: usize, kind: Kind, bytes: &[u8]| Site {
             at,
             kind,
             len: bytes.len(),
-            hash: Box::leak(victory_core::hash::hash(bytes).to_hex().to_string().into_boxed_str()),
+            hash: Box::leak(
+                victory_core::hash::hash(bytes)
+                    .to_hex()
+                    .to_string()
+                    .into_boxed_str(),
+            ),
         };
         // SAFETY: fresh memory of our own, written and run inside it.
         unsafe {
-            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let place = VirtualAlloc(
+                std::ptr::null(),
+                0x10000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
             assert!(!place.is_null());
             // Windows of bytes of our own (int3s): one as expected, one that differs.
-            let bytes: Vec<u8> = (0..56).map(|n| if n % 7 == 0 { 0x90 } else { 0xcc }).collect();
+            let bytes: Vec<u8> = (0..56)
+                .map(|n| if n % 7 == 0 { 0x90 } else { 0xcc })
+                .collect();
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.add(0x100), bytes.len());
             let mut other = bytes.clone();
             other[2] = 0x14;
@@ -320,7 +357,10 @@ mod tests {
             std::ptr::copy_nonoverlapping(f.as_ptr(), place.add(0x300), f.len());
             let mine = [
                 site(0x100, Kind::Load, &bytes),
-                Site { at: 0x200, ..site(0x200, Kind::Load, &bytes) },
+                Site {
+                    at: 0x200,
+                    ..site(0x200, Kind::Load, &bytes)
+                },
                 site(0x300, Kind::SimRate, &sim),
                 site(0xfff0, Kind::Load, &bytes),
             ];
@@ -330,11 +370,13 @@ mod tests {
             let after = std::slice::from_raw_parts(place.add(0x100), bytes.len());
             assert_eq!(after[..6], replacement(Kind::Load, 60)[..]);
             assert_eq!(after[6..], bytes[6..]);
-            assert_eq!(std::slice::from_raw_parts(place.add(0x200), other.len()), &other[..]);
+            assert_eq!(
+                std::slice::from_raw_parts(place.add(0x200), other.len()),
+                &other[..]
+            );
             let rate: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x300));
             assert_eq!(rate(), 60.0);
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }
 }
-

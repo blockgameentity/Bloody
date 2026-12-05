@@ -50,7 +50,12 @@ pub struct Ring {
 impl Ring {
     /// A ring of `capacity` bytes.
     pub fn new(capacity: u64) -> Ring {
-        Ring { capacity: capacity.max(1), head: 0, segments: VecDeque::new(), first_id: 0 }
+        Ring {
+            capacity: capacity.max(1),
+            head: 0,
+            segments: VecDeque::new(),
+            first_id: 0,
+        }
     }
 
     /// The buffer size.
@@ -91,9 +96,16 @@ impl Ring {
             return None;
         }
         let id = self.first_id + self.segments.len() as u64;
-        self.segments.push_back(Segment { start: self.head, end, value: None });
+        self.segments.push_back(Segment {
+            start: self.head,
+            end,
+            value: None,
+        });
         self.head = end;
-        Some(Slot { offset: at % self.capacity, id })
+        Some(Slot {
+            offset: at % self.capacity,
+            id,
+        })
     }
 
     fn segment(&mut self, id: u64) -> Option<&mut Segment> {
@@ -118,7 +130,11 @@ impl Ring {
     /// (`completed`); answers how many.
     pub fn retire(&mut self, completed: u64) -> usize {
         let mut freed = 0;
-        while self.segments.front().is_some_and(|s| s.value.is_some_and(|v| v <= completed)) {
+        while self
+            .segments
+            .front()
+            .is_some_and(|s| s.value.is_some_and(|v| v <= completed))
+        {
             self.segments.pop_front();
             self.first_id += 1;
             freed += 1;
@@ -143,8 +159,16 @@ mod tests {
     fn allocations_are_laid_out_in_order_and_aligned() {
         let mut ring = Ring::new(1024);
         assert_eq!(ring.alloc(100, 16).unwrap().offset, 0);
-        assert_eq!(ring.alloc(100, 16).unwrap().offset, 112, "100 rounded up to 16");
-        assert_eq!(ring.alloc(10, 64).unwrap().offset, 256, "212 rounded up to 64");
+        assert_eq!(
+            ring.alloc(100, 16).unwrap().offset,
+            112,
+            "100 rounded up to 16"
+        );
+        assert_eq!(
+            ring.alloc(10, 64).unwrap().offset,
+            256,
+            "212 rounded up to 64"
+        );
         assert_eq!(ring.alloc(1, 1).unwrap().offset, 266);
         assert_eq!(ring.live(), 4);
     }
@@ -160,7 +184,11 @@ mod tests {
         assert_eq!(ring.used(), 0);
         let b = ring.alloc(200, 16).unwrap();
         assert_eq!(b.offset, 0, "900 + 200 > 1024: wraps");
-        assert_eq!(ring.used(), 200 + (1024 - 900), "the 124 skipped bytes belong to it");
+        assert_eq!(
+            ring.used(),
+            200 + (1024 - 900),
+            "the 124 skipped bytes belong to it"
+        );
         let c = ring.alloc(100, 16).unwrap();
         assert_eq!(c.offset, 208, "after b, aligned to 16");
     }
@@ -172,8 +200,14 @@ mod tests {
         let mut ring = Ring::new(1000);
         let a = ring.alloc(400, 1).unwrap();
         let b = ring.alloc(400, 1).unwrap();
-        assert!(ring.alloc(400, 1).is_none(), "800 + 400 does not fit in 1000");
-        assert!(ring.oldest_value().is_none(), "a is not submitted: nothing to wait for");
+        assert!(
+            ring.alloc(400, 1).is_none(),
+            "800 + 400 does not fit in 1000"
+        );
+        assert!(
+            ring.oldest_value().is_none(),
+            "a is not submitted: nothing to wait for"
+        );
         ring.seal(a.id, 5);
         ring.seal(b.id, 6);
         assert_eq!(ring.oldest_value(), Some(5));
@@ -195,7 +229,11 @@ mod tests {
         let a = ring.alloc(300, 1).unwrap();
         let b = ring.alloc(300, 1).unwrap();
         ring.seal(b.id, 1);
-        assert_eq!(ring.retire(10), 0, "b's value is reached but a is still being written");
+        assert_eq!(
+            ring.retire(10),
+            0,
+            "b's value is reached but a is still being written"
+        );
         assert_eq!(ring.used(), 600);
         ring.seal(a.id, 2);
         assert_eq!(ring.retire(10), 2);
@@ -225,7 +263,11 @@ mod tests {
         assert!(ring.alloc(1, 1).is_none());
         ring.seal(all.id, 1);
         ring.retire(1);
-        assert_eq!(ring.alloc(1, 1).unwrap().offset, 0, "the head is at 256 = physical 0");
+        assert_eq!(
+            ring.alloc(1, 1).unwrap().offset,
+            0,
+            "the head is at 256 = physical 0"
+        );
     }
 
     /// Ids keep naming the right segment after earlier ones were freed, and a
@@ -254,7 +296,9 @@ mod tests {
         let mut value = 0u64;
         let mut seed = 12345u64;
         let mut next = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             seed >> 33
         };
         for _ in 0..5000 {
@@ -264,7 +308,8 @@ mod tests {
                 assert_eq!(slot.offset % align, 0);
                 assert!(slot.offset + size <= 4096, "never past the end");
                 for (other, osize, _) in &live {
-                    let disjoint = slot.offset + size <= other.offset || other.offset + osize <= slot.offset;
+                    let disjoint =
+                        slot.offset + size <= other.offset || other.offset + osize <= slot.offset;
                     assert!(disjoint, "{slot:?} overlaps {other:?}");
                 }
                 value += 1;

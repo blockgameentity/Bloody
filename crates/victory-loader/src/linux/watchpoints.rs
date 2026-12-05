@@ -106,7 +106,8 @@ static WATCHES: [Watch; MAX_WATCHES] = [const {
     }
 }; MAX_WATCHES];
 static WATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
-static FDS: [[AtomicI32; MAX_FDS]; MAX_WATCHES] = [const { [const { AtomicI32::new(-1) }; MAX_FDS] }; MAX_WATCHES];
+static FDS: [[AtomicI32; MAX_FDS]; MAX_WATCHES] =
+    [const { [const { AtomicI32::new(-1) }; MAX_FDS] }; MAX_WATCHES];
 static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
 
@@ -120,10 +121,14 @@ pub fn install(base: usize, image_size: usize) {
     for raw in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match parse_spec(raw) {
             Some(_) if specs.len() == MAX_WATCHES => {
-                probes::note(format_args!("VICTORY_WATCH_WRITE limit ({MAX_WATCHES}) reached, skipping {raw}"));
+                probes::note(format_args!(
+                    "VICTORY_WATCH_WRITE limit ({MAX_WATCHES}) reached, skipping {raw}"
+                ));
             }
             Some(spec) => specs.push(spec),
-            None => probes::note(format_args!("ignoring malformed VICTORY_WATCH_WRITE entry `{raw}`")),
+            None => probes::note(format_args!(
+                "ignoring malformed VICTORY_WATCH_WRITE entry `{raw}`"
+            )),
         }
     }
     if specs.is_empty() {
@@ -167,7 +172,9 @@ fn arm_loop(specs: &[Spec], image: u64) {
             }
             if let Some(old) = armed[i] {
                 disarm(i);
-                probes::note(format_args!("watch #{i}: target moved from {old:#x}, re-arming"));
+                probes::note(format_args!(
+                    "watch #{i}: target moved from {old:#x}, re-arming"
+                ));
             }
             armed[i] = want;
             if let Some(addr) = want {
@@ -183,7 +190,8 @@ fn threads() -> Vec<i32> {
     let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
         return Vec::new();
     };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 fn arm(i: usize, addr: u64, len: u64) {
@@ -191,7 +199,9 @@ fn arm(i: usize, addr: u64, len: u64) {
     if watch.hits.load(Ordering::Relaxed) >= watch.max_hits.load(Ordering::Relaxed) {
         return;
     }
-    watch.last.store(asm::read64(addr).unwrap_or(0), Ordering::Relaxed);
+    watch
+        .last
+        .store(asm::read64(addr).unwrap_or(0), Ordering::Relaxed);
     watch.addr.store(addr, Ordering::Release);
     let attr = PerfEventAttr {
         kind: PERF_TYPE_BREAKPOINT,
@@ -217,7 +227,14 @@ fn arm(i: usize, addr: u64, len: u64) {
             }
             // SAFETY: a valid attr on our stack; the kernel copies it.
             let fd = unsafe {
-                libc::syscall(libc::SYS_perf_event_open, &attr as *const PerfEventAttr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC)
+                libc::syscall(
+                    libc::SYS_perf_event_open,
+                    &attr as *const PerfEventAttr,
+                    tid,
+                    -1,
+                    -1,
+                    PERF_FLAG_FD_CLOEXEC,
+                )
             };
             if fd < 0 {
                 failed += 1;
@@ -234,7 +251,11 @@ fn arm(i: usize, addr: u64, len: u64) {
         "watch #{i} armed on writes to {} ({len} bytes, now {:#018x}): {opened} threads{}",
         image_addr(addr),
         watch.last.load(Ordering::Relaxed),
-        if failed > 0 { format!(", {failed} failed (first errno {first_err})") } else { String::new() }
+        if failed > 0 {
+            format!(", {failed} failed (first errno {first_err})")
+        } else {
+            String::new()
+        }
     ));
 }
 
@@ -274,7 +295,13 @@ pub(crate) fn on_trap(si: &libc::siginfo_t, uc: &libc::ucontext_t) -> bool {
     }
     // SAFETY: for `TRAP_PERF` the kernel fills `_sigfault._perf._data`, at
     // byte 24 of `siginfo_t` on x86-64 (after `si_addr`).
-    let data = unsafe { (si as *const libc::siginfo_t).cast::<u8>().add(24).cast::<u64>().read_unaligned() };
+    let data = unsafe {
+        (si as *const libc::siginfo_t)
+            .cast::<u8>()
+            .add(24)
+            .cast::<u64>()
+            .read_unaligned()
+    };
     let i = (data & 0xff) as usize;
     if data & !0xff != SIG_TAG || i >= count {
         return false;
@@ -305,13 +332,25 @@ fn log_hit(i: usize, n: u64, uc: &libc::ucontext_t) {
     let before = watch.last.swap(now, Ordering::Relaxed);
     let g = &uc.uc_mcontext.gregs;
     let mut line = probes::Buf::new();
-    let _ = write!(line, "VIctory: watch #{i} #{n} [{addr:#x}] {before:#018x} -> {now:#018x}");
+    let _ = write!(
+        line,
+        "VIctory: watch #{i} #{n} [{addr:#x}] {before:#018x} -> {now:#018x}"
+    );
     if let Some(next) = asm::read64(addr.wrapping_add(8)) {
         let _ = write!(line, " (next {next:#018x})");
     }
     let _ = write!(line, " after ");
     write_addr(&mut line, g[libc::REG_RIP as usize] as u64);
-    for (name, reg) in [("rAX", 0), ("rCX", 1), ("rDX", 2), ("rBX", 3), ("rSI", 6), ("rDI", 7), ("r8", 8), ("r9", 9)] {
+    for (name, reg) in [
+        ("rAX", 0),
+        ("rCX", 1),
+        ("rDX", 2),
+        ("rBX", 3),
+        ("rSI", 6),
+        ("rDI", 7),
+        ("r8", 8),
+        ("r9", 9),
+    ] {
         if let Some(v) = probes::reg_value(g, reg) {
             let _ = write!(line, " {name}={v:#x}");
         }
@@ -340,7 +379,10 @@ fn log_hit(i: usize, n: u64, uc: &libc::ucontext_t) {
 
 fn parse_hex(text: &str) -> Option<u64> {
     let t = text.trim();
-    let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    let t = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
     u64::from_str_radix(t, 16).ok()
 }
 
@@ -348,7 +390,10 @@ fn parse_spec(raw: &str) -> Option<Spec> {
     let mut parts = raw.split(':').map(str::trim);
     let target = parts.next()?;
     let len = match parts.next().filter(|s| !s.is_empty()) {
-        Some(l) => l.parse::<u64>().ok().filter(|l| matches!(l, 1 | 2 | 4 | 8))?,
+        Some(l) => l
+            .parse::<u64>()
+            .ok()
+            .filter(|l| matches!(l, 1 | 2 | 4 | 8))?,
         None => 8,
     };
     let hits = match parts.next().filter(|s| !s.is_empty()) {
@@ -369,7 +414,13 @@ fn parse_spec(raw: &str) -> Option<Spec> {
     };
     let n = parse_hex(num)?;
     let base = if rva { Base::Rva(n) } else { Base::Va(n) };
-    Some(Spec { base, deref, off, len, hits })
+    Some(Spec {
+        base,
+        deref,
+        off,
+        len,
+        hits,
+    })
 }
 
 #[cfg(test)]

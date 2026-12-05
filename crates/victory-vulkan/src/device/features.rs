@@ -139,8 +139,7 @@ impl Extensions {
         self.dynamic_rendering_unused_attachments = o.dynamic_rendering_unused_attachments;
         self.graphics_pipeline_library = o.graphics_pipeline_library;
         self.gpl_fast_linking = o.gpl_fast_linking;
-        self.gpl_independent_interpolation_decoration =
-            o.gpl_independent_interpolation_decoration;
+        self.gpl_independent_interpolation_decoration = o.gpl_independent_interpolation_decoration;
         self.shader_object = o.shader_object;
         self.depth_clip_enable = o.depth_clip_enable;
         self.depth_bias_control = o.depth_bias_control;
@@ -173,7 +172,11 @@ impl Extensions {
             flag(self.extended_dynamic_state2),
             flag(self.extended_dynamic_state2_logic_op),
             self.eds3.count(),
-            if off.is_empty() { "none".to_owned() } else { off.join(",") },
+            if off.is_empty() {
+                "none".to_owned()
+            } else {
+                off.join(",")
+            },
             flag(self.vertex_input_dynamic_state),
             flag(self.dynamic_rendering_unused_attachments),
             flag(self.graphics_pipeline_library),
@@ -329,9 +332,10 @@ impl Offered {
     /// The `VK_EXT_descriptor_heap` feature struct (P1): enabling the
     /// extension's *name* without its feature bit is not a usable device, and
     /// `descriptorHeap` is what every `vkCmdBindResourceHeapEXT` rests on.
-    pub(super) fn descriptor_heap_features(&self) -> vk::PhysicalDeviceDescriptorHeapFeaturesEXT<'static> {
-        vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default()
-            .descriptor_heap(self.descriptor_heap)
+    pub(super) fn descriptor_heap_features(
+        &self,
+    ) -> vk::PhysicalDeviceDescriptorHeapFeaturesEXT<'static> {
+        vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(self.descriptor_heap)
     }
 }
 
@@ -346,7 +350,10 @@ fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice)
     heap.descriptor_heap == vk::TRUE
 }
 
-pub(super) fn available_features(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Offered {
+pub(super) fn available_features(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Offered {
     // SAFETY: `physical` was enumerated from `instance`.
     let props = unsafe { instance.get_physical_device_properties(physical) };
     let api_1_4 = props.api_version >= vk::API_VERSION_1_4
@@ -379,8 +386,7 @@ pub(super) fn available_features(instance: &ash::Instance, physical: vk::Physica
     Offered {
         dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
         synchronization2: thirteen.synchronization2 == vk::TRUE,
-        robustness2: robust.null_descriptor == vk::TRUE
-            && robust.robust_buffer_access2 == vk::TRUE,
+        robustness2: robust.null_descriptor == vk::TRUE && robust.robust_buffer_access2 == vk::TRUE,
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,

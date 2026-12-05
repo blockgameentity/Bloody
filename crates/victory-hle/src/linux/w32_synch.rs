@@ -243,7 +243,10 @@ impl Waitable {
                 state.owner, state.recursion
             ),
         };
-        let what = format!("{what}, signalled {}x (last by {})", state.signals, state.last_by);
+        let what = format!(
+            "{what}, signalled {}x (last by {})",
+            state.signals, state.last_by
+        );
         if state.made_at == 0 {
             what
         } else {
@@ -284,7 +287,9 @@ impl Waitable {
 fn note_signal(state: &mut State) {
     state.signals = state.signals.saturating_add(1);
     state.last_by.clear();
-    state.last_by.push_str(std::thread::current().name().unwrap_or("unnamed"));
+    state
+        .last_by
+        .push_str(std::thread::current().name().unwrap_or("unnamed"));
 }
 
 /// Every object this process made, by index.
@@ -349,7 +354,9 @@ fn object(handle: usize) -> Option<&'static Waitable> {
 fn caller() -> usize {
     let mut address = 0usize;
     // SAFETY: reading our own caller's return address; nothing is written.
-    unsafe { std::arch::asm!("mov {}, [rsp]", out(reg) address, options(nostack, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, [rsp]", out(reg) address, options(nostack, preserves_flags))
+    };
     address
 }
 
@@ -372,7 +379,9 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
         }
         if !said && began.elapsed() > Duration::from_secs(3) {
             said = true;
-            if std::env::var_os("VICTORY_HLE_TRACE").is_some() || std::env::var_os("VICTORY_WAIT_TRACE").is_some() {
+            if std::env::var_os("VICTORY_HLE_TRACE").is_some()
+                || std::env::var_os("VICTORY_WAIT_TRACE").is_some()
+            {
                 // The thread matters and a return address here does not: the
                 // line used to print `caller 0x0`, because `[rsp]` inside this
                 // frame is not the title's return address at all. A title that
@@ -564,11 +573,7 @@ pub extern "win64" fn CreateSemaphoreExW(
 
 /// `ReleaseSemaphore`: counts the semaphore up, refusing to pass its maximum,
 /// and reports the count before the release when asked.
-pub extern "win64" fn ReleaseSemaphore(
-    handle: usize,
-    release: i32,
-    previous: *mut i32,
-) -> i32 {
+pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *mut i32) -> i32 {
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -576,7 +581,10 @@ pub extern "win64" fn ReleaseSemaphore(
     let release = u32::try_from(release).unwrap_or(0);
     watched(handle, "ReleaseSemaphore");
     let mut state = object.state.lock();
-    if let Some(had) = release.checked_add(state.count).filter(|sum| *sum <= state.max) {
+    if let Some(had) = release
+        .checked_add(state.count)
+        .filter(|sum| *sum <= state.max)
+    {
         if !previous.is_null() {
             // SAFETY: the title passes its own out-parameter, or NULL.
             unsafe { previous.write_unaligned(state.count as i32) };
@@ -839,7 +847,11 @@ mod tests {
                 crate::linux::w32_base::tests::presents(2);
             }
             let started = titled_ns();
-            assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "nothing set it");
+            assert_eq!(
+                WaitForSingleObject(event, 1),
+                WAIT_TIMEOUT,
+                "nothing set it"
+            );
             let spent = titled_ns() - started;
             assert!(
                 spent < 60_000_000,
@@ -854,7 +866,8 @@ mod tests {
             return;
         }
         // Each child has the clock's state from its first instruction.
-        const CHILD: &str = "linux::w32_synch::tests::a_waits_timeout_is_measured_on_the_titles_clock";
+        const CHILD: &str =
+            "linux::w32_synch::tests::a_waits_timeout_is_measured_on_the_titles_clock";
         for (step, mode) in [(Some("16"), "locked"), (None, "real")] {
             let child = crate::linux::w32_base::tests::reader_child(step, mode, CHILD)
                 .expect("the test binary runs");
@@ -898,7 +911,11 @@ mod tests {
             "it was woken by the event, not by a timeout: {spent:?}"
         );
         // Auto-reset: the wait took the signal, so the next one waits again.
-        assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "an auto-reset event clears");
+        assert_eq!(
+            WaitForSingleObject(event, 1),
+            WAIT_TIMEOUT,
+            "an auto-reset event clears"
+        );
         // And the race itself, which is what the field hit: a waiter and a
         // setter with no ordering between them must never leave the waiter
         // parked past the signal. Twenty events, each set while a thread is
@@ -921,10 +938,18 @@ mod tests {
         let event = make(Waitable::event(true, false));
         assert_eq!(SetEvent(event), 1);
         for _ in 0..3 {
-            assert_eq!(WaitForSingleObject(event, 1), WAIT_OBJECT_0, "still signalled");
+            assert_eq!(
+                WaitForSingleObject(event, 1),
+                WAIT_OBJECT_0,
+                "still signalled"
+            );
         }
         let _ = ResetEvent(event);
-        assert_eq!(WaitForSingleObject(event, 1), WAIT_TIMEOUT, "reset clears it");
+        assert_eq!(
+            WaitForSingleObject(event, 1),
+            WAIT_TIMEOUT,
+            "reset clears it"
+        );
     }
 
     /// A deadline runs out on the clock it was measured on.
@@ -933,6 +958,9 @@ mod tests {
         let deadline = Deadline::after(1);
         assert!(deadline.left().is_some(), "1 ms away");
         std::thread::sleep(Duration::from_millis(5));
-        assert!(deadline.left().is_none(), "5 real ms end it, so it is the host's");
+        assert!(
+            deadline.left().is_none(),
+            "5 real ms end it, so it is the host's"
+        );
     }
 }

@@ -160,7 +160,10 @@ impl Swapchain {
 
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
         if options.blit {
-            if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+            if !caps
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_DST)
+            {
                 return Err(
                     "the surface does not allow TRANSFER_DST images, so a frame cannot be blitted into it"
                         .to_owned(),
@@ -168,7 +171,10 @@ impl Swapchain {
             }
             usage |= vk::ImageUsageFlags::TRANSFER_DST;
             // So `VICTORY_WINDOW_CAPTURE` can read the image back, when it is allowed.
-            if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            if caps
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
         }
@@ -186,7 +192,9 @@ impl Swapchain {
         if waits {
             flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
         }
-        let compatible = if options.maintenance && std::env::var_os("VICTORY_PRESENT_INPLACE").is_some_and(|v| v == "1") {
+        let compatible = if options.maintenance
+            && std::env::var_os("VICTORY_PRESENT_INPLACE").is_some_and(|v| v == "1")
+        {
             super::maintenance::compatible_modes(instance, physical, surface, present_mode)
         } else {
             Vec::new()
@@ -273,9 +281,12 @@ impl Swapchain {
         let Some(wait) = &self.wait2 else {
             return Err("this swapchain was not made for present waits".to_owned());
         };
-        let info = vk::PresentWait2InfoKHR::default().present_id(id).timeout(timeout_ns);
+        let info = vk::PresentWait2InfoKHR::default()
+            .present_id(id)
+            .timeout(timeout_ns);
         // SAFETY: the swapchain is ours and was made with PRESENT_WAIT_2.
-        match unsafe { (wait.fp().wait_for_present2_khr)(self.device.handle(), self.handle, &info) } {
+        match unsafe { (wait.fp().wait_for_present2_khr)(self.device.handle(), self.handle, &info) }
+        {
             vk::Result::SUCCESS => Ok(true),
             vk::Result::TIMEOUT => Ok(false),
             vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR => Ok(true),
@@ -346,7 +357,10 @@ impl Swapchain {
         timeout_ns: u64,
     ) -> Result<(u32, Status), String> {
         // SAFETY: as `acquire`.
-        match unsafe { self.loader.acquire_next_image(self.handle, timeout_ns, signal, fence) } {
+        match unsafe {
+            self.loader
+                .acquire_next_image(self.handle, timeout_ns, signal, fence)
+        } {
             Ok((index, false)) => Ok((index, Status::Ok)),
             Ok((index, true)) => Ok((index, Status::Suboptimal)),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok((0, Status::OutOfDate)),
@@ -363,7 +377,12 @@ impl Swapchain {
         index: u32,
         wait: vk::Semaphore,
     ) -> Result<Status, String> {
-        self.present_with(queue, index, wait, super::maintenance::PresentExtras::default())
+        self.present_with(
+            queue,
+            index,
+            wait,
+            super::maintenance::PresentExtras::default(),
+        )
     }
 
     /// [`Swapchain::present`] with a fence, a mode and an id.

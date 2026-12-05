@@ -382,7 +382,17 @@ pub unsafe extern "win64" fn CreateFileA(
     };
     let wide = wide_of(&path);
     // SAFETY: the path was just converted to the form the wide call takes.
-    unsafe { CreateFileW(wide.as_ptr(), access, share, security, disposition, flags, template) }
+    unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+        )
+    }
 }
 
 /// `CreateFile2`: the API set's form, with its own parameters structure.
@@ -597,7 +607,9 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: usize, size: *mut i64) -> i32
     if size.is_null() {
         return 0;
     }
-    let got = with_file(handle, |file| std::fs::metadata(&file.path).ok().map(|m| m.len()));
+    let got = with_file(handle, |file| {
+        std::fs::metadata(&file.path).ok().map(|m| m.len())
+    });
     match got.flatten() {
         Some(len) => {
             // SAFETY: the title passes room for the length.
@@ -725,7 +737,11 @@ pub unsafe extern "win64" fn MoveFileExW(from: *const u16, to: *const u16, flags
 /// `CopyFile2`: refused with "not supported", because its progress callback
 /// and its extended parameters are not what a title's copy needs here; the
 /// bytes are copied by the caller's own `ReadFile`/`WriteFile` path.
-pub extern "win64" fn CopyFile2(_from: *const u16, _to: *const u16, _parameters: *mut c_void) -> i32 {
+pub extern "win64" fn CopyFile2(
+    _from: *const u16,
+    _to: *const u16,
+    _parameters: *mut c_void,
+) -> i32 {
     0x8007_0057u32 as i32 // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 }
 
@@ -940,7 +956,10 @@ pub unsafe extern "win64" fn GetTempPathW(count: u32, buffer: *mut u16) -> u32 {
 }
 
 /// `GetFileInformationByHandle`.
-pub unsafe extern "win64" fn GetFileInformationByHandle(handle: usize, info: *mut FileInformation) -> i32 {
+pub unsafe extern "win64" fn GetFileInformationByHandle(
+    handle: usize,
+    info: *mut FileInformation,
+) -> i32 {
     if info.is_null() {
         return 0;
     }
@@ -1015,7 +1034,10 @@ pub unsafe extern "win64" fn SetFileTime(
 }
 
 /// `FileTimeToSystemTime`: the calendar arithmetic, in UTC.
-pub unsafe extern "win64" fn FileTimeToSystemTime(time: *const FileTime, out: *mut SystemTime) -> i32 {
+pub unsafe extern "win64" fn FileTimeToSystemTime(
+    time: *const FileTime,
+    out: *mut SystemTime,
+) -> i32 {
     if time.is_null() || out.is_null() {
         return 0;
     }
@@ -1029,7 +1051,10 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(time: *const FileTime, out: *m
 }
 
 /// `SystemTimeToFileTime`: the same, back.
-pub unsafe extern "win64" fn SystemTimeToFileTime(time: *const SystemTime, out: *mut FileTime) -> i32 {
+pub unsafe extern "win64" fn SystemTimeToFileTime(
+    time: *const SystemTime,
+    out: *mut FileTime,
+) -> i32 {
     if time.is_null() || out.is_null() {
         return 0;
     }
@@ -1059,7 +1084,11 @@ fn units_of(at: SystemTime) -> Option<u64> {
     }
     // Days from 1601-01-01 to the given date, by the civil-from-days inverse.
     let year_adjusted = if month <= 2 { year - 1 } else { year };
-    let era = if year_adjusted >= 0 { year_adjusted } else { year_adjusted - 399 } / 400;
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
     let year_of_era = year_adjusted - era * 400;
     let month_index = (month + 9) % 12;
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
@@ -1067,12 +1096,9 @@ fn units_of(at: SystemTime) -> Option<u64> {
     // 1601-01-01 is 134774 days before 1970-01-01, which is 719468 days after
     // 0000-03-01 in the civil count.
     let days = era * 146097 + day_of_era - 719468 + 134_774;
-    let seconds = days * 86400
-        + i64::from(at.hour) * 3600
-        + i64::from(at.minute) * 60
-        + i64::from(at.second);
-    let units = u64::try_from(seconds).ok()? * 10_000_000
-        + u64::from(at.milliseconds) * 10_000;
+    let seconds =
+        days * 86400 + i64::from(at.hour) * 3600 + i64::from(at.minute) * 60 + i64::from(at.second);
+    let units = u64::try_from(seconds).ok()? * 10_000_000 + u64::from(at.milliseconds) * 10_000;
     Some(units)
 }
 
@@ -1123,7 +1149,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// `FileTimeToLocalFileTime` and `LocalFileTimeToFileTime`: the host's own
 /// zone is the local one, so the conversion is through the host's offsets.
-pub unsafe extern "win64" fn FileTimeToLocalFileTime(time: *const FileTime, out: *mut FileTime) -> i32 {
+pub unsafe extern "win64" fn FileTimeToLocalFileTime(
+    time: *const FileTime,
+    out: *mut FileTime,
+) -> i32 {
     if time.is_null() || out.is_null() {
         return 0;
     }
@@ -1142,7 +1171,10 @@ pub unsafe extern "win64" fn FileTimeToLocalFileTime(time: *const FileTime, out:
 }
 
 /// See [`FileTimeToLocalFileTime`].
-pub unsafe extern "win64" fn LocalFileTimeToFileTime(time: *const FileTime, out: *mut FileTime) -> i32 {
+pub unsafe extern "win64" fn LocalFileTimeToFileTime(
+    time: *const FileTime,
+    out: *mut FileTime,
+) -> i32 {
     if time.is_null() || out.is_null() {
         return 0;
     }
@@ -1319,7 +1351,8 @@ fn glob_of(pattern: &str) -> impl Fn(&str) -> bool {
     let pattern = pattern.to_lowercase();
     move |name: &str| {
         let name = name.to_lowercase();
-        let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+        let (pattern, name): (Vec<char>, Vec<char>) =
+            (pattern.chars().collect(), name.chars().collect());
         let (mut p, mut n) = (0usize, 0usize);
         let (mut star, mut resume) = (None, 0usize);
         while n < name.len() {

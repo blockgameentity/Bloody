@@ -243,7 +243,12 @@ impl Report {
                 self.revision.commit.as_deref().unwrap_or("unknown"),
                 if self.revision.dirty { " (dirty)" } else { "" },
             ),
-            format!("kernel Xid    {}", self.kernel_xid().as_deref().unwrap_or("none during the run")),
+            format!(
+                "kernel Xid    {}",
+                self.kernel_xid()
+                    .as_deref()
+                    .unwrap_or("none during the run")
+            ),
             format!("ran           {:.3}s", self.ran.as_secs_f64()),
             match (self.status, self.signal) {
                 (Some(status), _) => format!("exit          {status}"),
@@ -498,10 +503,17 @@ impl Report {
                 .time_to_fault_ms
                 .map(|m| m.to_string())
                 .unwrap_or_else(|| "null".to_owned()),
-            self.revision.commit.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+            self.revision
+                .commit
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quoted),
             self.revision.dirty,
-            self.kernel_xid().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
-            self.stuck_submission().as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+            self.kernel_xid()
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quoted),
+            self.stuck_submission()
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quoted),
             gpu_json,
             json_list(&lines),
             self.ran.as_secs_f64(),
@@ -571,21 +583,24 @@ impl Report {
             self.capture.2,
             note.map_or_else(|| "null".to_owned(), |n| json_quoted(&n)),
             crate::vram_proc::ProcessVram::json(self.vram.as_ref()),
-            self.pipelines
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), crate::report_pipelines::PipelineStats::json),
+            self.pipelines.as_ref().map_or_else(
+                || "null".to_owned(),
+                crate::report_pipelines::PipelineStats::json
+            ),
             self.gpu_stats
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_gpu::GpuStats::json),
             self.counters
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_counters::Counters::json),
-            self.window
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), crate::report_window::WindowStats::json),
-            self.range_probe
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), crate::report_range_probe::RangeProbe::json),
+            self.window.as_ref().map_or_else(
+                || "null".to_owned(),
+                crate::report_window::WindowStats::json
+            ),
+            self.range_probe.as_ref().map_or_else(
+                || "null".to_owned(),
+                crate::report_range_probe::RangeProbe::json
+            ),
             self.trace_dt
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_trace_dt::TraceDt::json),
@@ -631,14 +646,14 @@ impl Report {
                 ("not-blank", Some(p)) => (!p.blank(), format!("{} colours", p.colours)),
                 (spec, Some(p)) if spec.starts_with("min:") => {
                     match spec["min:".len()..].parse::<usize>() {
-                        Ok(min) => (p.colours >= min, format!("{} colours (need >= {min})", p.colours)),
+                        Ok(min) => (
+                            p.colours >= min,
+                            format!("{} colours (need >= {min})", p.colours),
+                        ),
                         Err(_) => (false, format!("invalid --assert-picture spec {spec:?}")),
                     }
                 }
-                (_, Some(p)) => (
-                    p.drawn(),
-                    format!("{want}: {} colours", p.colours),
-                ),
+                (_, Some(p)) => (p.drawn(), format!("{want}: {} colours", p.colours)),
                 (_, None) => (false, "no picture was captured".to_owned()),
             };
             out.push(format!(
@@ -660,7 +675,11 @@ impl Report {
             let presented = self.presented();
             out.push(format!(
                 "gate          --min-frames {min}: {} ({presented} presented)",
-                if presented >= min { "PASSED" } else { "INCONCLUSIVE" }
+                if presented >= min {
+                    "PASSED"
+                } else {
+                    "INCONCLUSIVE"
+                }
             ));
         }
         out
@@ -703,7 +722,10 @@ impl Report {
                 continue;
             }
             if let Some(at) = line.find("frame=") {
-                let digits: String = line[at + 6..].chars().take_while(char::is_ascii_digit).collect();
+                let digits: String = line[at + 6..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
                 if !digits.is_empty() {
                     return format!("frame {digits}");
                 }
@@ -805,10 +827,10 @@ impl Report {
     pub fn diagnosis(&self) -> Vec<String> {
         let all = strip_ansi(&self.tail.iter().cloned().collect::<Vec<_>>().join("\n"));
         let mut out = Vec::new();
-        if let Some(site) = all
-            .lines()
-            .find_map(|l| l.split_once("unhandled exception ").map(|(_, rest)| rest.to_owned()))
-        {
+        if let Some(site) = all.lines().find_map(|l| {
+            l.split_once("unhandled exception ")
+                .map(|(_, rest)| rest.to_owned())
+        }) {
             out.push(format!("fault at      {site}"));
         }
         if all.contains("0xc00000fd") {
@@ -1109,22 +1131,24 @@ mod tests {
         assert!(unasked.range_probe.is_none());
         let (a, b) = (plain.lines(), unasked.lines());
         assert_eq!(a, b);
-        assert_eq!(
-            plain.json(&a, &[], &[]),
-            unasked.json(&b, &[], &[])
-        );
+        assert_eq!(plain.json(&a, &[], &[]), unasked.json(&b, &[], &[]));
         assert!(!b.iter().any(|l| l.contains("range probe")), "{b:?}");
 
         // Asked for, the same report gains exactly the section and nothing else.
-        plain.range_probe =
-            Some(crate::report_range_probe::RangeProbe::parse("0|PS_A|8|8|26\n"));
+        plain.range_probe = Some(crate::report_range_probe::RangeProbe::parse(
+            "0|PS_A|8|8|26\n",
+        ));
         let on = plain.lines();
         // A heading, the table's header and its one row: the section and
         // nothing else.
         assert_eq!(on.len(), a.len() + 3, "{on:?}");
         assert!(on.iter().any(|l| l.contains("range probe")), "{on:?}");
         // The row admits the gap rather than printing a number nothing measured.
-        assert!(on.iter().any(|l| l.contains("PS_A") && l.contains("not probed")), "{on:?}");
+        assert!(
+            on.iter()
+                .any(|l| l.contains("PS_A") && l.contains("not probed")),
+            "{on:?}"
+        );
         assert!(plain.json(&on, &[], &[]).contains("\"range_probe\":{"));
     }
 
@@ -1172,7 +1196,9 @@ mod tests {
         );
         assert_eq!(report.first_validation_error(), "never");
         assert_eq!(report.validation_errors(), 0);
-        report.tail.push_back("Validation Error: [ VUID-vkCmdDraw-None-08114 ]".into());
+        report
+            .tail
+            .push_back("Validation Error: [ VUID-vkCmdDraw-None-08114 ]".into());
         assert_eq!(report.first_validation_error(), "yes");
         assert_eq!(report.validation_errors(), 1);
     }

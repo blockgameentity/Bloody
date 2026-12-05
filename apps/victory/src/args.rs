@@ -53,8 +53,16 @@ mod tests {
         let Cmd::Precompile(none) = Cli::parse_from(["victory", "precompile"]).command;
         assert!(none.paths.is_empty());
         assert_eq!(none.jobs, None);
-        let Cmd::Precompile(some) =
-            Cli::parse_from(["victory", "precompile", "/game", "--jobs", "2", "--limit", "9"]).command;
+        let Cmd::Precompile(some) = Cli::parse_from([
+            "victory",
+            "precompile",
+            "/game",
+            "--jobs",
+            "2",
+            "--limit",
+            "9",
+        ])
+        .command;
         assert_eq!(some.paths, vec![PathBuf::from("/game")]);
         assert_eq!((some.jobs, some.limit), (Some(2), Some(9)));
     }

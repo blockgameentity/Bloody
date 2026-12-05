@@ -34,7 +34,6 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
-pub mod modules;
 /// The host's own implementations of the Windows and C-runtime surface a
 /// title imports, for a host that is not Windows: `ucrtbase`'s strings, time
 /// and utility, `user32`'s window and message queue, Winsock over Linux
@@ -42,6 +41,7 @@ pub mod modules;
 /// compiled where it applies.
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod modules;
 mod registry;
 pub mod runtime;
 /// The console's path model: virtual drives over host folders. Portable, so
@@ -56,17 +56,17 @@ pub use victory_gpu::console;
 /// its call (`VICTORY_BVH_SIZE_ANSWER`).
 #[cfg(windows)]
 pub use victory_gpu::dxr;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::replay;
+#[cfg(windows)]
+pub use victory_gpu::reserve_upload_space;
+#[cfg(windows)]
+pub use victory_gpu::save_share;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 ///
 /// Loaded only on Windows, but *named* everywhere: the app's 1440p patch
 /// writes a title's renderer from the mode table, which needs no library.
 pub use victory_gpu::streamline;
-#[cfg(windows)]
-pub use victory_gpu::save_share;
-#[cfg(windows)]
-pub use victory_gpu::reserve_upload_space;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
@@ -172,9 +172,18 @@ mod tests {
         let r = HleResolver::new(HostPolicy::none());
         for (dll, symbol) in [
             ("api-ms-win-core-synch-l1-1-0.dll", "Sleep"),
-            ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime"),
-            ("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter"),
-            ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThreadId"),
+            (
+                "api-ms-win-core-sysinfo-l1-1-0.dll",
+                "GetSystemTimeAsFileTime",
+            ),
+            (
+                "api-ms-win-core-profile-l1-1-0.dll",
+                "QueryPerformanceCounter",
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                "GetCurrentThreadId",
+            ),
             ("KERNEL32.dll", "InitializeCriticalSectionEx"),
         ] {
             assert_eq!(

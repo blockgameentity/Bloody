@@ -69,7 +69,12 @@ impl BinaryStore {
     /// Where one binary lives, or `None` when `translation` is not the hex name
     /// of a shader: a path built from arbitrary text could leave the root, and
     /// nothing that is not a hash was ever stored.
-    pub fn path_for(&self, driver: &Driver, translation: &str, description: &[u8]) -> Option<PathBuf> {
+    pub fn path_for(
+        &self,
+        driver: &Driver,
+        translation: &str,
+        description: &[u8],
+    ) -> Option<PathBuf> {
         let name = translation.to_ascii_lowercase();
         // 16 digits is the shader cache's name, 32 a whole digest.
         if !matches!(name.len(), 16..=32) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -93,7 +98,8 @@ impl BinaryStore {
     /// Whether one is there; cheaper than [`BinaryStore::read`] when only the
     /// answer matters.
     pub fn contains(&self, driver: &Driver, translation: &str, description: &[u8]) -> bool {
-        self.path_for(driver, translation, description).is_some_and(|path| path.is_file())
+        self.path_for(driver, translation, description)
+            .is_some_and(|path| path.is_file())
     }
 
     /// Publishes the driver's bytes for this key, atomically: a run killed
@@ -126,7 +132,8 @@ impl BinaryStore {
         let written = fs::write(&staged, binary)
             .with_context(|| format!("writing {}", staged.display()))
             .and_then(|()| {
-                fs::rename(&staged, &path).with_context(|| format!("renaming into {}", path.display()))
+                fs::rename(&staged, &path)
+                    .with_context(|| format!("renaming into {}", path.display()))
             });
         if let Err(e) = written {
             let _ = fs::remove_file(&staged);
@@ -172,8 +179,13 @@ mod tests {
     fn a_binary_round_trips_and_the_description_is_part_of_the_key() {
         let (_tmp, store) = store();
         assert!(!store.contains(&AMD, NAME, STATE));
-        let path = store.publish(&AMD, NAME, STATE, b"driver bytes").expect("published");
-        assert_eq!(store.read(&AMD, NAME, STATE).as_deref(), Some(&b"driver bytes"[..]));
+        let path = store
+            .publish(&AMD, NAME, STATE, b"driver bytes")
+            .expect("published");
+        assert_eq!(
+            store.read(&AMD, NAME, STATE).as_deref(),
+            Some(&b"driver bytes"[..])
+        );
         assert!(store.contains(&AMD, NAME, STATE));
         // One translation, two pipelines: the state is what tells them apart.
         assert!(!store.contains(&AMD, NAME, b"vs+ps, blend on"));
@@ -185,35 +197,65 @@ mod tests {
     #[test]
     fn another_drivers_binary_is_never_read() {
         let (_tmp, store) = store();
-        store.publish(&AMD, NAME, STATE, b"amd bytes").expect("published");
-        assert!(store.read(&NVIDIA, NAME, STATE).is_none(), "not read for another driver");
-        assert_eq!(store.discard_others(&NVIDIA).unwrap(), 1, "AMD's whole directory");
+        store
+            .publish(&AMD, NAME, STATE, b"amd bytes")
+            .expect("published");
+        assert!(
+            store.read(&NVIDIA, NAME, STATE).is_none(),
+            "not read for another driver"
+        );
+        assert_eq!(
+            store.discard_others(&NVIDIA).unwrap(),
+            1,
+            "AMD's whole directory"
+        );
         assert!(store.read(&AMD, NAME, STATE).is_none());
-        assert_eq!(store.discard_others(&NVIDIA).unwrap(), 0, "nothing left to drop");
+        assert_eq!(
+            store.discard_others(&NVIDIA).unwrap(),
+            0,
+            "nothing left to drop"
+        );
     }
 
     #[test]
     fn a_name_that_is_not_a_hash_is_a_miss_rather_than_a_path() {
         let (_tmp, store) = store();
         let long = "a".repeat(33);
-        for bad in ["", "..", "../../etc/passwd", "not hex at all", "0123456789abcde", long.as_str()] {
+        for bad in [
+            "",
+            "..",
+            "../../etc/passwd",
+            "not hex at all",
+            "0123456789abcde",
+            long.as_str(),
+        ] {
             assert!(store.path_for(&AMD, bad, STATE).is_none(), "{bad:?}");
             assert!(store.read(&AMD, bad, STATE).is_none(), "{bad:?}");
             assert!(!store.contains(&AMD, bad, STATE), "{bad:?}");
             assert!(store.publish(&AMD, bad, STATE, b"x").is_err(), "{bad:?}");
         }
         // Upper case is the same shader, so it is the same entry.
-        store.publish(&AMD, &NAME.to_uppercase(), STATE, b"x").expect("published");
+        store
+            .publish(&AMD, &NAME.to_uppercase(), STATE, b"x")
+            .expect("published");
         assert!(store.contains(&AMD, NAME, STATE));
     }
 
     #[test]
     fn publishing_twice_is_one_entry_and_leaves_no_staging_file() {
         let (_tmp, store) = store();
-        let first = store.publish(&AMD, NAME, STATE, b"first").expect("published");
-        let second = store.publish(&AMD, NAME, STATE, b"second").expect("published");
+        let first = store
+            .publish(&AMD, NAME, STATE, b"first")
+            .expect("published");
+        let second = store
+            .publish(&AMD, NAME, STATE, b"second")
+            .expect("published");
         assert_eq!(first, second);
-        assert_eq!(fs::read(&second).unwrap(), b"first", "the entry already there is kept");
+        assert_eq!(
+            fs::read(&second).unwrap(),
+            b"first",
+            "the entry already there is kept"
+        );
         let entries = fs::read_dir(second.parent().unwrap()).unwrap().count();
         assert_eq!(entries, 1, "one entry, no temporary left beside it");
     }

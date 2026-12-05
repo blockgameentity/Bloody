@@ -101,7 +101,11 @@ pub extern "win64" fn WinHttpConnect(
     }
     let name = wide(server).unwrap_or_default();
     if fake::active() {
-        let (cb, mask) = sessions(|s| s.get(&session).map(|x| (x.callback, x.notifications)).unwrap_or_default());
+        let (cb, mask) = sessions(|s| {
+            s.get(&session)
+                .map(|x| (x.callback, x.notifications))
+                .unwrap_or_default()
+        });
         return fake::connect(&name, port, cb, mask);
     }
     tracing::info!(server = %name, port, "WinHttpConnect refused: no network");
@@ -221,7 +225,14 @@ pub extern "win64" fn WinHttpSendRequest(
     context: usize,
 ) -> i32 {
     if fake::owns(request) {
-        return fake::send(request, headers, headers_len, optional, optional_len, context);
+        return fake::send(
+            request,
+            headers,
+            headers_len,
+            optional,
+            optional_len,
+            context,
+        );
     }
     fail(ERROR_INVALID_HANDLE, 0)
 }

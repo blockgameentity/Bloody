@@ -10,24 +10,40 @@ use ash::vk;
 use super::host;
 use super::{Gate, pattern, say};
 
-
-
 /// What one export type did.
-fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, want: vk::MemoryPropertyFlags, size: u64) -> (String, bool) {
+fn try_export(
+    g: &Gate,
+    kind: vk::ExternalMemoryHandleTypeFlags,
+    label: &str,
+    want: vk::MemoryPropertyFlags,
+    size: u64,
+) -> (String, bool) {
     let mut notes: Vec<String> = Vec::new();
     // 1. What the driver says it can do.
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-    let probe = vk::PhysicalDeviceExternalBufferInfo::default().usage(usage).handle_type(kind);
+    let probe = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(usage)
+        .handle_type(kind);
     let mut props = vk::ExternalBufferProperties::default();
     // SAFETY: plain query structs on a live adapter.
-    unsafe { g.instance.get_physical_device_external_buffer_properties(g.physical, &probe, &mut props) };
+    unsafe {
+        g.instance
+            .get_physical_device_external_buffer_properties(g.physical, &probe, &mut props)
+    };
     let ext = props.external_memory_properties;
     notes.push(format!(
         "{label}: features {:?}, exportFromImported {:?}, compatible {:?}",
-        ext.external_memory_features, ext.export_from_imported_handle_types, ext.compatible_handle_types
+        ext.external_memory_features,
+        ext.export_from_imported_handle_types,
+        ext.compatible_handle_types
     ));
-    if !ext.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
-        notes.push(format!("{label}: the driver says buffers are not EXPORTABLE as this handle type"));
+    if !ext
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+    {
+        notes.push(format!(
+            "{label}: the driver says buffers are not EXPORTABLE as this handle type"
+        ));
         return (notes.join("; "), false);
     }
     // 2. Make the buffer and the exportable memory.
@@ -51,21 +67,38 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
         g.memory_type(req.memory_type_bits, want)
     };
     let Some(ty) = found else {
-        return (format!("{}; no memory type for {want:?}", notes.join("; ")), false);
+        return (
+            format!("{}; no memory type for {want:?}", notes.join("; ")),
+            false,
+        );
     };
     let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(kind);
-    let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
     flags.p_next = std::ptr::from_mut(&mut export).cast();
-    if ext.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY) {
+    if ext
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+    {
         export.p_next = std::ptr::from_mut(&mut dedicated).cast();
     }
-    let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+    let mut alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(ty);
     alloc.p_next = std::ptr::from_mut(&mut flags).cast();
     // SAFETY: nodes are locals alive for the call.
     let memory = match unsafe { g.device.allocate_memory(&alloc, None) } {
         Ok(m) => m,
-        Err(e) => return (format!("{}; vkAllocateMemory (type {ty}, export): {e}", notes.join("; ")), false),
+        Err(e) => {
+            return (
+                format!(
+                    "{}; vkAllocateMemory (type {ty}, export): {e}",
+                    notes.join("; ")
+                ),
+                false,
+            );
+        }
     };
     // SAFETY: the memory fits the buffer.
     if let Err(e) = unsafe { g.device.bind_buffer_memory(buffer, memory, 0) } {
@@ -73,22 +106,46 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
     }
     // 3. The fd.
     let loader = ash::khr::external_memory_fd::Device::load(&g.instance, &g.device);
-    let get = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(kind);
+    let get = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(kind);
     // SAFETY: memory allocated with this export handle type.
     let fd = match unsafe { loader.get_memory_fd(&get) } {
         Ok(fd) => fd,
-        Err(e) => return (format!("{}; vkGetMemoryFdKHR: {e}", notes.join("; ")), false),
+        Err(e) => {
+            return (
+                format!("{}; vkGetMemoryFdKHR: {e}", notes.join("; ")),
+                false,
+            );
+        }
     };
-    let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).map(|p| p.display().to_string()).unwrap_or_default();
+    let link = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     notes.push(format!("{label}: type {ty} fd {fd} -> {link}"));
     // 4. mmap the fd. First attempts at any address, in each protection.
     let mut mapped2: Option<*mut u8> = None;
-    for (name, prot) in [("RW", libc::PROT_READ | libc::PROT_WRITE), ("R", libc::PROT_READ)] {
+    for (name, prot) in [
+        ("RW", libc::PROT_READ | libc::PROT_WRITE),
+        ("R", libc::PROT_READ),
+    ] {
         // SAFETY: a shared mapping of an fd we own, kept only if it works.
-        let got = unsafe { libc::mmap(std::ptr::null_mut(), size as usize, prot, libc::MAP_SHARED, fd, 0) };
+        let got = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                prot,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
         if got == libc::MAP_FAILED {
             let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            notes.push(format!("{label}: mmap({name}) of the fd failed: {}", host::errno_text(e)));
+            notes.push(format!(
+                "{label}: mmap({name}) of the fd failed: {}",
+                host::errno_text(e)
+            ));
         } else {
             notes.push(format!("{label}: mmap({name}) of the fd worked at {got:p}"));
             if prot & libc::PROT_WRITE != 0 {
@@ -102,7 +159,9 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
     let mut coherent = false;
     if let Some(second) = mapped2 {
         // 5. VA1 = placed vkMapMemory2 (ReBAR type only), VA2 = the fd map.
-        let host_visible = g.mem.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let host_visible = g.mem.memory_types[ty as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let first = if host_visible {
             let reserved = host::reserve_below_2_40(size);
             reserved.and_then(|r| g.map_placed(memory, r).ok())
@@ -128,7 +187,10 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
                     let seen = b.add(i).read();
                     ab += u32::from(seen == pattern(i as u64, 11));
                     if seen != pattern(i as u64, 11) && first_bad.is_empty() {
-                        first_bad = format!("word {i}: wrote {:#x} via VA1, VA2 reads {seen:#x}", pattern(i as u64, 11));
+                        first_bad = format!(
+                            "word {i}: wrote {:#x} via VA1, VA2 reads {seen:#x}",
+                            pattern(i as u64, 11)
+                        );
                     }
                     b.add(i).write(pattern(i as u64, 12));
                     core::arch::x86_64::_mm_sfence();
@@ -143,7 +205,10 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
             let (ab, ba) = (ab == total, ba == total);
             // The GPU through the buffer address sees what both wrote.
             let addr = g.address(buffer);
-            eprintln!("G3 debug {label}: addr {addr:#x} size {size:#x} req {:#x} ty {ty}", req.size);
+            eprintln!(
+                "G3 debug {label}: addr {addr:#x} size {size:#x} req {:#x} ty {ty}",
+                req.size
+            );
             let _ = g.run_transform(addr, addr + size / 2, (size / 16) as u32);
             let mut gpu = true;
             for i in (0..words / 2).step_by(997) {
@@ -163,7 +228,9 @@ fn try_export(g: &Gate, kind: vk::ExternalMemoryHandleTypeFlags, label: &str, wa
             coherent = ab && ba && gpu;
             let _ = g.unmap(memory, false);
         } else {
-            notes.push(format!("{label}: no placed VA1 for this type (host visible: {host_visible})"));
+            notes.push(format!(
+                "{label}: no placed VA1 for this type (host visible: {host_visible})"
+            ));
         }
         // SAFETY: mapped above.
         unsafe { libc::munmap(second.cast(), size as usize) };
@@ -220,11 +287,18 @@ fn alias_map(a: *mut u64, b: *mut u64, words: usize) -> String {
             if *shift == i64::MIN {
                 format!("VA2 chunks {start}..+{len} = not VA1 data")
             } else {
-                format!("VA2 chunks {start}..+{len} = VA1 chunk {}", *start as i64 + shift)
+                format!(
+                    "VA2 chunks {start}..+{len} = VA1 chunk {}",
+                    *start as i64 + shift
+                )
             }
         })
         .collect();
-    format!("alias map (64 KiB chunks, {} runs): {}", runs.len(), text.join(", "))
+    format!(
+        "alias map (64 KiB chunks, {} runs): {}",
+        runs.len(),
+        text.join(", ")
+    )
 }
 
 // Ignored even with VICTORY_GATES: its transform dispatch on the dma-buf alias
@@ -239,7 +313,9 @@ fn g3_dmabuf_alias_of_rebar_memory() {
         vk::KHR_EXTERNAL_MEMORY_FD_NAME,
         vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
     ];
-    let Some(g) = Gate::open("G3", &exts) else { return };
+    let Some(g) = Gate::open("G3", &exts) else {
+        return;
+    };
     let rebar = vk::MemoryPropertyFlags::DEVICE_LOCAL
         | vk::MemoryPropertyFlags::HOST_VISIBLE
         | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -249,18 +325,39 @@ fn g3_dmabuf_alias_of_rebar_memory() {
     let mut sweep = Vec::new();
     let mut ok = true;
     for kib in [64_u64, 256, 1024, 2048, 4096, 16384, 65536] {
-        let (text, coherent) = try_export(&g, dma, &format!("dma-buf/ReBAR {kib}KiB"), rebar, kib << 10);
+        let (text, coherent) = try_export(
+            &g,
+            dma,
+            &format!("dma-buf/ReBAR {kib}KiB"),
+            rebar,
+            kib << 10,
+        );
         sweep.push(format!("{kib} KiB coherent={coherent}"));
         if kib == 65536 {
             sweep.push(text);
         }
         ok &= coherent;
     }
-    let (opaque, ok_opaque) = try_export(&g, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, "opaque-fd/ReBAR", rebar, 64 << 20);
-    let (vram, ok_vram) = try_export(&g, dma, "dma-buf/VRAM-only", vk::MemoryPropertyFlags::DEVICE_LOCAL, 64 << 20);
+    let (opaque, ok_opaque) = try_export(
+        &g,
+        vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+        "opaque-fd/ReBAR",
+        rebar,
+        64 << 20,
+    );
+    let (vram, ok_vram) = try_export(
+        &g,
+        dma,
+        "dma-buf/VRAM-only",
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        64 << 20,
+    );
     say(
         "G3",
         if ok { "PASS" } else { "FAIL" },
-        &format!("sweep: {} || {opaque} (coherent: {ok_opaque}) || {vram} (coherent: {ok_vram})", sweep.join("; ")),
+        &format!(
+            "sweep: {} || {opaque} (coherent: {ok_opaque}) || {vram} (coherent: {ok_vram})",
+            sweep.join("; ")
+        ),
     );
 }

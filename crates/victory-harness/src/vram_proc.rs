@@ -114,7 +114,10 @@ impl Sampler {
                     while !stop.load(Ordering::Acquire) {
                         if let Some(apps) = query() {
                             let used = tree_usage(&apps, &tree_of(pid));
-                            state.lock().get_or_insert_with(ProcessVram::default).add(used, began.elapsed());
+                            state
+                                .lock()
+                                .get_or_insert_with(ProcessVram::default)
+                                .add(used, began.elapsed());
                         }
                         // Sleep in slices, so `finish` is not held a second.
                         let next = Instant::now() + PERIOD;
@@ -125,7 +128,11 @@ impl Sampler {
                 })
                 .ok()
         };
-        Sampler { stop, state, thread }
+        Sampler {
+            stop,
+            state,
+            thread,
+        }
     }
 
     /// Stops asking the card: the run is in GPU trouble, and an `nvidia-smi`
@@ -155,8 +162,14 @@ impl Sampler {
 
 /// `(pid, MiB)` for every process with a context on the card.
 fn query() -> Option<Vec<(u32, u64)>> {
-    let output = crate::gpu_strikes::nvidia_smi(&["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])?;
-    output.status.success().then(|| parse(&String::from_utf8_lossy(&output.stdout)))
+    let output = crate::gpu_strikes::nvidia_smi(&[
+        "--query-compute-apps=pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ])?;
+    output
+        .status
+        .success()
+        .then(|| parse(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Parses `nvidia-smi`'s `pid, used_memory` lines; one it cannot read is
@@ -187,9 +200,13 @@ fn tree_of(pid: u32) -> HashSet<u32> {
     let mut tree = HashSet::from([pid]);
     let mut queue = vec![pid];
     while let Some(parent) = queue.pop() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else { continue };
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
+            continue;
+        };
         for task in tasks.flatten() {
-            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
             for child in children.split_whitespace().filter_map(|c| c.parse().ok()) {
                 if tree.insert(child) {
                     queue.push(child);
