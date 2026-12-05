@@ -251,6 +251,14 @@ extern "win64" fn token_result(
     data: *mut *const c_void,
     used: *mut usize,
 ) -> HRESULT {
+    // Offline the call fails with `FAILED_TO_GET_TOKEN` and `fix_pointers`
+    // never runs, so the caller's `data` pointer would be left uninitialized
+    // -- and the title then dereferences it and crashes (`0xc0000005` on the
+    // auth/service object). Null it up front, so a failed token read leaves a
+    // defined null rather than a wild pointer.
+    if !data.is_null() {
+        unsafe { data.write(std::ptr::null()) };
+    }
     let hr = xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used);
     tracing::info!(size, hr, "token and signature: result read");
     if hr >= 0 {

@@ -102,15 +102,25 @@ struct SecurityInfo {
 }
 
 /// The allow list comes from the service: unreachable offline; under
-/// `VICTORY_ONLINE=fake` an empty one (made here, nothing is asked).
+/// `VICTORY_ONLINE=fake` a single local dummy thumbprint, so the title has a
+/// valid entry to read instead of a null list it dereferences and crashes on.
+///
+/// The result is `SecurityInfo` followed by one zeroed thumbprint entry.
+/// `security_info_result` fixes `list` to point at that entry inside the
+/// title's buffer (not at a temporary), which is the address the title reads.
 fn security(block: *mut AsyncBlock) -> HRESULT {
     if super::online_fake() {
         let info = SecurityInfo {
             protocols: 0xa80,
-            thumbprints: 0,
+            thumbprints: 1,
             list: std::ptr::null(),
         };
-        return xasync::finished_with(block, (&raw const SECURITY).cast(), Ok(xasync::bytes(info)));
+        let mut bytes = xasync::bytes(info);
+        // One zeroed thumbprint entry, 16 bytes (two u64s), appended after the
+        // structure. The entry's content does not matter offline; its address
+        // does -- `list` is fixed to it in `security_info_result`.
+        bytes.extend_from_slice(&[0u8; 16]);
+        return xasync::finished_with(block, (&raw const SECURITY).cast(), Ok(bytes));
     }
     xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
 }
@@ -158,6 +168,18 @@ extern "win64" fn security_info_result(
     if hr >= 0 && !info.is_null() && !buffer.is_null() {
         // SAFETY: checked non-null; the structure is in the title's buffer.
         unsafe { info.write(buffer.cast()) };
+        // The thumbprint list is the 16-byte entry appended after the
+        // `SecurityInfo` (see `security`). Point `list` at it *inside the
+        // title's buffer*, so the title reads a valid entry instead of the
+        // null pointer that crashed it (`0xc0000005` on the vtable call into
+        // the security object).
+        if size >= std::mem::size_of::<SecurityInfo>() + 16 {
+            let list_at = unsafe { buffer.add(std::mem::size_of::<SecurityInfo>()) };
+            let info_struct = buffer.cast::<SecurityInfo>();
+            unsafe {
+                (*info_struct).list = list_at.cast();
+            }
+        }
     }
     hr
 }
