@@ -274,11 +274,17 @@ impl Waitable {
 }
 
 /// Counts a signal and remembers who sent it.
+///
+/// Recorded on **every** signal, not only the first few and the powers of two:
+/// the blocked-wait line reads `signalled 47x (last by ...)`, and with the old
+/// guard that member was the sender of signal 32, not of signal 47. A wait
+/// parked after 47 signals is exactly the case where the last sender is the
+/// question, so a stale name there is worse than none. One `String` clone per
+/// signal, against the `futex` the signal itself costs.
 fn note_signal(state: &mut State) {
     state.signals = state.signals.saturating_add(1);
-    if state.signals <= 8 || state.signals.is_power_of_two() {
-        state.last_by = std::thread::current().name().unwrap_or("unnamed").to_owned();
-    }
+    state.last_by.clear();
+    state.last_by.push_str(std::thread::current().name().unwrap_or("unnamed"));
 }
 
 /// Every object this process made, by index.
