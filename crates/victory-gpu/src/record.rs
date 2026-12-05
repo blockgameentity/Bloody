@@ -183,6 +183,15 @@ impl Recorder {
         let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
         victory_vulkan::stats::watch(std::sync::Arc::clone(&timeline));
         victory_vulkan::budget::init(ring.device());
+        // P1: the mirror descriptor heap, when `VICTORY_DESC_HEAP` asks for
+        // one and the device has the extension. `false` (the default, or a
+        // device without it) leaves today's descriptor-buffer path alone, and
+        // `bind_command` then answers `None` at every pass open.
+        match victory_vulkan::desc_heap::open(ring.device()) {
+            Ok(true) => tracing::info!("VICTORY_DESC_HEAP: the mirror heap is bound"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(why = %e, "VICTORY_DESC_HEAP: no mirror heap"),
+        }
         Ok(Recorder {
             timeline,
             ring,

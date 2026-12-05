@@ -45,6 +45,61 @@ pub fn loader(device: &crate::device::Device) -> Result<ash::ext::descriptor_hea
 pub use mirror::Mirror;
 pub use record::{ImageWant, Record, Want};
 
+/// The run's mirror heap, when `VICTORY_DESC_HEAP` asked for one and the
+/// device has the extension.
+///
+/// One heap per process because a heap is bound per pass and every recorded
+/// command buffer must name the *same* one; a `Mirror` is owned by whoever
+/// opens it, and the stream command needs it to outlive each submission.
+static MIRROR: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+
+/// Opens the run's mirror, keeping it for the stream to bind. Idempotent: a
+/// second call answers whether a heap exists, it does not open another.
+///
+/// The `Mirror` is leaked behind the `usize`: it lives as long as the process's
+/// device, exactly like `PARAMETERS` and `BAND` do, and keeping the pointer as
+/// a `usize` is how those statics stay `Send` without an `unsafe impl` (a
+/// `Mirror` holds the heap's CPU mapping, a raw pointer).
+pub fn open(device: &crate::device::Device) -> Result<bool, String> {
+    let mut held = MIRROR.lock();
+    if held.is_some() {
+        return Ok(true);
+    }
+    match Mirror::open(device)? {
+        Some(mirror) => {
+            *held = Some(Box::into_raw(Box::new(mirror)) as usize);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The run's mirror, when one was opened.
+///
+/// SAFETY (the caller's): the pointer came from `Box::into_raw` above and is
+/// never freed, so the reference outlives every use; callers hold `MIRROR`'s
+/// lock while they use it, so no two threads touch the mapping at once.
+fn mirror(at: usize) -> &'static Mirror {
+    unsafe { &*(at as *const Mirror) }
+}
+
+/// The stream command that binds the run's mirror, or `None` when there is
+/// none to bind.
+pub fn bind_command() -> Option<crate::stream::Command> {
+    let held = MIRROR.lock();
+    let mirror = mirror((*held)?);
+    Some(crate::stream::Command::BindHeaps {
+        resources: mirror.bind_info(),
+        samplers: mirror.sampler_bind_info(),
+    })
+}
+
+/// Runs `body` against the run's mirror, or answers `None` when there is none.
+pub fn with<T>(body: impl FnOnce(&Mirror) -> T) -> Option<T> {
+    let held = MIRROR.lock();
+    Some(body(mirror((*held)?)))
+}
+
 /// The title's descriptor stride, and ours: 32 bytes for every kind.
 pub const STRIDE: u64 = 32;
 

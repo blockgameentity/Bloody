@@ -84,6 +84,14 @@ fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 16]> {
     {
         super::unbound::note("pass_open", draw, shaders, false);
     }
+    // P1 (`VICTORY_DESC_HEAP=1`): the title's descriptor heap, bound once per
+    // pass. Vulkan's heap binding is command-buffer state like a pipeline, so
+    // it has to be re-bound wherever the buffer's state is re-established —
+    // which is exactly here. `bind_command` answers `None` unless the run
+    // opened a mirror, so today's path emits nothing.
+    if let Some(heaps) = victory_vulkan::desc_heap::bind_command() {
+        put.push(heaps);
+    }
     put.push(made.unwrap_or_else(|| bind.clone()));
     // And the descriptor sets that bind belongs with: a pipeline
     // without them is `-08600`.
