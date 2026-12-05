@@ -615,7 +615,22 @@ memory:
   CPU-side parsing of raw words for these shaders.
 - **Root tables** (descriptor tables) are offsets into the same heap, as in
   D3D12. `stamp_table_slots` disappears.
-- Switch: `VICTORY_DESC_HEAP=0` = today's descriptor buffer + stamping.
+- **Switch: `VICTORY_DESC_HEAP` — off unless it is `1`/`on`/`yes`/`true`/`heap`.**
+  Unset (and `0`/`off`/`false`, and every typo) is today's descriptor buffer +
+  stamping, untouched.
+- **Step 2 exists and defaults off** (`crates/victory-vulkan/src/desc_heap/`): one
+  host-visible resource heap of `maxResourceHeapSize` (32 MiB) less the reserved
+  range (`Layout`: 96,768 B -> 33,457,664 B of user range, 1,045,552 slots of
+  32 B, the title's 341,410 high-water fits) plus the sampler heap, each placed so
+  its device address is a multiple of the driver's heap alignment and bindable
+  with `vkCmdBindResourceHeapEXT` / `vkCmdBindSamplerHeapEXT`. Index `i` is
+  `i * 32`; writers for a buffer descriptor (device address + size, no
+  `VkBuffer`), an image descriptor (from a `VkImageViewCreateInfo`, no view
+  object) and a sampler descriptor; and a per-index record of what index `i`
+  wants (the staleness hook P5 needs — no image is created). Inert when
+  `extensions.descriptor_heap` is false or `VICTORY_CAPS_MASK`-hidden. Tested
+  CPU-side only: **none of it has run on the card**, and no draw, translator or
+  stamping code calls it.
 
 ### 8.3 Measure
 - Stamping time -> descriptor write time (expect from ms per publish to µs).

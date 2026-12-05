@@ -26,6 +26,7 @@ pub mod command;
 pub mod copy_memory;
 pub mod copy_region;
 pub mod descriptor;
+pub mod desc_heap;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
