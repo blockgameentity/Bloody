@@ -392,6 +392,22 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   BAR1 exhaustion at ~26k textures is gone. Also: a 20 s validation run is
   clean for the staging path (the only VUID is the pre-existing dynamic
   color-write-mask one, `VUID-vkCmdDrawIndexed-None-08608`).
+- **The black frame was the Set 1 slot mask, not the texture path**
+  (`2bc90ef`, 2026-12-05). `memory_guard.rs` masked a descriptor's texture
+  slot with `& 255`, but Set 1 has `SAMPLED_COUNT = 65,536` entries and the
+  texture rings use slots 128 and up: the full-screen composite
+  (`331104cb50a9654b`) sampled slot 319 and read slot 63, a different
+  texture. The mask is `SAMPLED_COUNT - 1` in both paths. Verified: the
+  saved-profile game load draws 3840x2160 with 2,185 colours, 6,915,806
+  non-bg px (83.38%), 6,243 presented in 20.6 s, 0 VUIDs, 0 Xid. README's
+  Status picture is now `docs/status/game-load.png`.
+- **P5(a) lazy textures: on by default** (`b0b025b`, 2026-12-05). The first
+  integration-branch runs faulted the card (Xid 109 + 31); that was the slot
+  mask above, not the lazy path. With it fixed, three 20 s saved-profile
+  loads with `VICTORY_TEX_LAZY=1` ran clean: 6,382 / 6,465 / 6,402 presented,
+  69.7-86.7% non-bg, 0 Xid, 0 VUIDs; `lazy.made` 31,513-33,461,
+  `lazy.stored_zero_address = 0`, `lazy.dropped = 0`, `lazy.superseded = 0`,
+  queue drains to 0. `VICTORY_TEX_LAZY=0` is the inline A/B path.
 - **G5 block-texel views: PASS** (RTX 4090, 2026-12-04, first run after the
   reboot). BC7 via `R32G32B32A32_UINT`: 336 blocks over 3 mips, image 7,680 B,
   167.6 us; BC1 via `R32G32_UINT`: 336 blocks, 5,120 B, 118.3 us; sampled and
