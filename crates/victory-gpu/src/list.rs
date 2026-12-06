@@ -2262,6 +2262,36 @@ extern "win64" fn execute_indirect(
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
+        if std::env::var_os("VICTORY_FRAME_DUMP").is_some() && crate::frame::current() >= 12_000 {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 24
+                && (*kind == 10 || *kind == 1 || *kind == 0)
+            {
+                let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 24 {
+                    let mut w = [0u32; 5];
+                    if crate::resource::readable_end(address).is_some_and(|e| address + 20 <= e) {
+                        // SAFETY: verified readable for 20 bytes.
+                        w = unsafe { (address as *const [u32; 5]).read_unaligned() };
+                    }
+                    let cw = counter.and_then(|c| {
+                        crate::resource::readable_end(c)
+                            .filter(|&e| c + 4 <= e)
+                            .map(|_| unsafe { (c as *const u32).read_unaligned() })
+                    });
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        kind = *kind,
+                        stride,
+                        max,
+                        addr = format_args!("{address:#x}"),
+                        words = ?w,
+                        count_word = ?cw,
+                        "execute_indirect args sample"
+                    );
+                }
+            }
+        }
         ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
     }
     if ran {
