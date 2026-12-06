@@ -38,6 +38,7 @@ struct InFlight {
     cb: vk::CommandBuffer,
     _views: Vec<ImageView>,
     sets: Vec<vk::DescriptorSet>,
+    _keep_alive: Option<Box<dyn Send>>,
 }
 
 struct DetileRunner {
@@ -109,6 +110,7 @@ pub fn run_detile(
     spirv_8b: &[u8],
     spirv_16b: &[u8],
     dispatches: &[DetileDispatch],
+    keep_alive: Option<Box<dyn Send>>,
 ) -> Result<(), String> {
     if dispatches.is_empty() {
         return Ok(());
@@ -270,6 +272,7 @@ pub fn run_detile(
                 cb,
                 _views: views,
                 sets,
+                _keep_alive: keep_alive,
             });
             Ok(())
         }

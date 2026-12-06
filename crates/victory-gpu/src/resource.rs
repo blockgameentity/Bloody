@@ -1293,8 +1293,11 @@ static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
 
 /// What each import in [`IMPORTS`] is made of, by the base of its range.
+/// Wrapped in `Arc` so async GPU detile dispatches can pin the imported
+/// `VkDeviceMemory` across `remap::retire_imports` until their own timeline
+/// semaphore completes.
 static IMPORT_HELD: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<u64, victory_vulkan::mirror::Held>>,
+    parking_lot::Mutex<std::collections::HashMap<u64, std::sync::Arc<victory_vulkan::mirror::Held>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Lock-free bounding box of all ranges currently in [`IMPORTS`]: lets the
@@ -1404,22 +1407,28 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     address
 }
 
-/// Returns the 64-bit GPU device address of `address` ONLY when the entire
-/// byte range `address .. address + size` lies inside a mirrored heap or an
-/// imported memory range (P3). Used by P5(b) GPU detile so the compute shader
-/// never dereferences an unimported host address.
-pub(crate) fn device_address_covered(address: u64, size: u64) -> Option<u64> {
+/// Returns the 64-bit GPU device address of `address` (plus an optional `Arc`
+/// pinning any imported `VkDeviceMemory` across concurrent `remap` retirements)
+/// ONLY when the entire byte range `address .. address + size` lies inside a
+/// mirrored heap or an imported memory range (P3). Used by P5(b) GPU detile so
+/// the compute shader never dereferences an unimported or freed host address.
+pub(crate) fn device_address_covered(
+    address: u64,
+    size: u64,
+) -> Option<(u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
     if size == 0 {
         return None;
     }
     if let Some((range, &(_, device))) = MIRRORS.lock().get_key_value(&address) {
         if range.end.saturating_sub(address) >= size {
-            return Some(device + (address - range.start));
+            return Some((device + (address - range.start), None));
         }
     }
-    if let Some((range, &(_, device, _))) = IMPORTS.lock().get_key_value(&address) {
+    let imports = IMPORTS.lock();
+    if let Some((range, &(_, device, _))) = imports.get_key_value(&address) {
         if range.end.saturating_sub(address) >= size {
-            return Some(device + (address - range.start));
+            let held = IMPORT_HELD.lock().get(&range.start).cloned();
+            return Some((device + (address - range.start), held));
         }
     }
     None
@@ -1570,7 +1579,12 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     crate::counters::import_made(span);
     IMPORT_HELD.lock().insert(
         base,
-        victory_vulkan::mirror::Held::new(queue.device(), memory, buffer, import.device_address),
+        std::sync::Arc::new(victory_vulkan::mirror::Held::new(
+            queue.device(),
+            memory,
+            buffer,
+            import.device_address,
+        )),
     );
     tracing::debug!(
         base = format_args!("{base:#x}"),

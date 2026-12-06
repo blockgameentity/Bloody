@@ -70,15 +70,15 @@ pub(crate) fn try_detile_gpu(
     } else {
         texture.size
     };
-    let src_bda = match crate::resource::device_address_covered(addr, reads) {
-        Some(bda) => bda,
+    let (src_bda, src_pin) = match crate::resource::device_address_covered(addr, reads) {
+        Some(pair) => pair,
         None => {
             // Most placed textures (96.5%) live in WC memory not yet bound as
             // a vertex/SRV buffer; import its backing range on demand (P3 +
             // PROCMAP_QUERY) and re-check full range coverage before dispatch.
             crate::resource::import_at(addr);
             match crate::resource::device_address_covered(addr, reads) {
-                Some(bda) => bda,
+                Some(pair) => pair,
                 None => return false,
             }
         }
@@ -129,7 +129,16 @@ pub(crate) fn try_detile_gpu(
     if dispatches.is_empty() {
         return false;
     }
-    match victory_vulkan::detile::run_detile(device, image, view_format, s8, s16, &dispatches) {
+    let keep_alive: Option<Box<dyn Send>> = src_pin.map(|arc| Box::new(arc) as Box<dyn Send>);
+    match victory_vulkan::detile::run_detile(
+        device,
+        image,
+        view_format,
+        s8,
+        s16,
+        &dispatches,
+        keep_alive,
+    ) {
         Ok(()) => {
             let n = DONE.fetch_add(1, Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
