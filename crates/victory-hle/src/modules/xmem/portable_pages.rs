@@ -252,34 +252,62 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     );
     #[cfg(target_os = "linux")]
     {
-        for (&addr, slice) in addrs.iter().zip(&slices) {
+        let mut i = 0usize;
+        while i < addrs.len() {
+            let addr = addrs[i];
             if addr.is_null() {
+                i += 1;
                 continue;
             }
-            if let Some(s) = slice {
+            let base = addr as usize;
+            if let Some(first) = &slices[i] {
+                let mut run = 1usize;
+                while i + run < addrs.len() {
+                    if addrs[i + run] as usize != base + run * PAGE {
+                        break;
+                    }
+                    let Some(next) = &slices[i + run] else {
+                        break;
+                    };
+                    if !Arc::ptr_eq(&first.backing, &next.backing)
+                        || next.index != first.index + run
+                    {
+                        break;
+                    }
+                    run += 1;
+                }
                 unsafe {
                     libc::mmap(
                         addr,
-                        PAGE,
+                        run * PAGE,
                         libc::PROT_READ | libc::PROT_WRITE,
                         libc::MAP_SHARED | libc::MAP_FIXED,
-                        s.backing.fd,
-                        (s.index * PAGE) as libc::off_t,
+                        first.backing.fd,
+                        (first.index * PAGE) as libc::off_t,
                     );
                 }
+                i += run;
             } else {
+                let mut run = 1usize;
+                while i + run < addrs.len()
+                    && addrs[i + run] as usize == base + run * PAGE
+                    && slices[i + run].is_none()
+                {
+                    run += 1;
+                }
                 // Match `map_contiguous_runs`: a zero entry unmaps the previous
                 // physical page and replaces it with a fresh zeroed page.
                 unsafe {
                     libc::mmap(
                         addr,
-                        PAGE,
+                        run * PAGE,
                         libc::PROT_READ | libc::PROT_WRITE,
                         libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
                         -1,
                         0,
                     );
                 }
+                i += run;
             }
         }
         super::alias::record_scatter(addrs, &slices);
@@ -501,13 +529,23 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(slices) = physical_slices(pages, offset, data.len()) else {
         return false;
     };
-    let (mut within, mut done) = (offset % PAGE, 0usize);
-    for slice in &slices {
-        let k = (PAGE - within).min(data.len() - done);
-        if !write_page(slice, within, &data[done..done + k]) {
+    let (mut within, mut done, mut i) = (offset % PAGE, 0usize, 0usize);
+    while i < slices.len() && done < data.len() {
+        let first = &slices[i];
+        let mut run = 1usize;
+        while i + run < slices.len() {
+            let next = &slices[i + run];
+            if !Arc::ptr_eq(&first.backing, &next.backing) || next.index != first.index + run {
+                break;
+            }
+            run += 1;
+        }
+        let max_bytes = run * PAGE - within;
+        let k = max_bytes.min(data.len() - done);
+        if !write_page(first, within, &data[done..done + k]) {
             return false;
         }
-        (within, done) = (0, done + k);
+        (within, done, i) = (0, done + k, i + run);
     }
     #[cfg(target_os = "linux")]
     note_write(&slices, offset % PAGE, data.len());

@@ -64,11 +64,13 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         return None;
     }
     image(device, key as This, desc)?;
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
+    let img_desc = {
+        let targets = TARGETS.lock();
+        targets.as_ref()?.get(&key)?.image.description()
+    };
     let detiling = crate::counters::time(crate::counters::Stage::Detile);
     let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
-    let rest = levels(addr, desc, target.image.description(), base);
+    let rest = levels(addr, desc, img_desc, base);
     detiling.done();
     let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
     if let Some(detiled) = &mip0 {
@@ -82,15 +84,23 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         return None;
     }
     levels.extend(rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
+    let img = {
+        let targets = TARGETS.lock();
+        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
+    };
     let uploading = crate::counters::time(crate::counters::Stage::Upload);
-    let sent = victory_vulkan::upload::upload_levels(device, &target.image, &levels);
+    let sent = victory_vulkan::upload::upload_levels(device, &img, &levels);
     uploading.done();
     if let Err(why) = sent {
         tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
         return None;
     }
-    target.from = base;
-    let raw = view_from(device, target, base)?;
+    let raw = {
+        let mut targets = TARGETS.lock();
+        let target = targets.as_mut()?.get_mut(&key)?;
+        target.from = base;
+        view_from(device, target, base)?
+    };
     let span = match &texture {
         Some(_) if base > 0 => reads,
         Some(t) => t.size.max(needed),

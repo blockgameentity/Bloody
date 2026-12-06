@@ -402,6 +402,7 @@ impl Module {
             space,
         };
         self.sampled = Some(variable);
+        self.interface.push(id);
         variable
     }
     /// Set 2: unsigned 2D storage images. Format zero means the view's
@@ -511,6 +512,7 @@ impl Module {
             space: StorageClass::PushConstant,
         };
         self.pointer_check = Some(variable);
+        self.interface.push(id);
         variable
     }
 
@@ -518,6 +520,7 @@ impl Module {
     /// data buffer), with no initializer.
     pub fn global(&mut self, ty: Id, space: StorageClass) -> Variable {
         let id = self.builder.variable(ty, space, None);
+        self.interface.push(id);
         self.interface.push(id);
         Variable { id, ty, space }
     }

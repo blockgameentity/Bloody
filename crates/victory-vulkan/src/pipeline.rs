@@ -1457,13 +1457,18 @@ impl Pipeline {
         );
         match created {
             Ok(pipelines) => match pipelines.first() {
-                Some(pipeline) => Ok(Pipeline {
-                    device: device.device().clone(),
-                    pipeline: *pipeline,
-                    layout: layout.handle(),
-                    point: vk::PipelineBindPoint::GRAPHICS,
-                    first_set: PARAMETERS_SET,
-                }),
+                Some(pipeline) => {
+                    if has_mesh {
+                        register_mesh_pipeline(*pipeline);
+                    }
+                    Ok(Pipeline {
+                        device: device.device().clone(),
+                        pipeline: *pipeline,
+                        layout: layout.handle(),
+                        point: vk::PipelineBindPoint::GRAPHICS,
+                        first_set: PARAMETERS_SET,
+                    })
+                }
                 None => Err("vkCreateGraphicsPipelines made nothing".to_owned()),
             },
             Err(e) => Err(e),
@@ -1601,8 +1606,29 @@ impl Pipeline {
     }
 }
 
+/// Raw handles of live graphics pipelines built with `VK_EXT_mesh_shader`.
+fn mesh_pipelines() -> &'static parking_lot::RwLock<std::collections::HashSet<u64>> {
+    static SET: std::sync::OnceLock<parking_lot::RwLock<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| parking_lot::RwLock::new(std::collections::HashSet::new()))
+}
+
+fn register_mesh_pipeline(pipeline: vk::Pipeline) {
+    use ash::vk::Handle;
+    mesh_pipelines().write().insert(pipeline.as_raw());
+}
+
+/// Whether `pipeline` was created with a `Stage::Mesh` (`VK_EXT_mesh_shader`).
+pub(crate) fn is_mesh_pipeline(pipeline: vk::Pipeline) -> bool {
+    use ash::vk::Handle;
+    let raw = pipeline.as_raw();
+    raw != 0 && mesh_pipelines().read().contains(&raw)
+}
+
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        use ash::vk::Handle;
+        mesh_pipelines().write().remove(&self.pipeline.as_raw());
         // SAFETY: this object created the pipeline on this device and holds
         // the clone that keeps the device alive until after this call.
         unsafe { self.device.destroy_pipeline(self.pipeline, None) };

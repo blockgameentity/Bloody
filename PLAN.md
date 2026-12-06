@@ -1,6 +1,6 @@
 # PLAN: Unified Architecture, Bring-Up & Optimization Roadmap (Vulkan 1.4)
 
-Status: **Revision 7, 2026-12-06** (fused `PLAN.md` + `PLAN_GEMINI.md`, pruned completed/stale logs).
+Status: **Revision 8, 2026-12-06** (fused `PLAN.md` + `PLAN_GEMINI.md`, updated with load-time wins, deadlock-free `Stage::Mesh`, 99.3% shader translation, and O16/O17 bottlenecks from `world-rel-15`).
 
 This document is the single roadmap for **Bloody**:
 - **Part I (Bring-Up & Core Architecture — P1–P12, R3–R8):** Remaining work to reach visually complete, stable 3D world gameplay on Vulkan 1.4 with bounded RAM/VRAM and full fallback parity.
@@ -23,7 +23,14 @@ The following foundation work is landed, tested, and verified on the RTX 4090 (d
 - **Shader Translator & Vulkan Rendering:**
   - `Operands` spill fix, connected-component structurizer `Bools::meet`, `ptr_check` `DONT_INLINE` helpers (`CS_Tree_BatchCull` 2.12 MB → 1.13 MB, 0 `OpUDiv`, 2 `OpLoopMerge`), barycentrics, `StorageImageWriteWithoutFormat` + full `image_store` variants (`dmask`, `d16`, `_mip`/`_pck`, 1D/2D/3D).
   - Linux `ExecuteIndirect` (`Draw`, `DrawIndexed`, `Dispatch`, `DispatchSingle`, `DispatchMesh`, counted and uncounted).
-  - `VK_EXT_mesh_shader` device/pipeline/command support + `Stage::Mesh` SPIR-V (`SPV_EXT_mesh_shader`) + `DispatchMesh` / `DispatchMeshX`.
+  - `VK_EXT_mesh_shader` device/pipeline/command support + `Stage::Mesh` SPIR-V (`SPV_EXT_mesh_shader`) + `DispatchMesh` / `DispatchMeshX`, with deadlock-free uniform `mesh_sync_step` barriers/`OpSetMeshOutputsEXT`, `s_barrier`/`s_sendmsg` block splitting, `Stage::Mesh` Workgroup LDS, and `CommandBuffer::can_draw_mesh()` pipeline-type guard (0 Xids, 0 VUIDs in 150 s live 3D world soak `world-rel-15`).
+  - Dynamic `s_setpc_b64` + runtime `REGISTER` descriptor fallback + loop-carried register-phi tracking: **100% of VS/PS/CS/MS shaders** in `shaders.rpf` translate and pass `spirv-val` (only the 195 GS/HS/DS-only containers remain).
+- **Load-Time & Threading Fixes (2026-12-06, cut world entry ~120–174 s → ~55–90 s):**
+  - `stamp_slot` settled empty/non-record slots as `Stamp::Done` (62.6× fewer calls: `231.8M → 3.70M`; `publish` p99 `851 µs → 131 µs`).
+  - `Target.image` wrapped in `Arc<Image>`; CPU detile & `upload_levels` moved outside `TARGETS.lock()`.
+  - DirectStorage thread-local `DST_SCRATCH` + `write_pages` (eliminating 200k+ per-read `mmap`/`munmap` TLB shootdowns: `read_ms 101.6 s → 25.1 s`, `decode_ms 39.3 s → 20.1 s`), plus **O7 batch `pread` coalescing** (`VICTORY_DSTORAGE_COALESCE=0` off switch).
+  - **O5 scatter VMA coalescing** in `XMemMapPhysicalPagesScatter` and contiguous run coalescing in `write_physical`.
+  - Dynamic `available_parallelism()` worker scaling for `tex-make` (`(cores/3).clamp(3, 8)`) and `Lane::Graphics` (`(cores/2).clamp(2, 12)`), plus `submit_front` for single-RT post/present passes.
 - **Tooling & Conformance (R1, R2, R5-CPU, R6-CPU, P11.1):** Frame-exact virtual clock (`--frame-step`), `victory shader-names` (R2), R3/R4 CPU-side dump/range reductions, `victory-isa-ref` differential oracle (R5), BC6H 14-mode decoder + sampler/depth/format conformance tables (R6), `VK_KHR_pipeline_binary` export/publish (P11.1), and P1 Vulkan descriptor-heap device plumbing (`desc_heap/` + `heap_chain.rs`).
 
 ---
@@ -140,13 +147,15 @@ The following foundation work is landed, tested, and verified on the RTX 4090 (d
 
 Targets the **next order of magnitude** across all five bottlenecks once Part I is stable:
 
-| Subsystem | Observed Baseline (World Load) | Target After Part II (O0–O15) |
-|---|---|---|
-| **RAM / VMAs** | 21–26 GiB RSS, **26.5k–28k VMAs**, `other.anon` 5.5 GiB, `mimalloc` 1.6 GiB | `< 1.0 GiB` host overhead; `< 2,000` VMAs; 2 MiB hugepages for title pools |
-| **VRAM** | 15–16 GiB peak; 46.8k images (`10.2 GiB` mip 0); unaliased RTs; DCC disabled on UAV views | `-40% to -60%` RT VRAM via aliasing; `-40% to -65%` texture VRAM via mip residency; DCC active everywhere |
-| **CPU** | 638–835 s CPU in 80–97 s (~8+ cores); single-threaded `Stream` replay; E-core/P-core contention | `< 1.5` host cores overhead; 0 guest-thread stalls; direct 5-core Vulkan secondary recording |
-| **Disk / I/O** | **102,400 reads** for 3 GiB (**30 KiB avg**), 8.7–32 s `read_ms`; thousands of loose cache files | `< 8,000` coalesced `io_uring` `O_DIRECT` reads; zero page-cache bloat; single mmap'd zstd packfile |
-| **GPU / Shaders** | `CS_Tree_BatchCull` 1.13 MB (658-case `OpSwitch`, 785 `OpVariable`s); 525 barriers/frame; 1 queue | 0 `OpSwitch` on hot shaders; `< 50 ms` compile; async compute+DMA queues; `< 16.6 ms` p99 frame time |
+| Subsystem | Early Baseline (`world-rel-3..6`) | Current (`world-rel-15`, 2026-12-06) | Expected After Part I (P1–P12) | Expected After Part I + Part II (O0–O17) |
+|---|---|---|---|---|
+| **Load Time (→ 3D World)** | ~120–174 s (plus `stamp_slot` / `TARGETS` stalls) | **~55–92 s** (cold mesh compile adds ~60–120 s) | **~20–30 s** (P1 heap + P5 GPU detile + P7 GPU BCPack) | **~8–14 s** (O7 `io_uring` `O_DIRECT` + O8 mmap packfile + O16 Mesh GPL) |
+| **RAM / VMAs** | 21–27 GiB RSS, **26.5k–28k VMAs**, `other.anon` 5.5 GiB | 27.1 GiB peak RSS, 24.2k VMAs | ~16–19 GiB RSS (P2 WC in VRAM, fewer CPU copies) | **~10–13 GiB RSS** (`< 1.0 GiB` host overhead; `< 2,000` VMAs; 2 MiB hugepages) |
+| **VRAM** | 15–16 GiB peak; 46.8k images (`10.2 GiB` mip 0); unaliased RTs | 15.4 GiB peak; 36.1k images (`11.6 GiB` mip 0) | ~11–13 GiB (P6 budget + sparse huge atlases, P8) | **~6–9 GiB** (`-40–60%` RT VRAM via O13 aliasing; `-40–65%` tex VRAM via O14 mip residency; DCC active) |
+| **Host CPU / Publish** | 638–835 s CPU; `publish` max 12 s (`231.8M` `stamp_slot`); `texture` 348 s | `publish` p99 **122 µs** (`4.3M` `stamp_slot`), `heap_scan` **11.7 GiB** (`73.9 s`), `texture` **304 s** | `< 3` host cores (`publish` ~0 via P1; `detile` ~0 via P5) | **`< 1.5` host cores** (O1 arena + O2 direct 5-core secondary cmdbufs + O3 E-core pinning/fast thunks + O17) |
+| **Disk / I/O** | **102,400 reads** (~30 KiB avg), `read_ms` 101.6 s, `write_ms` 108.6 s | `read_ms` **25.1 s**, `decode_ms` **20.1 s** (coalesced `pread` + `DST_SCRATCH`) | `read_ms` ~15 s, `decode_ms` **< 2 s** (P7 GPU BCPack + P11.2 native tex cache) | **`< 8,000` reads**, `read_ms` **< 4 s**, zero page-cache bloat (O7 `io_uring` `O_DIRECT` + O8 packfile) |
+| **Pipeline Compile** | Cold full-world ~5+ min; mesh pipelines refused | **322.7 s** total (slowest **43.0 s**; `Stage::Mesh` skips GPL) | ~120 s cold / **< 2 s** warm (P11.1 `VK_KHR_pipeline_binary`) | **< 15 s cold / < 0.5 s warm** (O16 Mesh GPL `< 100 µs` fast-link + O9 structurizer removes `OpSwitch`) |
+| **GPU / Frame Time** | `CS_Tree_BatchCull` 1.13 MB (`658`-case `OpSwitch`); 525 barriers/frame; 1 queue | 4.1–270 pass opens, 4.1–1073 barriers/frame; 0 Xids/VUIDs | ~15–25 ms (all 3D geometry + shadows + post via P1/P5/P12) | **`< 8–12 ms` p99** at 4K/1440p (`dt` p99/p50 `< 1.15`; O9/O10 clean SPIR-V + O11 local read + O12 async queues + O15 pacing) |
 
 ### O0. Deep Telemetry & Profiling Foundation
 - **O0.1 GPU Timestamps (`VICTORY_GPU_TIMESTAMPS=1`):** Per-submission `VkQueryPool` ring (`QUERY_TYPE_TIMESTAMP`, 2048 slots) at pass/dispatch/detile/submit boundaries → top-20 GPU passes by total/p99 ms in `report.json`.
@@ -173,9 +182,10 @@ Targets the **next order of magnitude** across all five bottlenecks once Part I 
 - Add `cargo xtask build-pgo` (instrumented 45 s `--frame-step` soak → `-C profile-use -C lto=thin -C codegen-units=1` + optional `llvm-bolt`).
 
 ### O5. 2 MiB Hugepages & VMA Coalescing (`VICTORY_HUGEPAGES`, `VICTORY_SCATTER_COALESCE`)
-- Apply `madvise(..., MADV_HUGEPAGE)` on 2 MiB-aligned `XMem` / `VirtualAlloc` regions and opt-in `MFD_HUGETLB | MFD_HUGE_2MB` physical pools.
-- Coalesce consecutive physical-page runs inside `XMemMapPhysicalPagesScatter` into a single `mmap(MAP_FIXED)` syscall (slashing 27k VMAs to `< 3,000`).
-- Align P3 256 MiB chunk imports to 2 MiB boundaries so the GPU maps 2 MiB GMMU large pages.
+- **Done:** Coalesced consecutive physical-page runs in `XMemMapPhysicalPagesScatter` (single `mmap(MAP_FIXED)` per contiguous run) and `write_physical` (single `pwrite` per run).
+- **Remaining:**
+  - Apply `madvise(..., MADV_HUGEPAGE)` on 2 MiB-aligned `XMem` / `VirtualAlloc` regions and opt-in `MFD_HUGETLB | MFD_HUGE_2MB` physical pools.
+  - Align P3 256 MiB chunk imports to 2 MiB boundaries so the GPU maps 2 MiB GMMU large pages.
 
 ### O6. Host Allocator Trim & Cold Guest Memory Reclamation (`VICTORY_DROP_SHADER_BYTES`, `VICTORY_MEMFD_PUNCH`)
 - Configure `MI_PURGE_DELAY=100`, `MI_ARENA_EAGER_COMMIT=0`, and destroy transient `mi_heap_t` arenas after boot/compile bursts.
@@ -183,9 +193,10 @@ Targets the **next order of magnitude** across all five bottlenecks once Part I 
 - Issue `madvise(MADV_DONTNEED)` / `FALLOC_FL_PUNCH_HOLE` on `memfd` physical pages when their alias refcount hits 0 on `XMemFree` / `XMemUnmapPhysicalPages`.
 
 ### O7. `io_uring` `O_DIRECT` Coalescing, Registered Buffers & Predictive RPF Prefetch (`VICTORY_DSTORAGE_COALESCE`, `VICTORY_DSTORAGE_ODIRECT`, `VICTORY_DSTORAGE_PREFETCH`)
-- On `IDStorageQueue::Submit()`, sort pending reads by `(file_id, offset)` and merge adjacent/near-adjacent reads (gap `<= 64 KiB`, span `<= 2 MiB`) into single `IORING_OP_READ_FIXED` ops into a pre-registered 64 MiB pinned buffer ring (`IORING_REGISTER_BUFFERS` + `IORING_REGISTER_FILES`).
-- Open `.rpf` archives with `O_DIRECT` + `IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER` so multi-GB streaming never pollutes Linux's 31 GiB page cache.
-- Add a 32 MiB speculative `IOSQE_ASYNC` readahead ring for sequential/strided RPF streams.
+- **Done:** Eliminated per-read `page_window` `mmap`/`munmap` TLB shootdowns via thread-local `DST_SCRATCH`; added batch `pread` coalescing (`prefetch_coalesced`, `VICTORY_DSTORAGE_COALESCE=0` off switch).
+- **Remaining:**
+  - Upgrade coalesced reads to `io_uring` `IORING_OP_READ_FIXED` into a pre-registered 64 MiB pinned buffer ring (`IORING_REGISTER_BUFFERS` + `IORING_REGISTER_FILES`), with `O_DIRECT` + `IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER` so multi-GB streaming never pollutes Linux's page cache.
+  - Add a 32 MiB speculative `IOSQE_ASYNC` readahead ring for sequential/strided RPF streams.
 
 ### O8. Single-File `mmap`'d Content-Addressed Zstd Cache Packfile (`VICTORY_PACK_CACHE`)
 - Replace loose per-hash shader/pipeline/texture cache files with `index.bin` (mmap'd open-addressed hash table, `< 500 ns` lookup, 0 syscalls) + `data.pack` (append-only zstd-3 with pre-trained 64 KiB SPIR-V dictionary, 4x–6x compression).
@@ -223,6 +234,14 @@ Targets the **next order of magnitude** across all five bottlenecks once Part I 
 ### O15. Low-Latency Frame Pacing & Micro-Stutter Elimination (`VICTORY_LOW_LATENCY`)
 - Use `VK_KHR_present_wait` + `VK_KHR_present_id` to bound frames-in-flight to 1–2, plus `VK_NV_low_latency2` markers/sleep where supported.
 - Adaptive per-frame compile budget so background `Lane::Graphics`/`Compute` workers throttle when frame time exceeds 14 ms. Target: `dt` p99/p50 `< 1.15`.
+
+### O16. GPL Fast-Link for Mesh Shaders & SPIR-V 1.6 / `ptr_check` 128-Range Upgrade (Measured Bottleneck in `world-rel-15`)
+- **Mesh GPL (`linked::make` for `Stage::Mesh`):** In `world-rel-15`, `compile` took **322.7 s** (slowest 43.0 s; only 131/493 pipelines finished in 150 s) because `linked::make` skips `Stage::Mesh`, forcing NVIDIA to recompile the same 4 giant 120 KB `MS_VS_Transform*` SPIR-V modules once per pixel shader (~49×). Supporting `VK_EXT_graphics_pipeline_library` pre-raster libraries for `Stage::Mesh` compiles each mesh shader **once** and fast-links every `(MS, PS, pass_shape)` pair in `< 100 µs` (**~25× faster world-entry pipeline build**).
+- **SPIR-V 1.6 default (`0x0001_0600`) & `VICTORY_PTR_CHECK` `MAX_ENTRIES = 128`:** Pascal (GTX 1060) supports Vulkan 1.4 / SPIR-V 1.6; bumping `MAX_ENTRIES` from 64 → 128 eliminates the `dropped=11` imported-range truncation observed in the live 3D world (9,987 `ptr_check` refusals in `world-rel-15`).
+
+### O17. Dirty-Page Heap Scan Skipping (`heap_scan` 11.7 GiB → < 100 MiB)
+- Even after the 62.6× `stamp_slot` fix, `world-rel-15` still scanned **11.7 GiB** (`1.02B` reads, `73.9 s` total `publish`, `27.2 s` max) of cached descriptor-heap memory.
+- Track dirty 4 KiB pages (or `mincore`/generation/SIMD chunk-skip) in `heap_roots` so unchanged descriptor pages are skipped in O(1) until P1 eliminates heap stamping entirely.
 
 ---
 

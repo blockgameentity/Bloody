@@ -52,13 +52,15 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     use crate::descriptor::View;
     crate::counters::stamp_called();
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
-        return Stamp::Nothing;
+        // Empty or non-record slot: settled for its current words; `heap_roots`
+        // re-queues it automatically whenever the guest writes new words.
+        return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     if expected.is_some_and(|exp| exp != words) {
         return Stamp::Nothing;
     }
     let Some(view) = crate::descriptor::view_of_record(words) else {
-        return Stamp::Nothing;
+        return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     let target_host = match view {
         View::Constant(buf, _) => Some(buf),
@@ -119,7 +121,11 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         write_words(slot_addr, dev_addr, tex_slot);
     }
     note_stamped(slot_addr, dev_addr);
-    if dev_addr != 0 { Stamp::Done } else { Stamp::Nothing }
+    if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {
+        Stamp::Done
+    } else {
+        Stamp::Nothing
+    }
 }
 
 /// What the shader will *read* back, once, per stamped slot: the tag check and

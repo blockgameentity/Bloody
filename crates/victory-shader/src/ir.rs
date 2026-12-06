@@ -136,7 +136,9 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         if let Flow::Jump(t) | Flow::Branch(t) = flow {
             leaders.push(t);
         }
-        if flow != Flow::Next
+        let splits = flow != Flow::Next
+            || matches!(inst.name(), Some("s_barrier" | "s_sendmsg"));
+        if splits
             && let Some(next) = list.get(i + 1)
         {
             leaders.push(next.offset);

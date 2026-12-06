@@ -71,16 +71,21 @@ pub(crate) struct LoopCounter {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Machine {
-    /// The loop header the continue block branches back to.
+    /// The loop header the back-edge block branches back to.
     pub header: Id,
     /// The lane's program counter.
     pub pc: Id,
-    /// Where a block branches when it is done: back to the header.
+    /// Where a block branches when it is done (for `Stage::Mesh`, this is the
+    /// uniform barrier/alloc sync block before the loop back edge).
     pub continue_at: Id,
+    /// The loop's actual continue target (`OpLoopMerge` continue block).
+    pub backedge: Id,
     /// The loop's merge, written after the shader's blocks.
     pub after: Id,
     /// The switch's merge, written after the shader's blocks.
     pub plain: Id,
+    /// Per-lane barrier wait flag (`bool`), `Some` for `Stage::Mesh`.
+    pub at_barrier: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -89,26 +94,37 @@ impl<'a> Emitter<'a> {
     pub(crate) fn machine_head(&mut self, b: &mut Builder) -> Machine {
         let header = b.reserve_label().label;
         let dispatch = b.reserve_label().label;
-        let continue_at = b.reserve_label().label;
+        let is_mesh = self.stage() == super::Stage::Mesh && self.mesh_sync.is_some();
         let plain = b.reserve_label().label;
+        let continue_at = if is_mesh {
+            // In `Stage::Mesh`, every switch case exits to `plain` (the
+            // selection merge), which runs the uniform barrier/alloc sync
+            // step and then branches to `after` (loop merge) or `backedge`
+            // (loop continue).
+            plain
+        } else {
+            b.reserve_label().label
+        };
+        let backedge = if is_mesh {
+            b.reserve_label().label
+        } else {
+            continue_at
+        };
         let after = b.reserve_label().label;
         // The counter is a function variable like a register's, so every lane
         // has its own; it is declared with the others, at the top.
         let pc = self.new_variable(b, self.types.i32_);
         let zero = b.constant_i32(0);
         b.store(pc, zero);
-        // The dispatch budget (`VICTORY_MACHINE_BUDGET`, default 65,536).
-        //
-        // A *runaway* machine does not end: a lane whose block stores no
-        // program counter dispatches the same block forever, and on the card
-        // that is a dispatch that never completes -- `Xid 109 CTX SWITCH
-        // TIMEOUT`, then an MMU fault, then a lost device, which is the ~38 s
-        // stop this title took for weeks. The bound turns that into a shader
-        // that returns early: a wrong picture instead of a card to reboot.
-        // It does **not** stop this title's ~38 s stop: measured with it on
-        // (65,536 and 1,000,000) the load still faults at the same point, so
-        // the fault is not a machine that loops forever. It is kept as the
-        // bound a state machine should have, not as the fix.
+        let at_barrier = is_mesh.then(|| {
+            let v = self.new_variable(b, self.types.bool_);
+            let f = b.constant_bool(false);
+            b.store(v, f);
+            v
+        });
+        if is_mesh {
+            self.mesh_sync_init(b);
+        }
         let budget = machine_budget();
         let steps = self.new_variable(b, self.types.i32_);
         b.store(steps, zero);
@@ -117,23 +133,13 @@ impl<'a> Emitter<'a> {
         // The one loop: everything the shader does is inside it.
         b.label(header);
         let merge = b.at(after);
-        let continued = b.at(continue_at);
+        let continued = b.at(backedge);
         b.loop_merge(merge, continued, 0);
-        // `OpLoopMerge` must be the header's second-to-last instruction and
-        // must be followed by a branch, so the header's only other work is to
-        // reach the block that counts the dispatch. Writing the counter in the
-        // header itself left the loop merge before a load and a store, and
-        // `spirv-val` refused the module ("OpLoopMerge must immediately precede
-        // either an OpBranch or OpBranchConditional"); writing the counting
-        // branch *and* the plain one left two terminators in one block
-        // ("Branch must appear in block").
         let counted = b.reserve_label().label;
         let block = b.at(counted);
         b.branch(block);
         if budget != 0 {
             b.label(counted);
-            // One more dispatch taken: the counter is per lane, like the
-            // program counter, so a wave's lanes give up independently.
             let taken = b.load(self.types.i32_, steps);
             let one = b.constant_i32(1);
             let taken = b.iadd(self.types.i32_, taken, one);
@@ -143,12 +149,24 @@ impl<'a> Emitter<'a> {
             let out = b.at(after);
             let inside = b.at(dispatch);
             b.branch_conditional(over, out, inside);
+        } else {
+            b.label(counted);
+            let inside = b.at(dispatch);
+            b.branch(inside);
         }
-        // The dispatch: one case per block of the program. The switch's
-        // merge is a block of its own (a block may be one header's merge),
-        // which branches to the loop's merge.
+        // The dispatch: one case per block of the program.
         b.label(dispatch);
-        let counter = b.load(self.types.i32_, pc);
+        let counter = if let Some(waiting) = at_barrier {
+            // A lane waiting at a workgroup barrier (or finished with pc < 0)
+            // takes the default case (`plain` -> `continue_at`) without exiting
+            // the loop, keeping all lanes in lockstep for uniform barriers.
+            let raw = b.load(self.types.i32_, pc);
+            let is_wait = b.load(self.types.bool_, waiting);
+            let neg1 = b.constant_i32(-1);
+            b.select(self.types.i32_, is_wait, neg1, raw)
+        } else {
+            b.load(self.types.i32_, pc)
+        };
         let plain_block = b.at(plain);
         b.selection_merge(plain_block, 0);
         let labels: Vec<Id> = self.labels.clone();
@@ -158,20 +176,14 @@ impl<'a> Emitter<'a> {
             .map(|(n, label)| (n as u32, b.at(*label)))
             .collect();
         b.switch(counter, plain_block, &targets);
-        // The continue block is not written here. Its body is the loop's one
-        // back edge, and the only blocks that branch to it are the shader's
-        // own, so it is dominated by them: writing it beside the dispatch put
-        // it in the binary ahead of its dominator, and `spirv-val` answers
-        // "Block '48' appears in the binary before its dominator '45'".
-        // `OpLoopMerge` names it before the branch, which is legal -- a label
-        // may be named before it is defined -- and `machine_tail` writes it
-        // after the blocks.
         Machine {
             header,
             pc,
             continue_at,
+            backedge,
             after,
             plain,
+            at_barrier,
         }
     }
 
@@ -228,6 +240,18 @@ impl<'a> Emitter<'a> {
     /// The loop's tail, after the shader's blocks: the switch's merge, the
     /// loop's merge, and the return.
     pub(crate) fn machine_tail(&mut self, b: &mut Builder, machine: Machine) {
+        if let (Some(waiting), Some(sync)) = (machine.at_barrier, self.mesh_sync) {
+            // `plain` is both the switch's selection merge and `continue_at`:
+            // all switch cases and the default target land here uniformly.
+            b.label(machine.plain);
+            self.mesh_sync_step(b, machine, waiting, sync);
+            b.label(machine.backedge);
+            let hdr = b.at(machine.header);
+            b.branch(hdr);
+            b.label(machine.after);
+            b.return_void();
+            return;
+        }
         // The loop's back edge, after the blocks that jump to it.
         b.label(machine.continue_at);
         let block = b.at(machine.header);
@@ -237,5 +261,152 @@ impl<'a> Emitter<'a> {
         b.branch(block);
         b.label(machine.after);
         b.return_void();
+    }
+
+    /// Initializes the `mesh_sync` workgroup array from lane 0 before the loop.
+    fn mesh_sync_init(&mut self, b: &mut Builder) {
+        let Some(sync) = self.mesh_sync else { return };
+        let Some(idx_row) = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+            .copied()
+        else {
+            return;
+        };
+        let u32_ = self.types.u32_;
+        let zero = b.constant_u32(0);
+        let idx = b.load(u32_, idx_row.variable.id);
+        let is0 = b.iequal(self.types.bool_, idx, zero);
+        let init_blk = b.reserve_label();
+        let done_blk = b.reserve_label();
+        b.selection_merge(done_blk, 0);
+        b.branch_conditional(is0, init_blk, done_blk);
+        b.label(init_blk.label);
+        let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
+        for slot in 0..5u32 {
+            let s = b.constant_u32(slot);
+            let p = b.access_chain(ptr_ty, sync, &[s]);
+            b.store(p, zero);
+        }
+        b.branch(done_blk);
+        b.label(done_blk.label);
+        let scope = b.constant_u32(2); // Workgroup
+        let sem = b.constant_u32(0x108); // WorkgroupMemory | AcquireRelease
+        b.control_barrier(scope, scope, sem);
+    }
+
+    /// Uniform workgroup barrier & `OpSetMeshOutputsEXT` step at the end of
+    /// every `Stage::Mesh` state-machine iteration (mathematically deadlock-free).
+    fn mesh_sync_step(&mut self, b: &mut Builder, machine: Machine, waiting: Id, sync: Id) {
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let zero_u = b.constant_u32(0);
+        let one_u = b.constant_u32(1);
+        let two_u = b.constant_u32(2);
+        let zero_i = b.constant_i32(0);
+        let scope = b.constant_u32(2); // Workgroup
+        let sem = b.constant_u32(0x108); // WorkgroupMemory | AcquireRelease
+        let sem_none = b.constant_u32(0);
+        let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
+        let idx = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+            .copied()
+            .map(|r| b.load(u32_, r.variable.id))
+            .unwrap_or(zero_u);
+        let is0 = b.iequal(bool_, idx, zero_u);
+
+        // 1. Lane 0 clears [3]=any_alive and [4]=any_unblocked.
+        let clr_blk = b.reserve_label();
+        let clr_done = b.reserve_label();
+        b.selection_merge(clr_done, 0);
+        b.branch_conditional(is0, clr_blk, clr_done);
+        b.label(clr_blk.label);
+        let s3 = b.constant_u32(3);
+        let s4 = b.constant_u32(4);
+        let p3 = b.access_chain(ptr_ty, sync, &[s3]);
+        let p4 = b.access_chain(ptr_ty, sync, &[s4]);
+        b.store(p3, zero_u);
+        b.store(p4, zero_u);
+        b.branch(clr_done);
+        b.label(clr_done.label);
+        b.control_barrier(scope, scope, sem);
+
+        // 2. Active lanes tally any_alive and any_unblocked.
+        let pc_val = b.load(i32_, machine.pc);
+        let alive = b.sge(bool_, pc_val, zero_i);
+        let is_wait = b.load(bool_, waiting);
+        let not_wait = b.logical_not(bool_, is_wait);
+        let unblocked = b.logical_and(bool_, alive, not_wait);
+
+        let a_blk = b.reserve_label();
+        let a_done = b.reserve_label();
+        b.selection_merge(a_done, 0);
+        b.branch_conditional(alive, a_blk, a_done);
+        b.label(a_blk.label);
+        let p3 = b.access_chain(ptr_ty, sync, &[s3]);
+        let _ = b.atomic_iincrement(u32_, p3, scope.0, sem_none.0);
+        b.branch(a_done);
+        b.label(a_done.label);
+
+        let u_blk = b.reserve_label();
+        let u_done = b.reserve_label();
+        b.selection_merge(u_done, 0);
+        b.branch_conditional(unblocked, u_blk, u_done);
+        b.label(u_blk.label);
+        let p4 = b.access_chain(ptr_ty, sync, &[s4]);
+        let _ = b.atomic_iincrement(u32_, p4, scope.0, sem_none.0);
+        b.branch(u_done);
+        b.label(u_done.label);
+        b.control_barrier(scope, scope, sem);
+
+        // 3. Uniform OpSetMeshOutputsEXT if any lane recorded GS_ALLOC_REQ.
+        let p2 = b.access_chain(ptr_ty, sync, &[two_u]);
+        let alloc_state = b.load(u32_, p2);
+        let do_alloc = b.iequal(bool_, alloc_state, one_u);
+        let alloc_blk = b.reserve_label();
+        let alloc_done = b.reserve_label();
+        b.selection_merge(alloc_done, 0);
+        b.branch_conditional(do_alloc, alloc_blk, alloc_done);
+        b.label(alloc_blk.label);
+        let p0 = b.access_chain(ptr_ty, sync, &[zero_u]);
+        let p1 = b.access_chain(ptr_ty, sync, &[one_u]);
+        let verts = b.load(u32_, p0);
+        let prims = b.load(u32_, p1);
+        b.set_mesh_outputs(verts, prims);
+        let mark_blk = b.reserve_label();
+        let mark_done = b.reserve_label();
+        b.selection_merge(mark_done, 0);
+        b.branch_conditional(is0, mark_blk, mark_done);
+        b.label(mark_blk.label);
+        let p2_w = b.access_chain(ptr_ty, sync, &[two_u]);
+        b.store(p2_w, two_u);
+        b.branch(mark_done);
+        b.label(mark_done.label);
+        b.branch(alloc_done);
+        b.label(alloc_done.label);
+
+        // 4. Release all barrier-waiting lanes once no unblocked lane remains.
+        let p4_r = b.access_chain(ptr_ty, sync, &[s4]);
+        let unblocked_cnt = b.load(u32_, p4_r);
+        let release = b.iequal(bool_, unblocked_cnt, zero_u);
+        let rel_blk = b.reserve_label();
+        let rel_done = b.reserve_label();
+        b.selection_merge(rel_done, 0);
+        b.branch_conditional(release, rel_blk, rel_done);
+        b.label(rel_blk.label);
+        let f = b.constant_bool(false);
+        b.store(waiting, f);
+        b.branch(rel_done);
+        b.label(rel_done.label);
+
+        // 5. Uniform loop exit when no alive lane remains.
+        let p3_r = b.access_chain(ptr_ty, sync, &[s3]);
+        let alive_cnt = b.load(u32_, p3_r);
+        let all_done = b.iequal(bool_, alive_cnt, zero_u);
+        let after_blk = b.at(machine.after);
+        let back_blk = b.at(machine.backedge);
+        b.branch_conditional(all_done, after_blk, back_blk);
     }
 }

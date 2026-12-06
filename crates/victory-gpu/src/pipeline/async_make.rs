@@ -56,9 +56,10 @@ impl Lane {
     /// Workers: a quarter of the machine each for the two lanes binds wait
     /// on (at most 6), two for the background.
     fn workers(self) -> usize {
-        let quarter = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 6));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         match self {
-            Lane::Graphics | Lane::Compute => quarter,
+            Lane::Graphics => (cores / 2).clamp(2, 12),
+            Lane::Compute => (cores / 4).clamp(1, 6),
             Lane::Background => 2,
         }
     }
@@ -76,6 +77,15 @@ pub(crate) fn enabled() -> bool {
 /// Runs `job` on a graphics worker, in the order jobs arrive.
 pub(crate) fn submit(job: Job) {
     submit_to(Lane::Graphics, job);
+}
+
+/// Runs `job` at the front of the graphics worker queue so fullscreen
+/// post-process, tonemap, and present composite passes do not sit behind
+/// hundreds of world-geometry compiles.
+pub(crate) fn submit_front(job: Job) {
+    let pool = POOLS[Lane::Graphics.index()].get_or_init(|| start(Lane::Graphics));
+    pool.queue.lock().push_front(job);
+    pool.ready.notify_one();
 }
 
 /// Runs `job` on a worker of `lane`, in the order that lane's jobs arrive.

@@ -223,6 +223,7 @@ impl CommandBuffer<'_> {
         // issued *outside* a pass does not take, and this flag was set for it
         // all the same.
         self.graphics_pipeline.set(false);
+        self.mesh_pipeline.set(false);
     }
 
     /// Sets viewports, from index 0.
@@ -364,11 +365,16 @@ impl CommandBuffer<'_> {
         self.pass_open.get()
     }
 
-    /// Whether a draw may be recorded now: a rendering pass is open and a
-    /// graphics pipeline is bound, which Vulkan requires and a console title
-    /// only skips when the pipeline it bound never existed.
+    /// Whether a vertex/classic draw may be recorded now: a rendering pass is
+    /// open and a non-mesh graphics pipeline is bound.
     pub(crate) fn can_draw(&self) -> bool {
-        self.pass_open.get() && self.graphics_pipeline.get()
+        self.pass_open.get() && self.graphics_pipeline.get() && !self.mesh_pipeline.get()
+    }
+
+    /// Whether a mesh-shader draw may be recorded now: a rendering pass is open
+    /// and a `VK_EXT_mesh_shader` graphics pipeline is bound.
+    pub(crate) fn can_draw_mesh(&self) -> bool {
+        self.pass_open.get() && self.graphics_pipeline.get() && self.mesh_pipeline.get()
     }
     /// Notes what became of a draw this list was asked to record.
     ///
@@ -431,7 +437,9 @@ impl CommandBuffer<'_> {
 
     /// Draws `count` draws whose arguments are read from `buffer`.
     pub fn draw_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize, count: u32) {
-        if !self.can_draw() {
+        let ok = self.can_draw() && count > 0;
+        self.note_draw(ok);
+        if !ok {
             return;
         }
         // SAFETY: recording is open; `buffer` holds `count` valid
@@ -450,10 +458,10 @@ impl CommandBuffer<'_> {
 
     /// Dispatches `x * y * z` mesh-shader workgroups (`VK_EXT_mesh_shader`).
     pub fn draw_mesh_tasks(&self, x: u32, y: u32, z: u32) {
-        if !self.can_draw() || x == 0 || y == 0 || z == 0 {
-            return;
-        }
-        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+        let ext = self.backend_device().mesh_shader_ext();
+        let ok = self.can_draw_mesh() && x > 0 && y > 0 && z > 0 && ext.is_some();
+        self.note_draw(ok);
+        let (true, Some(ext)) = (ok, ext) else {
             return;
         };
         // SAFETY: recording is open, a graphics pass & mesh pipeline are active,

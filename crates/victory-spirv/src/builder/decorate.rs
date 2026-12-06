@@ -12,6 +12,7 @@ impl Builder {
     pub fn capability(&mut self, capability: Capability) {
         let required = match capability {
             Capability::UntypedPointersKHR | Capability::DescriptorHeapEXT => 0x0001_0600,
+            Capability::MeshShadingEXT => 0x0001_0400,
             _ => crate::VERSION,
         };
         self.module.require_version(required);

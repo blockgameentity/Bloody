@@ -36,6 +36,17 @@ pub(super) const MEMORY_SOURCE: u64 = 1 << 22;
 /// tens of KiB; anything near this is a request read through the wrong offsets.
 const MAX_TRANSFER: usize = 64 << 20;
 
+thread_local! {
+    /// Reusable per-worker decode buffer so 100k DirectStorage reads never
+    /// allocate/zero-fill or mmap/munmap per chunk.
+    static DST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn coalesce_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_DSTORAGE_COALESCE").is_some_and(|v| v == "0"))
+}
+
 /// The workers reads run on: one per core up to 16, named so a stack dump
 /// says whose they are. Their own pool, so a title's load never waits behind
 /// some other user of rayon's global one.
@@ -65,19 +76,137 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Runs `reads`, in parallel when there is more than one, and returns each
-/// one's result in the order given.
+/// Runs `reads`, coalescing adjacent file reads (O7) and decoding in parallel
+/// on the DirectStorage worker pool, returning results in request order.
 pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
+    let prefetched = if reads.len() > 1 && coalesce_enabled() {
+        prefetch_coalesced(reads)
+    } else {
+        Vec::new()
+    };
+    let run_one = |(idx, req): (usize, &Request)| {
+        let pre = prefetched.get(idx).and_then(|p| p.as_ref());
+        execute_read(req, pre)
+    };
     match pool() {
-        Some(pool) if reads.len() > 1 => {
-            pool.install(|| reads.par_iter().with_max_len(1).map(execute_read).collect())
-        }
-        _ => reads.iter().map(execute_read).collect(),
+        Some(pool) if reads.len() > 1 => pool.install(|| {
+            reads
+                .par_iter()
+                .enumerate()
+                .with_max_len(1)
+                .map(run_one)
+                .collect()
+        }),
+        _ => reads.iter().enumerate().map(run_one).collect(),
     }
 }
 
-fn execute_read(req: &Request) -> Result<(), i32> {
-    let done = execute_read_inner(req);
+struct Prefetched {
+    buf: std::sync::Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
+}
+
+impl Prefetched {
+    fn slice(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
+
+/// Coalesces adjacent/near-adjacent file reads (gap <= 64 KiB, span <= 2 MiB)
+/// in a `Submit` batch into single `pread` calls run in parallel.
+fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
+    const MAX_GAP: u64 = 64 << 10;
+    const MAX_SPAN: u64 = 2 << 20;
+
+    let mut items: Vec<(usize, u64, u64, usize)> = Vec::new();
+    for (idx, r) in reads.iter().enumerate() {
+        if r.options & MEMORY_SOURCE != 0 || !plausible_object(r.source) {
+            continue;
+        }
+        let len = r.source_size as usize;
+        if len == 0 || len > MAX_SPAN as usize || r.destination_size as usize > MAX_TRANSFER {
+            continue;
+        }
+        items.push((r.source as usize, r.offset, r.offset.saturating_add(len as u64), idx));
+    }
+    if items.len() < 2 {
+        return Vec::new();
+    }
+    items.sort_unstable_by_key(|&(file, off, _, _)| (file, off));
+
+    struct Span {
+        file: usize,
+        start: u64,
+        end: u64,
+        members: Vec<(usize, u64, usize)>,
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let (file, start, mut end, idx0) = items[i];
+        let mut members = vec![(idx0, start, (end - start) as usize)];
+        let mut j = i + 1;
+        while j < items.len() {
+            let (f2, s2, e2, idx2) = items[j];
+            if f2 != file || s2 > end.saturating_add(MAX_GAP) {
+                break;
+            }
+            let new_end = end.max(e2);
+            if new_end - start > MAX_SPAN {
+                break;
+            }
+            end = new_end;
+            members.push((idx2, s2, (e2 - s2) as usize));
+            j += 1;
+        }
+        if members.len() >= 2 {
+            spans.push(Span { file, start, end, members });
+        }
+        i = j;
+    }
+    if spans.is_empty() {
+        return Vec::new();
+    }
+
+    let read_span = |span: &Span| -> Option<std::sync::Arc<Vec<u8>>> {
+        let started = Instant::now();
+        let file = file_of(span.file as *const c_void);
+        let len = (span.end - span.start) as usize;
+        let mut buf = vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            match file.read_at(&mut buf[done..], span.start + done as u64) {
+                Ok(0) => return None,
+                Ok(n) => done += n,
+                Err(_) => return None,
+            }
+        }
+        lap(Phase::Read, started);
+        Some(std::sync::Arc::new(buf))
+    };
+
+    let bufs: Vec<Option<std::sync::Arc<Vec<u8>>>> = match pool() {
+        Some(pool) if spans.len() > 1 => pool.install(|| spans.par_iter().map(read_span).collect()),
+        _ => spans.iter().map(read_span).collect(),
+    };
+
+    let mut out: Vec<Option<Prefetched>> = (0..reads.len()).map(|_| None).collect();
+    for (span, buf) in spans.into_iter().zip(bufs) {
+        let Some(buf) = buf else { continue };
+        for (idx, off, len) in span.members {
+            out[idx] = Some(Prefetched {
+                buf: std::sync::Arc::clone(&buf),
+                start: (off - span.start) as usize,
+                len,
+            });
+        }
+    }
+    out
+}
+
+fn execute_read(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i32> {
+    let done = execute_read_inner(req, prefetched);
     // A plain destination is written by this thread (a page list goes through
     // `write_physical`, which counts its own).
     if done.is_ok() && req.options & PAGE_DESTINATION == 0 {
@@ -90,7 +219,7 @@ fn execute_read(req: &Request) -> Result<(), i32> {
     done
 }
 
-fn execute_read_inner(req: &Request) -> Result<(), i32> {
+fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i32> {
     if req.destination.is_null() {
         return Err(E_INVALIDARG);
     }
@@ -118,15 +247,29 @@ fn execute_read_inner(req: &Request) -> Result<(), i32> {
     if !use_zlib && bc_fmt == 0 && !pages && src_len <= dst_len {
         // SAFETY: the title's destination buffer holds `destination_size` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), src_len) };
-        read_source(req, out)?;
-        lap(Phase::Read, started);
+        if let Some(pre) = prefetched {
+            out.copy_from_slice(pre.slice());
+        } else {
+            read_source(req, out)?;
+            lap(Phase::Read, started);
+        }
         bytes(src_len, src_len);
         return Ok(());
     }
 
-    let mut src = vec![0u8; src_len];
-    read_source(req, &mut src)?;
-    let decoding = lap(Phase::Read, started);
+    let mut owned_src;
+    let src: &[u8] = if let Some(pre) = prefetched {
+        pre.slice()
+    } else {
+        owned_src = vec![0u8; src_len];
+        read_source(req, &mut owned_src)?;
+        &owned_src
+    };
+    let decoding = if prefetched.is_some() {
+        started
+    } else {
+        lap(Phase::Read, started)
+    };
 
     if use_zlib || bc_fmt != 0 {
         // The console's order is zlib then BCPack. Only the compressed input
@@ -159,23 +302,24 @@ fn execute_read_inner(req: &Request) -> Result<(), i32> {
             return Ok(());
         }
 
-        if let Some(mut window) = destination_window(req, dst_len) {
-            let written = decode(window.bytes())?;
-            let writing = lap(Phase::Decode, decoding);
-            bytes(src_len, written);
-            window.finish(written);
-            lap(Phase::Write, writing);
-            return Ok(());
-        }
-
-        // A host mapping failure retains the old copy fallback. Unknown pages
-        // are diagnosed by `write_pages`, just as they were before.
-        let mut out = vec![0u8; dst_len];
-        let written = decode(&mut out)?;
-        let writing = lap(Phase::Decode, decoding);
-        bytes(src_len, written);
-        let res = write_pages(req, &out[..written]);
-        lap(Phase::Write, writing);
+        // Decode into a thread-local scratch buffer and pwrite directly into the
+        // physical memfd (no per-read mmap/munmap TLB shootdowns).
+        let mut res = Ok(());
+        DST_SCRATCH.with(|cell| {
+            let mut out = cell.borrow_mut();
+            if out.len() < dst_len {
+                out.resize(dst_len, 0);
+            }
+            match decode(&mut out[..dst_len]) {
+                Ok(written) => {
+                    let writing = lap(Phase::Decode, decoding);
+                    bytes(src_len, written);
+                    res = write_pages(req, &out[..written]);
+                    lap(Phase::Write, writing);
+                }
+                Err(e) => res = Err(e),
+            }
+        });
         return res;
     }
 
@@ -480,7 +624,7 @@ mod tests {
         let writes_before = dstorage_writes();
         let request = page_read(&packed, &mut list, plain.len(), ZLIB);
 
-        assert_eq!(execute_read_inner(&request), Ok(()));
+        assert_eq!(execute_read_inner(&request, None), Ok(()));
         assert_eq!(page_bytes(&list, offset, plain.len()), plain);
         let after = page_bytes(&list, 0, 3 * PAGE);
         assert_eq!(&after[..offset], &before[..offset], "leading guard");
@@ -502,7 +646,7 @@ mod tests {
         let empty = deflate(&[]);
         let request = page_read(&empty, &mut list, 0, ZLIB);
         assert_eq!(
-            execute_read_inner(&request),
+            execute_read_inner(&request, None),
             Ok(()),
             "valid empty stream needs no output mapping"
         );
@@ -555,13 +699,13 @@ mod tests {
             };
             let mut request = page_read(&source, &mut list, expected.len(), options);
             request.intermediate_size = BC4_STREAM.len() as u32;
-            assert_eq!(execute_read_inner(&request), Ok(()), "chained: {chained}");
+            assert_eq!(execute_read_inner(&request, None), Ok(()), "chained: {chained}");
             assert_eq!(page_bytes(&list, PAGE - 37, expected.len()), expected);
         }
 
         let request = page_read(&[], &mut list, 0, 4 << 1);
         assert_eq!(
-            execute_read_inner(&request),
+            execute_read_inner(&request, None),
             Err(INVALID_DATA),
             "empty BCPack remains invalid"
         );

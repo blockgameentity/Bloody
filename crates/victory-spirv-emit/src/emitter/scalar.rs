@@ -26,7 +26,7 @@ impl<'a> Emitter<'a> {
         // in as user SGPRs rather than from the call.
         if matches!(
             name,
-            "s_setreg_imm32_b32" | "s_setreg_b32" | "s_version" | "s_swappc_b64"
+            "s_setreg_imm32_b32" | "s_setreg_b32" | "s_version" | "s_swappc_b64" | "s_setpc_b64"
         ) || name.starts_with("s_waitcnt")
         {
             return Ok(());

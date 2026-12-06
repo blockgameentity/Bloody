@@ -69,6 +69,11 @@ static EFFECTS: Mutex<Option<BTreeMap<String, BTreeMap<String, usize>>>> = Mutex
 /// The reason as the tally keys it: the instruction, without its offset and
 /// without the sentence after it.
 fn head(reason: &str) -> &str {
+    let reason = if let Some(rest) = reason.strip_prefix("GFX10 code at ") {
+        rest.split_once(": ").map(|(_, tail)| tail).unwrap_or(rest)
+    } else {
+        reason
+    };
     let reason = reason.split(" at ").next().unwrap_or(reason);
     reason.split(':').next().unwrap_or(reason).trim()
 }

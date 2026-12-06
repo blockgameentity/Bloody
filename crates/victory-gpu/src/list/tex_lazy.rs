@@ -31,8 +31,10 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::resource::ResourceDesc;
 
-/// Threads making images.
-const WORKERS: usize = 3;
+/// Threads making images, scaled dynamically with host core count.
+fn workers() -> usize {
+    (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(3, 8)
+}
 
 /// Wants kept: the placed ring, as many images as fit before the first one a
 /// worker has not reached would be overwritten.
@@ -323,12 +325,13 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
     debug_assert_ne!(dev_addr, 0, "an owed descriptor always carries its address");
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
+        let count = workers();
         tracing::info!(
-            workers = WORKERS,
+            workers = count,
             cap = QUEUE_MOST,
             "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline)"
         );
-        for n in 0..WORKERS {
+        for n in 0..count {
             if let Err(why) = std::thread::Builder::new()
                 .name(format!("tex-make-{n}"))
                 .spawn(run)

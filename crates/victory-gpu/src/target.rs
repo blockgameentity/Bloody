@@ -30,9 +30,9 @@ use crate::resource::ResourceDesc;
 
 /// One title resource's image on this device, and its whole-resource view.
 pub(crate) struct Target {
-    /// The image itself. Its description is the one `vulkan_image` gave, so
-    /// a pass that opens on it names the format it was made with.
-    pub(crate) image: Image,
+    /// The image itself. Wrapped in `Arc` so upload/readback paths can clone a
+    /// handle and drop `TARGETS` before touching the staging ring or driver.
+    pub(crate) image: std::sync::Arc<Image>,
     /// A view of every mip and layer, in the image's own format: what a
     /// rendering pass's attachment names.
     pub(crate) view: ImageView,
@@ -168,22 +168,24 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     crate::counters::image_made(
         victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0),
     );
-    tracing::info!(
-        resources = made,
-        key = format_args!("{key:#x}"),
-        gpu_writable = desc.gpu_writable(),
-        width = description.width,
-        height = description.height,
-        format = ?description.format,
-        "a title texture is now a Vulkan image"
-    );
+    if made <= 16 || made.is_power_of_two() || made % 1000 == 0 {
+        tracing::info!(
+            resources = made,
+            key = format_args!("{key:#x}"),
+            gpu_writable = desc.gpu_writable(),
+            width = description.width,
+            height = description.height,
+            format = ?description.format,
+            "a title texture is now a Vulkan image"
+        );
+    }
     // A second thread may have made the same key while this one was in the
     // driver: the first image stays (its staged copy may be on the queue),
     // and the loser is dropped here, before any list can name it.
     if let Some(target) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
         key,
-        Target { image, view, firsts: Vec::new(), from: 0 },
+        Target { image: std::sync::Arc::new(image), view, firsts: Vec::new(), from: 0 },
     ) {
         drop(target);
     } else {
@@ -403,9 +405,10 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     }
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     image(device, resource, &desc)?;
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    let img_desc = target.image.description();
+    let img_desc = {
+        let targets = TARGETS.lock();
+        targets.as_ref()?.get(&key)?.image.description()
+    };
     let needed =
         victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
     // The driver reads `needed` bytes from `ptr` on the host, so a texture
@@ -444,8 +447,13 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);
     }
     let bytes = detiled.as_deref().unwrap_or(bytes);
+    let (img, raw) = {
+        let targets = TARGETS.lock();
+        let target = targets.as_ref()?.get(&key)?;
+        (std::sync::Arc::clone(&target.image), target.view.raw())
+    };
     let uploading = crate::counters::time(crate::counters::Stage::Upload);
-    let sent = victory_vulkan::upload::upload(device, &target.image, bytes);
+    let sent = victory_vulkan::upload::upload(device, &img, bytes);
     uploading.done();
     if let Err(why) = sent {
         tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
@@ -453,7 +461,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     }
     crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
     uploaded(key, ptr as u64, span(&desc, needed), &desc);
-    Some((target.view.raw(), true))
+    Some((raw, true))
 }
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,

@@ -245,13 +245,19 @@ pub(crate) fn bind_for(
                 PENDING.fetch_add(1, Ordering::Relaxed);
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::counters::miss(draw, shaders, color, depth, topology);
+                    let post_or_present = color.len() == 1 && depth.is_none();
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
-                    super::async_make::submit(Box::new(move || {
+                    let job = Box::new(move || {
                         let _complete = slot.completion();
                         let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements));
                         let _ = slot.cell.set(made);
                         super::counters::publish();
-                    }));
+                    });
+                    if post_or_present {
+                        super::async_make::submit_front(job);
+                    } else {
+                        super::async_make::submit(job);
+                    }
                 }
                 None
             }
@@ -448,10 +454,12 @@ fn make(
     let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
     // Refuse pipelines carrying stages Vulkan graphics does not translate yet
-    // (amplification, domain, hull, geometry, or mesh when VK_EXT_mesh_shader
-    // is unavailable) instead of skipping the stage and compiling a broken
-    // fragment-only pipeline.
-    if let Some(stage) = unsupported_graphics_stage(shaders, device.extensions.mesh_shader) {
+    // (amplification, domain, hull, geometry, or mesh unless VICTORY_MESH_SHADERS=1
+    // and VK_EXT_mesh_shader is enabled) instead of skipping the stage and
+    // compiling a broken fragment-only pipeline.
+    let mesh_enabled = device.extensions.mesh_shader
+        && std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "1");
+    if let Some(stage) = unsupported_graphics_stage(shaders, mesh_enabled) {
         refused(
             shaders,
             &format!("graphics pipeline stage {stage} is not translated yet"),

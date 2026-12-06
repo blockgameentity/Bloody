@@ -347,7 +347,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         });
                     }
                 }
-                Command::DrawIndirect { count, .. } => {
+                Command::DrawIndirect { count, .. }
+                | Command::DrawIndirectCount { max_count: count, .. } => {
                     if let Some(pass) = st.passes.last_mut() {
                         pass.draws.push(DrawRecord {
                             key: DrawKey {
@@ -362,7 +363,54 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         });
                     }
                 }
-                Command::Dispatch { .. } => {
+                Command::DrawIndexedIndirect { count, .. }
+                | Command::DrawIndexedIndirectCount { max_count: count, .. } => {
+                    if let Some(pass) = st.passes.last_mut() {
+                        pass.draws.push(DrawRecord {
+                            key: DrawKey {
+                                pipeline_raw: active_pipeline,
+                                kind: "draw_indexed_indirect",
+                                count: *count,
+                                instances: 1,
+                                first_index: 0,
+                                vertex_offset: 0,
+                            },
+                            param_offset: active_param_offset,
+                        });
+                    }
+                }
+                Command::DrawMeshTasks { x, y, z } => {
+                    if let Some(pass) = st.passes.last_mut() {
+                        pass.draws.push(DrawRecord {
+                            key: DrawKey {
+                                pipeline_raw: active_pipeline,
+                                kind: "draw_mesh",
+                                count: x.saturating_mul(*y).saturating_mul(*z),
+                                instances: 1,
+                                first_index: 0,
+                                vertex_offset: 0,
+                            },
+                            param_offset: active_param_offset,
+                        });
+                    }
+                }
+                Command::DrawMeshTasksIndirect { count, .. }
+                | Command::DrawMeshTasksIndirectCount { max_count: count, .. } => {
+                    if let Some(pass) = st.passes.last_mut() {
+                        pass.draws.push(DrawRecord {
+                            key: DrawKey {
+                                pipeline_raw: active_pipeline,
+                                kind: "draw_mesh_indirect",
+                                count: *count,
+                                instances: 1,
+                                first_index: 0,
+                                vertex_offset: 0,
+                            },
+                            param_offset: active_param_offset,
+                        });
+                    }
+                }
+                Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
                     st.dispatches += 1;
                 }
                 _ => {}

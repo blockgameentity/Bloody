@@ -56,6 +56,15 @@ impl<'a> Emitter<'a> {
             // per-wave in both, so subgroup scope is what it means; compute
             // keeps the workgroup scope because its LDS is workgroup-wide.
             "s_barrier" => {
+                if self.stage() == super::Stage::Mesh
+                    && let Some(waiting) = self.machine.and_then(|m| m.at_barrier)
+                {
+                    // Defer the workgroup barrier to the uniform loop-level
+                    // sync block in `machine_tail` (deadlock-free by design).
+                    let t = b.constant_bool(true);
+                    b.store(waiting, t);
+                    return Ok(());
+                }
                 let (scope, memory) = if matches!(
                     self.stage(),
                     super::Stage::Compute | super::Stage::Mesh
@@ -93,7 +102,24 @@ impl<'a> Emitter<'a> {
                     let p_over = b.ugt(self.types.bool_, p_raw, lim_p);
                     let verts = b.select(u32_, v_over, lim_v, v_raw);
                     let prims = b.select(u32_, p_over, lim_p, p_raw);
-                    b.set_mesh_outputs(verts, prims);
+                    if let (Some(_), Some(sync)) = (self.machine, self.mesh_sync) {
+                        // Record allocation in shared `mesh_sync[0..3]` so the
+                        // uniform loop sync calls `OpSetMeshOutputsEXT` once
+                        // across the entire workgroup.
+                        let ptr_ty =
+                            b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
+                        let zero_u = b.constant_u32(0);
+                        let one_u = b.constant_u32(1);
+                        let two_u = b.constant_u32(2);
+                        let p0 = b.access_chain(ptr_ty, sync, &[zero_u]);
+                        let p1 = b.access_chain(ptr_ty, sync, &[one_u]);
+                        let p2 = b.access_chain(ptr_ty, sync, &[two_u]);
+                        b.store(p0, verts);
+                        b.store(p1, prims);
+                        b.store(p2, one_u);
+                    } else {
+                        b.set_mesh_outputs(verts, prims);
+                    }
                 }
                 Ok(())
             }

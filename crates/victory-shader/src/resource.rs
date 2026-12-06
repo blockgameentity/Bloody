@@ -800,7 +800,7 @@ impl<'a> Tracer<'a> {
         // tracker accepts.
         let joined = crate::emit::address_phi()
             && self.phis[lo.0 as usize].is_some()
-            && self.joined_in_registers(lo, 0);
+            && self.joined_in_registers(lo, &mut Vec::new());
         if joined {
             let (hi, high) = match hi {
                 Term::Value(h) => (Some(h), 0),
@@ -842,14 +842,18 @@ impl<'a> Tracer<'a> {
     /// register. An edge that is a root parameter, the program counter or a
     /// scalar load names a different place on each edge, so the join stays
     /// refused with its own reason.
-    fn joined_in_registers(&self, v: Value, depth: usize) -> bool {
+    fn joined_in_registers(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+        if seen.contains(&v) {
+            return true;
+        }
         let Some((block, index)) = self.phis[v.0 as usize] else {
             return false;
         };
-        if depth >= MAX_JOINS {
+        if seen.len() >= MAX_JOINS * 2 {
             return false;
         }
-        self.p.blocks[block].phis[index]
+        seen.push(v);
+        let ok = self.p.blocks[block].phis[index]
             .args
             .iter()
             .all(|arg| match self.origin(*arg) {
@@ -857,7 +861,7 @@ impl<'a> Tracer<'a> {
                 Term::Const(_) => true,
                 // Another join: the same question one level down.
                 Term::Value(x) if self.phis[x.0 as usize].is_some() => {
-                    self.joined_in_registers(x, depth + 1)
+                    self.joined_in_registers(x, seen)
                 }
                 // A place of its own: a dword the edge computed in a
                 // register, through any `v_mov_b32` copies of it. An edge that
@@ -872,7 +876,9 @@ impl<'a> Tracer<'a> {
                             && self.why_no_base(Some(u)) == "an address not from a root parameter"
                     }
                 },
-            })
+            });
+        seen.pop();
+        ok
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -945,9 +951,60 @@ impl<'a> Tracer<'a> {
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
+    /// Falls back to a runtime register-held 64-bit descriptor address when
+    /// `VICTORY_REGISTER_ADDRESS` is enabled and static provenance fails.
+    fn register_descriptor(words: &[Term]) -> Option<Source> {
+        if !crate::emit::register_address() || words.len() < 4 {
+            return None;
+        }
+        let Term::Value(lo) = words[0] else {
+            return None;
+        };
+        let (hi, high) = match words[1] {
+            Term::Value(h) => (Some(h), 0),
+            Term::Const(c) => (None, c),
+        };
+        let w2 = match words[2] {
+            Term::Const(c) => c,
+            _ => 0,
+        };
+        let w3 = match words[3] {
+            Term::Const(c) => c,
+            _ => 0,
+        };
+        Some(Source::Built {
+            address: Address {
+                param: REGISTER,
+                offset: 0,
+                dynamic: None,
+                register: Some(Register { lo, hi, high }),
+            },
+            bits: 0,
+            words: [w2, w3],
+        })
+    }
+
     /// The source of a descriptor's words; `joins` are the phi blocks
     /// being resolved, `known` holds in every lane that reads them.
     fn classify(
+        &self,
+        words: &[Term],
+        joins: &mut Vec<usize>,
+        known: &mut Known,
+    ) -> Result<Source, &'static str> {
+        let res = self.classify_inner(words, joins, known);
+        match res {
+            Ok(s) => Ok(s),
+            Err(
+                "a descriptor read from the first lane of computed VGPRs"
+                | "a descriptor partly joined by control flow"
+                | "a descriptor neither loaded nor built",
+            ) => Self::register_descriptor(words).ok_or_else(|| res.unwrap_err()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn classify_inner(
         &self,
         words: &[Term],
         joins: &mut Vec<usize>,

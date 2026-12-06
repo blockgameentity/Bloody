@@ -27,7 +27,7 @@ const IMPORT_SPAN: u64 = 64 << 20;
 
 /// The console's LDS, in dwords: 64 KiB of scratch per workgroup. A fixed
 /// length because Vulkan does not allow a variable of a runtime array.
-const LDS_DWORDS: u32 = 16_384;
+pub(crate) const LDS_DWORDS: u32 = 16_384;
 
 /// Dwords a push constant block may hold: Vulkan's guaranteed 128 bytes.
 pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;

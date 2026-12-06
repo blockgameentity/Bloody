@@ -91,10 +91,10 @@ impl<'a> Emitter<'a> {
         // task) stages: a vertex-stage program (a merged NGG stage) that
         // shares data between its lanes through LDS has no form here, and a
         // private copy per lane would be the wrong answer.
-        if self.stage() != super::Stage::Compute {
+        if !matches!(self.stage(), super::Stage::Compute | super::Stage::Mesh) {
             return Err(Error::Unsupported {
                 offset: inst.machine.offset,
-                what: "LDS in a stage that is not compute",
+                what: "LDS in a stage that is not compute or mesh",
             });
         }
         let name = inst.name();

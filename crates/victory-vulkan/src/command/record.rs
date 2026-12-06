@@ -224,6 +224,7 @@ impl<'a> Pool<'a> {
                 recording: false,
                 pass_open: std::cell::Cell::new(false),
                 graphics_pipeline: std::cell::Cell::new(false),
+                mesh_pipeline: std::cell::Cell::new(false),
                 compute_pipeline: std::cell::Cell::new(false),
                 index_buffer: std::cell::Cell::new(false),
             })
@@ -262,6 +263,8 @@ pub struct CommandBuffer<'a> {
     /// missing pipeline costs; recording it is what loses the device.
     pub(crate) pass_open: std::cell::Cell<bool>,
     pub(crate) graphics_pipeline: std::cell::Cell<bool>,
+    /// Whether the bound graphics pipeline uses `VK_EXT_mesh_shader`.
+    pub(crate) mesh_pipeline: std::cell::Cell<bool>,
     /// Whether a compute pipeline is bound: what a dispatch needs.
     pub(crate) compute_pipeline: std::cell::Cell<bool>,
     /// Whether an index buffer has been bound in this recording.
@@ -279,6 +282,7 @@ impl<'a> CommandBuffer<'a> {
             recording: false,
             pass_open: std::cell::Cell::new(false),
             graphics_pipeline: std::cell::Cell::new(false),
+            mesh_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
             index_buffer: std::cell::Cell::new(false),
         }
@@ -415,6 +419,7 @@ impl CommandBuffer<'_> {
             );
             if bind_point == vk::PipelineBindPoint::GRAPHICS {
                 self.bind_graphics(false);
+                self.mesh_pipeline.set(false);
             } else {
                 self.compute_pipeline.set(false);
             }
@@ -425,7 +430,10 @@ impl CommandBuffer<'_> {
             // driver drops it, and setting the flag anyway made every draw in
             // the pass that followed read `pipeline_bound=false` while the
             // frame line counted the bind (`vkCmdDraw-None-08600`).
-            self.bind_graphics(self.pass_is_open());
+            let open = self.pass_is_open();
+            self.bind_graphics(open);
+            self.mesh_pipeline
+                .set(open && crate::pipeline::is_mesh_pipeline(pipeline));
         } else {
             self.compute_pipeline.set(true);
         }

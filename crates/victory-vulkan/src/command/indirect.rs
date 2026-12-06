@@ -153,6 +153,11 @@ impl CommandBuffer<'_> {
 
     /// Draws indexed geometry whose arguments are read from `buffer`.
     pub fn draw_indexed_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize, count: u32) {
+        let ok = self.can_draw() && count > 0 && self.ensure_index_buffer();
+        crate::command::issued::note(ok, false);
+        if !ok {
+            return;
+        }
         // SAFETY: recording is open; `buffer` holds `count` valid
         // `VkDrawIndexedIndirectCommand` at `offset`, and the stride is the
         // command's own size.
@@ -182,7 +187,9 @@ impl CommandBuffer<'_> {
         count_offset: vk::DeviceSize,
         max_count: u32,
     ) {
-        if !self.can_draw() || max_count == 0 {
+        let ok = self.can_draw() && max_count > 0;
+        crate::command::issued::note(ok, false);
+        if !ok {
             return;
         }
         // SAFETY: recording is open; both buffers hold what their names say
@@ -207,10 +214,10 @@ impl CommandBuffer<'_> {
         offset: vk::DeviceSize,
         count: u32,
     ) {
-        if !self.can_draw() || count == 0 {
-            return;
-        }
-        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+        let ext = self.backend_device().mesh_shader_ext();
+        let ok = self.can_draw_mesh() && count > 0 && ext.is_some();
+        crate::command::issued::note(ok, false);
+        let (true, Some(ext)) = (ok, ext) else {
             return;
         };
         // SAFETY: recording is open, `buffer` holds `count` valid
@@ -235,10 +242,10 @@ impl CommandBuffer<'_> {
         count_offset: vk::DeviceSize,
         max_count: u32,
     ) {
-        if !self.can_draw() || max_count == 0 {
-            return;
-        }
-        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+        let ext = self.backend_device().mesh_shader_ext();
+        let ok = self.can_draw_mesh() && max_count > 0 && ext.is_some();
+        crate::command::issued::note(ok, false);
+        let (true, Some(ext)) = (ok, ext) else {
             return;
         };
         // SAFETY: recording is open; both buffers hold valid indirect structures.
@@ -264,7 +271,9 @@ impl CommandBuffer<'_> {
         count_offset: vk::DeviceSize,
         max_count: u32,
     ) {
-        if !self.can_draw() || max_count == 0 {
+        let ok = self.can_draw() && max_count > 0 && self.ensure_index_buffer();
+        crate::command::issued::note(ok, false);
+        if !ok {
             return;
         }
         // SAFETY: as `draw_indirect_count`, for the indexed command.
@@ -286,6 +295,11 @@ impl CommandBuffer<'_> {
     /// A zero workgroup count in the arguments is legal and runs nothing, so
     /// there is nothing to clamp here.
     pub fn dispatch_indirect(&self, buffer: vk::Buffer, offset: vk::DeviceSize) {
+        let ok = self.compute_pipeline.get();
+        crate::command::issued::note(ok, true);
+        if !ok {
+            return;
+        }
         // SAFETY: recording is open with a compute pipeline bound and
         // `buffer` holds one `VkDispatchIndirectCommand` at `offset`.
         unsafe {

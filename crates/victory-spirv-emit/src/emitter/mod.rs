@@ -222,6 +222,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) helpers: memory_guard::HelperFns,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
     pub(crate) mesh_limits: (u32, u32),
+    /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
+    pub(crate) mesh_sync: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -313,6 +315,7 @@ impl<'a> Emitter<'a> {
             ptr_check: None,
             helpers: memory_guard::HelperFns::default(),
             mesh_limits: (256, 256),
+            mesh_sync: None,
         }
     }
 
@@ -423,6 +426,20 @@ impl<'a> Emitter<'a> {
         }
         self.glsl_set = module.glsl();
         self.mesh_limits = module.mesh_limits();
+        if self.stage() == Stage::Mesh {
+            let u32_ty = module.u32_ty;
+            let arr = module.builder().array(u32_ty, 5);
+            self.mesh_sync = Some(module.global(arr, StorageClass::Workgroup).id);
+            let uses_lds = self.ir.blocks.iter().any(|blk| {
+                blk.insts
+                    .iter()
+                    .any(|i| matches!(i.fields, victory_shader::gfx10::Fields::Ds { .. }))
+            });
+            if uses_lds {
+                let lds_arr = module.builder().array(u32_ty, memory::LDS_DWORDS);
+                self.shared = Some(module.global(lds_arr, StorageClass::Workgroup).id);
+            }
+        }
         self.declare_ptr_check(module);
     }
 
@@ -635,6 +652,13 @@ impl<'a> Emitter<'a> {
             let bits = b.bitcast(self.types.i32_, wg_x);
             self.store_i32(b, Reg::V(5), bits);
         }
+        // Seed `s3` (`MergedWaveInfo`) with the mesh workgroup thread count.
+        let threads = match &self.program.io {
+            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 255),
+            _ => 64,
+        };
+        let info = b.constant_i32(threads as i32);
+        self.store_i32(b, Reg::S(3), info);
     }
 
     /// A function variable per register dword, made once.
