@@ -99,6 +99,13 @@ pub(crate) fn submit_front(job: Job) {
     pool.ready.notify_one();
 }
 
+/// Current queued job count for `lane` (excluding jobs currently running on workers).
+pub(crate) fn pending(lane: Lane) -> u64 {
+    POOLS[lane.index()]
+        .get()
+        .map_or(0, |pool| pool.queue.lock().len() as u64)
+}
+
 /// Runs `job` on a worker of `lane`, in the order that lane's jobs arrive.
 pub(crate) fn submit_to(lane: Lane, job: Job) {
     let pool = POOLS[lane.index()].get_or_init(|| start(lane));

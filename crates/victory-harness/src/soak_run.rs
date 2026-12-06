@@ -296,6 +296,7 @@ pub fn soak_with_env(
     let mut passed_early = false;
     let mut empty_since: Option<Instant> = None;
 
+    let mut stop_matched_at: Option<Instant> = None;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             // The child ended on its own: with no reason recorded, one run's
@@ -312,14 +313,17 @@ pub fn soak_with_env(
             break Some(status);
         }
         if stop_matched.load(Ordering::Acquire) {
-            passed_early = true;
-            stopped = Some(if until_frame.is_some() {
-                "reached --until-frame"
-            } else {
-                "reached --stop-on"
-            });
-            end(&mut child);
-            break crate::run::reap(&mut child);
+            let matched_at = *stop_matched_at.get_or_insert_with(Instant::now);
+            if matched_at.elapsed() >= options.stop_after {
+                passed_early = true;
+                stopped = Some(if until_frame.is_some() {
+                    "reached --until-frame"
+                } else {
+                    "reached --stop-on"
+                });
+                end(&mut child);
+                break crate::run::reap(&mut child);
+            }
         }
         if cost_sampled.elapsed() >= SAMPLE_CLOCK {
             if let Some(now) = sample::Sample::take(child.id()) {

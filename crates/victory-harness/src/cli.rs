@@ -77,6 +77,9 @@ pub struct Options {
     pub period_set: bool,
     pub watches: Vec<WatchSpec>,
     pub stop_on: Option<String>,
+    /// `--stop-after <secs>`: grace period after `--stop-on` matches before
+    /// ending the run (lets pipeline caches flush and a final screenshot land).
+    pub stop_after: Duration,
     pub fail_fast: bool,
     pub repeat: Option<u64>,
     pub baseline: Option<PathBuf>,
@@ -212,6 +215,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         period_set: false,
         watches: Vec::new(),
         stop_on: None,
+        stop_after: Duration::ZERO,
         fail_fast: false,
         repeat: None,
         parallel: 1,
@@ -286,6 +290,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--repeat" => options.repeat = Some(value("--repeat")?.parse()?),
             "--parallel" => options.parallel = value("--parallel")?.parse::<u64>()?.max(1),
             "--stop-on" => options.stop_on = Some(value("--stop-on")?),
+            "--stop-after" => {
+                options.stop_after = Duration::from_secs_f64(value("--stop-after")?.parse::<f64>()?.max(0.0));
+            }
             "--fail-fast" => options.fail_fast = true,
             "--baseline" => options.baseline = Some(PathBuf::from(value("--baseline")?)),
             "--scenario" => options.scenario = Some(PathBuf::from(value("--scenario")?)),

@@ -23,11 +23,47 @@ pub(super) struct Backing {
     pub(super) fd: i32,
     /// The file's length in bytes (it never changes after creation).
     pub(super) size: usize,
+    /// Lazy persistent `MAP_SHARED` mapping of this memfd so `dstorage`
+    /// workers copy directly without contending on the kernel `tmpfs` inode
+    /// `i_rwsem` lock in `pwrite` (which cost 74.8 s of `write_ms`).
+    mapped: OnceLock<Option<usize>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Backing {
+    fn mapped_base(&self) -> Option<*mut u8> {
+        let ptr = *self.mapped.get_or_init(|| {
+            if self.fd < 0 || self.size == 0 {
+                return None;
+            }
+            // SAFETY: `self.fd` is a valid memfd of length `self.size`.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    self.size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    self.fd,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                None
+            } else {
+                Some(p as usize)
+            }
+        });
+        ptr.map(|a| a as *mut u8)
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for Backing {
     fn drop(&mut self) {
+        if let Some(Some(base)) = self.mapped.get() {
+            // SAFETY: mapped by `mapped_base` with length `self.size`.
+            unsafe { libc::munmap(*base as *mut c_void, self.size) };
+        }
         if self.fd >= 0 {
             // SAFETY: owned memfd descriptor.
             unsafe { libc::close(self.fd) };
@@ -94,7 +130,11 @@ fn create_backing(size: usize) -> Option<Arc<Backing>> {
         unsafe { libc::close(fd) };
         return None;
     }
-    Some(Arc::new(Backing { fd, size }))
+    Some(Arc::new(Backing {
+        fd,
+        size,
+        mapped: OnceLock::new(),
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -605,9 +645,21 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 
 #[cfg(target_os = "linux")]
 fn write_page(slice: &PageSlice, within: usize, bytes: &[u8]) -> bool {
+    let start = slice.index * PAGE + within;
+    if let Some(end) = start.checked_add(bytes.len())
+        && end <= slice.backing.size
+        && let Some(base) = slice.backing.mapped_base()
+    {
+        // SAFETY: `start..end` lies inside the persistent `MAP_SHARED` mapping
+        // of `slice.backing` (which is pinned by the `Arc<Backing>` in `slice`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(start), bytes.len());
+        }
+        return true;
+    }
     let mut at = 0usize;
     while at < bytes.len() {
-        let position = (slice.index * PAGE + within + at) as libc::off_t;
+        let position = (start + at) as libc::off_t;
         // SAFETY: an owned memfd, and a buffer that lives across the call.
         let n = unsafe {
             libc::pwrite(
