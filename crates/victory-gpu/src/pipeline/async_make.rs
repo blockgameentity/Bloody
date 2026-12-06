@@ -34,8 +34,11 @@ struct Pool {
 pub(crate) enum Lane {
     /// A graphics pipeline a bind is waiting for.
     Graphics,
-    /// A compute pipeline a bind is waiting for: the slow compiles.
+    /// A normal compute pipeline a bind is waiting for (10–50 ms compiles).
     Compute,
+    /// Giant compute pipelines (> 8 KiB console code, 10–40 s compiles):
+    /// isolated on 1 worker so they never starve normal compute or multiply RAM.
+    BigCompute,
     /// Work no bind waits for (an optimised relink of a pipeline that exists).
     Background,
 }
@@ -49,25 +52,31 @@ impl Lane {
         match self {
             Lane::Graphics => "pipeline",
             Lane::Compute => "pipeline-cs",
+            Lane::BigCompute => "pipeline-cs-big",
             Lane::Background => "pipeline-bg",
         }
     }
 
-    /// Workers: a quarter of the machine each for the two lanes binds wait
-    /// on (at most 6), two for the background.
+    /// Workers per lane.
     fn workers(self) -> usize {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         match self {
             // Cap concurrent pipeline compilers so `libnvidia-glcore` does not
             // multiply transient compiler IR RAM across many simultaneous threads.
             Lane::Graphics => (cores / 6).clamp(2, 4),
-            Lane::Compute => (cores / 8).clamp(1, 2),
+            Lane::Compute => (cores / 8).clamp(2, 3),
+            Lane::BigCompute => 1,
             Lane::Background => 1,
         }
     }
 }
 
-static POOLS: [OnceLock<&'static Pool>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static POOLS: [OnceLock<&'static Pool>; 4] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
 /// makes the binding thread wait for the compiler, the old way.

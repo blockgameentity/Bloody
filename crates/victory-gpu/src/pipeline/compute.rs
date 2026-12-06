@@ -65,7 +65,12 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         if slot.cell.get().is_none() {
             if !slot.started.swap(true, Ordering::AcqRel) {
                 let shaders = shaders.to_vec();
-                super::async_make::submit_to(super::async_make::Lane::Compute, Box::new(move || {
+                let lane = if shader.container().len() > 8192 {
+                    super::async_make::Lane::BigCompute
+                } else {
+                    super::async_make::Lane::Compute
+                };
+                super::async_make::submit_to(lane, Box::new(move || {
                     if let Some(shader) = shaders.iter().find(|s| s.stage == "compute") {
                         let _ = slot.cell.set(make(&shaders, shader));
                     }
@@ -121,7 +126,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     // never holds multiple multi-gigabyte compiler IR graphs in RAM at once.
     static BIG_COMPILE: Mutex<()> = Mutex::new(());
     let _big_guard = (spirv_bytes > 128 * 1024).then(|| BIG_COMPILE.lock());
-    let cache = super::vk_cache::cache(device).map_or(Default::default(), |c| c.handle());
+    let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);
     if spirv_bytes > 64 * 1024 {
@@ -129,7 +134,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     }
     match result {
         Ok(pipeline) => {
-            super::vk_cache::save_soon();
+            super::vk_cache::save_compute_soon();
             crate::frame_dump::label_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 format!("compute:{hash}"),

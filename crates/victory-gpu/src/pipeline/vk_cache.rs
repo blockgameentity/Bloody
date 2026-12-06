@@ -21,8 +21,13 @@ use parking_lot::Mutex;
 use victory_vulkan::cache::Cache;
 use victory_vulkan::device::Device;
 
-/// The cache, opened on first use against the device that makes pipelines.
+/// The graphics pipeline cache, opened on first use against the device.
 static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
+
+/// Separate `VkPipelineCache` for compute pipelines so a multi-second giant
+/// compute compile (`e72257eabafce4b8`) never locks the graphics cache mutex
+/// inside `libnvidia-glcore` and starves 400+ world graphics pipelines.
+static COMPUTE_CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 
 /// When it was last written, and how many times.
 /// (Started, and how long that write took.)
@@ -115,6 +120,57 @@ pub(crate) fn save_soon() {
         Ok(false) => {}
         Err(e) => tracing::warn!(%e, "the pipeline cache was not written"),
     }
+}
+
+/// Separate `VkPipelineCache` for compute pipelines (stored under
+/// `vulkan-pipelines-compute/` so it never contends with graphics compiles).
+pub fn compute_cache(device: &Device) -> Option<&'static Cache> {
+    COMPUTE_CACHE
+        .get_or_init(|| {
+            if !wanted() {
+                return None;
+            }
+            let dir = directory().map(|d| d.join("compute"));
+            let opened = match dir {
+                Some(directory) => Cache::open(device, &directory),
+                None => Cache::none(device),
+            };
+            match opened {
+                Ok(cache) => {
+                    tracing::info!(
+                        from_disk = cache.from_disk(),
+                        bytes = cache.loaded(),
+                        path = ?cache.path(),
+                        "the compute pipeline cache"
+                    );
+                    Some(cache)
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "no compute pipeline cache");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Saves the compute pipeline cache on a detached background thread so a
+/// worker never blocks on `vkGetPipelineCacheData`.
+pub(crate) fn save_compute_soon() {
+    static COMPUTE_SAVING: AtomicBool = AtomicBool::new(false);
+    let Some(Some(cache)) = COMPUTE_CACHE.get() else {
+        return;
+    };
+    if COMPUTE_SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("compute-cache-save".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = cache.save();
+            COMPUTE_SAVING.store(false, Ordering::Release);
+        });
 }
 
 /// How many times the file has been written.
