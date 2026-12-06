@@ -115,9 +115,21 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     let began = std::time::Instant::now();
     // A compile that never logs its end below is one the driver is still in
     // (or hung in): this line names it.
-    tracing::info!(hash = %hash, spirv_bytes = translation.spirv.len(), "a title compute pipeline is being compiled");
-    match Pipeline::compute(device, layout, &module, Default::default()) {
+    let spirv_bytes = translation.spirv.len();
+    tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
+    // Serialize giant compute compiles (>128 KiB SPIR-V) so `libnvidia-glcore`
+    // never holds multiple multi-gigabyte compiler IR graphs in RAM at once.
+    static BIG_COMPILE: Mutex<()> = Mutex::new(());
+    let _big_guard = (spirv_bytes > 128 * 1024).then(|| BIG_COMPILE.lock());
+    let cache = super::vk_cache::cache(device).map_or(Default::default(), |c| c.handle());
+    let result = Pipeline::compute(device, layout, &module, cache);
+    drop(_big_guard);
+    if spirv_bytes > 64 * 1024 {
+        victory_core::arena::trim();
+    }
+    match result {
         Ok(pipeline) => {
+            super::vk_cache::save_soon();
             crate::frame_dump::label_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 format!("compute:{hash}"),

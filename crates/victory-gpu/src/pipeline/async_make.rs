@@ -58,12 +58,11 @@ impl Lane {
     fn workers(self) -> usize {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         match self {
-            // Cap concurrent graphics pipeline compilers to 6 so
-            // `libnvidia-glcore` does not multiply transient compiler IR RAM
-            // across 12 simultaneous threads.
-            Lane::Graphics => (cores / 4).clamp(2, 6),
-            Lane::Compute => (cores / 4).clamp(1, 6),
-            Lane::Background => 2,
+            // Cap concurrent pipeline compilers so `libnvidia-glcore` does not
+            // multiply transient compiler IR RAM across many simultaneous threads.
+            Lane::Graphics => (cores / 6).clamp(2, 4),
+            Lane::Compute => (cores / 8).clamp(1, 2),
+            Lane::Background => 1,
         }
     }
 }

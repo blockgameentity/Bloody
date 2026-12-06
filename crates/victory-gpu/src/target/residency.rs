@@ -18,7 +18,7 @@ use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 pub const BITMAP_WORDS: usize = 19_456;
 pub const MAX_SLOTS: u32 = (BITMAP_WORDS * 64) as u32;
 
-const EVICT_WATERMARK_PCT: u64 = 80;
+const EVICT_WATERMARK_PCT: u64 = 55;
 const EVICT_HEADROOM_BYTES: u64 = 128 << 20;
 const EVICT_MIN_AGE_FRAMES: u64 = 16;
 

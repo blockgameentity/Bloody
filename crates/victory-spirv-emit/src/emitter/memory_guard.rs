@@ -45,6 +45,8 @@ pub(crate) struct HelperFns {
     pub admits: Option<Id>,
     pub refused: Option<Id>,
     pub resolve_table: Option<Id>,
+    pub guarded_load: [Option<Id>; 4],
+    pub guarded_store: [Option<Id>; 4],
 }
 
 impl<'a> Emitter<'a> {
@@ -258,6 +260,20 @@ impl<'a> Emitter<'a> {
 
     /// Emits whichever helper functions `main` called, after `main` ends.
     pub(crate) fn emit_helper_functions(&mut self, b: &mut Builder) {
+        // Emit guarded_load / guarded_store first because their bodies may
+        // lazily request `admits` and `refused` helpers.
+        let loads = self.helpers.guarded_load;
+        for (idx, maybe_id) in loads.into_iter().enumerate() {
+            if let Some(id) = maybe_id {
+                self.emit_guarded_load_fn(b, id, (idx + 1) as u8);
+            }
+        }
+        let stores = self.helpers.guarded_store;
+        for (idx, maybe_id) in stores.into_iter().enumerate() {
+            if let Some(id) = maybe_id {
+                self.emit_guarded_store_fn(b, id, (idx + 1) as u8);
+            }
+        }
         let helpers = self.helpers;
         if let Some(id) = helpers.admits {
             self.emit_ptr_check_admits_fn(b, id);
@@ -272,7 +288,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Reads `n` dwords from `base_u64 + offset` into `dst(0..n)`, storing
-    /// zero when `base_u64` is null.
+    /// zero when `base_u64` is null or refused by `VICTORY_PTR_CHECK`.
     pub(crate) fn guarded_load_u64(
         &mut self,
         b: &mut Builder,
@@ -281,59 +297,29 @@ impl<'a> Emitter<'a> {
         n: u8,
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
-        // `VICTORY_PTR_CHECK`: the address must also lie inside one of the
-        // host's imported ranges ([`super::ptr_check`]). Vulkan does not bound
-        // a `PhysicalStorageBuffer` access by a buffer -- `robustBufferAccess2`
-        // bounds it by the device's address space -- so with the switch unset
-        // the null test is all there is and the module is the words it has
-        // always been.
-        let ok = match self.ptr_check {
-            None => live,
-            Some(check) => {
-                let span = u64::from(n) * u64::from(DWORD);
-                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
-                b.logical_and(self.types.bool_, live, inside)
+        let mut chunk = 0u8;
+        while chunk < n {
+            let take = (n - chunk).min(4);
+            let chunk_off = if chunk == 0 {
+                offset
+            } else {
+                let delta = b.constant_u32(u32::from(chunk) * DWORD);
+                b.iadd(self.types.u32_, offset, delta)
+            };
+            let ret_ty = self.guarded_load_ret_ty(b, take);
+            let fn_id = *self.helpers.guarded_load[usize::from(take - 1)]
+                .get_or_insert_with(|| b.id());
+            let result = b.call(ret_ty, fn_id, &[base_u64, chunk_off]);
+            if take == 1 {
+                self.store_i32(b, dst(chunk), result);
+            } else {
+                for k in 0..take {
+                    let elem = b.composite_extract(self.types.i32_, result, u32::from(k));
+                    self.store_i32(b, dst(chunk + k), elem);
+                }
             }
-        };
-        let then_label = b.reserve_label().label;
-        let else_label = b.reserve_label().label;
-        let merge_label = b.reserve_label().label;
-        let then_block = b.at(then_label);
-        let else_block = b.at(else_label);
-        let merge_block = b.at(merge_label);
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(ok, then_block, else_block);
-
-        b.label(then_label);
-        self.block = then_label;
-        let array = self.physical_array(b);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
-        let base_idx = self.dword_index(b, offset);
-        for k in 0..n {
-            let ptr = self.dword_pointer_at(b, base, base_idx, k);
-            let value = b.load_aligned(self.types.u32_, ptr, DWORD);
-            let bits = b.bitcast(self.types.i32_, value);
-            self.store_i32(b, dst(k), bits);
+            chunk += take;
         }
-        b.branch(merge_block);
-
-        b.label(else_label);
-        self.block = else_label;
-        let zero = b.constant_i32(0);
-        for k in 0..n {
-            self.store_i32(b, dst(k), zero);
-        }
-        // The miss is the one the host has to be able to see.
-        if let Some(check) = self.ptr_check {
-            self.ptr_check_refused(b, check, live);
-        }
-        b.branch(merge_block);
-
-        b.label(merge_label);
-        self.block = merge_label;
         Ok(())
     }
 
@@ -352,7 +338,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Writes `values` (already bitcast to `u32`) to `base_u64 + offset`,
-    /// skipping the store when `base_u64` is null.
+    /// skipping the store when `base_u64` is null or refused by `VICTORY_PTR_CHECK`.
     pub(crate) fn guarded_store_u64(
         &mut self,
         b: &mut Builder,
@@ -360,43 +346,26 @@ impl<'a> Emitter<'a> {
         offset: Id,
         values: &[Id],
     ) -> Result<(), Error> {
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
-        // `VICTORY_PTR_CHECK`: a store outside every imported range is dropped,
-        // the console's rule for a write past a bound. The *value* needs no
-        // selection because a refused store writes nothing at all: the branch
-        // is what makes it conditional, so this is the one site where the
-        // guard costs no `OpSelect` per word (which is why it, and not the
-        // atomic or the half-width load, was the second one wired).
-        let ok = match self.ptr_check {
-            None => live,
-            Some(check) => {
-                let span = values.len() as u64 * u64::from(DWORD);
-                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
-                b.logical_and(self.types.bool_, live, inside)
+        let mut chunk = 0usize;
+        while chunk < values.len() {
+            let take = (values.len() - chunk).min(4);
+            let chunk_off = if chunk == 0 {
+                offset
+            } else {
+                let delta = b.constant_u32((chunk as u32) * DWORD);
+                b.iadd(self.types.u32_, offset, delta)
+            };
+            let fn_id = *self.helpers.guarded_store[take - 1].get_or_insert_with(|| b.id());
+            let mut args = [base_u64; 6];
+            args[0] = base_u64;
+            args[1] = chunk_off;
+            for (k, &v) in values[chunk..chunk + take].iter().enumerate() {
+                args[2 + k] = v;
             }
-        };
-        let then_label = b.reserve_label().label;
-        let merge_label = b.reserve_label().label;
-        let then_block = b.at(then_label);
-        let merge_block = b.at(merge_label);
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(ok, then_block, merge_block);
-
-        b.label(then_label);
-        self.block = then_label;
-        let array = self.physical_array(b);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
-        let base_idx = self.dword_index(b, offset);
-        for (k, &bits) in values.iter().enumerate() {
-            let ptr = self.dword_pointer_at(b, base, base_idx, k as u8);
-            b.store_aligned(ptr, bits, DWORD);
+            let void = b.void();
+            let _ = b.call(void, fn_id, &args[..2 + take]);
+            chunk += take;
         }
-        b.branch(merge_block);
-
-        b.label(merge_label);
-        self.block = merge_label;
         Ok(())
     }
 

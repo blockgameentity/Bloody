@@ -50,6 +50,7 @@ mod machine;
 mod masks;
 mod memory;
 mod memory_guard;
+mod memory_guard_fns;
 mod names;
 mod operands;
 mod ptr_check;

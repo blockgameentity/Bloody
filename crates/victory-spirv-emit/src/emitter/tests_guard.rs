@@ -158,9 +158,11 @@ fn multiple_guarded_accesses_share_one_ptr_check_loop() {
             layout,
         )
     });
+    // Both `s_load_dwordx4` calls share one `guarded_load_4` helper, which
+    // itself calls `ptr_check_admits` and `ptr_check_refused` once each.
     assert_eq!(count(&on, Op::LoopMerge), 1);
     assert_eq!(count(&on, Op::AtomicIAdd), 1);
-    assert_eq!(refusal_calls(&on), 2);
+    assert_eq!(refusal_calls(&on), 1);
     assert!(count(&on, Op::FunctionCall) >= 4);
 }
 

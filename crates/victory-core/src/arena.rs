@@ -123,6 +123,20 @@ pub fn limit_arenas() -> Option<i32> {
     }
 }
 
+/// Returns free glibc heap pages to the OS (`malloc_trim(0)`).
+///
+/// Called after large shader compiles so temporary `libnvidia-glcore` compiler
+/// IR allocations do not stay resident in glibc arenas.
+pub fn trim() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
