@@ -122,10 +122,11 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     // (or hung in): this line names it.
     let spirv_bytes = translation.spirv.len();
     tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
-    // Serialize giant compute compiles (>128 KiB SPIR-V) so `libnvidia-glcore`
-    // never holds multiple multi-gigabyte compiler IR graphs in RAM at once.
+    // Serialize giant compute compiles (>400 KiB SPIR-V) so `libnvidia-glcore`
+    // never holds multiple multi-gigabyte compiler IR graphs in RAM at once,
+    // without stalling medium shaders on `Lane::Compute`.
     static BIG_COMPILE: Mutex<()> = Mutex::new(());
-    let _big_guard = (spirv_bytes > 128 * 1024).then(|| BIG_COMPILE.lock());
+    let _big_guard = (spirv_bytes > 400 * 1024).then(|| BIG_COMPILE.lock());
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);

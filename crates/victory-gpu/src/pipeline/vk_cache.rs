@@ -81,45 +81,37 @@ pub fn cache(device: &Device) -> Option<&'static Cache> {
 /// Whether a write is already scheduled for when the second is up.
 static SCHEDULED: AtomicBool = AtomicBool::new(false);
 
-/// Writes the cache if it has been a second since it last was, and otherwise
-/// once it has been: a pipeline made inside that second used to wait for the
-/// next one to be written, and a run killed before then lost it (measured: a
-/// second boot found 16 of the 17 parts the first made).
+/// Schedules a background write of the graphics pipeline cache so compiler
+/// workers never stall on `vkGetPipelineCacheData`.
 pub(crate) fn save_soon() {
     let Some(Some(cache)) = CACHE.get() else {
         return;
     };
-    {
-        let mut last = LAST_SAVE.lock();
-        // At least a second apart, and 20 times the last write's duration: the
-        // file is the whole cache (845 MB), so a write per second was 16 GB
-        // in 38 s; this keeps the writer under ~5% of the time.
-        let gap = |cost: Duration| Duration::from_secs(1).max(cost * 20);
-        if let Some(wait) = last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed())) {
-            if !SCHEDULED.swap(true, Ordering::AcqRel) {
-                let _ = std::thread::Builder::new().name("pipeline-cache-save".into()).spawn(move || {
-                    std::thread::sleep(wait);
-                    SCHEDULED.store(false, Ordering::Release);
-                    save_soon();
-                });
+    if SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let wait = {
+        let last = LAST_SAVE.lock();
+        let gap = |cost: Duration| Duration::from_secs(2).max(cost * 20);
+        last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed()))
+            .unwrap_or(Duration::from_secs(1))
+    };
+    let _ = std::thread::Builder::new()
+        .name("pipeline-cache-save".into())
+        .spawn(move || {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
             }
-            return;
-        }
-        *last = Some((Instant::now(), last.map_or(Duration::ZERO, |(_, cost)| cost)));
-    }
-    let began = Instant::now();
-    let result = cache.save();
-    if matches!(result, Ok(true)) {
-        let mut last = LAST_SAVE.lock();
-        *last = last.map(|(at, _)| (at, began.elapsed()));
-    }
-    match result {
-        Ok(true) => {
-            SAVES.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(false) => {}
-        Err(e) => tracing::warn!(%e, "the pipeline cache was not written"),
-    }
+            let began = Instant::now();
+            let result = cache.save();
+            if matches!(result, Ok(true)) {
+                *LAST_SAVE.lock() = Some((Instant::now(), began.elapsed()));
+                SAVES.fetch_add(1, Ordering::Relaxed);
+            } else if let Err(e) = result {
+                tracing::warn!(%e, "the pipeline cache was not written");
+            }
+            SCHEDULED.store(false, Ordering::Release);
+        });
 }
 
 /// Separate `VkPipelineCache` for compute pipelines (stored under

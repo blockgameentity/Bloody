@@ -35,8 +35,16 @@ fn write_addr(slot_addr: u64, dev_addr: u64) {
 }
 
 /// Writes the buffer address at `+16` and the texture slot at `+24` of the
-/// slot at `slot_addr`.
+/// slot at `slot_addr`. Refuses to overwrite `+24..+32` if the high 32 bits at
+/// `+28` are non-zero (which indicates the guest recycled the descriptor heap
+/// page for a 64-bit pointer such as the page allocator's cleanup node at
+/// `page_end - 0x48`, preventing `+0x4e9b4b2`).
 fn write_words(slot_addr: u64, dev_addr: u64, tex_slot: u32) {
+    // SAFETY: `slot_addr` is a verified 32-byte CBV/SRV/UAV descriptor slot.
+    let hi = unsafe { ((slot_addr + 28) as *const u32).read_unaligned() };
+    if hi != 0 {
+        return;
+    }
     write_addr(slot_addr, dev_addr);
     tex_lazy::store_slot(slot_addr, tex_slot);
 }
