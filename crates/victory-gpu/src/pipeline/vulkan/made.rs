@@ -46,10 +46,15 @@ impl Slot {
     /// submitting thread in this wait at both `--stacks-at 42,52`, `pipeline-0`
     /// inside `create_compute_pipelines`).
     pub(super) fn wait(&self) {
+        self.wait_for(wait_limit());
+    }
+
+    /// Waits for a started compile up to `limit`.
+    pub(super) fn wait_for(&self, limit: std::time::Duration) {
         if !self.started.load(Ordering::Acquire) || self.gave_up.load(Ordering::Acquire) {
             return;
         }
-        let deadline = std::time::Instant::now() + wait_limit();
+        let deadline = std::time::Instant::now() + limit;
         // Poison is recovered; a pipeline worker's panic must not strand
         // every later submission.
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -61,7 +66,7 @@ impl Slot {
                 if n <= 4 || n.is_power_of_two() {
                     tracing::info!(
                         gave_up = n,
-                        limit_ms = wait_limit().as_millis() as u64,
+                        limit_ms = limit.as_millis() as u64,
                         "a submission stopped waiting for a pipeline compile: its draws are dropped until it lands"
                     );
                 }

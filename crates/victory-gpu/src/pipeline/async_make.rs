@@ -32,7 +32,11 @@ struct Pool {
 /// Which workers a job runs on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Lane {
-    /// A graphics pipeline a bind is waiting for.
+    /// Dedicated fast lane for fullscreen post-process, tonemap, and swapchain
+    /// composite passes (`post_or_present`) so they never wait behind giant
+    /// world/mesh shader compiles.
+    FastGraphics,
+    /// World geometry / mesh graphics pipelines.
     Graphics,
     /// A normal compute pipeline a bind is waiting for (10–50 ms compiles).
     Compute,
@@ -50,6 +54,7 @@ impl Lane {
 
     fn name(self) -> &'static str {
         match self {
+            Lane::FastGraphics => "pipeline-fast",
             Lane::Graphics => "pipeline",
             Lane::Compute => "pipeline-cs",
             Lane::BigCompute => "pipeline-cs-big",
@@ -61,6 +66,8 @@ impl Lane {
     fn workers(self) -> usize {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         match self {
+            // 2 dedicated workers for fullscreen post/tonemap/present passes.
+            Lane::FastGraphics => 2,
             // Cap concurrent pipeline compilers so `libnvidia-glcore` does not
             // multiply transient compiler IR RAM across many simultaneous threads.
             Lane::Graphics => (cores / 6).clamp(2, 4),
@@ -71,7 +78,8 @@ impl Lane {
     }
 }
 
-static POOLS: [OnceLock<&'static Pool>; 4] = [
+static POOLS: [OnceLock<&'static Pool>; 5] = [
+    OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -90,11 +98,11 @@ pub(crate) fn submit(job: Job) {
     submit_to(Lane::Graphics, job);
 }
 
-/// Runs `job` at the front of the graphics worker queue so fullscreen
-/// post-process, tonemap, and present composite passes do not sit behind
-/// hundreds of world-geometry compiles.
+/// Runs `job` on the dedicated `FastGraphics` lane so fullscreen post-process,
+/// tonemap, and present composite passes never wait behind world-geometry or
+/// mesh shader compiles.
 pub(crate) fn submit_front(job: Job) {
-    let pool = POOLS[Lane::Graphics.index()].get_or_init(|| start(Lane::Graphics));
+    let pool = POOLS[Lane::FastGraphics.index()].get_or_init(|| start(Lane::FastGraphics));
     pool.queue.lock().push_front(job);
     pool.ready.notify_one();
 }

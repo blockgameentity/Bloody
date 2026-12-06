@@ -243,21 +243,36 @@ pub(crate) fn bind_for(
                 // The first bind starts the compile; every bind until it is
                 // done is a bind of no pipeline, and its draws wait a frame.
                 PENDING.fetch_add(1, Ordering::Relaxed);
+                let non_mesh = shaders
+                    .iter()
+                    .all(|s| s.stage != "mesh" && s.stage != "amplification");
+                let post_or_present = non_mesh && color.len() == 1 && depth.is_none();
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::counters::miss(draw, shaders, color, depth, topology);
-                    let post_or_present = color.len() == 1 && depth.is_none();
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
+                    let slot_job = slot.clone();
                     let job = Box::new(move || {
-                        let _complete = slot.completion();
-                        let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements));
-                        let _ = slot.cell.set(made);
+                        let _complete = slot_job.completion();
+                        let made = settle(&slot_job, topology, make(&shaders, &color, depth, topology, &elements));
+                        let _ = slot_job.cell.set(made);
                         super::counters::publish();
                     });
                     if post_or_present {
                         super::async_make::submit_front(job);
+                    } else if non_mesh {
+                        super::async_make::submit_to(super::async_make::Lane::FastGraphics, job);
                     } else {
                         super::async_make::submit(job);
                     }
+                }
+                if post_or_present {
+                    // Fullscreen post-process, tonemap, and present-composite passes
+                    // are small VS+PS compiles (~20-100 ms once) and are required to
+                    // turn the HDR 3D scene into a visible backbuffer image on the
+                    // very first 3D frame. Wait up to 500 ms on FastGraphics so the
+                    // presented frame is never dropped as pipe:0x0.
+                    slot.wait_for(std::time::Duration::from_millis(500));
+                    return slot.current().map(|pipeline| pipeline.bind_command());
                 }
                 None
             }
