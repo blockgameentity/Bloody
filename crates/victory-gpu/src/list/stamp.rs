@@ -13,6 +13,22 @@ use parking_lot::Mutex;
 
 use super::tex_lazy::{self, Want};
 
+/// Word `+28` of a CBV/SRV/UAV slot whose record we wrote (`descriptor::record`)
+/// and still own. The title reuses freed descriptor pages for its own data: its
+/// page allocator (`+0x4e9b480`) puts a 24-byte list node anywhere a reused
+/// page ends, over what was a slot. A stale record at `+0..+12` still looks
+/// like a view, and a NULL `next` at `+24` reads as "zero, ours": writing a
+/// texture slot there was the `+0x4e9b4b2` crash (`next = 4`, `0x1c8`). Every
+/// write of ours past `+12` needs this word: a node over `+16` or `+24` (its
+/// pointer's high half, `0` or `0xf3`) clears it, so the slot is the title's.
+pub(crate) const SLOT_MARK: u32 = u32::from_le_bytes(*b"vSTM");
+
+/// Whether `slot` still carries [`SLOT_MARK`].
+pub(crate) fn owned(slot: u64) -> bool {
+    // SAFETY: a 32-byte CBV/SRV/UAV descriptor slot in title memory.
+    unsafe { ((slot + 28) as *const u32).read_unaligned() == SLOT_MARK }
+}
+
 /// What [`stamp_slot`] left in a slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Stamp {
@@ -26,15 +42,13 @@ pub(crate) enum Stamp {
 }
 
 /// Writes the buffer byte size at `+12` and device address at `+16` of the slot
-/// at `slot_addr`. Refuses to touch the slot if `+28` is non-zero (indicating
-/// the guest recycled the descriptor-heap page for a 64-bit pointer).
+/// at `slot_addr`. Refuses to touch a slot that does not carry [`SLOT_MARK`].
 fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) -> bool {
     // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
     // (verified by `descriptor::view_of_record` and `slot_readable`): bytes
     // 12..16 hold the buffer byte length (0 for textures/unknown) and bytes
     // 16..24 hold the resolved buffer device address.
-    let hi = unsafe { ((slot_addr + 28) as *const u32).read_unaligned() };
-    if hi != 0 {
+    if !owned(slot_addr) {
         return false;
     }
     unsafe {
@@ -106,14 +120,6 @@ fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
-    // The title's descriptor-heap page allocator (`+0x4e9b480`) stores 24-byte
-    // cleanup linked-list nodes at the tail of each 64 KiB page (`page_end -
-    // 0x18`, `-0x30`, `-0x48`). Never stamp in-place into the last 256 bytes of
-    // a 64 KiB page so we cannot overwrite `node->next = NULL` with a texture
-    // slot index (fixes `+0x4e9b4b2` with `r15 = 0x1d5` / `0x23dcd`).
-    if (slot_addr & 0xffff) >= 0xff00 {
-        return Stamp::Nothing;
-    }
     crate::counters::stamp_called();
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
         // Empty or non-record slot: settled for its current words; `heap_roots`
@@ -261,28 +267,58 @@ fn note_stamped(slot_addr: u64, dev_addr: u64) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_stamp_writes_the_address_and_the_slot_and_nothing_else() {
-        let mut mem = [0xA5u8; 48];
+    /// A 32-byte slot in a 48-byte buffer, 8-aligned, holding a record we made
+    /// (`+28` carries `SLOT_MARK`) over `fill`.
+    fn owned_slot(mem: &mut [u8; 48], fill: u8) -> (u64, usize) {
+        mem.fill(fill);
         let base = (mem.as_mut_ptr() as u64 + 7) & !7;
         let at = (base - mem.as_ptr() as u64) as usize;
-        write_words(base, 0x0123_4567_89ab_cdef, 9);
+        mem[at + 28..at + 32].copy_from_slice(&SLOT_MARK.to_le_bytes());
+        (base, at)
+    }
+
+    #[test]
+    fn the_stamp_writes_the_size_address_and_slot_and_nothing_else() {
+        let mut mem = [0u8; 48];
+        let (base, at) = owned_slot(&mut mem, 0xA5);
+        write_words(base, 0x0123_4567_89ab_cdef, 0x40, 9);
         let slot = &mem[at..at + 32];
+        assert_eq!(&slot[12..16], &0x40u32.to_le_bytes());
         assert_eq!(&slot[16..24], &0x0123_4567_89ab_cdefu64.to_le_bytes());
         assert_eq!(&slot[24..28], &9u32.to_le_bytes());
-        assert!(slot[..16].iter().chain(&slot[28..]).all(|b| *b == 0xA5), "the record and the tail are the title's");
+        assert_eq!(&slot[28..32], &SLOT_MARK.to_le_bytes(), "the mark stays");
+        assert!(slot[..12].iter().all(|b| *b == 0xA5), "the record is the title's");
     }
 
     #[test]
     fn an_owed_slot_reads_the_stand_in_and_the_address_together() {
         // What `stamp_slot` leaves for an owed texture: address, then slot 0.
-        let mut mem = [0xFFu8; 48];
-        let base = (mem.as_mut_ptr() as u64 + 7) & !7;
-        let at = (base - mem.as_ptr() as u64) as usize;
-        write_words(base, 0x7000_0000_1000, 0);
+        let mut mem = [0u8; 48];
+        let (base, at) = owned_slot(&mut mem, 0xFF);
+        write_words(base, 0x7000_0000_1000, 0, 0);
         let slot = &mem[at..at + 32];
         assert_ne!(u64::from_le_bytes(slot[16..24].try_into().unwrap()), 0, "never published without an address");
         assert_eq!(u32::from_le_bytes(slot[24..28].try_into().unwrap()), 0, "the stand-in");
+    }
+
+    /// `+0x4e9b4b2`: the title reused a freed descriptor page and its
+    /// allocator's list node (`next = NULL`, then a pointer) now lies over
+    /// `+24..+40` of a slot whose stale record still reads as a view. No
+    /// stamp write may touch it: the texture slot used to land in `next`.
+    #[test]
+    fn a_slot_the_title_reused_for_a_list_node_is_left_alone() {
+        let mut mem = [0u8; 48];
+        let (base, at) = owned_slot(&mut mem, 0x5A);
+        mem[at + 24..at + 32].copy_from_slice(&0u64.to_le_bytes()); // node.next = NULL
+        let before = mem;
+        write_words(base, 0x7000_0000_1000, 0x40, 4);
+        tex_lazy::store_slot(base, 4);
+        assert_eq!(mem, before, "a NULL list pointer is not an owed stand-in");
+        mem[at + 16..at + 24].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes());
+        mem[at + 24..at + 32].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes()); // node over +16
+        let before = mem;
+        write_words(base, 0x7000_0000_1000, 0x40, 4);
+        assert_eq!(mem, before, "a pointer's high half is not the mark");
     }
 
     #[test]

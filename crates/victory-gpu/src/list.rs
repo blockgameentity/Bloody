@@ -21,6 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod heap_roots;
 pub(crate) mod roots;
 mod stamp;
+pub(crate) use stamp::SLOT_MARK;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 

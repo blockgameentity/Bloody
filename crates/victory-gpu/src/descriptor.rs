@@ -1829,9 +1829,16 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // A sampler slot is 16 bytes (`increment`): `+28` is the next sampler's.
+    let resource_slot = !matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    if resource_slot {
+        // SAFETY: a CBV/SRV/UAV slot is 32 bytes; the title just handed all of
+        // it to this view, so the stamp words past `+12` are ours to claim.
+        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::SLOT_MARK) };
+    }
     crate::list::heap_roots::wrote(handle, 1);
     #[cfg(windows)]
     mirror(handle);

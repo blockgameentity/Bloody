@@ -280,8 +280,12 @@ fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// Stores `value` at the texture-slot word of descriptor slot `slot` (`+24`).
-/// One aligned 32-bit store: the GPU reads the stand-in or the slot.
+/// One aligned 32-bit store: the GPU reads the stand-in or the slot. Not into
+/// a slot the title took back (no [`super::stamp::SLOT_MARK`]).
 pub(super) fn store_slot(slot: u64, value: u32) {
+    if !super::stamp::owned(slot) {
+        return;
+    }
     let at = slot + 24;
     // SAFETY: `slot` is a 32-byte descriptor slot in title memory (checked by
     // `descriptor::view` before anything is owed); `at` is inside it.
@@ -295,40 +299,45 @@ pub(super) fn store_slot(slot: u64, value: u32) {
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
 }
 
-/// Clears `+24..+32` to zero when queueing a deferred `View::Placed` slot so
-/// [`cas_slot_from_zero`] can detect if the guest reuses the page for a
-/// 64-bit pointer (e.g. the allocator's cleanup node at `page_end - 0x48`)
-/// without touching `+0..+12`.
+/// The `+24..+32` of an owed slot: the stand-in `0` and [`super::stamp::SLOT_MARK`].
+const OWED_QWORD: u64 = (super::stamp::SLOT_MARK as u64) << 32;
+
+/// Writes [`OWED_QWORD`] when queueing a deferred `View::Placed` slot we still
+/// own, so [`cas_slot_from_owed`] sees the title reusing the page: a list
+/// node's NULL `next` there is zero, which a plain zero could not tell apart.
 fn clear_slot_qword(slot: u64) {
+    if !super::stamp::owned(slot) {
+        return;
+    }
     let at = slot + 24;
     // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
     unsafe {
         if at.is_multiple_of(8) {
-            AtomicU64::from_ptr(at as *mut u64).store(0, Release);
+            AtomicU64::from_ptr(at as *mut u64).store(OWED_QWORD, Release);
         } else {
-            (at as *mut u64).write_unaligned(0);
+            (at as *mut u64).write_unaligned(OWED_QWORD);
         }
     }
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
 }
 
-/// Atomically stores `value` into `+24..+32` ONLY if all 8 bytes are still 0.
-/// Returns `false` if the guest overwrote `+24..+32` while the worker ran.
-fn cas_slot_from_zero(slot: u64, value: u32) -> bool {
+/// Atomically stores `value` at `+24` ONLY if `+24..+32` still holds
+/// [`OWED_QWORD`]. Returns `false` if the guest overwrote it while the worker ran.
+fn cas_slot_from_owed(slot: u64, value: u32) -> bool {
     let at = slot + 24;
     // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
     let ok = unsafe {
         if at.is_multiple_of(8) {
             AtomicU64::from_ptr(at as *mut u64)
                 .compare_exchange(
-                    0,
-                    u64::from(value),
+                    OWED_QWORD,
+                    OWED_QWORD | u64::from(value),
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                 )
                 .is_ok()
-        } else if (at as *const u64).read_unaligned() == 0 {
-            (at as *mut u64).write_unaligned(u64::from(value));
+        } else if (at as *const u64).read_unaligned() == OWED_QWORD {
+            (at as *mut u64).write_unaligned(OWED_QWORD | u64::from(value));
             true
         } else {
             false
@@ -395,9 +404,9 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
         let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
         let result = wants.owe(slot, want, Instant::now(), &mut dropped);
         // Under the lock, so a worker's store cannot land between the queue
-        // saying "owed" and the stand-in going in. Clear all 8 bytes at +24..+32
-        // so `cas_slot_from_zero` detects if the guest later writes a 64-bit
-        // pointer into this recycled page without touching +0..+12.
+        // saying "owed" and the stand-in going in. Mark +24..+32 owed so
+        // `cas_slot_from_owed` sees the title reusing the page (a list node
+        // over +24) even when it leaves +0..+12 alone.
         clear_slot_qword(slot);
         let queued = wants.queued() as u64;
         NOW.store(queued, Relaxed);
@@ -481,7 +490,7 @@ fn make(slot: u64, want: Want) {
                         "a texture's slot stored in a descriptor with no address"
                     );
                 }
-                if cas_slot_from_zero(slot, tex) {
+                if cas_slot_from_owed(slot, tex) {
                     Finish::Write
                 } else {
                     Finish::Superseded
@@ -625,13 +634,13 @@ mod tests {
         let mut slot = [0xAAu8; 40];
         let base = (slot.as_mut_ptr() as u64 + 7) & !7;
         let start = (base - slot.as_ptr() as u64) as usize;
+        let mark = super::super::stamp::SLOT_MARK.to_le_bytes();
+        slot[start + 28..start + 32].copy_from_slice(&mark);
         store_slot(base, 0x1234_5678);
         let words: &[u8] = &slot[start..start + 32];
         assert_eq!(&words[24..28], &0x1234_5678u32.to_le_bytes());
-        assert!(
-            words[..24].iter().chain(&words[28..]).all(|b| *b == 0xAA),
-            "no other byte changed"
-        );
+        assert_eq!(&words[28..32], &mark, "the mark stays");
+        assert!(words[..24].iter().all(|b| *b == 0xAA), "no other byte changed");
     }
 
     #[test]

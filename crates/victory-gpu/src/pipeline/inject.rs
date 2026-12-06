@@ -277,7 +277,7 @@ mod tests {
             bind: Some((stale, Arc::default())),
             ..State::default()
         };
-        let put = at_opening(&draw, &target(), false);
+        let put = at_opening(&draw, &target(), false, None);
         let Command::BindPipeline { pipeline, .. } = put[0] else {
             panic!("a pass starts with its pipeline bind");
         };
