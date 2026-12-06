@@ -39,6 +39,11 @@ const SLOT_BYTE_LEN_OFFSET: u32 = 12;
 /// the resolved 64-bit Vulkan device address of the view's underlying buffer.
 const SLOT_DEV_ADDR_OFFSET: u32 = 16;
 
+/// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
+/// the buffer's element stride (`StructureByteStride` / typed element width)
+/// for buffer views (`tex_slot == 0`), used by `idxen` MUBUF accesses.
+const SLOT_STRIDE_OFFSET: u32 = 24;
+
 /// Magic tag (`"vVIE"`, `0x4549_5676`) written at byte `+0` of every 32-byte
 /// descriptor slot. Checking this before reading `+16` prevents non-table root
 /// buffers from having their payload bytes dereferenced as 64-bit pointers.
@@ -50,6 +55,7 @@ pub(crate) struct HelperFns {
     pub admits: Option<Id>,
     pub refused: Option<Id>,
     pub resolve_table: Option<Id>,
+    pub resolve_stride: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_store: [Option<Id>; 4],
 }
@@ -215,6 +221,74 @@ impl<'a> Emitter<'a> {
         Ok(b.call(u64_, fn_id, &[table_u64, table_off, fallback, access_end]))
     }
 
+    /// Reads the stamped buffer element stride at `table_addr + 24`, returning
+    /// `default_stride` when the table is null, lacks the `"vVIE"` tag, or has
+    /// stride `0` (e.g. CBV/unknown).
+    pub(crate) fn resolve_table_stride(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        table_addr: Address,
+        default_stride: Id,
+    ) -> Result<Id, Error> {
+        let table_u64 = self.base_address(b, inst, table_addr)?;
+        let table_off = self.byte_offset(b, table_addr)?;
+        let fn_id = *self.helpers.resolve_stride.get_or_insert_with(|| b.id());
+        Ok(b.call(self.types.u32_, fn_id, &[table_u64, table_off, default_stride]))
+    }
+
+    /// Emits the body of the per-module `resolve_table_stride` helper `OpFunction`.
+    fn emit_resolve_stride_fn(&mut self, b: &mut Builder, fn_id: Id) {
+        let u64_ = b.int(64, false);
+        let (function, params) = b.function_with_params_at(
+            fn_id,
+            "resolve_table_stride",
+            self.types.u32_,
+            &[u64_, self.types.u32_, self.types.u32_],
+            victory_spirv::enums::function_control::DONT_INLINE,
+        );
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let [table_u64, table_off, default_stride] = [params[0], params[1], params[2]];
+        let zero64 = b.constant_u64(0);
+        let zero32 = b.constant_u32(0);
+        let out_var = self.new_variable(b, self.types.u32_);
+        b.store(out_var, default_stride);
+
+        let ok = b.inotequal(self.types.bool_, table_u64, zero64);
+        let then_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let then_block = b.at(then_label);
+        let merge_block = b.at(merge_label);
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(ok, then_block, merge_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let base = b.convert_u_to_ptr(ptr_ty, table_u64);
+        let tag_ptr = self.dword_pointer(b, base, table_off, 0);
+        let tag = b.load_aligned(self.types.u32_, tag_ptr, DWORD);
+        let want_tag = b.constant_u32(VIEW_TAG);
+        let is_view = b.iequal(self.types.bool_, tag, want_tag);
+        let off24 = b.constant_u32(SLOT_STRIDE_OFFSET);
+        let at24 = b.iadd(self.types.u32_, table_off, off24);
+        let stride_ptr = self.dword_pointer(b, base, at24, 0);
+        let stride = b.load_aligned(self.types.u32_, stride_ptr, DWORD);
+        let nonzero = b.inotequal(self.types.bool_, stride, zero32);
+        let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
+        let chosen = b.select(self.types.u32_, use_stamped, stride, default_stride);
+        b.store(out_var, chosen);
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        let result = b.load(self.types.u32_, out_var);
+        b.return_value(result);
+        b.end_function(function);
+    }
+
     /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
     fn emit_resolve_table_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let u64_ = b.int(64, false);
@@ -313,6 +387,9 @@ impl<'a> Emitter<'a> {
         }
         if let Some(id) = helpers.resolve_table {
             self.emit_resolve_table_fn(b, id);
+        }
+        if let Some(id) = helpers.resolve_stride {
+            self.emit_resolve_stride_fn(b, id);
         }
         self.decls_at = None;
     }

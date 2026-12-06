@@ -59,6 +59,49 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
     stamp_slot_with(slot_addr, None)
 }
 
+/// Computes `(first_byte_offset, view_byte_size, element_stride)` for a D3D12
+/// SRV (`unordered = false`) or UAV (`unordered = true`) buffer view descriptor.
+/// Returns `(0, total_size_u32, 0)` for non-buffer views or unknown formats.
+fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
+    if desc.len() < 9 || desc[1] != 1 {
+        return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
+    }
+    let (start, count, stride, flags) = if unordered {
+        (2usize, desc[4], desc[5], desc[8])
+    } else {
+        (4usize, desc[6], desc[7], desc[8])
+    };
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else if flags & 1 != 0 {
+        4
+    } else {
+        crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
+    };
+    if element == 0 {
+        return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
+    }
+    let first = u64::from(desc[start]) | (u64::from(desc[start + 1]) << 32);
+    let first_bytes = first.saturating_mul(element);
+    let offset = if total_size == 0 || first_bytes < total_size {
+        first_bytes
+    } else {
+        0
+    };
+    let rem = total_size.saturating_sub(offset);
+    let view_bytes = u64::from(count).saturating_mul(element);
+    let byte_size = if view_bytes > 0 && (total_size == 0 || view_bytes <= rem) {
+        view_bytes
+    } else {
+        rem
+    };
+    (
+        offset,
+        byte_size.min(u64::from(u32::MAX)) as u32,
+        element.min(u64::from(u32::MAX)) as u32,
+    )
+}
+
 /// Stamps one 32-byte descriptor slot if it still carries `expected` (when
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
@@ -83,20 +126,41 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     let Some(view) = crate::descriptor::view_of_record(words) else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
-    let (target_host, byte_size) = match view {
-        View::Constant(buf, size) => (Some(buf), size),
-        View::Placed(_, res_words, desc) => {
+    let (target_host, byte_size, buf_stride) = match view {
+        View::Constant(buf, size) => (Some(buf), size, 0),
+        View::Placed(unordered, res_words, desc) => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-            let sz = crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size();
-            ((buf != 0).then_some(buf), sz)
-        }
-        View::Shader(res, _) | View::Unordered(res, _, _) => {
-            match crate::resource::buffer_bytes(res as super::This) {
-                Some((ptr, sz)) => (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32),
-                None => (None, 0),
+            let total_sz = u64::from(crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size());
+            if buf != 0 && res_words[0] == 1 && desc[1] == 1 {
+                let (off, sz, stride) = buffer_view_window(unordered, &desc, total_sz);
+                (Some(buf.wrapping_add(off)), sz, stride)
+            } else {
+                ((buf != 0).then_some(buf), total_sz as u32, 0)
             }
         }
-        _ => (None, 0),
+        View::Shader(res, desc) => match crate::resource::buffer_bytes(res as super::This) {
+            Some((ptr, sz)) => {
+                if let Some(d) = desc {
+                    let (off, vsz, stride) = buffer_view_window(false, &d, sz);
+                    (Some((ptr as u64).wrapping_add(off)), vsz, stride)
+                } else {
+                    (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32, 0)
+                }
+            }
+            None => (None, 0, 0),
+        },
+        View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(res as super::This) {
+            Some((ptr, sz)) => {
+                if let Some(d) = desc {
+                    let (off, vsz, stride) = buffer_view_window(true, &d, sz);
+                    (Some((ptr as u64).wrapping_add(off)), vsz, stride)
+                } else {
+                    (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32, 0)
+                }
+            }
+            None => (None, 0, 0),
+        },
+        _ => (None, 0, 0),
     };
     // The address first and always: it is valid for the GPU whatever happens
     // to the texture (H1: a deferred descriptor with no address froze the GPU).
@@ -147,7 +211,8 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             tex_lazy::store_slot(slot_addr, 0);
         }
     } else {
-        write_words(slot_addr, dev_addr, byte_size, tex_slot);
+        let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
+        write_words(slot_addr, dev_addr, byte_size, word6);
     }
     note_stamped(slot_addr, dev_addr);
     if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {

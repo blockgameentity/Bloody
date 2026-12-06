@@ -26,7 +26,7 @@
 //! given back through [`retry`].
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
@@ -97,6 +97,17 @@ static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 /// Serializes [`word`] publishes so two recording threads never race on the
 /// same descriptor slots or commit stale `seen` entries.
 static PUBLISH: Mutex<()> = Mutex::new(());
+/// Lock-free fast-path state for [`word`]: avoids taking `PUBLISH`/`HEAP` locks
+/// and re-calling `import_at` on the 99%+ of calls where no descriptors changed
+/// since the last publish and the background sweep is not yet due.
+static FAST_DEV_ADDR: AtomicU64 = AtomicU64::new(0);
+static FAST_NEEDS_WORK: AtomicBool = AtomicBool::new(true);
+static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+fn fast_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
 pub(crate) fn set(heaps: &[crate::object::This]) {
@@ -128,6 +139,8 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     };
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Relaxed);
+    FAST_DEV_ADDR.store(0, Ordering::Release);
+    FAST_NEEDS_WORK.store(true, Ordering::Release);
 }
 
 /// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
@@ -147,6 +160,8 @@ pub(crate) fn retire(start: u64, count: u32) {
         };
         RANGE.0.store(0, Ordering::Relaxed);
         RANGE.1.store(0, Ordering::Relaxed);
+        FAST_DEV_ADDR.store(0, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }
 
@@ -164,6 +179,7 @@ pub(crate) fn wrote(at: u64, count: u32) {
     } else {
         heap.dirty.push((at, count));
     }
+    FAST_NEEDS_WORK.store(true, Ordering::Release);
 }
 
 /// Descriptor slots whose texture the `tex-make-N` threads dropped or could
@@ -176,6 +192,7 @@ static RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 pub(crate) fn retry(at: u64) {
     if at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed) {
         RETRY.lock().push(at);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }
 
@@ -317,6 +334,15 @@ impl Heap {
 /// The block word for the resource heap, after stamping the descriptors the
 /// title wrote since the last call. `None` before the title set a heap.
 pub(crate) fn word() -> Option<(u32, u64)> {
+    if fast_scan() {
+        let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
+        if dev != 0
+            && !FAST_NEEDS_WORK.load(Ordering::Acquire)
+            && fast_now_ms() < FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
+        {
+            return Some((RESOURCE_HEAP_SLOT, dev));
+        }
+    }
     let _serial = PUBLISH.lock();
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
@@ -325,6 +351,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         if heap.start == 0 || heap.count == 0 {
             return None;
         }
+        FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
         let imported = crate::resource::import_at(heap.start);
         let (jobs, looked) = heap.gather();
         (heap.start, heap.count, heap.step, jobs, looked, imported)
@@ -390,7 +417,15 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             );
         }
     }
-    Some((RESOURCE_HEAP_SLOT, crate::resource::device_address_of(start)))
+    let dev_addr = crate::resource::device_address_of(start);
+    if dev_addr != 0 && fast_scan() {
+        FAST_NEXT_SWEEP_MS.store(
+            fast_now_ms().saturating_add(SWEEP_INTERVAL.as_millis() as u64),
+            Ordering::Relaxed,
+        );
+        FAST_DEV_ADDR.store(dev_addr, Ordering::Release);
+    }
+    Some((RESOURCE_HEAP_SLOT, dev_addr))
 }
 
 #[cfg(test)]

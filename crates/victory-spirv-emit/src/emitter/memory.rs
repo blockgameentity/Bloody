@@ -209,11 +209,16 @@ impl<'a> Emitter<'a> {
                 return Err(unsupported(inst));
             };
             let idx = b.bitcast(self.types.u32_, value);
-            // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, not a
-            // byte offset (e.g. vec4 CBV rows of 16 bytes for `dwordx4`), so
-            // it is scaled by the element's own size — one dword for a packed
-            // format.
-            let stride = b.constant_u32(u32::from(n) * DWORD);
+            // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, scaled
+            // by the descriptor's `StructureByteStride` / typed element size
+            // (stamped at `+24` for table views, falling back to `n * 4`).
+            let default_stride = b.constant_u32(u32::from(n) * DWORD);
+            let stride = match access_base {
+                AccessBase::Table(table_addr) => {
+                    self.resolve_table_stride(b, inst, table_addr, default_stride)?
+                }
+                AccessBase::Direct(_) => default_stride,
+            };
             let scaled = b.imul(self.types.u32_, idx, stride);
             offset = b.iadd(self.types.u32_, offset, scaled);
         }
