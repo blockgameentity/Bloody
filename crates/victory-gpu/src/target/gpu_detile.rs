@@ -70,8 +70,18 @@ pub(crate) fn try_detile_gpu(
     } else {
         texture.size
     };
-    let Some(src_bda) = crate::resource::device_address_covered(addr, reads) else {
-        return false;
+    let src_bda = match crate::resource::device_address_covered(addr, reads) {
+        Some(bda) => bda,
+        None => {
+            // Most placed textures (96.5%) live in WC memory not yet bound as
+            // a vertex/SRV buffer; import its backing range on demand (P3 +
+            // PROCMAP_QUERY) and re-check full range coverage before dispatch.
+            crate::resource::import_at(addr);
+            match crate::resource::device_address_covered(addr, reads) {
+                Some(bda) => bda,
+                None => return false,
+            }
+        }
     };
     let tables = layout.pattern_tables();
     let s8 = spirv_8b();
