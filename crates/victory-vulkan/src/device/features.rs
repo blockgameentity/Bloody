@@ -81,6 +81,8 @@ pub struct Extensions {
     pub pipeline_robustness: bool,
     /// `VK_KHR_pipeline_binary` with `pipelineBinaries` enabled (P11).
     pub pipeline_binary: bool,
+    /// `VK_EXT_mesh_shader` with `meshShader` enabled (P12).
+    pub mesh_shader: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -217,6 +219,7 @@ impl Extensions {
             maintenance5 = self.maintenance5,
             maintenance6 = self.maintenance6,
             pipeline_binary = self.pipeline_binary,
+            mesh_shader = self.mesh_shader,
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());
@@ -259,6 +262,8 @@ pub(super) struct Offered {
     pub(super) pipeline_robustness: bool,
     /// `VK_KHR_pipeline_binary`'s extension and feature bit (P11).
     pub(super) pipeline_binary: bool,
+    /// `VK_EXT_mesh_shader`'s extension and `meshShader` feature bit (P12).
+    pub(super) mesh_shader: bool,
     /// `ray_tracing.rs`: the ray-tracing groups this adapter offers. What the
     /// adapter offers, not what a run may use: `VICTORY_CAPS_MASK` is applied
     /// to the finished `Extensions` (`caps.rs`).
@@ -347,6 +352,14 @@ impl Offered {
             .pipeline_binaries(self.pipeline_binary)
     }
 
+    /// The `VK_EXT_mesh_shader` feature struct, chained only when its extension
+    /// name is enabled too.
+    pub(super) fn mesh_shader_features(
+        &self,
+    ) -> vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> {
+        vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(self.mesh_shader)
+    }
+
     /// The `VK_EXT_descriptor_heap` feature struct (P1): enabling the
     /// extension's *name* without its feature bit is not a usable device, and
     /// `descriptorHeap` is what every `vkCmdBindResourceHeapEXT` rests on.
@@ -374,6 +387,23 @@ fn query_pipeline_binary(
     // across this query.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     binaries.pipeline_binaries == vk::TRUE
+}
+
+fn query_mesh_shader(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    offered: bool,
+) -> bool {
+    if !offered {
+        return false;
+    }
+    let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default();
+    query.p_next = std::ptr::from_mut(&mut mesh).cast::<std::ffi::c_void>();
+    // SAFETY: `physical` belongs to `instance`, and the feature structs live
+    // across this query.
+    unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    mesh.mesh_shader == vk::TRUE
 }
 
 fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
@@ -467,6 +497,13 @@ pub(super) fn available_features(
             available_extensions(instance, physical)
                 .iter()
                 .any(|name| name == "VK_KHR_pipeline_binary"),
+        ),
+        mesh_shader: query_mesh_shader(
+            instance,
+            physical,
+            available_extensions(instance, physical)
+                .iter()
+                .any(|name| name == "VK_EXT_mesh_shader"),
         ),
         // A new `p_next` chain of its own (`ray_tracing.rs`): the three
         // ray-tracing structs are not in the 1.4 one above. What comes back is

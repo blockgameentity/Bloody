@@ -1995,6 +1995,128 @@ mod record_call {
         record(this, Command::Dispatch { x, y, z });
     }
 
+    /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
+    pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
+        record(this, Command::DrawMeshTasks { x, y, z });
+    }
+
+    /// `ExecuteIndirect` on Vulkan for single-argument `Draw` (0), `DrawIndexed`
+    /// (1), `Dispatch` (2 / 105), and `DispatchMesh` (10) signatures.
+    #[cfg(not(windows))]
+    pub(super) fn execute_indirect(
+        this: This,
+        kind: u32,
+        stride: u32,
+        max: u32,
+        address: u64,
+        counter: Option<u64>,
+    ) -> bool {
+        use victory_vulkan::stream::handles::buffer;
+        if max == 0 {
+            return true;
+        }
+        let Some(args) = crate::resource::device_span(address) else {
+            return false;
+        };
+        let min_bytes = match kind {
+            0 => 16u64,
+            1 => 20u64,
+            2 | 10 | 105 => 12u64,
+            _ => return false,
+        };
+        let needed = if max == 1 {
+            min_bytes
+        } else {
+            u64::from(max - 1)
+                .saturating_mul(u64::from(stride))
+                .saturating_add(min_bytes)
+        };
+        if args.1 % 4 != 0 || args.2 < needed {
+            return false;
+        }
+        let count_span = match counter {
+            Some(addr) => {
+                let Some(span) = crate::resource::device_span(addr) else {
+                    return false;
+                };
+                if span.1 % 4 != 0 || span.2 < 4 {
+                    return false;
+                }
+                Some(span)
+            }
+            None => None,
+        };
+        match kind {
+            0 if max == 1 || stride == 16 => {
+                let cmd = match count_span {
+                    Some(c) => Command::DrawIndirectCount {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count_buffer: buffer(c.0),
+                        count_offset: c.1,
+                        max_count: max,
+                    },
+                    None => Command::DrawIndirect {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count: max,
+                    },
+                };
+                record(this, cmd);
+                true
+            }
+            1 if max == 1 || stride == 20 => {
+                let cmd = match count_span {
+                    Some(c) => Command::DrawIndexedIndirectCount {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count_buffer: buffer(c.0),
+                        count_offset: c.1,
+                        max_count: max,
+                    },
+                    None => Command::DrawIndexedIndirect {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count: max,
+                    },
+                };
+                record(this, cmd);
+                true
+            }
+            2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
+                for i in 0..max {
+                    record(
+                        this,
+                        Command::DispatchIndirect {
+                            buffer: buffer(args.0),
+                            offset: args.1 + u64::from(i) * u64::from(stride),
+                        },
+                    );
+                }
+                true
+            }
+            10 if max == 1 || stride == 12 => {
+                let cmd = match count_span {
+                    Some(c) => Command::DrawMeshTasksIndirectCount {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count_buffer: buffer(c.0),
+                        count_offset: c.1,
+                        max_count: max,
+                    },
+                    None => Command::DrawMeshTasksIndirect {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                        count: max,
+                    },
+                };
+                record(this, cmd);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `CopyBufferRegion`: complete at the console's level once both sides
     /// are host memory, which is exactly what the console's unified memory
     /// makes them — so the stream names the two host addresses as the
@@ -2133,6 +2255,12 @@ extern "win64" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+    }
+    #[cfg(not(windows))]
+    if let ([[kind, ..]], Some(address)) = (args, address)
+        && (count.is_null() || counter.is_some())
+    {
+        ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
     }
     if ran {
         return;

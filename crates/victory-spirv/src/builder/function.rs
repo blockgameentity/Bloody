@@ -263,6 +263,13 @@ impl Builder {
         self.module.op(Op::Kill, None, None, &[]);
     }
 
+    /// `OpSetMeshOutputsEXT`: sets output vertex and primitive counts in a
+    /// `MeshEXT` shader.
+    pub fn set_mesh_outputs(&mut self, vertices: Id, primitives: Id) {
+        self.module
+            .op(Op::SetMeshOutputsEXT, None, None, &[vertices.0, primitives.0]);
+    }
+
     /// `OpFunctionCall` of `function` with `args`.
     pub fn call(&mut self, ty: Id, function: Id, args: &[Id]) -> Id {
         let id = self.module.id();

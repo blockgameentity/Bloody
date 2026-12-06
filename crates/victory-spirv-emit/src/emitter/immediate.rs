@@ -56,7 +56,10 @@ impl<'a> Emitter<'a> {
             // per-wave in both, so subgroup scope is what it means; compute
             // keeps the workgroup scope because its LDS is workgroup-wide.
             "s_barrier" => {
-                let (scope, memory) = if self.stage() == super::Stage::Compute {
+                let (scope, memory) = if matches!(
+                    self.stage(),
+                    super::Stage::Compute | super::Stage::Mesh
+                ) {
                     (WORKGROUP, WORKGROUP_MEMORY)
                 } else {
                     (SUBGROUP, UNIFORM_MEMORY)
@@ -66,9 +69,35 @@ impl<'a> Emitter<'a> {
                 b.control_barrier(scope, scope, semantics);
                 Ok(())
             }
-            // The output allocation request of a merged stage: the host's
-            // rasteriser allocates, so nothing is asked for.
-            "s_sendmsg" if matches!(imm & 0xF, GS_ALLOC_REQ | ORDERED_PS_DONE) => Ok(()),
+            // The output allocation request of a merged/mesh stage.
+            // In `Stage::Mesh`, `M0` carries `verts | (prims << 12)`, which
+            // maps directly to `OpSetMeshOutputsEXT(verts, prims)`.
+            "s_sendmsg" if (imm & 0xF) == GS_ALLOC_REQ => {
+                if self.stage() == super::Stage::Mesh {
+                    let u32_ = self.types.u32_;
+                    let m0_var = self.var_of(
+                        b,
+                        victory_shader::ir::Reg::S(victory_shader::ir::M0),
+                    );
+                    let m0_i = b.load(self.types.i32_, m0_var);
+                    let m0 = b.bitcast(u32_, m0_i);
+                    let mask = b.constant_u32(0xfff);
+                    let sh12 = b.constant_u32(12);
+                    let v_raw = b.bitwise_and(u32_, m0, mask);
+                    let p_sh = b.shift_right_logical(u32_, m0, sh12);
+                    let p_raw = b.bitwise_and(u32_, p_sh, mask);
+                    let (max_v, max_p) = self.mesh_limits;
+                    let lim_v = b.constant_u32(max_v);
+                    let lim_p = b.constant_u32(max_p);
+                    let v_over = b.ugt(self.types.bool_, v_raw, lim_v);
+                    let p_over = b.ugt(self.types.bool_, p_raw, lim_p);
+                    let verts = b.select(u32_, v_over, lim_v, v_raw);
+                    let prims = b.select(u32_, p_over, lim_p, p_raw);
+                    b.set_mesh_outputs(verts, prims);
+                }
+                Ok(())
+            }
+            "s_sendmsg" if (imm & 0xF) == ORDERED_PS_DONE => Ok(()),
             "s_endpgm" => {
                 // In the state machine a block may not return: the return
                 // would leave the loop and the switch through an edge that

@@ -12,118 +12,40 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ## Status
 
-Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1. The latest runs use revision `9591fce` plus the working-tree fixes described below.
+Measured, not assumed: every number below comes from `victory-soak` and its report on this machine — **Intel Core i7-14700K** (20 cores, 28 threads), **31 GB RAM**, **GeForce RTX 4090** (24 GB), NVIDIA driver 620.73.04, Xbox Series build v1.0.2.1.
 
-**Current status: the default asynchronous world path draws a non-black scene
-with no Xid or validation errors.** The first-run flow, legal screens, Settings,
-key art, saved-profile load and world-load path all run. This is not yet stable,
-playable gameplay: the latest run later exits on a guest null-pointer write.
-That crash is separate from the picture gate and remains the next progression
-blocker.
+**Current status: 120-second saved-profile world-load runs complete cleanly with 0 crashes, 0 Xids, 0 Vulkan validation errors, and an uncorrupted 3840x2160 picture.** The first-run flow, legal screens, Settings, key art, saved-profile load, and live 3D world entry all run without hitting the earlier `+0x23cf683` hang watchdog or Set 1 texture-card corruption. Playable 3D world rendering (bringing up live world lighting/culling/mesh passes and eliminating remaining stalls) is the active focus in `PLAN.md`.
 
-Latest bounded world-load run (`VICTORY_ONLINE=fake`, default asynchronous
-pipelines, `--for 90 --stall 20`, `target/loop/renai-async-final`):
+Latest bounded 120 s release world-load run (`VICTORY_ONLINE=fake`, default asynchronous pipelines, `--for 120 --stall 20 --max-rss 32768`, `target/loop/world-rel-2`):
 
 | Metric | Measured |
 |---|---|
-| Frames presented | **4,026** in 59.3 s |
-| How it ends | Guest `0xc0000005` write to `0x0` at `game_scarlett_master.exe+0x23cf683`; no Xid |
-| Picture | **1,630 sampled colours**, **5,444,437 non-bg pixels (65.64%)**; `--assert-picture not-blank` passes |
-| Final frame | **0 draws with `pipe:0x0`**; unsupported mesh passes remain |
-| Memory | **21,880 MiB peak RSS**, **14,784 MiB VRAM** (this process) |
-| Shaders | 39 pipelines built, 0 translation refusals, 0 readback timeouts |
-
-Async compilation now retains each pending bind's state and resolves it on the
-submission thread; the title's recording threads do not wait for drivers. Pass
-keys retain the bind-time topology, worker panics complete pending waiters, and
-SPIR-V versions/interfaces follow the capabilities and stage in use. All 230
-`victory-gpu` tests and 104 `victory-spirv-emit` tests pass. CPU-side work also
-adds direct DirectStorage decode, VRAM budget gating, descriptor-heap builder
-coverage, compute UAV stores, barycentric translation, and pipeline-binary
-creation support.
-
-The earlier black-composite slot-mask bug also remains fixed: Set 1 has 65,536
-entries, so its index is masked with `SAMPLED_COUNT - 1`, not `& 255`
-(`2bc90ef`).
-
-Boot (fresh data dir, `--for 20`, the README command below with `VICTORY_HOST_IMAGE_COPY` off, `target/loop/readme`): 871 HLE imports bound across 8 DLLs + exe, **4,528 frames in 20 s**, 0 VUIDs, 0 Xid, 0 NVRM kernel lines, 8.0 GB RSS, 7.8 GB VRAM. The frame was **blank (#00000000)**: with host image copy off, mapped textures (glyph cache, UI) are never refreshed (1,988 x "mapped texture's written rows did not reach its image ... no host image copy"), so host copy stays the default. The last boot with it on drew LEGAL NOTICES complete (7.94M non-bg px, [legal screen](docs/status/legal-screen.png)).
-
-```sh
-scripts/shell ./target/debug/victory-soak \
-    --for 20 --stall 8 --screenshot last --frame-dump \
-    --fail-on-vuid --min-frames 5 --out target/loop/readme \
-    -- ./target/debug/victory run /path/to/game_scarlett_master.exe --execute
-```
+| Frames presented | **2,561** in 120.7 s (`world-rel-1` reached **4,246** frames into the live 3D world with 0 crashes) |
+| How it ends | **`still running`** (ran cleanly to the 120 s bound; 0 crashes, 0 Xids, 0 VUIDs) |
+| Picture | **3840x2160, 203 sampled colours, 6,898,799 non-bg pixels (83.17%)**, clean uncorrupted key art |
+| GPU / descriptors | **5,129 submissions**, **23,474 texture binds**, **0 Set 1 overwrites**, **0 `ptr_check` refusals**, **0 dropped submissions** |
+| Memory | **14,150 MiB peak RSS**, **10,919 MiB peak VRAM** (22,122 MiB budget) |
+| Shaders | **16 pipelines built** (797 ms total compile, 14/14 pre-raster + 9/9 fragment GPL hits), **0 translation refusals**, **0 readback timeouts** |
 
 ### The status picture
 
-![The game-load frame: the title's own picture, captured at 3840x2160 and shown at 960x540 to stay inside the asset policy's 640 KiB limit](docs/status/game-load.png)
+![The game-load frame: the title's own picture, captured at 3840x2160 and shown at 1920x1080 (550 KiB) inside the asset policy's 640 KiB limit](docs/status/game-load.png)
 
-*The last frame of `target/loop/renai-async-final` (saved-profile game load, default asynchronous pipelines, 59.3 s): **3840x2160, 1,630 sampled colours, 5,444,437 non-bg pixels (65.64%)**. The picture gate passes with no Xid or VUIDs; the subsequent guest crash is still open.*
+*The last frame of `target/loop/world-rel-2` (saved-profile release load, default asynchronous pipelines, 120.7 s): **3840x2160, 6,898,799 non-bg pixels (83.17%)**, 0 crashes, 0 Xids, 0 VUIDs, and 0 Set 1 descriptor overwrites.*
 
 ### What moved since the last Status
-1. **The title renders its 3D world with default asynchronous pipelines**: a non-black 3840x2160 scene passes the picture gate with no Xid or VUIDs. A later guest null write blocks stable progression.
-2. **The BAR1 wall is gone**: uploads use a mapped staging ring into plain VRAM, and P4 suballocates images in 256 MiB blocks. No `can't alloc VA space` or host-image-copy path is needed.
-3. **Gates G4, G5 and G6 pass** (RTX 4090), alongside G1 and G2. G3 remains refused because it faulted the card.
-4. **P0, P4, P5(a) and P5(b) are implemented**: counters/fault tooling, image blocks, lazy image creation and staging uploads are on by default. P5(b)'s GPU detile half is not implemented; staging uploads are the implemented upload fallback.
-5. **CPU-side world-load blockers are fixed**: the fake token/security result, realloc ownership, WinHTTP callback payload lifetime, DirectStorage fence signalling and texture-description reuse all have focused test coverage.
-6. **GPU safety**: `victory-soak gpu-check` and the in-run kernel watch remain mandatory; no card-level lines occurred in the latest runs.
+1. **Guest `+0x23cf683` hang-watchdog crash fixed**: removing redundant per-slot `slot_readable()` calls in `stamp_slot_with` cut readability probes from 285M calls (18.3 s) to 189k (25 ms); 120 s release world-load soaks now complete with 0 crashes.
+2. **Texture-card corruption fixed**: Set 1 `SAMPLED_COUNT` raised to **262,144** (131,072 placed slots), eliminating the 32k ring wrap (`0` overwrites in flight) alongside per-list `roots::Tables`, TOCTOU descriptor re-checks, and dynamic command-buffer ring growth (initial 64, `0` dropped `>16`-list submissions).
+3. **3D world GPU features landed**: Linux `ExecuteIndirect` (`Draw`, `DrawIndexed`, `Dispatch`, `DispatchSingle`, `DispatchMesh`, counted and uncounted), `VK_EXT_mesh_shader` + `Stage::Mesh` SPIR-V (`SPV_EXT_mesh_shader`) + `DispatchMesh` / `DispatchMeshX`, and full `image_store` variants (`dmask`, `d16`, `_mip`/`_pck`, 1D/2D/3D).
+4. **Shader compiler & SPIR-V wins**: `ptr_check` extracted into `DONT_INLINE` helpers (`CS_Tree_BatchCull` 2.12 MB → 1.13 MB, `OpLoopMerge` 560 → 2, `OpUDiv` 5,777 → 0), connected-component structurizer `Bools::meet`, `R5` differential oracle fixes (`v_bfm_b32`, `v_alignbit_b32`, `v_perm_b32`, `v_bfe`), `R6` 14-mode BC6H decoder & conformance tables, and `P11.1` `VK_KHR_pipeline_binary` export/publish.
+5. **The BAR1 wall remains gone**: uploads use the 128 MiB staging ring (`23,454` uploads, `0` host copies, `0` waits, `0` refused) into P4 256 MiB image blocks; Gates G1, G2, G4, G5, and G6 pass.
+6. **GPU safety**: `scripts/gpu` (`victory-soak gpu-check` + flock + per-boot kernel watch) remains mandatory; 0 card-level lines across all runs.
 
-### The tooling this session added
+### Next: live 3D world visuals & unified optimization roadmap (`PLAN.md`)
 
-Switches the next GPU session gets, each with the CPU-side measurement or test
-that proved it.
-
-- **Shader names** (PLAN §24 R2): `victory shader-names [rpf] [hash...]` builds a
-  hash -> name table beside the shader cache, and a run installs it on a thread
-  of its own, so a frame dump or a refusal prints `5983e7a1cb6cacb2(PS_IntegrateEnvBRDF)`
-  instead of bare digits. `cargo xtask shaders` prints its refusals a second time,
-  by effect.
-- **A clock worth diffing** (PLAN §24 R1): `VICTORY_PAD` takes `f120:A` beside
-  `2.8:A`, and four HLE time readers that measured the host's clock (both wait
-  families, `Sleep`, `user32`'s message time) now read the same virtual instant --
-  without them a locked frame step was a half-measure.
-- **An oracle** (PLAN §24 R5): `victory-isa-ref`, written from the ISA manual and
-  never from the emitter. Writing it found three bugs in ops we translate.
-- **Dumps and probes** (PLAN §24 R3, R4): the per-pass file plan, the format
-  classes a NaN count means something for, and the report table are done and
-  tested; the device readback is a named, unwired seam.
-- **Our own overhead** (PLAN §16 P10): `VICTORY_ARENA_MAX` caps the glibc arenas
-  that held 1.5 GiB, and every `std::sync::Mutex` behind an `into_inner` recovery
-  is now `parking_lot`.
-- **The shader gate, 21,513 -> 373 refusals of 26,503.** Two of them were not
-  missing instructions: `victory-spirv`'s operand spill kept only the tail past
-  eight operands (so `OpSwitch` lost its selector), and a barycentric operand was
-  matched by the value in its register instead of the register. What is left is
-  dominated by one `Gs` program whose user-data dwords name no binding
-  (`docs/findings.md`).
-- **Five measured CPU wins**: the SPIR-V module walk 55.3 -> 21.4 ns/module, soak
-  admission 0.89 -> 0.01 ms per 200, a virtual reservation 2.59 us -> 119 ns, the
-  soak's line reader 75.0 -> 65.4 ms per 200k lines, and the builder's per-instruction
-  operand `Vec` 68.1 -> 66.3 us/module.
-- **CPU-only groundwork, no card touched** (a fan-out of eight agents after the
-  GPU guard's strikes were spent; every number below is a test count, not a
-  frame): the reference interpreter gained the `v_pk_*` packed faces and the f16
-  rules (`58` tests), lane width became the wave's rather than 32's with
-  `docs/decisions/0009-wave64-lane-width.md` listing every site that assumed it
-  (`74` ISA + `98` emit tests), `victory-vulkan` gained a 256 MiB block image
-  allocator behind a seam, and the D3D12 depth-bias translation plus the
-  comparison-sampler tables now exist as tested functions. Guest threads also
-  start in the console's FP state (MXCSR `0x9FC0`) with `VICTORY_FP_STATE=1`
-  reporting each distinct value.
-
-The GPU half of the plan is unchanged: G4-G6 first, one at a time, behind
-`victory-soak gpu-check`.
-
-
-### Next: stable world rendering and the remaining memory phases
-
-1. **Fix the next world-progression crash**: diagnose the guest null-pointer write at `game_scarlett_master.exe+0x23cf683` and preserve the non-black asynchronous picture without hiding a real host stall.
-2. **Finish P1's descriptor-heap translator**; its device plumbing and bindings already exist behind `VICTORY_DESC_HEAP`.
-3. **Implement P5's actual GPU detile** and P5(c) residency feedback. Lazy creation and the staging-upload fallback are done, but textures are still detiled on the CPU.
-4. **Continue P2/P3 and P6–P12**: VRAM homing, budgets, GPU DirectStorage, correctness write-back and the remaining precompile/conformance work.
-
-The measured target is playable progression with the title's picture, no guest crash or GPU fault, bounded memory, and no forced synchronous-compilation workaround. Historical measurements below remain useful for explaining the design, but are not claims about the latest build.
+1. **Verify live 3D world geometry & lighting**: run extended post-load world soaks with `ExecuteIndirect`, `VK_EXT_mesh_shader`, and full `image_store` active, using R3/R4 pass dumps and range probes to light up the 3D scene.
+2. **Finish Part I memory homes (`PLAN.md`)**: P1 descriptor-heap translator (`heap_chain.rs` wired into `victory-spirv-emit`), P5(b) GPU detile + P5(c) residency feedback, P2 ReBAR WC-in-VRAM, P6–P9.
+3. **Execute Part II deep optimizations (`PLAN.md` O0–O15)**: GPU timestamps/Perfetto (O0), zero-alloc arena recording & direct multi-threaded secondary command buffers (O1–O2), P-core/E-core pinning & HLE fast-path thunks (O3), 2 MiB hugepages & scatter VMA coalescing (O5), `io_uring` `O_DIRECT` coalescing & zstd packfile cache (O7–O8), irreducible CFG structurizer & SSA `mem2reg` (O9–O10), barrier coalescing & async compute/DMA queues (O11–O12), and transient RT aliasing / mip residency / low-latency pacing (O13–O15).
 
 ## Architecture & workspace layout
 

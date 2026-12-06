@@ -308,6 +308,9 @@ impl CapsMask {
         if self.hides(Feature::PipelineBinary) {
             caps.pipeline_binary = false;
         }
+        if self.hides(Feature::MeshShader) {
+            caps.mesh_shader = false;
+        }
         if self.hides(Feature::HostImageCopy) {
             caps.host_image_copy = false;
         }

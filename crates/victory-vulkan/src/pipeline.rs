@@ -1358,7 +1358,26 @@ impl Pipeline {
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
-        let dynamic = crate::dynamic::PIPELINE_STATES;
+        let has_mesh = stages
+            .iter()
+            .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
+        let dynamic: Vec<vk::DynamicState> = if has_mesh {
+            crate::dynamic::PIPELINE_STATES
+                .iter()
+                .copied()
+                .filter(|s| {
+                    !matches!(
+                        *s,
+                        vk::DynamicState::VERTEX_INPUT_EXT
+                            | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                            | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                            | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                    )
+                })
+                .collect()
+        } else {
+            crate::dynamic::PIPELINE_STATES.to_vec()
+        };
         let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         // Culling is the console's: a title that culls back faces gets the
         // same winding rule it was compiled for, and one that culls nothing
@@ -1402,8 +1421,6 @@ impl Pipeline {
             );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&infos)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
             .multisample_state(&multisample)
@@ -1413,6 +1430,11 @@ impl Pipeline {
             .layout(layout.handle())
             .render_pass(vk::RenderPass::null())
             .subpass(0);
+        if !has_mesh {
+            info = info
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly);
+        }
         info.p_next = std::ptr::from_mut(&mut rendering).cast::<std::ffi::c_void>();
         let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
         pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();

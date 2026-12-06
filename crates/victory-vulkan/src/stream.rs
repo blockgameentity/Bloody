@@ -260,6 +260,26 @@ pub enum Command {
         /// The most draws the driver may run.
         max_count: u32,
     },
+    /// Dispatches `x * y * z` mesh-shader workgroups (`VK_EXT_mesh_shader`).
+    DrawMeshTasks {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    /// Indirect mesh-shader tasks from a buffer (stride 12).
+    DrawMeshTasksIndirect {
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        count: u32,
+    },
+    /// Indirect mesh-shader tasks whose count is in memory (stride 12).
+    DrawMeshTasksIndirectCount {
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        count_buffer: vk::Buffer,
+        count_offset: vk::DeviceSize,
+        max_count: u32,
+    },
     /// Several non-indexed draws behind one call.
     MultiDraw {
         /// The draws.
@@ -705,6 +725,11 @@ impl Stream {
                     | Command::DrawIndexed { .. }
                     | Command::DrawIndirect { .. }
                     | Command::DrawIndexedIndirect { .. }
+                    | Command::DrawIndirectCount { .. }
+                    | Command::DrawIndexedIndirectCount { .. }
+                    | Command::DrawMeshTasks { .. }
+                    | Command::DrawMeshTasksIndirect { .. }
+                    | Command::DrawMeshTasksIndirectCount { .. }
             ) {
                 if draw_limit.is_some_and(|lim| draws_in_pass >= lim) {
                     continue;
@@ -1178,6 +1203,25 @@ impl Command {
                 *count_offset,
                 *max_count,
             ),
+            Command::DrawMeshTasks { x, y, z } => commands.draw_mesh_tasks(*x, *y, *z),
+            Command::DrawMeshTasksIndirect {
+                buffer,
+                offset,
+                count,
+            } => commands.draw_mesh_tasks_indirect(*buffer, *offset, *count),
+            Command::DrawMeshTasksIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            } => commands.draw_mesh_tasks_indirect_count(
+                *buffer,
+                *offset,
+                *count_buffer,
+                *count_offset,
+                *max_count,
+            ),
             Command::MultiDraw {
                 draws,
                 instance_count,
@@ -1265,6 +1309,9 @@ impl Command {
                 | Command::DrawIndexedIndirect { .. }
                 | Command::DrawIndirectCount { .. }
                 | Command::DrawIndexedIndirectCount { .. }
+                | Command::DrawMeshTasks { .. }
+                | Command::DrawMeshTasksIndirect { .. }
+                | Command::DrawMeshTasksIndirectCount { .. }
                 | Command::MultiDraw { .. }
                 | Command::MultiDrawIndexed { .. }
                 | Command::Dispatch { .. }
@@ -1306,6 +1353,9 @@ fn name_of(command: &Command) -> &'static str {
         Command::DrawIndexedIndirect { .. } => "draw_indexed_indirect",
         Command::DrawIndirectCount { .. } => "draw_indirect_count",
         Command::DrawIndexedIndirectCount { .. } => "draw_indexed_indirect_count",
+        Command::DrawMeshTasks { .. } => "draw_mesh_tasks",
+        Command::DrawMeshTasksIndirect { .. } => "draw_mesh_tasks_indirect",
+        Command::DrawMeshTasksIndirectCount { .. } => "draw_mesh_tasks_indirect_count",
         Command::MultiDraw { .. } => "multi_draw",
         Command::MultiDrawIndexed { .. } => "multi_draw_indexed",
         Command::Dispatch { .. } => "dispatch",

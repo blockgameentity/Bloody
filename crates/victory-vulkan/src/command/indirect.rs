@@ -182,7 +182,7 @@ impl CommandBuffer<'_> {
         count_offset: vk::DeviceSize,
         max_count: u32,
     ) {
-        if max_count == 0 {
+        if !self.can_draw() || max_count == 0 {
             return;
         }
         // SAFETY: recording is open; both buffers hold what their names say
@@ -200,6 +200,61 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// Draws `count` indirect mesh-shader tasks from `buffer` (stride 12).
+    pub fn draw_mesh_tasks_indirect(
+        &self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        count: u32,
+    ) {
+        if !self.can_draw() || count == 0 {
+            return;
+        }
+        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+            return;
+        };
+        // SAFETY: recording is open, `buffer` holds `count` valid
+        // `VkDrawMeshTasksIndirectCommandEXT` at `offset`.
+        unsafe {
+            ext.cmd_draw_mesh_tasks_indirect(
+                self.raw(),
+                buffer,
+                offset,
+                count,
+                std::mem::size_of::<vk::DrawMeshTasksIndirectCommandEXT>() as u32,
+            )
+        };
+    }
+
+    /// Draws indirect mesh-shader tasks whose count is in `count_buffer` (stride 12).
+    pub fn draw_mesh_tasks_indirect_count(
+        &self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        count_buffer: vk::Buffer,
+        count_offset: vk::DeviceSize,
+        max_count: u32,
+    ) {
+        if !self.can_draw() || max_count == 0 {
+            return;
+        }
+        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+            return;
+        };
+        // SAFETY: recording is open; both buffers hold valid indirect structures.
+        unsafe {
+            ext.cmd_draw_mesh_tasks_indirect_count(
+                self.raw(),
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+                std::mem::size_of::<vk::DrawMeshTasksIndirectCommandEXT>() as u32,
+            )
+        };
+    }
+
     /// The indexed form of [`draw_indirect_count`](Self::draw_indirect_count).
     pub fn draw_indexed_indirect_count(
         &self,
@@ -209,7 +264,7 @@ impl CommandBuffer<'_> {
         count_offset: vk::DeviceSize,
         max_count: u32,
     ) {
-        if max_count == 0 {
+        if !self.can_draw() || max_count == 0 {
             return;
         }
         // SAFETY: as `draw_indirect_count`, for the indexed command.

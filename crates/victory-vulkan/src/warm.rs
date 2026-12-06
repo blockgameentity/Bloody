@@ -44,6 +44,7 @@ pub fn stage_of(stage: u8) -> Result<vk::ShaderStageFlags, String> {
         3 => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
         4 => vk::ShaderStageFlags::GEOMETRY,
         5 => vk::ShaderStageFlags::COMPUTE,
+        6 => vk::ShaderStageFlags::MESH_EXT,
         other => {
             return Err(format!(
                 "recorded stage {other} is a mesh or amplification shader, which needs \

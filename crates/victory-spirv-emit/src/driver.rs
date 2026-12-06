@@ -43,6 +43,7 @@ impl Translation {
         match self.stage {
             HwStage::Ps => Stage::Pixel,
             HwStage::Cs => Stage::Compute,
+            HwStage::Ms => Stage::Mesh,
             _ => Stage::Vertex,
         }
     }
@@ -194,14 +195,20 @@ fn assemble<'a>(
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
         HwStage::Cs => Stage::Compute,
+        HwStage::Ms => Stage::Mesh,
         _ => Stage::Vertex,
     };
     let mut module = Module::new(stage);
-    // A compute program's workgroup is the console's thread group: the
-    // thread ids, the lane masks and the shared memory are all laid out in
-    // a group of that shape, so Vulkan gets that shape and not a guess.
-    if let StageIo::Cs(cs) = &program.io {
-        module.set_local_size(cs.threads[0], cs.threads[1], cs.threads[2]);
+    // A compute or mesh program's workgroup is the console's thread group.
+    match &program.io {
+        StageIo::Cs(cs) => {
+            module.set_local_size(cs.threads[0], cs.threads[1], cs.threads[2]);
+        }
+        StageIo::Ms(ms) => {
+            module.set_local_size(ms.threads.clamp(1, 128), 1, 1);
+            module.set_mesh_limits(ms.max_vertices, ms.max_primitives);
+        }
+        _ => {}
     }
     let mut emitter = crate::emitter::Emitter::new(program, p, st, io, res);
     emitter.use_machine = use_machine;

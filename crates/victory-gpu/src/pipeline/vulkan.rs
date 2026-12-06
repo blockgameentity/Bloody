@@ -425,10 +425,12 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
 }
 
 /// First graphics stage that Vulkan graphics does not translate yet.
-fn unsupported_graphics_stage(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+fn unsupported_graphics_stage(shaders: &[Arc<Shader>], mesh_supported: bool) -> Option<&'static str> {
     shaders
         .iter()
-        .find(|s| !matches!(s.stage, "vertex" | "pixel"))
+        .find(|s| {
+            !matches!(s.stage, "vertex" | "pixel") && !(mesh_supported && s.stage == "mesh")
+        })
         .map(|s| s.stage)
 }
 
@@ -446,9 +448,10 @@ fn make(
     let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
     // Refuse pipelines carrying stages Vulkan graphics does not translate yet
-    // (mesh, amplification, domain, hull, geometry) instead of skipping the
-    // stage and compiling a broken fragment-only pipeline.
-    if let Some(stage) = unsupported_graphics_stage(shaders) {
+    // (amplification, domain, hull, geometry, or mesh when VK_EXT_mesh_shader
+    // is unavailable) instead of skipping the stage and compiling a broken
+    // fragment-only pipeline.
+    if let Some(stage) = unsupported_graphics_stage(shaders, device.extensions.mesh_shader) {
         refused(
             shaders,
             &format!("graphics pipeline stage {stage} is not translated yet"),
@@ -480,6 +483,7 @@ fn make(
         let stage = match shader.stage {
             "vertex" => 0u8,
             "pixel" => 1,
+            "mesh" => 6,
             _ => continue,
         };
         let hash = shader.hash();
@@ -776,8 +780,10 @@ mod tests {
         let vs = super::super::shader("vertex", b"vs");
         let ps = super::super::shader("pixel", b"ps");
         let ms = super::super::shader("mesh", b"ms");
-        assert_eq!(unsupported_graphics_stage(&[vs, ps.clone()]), None);
-        assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps]), Some("mesh"));
-        assert_eq!(unsupported_graphics_stage(&[ms]), Some("mesh"));
+        assert_eq!(unsupported_graphics_stage(&[vs, ps.clone()], false), None);
+        assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps.clone()], false), Some("mesh"));
+        assert_eq!(unsupported_graphics_stage(&[ms.clone()], false), Some("mesh"));
+        assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps], true), None);
+        assert_eq!(unsupported_graphics_stage(&[ms], true), None);
     }
 }

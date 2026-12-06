@@ -115,8 +115,37 @@ impl Interface {
         if stage == Stage::Vertex {
             this.declare_vertex_inputs(module, io);
         }
+        if stage == Stage::Mesh {
+            this.declare_mesh_inputs(module);
+        }
         this.declare_outputs(module, stage, io);
         this
+    }
+
+    /// Mesh inputs: `gl_LocalInvocationIndex` (`u32`) and `gl_WorkGroupID` (`uvec3`).
+    fn declare_mesh_inputs(&mut self, module: &mut Module) {
+        let local_idx = module.builtin(BuiltIn::LocalInvocationIndex, module.u32_ty);
+        self.builtins.insert(
+            BuiltIn::LocalInvocationIndex,
+            Row {
+                location: None,
+                builtin: Some(BuiltIn::LocalInvocationIndex),
+                variable: local_idx,
+                components: 1,
+            },
+        );
+        let u32_ty = module.u32_ty;
+        let uvec3 = module.builder().vector(u32_ty, 3);
+        let wg_id = module.builtin(BuiltIn::WorkgroupId, uvec3);
+        self.builtins.insert(
+            BuiltIn::WorkgroupId,
+            Row {
+                location: None,
+                builtin: Some(BuiltIn::WorkgroupId),
+                variable: wg_id,
+                components: 3,
+            },
+        );
     }
 
     /// Pixel inputs: `gl_FragCoord` and each interpolated attribute.
@@ -260,8 +289,17 @@ impl Interface {
     /// Outputs: the position, the depth, colour targets and parameters.
     fn declare_outputs(&mut self, module: &mut Module, stage: Stage, io: &Io) {
         let v4 = module.vec(module.f32_ty, 4);
+        let (max_v, max_p) = module.mesh_limits();
         if stage == Stage::Vertex {
             let row = module.builtin(BuiltIn::Position, v4);
+            self.position = Some(Row {
+                location: None,
+                builtin: Some(BuiltIn::Position),
+                variable: row,
+                components: 4,
+            });
+        } else if stage == Stage::Mesh {
+            let row = module.mesh_vertices(max_v);
             self.position = Some(Row {
                 location: None,
                 builtin: Some(BuiltIn::Position),
@@ -291,6 +329,21 @@ impl Interface {
                 });
                 continue;
             }
+            if key == Key::Primitive {
+                if stage == Stage::Mesh {
+                    let variable = module.mesh_primitives(max_p);
+                    self.outputs.insert(
+                        key,
+                        Row {
+                            location: None,
+                            builtin: Some(BuiltIn::PrimitiveTriangleIndicesEXT),
+                            variable,
+                            components: 3,
+                        },
+                    );
+                }
+                continue;
+            }
             let location = match key {
                 Key::Color(n) => u32::from(n),
                 // An interpolated attribute: the same slot the pixel shader's
@@ -303,10 +356,13 @@ impl Interface {
                     l
                 }
             };
-            let variable = module.output_at(location, v4);
+            let variable = if stage == Stage::Mesh {
+                module.mesh_output_at(location, max_v, v4)
+            } else {
+                module.output_at(location, v4)
+            };
             // Smooth interpolation by default: matches `declare_fragment_inputs`
             // and `rect_gs`'s `vec4` outputs without `Flat`.
-            let _ = stage;
             self.outputs.insert(
                 key,
                 Row {

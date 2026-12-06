@@ -447,6 +447,19 @@ impl CommandBuffer<'_> {
             )
         };
     }
+
+    /// Dispatches `x * y * z` mesh-shader workgroups (`VK_EXT_mesh_shader`).
+    pub fn draw_mesh_tasks(&self, x: u32, y: u32, z: u32) {
+        if !self.can_draw() || x == 0 || y == 0 || z == 0 {
+            return;
+        }
+        let Some(ext) = self.backend_device().mesh_shader_ext() else {
+            return;
+        };
+        // SAFETY: recording is open, a graphics pass & mesh pipeline are active,
+        // and `VK_EXT_mesh_shader` is enabled on this device.
+        unsafe { ext.cmd_draw_mesh_tasks(self.raw(), x, y, z) };
+    }
 }
 
 /// The whole of `extent`, as a viewport.

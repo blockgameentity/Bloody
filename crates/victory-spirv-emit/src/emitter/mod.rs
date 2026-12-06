@@ -220,6 +220,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
+    /// Mesh-shader output limits `(max_vertices, max_primitives)`.
+    pub(crate) mesh_limits: (u32, u32),
 }
 
 impl<'a> Emitter<'a> {
@@ -310,6 +312,7 @@ impl<'a> Emitter<'a> {
             guards: guard::Guards::new(st),
             ptr_check: None,
             helpers: memory_guard::HelperFns::default(),
+            mesh_limits: (256, 256),
         }
     }
 
@@ -328,6 +331,7 @@ impl<'a> Emitter<'a> {
         match self.program.stage {
             victory_shader::native::HwStage::Ps => Stage::Pixel,
             victory_shader::native::HwStage::Cs => Stage::Compute,
+            victory_shader::native::HwStage::Ms => Stage::Mesh,
             _ => Stage::Vertex,
         }
     }
@@ -418,6 +422,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.glsl_set = module.glsl();
+        self.mesh_limits = module.mesh_limits();
         self.declare_ptr_check(module);
     }
 
@@ -444,6 +449,8 @@ impl<'a> Emitter<'a> {
         if self.stage() == Stage::Vertex {
             self.dump_position_program();
             self.load_attributes(b);
+        } else if self.stage() == Stage::Mesh {
+            self.load_mesh_inputs(b);
         }
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
@@ -602,6 +609,31 @@ impl<'a> Emitter<'a> {
             let component = b.composite_extract(self.types.f32_, whole, at);
             let bits = b.bitcast(self.types.i32_, component);
             self.store_i32(b, reg, bits);
+        }
+    }
+
+    /// Seeds a mesh shader's system registers (`v0` = `LocalInvocationIndex`,
+    /// `v5` = `WorkgroupId.x`).
+    fn load_mesh_inputs(&mut self, b: &mut Builder) {
+        if let Some(row) = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+            .copied()
+        {
+            let idx = b.load(self.types.u32_, row.variable.id);
+            let bits = b.bitcast(self.types.i32_, idx);
+            self.store_i32(b, Reg::V(0), bits);
+        }
+        if let Some(row) = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::WorkgroupId)
+            .copied()
+        {
+            let uvec3 = b.vector(self.types.u32_, 3);
+            let wg = b.load(uvec3, row.variable.id);
+            let wg_x = b.composite_extract(self.types.u32_, wg, 0);
+            let bits = b.bitcast(self.types.i32_, wg_x);
+            self.store_i32(b, Reg::V(5), bits);
         }
     }
 

@@ -127,11 +127,24 @@ pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
     count_dispatch();
     record_call::dispatch(this, x, y, z);
 }
-// A mesh dispatch is a draw as far as the host is concerned, and with no
-// host there is nothing to run; the stream names it as a dispatch, which
-// is what the console's single-pass form is.
-pub(super) use super::draw_ignored as dispatch_mesh;
-pub(super) use super::draw_ignored as dispatch_mesh_x;
+pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    count_draw();
+    record_call::draw_mesh_tasks(this, x, y, z);
+}
+pub(super) extern "win64" fn dispatch_mesh_x(
+    this: This,
+    x: u32,
+    _flags: u64,
+    indirect: u64,
+    _payload: u64,
+) {
+    count_draw();
+    if indirect != 0 {
+        let _ = record_call::execute_indirect(this, 10, 12, 1, indirect, None);
+    } else {
+        record_call::draw_mesh_tasks(this, x, 1, 1);
+    }
+}
 /// `OMSetBlendFactor`: the constants a blend that names a constant colour
 /// reads. Dynamic state (`crate::pipeline::dynamic`); null is D3D12's default,
 /// all ones.

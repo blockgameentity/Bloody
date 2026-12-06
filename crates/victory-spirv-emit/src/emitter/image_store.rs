@@ -19,13 +19,13 @@ impl<'a> Emitter<'a> {
         if !matches!(self.stage(), super::Stage::Compute | super::Stage::Pixel) {
             return Err(unsupported(inst));
         }
-        let Fields::Image { data, addr, rsrc, dim, dmask, d16, .. } = &inst.fields else {
+        let Fields::Image { data, addr, rsrc, dmask, d16, .. } = &inst.fields else {
             return Err(unsupported(inst));
         };
-        let (Operand::Vector { reg: first, dwords }, Operand::Vector { dwords: data_words, .. }) = (addr[0], *data) else {
+        let (Operand::Vector { reg: first, dwords }, Operand::Vector { reg: data_reg, dwords: data_words }) = (addr[0], *data) else {
             return Err(unsupported(inst));
         };
-        if *dim != 1 || *dmask != 0xf || *d16 || data_words != 4 || dwords != 2 {
+        if *dmask == 0 || data_words == 0 || dwords == 0 {
             return Err(unsupported(inst));
         }
         let raw_tag = self.bits_of(b, inst, *rsrc);
@@ -60,24 +60,50 @@ impl<'a> Emitter<'a> {
         let at = b.access_chain(pointer, self.types.storage_block, &[index]);
         let image = b.load(self.types.storage, at);
         let x = self.bits_of(b, inst, Operand::Vector { reg: first, dwords: 1 });
-        let y = self.bits_of(b, inst, Operand::Vector {
-            reg: first.wrapping_add(1),
-            dwords: 1,
-        });
+        let y = if dwords >= 2 {
+            self.bits_of(b, inst, Operand::Vector {
+                reg: first.wrapping_add(1),
+                dwords: 1,
+            })
+        } else {
+            zero
+        };
         let coordinate_ty = b.vector(self.types.i32_, 2);
         let coordinate = b.composite_construct(coordinate_ty, &[x, y]);
-        let mut words = [Id(0); 4];
-        let Operand::Vector { reg, .. } = *data else { return Err(unsupported(inst)) };
-        for (n, word) in words.iter_mut().enumerate() {
-            let raw = self.bits_of(b, inst, Operand::Vector {
-                reg: reg.wrapping_add(n as u8),
-                dwords: 1,
-            });
-            // `bits_of` yields an `i32` register word, while the storage image
-            // texel vector is `u32[4]`.
-            *word = b.bitcast(self.types.u32_, raw);
+        let u32_ = self.types.u32_;
+        let zero_u = b.constant_u32(0);
+        let mask16 = b.constant_u32(0xffff);
+        let sixteen = b.constant_u32(16);
+        let mut words = [zero_u; 4];
+        let mut lane = 0u8;
+        for (ch, slot) in words.iter_mut().enumerate() {
+            if (*dmask & (1 << ch)) == 0 {
+                continue;
+            }
+            if *d16 {
+                let reg_off = lane / 2;
+                if reg_off < data_words {
+                    let raw = self.bits_of(b, inst, Operand::Vector {
+                        reg: data_reg.wrapping_add(reg_off),
+                        dwords: 1,
+                    });
+                    let bits = b.bitcast(u32_, raw);
+                    *slot = if (lane & 1) == 0 {
+                        b.bitwise_and(u32_, bits, mask16)
+                    } else {
+                        b.shift_right_logical(u32_, bits, sixteen)
+                    };
+                }
+            } else if lane < data_words {
+                let raw = self.bits_of(b, inst, Operand::Vector {
+                    reg: data_reg.wrapping_add(lane),
+                    dwords: 1,
+                });
+                *slot = b.bitcast(u32_, raw);
+            }
+            lane += 1;
         }
-        let texel_ty = b.vector(self.types.u32_, 4);
+        let texel_ty = b.vector(u32_, 4);
         let texel = b.composite_construct(texel_ty, &words);
         b.image_write(image, coordinate, texel);
         b.branch(merge_at);

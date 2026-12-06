@@ -49,6 +49,9 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         };
+        if self.stage() == crate::module::Stage::Mesh {
+            return self.export_mesh(b, &export, &row);
+        }
         let n = u32::try_from(row.components).unwrap_or(1).clamp(1, 4);
         // What the export writes and where: the position's four components
         // are the whole of whether a vertex rasterises, and a wrong fourth
@@ -421,6 +424,84 @@ impl<'a> Emitter<'a> {
             b.composite_construct(vec, &parts)
         };
         b.store(pointer, value);
+        Ok(())
+    }
+
+    /// Mesh-stage export: indexes `gl_MeshVerticesEXT[idx].Position`,
+    /// `out_param[idx]`, or `gl_PrimitiveTriangleIndicesEXT[idx]` guarded by
+    /// `LocalInvocationIndex < limit`.
+    fn export_mesh(
+        &mut self,
+        b: &mut Builder,
+        export: &victory_shader::io::Export,
+        row: &crate::interface::Row,
+    ) -> Result<(), Error> {
+        let Some(idx_row) = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+            .copied()
+        else {
+            return Ok(());
+        };
+        let u32_ = self.types.u32_;
+        let f32_ = self.types.f32_;
+        let local_idx = b.load(u32_, idx_row.variable.id);
+        let (max_v, max_p) = self.mesh_limits;
+        let is_prim = matches!(export.target, victory_shader::io::Target::Primitive);
+        let limit = b.constant_u32(if is_prim { max_p } else { max_v });
+        let in_bounds = b.ult(self.types.bool_, local_idx, limit);
+        let write_blk = b.reserve_label();
+        let merge_blk = b.reserve_label();
+        b.selection_merge(merge_blk, 0);
+        b.branch_conditional(in_bounds, write_blk, merge_blk);
+        b.label(write_blk.label);
+        if is_prim {
+            let raw = match export.values[0].and_then(|v| self.load_i32(b, v)) {
+                Some(v) => b.bitcast(u32_, v),
+                None => b.constant_u32(0),
+            };
+            let mask10 = b.constant_u32(0x3ff);
+            let sh10 = b.constant_u32(10);
+            let sh20 = b.constant_u32(20);
+            let last_v = b.constant_u32(max_v.saturating_sub(1));
+            let clamp_v = |b: &mut Builder, x: Id| {
+                let over = b.ugt(self.types.bool_, x, last_v);
+                b.select(u32_, over, last_v, x)
+            };
+            let i0 = b.bitwise_and(u32_, raw, mask10);
+            let i0 = clamp_v(b, i0);
+            let t1 = b.shift_right_logical(u32_, raw, sh10);
+            let i1 = b.bitwise_and(u32_, t1, mask10);
+            let i1 = clamp_v(b, i1);
+            let t2 = b.shift_right_logical(u32_, raw, sh20);
+            let i2 = b.bitwise_and(u32_, t2, mask10);
+            let i2 = clamp_v(b, i2);
+            let uvec3 = b.vector(u32_, 3);
+            let tri = b.composite_construct(uvec3, &[i0, i1, i2]);
+            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
+            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
+            b.store(at, tri);
+        } else {
+            let mut parts = Vec::with_capacity(4);
+            for k in 0..4usize {
+                let id = match export.values[k].and_then(|v| self.load_i32(b, v)) {
+                    Some(bits) => b.bitcast(f32_, bits),
+                    None => b.undef(f32_),
+                };
+                parts.push(id);
+            }
+            let val = b.composite_construct(self.types.f32_4, &parts);
+            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
+            let at = if matches!(export.target, victory_shader::io::Target::Position(_)) {
+                let zero = b.constant_u32(0);
+                b.access_chain(ptr_ty, row.variable.id, &[local_idx, zero])
+            } else {
+                b.access_chain(ptr_ty, row.variable.id, &[local_idx])
+            };
+            b.store(at, val);
+        }
+        b.branch(merge_blk);
+        b.label(merge_blk.label);
         Ok(())
     }
 }

@@ -58,7 +58,9 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => {
                 self.image_bvh(b, inst)
             }
-            Fields::Image { .. } if inst.name() == "image_store" => self.image_store(b, inst),
+            Fields::Image { .. } if inst.name().starts_with("image_store") => {
+                self.image_store(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }

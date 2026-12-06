@@ -22,6 +22,7 @@ pub enum Stage {
     Vertex,
     Pixel,
     Compute,
+    Mesh,
 }
 
 impl Stage {
@@ -31,6 +32,7 @@ impl Stage {
             Stage::Vertex => ExecutionModel::Vertex,
             Stage::Pixel => ExecutionModel::Fragment,
             Stage::Compute => ExecutionModel::GlCompute,
+            Stage::Mesh => ExecutionModel::MeshEXT,
         }
     }
 }
@@ -88,6 +90,8 @@ pub struct Module {
     /// The `VICTORY_PTR_CHECK` push constant, made once (see
     /// [`Module::pointer_check`]).
     pointer_check: Option<Variable>,
+    /// Mesh-shader output limits `(max_vertices, max_primitives)`.
+    mesh_limits: (u32, u32),
 }
 
 impl Module {
@@ -95,6 +99,10 @@ impl Module {
     pub fn new(stage: Stage) -> Module {
         let mut builder = Builder::new();
         builder.capability(Capability::Shader);
+        if stage == Stage::Mesh {
+            builder.capability(Capability::MeshShadingEXT);
+            builder.extension("SPV_EXT_mesh_shader");
+        }
         // The console's addresses are integers the title computes, and a
         // shader dereferences them: that is a buffer device address, which
         // SPIR-V spells with the physical storage buffer capability and the
@@ -167,6 +175,7 @@ impl Module {
             sampled: None,
             storage: None,
             pointer_check: None,
+            mesh_limits: (256, 256),
             interface: Vec::new(),
             void,
         }
@@ -198,6 +207,65 @@ impl Module {
     /// where the entry point's id exists.
     pub fn set_local_size(&mut self, x: u32, y: u32, z: u32) {
         self.local_size = Some([x.max(1), y.max(1), z.max(1)]);
+    }
+
+    /// Sets the mesh shader's maximum output vertices and primitives.
+    pub fn set_mesh_limits(&mut self, max_vertices: u32, max_primitives: u32) {
+        self.mesh_limits = (max_vertices.clamp(1, 256), max_primitives.clamp(1, 256));
+    }
+
+    /// The mesh shader's `(max_vertices, max_primitives)` output limits.
+    pub fn mesh_limits(&self) -> (u32, u32) {
+        self.mesh_limits
+    }
+
+    /// `gl_MeshVerticesEXT`: `Output` array of `{ BuiltIn Position vec4 }` structs.
+    pub fn mesh_vertices(&mut self, max_vertices: u32) -> Variable {
+        let v4 = self.vec(self.f32_ty, 4);
+        let block = self.builder.struct_of(&[v4]);
+        self.builder.decorate(block, Decoration::Block, &[]);
+        self.builder.member_decorate(
+            block,
+            0,
+            Decoration::BuiltIn,
+            &[BuiltIn::Position as u32],
+        );
+        let array = self.builder.array(block, max_vertices.max(1));
+        let id = self.builder.variable(array, StorageClass::Output, None);
+        self.interface.push(id);
+        Variable {
+            id,
+            ty: array,
+            space: StorageClass::Output,
+        }
+    }
+
+    /// `gl_PrimitiveTriangleIndicesEXT`: `Output` array of `uvec3`.
+    pub fn mesh_primitives(&mut self, max_primitives: u32) -> Variable {
+        let uvec3 = self.builder.vector(self.u32_ty, 3);
+        let array = self.builder.array(uvec3, max_primitives.max(1));
+        let id = self.builder.variable(array, StorageClass::Output, None);
+        self.builder
+            .decorate_builtin(id, BuiltIn::PrimitiveTriangleIndicesEXT);
+        self.interface.push(id);
+        Variable {
+            id,
+            ty: array,
+            space: StorageClass::Output,
+        }
+    }
+
+    /// A per-vertex mesh output array at `location`: `Output` array of `elem_ty`.
+    pub fn mesh_output_at(&mut self, location: u32, max_vertices: u32, elem_ty: Id) -> Variable {
+        let array = self.builder.array(elem_ty, max_vertices.max(1));
+        let id = self.builder.variable(array, StorageClass::Output, None);
+        self.builder.decorate_location(id, location);
+        self.interface.push(id);
+        Variable {
+            id,
+            ty: array,
+            space: StorageClass::Output,
+        }
     }
 
     /// The `GLSL.std.450` set's id, for `OpExtInst`.
@@ -499,12 +567,30 @@ impl Module {
         // without `LocalSize`. The emitter sets the real one from the
         // console's thread group before it finishes (`set_local_size`); this
         // is the single-threaded fallback.
-        if self.stage == Stage::Compute {
+        if matches!(self.stage, Stage::Compute | Stage::Mesh) {
             let [x, y, z] = self.local_size.unwrap_or([1, 1, 1]);
             self.builder.execution_mode(
                 function.id,
                 victory_spirv::ops::ExecutionMode::LocalSize,
                 &[x, y, z],
+            );
+        }
+        if self.stage == Stage::Mesh {
+            let (max_v, max_p) = self.mesh_limits;
+            self.builder.execution_mode(
+                function.id,
+                victory_spirv::ops::ExecutionMode::OutputTrianglesEXT,
+                &[],
+            );
+            self.builder.execution_mode(
+                function.id,
+                victory_spirv::ops::ExecutionMode::OutputVertices,
+                &[max_v],
+            );
+            self.builder.execution_mode(
+                function.id,
+                victory_spirv::ops::ExecutionMode::OutputPrimitivesEXT,
+                &[max_p],
             );
         }
         body(&mut self.builder, function);

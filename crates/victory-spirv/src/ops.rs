@@ -234,6 +234,8 @@ pub enum Op {
     GroupNonUniformShuffle = 345,
     ControlBarrier = 224,
     MemoryBarrier = 225,
+    /// `SPV_EXT_mesh_shader`: `OpSetMeshOutputsEXT` (spirv-as: 5295).
+    SetMeshOutputsEXT = 5295,
 }
 /// A capability the module declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +289,8 @@ pub enum Capability {
     ShaderNonUniform = 5301,
     RuntimeDescriptorArray = 5302,
     ImageRobustAccess = 4484,
+    /// `SPV_EXT_mesh_shader` (spirv-as: 5283).
+    MeshShadingEXT = 5283,
 }
 
 /// The address model the module assumes.
@@ -323,6 +327,8 @@ pub enum ExecutionModel {
     /// `VK_EXT_mesh_shader` (SPIR-V extension `SPV_EXT_mesh_shader`).
     TaskNV = 5267,
     MeshNV = 5268,
+    /// `SPV_EXT_mesh_shader` (spirv-as: 5365).
+    MeshEXT = 5365,
 }
 
 /// The ways an entry point's behaviour is restricted.
@@ -343,9 +349,12 @@ pub enum ExecutionMode {
     InputPoints = 19,
     InputLines = 20,
     InputTriangles = 22,
-    OutputPoints = 26,
+    OutputVertices = 26,
     OutputLineStrip = 27,
     OutputTriangleStrip = 28,
     LocalSizeId = 38,
     SubgroupSize = 35,
+    /// `SPV_EXT_mesh_shader` (spirv-as: 5270, 5298).
+    OutputPrimitivesEXT = 5270,
+    OutputTrianglesEXT = 5298,
 }

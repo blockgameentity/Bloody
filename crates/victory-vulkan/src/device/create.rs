@@ -43,6 +43,13 @@ impl Device {
         &self.device
     }
 
+    /// `VK_EXT_mesh_shader` device loader when the extension is active.
+    pub fn mesh_shader_ext(&self) -> Option<ash::ext::mesh_shader::Device> {
+        self.extensions
+            .mesh_shader
+            .then(|| ash::ext::mesh_shader::Device::load(&self.instance, &self.device))
+    }
+
     /// The adapter this device runs on.
     pub fn physical(&self) -> vk::PhysicalDevice {
         self.physical
@@ -259,6 +266,8 @@ fn open(
         // P1's shader side: `SPV_KHR_untyped_pointers` is what a heap-index
         // access is written with.
         vk::KHR_SHADER_UNTYPED_POINTERS_NAME,
+        // P12: mesh shaders (`VK_EXT_mesh_shader`).
+        vk::EXT_MESH_SHADER_NAME,
         vk::KHR_PIPELINE_BINARY_NAME,
         vk::EXT_MULTI_DRAW_NAME,
         vk::EXT_CONDITIONAL_RENDERING_NAME,
@@ -393,6 +402,7 @@ fn open(
     // from every phase without the device changing.
     let mut heap_features = offered.descriptor_heap_features();
     let mut binary_features = offered.pipeline_binary_features();
+    let mut mesh_features = offered.mesh_shader_features();
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs)
@@ -438,6 +448,10 @@ fn open(
     if enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME) && offered.pipeline_binary {
         binary_features.p_next = chain;
         chain = std::ptr::from_mut(&mut binary_features).cast::<std::ffi::c_void>();
+    }
+    if enabled.contains(&vk::EXT_MESH_SHADER_NAME) && offered.mesh_shader {
+        mesh_features.p_next = chain;
+        chain = std::ptr::from_mut(&mut mesh_features).cast::<std::ffi::c_void>();
     }
     if enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME) {
         heap_features.p_next = chain;
@@ -490,6 +504,7 @@ fn open(
         shader_subgroup_rotate: offered.shader_subgroup_rotate,
         pipeline_robustness: offered.pipeline_robustness,
         pipeline_binary: offered.pipeline_binary && enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME),
+        mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME),
         ray_tracing: offered.ray_tracing,
         ..Extensions::default()
     }

@@ -96,6 +96,8 @@ pub enum BuiltIn {
     FragStencilRefEXT = 5014,
     ResourceHeapEXT = 5123,
     SamplerHeapEXT = 5122,
+    /// `SPV_EXT_mesh_shader` (spirv-as: 5296).
+    PrimitiveTriangleIndicesEXT = 5296,
 }
 
 /// Where a variable lives.
