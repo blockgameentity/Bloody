@@ -367,11 +367,13 @@ pub unsafe extern "win64" fn XMemVirtualFree(
                 .filter(|(base, m)| addr < **base + m.size)
                 .map(|(&base, m)| {
                     let end_limit = base + m.size;
-                    let start = addr & !4095;
+                    // Round inward to whole 4 KiB pages so a sub-page
+                    // decommit never zeroes live data on an adjacent page.
+                    let start = addr.next_multiple_of(4096);
                     let raw_end = if size == 0 {
                         end_limit
                     } else {
-                        addr.saturating_add(size).next_multiple_of(4096)
+                        addr.saturating_add(size) & !4095
                     };
                     let end = raw_end.min(end_limit);
                     (start, end.saturating_sub(start))

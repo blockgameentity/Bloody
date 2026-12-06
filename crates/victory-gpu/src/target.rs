@@ -423,9 +423,14 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     }
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     image(device, resource, &desc)?;
-    let img_desc = {
+    let (img, raw, img_desc) = {
         let targets = TARGETS.lock();
-        targets.as_ref()?.get(&key)?.image.description()
+        let target = targets.as_ref()?.get(&key)?;
+        (
+            std::sync::Arc::clone(&target.image),
+            target.view.raw(),
+            target.image.description(),
+        )
     };
     let needed =
         victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
@@ -436,46 +441,48 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     // a zeroed image, so its view still exists for the draws that sample it.
     let end = crate::resource::readable_end(ptr as u64);
     let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
-    let zeros;
-    let detiled = readable
-        .then(|| {
-            let _t = crate::counters::time(crate::counters::Stage::Detile);
-            linear_mip0(ptr, &desc, needed)
-        })
-        .flatten();
-    let bytes = if readable {
-        // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
-        // mappings, and `needed` is the tightly-packed mip-0 byte size.
-        unsafe { std::slice::from_raw_parts(ptr, needed as usize) }
-    } else {
-        tracing::info!(
-            resource = format_args!("{key:#x}"),
-            at = format_args!("{:#x}", ptr as u64),
-            needed,
-            readable = end.map(|e| e.saturating_sub(ptr as u64)),
-            format = ?img_desc.format,
-            width = img_desc.width,
-            height = img_desc.height,
-            "a texture's memory is not readable for its mip 0: uploading zeros"
-        );
-        zeros = vec![0u8; needed as usize];
-        &zeros[..]
-    };
-    if readable && detiled.is_none() {
-        crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);
-    }
-    let bytes = detiled.as_deref().unwrap_or(bytes);
-    let (img, raw) = {
-        let targets = TARGETS.lock();
-        let target = targets.as_ref()?.get(&key)?;
-        (std::sync::Arc::clone(&target.image), target.view.raw())
-    };
-    let uploading = crate::counters::time(crate::counters::Stage::Upload);
-    let sent = victory_vulkan::upload::upload(device, &img, bytes);
-    uploading.done();
-    if let Err(why) = sent {
-        tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
-        return None;
+    let gpu_detiled = readable && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0);
+    if !gpu_detiled {
+        let zeros;
+        let detiled = readable
+            .then(|| {
+                let _t = crate::counters::time(crate::counters::Stage::Detile);
+                linear_mip0(ptr, &desc, needed)
+            })
+            .flatten();
+        let bytes = if readable {
+            // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
+            // mappings, and `needed` is the tightly-packed mip-0 byte size.
+            unsafe { std::slice::from_raw_parts(ptr, needed as usize) }
+        } else {
+            tracing::info!(
+                resource = format_args!("{key:#x}"),
+                at = format_args!("{:#x}", ptr as u64),
+                needed,
+                readable = end.map(|e| e.saturating_sub(ptr as u64)),
+                format = ?img_desc.format,
+                width = img_desc.width,
+                height = img_desc.height,
+                "a texture's memory is not readable for its mip 0: uploading zeros"
+            );
+            zeros = vec![0u8; needed as usize];
+            &zeros[..]
+        };
+        if readable && detiled.is_none() {
+            crate::counters::memory::read(
+                crate::counters::memory::Reader::Upload,
+                ptr as u64,
+                needed,
+            );
+        }
+        let bytes = detiled.as_deref().unwrap_or(bytes);
+        let uploading = crate::counters::time(crate::counters::Stage::Upload);
+        let sent = victory_vulkan::upload::upload(device, &img, bytes);
+        uploading.done();
+        if let Err(why) = sent {
+            tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
+            return None;
+        }
     }
     crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
     uploaded(key, ptr as u64, span(&desc, needed), &desc);
