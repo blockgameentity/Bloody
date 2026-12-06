@@ -477,7 +477,8 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             if let Some(mut list) = super::vulkan(this) {
                 list.stream_mut().push(command);
-                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                let offset = super::roots::offset_for(this, false);
+                if let Some(sets) = crate::pipeline::vulkan::sets_command_at(offset) {
                     list.stream_mut().push(sets);
                 }
             }

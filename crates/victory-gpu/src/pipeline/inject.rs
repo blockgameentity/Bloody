@@ -45,6 +45,8 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
     }
     let mut opened = 0usize;
     let mut null = 0usize;
+    let mut last_graphics_sets: Option<Command> = None;
+    let graphics_point = victory_vulkan::stream::handles::graphics();
     // The formats of the pass a recorded null bind belongs to. A title often
     // binds after `BeginTarget`, so the following command is not the opening.
     let mut current_opening: Option<Command> = None;
@@ -52,6 +54,15 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
     // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * 16);
     for command in commands {
+        match &command {
+            Command::PushDescriptorBuffer { point, .. }
+            | Command::BindDescriptorSets { point, .. }
+                if *point == graphics_point =>
+            {
+                last_graphics_sets = Some(command.clone());
+            }
+            _ => {}
+        }
         let put: SmallVec<[Command; 16]> = if opens_pass(&command) {
             let at = if per_open { &*draw.opens[opened] } else { &**draw };
             opened += 1;
@@ -59,7 +70,7 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
                 edges::opening_without_pipeline();
                 SmallVec::new()
             } else {
-                at_opening(at, &command, true)
+                at_opening(at, &command, true, last_graphics_sets.as_ref())
             }
         } else {
             SmallVec::new()
@@ -97,7 +108,12 @@ fn null_bind(command: &Command) -> bool {
 
 /// What goes in after the command `opening`, which opens a pass, for the list
 /// state `draw` held there.
-fn at_opening(draw: &State, opening: &Command, submission: bool) -> SmallVec<[Command; 16]> {
+fn at_opening(
+    draw: &State,
+    opening: &Command,
+    submission: bool,
+    stream_sets: Option<&Command>,
+) -> SmallVec<[Command; 16]> {
     let mut put = SmallVec::new();
     let Some((bind, shaders)) = &draw.bind else {
         return put;
@@ -139,8 +155,9 @@ fn at_opening(draw: &State, opening: &Command, submission: bool) -> SmallVec<[Co
         }
     }));
     // And the descriptor sets that bind belongs with: a pipeline
-    // without them is `-08600`.
-    if let Some(sets) = super::vulkan::sets_command() {
+    // without them is `-08600`. Prefer this stream's own last graphics sets
+    // so we never stomp them with another concurrently-recording list's slice.
+    if let Some(sets) = stream_sets.cloned().or_else(super::vulkan::sets_command) {
         put.push(sets);
     }
     // The dynamic state the pipeline leaves to the list, for *this* pass:

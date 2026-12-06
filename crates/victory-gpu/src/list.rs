@@ -1485,7 +1485,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 match command {
                     Some(command) => {
                         list.stream_mut().push(command);
-                        let offset = roots::compute_offset();
+                        let offset = roots::offset_for(this, true);
                         if let Some(sets) = crate::pipeline::compute::sets_command(offset) {
                             list.stream_mut().push(sets);
                         }
@@ -1522,7 +1522,8 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
                 // a pipeline and no descriptor set is `-08600`.
-                if let Some(sets) = crate::pipeline::vulkan::sets_command() {
+                let offset = roots::offset_for(this, false);
+                if let Some(sets) = crate::pipeline::vulkan::sets_command_at(offset) {
                     list.stream_mut().push(sets);
                 }
                 list.stream_mut().extend(state);

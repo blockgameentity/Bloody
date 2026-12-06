@@ -36,6 +36,10 @@ pub(crate) enum Root {
 struct Tables {
     /// Graphics (`[0]`) and compute (`[1]`) root arguments per command list.
     lists: HashMap<usize, [[Root; SLOTS]; 2]>,
+    /// Last published parameters-ring offset per command list (graphics `[0]`,
+    /// compute `[1]`), so `SetPipelineState` / `OMSetRenderTargets` on one
+    /// list never rebinds another concurrently-recording thread's root slice.
+    offsets: HashMap<usize, [Option<u32>; 2]>,
     /// Most recent graphics/compute snapshot for [`publish`] (`queue.rs`) and
     /// [`parameters`] (`frame_dump`).
     last: [[Root; SLOTS]; 2],
@@ -45,6 +49,7 @@ impl Tables {
     fn new() -> Self {
         Self {
             lists: HashMap::new(),
+            offsets: HashMap::new(),
             last: [[Root::None; SLOTS]; 2],
         }
     }
@@ -117,6 +122,7 @@ pub(crate) fn set(compute: bool, slot: u32, address: u64) {
 pub(crate) fn clear_list(list: super::This) {
     with_tables(|t| {
         t.lists.remove(&(list as usize));
+        t.offsets.remove(&(list as usize));
     });
 }
 
@@ -125,6 +131,9 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
     with_tables(|t| {
         if let Some(entry) = t.lists.get_mut(&(list as usize)) {
             entry[which(compute)] = [Root::None; SLOTS];
+        }
+        if let Some(offs) = t.offsets.get_mut(&(list as usize)) {
+            offs[which(compute)] = None;
         }
     });
 }
@@ -331,13 +340,19 @@ pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
         t.last[which(compute)] = roots;
         roots
     });
-    if compute {
+    let at = if compute {
         let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots));
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
         at
     } else {
         publish_graphics(&roots)
-    }
+    };
+    with_tables(|t| {
+        t.offsets
+            .entry(list as usize)
+            .or_insert([None, None])[which(compute)] = Some(at);
+    });
+    at
 }
 
 fn publish_graphics(roots: &[Root; SLOTS]) -> u32 {
@@ -381,8 +396,26 @@ pub(crate) fn publish_compute() -> u32 {
 }
 
 /// The slice the compute root arguments in force were last written to.
+#[allow(dead_code)]
 pub(crate) fn compute_offset() -> u32 {
     COMPUTE_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last parameters-ring slice published for `list` at `compute`/`graphics`,
+/// falling back to the global offset only if `list` has not published yet.
+pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
+    let found = with_tables(|t| {
+        t.offsets
+            .get(&(list as usize))
+            .and_then(|o| o[which(compute)])
+    });
+    found.unwrap_or_else(|| {
+        if compute {
+            COMPUTE_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            victory_vulkan::pipeline::last_parameters_offset()
+        }
+    })
 }
 
 /// The root arguments in force as the device addresses a shader reads.
