@@ -20,10 +20,17 @@
 /// "let glibc decide" answer, which is why [`parse`] refuses it.
 const RANGE: std::ops::RangeInclusive<i32> = 1..=1024;
 
-/// `M_ARENA_MAX` from libc: mallopt's parameter name, not exported by every
-/// target's `libc`, so it is spelled here (Linux/UAPI `-8`).
+/// `M_ARENA_MAX`, `M_MMAP_THRESHOLD`, `M_TRIM_THRESHOLD` for glibc `mallopt`.
 #[cfg(target_env = "gnu")]
 const M_ARENA_MAX: std::ffi::c_int = -8;
+#[cfg(target_env = "gnu")]
+const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+#[cfg(target_env = "gnu")]
+const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+
+/// Sane default arena cap (4 × 64 MiB max instead of 129 × 64 MiB = 8+ GiB
+/// from `libnvidia-glcore` shader compiles across many threads).
+const DEFAULT_ARENAS: i32 = 4;
 
 /// What `VICTORY_ARENA_MAX` asks for, if it asks for anything.
 ///
@@ -75,12 +82,24 @@ pub fn parse(value: Option<&str>) -> Option<i32> {
 /// there is nothing to cap: the variable is read and reported but not acted on.
 pub fn limit_arenas() -> Option<i32> {
     let requested = std::env::var("VICTORY_ARENA_MAX").ok();
-    let arenas = parse(requested.as_deref())?;
+    if requested.as_deref().is_some_and(|v| v.trim() == "0") {
+        tracing::info!("VICTORY_ARENA_MAX=0: glibc arena count left uncapped");
+        return None;
+    }
+    let arenas = parse(requested.as_deref()).unwrap_or(DEFAULT_ARENAS);
     #[cfg(target_env = "gnu")]
     {
-        // SAFETY: `mallopt` takes two integers; M_ARENA_MAX only reads the
-        // second, and it is already clamped to a count glibc accepts.
-        let applied = unsafe { libc::mallopt(M_ARENA_MAX, arenas) };
+        // SAFETY: `mallopt` takes two integers; `arenas` is clamped to 1..=1024.
+        // Setting `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD` to 128 KiB ensures
+        // large temporary shader-compile allocations in `libnvidia-glcore` are
+        // `munmap`ped back to the OS immediately on `free()` instead of
+        // remaining pinned inside 64 MiB glibc arenas.
+        let applied = unsafe {
+            let ok = libc::mallopt(M_ARENA_MAX, arenas);
+            libc::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            libc::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+            ok
+        };
         if applied == 0 {
             tracing::warn!(
                 arenas,

@@ -85,6 +85,25 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
             e.1 += v.pss * b / total;
         }
     }
+    if out.get("other.anon").is_some_and(|&(_, pss)| pss > (2 << 20)) {
+        let mut big: Vec<(u64, u64, u64)> = vmas
+            .iter()
+            .filter(|v| backing(&v.path) == "anon" && v.pss > 4096 && overlap(v.start, v.end)[3] > 0)
+            .map(|v| (v.pss, v.start, v.end))
+            .collect();
+        big.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<String> = big
+            .iter()
+            .take(6)
+            .map(|&(pss, s, e)| format!("{s:#x}..{e:#x}({}MiB/{}MiB)", pss >> 10, (e - s) >> 20))
+            .collect();
+        tracing::info!(
+            other_anon_mib = out["other.anon"].1 >> 10,
+            vma_count = big.len(),
+            top = %top.join(", "),
+            "smaps: top other.anon VMAs"
+        );
+    }
     let _ = Class::Other;
     out
 }
