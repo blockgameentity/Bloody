@@ -166,6 +166,18 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
         }
     }
     if count > 0 {
+        // Reclaim excess host HashMap/HashSet capacity after large LRU evictions
+        // so `other.mimalloc` shrinks alongside VRAM.
+        if let Some(targets) = TARGETS.lock().as_mut()
+            && targets.capacity() > targets.len().saturating_mul(4).max(4096)
+        {
+            targets.shrink_to(targets.len().saturating_mul(2).max(2048));
+        }
+        if let Some(uploaded) = UPLOADED.lock().as_mut()
+            && uploaded.capacity() > uploaded.len().saturating_mul(4).max(4096)
+        {
+            uploaded.shrink_to(uploaded.len().saturating_mul(2).max(2048));
+        }
         let total = EVICTED_TOTAL.fetch_add(count, Ordering::Relaxed) + count;
         tracing::info!(
             evicted = count,

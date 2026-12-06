@@ -44,6 +44,9 @@ pub(crate) struct Target {
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
+    /// O14 mip shift applied when allocating the host Vulkan image (0 normally,
+    /// 1 when a `>= 1024` read-only placed texture starts at console mip 1).
+    pub(crate) mip_shift: u32,
     /// Last frame index that sampled or created this target (for P6 LRU eviction).
     pub(crate) last_used_frame: u64,
     /// Estimated VRAM footprint in bytes (for P6 LRU eviction).
@@ -201,6 +204,7 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             view,
             firsts: Vec::new(),
             from: 0,
+            mip_shift: 0,
             last_used_frame: crate::frame::current(),
             vram_bytes,
         },
@@ -441,7 +445,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     // a zeroed image, so its view still exists for the draws that sample it.
     let end = crate::resource::readable_end(ptr as u64);
     let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
-    let gpu_detiled = readable && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0);
+    let gpu_detiled = readable && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
     if !gpu_detiled {
         let zeros;
         let detiled = readable

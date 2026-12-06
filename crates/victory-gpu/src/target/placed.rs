@@ -23,6 +23,19 @@ use super::made::{linear_mip0, uploaded};
 use super::{TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
+/// O14: Returns `1` for large (`>= 1024`) read-only placed textures with at
+/// least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less
+/// detile work). Enabled by default; `VICTORY_MIP_CLAMP=0` opts out.
+fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| !std::env::var_os("VICTORY_MIP_CLAMP").is_some_and(|v| v == "0"));
+    if enabled && has_layout && desc.mip_clamp_eligible() {
+        1
+    } else {
+        0
+    }
+}
+
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr` whose
 /// view starts at mip `first`, creating its Vulkan image and uploading its
 /// levels through the staging ring on first use.
@@ -32,10 +45,13 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     }
     let key = addr as usize;
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
+    let wanted_shift = mip_clamp_shift(desc, texture.is_some());
+    let eff_first = first.max(wanted_shift);
     let base = match &texture {
-        Some(t) if first > 0 => crate::resource::read_from(&t.planes[0].layout, first),
+        Some(t) if eff_first > 0 => crate::resource::read_from(&t.planes[0].layout, eff_first),
         _ => 0,
     };
+    let mip_shift = wanted_shift.min(base);
     {
         let mut targets = TARGETS.lock();
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
@@ -66,18 +82,19 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     }
     let frame = crate::frame::current();
     super::residency::evict_lru_if_over_budget(frame);
-    image(device, key as This, desc)?;
+    let alloc_desc = desc.mip_shifted(mip_shift);
+    image(device, key as This, &alloc_desc)?;
     let (img, img_desc) = {
         let targets = TARGETS.lock();
         let img = std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image);
         let d = img.description();
         (img, d)
     };
-    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &img, addr, desc, base);
+    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &img, addr, desc, base, mip_shift);
     if !gpu_detiled {
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
         let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
-        let rest = levels(addr, desc, img_desc, base);
+        let rest = levels(addr, desc, img_desc, base, mip_shift);
         detiling.done();
         let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
         if let Some(detiled) = &mip0 {
@@ -103,6 +120,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
         target.from = base;
+        target.mip_shift = mip_shift;
         view_from(device, target, base)?
     };
     let span = match &texture {
@@ -123,34 +141,36 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     Some((raw, true))
 }
 
-/// The view of `target` that starts at mip `base`: the whole one for 0, else
-/// one made for it (kept with the target).
+/// The view of `target` that starts at mip `base`: the whole one for 0 (or
+/// `base <= target.mip_shift`), else one made for it (kept with the target).
 fn view_from(device: &Device, target: &mut Target, base: u32) -> Option<u64> {
-    if base == 0 {
+    let rel = base.saturating_sub(target.mip_shift);
+    if rel == 0 {
         return Some(target.view.raw());
     }
-    if let Some((_, view)) = target.firsts.iter().find(|(b, _)| *b == base) {
+    if let Some((_, view)) = target.firsts.iter().find(|(b, _)| *b == rel) {
         return Some(view.raw());
     }
     let d = target.image.description();
-    if base >= d.mips {
+    if rel >= d.mips {
         return None;
     }
-    let range = target.image.whole().base_mip_level(base).level_count(d.mips - base);
+    let range = target.image.whole().base_mip_level(rel).level_count(d.mips - rel);
     let view = ImageView::with_range(device, &target.image, range, d.format).ok()?;
     let raw = view.raw();
-    target.firsts.push((base, view));
+    target.firsts.push((rel, view));
     Some(raw)
 }
 
 /// Every level from mip `base` on (all layers), detiled from the texture's
-/// memory, as `((mip, layer), tight rows)`; without mip 0 of layer 0, which the
-/// caller has. Empty when there are none or they cannot be read (logged).
-fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description, base: u32) -> Vec<((u32, u32), Vec<u8>)> {
+/// memory, as `((mip - mip_shift, layer), tight rows)`; without mip 0 of layer
+/// 0, which the caller has. Empty when there are none or they cannot be read.
+fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description, base: u32, mip_shift: u32) -> Vec<((u32, u32), Vec<u8>)> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LEVELS: AtomicU64 = AtomicU64::new(0);
     static FAILED: AtomicU64 = AtomicU64::new(0);
-    if base == 0 && d.mips <= 1 && d.layers <= 1 {
+    let orig_mips = d.mips + mip_shift;
+    if base == 0 && orig_mips <= 1 && d.layers <= 1 {
         return Vec::new();
     }
     let fail = |why: &str| {
@@ -160,7 +180,7 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
                 addr = format_args!("{addr:#x}"),
                 why,
                 failed = n,
-                mips = d.mips,
+                mips = orig_mips,
                 layers = d.layers,
                 base,
                 "a placed texture's levels were not uploaded: they show what the image's memory held"
@@ -183,7 +203,7 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
     let element = layout.desc.element_bytes as usize;
     let mut out = Vec::with_capacity((d.mips * d.layers) as usize);
     for layer in 0..d.layers {
-        for mip in base..d.mips {
+        for mip in base..orig_mips {
             if (mip, layer) == (0, 0) {
                 continue;
             }
@@ -196,7 +216,7 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
             if layout.detile(tiled, mip, layer, &mut rows, row, len).is_err() {
                 return fail("detile refused");
             }
-            out.push(((mip, layer), rows));
+            out.push(((mip - mip_shift, layer), rows));
         }
     }
     let n = LEVELS.fetch_add(out.len() as u64, Relaxed) + out.len() as u64;

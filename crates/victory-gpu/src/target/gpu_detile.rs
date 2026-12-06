@@ -45,6 +45,7 @@ pub(crate) fn try_detile_gpu(
     addr: u64,
     desc: &crate::resource::ResourceDesc,
     base: u32,
+    mip_shift: u32,
 ) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static DONE: AtomicU64 = AtomicU64::new(0);
@@ -87,9 +88,10 @@ pub(crate) fn try_detile_gpu(
     let s8 = spirv_8b();
     let s16 = spirv_16b();
 
-    let mut dispatches = Vec::with_capacity(((d.mips - base) * d.layers) as usize);
+    let orig_mips = d.mips + mip_shift;
+    let mut dispatches = Vec::with_capacity(((orig_mips.saturating_sub(base)) * d.layers) as usize);
     for layer in 0..d.layers {
-        for mip in base..d.mips {
+        for mip in base..orig_mips {
             let Some(p) = layout.detile_params(mip, layer) else {
                 return false;
             };
@@ -118,7 +120,7 @@ pub(crate) fn try_detile_gpu(
             let mut push_bytes = [0u8; victory_vulkan::detile::PUSH_BYTES];
             push_bytes.copy_from_slice(bytemuck::bytes_of(&push));
             dispatches.push(victory_vulkan::detile::DetileDispatch {
-                mip,
+                mip: mip - mip_shift,
                 layer,
                 width_blocks: p.width,
                 height_blocks: p.height,

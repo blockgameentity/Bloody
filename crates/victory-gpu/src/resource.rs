@@ -141,6 +141,27 @@ impl ResourceDesc {
         self.flags & (1 | 2 | 4) != 0
     }
 
+    /// O14: Returns whether this read-only texture is eligible for mip-clamped
+    /// initial load (`>= 1024` in width or height with at least 3 mips).
+    pub(crate) fn mip_clamp_eligible(&self) -> bool {
+        !self.gpu_writable()
+            && self.mip_levels >= 3
+            && (self.width >= 1024 || self.height >= 1024)
+    }
+
+    /// Returns a copy of this description shifted down by `shift` mip levels.
+    pub(crate) fn mip_shifted(&self, shift: u32) -> Self {
+        if shift == 0 {
+            return *self;
+        }
+        Self {
+            width: (self.width >> shift).max(1),
+            height: (self.height >> shift).max(1),
+            mip_levels: (u32::from(self.mip_levels).saturating_sub(shift)).max(1) as u16,
+            ..*self
+        }
+    }
+
     /// This description as the backend's translation sees it.
     ///
     /// The console's fields are plain numbers in the console's numbering, and
