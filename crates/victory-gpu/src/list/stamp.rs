@@ -58,6 +58,14 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
+    // The title's descriptor-heap page allocator (`+0x4e9b480`) stores 24-byte
+    // cleanup linked-list nodes at the tail of each 64 KiB page (`page_end -
+    // 0x18`, `-0x30`, `-0x48`). Never stamp in-place into the last 256 bytes of
+    // a 64 KiB page so we cannot overwrite `node->next = NULL` with a texture
+    // slot index (fixes `+0x4e9b4b2` with `r15 = 0x1d5` / `0x23dcd`).
+    if (slot_addr & 0xffff) >= 0xff00 {
+        return Stamp::Nothing;
+    }
     crate::counters::stamp_called();
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
         // Empty or non-record slot: settled for its current words; `heap_roots`

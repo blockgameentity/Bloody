@@ -39,16 +39,24 @@ struct Books {
     shown: AHashMap<(usize, usize), Vec<usize>>,
 }
 
-/// The books, behind one lock.
-static BOOKS: Mutex<Option<Books>> = Mutex::new(None);
+/// The books, behind a reader-writer lock so concurrent DirectStorage workers
+/// calling [`shown_ranges`] never contend with each other.
+static BOOKS: std::sync::OnceLock<parking_lot::RwLock<Books>> = std::sync::OnceLock::new();
 
-fn books() -> parking_lot::MappedMutexGuard<'static, Books> {
-    static REGISTERED: std::sync::Once = std::sync::Once::new();
-    REGISTERED.call_once(|| {
+fn books_lock() -> &'static parking_lot::RwLock<Books> {
+    BOOKS.get_or_init(|| {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
-    });
-    parking_lot::MutexGuard::map(BOOKS.lock(), |b| b.get_or_insert_with(Books::default))
+        parking_lot::RwLock::new(Books::default())
+    })
+}
+
+fn books() -> parking_lot::RwLockWriteGuard<'static, Books> {
+    books_lock().write()
+}
+
+fn books_read() -> parking_lot::RwLockReadGuard<'static, Books> {
+    books_lock().read()
 }
 
 /// The GPU side's question: which pages does this title address show?
@@ -244,7 +252,40 @@ pub(super) fn forget(start: usize, len: usize) {
 
 /// Every address `slice` is shown at.
 pub(super) fn shown_at(slice: &PageSlice) -> Vec<usize> {
-    books().shown.get(&key(slice)).cloned().unwrap_or_default()
+    books_read().shown.get(&key(slice)).cloned().unwrap_or_default()
+}
+
+/// Collects every virtual address where `slices` are shown under a single
+/// shared read lock and coalesces contiguous 64 KiB pages into `(base, len)`
+/// ranges so `dstorage` workers never contend on a global mutex.
+pub(super) fn shown_ranges(slices: &[PageSlice]) -> Vec<(usize, usize)> {
+    let guard = books_read();
+    let mut addrs: Vec<usize> = Vec::new();
+    for slice in slices {
+        if let Some(list) = guard.shown.get(&key(slice)) {
+            addrs.extend_from_slice(list);
+        }
+    }
+    drop(guard);
+    if addrs.is_empty() {
+        return Vec::new();
+    }
+    addrs.sort_unstable();
+    addrs.dedup();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut run_start = addrs[0];
+    let mut run_len = PAGE;
+    for &a in &addrs[1..] {
+        if a == run_start + run_len {
+            run_len += PAGE;
+        } else {
+            out.push((run_start, run_len));
+            run_start = a;
+            run_len = PAGE;
+        }
+    }
+    out.push((run_start, run_len));
+    out
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well, in

@@ -594,19 +594,22 @@ fn note_write(slices: &[PageSlice], within: usize, len: usize) {
     let touched = &slices[..(within + len).div_ceil(PAGE)];
     // An image the GPU side made from these pages, wherever they are shown,
     // is made again from the new bytes (`victory_gpu::remap`).
-    // Which class of memory the bytes landed in, by where the first page is shown.
-    if let Some(first) = touched.first() {
-        let at = super::alias::shown_at(first).first().copied().unwrap_or(0);
+    let ranges = super::alias::shown_ranges(touched);
+    if let Some(&(first_at, _)) = ranges.first() {
         victory_gpu::counters::memory::wrote(
             victory_gpu::counters::memory::Writer::DStorage,
-            at as u64,
+            first_at as u64,
+            len as u64,
+        );
+    } else {
+        victory_gpu::counters::memory::wrote(
+            victory_gpu::counters::memory::Writer::DStorage,
+            0,
             len as u64,
         );
     }
-    for slice in touched {
-        for at in super::alias::shown_at(slice) {
-            victory_gpu::remap::memory_written(at as u64, PAGE as u64);
-        }
+    for (at, span) in ranges {
+        victory_gpu::remap::memory_written(at as u64, span as u64);
     }
 }
 
