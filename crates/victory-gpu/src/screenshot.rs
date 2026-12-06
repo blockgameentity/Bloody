@@ -70,6 +70,21 @@ fn wants_frame(which: &str, number: u64) -> bool {
         let previous = LAST_SECOND.swap(now, std::sync::atomic::Ordering::Relaxed);
         return previous == u64::MAX || now != previous;
     }
+    if let Some(secs) = which.strip_prefix("after:")
+        && let Ok(wait_s) = secs.parse::<u64>()
+    {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let elapsed = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+        if elapsed < wait_s {
+            return false;
+        }
+        let previous = LAST_SECOND.load(std::sync::atomic::Ordering::Relaxed);
+        if previous == u64::MAX || elapsed >= previous.saturating_add(15) {
+            LAST_SECOND.store(elapsed, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        return false;
+    }
     if let Some(every) = which.strip_prefix("every:") {
         return every.parse::<u64>().is_ok_and(|n| n != 0 && number.is_multiple_of(n));
     }

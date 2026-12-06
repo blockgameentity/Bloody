@@ -56,7 +56,7 @@ use parking_lot::Mutex;
 /// constants are checked equal by `sanitize_tests`
 /// (`the_host_bound_matches_the_emitters`), so a change on either side fails
 /// here rather than silently truncating a shader's view of the table.
-pub const MAX_ENTRIES: usize = 128;
+pub const MAX_ENTRIES: usize = 256;
 
 /// Bytes of one entry: `base` then `span`, both `u64`.
 pub const ENTRY_BYTES: usize = 16;

@@ -274,10 +274,29 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
     NAMES.iter().enumerate().map(|(i, n)| (*n, if i == 11 { PINNED.load(Relaxed) } else { COUNTS[i].load(Relaxed) }))
 }
 
+fn default_cap_mib() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                let total_mib = kib / 1024;
+                return (total_mib / 2).clamp(6144, 16384);
+            }
+        }
+    }
+    6144
+}
+
 fn cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("VICTORY_PHYS_IMPORT_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6144) << 20
+        std::env::var("VICTORY_PHYS_IMPORT_MAX_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(default_cap_mib)
+            << 20
     })
 }
 

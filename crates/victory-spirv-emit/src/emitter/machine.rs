@@ -60,6 +60,22 @@ pub(crate) fn machine_budget() -> i32 {
     })
 }
 
+/// Tighter step budget for `Stage::Mesh` state-machine shaders, where every
+/// iteration executes two workgroup barriers (`mesh_sync_step`). Real meshlets
+/// finish in ~40-200 steps; capping at 2048 (overridable via
+/// `VICTORY_MESH_BUDGET`) prevents a stuck indirect mesh draw from exceeding
+/// NVIDIA's 2 s preemption watchdog (`Xid 109`).
+pub(crate) fn mesh_machine_budget() -> i32 {
+    static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_MESH_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|n| *n >= 0)
+            .unwrap_or(2048)
+    })
+}
+
 /// The counter that bounds one structured loop, and where it leaves.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoopCounter {
@@ -125,7 +141,11 @@ impl<'a> Emitter<'a> {
         if is_mesh {
             self.mesh_sync_init(b);
         }
-        let budget = machine_budget();
+        let budget = if is_mesh {
+            mesh_machine_budget()
+        } else {
+            machine_budget()
+        };
         let steps = self.new_variable(b, self.types.i32_);
         b.store(steps, zero);
         let block = b.at(header);

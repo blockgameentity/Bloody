@@ -215,15 +215,18 @@ impl<'a> Emitter<'a> {
         // end to bound, so it is refused whatever the table says.
         let wrapped = b.ult(bool_, end, addr);
         let finite = b.logical_not(bool_, wrapped);
-        // A loop over the `min(count, MAX_RANGES)` entries in use, stopping at
-        // the first that holds the access. Emitted once per module as a
-        // `DONT_INLINE` helper function instead of inlining at every access.
+        // Binary search over the `min(count, MAX_RANGES)` sorted, disjoint
+        // entries (at most `ceil(log2(MAX_RANGES + 1))` = 9 steps for 256
+        // ranges instead of a 256-step linear scan). Emitted once per module
+        // as a `DONT_INLINE` helper function.
         let most = b.constant_u32(MAX_RANGES);
         let over = b.ugt(bool_, count, most);
         let used = b.select(count_ty, over, most, count);
-        let index = self.new_variable(b, count_ty);
+        let lo_var = self.new_variable(b, count_ty);
+        let hi_var = self.new_variable(b, count_ty);
         let first = b.constant_u32(0);
-        b.store(index, first);
+        b.store(lo_var, first);
+        b.store(hi_var, used);
         let header = b.reserve_label().label;
         let body = b.reserve_label().label;
         let next = b.reserve_label().label;
@@ -234,8 +237,9 @@ impl<'a> Emitter<'a> {
 
         b.label(header);
         self.block = header;
-        let i = b.load(count_ty, index);
-        let more = b.ult(bool_, i, used);
+        let lo = b.load(count_ty, lo_var);
+        let hi = b.load(count_ty, hi_var);
+        let more = b.ult(bool_, lo, hi);
         let found = b.load(bool_, admitted);
         let searching = b.logical_not(bool_, found);
         let go = b.logical_and(bool_, more, searching);
@@ -244,8 +248,11 @@ impl<'a> Emitter<'a> {
 
         b.label(body);
         self.block = body;
+        let one = b.constant_u32(1);
+        let sum = b.iadd(count_ty, lo, hi);
+        let mid = b.shift_right_logical(count_ty, sum, one);
         let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
-        let at = b.shift_left(count_ty, i, shift);
+        let at = b.shift_left(count_ty, mid, shift);
         let eight = b.constant_u32(8);
         let span_at = b.iadd(count_ty, at, eight);
         let entry = self.word_at(b, dwords, at);
@@ -256,13 +263,16 @@ impl<'a> Emitter<'a> {
         let bounded = b.logical_and(bool_, above, below);
         let holds = b.logical_and(bool_, bounded, finite);
         b.store(admitted, holds);
+        let less = b.ult(bool_, addr, entry);
+        let mid_plus_1 = b.iadd(count_ty, mid, one);
+        let next_lo = b.select(count_ty, less, lo, mid_plus_1);
+        let next_hi = b.select(count_ty, less, mid, hi);
+        b.store(lo_var, next_lo);
+        b.store(hi_var, next_hi);
         b.branch(next_block);
 
         b.label(next);
         self.block = next;
-        let one = b.constant_u32(1);
-        let i_next = b.iadd(count_ty, i, one);
-        b.store(index, i_next);
         b.branch(header_block);
 
         b.label(done);
