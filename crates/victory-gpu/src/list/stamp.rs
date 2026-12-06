@@ -26,31 +26,31 @@ pub(crate) enum Stamp {
 }
 
 /// Writes the buffer byte size at `+12` and device address at `+16` of the slot
-/// at `slot_addr`.
-fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) {
+/// at `slot_addr`. Refuses to touch the slot if `+28` is non-zero (indicating
+/// the guest recycled the descriptor-heap page for a 64-bit pointer).
+fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) -> bool {
     // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
     // (verified by `descriptor::view_of_record` and `slot_readable`): bytes
     // 12..16 hold the buffer byte length (0 for textures/unknown) and bytes
     // 16..24 hold the resolved buffer device address.
+    let hi = unsafe { ((slot_addr + 28) as *const u32).read_unaligned() };
+    if hi != 0 {
+        return false;
+    }
     unsafe {
         ((slot_addr + 12) as *mut u32).write_unaligned(byte_size);
         ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
     }
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 12, 12);
+    true
 }
 
 /// Writes the buffer byte size at `+12`, buffer address at `+16`, and texture
-/// slot at `+24` of the slot at `slot_addr`. Refuses to overwrite `+24..+32` if
-/// the high 32 bits at `+28` are non-zero (which indicates the guest recycled
-/// the descriptor heap page for a 64-bit pointer such as the page allocator's
-/// cleanup node at `page_end - 0x48`, preventing `+0x4e9b4b2`).
+/// slot at `+24` of the slot at `slot_addr`.
 fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
-    // SAFETY: `slot_addr` is a verified 32-byte CBV/SRV/UAV descriptor slot.
-    let hi = unsafe { ((slot_addr + 28) as *const u32).read_unaligned() };
-    if hi != 0 {
+    if !write_addr(slot_addr, dev_addr, byte_size) {
         return;
     }
-    write_addr(slot_addr, dev_addr, byte_size);
     tex_lazy::store_slot(slot_addr, tex_slot);
 }
 
@@ -137,7 +137,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         return Stamp::Nothing;
     }
     if let Some(want) = owed {
-        write_addr(slot_addr, dev_addr, byte_size);
+        if !write_addr(slot_addr, dev_addr, byte_size) {
+            return Stamp::Nothing;
+        }
         if tex_lazy::owe(slot_addr, want, dev_addr) {
             return Stamp::Owed;
         }

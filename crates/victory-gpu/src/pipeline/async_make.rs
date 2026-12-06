@@ -66,8 +66,9 @@ impl Lane {
     fn workers(self) -> usize {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         match self {
-            // 2 dedicated workers for fullscreen post/tonemap/present passes.
-            Lane::FastGraphics => 2,
+            // 4 dedicated workers for non-mesh VS+PS passes (deferred lighting,
+            // sky, fullscreen post/tonemap/present) — tiny shaders, low RAM.
+            Lane::FastGraphics => 4,
             // Cap concurrent pipeline compilers so `libnvidia-glcore` does not
             // multiply transient compiler IR RAM across many simultaneous threads.
             Lane::Graphics => (cores / 6).clamp(2, 4),

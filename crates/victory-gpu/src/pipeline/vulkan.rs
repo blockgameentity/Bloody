@@ -247,6 +247,9 @@ pub(crate) fn bind_for(
                     .iter()
                     .all(|s| s.stage != "mesh" && s.stage != "amplification");
                 let post_or_present = non_mesh && color.len() == 1 && depth.is_none();
+                // Prioritize HDR scene lighting/sky (`R16G16B16A16_SFLOAT` = 97)
+                // ahead of weathering/decal passes on `FastGraphics`.
+                let lighting_or_sky = non_mesh && color.first() == Some(&97);
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
@@ -257,7 +260,7 @@ pub(crate) fn bind_for(
                         let _ = slot_job.cell.set(made);
                         super::counters::publish();
                     });
-                    if post_or_present {
+                    if post_or_present || lighting_or_sky {
                         super::async_make::submit_front(job);
                     } else if non_mesh {
                         super::async_make::submit_to(super::async_make::Lane::FastGraphics, job);
