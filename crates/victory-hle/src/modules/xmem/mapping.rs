@@ -359,39 +359,12 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     }
     let addr = address as usize;
     if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
-        let span = {
-            let mappings = MAPPINGS.lock();
-            mappings
-                .range(..=addr)
-                .next_back()
-                .filter(|(base, m)| addr < **base + m.size)
-                .map(|(&base, m)| {
-                    let end_limit = base + m.size;
-                    // Round inward to whole 4 KiB pages so a sub-page
-                    // decommit never zeroes live data on an adjacent page.
-                    let start = addr.next_multiple_of(4096);
-                    let raw_end = if size == 0 {
-                        end_limit
-                    } else {
-                        addr.saturating_add(size) & !4095
-                    };
-                    let end = raw_end.min(end_limit);
-                    (start, end.saturating_sub(start))
-                })
-        };
-        if let Some((start, len)) = span
-            && len > 0
-        {
-            #[cfg(target_os = "linux")]
-            // SAFETY: `[start, start + len)` lies inside a live anonymous
-            // `MAP_PRIVATE` mapping we own; `MADV_DONTNEED` zeroes and returns
-            // its physical pages without unmapping the VMA.
-            unsafe {
-                libc::madvise(start as *mut c_void, len, libc::MADV_DONTNEED);
-            }
-            #[cfg(target_os = "linux")]
-            maybe_trim_host_heap();
-        }
+        // Keep the backing pages intact on sub-range `MEM_DECOMMIT`: calling
+        // `madvise(MADV_DONTNEED)` saved 0 MiB in smaps (`world-rel-19` vs
+        // `world-rel-31`) while zeroing live title heap pages mid-streaming
+        // (`+0x55ae14c`, `+0x4e53887`, `+0x500a15c`).
+        #[cfg(target_os = "linux")]
+        maybe_trim_host_heap();
         return 1;
     }
     let removed = MAPPINGS.lock().remove(&addr);
