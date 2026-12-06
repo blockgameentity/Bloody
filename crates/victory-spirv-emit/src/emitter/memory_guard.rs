@@ -31,6 +31,11 @@ pub(super) const DWORD: u32 = 4;
 const IMPORT_SPAN: u32 = 64 * 1024 * 1024;
 
 /// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
+/// the buffer's byte length (`0` for textures/unknown) for D3D12 OOB write
+/// discard.
+const SLOT_BYTE_LEN_OFFSET: u32 = 12;
+
+/// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
 /// the resolved 64-bit Vulkan device address of the view's underlying buffer.
 const SLOT_DEV_ADDR_OFFSET: u32 = 16;
 
@@ -190,21 +195,24 @@ impl<'a> Emitter<'a> {
     /// `resolve_table_address` helper function.
     ///
     /// When `allow_raw_fallback` is `false` (used for stores and atomics), a
-    /// slot that does not carry the `"vVIE"` view tag resolves to `0` so an
-    /// unbound/null descriptor never overwrites the descriptor table itself.
+    /// slot that does not carry the `"vVIE"` view tag resolves to `0`, and any
+    /// write past the stamped buffer byte length at `+12` (`access_end > byte_len`)
+    /// or with `access_end == 0` (overflow) also resolves to `0`, matching
+    /// D3D12 / RDNA2 hardware `num_records` OOB write discard.
     pub(crate) fn resolve_table_address(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         table_addr: Address,
         allow_raw_fallback: bool,
+        access_end: Id,
     ) -> Result<Id, Error> {
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
         let fallback = b.constant_bool(allow_raw_fallback);
         let u64_ = b.int(64, false);
         let fn_id = *self.helpers.resolve_table.get_or_insert_with(|| b.id());
-        Ok(b.call(u64_, fn_id, &[table_u64, table_off, fallback]))
+        Ok(b.call(u64_, fn_id, &[table_u64, table_off, fallback, access_end]))
     }
 
     /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
@@ -214,13 +222,15 @@ impl<'a> Emitter<'a> {
             fn_id,
             "resolve_table_address",
             u64_,
-            &[u64_, self.types.u32_, self.types.bool_],
+            &[u64_, self.types.u32_, self.types.bool_, self.types.u32_],
             victory_spirv::enums::function_control::DONT_INLINE,
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
-        let [table_u64, table_off, allow_fallback] = [params[0], params[1], params[2]];
+        let [table_u64, table_off, allow_fallback, access_end] =
+            [params[0], params[1], params[2], params[3]];
         let zero64 = b.constant_u64(0);
+        let zero32 = b.constant_u32(0);
         let out_var = self.new_variable(b, u64_);
         b.store(out_var, zero64);
 
@@ -241,6 +251,10 @@ impl<'a> Emitter<'a> {
         let tag = b.load_aligned(self.types.u32_, tag_ptr, DWORD);
         let want_tag = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(self.types.bool_, tag, want_tag);
+        let off12 = b.constant_u32(SLOT_BYTE_LEN_OFFSET);
+        let at12 = b.iadd(self.types.u32_, table_off, off12);
+        let len_ptr = self.dword_pointer(b, base, at12, 0);
+        let byte_len = b.load_aligned(self.types.u32_, len_ptr, DWORD);
         let off16 = b.constant_u32(SLOT_DEV_ADDR_OFFSET);
         let at = b.iadd(self.types.u32_, table_off, off16);
         let base_idx = self.dword_index(b, at);
@@ -253,8 +267,17 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
+        // For stores/atomics (`!allow_fallback`), discard writes past `byte_len`
+        // (when `byte_len != 0`) or with wrapped/zero `access_end`.
+        let no_len = b.iequal(self.types.bool_, byte_len, zero32);
+        let end_nz = b.inotequal(self.types.bool_, access_end, zero32);
+        let within = b.ule(self.types.bool_, access_end, byte_len);
+        let len_ok = b.logical_or(self.types.bool_, no_len, within);
+        let store_in_bounds = b.logical_and(self.types.bool_, end_nz, len_ok);
+        let bounds_ok = b.logical_or(self.types.bool_, allow_fallback, store_in_bounds);
+        let bounded_dev = b.select(u64_, bounds_ok, dev_addr, zero64);
         let fallback_addr = b.select(u64_, allow_fallback, table_u64, zero64);
-        let chosen = b.select(u64_, is_view, dev_addr, fallback_addr);
+        let chosen = b.select(u64_, is_view, bounded_dev, fallback_addr);
         b.store(out_var, chosen);
         b.branch(merge_block);
 

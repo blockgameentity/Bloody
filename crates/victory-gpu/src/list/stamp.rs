@@ -25,27 +25,32 @@ pub(crate) enum Stamp {
     Owed,
 }
 
-/// Writes the buffer address at `+16` of the slot at `slot_addr`.
-fn write_addr(slot_addr: u64, dev_addr: u64) {
+/// Writes the buffer byte size at `+12` and device address at `+16` of the slot
+/// at `slot_addr`.
+fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) {
     // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
     // (verified by `descriptor::view_of_record` and `slot_readable`): bytes
+    // 12..16 hold the buffer byte length (0 for textures/unknown) and bytes
     // 16..24 hold the resolved buffer device address.
-    unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
-    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 8);
+    unsafe {
+        ((slot_addr + 12) as *mut u32).write_unaligned(byte_size);
+        ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
+    }
+    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 12, 12);
 }
 
-/// Writes the buffer address at `+16` and the texture slot at `+24` of the
-/// slot at `slot_addr`. Refuses to overwrite `+24..+32` if the high 32 bits at
-/// `+28` are non-zero (which indicates the guest recycled the descriptor heap
-/// page for a 64-bit pointer such as the page allocator's cleanup node at
-/// `page_end - 0x48`, preventing `+0x4e9b4b2`).
-fn write_words(slot_addr: u64, dev_addr: u64, tex_slot: u32) {
+/// Writes the buffer byte size at `+12`, buffer address at `+16`, and texture
+/// slot at `+24` of the slot at `slot_addr`. Refuses to overwrite `+24..+32` if
+/// the high 32 bits at `+28` are non-zero (which indicates the guest recycled
+/// the descriptor heap page for a 64-bit pointer such as the page allocator's
+/// cleanup node at `page_end - 0x48`, preventing `+0x4e9b4b2`).
+fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
     // SAFETY: `slot_addr` is a verified 32-byte CBV/SRV/UAV descriptor slot.
     let hi = unsafe { ((slot_addr + 28) as *const u32).read_unaligned() };
     if hi != 0 {
         return;
     }
-    write_addr(slot_addr, dev_addr);
+    write_addr(slot_addr, dev_addr, byte_size);
     tex_lazy::store_slot(slot_addr, tex_slot);
 }
 
@@ -78,14 +83,20 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     let Some(view) = crate::descriptor::view_of_record(words) else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
-    let target_host = match view {
-        View::Constant(buf, _) => Some(buf),
-        View::Placed(_, _, desc) => {
+    let (target_host, byte_size) = match view {
+        View::Constant(buf, size) => (Some(buf), size),
+        View::Placed(_, res_words, desc) => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-            (buf != 0).then_some(buf)
+            let sz = crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size();
+            ((buf != 0).then_some(buf), sz)
         }
-        View::Shader(res, _) | View::Unordered(res, _, _) => crate::resource::buffer_address(res as super::This),
-        _ => None,
+        View::Shader(res, _) | View::Unordered(res, _, _) => {
+            match crate::resource::buffer_bytes(res as super::This) {
+                Some((ptr, sz)) => (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32),
+                None => (None, 0),
+            }
+        }
+        _ => (None, 0),
     };
     // The address first and always: it is valid for the GPU whatever happens
     // to the texture (H1: a deferred descriptor with no address froze the GPU).
@@ -126,7 +137,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         return Stamp::Nothing;
     }
     if let Some(want) = owed {
-        write_addr(slot_addr, dev_addr);
+        write_addr(slot_addr, dev_addr, byte_size);
         if tex_lazy::owe(slot_addr, want, dev_addr) {
             return Stamp::Owed;
         }
@@ -134,7 +145,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             tex_lazy::store_slot(slot_addr, 0);
         }
     } else {
-        write_words(slot_addr, dev_addr, tex_slot);
+        write_words(slot_addr, dev_addr, byte_size, tex_slot);
     }
     note_stamped(slot_addr, dev_addr);
     if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {

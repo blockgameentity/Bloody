@@ -196,6 +196,15 @@ impl ResourceDesc {
         // matching the exact D3D12_RESOURCE_DESC layout copied into `View::Placed`.
         unsafe { std::mem::transmute::<[u32; 14], ResourceDesc>(words) }
     }
+
+    /// Byte length for a buffer (`dimension == BUFFER`), or `0` for textures.
+    pub(crate) fn buffer_byte_size(&self) -> u32 {
+        if self.dimension == BUFFER {
+            self.width.min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(windows)]

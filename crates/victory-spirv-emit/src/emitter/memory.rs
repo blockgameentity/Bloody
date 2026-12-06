@@ -103,8 +103,8 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
             AccessBase::Table(table_addr) => {
-                let base_u64 = self.resolve_table_address(b, inst, table_addr, true)?;
                 let zero = b.constant_u32(0);
+                let base_u64 = self.resolve_table_address(b, inst, table_addr, true, zero)?;
                 let offset = self.add_smem_offset(b, inst, zero, *smem_off, *soffset);
                 (base_u64, offset)
             }
@@ -181,23 +181,13 @@ impl<'a> Emitter<'a> {
             (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
         };
         let mut in_code = false;
-        let (base_u64, mut offset) = match self.access_base(inst)? {
+        let access_base = self.access_base(inst)?;
+        let mut offset = match access_base {
             AccessBase::Direct(address) => {
-                // A buffer built around the program's own constant table.
                 in_code = address.param == CODE;
-                let base_u64 = if in_code {
-                    b.constant_u64(0)
-                } else {
-                    self.base_address(b, inst, address)?
-                };
-                let offset = self.byte_offset(b, address)?;
-                (base_u64, offset)
+                self.byte_offset(b, address)?
             }
-            AccessBase::Table(table_addr) => {
-                let allow_fallback = !storing && rmw.is_none();
-                let base_u64 = self.resolve_table_address(b, inst, table_addr, allow_fallback)?;
-                (base_u64, b.constant_u32(0))
-            }
+            AccessBase::Table(_) => b.constant_u32(0),
         };
         if *constant != 0 {
             let add = b.constant_u32(u32::from(*constant));
@@ -238,6 +228,30 @@ impl<'a> Emitter<'a> {
             let bits = b.bitcast(self.types.u32_, value);
             offset = b.iadd(self.types.u32_, offset, bits);
         }
+        let base_u64 = match access_base {
+            AccessBase::Direct(address) => {
+                if in_code {
+                    b.constant_u64(0)
+                } else {
+                    self.base_address(b, inst, address)?
+                }
+            }
+            AccessBase::Table(table_addr) => {
+                let allow_fallback = !storing && rmw.is_none();
+                let access_end = if allow_fallback {
+                    b.constant_u32(0)
+                } else {
+                    let span = b.constant_u32(u32::from(n) * DWORD);
+                    let end = b.iadd(self.types.u32_, offset, span);
+                    // Guard against 32-bit wraparound: if `end < offset`, pass 0 so
+                    // `resolve_table_address` discards the write.
+                    let wrapped = b.ult(self.types.bool_, end, offset);
+                    let zero32 = b.constant_u32(0);
+                    b.select(self.types.u32_, wrapped, zero32, end)
+                };
+                self.resolve_table_address(b, inst, table_addr, allow_fallback, access_end)?
+            }
+        };
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };
