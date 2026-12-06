@@ -356,11 +356,8 @@ impl<'a> Emitter<'a> {
         // because an unused binding is legal and a module that samples needs
         // it declared before the function is written.
         let sampled_var = module.sampled_images(SAMPLED_COUNT).id;
-        // Storage images in the vertex/fragment interface require ShaderLayer
-        // on this validator and are not part of the established sampled path.
-        // Keep the new set-2 binding limited to compute until those stages'
-        // device capabilities and bindings are implemented together.
-        let (storage_var, storage_image) = if stage == crate::module::Stage::Compute {
+        let (storage_var, storage_image) =
+            if matches!(stage, crate::module::Stage::Compute | crate::module::Stage::Pixel) {
             let var = module.storage_images(SAMPLED_COUNT).id;
             let image = module.builder().image(victory_spirv::builder::ImageType {
                 sampled: u32_ty,

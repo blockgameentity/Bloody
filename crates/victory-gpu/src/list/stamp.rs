@@ -51,9 +51,6 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
-    if !tex_lazy::slot_readable(slot_addr) {
-        return Stamp::Nothing;
-    }
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
         return Stamp::Nothing;
     };
@@ -105,9 +102,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         }
         _ => 0,
     };
-    // Eliminate TOCTOU clobbers: if the guest freed or overwrote the slot while
+    // Eliminate TOCTOU clobbers: if the guest overwrote the slot while
     // `import_at` / texture lookup ran, do not write stamped words into it.
-    if !tex_lazy::slot_readable(slot_addr) || crate::descriptor::record_at(slot_addr) != Some(words) {
+    if crate::descriptor::record_at(slot_addr) != Some(words) {
         return Stamp::Nothing;
     }
     if let Some(want) = owed {
@@ -115,7 +112,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         if tex_lazy::owe(slot_addr, want, dev_addr) {
             return Stamp::Owed;
         }
-        if tex_lazy::slot_readable(slot_addr) && crate::descriptor::record_at(slot_addr) == Some(words) {
+        if crate::descriptor::record_at(slot_addr) == Some(words) {
             tex_lazy::store_slot(slot_addr, 0);
         }
     } else {

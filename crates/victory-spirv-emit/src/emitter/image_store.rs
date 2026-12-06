@@ -16,7 +16,7 @@ use crate::Error;
 
 impl<'a> Emitter<'a> {
     pub(crate) fn image_store(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        if self.stage() != super::Stage::Compute {
+        if !matches!(self.stage(), super::Stage::Compute | super::Stage::Pixel) {
             return Err(unsupported(inst));
         }
         let Fields::Image { data, addr, rsrc, dim, dmask, d16, .. } = &inst.fields else {
