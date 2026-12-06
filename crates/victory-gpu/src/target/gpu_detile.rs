@@ -426,6 +426,10 @@ mod tests {
 
     #[test]
     fn detile_spirv_8b_and_16b_pass_spirv_val() {
+        assert_eq!(
+            std::mem::size_of::<PushParams>(),
+            victory_vulkan::detile::PUSH_BYTES
+        );
         for view in [BlockView::R32G32, BlockView::R32G32B32A32] {
             for (kind, spv) in [("detile", detile_spirv(view)), ("retile", retile_spirv(view))] {
                 assert_eq!(spv.len() % 4, 0);

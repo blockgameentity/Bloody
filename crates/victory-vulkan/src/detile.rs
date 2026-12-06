@@ -17,8 +17,8 @@ use crate::image::{Image, ImageView};
 use crate::submit2::{self, Sem};
 use crate::sync::Timeline;
 
-/// Push-constant payload size (matches `PushParams` in `victory-gpu`: 80 bytes).
-pub const PUSH_BYTES: usize = 80;
+/// Push-constant payload size (matches `PushParams` in `victory-gpu`: 72 bytes).
+pub const PUSH_BYTES: usize = 72;
 
 const TABLE_BUF_BYTES: u64 = 1024 * 1024;
 const MAX_DESC_SETS: u32 = 4096;
