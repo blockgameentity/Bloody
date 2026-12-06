@@ -6,6 +6,48 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+/// O0.3: Kernel memory and scheduler counters sampled from `/proc/<pid>/status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KernelStatus {
+    pub vm_pte_kib: u64,
+    pub vm_pmd_kib: u64,
+    pub vm_swap_kib: u64,
+    pub anon_huge_pages_kib: u64,
+    pub voluntary_ctxt_switches: u64,
+    pub nonvoluntary_ctxt_switches: u64,
+}
+
+impl KernelStatus {
+    /// Parses `/proc/<pid>/status` text into `KernelStatus`.
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else { continue };
+            let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            match key {
+                "VmPTE:" => out.vm_pte_kib = val,
+                "VmPMD:" => out.vm_pmd_kib = val,
+                "VmSwap:" => out.vm_swap_kib = val,
+                "AnonHugePages:" => out.anon_huge_pages_kib = val,
+                "voluntary_ctxt_switches:" => out.voluntary_ctxt_switches = val,
+                "nonvoluntary_ctxt_switches:" => out.nonvoluntary_ctxt_switches = val,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Reads `/proc/<pid>/status` for `pid`.
+    pub(crate) fn of(pid: u32) -> Self {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map(|t| Self::parse(&t))
+            .unwrap_or_default()
+    }
+}
+
 /// Resident set size of `pid`, in bytes, or 0 where the host does not say.
 pub(crate) fn resident_of(pid: u32) -> u64 {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {

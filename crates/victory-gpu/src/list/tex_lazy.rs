@@ -371,6 +371,7 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
 }
 
 fn run() {
+    victory_core::topology::pin_background_worker();
     loop {
         let (slot, want) = {
             let mut state = STATE.lock();

@@ -116,7 +116,21 @@ impl Image {
         }
         // `maintenance4` sizes the image before it exists; without it the
         // image is created first and asked afterwards (`PLAN.md` §2.1).
-        let info = description.create_info();
+        let mut info = description.create_info();
+        // O13: whenever `MUTABLE_FORMAT` is set (P5(b) block-view images),
+        // chain `VkImageFormatListCreateInfo` listing only the 2 view formats
+        // so NVIDIA preserves hardware lossless DCC compression (default ON;
+        // `VICTORY_DCC_FORMAT_LIST=0` opts out).
+        let dcc_formats: [vk::Format; 2];
+        let mut format_list = vk::ImageFormatListCreateInfo::default();
+        if description.block_view_compatible
+            && !std::env::var_os("VICTORY_DCC_FORMAT_LIST").is_some_and(|v| v == "0")
+            && let Some(vf) = block_view_format(description.format)
+        {
+            dcc_formats = [description.format, vf];
+            format_list = vk::ImageFormatListCreateInfo::default().view_formats(&dcc_formats);
+            info.p_next = std::ptr::from_mut(&mut format_list).cast();
+        }
         let sized = if maintenance4(device) {
             let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
             let mut dedicated = vk::MemoryDedicatedRequirements::default();

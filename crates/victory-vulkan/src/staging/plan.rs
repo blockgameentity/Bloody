@@ -190,7 +190,10 @@ pub fn copy_rows(plan: &Plan, src: &[u8], dst: &mut [u8]) -> Option<()> {
         return None;
     }
     if plan.is_contiguous() {
-        dst[..size].copy_from_slice(src.get(first..first.checked_add(size)?)?);
+        victory_core::nt_copy::copy_non_temporal(
+            &mut dst[..size],
+            src.get(first..first.checked_add(size)?)?,
+        );
         return Some(());
     }
     let (row, pitch, src_pitch) = (

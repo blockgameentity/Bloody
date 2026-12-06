@@ -18,6 +18,8 @@ pub mod config;
 pub mod frame_clock;
 pub mod hash;
 pub mod logging;
+/// O4: AVX2 non-temporal streaming copy for bulk staging/DirectStorage writes.
+pub mod nt_copy;
 pub mod policy;
 pub mod profile;
 pub mod publish;
@@ -25,6 +27,8 @@ pub mod publish;
 /// nobody wrote: the format a soak harness records and a title's input layer
 /// replays.
 pub mod scenario;
+/// O3: Hybrid P-core / E-core topology detection and background worker pinning.
+pub mod topology;
 pub mod tune;
 
 pub use arena::limit_arenas;

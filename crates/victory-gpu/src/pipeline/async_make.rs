@@ -95,10 +95,29 @@ pub(crate) fn submit_to(lane: Lane, job: Job) {
     pool.ready.notify_one();
 }
 
+static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// O15: Records the latest frame time in milliseconds so background pipeline
+/// compilation yields briefly when interactive frames exceed 14 ms.
+pub(crate) fn note_frame_ms(ms: u64) {
+    LAST_FRAME_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn maybe_pace_compile() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0")) {
+        return;
+    }
+    if LAST_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed) > 14 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn start(lane: Lane) -> &'static Pool {
     let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
+            victory_core::topology::pin_background_worker();
             loop {
                 let job = {
                     let mut queue = pool.queue.lock();
@@ -109,6 +128,7 @@ fn start(lane: Lane) -> &'static Pool {
                         pool.ready.wait(&mut queue);
                     }
                 };
+                maybe_pace_compile();
                 // A pipeline build must finish its own slot even when it panics.
                 // Run the completion outside the unwind so a worker survives and
                 // queued pipelines are not stranded behind a permanently empty slot.

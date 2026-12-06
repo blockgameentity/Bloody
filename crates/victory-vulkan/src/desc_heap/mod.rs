@@ -88,10 +88,10 @@ fn mirror(at: usize) -> &'static Mirror {
 pub fn bind_command() -> Option<crate::stream::Command> {
     let held = MIRROR.lock();
     let mirror = mirror((*held)?);
-    Some(crate::stream::Command::BindHeaps {
-        resources: mirror.bind_info(),
-        samplers: mirror.sampler_bind_info(),
-    })
+    Some(crate::stream::Command::BindHeaps(Box::new((
+        mirror.bind_info(),
+        mirror.sampler_bind_info(),
+    ))))
 }
 
 /// Runs `body` against the run's mirror, or answers `None` when there is none.

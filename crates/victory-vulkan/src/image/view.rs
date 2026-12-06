@@ -90,6 +90,35 @@ impl ImageView {
         })
     }
 
+    /// O14: A view with an explicit `min_lod` clamp (`VK_EXT_image_view_min_lod`),
+    /// allowing mip-clamped residency promotion without recreating the image.
+    pub fn with_min_lod(
+        device: &Device,
+        image: &Image,
+        range: vk::ImageSubresourceRange,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        min_lod: f32,
+    ) -> Result<ImageView, String> {
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let mut min_lod_info = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(min_lod);
+        min_lod_info.p_next = std::ptr::from_mut(&mut usage_info).cast();
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(image.handle())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(range);
+        info.p_next = std::ptr::from_mut(&mut min_lod_info).cast();
+        // SAFETY: `image` is live, both `p_next` locals outlive the call, and
+        // `range` is inside the image's levels/layers.
+        let view = unsafe { device.device().create_image_view(&info, None) }
+            .map_err(|e| format!("vkCreateImageView (min_lod): {e}"))?;
+        Ok(ImageView {
+            device: device.device().clone(),
+            view,
+        })
+    }
+
     /// The handle a descriptor or a rendering attachment names.
     pub fn handle(&self) -> vk::ImageView {
         self.view

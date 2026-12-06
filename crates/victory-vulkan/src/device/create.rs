@@ -100,6 +100,39 @@ impl Device {
         self.queue_family
     }
 
+    /// O12: Discovers dedicated async compute (`COMPUTE && !GRAPHICS`) and
+    /// dedicated DMA transfer (`TRANSFER && !GRAPHICS && !COMPUTE`) queue
+    /// families on this adapter, if present.
+    pub fn async_queue_families(&self) -> (Option<u32>, Option<u32>) {
+        // SAFETY: `physical` belongs to `instance`.
+        let families = unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(self.physical)
+        };
+        let mut compute = None;
+        let mut transfer = None;
+        for (i, props) in families.iter().enumerate() {
+            if props.queue_count == 0 {
+                continue;
+            }
+            let f = props.queue_flags;
+            if compute.is_none()
+                && f.contains(vk::QueueFlags::COMPUTE)
+                && !f.contains(vk::QueueFlags::GRAPHICS)
+            {
+                compute = Some(i as u32);
+            }
+            if transfer.is_none()
+                && f.contains(vk::QueueFlags::TRANSFER)
+                && !f.contains(vk::QueueFlags::GRAPHICS)
+                && !f.contains(vk::QueueFlags::COMPUTE)
+            {
+                transfer = Some(i as u32);
+            }
+        }
+        (compute, transfer)
+    }
+
     /// The adapter's name, as the driver reports it.
     ///
     /// The one line a bug report needs: which GPU the backend actually chose
