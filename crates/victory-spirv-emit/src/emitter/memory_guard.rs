@@ -188,17 +188,23 @@ impl<'a> Emitter<'a> {
     /// Reads the 64-bit buffer device address stored at `table_addr + 16`,
     /// returning `0` if the table's root parameter is null, via the per-module
     /// `resolve_table_address` helper function.
+    ///
+    /// When `allow_raw_fallback` is `false` (used for stores and atomics), a
+    /// slot that does not carry the `"vVIE"` view tag resolves to `0` so an
+    /// unbound/null descriptor never overwrites the descriptor table itself.
     pub(crate) fn resolve_table_address(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         table_addr: Address,
+        allow_raw_fallback: bool,
     ) -> Result<Id, Error> {
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
+        let fallback = b.constant_bool(allow_raw_fallback);
         let u64_ = b.int(64, false);
         let fn_id = *self.helpers.resolve_table.get_or_insert_with(|| b.id());
-        Ok(b.call(u64_, fn_id, &[table_u64, table_off]))
+        Ok(b.call(u64_, fn_id, &[table_u64, table_off, fallback]))
     }
 
     /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
@@ -208,12 +214,12 @@ impl<'a> Emitter<'a> {
             fn_id,
             "resolve_table_address",
             u64_,
-            &[u64_, self.types.u32_],
+            &[u64_, self.types.u32_, self.types.bool_],
             victory_spirv::enums::function_control::DONT_INLINE,
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
-        let [table_u64, table_off] = [params[0], params[1]];
+        let [table_u64, table_off, allow_fallback] = [params[0], params[1], params[2]];
         let zero64 = b.constant_u64(0);
         let out_var = self.new_variable(b, u64_);
         b.store(out_var, zero64);
@@ -247,7 +253,8 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
-        let chosen = b.select(u64_, is_view, dev_addr, table_u64);
+        let fallback_addr = b.select(u64_, allow_fallback, table_u64, zero64);
+        let chosen = b.select(u64_, is_view, dev_addr, fallback_addr);
         b.store(out_var, chosen);
         b.branch(merge_block);
 

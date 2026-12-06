@@ -103,7 +103,7 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
             AccessBase::Table(table_addr) => {
-                let base_u64 = self.resolve_table_address(b, inst, table_addr)?;
+                let base_u64 = self.resolve_table_address(b, inst, table_addr, true)?;
                 let zero = b.constant_u32(0);
                 let offset = self.add_smem_offset(b, inst, zero, *smem_off, *soffset);
                 (base_u64, offset)
@@ -124,6 +124,7 @@ impl<'a> Emitter<'a> {
         let Fields::Buffer {
             data,
             addr,
+            soffset,
             offset: constant,
             offen,
             idxen,
@@ -193,12 +194,21 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
             AccessBase::Table(table_addr) => {
-                let base_u64 = self.resolve_table_address(b, inst, table_addr)?;
+                let allow_fallback = !storing && rmw.is_none();
+                let base_u64 = self.resolve_table_address(b, inst, table_addr, allow_fallback)?;
                 (base_u64, b.constant_u32(0))
             }
         };
         if *constant != 0 {
             let add = b.constant_u32(u32::from(*constant));
+            offset = b.iadd(self.types.u32_, offset, add);
+        }
+        if !matches!(
+            soffset,
+            Operand::Scalar { code: 125, .. } | Operand::Const(128)
+        ) {
+            let bits = self.bits_of(b, inst, *soffset);
+            let add = b.bitcast(self.types.u32_, bits);
             offset = b.iadd(self.types.u32_, offset, add);
         }
         if *idxen {
