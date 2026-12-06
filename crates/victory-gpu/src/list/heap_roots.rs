@@ -28,7 +28,7 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::stamp::{Stamp, stamp_slot};
+use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 
 /// Most descriptors looked at: a heap is a million or so.
@@ -79,6 +79,9 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 
 /// The heap's address range, for the cheap test in [`wrote`].
 static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+/// Serializes [`word`] publishes so two recording threads never race on the
+/// same descriptor slots or commit stale `seen` entries.
+static PUBLISH: Mutex<()> = Mutex::new(());
 
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
 pub(crate) fn set(heaps: &[crate::object::This]) {
@@ -86,7 +89,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
         return;
     };
     let mut heap = HEAP.lock();
-    if heap.start == start && heap.count == count {
+    if heap.start == start && heap.count == count.min(MOST) {
         return;
     }
     tracing::info!(
@@ -100,6 +103,24 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     *heap = Heap { start, count, step, seen: Vec::new(), cursor: 0, dirty: Vec::new(), rescan: true };
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Relaxed);
+}
+
+/// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
+pub(crate) fn retire(start: u64, count: u32) {
+    let mut heap = HEAP.lock();
+    if heap.start == start && heap.count == count.min(MOST) {
+        *heap = Heap {
+            start: 0,
+            count: 0,
+            step: 32,
+            seen: Vec::new(),
+            cursor: 0,
+            dirty: Vec::new(),
+            rescan: false,
+        };
+        RANGE.0.store(0, Ordering::Relaxed);
+        RANGE.1.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
@@ -167,6 +188,15 @@ impl Heap {
     /// compares 12 bytes per descriptor, cheap enough for the lock.
     fn gather(&mut self) -> (Vec<Job>, usize) {
         let count = self.count as usize;
+        if count == 0 || self.start == 0 {
+            return (Vec::new(), 0);
+        }
+        let readable = crate::resource::readable_end(self.start)
+            .map_or(0, |end| (end.saturating_sub(self.start) / self.step.max(1)) as usize)
+            .min(count);
+        if readable == 0 {
+            return (Vec::new(), 0);
+        }
         if self.seen.len() != count {
             self.seen = vec![([0; 3], State::Open); count];
         }
@@ -176,25 +206,25 @@ impl Heap {
         let looked;
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
-            for i in 0..count {
+            for i in 0..readable {
                 self.check(i, &mut jobs, &mut high);
             }
-            looked = count;
+            looked = readable;
         } else {
             let mut n = 0usize;
             for (at, len) in std::mem::take(&mut self.dirty) {
                 let first = (at - self.start) / self.step;
-                for i in first..(first + u64::from(len)).min(count as u64) {
+                for i in first..(first + u64::from(len)).min(readable as u64) {
                     self.check(i as usize, &mut jobs, &mut high);
                     n += 1;
                 }
             }
-            let from = self.cursor;
-            for k in 0..WINDOW.min(count) {
-                self.check((from + k) % count, &mut jobs, &mut high);
+            let from = self.cursor % readable;
+            for k in 0..WINDOW.min(readable) {
+                self.check((from + k) % readable, &mut jobs, &mut high);
             }
-            self.cursor = (from + WINDOW) % count;
-            looked = n + WINDOW.min(count);
+            self.cursor = (from + WINDOW) % readable;
+            looked = n + WINDOW.min(readable);
         }
         crate::counters::heap_nonzero(high as u64);
         crate::counters::memory::read_many(crate::counters::memory::Reader::HeapScan, self.start, looked as u64, 12);
@@ -236,11 +266,12 @@ impl Heap {
 /// The block word for the resource heap, after stamping the descriptors the
 /// title wrote since the last call. `None` before the title set a heap.
 pub(crate) fn word() -> Option<(u32, u64)> {
+    let _serial = PUBLISH.lock();
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let (start, count, step, jobs, looked, imported) = {
         let mut heap = HEAP.lock();
-        if heap.start == 0 {
+        if heap.start == 0 || heap.count == 0 {
             return None;
         }
         let imported = crate::resource::import_at(heap.start);
@@ -248,7 +279,8 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         (heap.start, heap.count, heap.step, jobs, looked, imported)
     };
     let gather_us = began.elapsed().as_micros() as u64;
-    // The lock is free from here: `SetDescriptorHeaps` and `wrote` go on.
+    // `HEAP` is free from here: `SetDescriptorHeaps` and `wrote` go on, while
+    // `PUBLISH` keeps a second publish thread from racing on the same slots.
     let mut results = Vec::with_capacity(jobs.len());
     let mut owed = 0usize;
     for job in &jobs {
@@ -261,7 +293,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             results.push((job.i, job.words, State::Done));
             continue;
         }
-        let state = match stamp_slot(start + job.i as u64 * step) {
+        let state = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
             Stamp::Nothing => State::Open,
             Stamp::Done => State::Done,
             Stamp::Owed => {
@@ -274,9 +306,18 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let stamped = results.iter().filter(|r| r.2 != State::Open).count();
     if !results.is_empty() {
         let mut heap = HEAP.lock();
-        if heap.start == start && heap.count == count {
+        if heap.start == start && heap.count == count && heap.seen.len() == count as usize {
+            let readable = crate::resource::readable_end(start)
+                .map_or(0, |end| (end.saturating_sub(start) / step.max(1)) as usize)
+                .min(count as usize);
             for (i, words, state) in results {
-                heap.seen[i] = (words, state);
+                // Only commit `Done`/`Deferred` if the slot still carries the
+                // exact words we stamped; otherwise keep it `Open` for re-scan.
+                if state == State::Open || (i < readable && heap.read(i) == words) {
+                    heap.seen[i] = (words, state);
+                } else {
+                    heap.seen[i] = (words, State::Open);
+                }
             }
         }
     }
@@ -378,5 +419,23 @@ mod tests {
         heap.reopen(vec![slot2, heap.start - 32, heap.start + 99 * heap.step]);
         let (jobs, _) = heap.gather();
         assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [2], "only the slot given back, others outside the heap ignored");
+    }
+
+    #[test]
+    fn retiring_matching_heap_clears_range_and_resets_state() {
+        let mem = vec![[0u32; 8]; 4];
+        let start = mem.as_ptr() as u64;
+        {
+            let mut heap = HEAP.lock();
+            *heap = heap_over(&mem);
+            RANGE.0.store(start, Ordering::Relaxed);
+            RANGE.1.store(start + 4 * 32, Ordering::Relaxed);
+        }
+        retire(start, 99);
+        assert_eq!(RANGE.0.load(Ordering::Relaxed), start, "mismatched count stays");
+        retire(start, 4);
+        assert_eq!(RANGE.0.load(Ordering::Relaxed), 0);
+        assert_eq!(RANGE.1.load(Ordering::Relaxed), 0);
+        assert_eq!(HEAP.lock().start, 0);
     }
 }

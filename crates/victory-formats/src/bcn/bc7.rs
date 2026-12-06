@@ -24,7 +24,7 @@
 
 mod modes;
 mod partitions;
-mod tables;
+pub(in crate::bcn) mod tables;
 
 #[cfg(test)]
 #[path = "tests_bc7.rs"]
@@ -38,14 +38,14 @@ use super::{Texels, unorm};
 
 /// A cursor over one block's 128 bits, least significant bit first, which is
 /// the specification's order: every field follows the one before it.
-pub(super) struct Bits {
+pub(in crate::bcn) struct Bits {
     low: u64,
     high: u64,
     at: u32,
 }
 
 impl Bits {
-    pub(super) fn new(block: &[u8; 16]) -> Self {
+    pub(in crate::bcn) fn new(block: &[u8; 16]) -> Self {
         let mut low = [0u8; 8];
         low.copy_from_slice(&block[..8]);
         let mut high = [0u8; 8];
@@ -60,7 +60,7 @@ impl Bits {
     /// The next `width` bits, first bit least significant. A field a layout
     /// asks for past bit 127 reads as zero rather than panicking: a malformed
     /// block still has to decode to something.
-    pub(super) fn get(&mut self, width: u32) -> u32 {
+    pub(in crate::bcn) fn get(&mut self, width: u32) -> u32 {
         let mut value = 0;
         for bit in 0..width {
             value |= u32::from(self.bit(self.at + bit)) << bit;

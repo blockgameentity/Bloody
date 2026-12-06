@@ -33,6 +33,8 @@ pub(crate) type Formats = (Vec<i32>, Option<i32>);
 pub(crate) struct State {
     /// The graphics bind in force, and the shaders it was made from.
     pub(crate) bind: Option<(Command, Shaders)>,
+    /// The topology class `bind` was built for, not a later dynamic change.
+    pub(crate) bind_topology: Option<u32>,
     /// `IASetPrimitiveTopology`, as stated.
     pub(crate) topology: Option<u32>,
     /// The vertex stride last stated.
@@ -77,6 +79,9 @@ pub(crate) struct Draw {
     pub(crate) opens: Arc<Vec<Arc<State>>>,
     /// The dynamic-state block this list's stream was last sent (`dynamic::delta`).
     pub(crate) sent: Option<super::dynamic::Block>,
+    /// The state at every graphics null bind still present in the stream, in
+    /// recording order. The final state cannot repair an earlier pending bind.
+    nulls: Arc<Vec<Arc<State>>>,
 }
 
 /// A list that has set nothing shares one empty state, so asking for it
@@ -84,7 +89,7 @@ pub(crate) struct Draw {
 impl Default for Draw {
     fn default() -> Draw {
         static EMPTY: LazyLock<Draw> =
-            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None });
+            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None, nulls: Arc::default() });
         EMPTY.clone()
     }
 }
@@ -131,6 +136,21 @@ pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State)
 /// Records what dynamic state list `this`'s stream has been sent.
 pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Block>) {
     with_list(this, |d| d.sent = sent);
+}
+
+/// Remembers the complete state associated with a graphics null bind just
+/// appended to list `this`'s stream.
+pub(crate) fn note_null_bind(this: crate::object::This) {
+    with_list(this, |d| Arc::make_mut(&mut d.nulls).push(Arc::clone(&d.state)));
+}
+
+/// Hands the submission each null bind's state, oldest first. A one-shot
+/// submitted list must not retain history that would repair a later replay
+/// with stale state.
+pub(crate) fn take_null_binds(this: crate::object::This) -> Vec<Arc<State>> {
+    LISTS.lock().as_mut().and_then(|m| m.get_mut(&(this as usize))).map_or_else(Vec::new, |d| {
+        std::mem::take(Arc::make_mut(&mut d.nulls))
+    })
 }
 
 /// List `this`'s state, shared: no copy of any field.
@@ -182,6 +202,19 @@ mod tests {
         assert_eq!(now.opens.iter().map(|s| s.stride).collect::<Vec<_>>(), [Some(20), Some(24)]);
         reset(a);
         assert!(snapshot(a).opens.is_empty());
+    }
+
+    #[test]
+    fn null_bind_history_keeps_its_original_state_and_is_taken_once() {
+        let a = list(0x2800);
+        edit(a, |d| d.topology = Some(4));
+        note_null_bind(a);
+        edit(a, |d| d.topology = Some(17));
+        note_null_bind(a);
+        let pending = take_null_binds(a);
+        assert_eq!(pending.iter().map(|d| d.topology).collect::<Vec<_>>(), [Some(4), Some(17)]);
+        assert!(take_null_binds(a).is_empty());
+        reset(a);
     }
 
     #[test]

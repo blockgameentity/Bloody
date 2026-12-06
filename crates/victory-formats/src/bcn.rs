@@ -12,8 +12,8 @@
 //! | BC2, BC3 | yes | 4-bit and 8-bit alpha blocks |
 //! | BC4, BC5 UNORM/SRGB | yes | both 8-value modes, single and two channel |
 //! | BC4, BC5 SNORM | yes | signed endpoints, `v / 127` clamped to ±1 |
-//! | BC6H UF16/SF16 | **refused** | [`bc6h`] names the mode table it lacks |
-//! | BC7 | mode 6 only | other modes are refused by number, never zero-filled |
+//! | BC6H UF16/SF16 | yes | modes 0-13; reserved modes are refused by number |
+//! | BC7 | yes | modes 0-7; reserved modes are refused by number |
 //!
 //! A refusal is always a `String`: an unsupported DXGI format, a short block
 //! or a BC7 mode this crate does not decode. Nothing is silently zero.

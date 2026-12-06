@@ -160,8 +160,9 @@ pub enum Command {
         offset: vk::DeviceSize,
         /// Byte range of the slice.
         range: vk::DeviceSize,
-        /// Optional Set 1 (`SAMPLED_SET`) to bind alongside the push.
+        /// Sets 1 and 2 to bind alongside the push.
         sampled_set: Option<vk::DescriptorSet>,
+        storage_set: Option<vk::DescriptorSet>,
     },
     /// Sets viewports, from index 0.
     SetViewport(Vec<vk::Viewport>),
@@ -1074,6 +1075,7 @@ impl Command {
                 offset,
                 range,
                 sampled_set,
+                storage_set,
             } => {
                 {
                     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1093,12 +1095,12 @@ impl Command {
                 commands.push_descriptor_buffer(
                     *point, *layout, *set, *binding, *buffer, *offset, *range,
                 );
-                if let Some(sampled) = sampled_set {
+                if let (Some(sampled), Some(storage)) = (sampled_set, storage_set) {
                     commands.bind_descriptor_sets(
                         *point,
                         *layout,
                         crate::pipeline::SAMPLED_SET,
-                        &[*sampled],
+                        &[*sampled, *storage],
                         &[],
                     );
                 }

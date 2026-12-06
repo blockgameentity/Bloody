@@ -12,8 +12,8 @@
 /// and `aWeight4`. Index 15 of a four-bit plane is 60/64 of the way, never all
 /// of it, so the near endpoint's complement is not the far endpoint.
 pub(super) const WEIGHT2: [u32; 4] = [0, 21, 43, 64];
-pub(super) const WEIGHT3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-pub(super) const WEIGHT4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+pub(in crate::bcn) const WEIGHT3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+pub(in crate::bcn) const WEIGHT4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// The weight table an index plane of `width` bits reads.
 pub(super) fn weights(width: u32) -> &'static [u32] {
@@ -48,7 +48,7 @@ pub(super) fn subset_of(partition: usize, count: usize, texel: usize) -> (usize,
 /// The two-subset partition table: 64 shapes, each texel's subset with `0x80`
 /// on the anchor of each subset after the first.
 
-pub(super) const PARTITION2: [[u8; 16]; 64] = [
+pub(in crate::bcn) const PARTITION2: [[u8; 16]; 64] = [
     [0x80 | 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0x80 | 1], // 0
     [0x80 | 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x80 | 1], // 1
     [0x80 | 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0x80 | 1], // 2

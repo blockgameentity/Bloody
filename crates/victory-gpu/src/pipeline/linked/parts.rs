@@ -16,12 +16,18 @@ pub(crate) struct Part {
     /// A pre-rasterization part's vertex attributes. A shader that is another
     /// `Arc` with the same hash gets them from here when its part exists.
     pub(crate) inputs: Vec<(u32, u8)>,
+    pub(crate) description: victory_vulkan::pipeline_binary::PartDescription,
 }
 
 impl Part {
     /// A part with no shader of its own (vertex input, fragment output).
     pub(crate) fn bare(pipeline: Pipeline) -> Part {
-        Part { pipeline, stages: Vec::new(), inputs: Vec::new() }
+        Part {
+            pipeline,
+            stages: Vec::new(),
+            inputs: Vec::new(),
+            description: victory_vulkan::pipeline_binary::PartDescription::default(),
+        }
     }
 }
 
@@ -46,7 +52,11 @@ pub(crate) fn pre_raster(
 ) -> Result<Part, String> {
     let module = device.shader_module(&translation.spirv)?;
     let flags = victory_vulkan::warm::stage_of(0)?;
-    let mut stages = vec![("vertex".to_owned(), hash.to_owned(), translation.spirv.clone())];
+    let mut stages = vec![(
+        "vertex".to_owned(),
+        hash.to_owned(),
+        translation.spirv.clone(),
+    )];
     let rect = if rects {
         let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&translation.vertex_outputs);
         let made = device.shader_module(&spirv)?;
@@ -55,10 +65,29 @@ pub(crate) fn pre_raster(
     } else {
         None
     };
-    let mut infos = vec![Stage { stage: flags, module: &module }];
-    infos.extend(rect.iter().map(|(stage, module)| Stage { stage: *stage, module }));
+    let mut infos = vec![Stage {
+        stage: flags,
+        module: &module,
+    }];
+    infos.extend(rect.iter().map(|(stage, module)| Stage {
+        stage: *stage,
+        module,
+    }));
     let pipeline = library::pre_raster(device, layout, &infos, cache!(device))?;
-    Ok(Part { pipeline, stages, inputs: translation.vertex_inputs.clone() })
+    Ok(Part {
+        pipeline,
+        stages,
+        inputs: translation.vertex_inputs.clone(),
+        description: victory_vulkan::pipeline_binary::PartDescription {
+            kind: "pre-rasterization",
+            stages: infos
+                .iter()
+                .map(victory_vulkan::pipeline_binary::StageDescription::new)
+                .collect(),
+            rectangles: rects,
+            ..Default::default()
+        },
+    })
 }
 
 /// The fragment-shader part of pixel shader `hash`.
@@ -69,11 +98,25 @@ pub(crate) fn fragment(
     translation: &CachedSpirv,
 ) -> Result<Part, String> {
     let module = device.shader_module(&translation.spirv)?;
-    let stage = Stage { stage: victory_vulkan::warm::stage_of(1)?, module: &module };
+    let stage = Stage {
+        stage: victory_vulkan::warm::stage_of(1)?,
+        module: &module,
+    };
     let pipeline = library::fragment_shader(device, layout, &stage, cache!(device))?;
     Ok(Part {
         pipeline,
-        stages: vec![("pixel".to_owned(), hash.to_owned(), translation.spirv.clone())],
+        stages: vec![(
+            "pixel".to_owned(),
+            hash.to_owned(),
+            translation.spirv.clone(),
+        )],
         inputs: Vec::new(),
+        description: victory_vulkan::pipeline_binary::PartDescription {
+            kind: "fragment-shader",
+            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
+                &stage,
+            )],
+            ..Default::default()
+        },
     })
 }

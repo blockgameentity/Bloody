@@ -1,5 +1,15 @@
 use super::*;
 
+/// The representative of `x`'s group, halving the path on the way.
+fn root_of(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let up = parent[x as usize];
+        parent[x as usize] = parent[up as usize];
+        x = up;
+    }
+    x
+}
+
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
@@ -134,9 +144,39 @@ impl Bools {
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
     /// `b` where `holds`, its negation where not. Yes when the search grows
     /// too large to finish.
+    ///
+    /// Constraints that share no variable are independent, so each connected
+    /// group is searched on its own. `meet_in` splits on the smallest
+    /// variable, and a block's whole `reach` (tens of atoms) is smaller than
+    /// the compare atoms a waterfall's proof conjoins with it: the search
+    /// walked every combination of `reach` before reaching the two compares
+    /// that contradict it, and gave up. That was the whole of the pack's 15
+    /// `a waterfall loop whose compares do not select the access's lanes`.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget)
+        let sets: Vec<Vec<u32>> = all.iter().map(|&(b, _)| self.vars(b)).collect();
+        let mut parent: Vec<u32> = (0..self.atoms.len() as u32).collect();
+        for set in &sets {
+            let Some(&first) = set.first() else { continue };
+            for &v in &set[1..] {
+                let (a, b) = (root_of(&mut parent, first), root_of(&mut parent, v));
+                if a != b {
+                    parent[b as usize] = a;
+                }
+            }
+        }
+        // A constraint with no variable is a constant, and stands alone.
+        let mut groups: Vec<(Option<u32>, Vec<(Bool, bool)>)> = Vec::new();
+        for (i, &(b, holds)) in all.iter().enumerate() {
+            let key = sets[i].first().map(|&v| root_of(&mut parent, v));
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, list)) => list.push((b, holds)),
+                None => groups.push((key, vec![(b, holds)])),
+            }
+        }
+        groups
+            .into_iter()
+            .all(|(_, list)| self.meet_in(list, &mut budget))
     }
 
     pub(crate) fn meet_in(&self, mut all: Vec<(Bool, bool)>, budget: &mut usize) -> bool {

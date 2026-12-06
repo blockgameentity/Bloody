@@ -24,20 +24,16 @@ use crate::command::{ALL_READS, ALL_WRITES, CommandBuffer};
 use crate::device::Device;
 use crate::image::Image;
 
-use super::plan::{self, Plan};
-
-/// Records the copy of `plan` from `buffer` at `offset` into `sub` of `image`
-/// (which is in `from`) on `cb`, ending with the image sampled-readable.
-#[allow(clippy::too_many_arguments)]
+/// Records the copies `region` (each from `buffer` into one level of `image`,
+/// which is in `from`) on `cb`, ending with the image sampled-readable. One
+/// barrier pair for all of them: a texture's levels travel together.
 pub(super) fn record(
     device: &Device,
     cb: vk::CommandBuffer,
     image: &Image,
     from: vk::ImageLayout,
-    sub: (u32, u32),
-    plan: &Plan,
+    region: &[vk::BufferImageCopy],
     buffer: vk::Buffer,
-    offset: u64,
 ) -> Result<(), String> {
     let range = vk::ImageSubresourceRange::default()
         .aspect_mask(image.aspects())
@@ -45,7 +41,6 @@ pub(super) fn record(
         .layer_count(vk::REMAINING_ARRAY_LAYERS);
     let mut commands = CommandBuffer::adopt(device, cb);
     commands.begin()?;
-    let region = [plan::region(plan, offset, image.format(), sub)];
     let dev = commands.device();
     let sync2 = device.extensions.synchronization2;
     if sync2 {
@@ -78,7 +73,7 @@ pub(super) fn record(
             buffer,
             image.handle(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &region,
+            region,
         )
     };
     if sync2 {

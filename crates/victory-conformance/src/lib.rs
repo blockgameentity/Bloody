@@ -16,4 +16,7 @@
 //! with no device and no command. What a caller does with a refusal is the
 //! caller's business; what this crate will not do is guess.
 
+pub mod blend;
+pub mod depth_stencil;
+pub mod format;
 pub mod sampler;

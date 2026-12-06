@@ -219,17 +219,18 @@ pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>]
     {
         let mut books = books();
         for (&addr, slice) in addrs.iter().zip(slices) {
-            if !addr.is_null()
-                && let Some(s) = slice
-            {
-                let start = addr as usize;
-                books.forget(start, PAGE);
+            if addr.is_null() {
+                continue;
+            }
+            let start = addr as usize;
+            books.forget(start, PAGE);
+            if let Some(s) = slice {
                 books.insert(start, s, 1);
             }
         }
     }
-    for (&addr, slice) in addrs.iter().zip(slices) {
-        if !addr.is_null() && slice.is_some() {
+    for &addr in addrs {
+        if !addr.is_null() {
             victory_gpu::remap::memory_remapped(addr as u64, PAGE as u64);
         }
     }

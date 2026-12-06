@@ -207,9 +207,11 @@ impl Ring {
     }
 }
 
-/// Set 1's slots: placed textures (`128..SAMPLED_COUNT`) and the others.
-pub static PLACED_RING: Ring = Ring::new(victory_vulkan::pipeline::SAMPLED_COUNT as u64 - 128);
-pub static SAMPLED_RING: Ring = Ring::new(victory_vulkan::pipeline::SAMPLED_COUNT as u64 - 1);
+/// Set 1's slots: placed textures (`PLACED_BASE..SAMPLED_COUNT`) and ordinary ones (`1..PLACED_BASE`),
+/// matching `crate::pipeline::textures::PLACED_BASE` (`SAMPLED_COUNT / 2`).
+const PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
+pub static PLACED_RING: Ring = Ring::new((victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE) as u64);
+pub static SAMPLED_RING: Ring = Ring::new((PLACED_BASE - 1) as u64);
 
 static HEAP_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static HEAP_NONZERO: AtomicU64 = AtomicU64::new(0);
@@ -340,5 +342,22 @@ mod tests {
         let mut out = Vec::new();
         r.fields("t", &mut out);
         assert!(out.contains(&("ring.t.overwrites".to_owned(), 2)));
+    }
+
+    #[test]
+    fn set_one_rings_partition_sampled_count_without_overlap() {
+        let total = u64::from(victory_vulkan::pipeline::SAMPLED_COUNT);
+        let placed_base = u64::from(PLACED_BASE);
+        let mut out = Vec::new();
+        PLACED_RING.fields("placed", &mut out);
+        SAMPLED_RING.fields("sampled", &mut out);
+        let placed_size = out.iter().find(|(k, _)| k == "ring.placed.size").unwrap().1;
+        let sampled_size = out.iter().find(|(k, _)| k == "ring.sampled.size").unwrap().1;
+        assert_eq!(placed_size, total - placed_base);
+        assert_eq!(sampled_size, placed_base - 1);
+        // Slot 0 is the stand-in, 1..placed_base are ordinary sampled slots,
+        // and placed_base..total are placed slots.
+        assert_eq!(1 + sampled_size + placed_size, total);
+        assert!(placed_size >= 131_072);
     }
 }

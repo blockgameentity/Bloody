@@ -18,7 +18,8 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub struct ShaderModule {
     device: ash::Device,
     handle: vk::ShaderModule,
-    inline_words: Option<Vec<u32>>,
+    words: Vec<u32>,
+    inline: bool,
 }
 
 impl Device {
@@ -52,7 +53,8 @@ impl Device {
             return Ok(ShaderModule {
                 device: self.device().clone(),
                 handle: vk::ShaderModule::null(),
-                inline_words: Some(words),
+                words,
+                inline: true,
             });
         }
         let create = vk::ShaderModuleCreateInfo::default().code(&words);
@@ -66,7 +68,8 @@ impl Device {
         Ok(ShaderModule {
             device: self.device().clone(),
             handle,
-            inline_words: None,
+            words,
+            inline: false,
         })
     }
 }
@@ -80,8 +83,14 @@ impl ShaderModule {
 
     /// The SPIR-V words when using Vulkan 1.4 `maintenance5` inline pipeline
     /// stage creation, or `None` when backed by a `VkShaderModule` handle.
+    /// The final SPIR-V words, retained for a stable pipeline-cache key even
+    /// when this stage uses a driver shader-module handle.
+    pub fn code(&self) -> &[u32] {
+        &self.words
+    }
+
     pub fn inline_code(&self) -> Option<&[u32]> {
-        self.inline_words.as_deref()
+        self.inline.then_some(self.words.as_slice())
     }
 }
 

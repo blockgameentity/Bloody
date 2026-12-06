@@ -21,7 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod heap_roots;
 pub(crate) mod roots;
 mod stamp;
-mod tex_lazy;
+pub(crate) mod tex_lazy;
 pub(crate) mod views;
 
 #[cfg(windows)]
@@ -149,6 +149,12 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        roots::drop_list(std::ptr::from_ref::<List>(self) as This);
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -834,6 +840,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     // it during its reset.
     unsafe { (*this.cast::<List>()).vulkan.lock().reset() };
     // And with it what the list had set: D3D12 state does not outlive a reset.
+    roots::clear_list(this);
     #[cfg(not(windows))]
     crate::pipeline::draw_state::reset(this);
     // The parts of a recording that was cut and never submitted go with it
@@ -1547,6 +1554,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
             if !waiting && let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(none);
+                crate::pipeline::draw_state::note_null_bind(this);
             }
         }
         state::saw_pipeline();
@@ -2615,8 +2623,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (25, set_pipeline as *const ()),              // 0xc8
     (26, barrier as *const ()),                   // 0xd0
     (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
+    (33, state::compute_root_signature as *const ()),  // 0x108 compute root signature
+    (34, state::graphics_root_signature as *const ()), // 0x110 graphics root signature
     (35, state::root_table_c as *const ()),       // 0x118 compute table
     (36, state::root_table as *const ()),         // 0x120 graphics table
     (37, state::compute_constant as *const ()),   // 0x128

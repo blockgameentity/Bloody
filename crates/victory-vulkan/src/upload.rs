@@ -178,6 +178,24 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
         .upload(device, image, &bytes[..needed as usize])
 }
 
+/// [`upload`] for every level in `levels` (`((mip, layer), tight rows of the
+/// whole level)`) of a fresh image: through the staging ring in one
+/// submission, or level by level with host copy (which needs mip 0 of layer 0
+/// first: its first copy is what moves the image out of `UNDEFINED`).
+pub fn upload_levels(device: &Device, image: &Image, levels: &[((u32, u32), &[u8])]) -> Result<(), String> {
+    if crate::host_copy::usable(device, image) {
+        let Some((&((0, 0), mip0), rest)) = levels.split_first() else {
+            return Err("host copy needs mip 0 of layer 0 first".to_owned());
+        };
+        upload(device, image, mip0)?;
+        for &((mip, layer), rows) in rest {
+            crate::host_copy::host_refresh_level(device, image, mip, layer, rows)?;
+        }
+        return Ok(());
+    }
+    device.uploads()?.upload_levels(device, image, levels)
+}
+
 /// Re-copies the texel rectangle `(x, y, width, height)` of mip 0 from
 /// `mip0`, the image's whole mip 0 laid out tightly as [`upload`] reads it,
 /// into an image [`upload`] already filled (so it is in

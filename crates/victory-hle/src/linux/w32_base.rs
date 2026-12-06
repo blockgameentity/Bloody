@@ -70,10 +70,39 @@ impl FileTime {
 
 /// The host's clock as a `FILETIME`: 100ns units since 1601.
 fn now_filetime() -> FileTime {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    FileTime::from_100ns(EPOCH_100NS + now.as_nanos() as u64 / 100)
+    FileTime::from_100ns(filetime_now())
+}
+
+/// The title's time in 100ns units since 1601 (following `frame_clock` when
+/// `VICTORY_FRAME_STEP` is set, PLAN §24 R1).
+pub(crate) fn filetime_now() -> u64 {
+    match victory_core::frame_clock::wall_start() {
+        Some(start) => {
+            let elapsed = victory_core::frame_clock::now().unwrap_or(0);
+            EPOCH_100NS + (start + elapsed) / 100
+        }
+        None => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            EPOCH_100NS + now.as_nanos() as u64 / 100
+        }
+    }
+}
+
+/// The title's time in whole Unix seconds, from [`filetime_now`].
+pub(crate) fn unix_seconds_now() -> i64 {
+    (filetime_now() / 10_000_000) as i64 - EPOCH as i64
+}
+
+/// [`unix_seconds_now`] with the milliseconds into that second, read once so
+/// the two halves cannot straddle a tick.
+pub(crate) fn unix_time_with_millis() -> (i64, u16) {
+    let units = filetime_now();
+    (
+        (units / 10_000_000) as i64 - EPOCH as i64,
+        ((units % 10_000_000) / 10_000) as u16,
+    )
 }
 
 /// `SYSTEMTIME`, as `GetSystemTime` and `GetLocalTime` write it.
@@ -136,13 +165,7 @@ pub unsafe extern "win64" fn GetSystemTime(out: *mut SystemTime) {
     if out.is_null() {
         return;
     }
-    // `GetLocalTime` is the same instant read in the host's own zone, so this
-    // goes through the host's calendar conversion for the UTC case.
-    let units = now_filetime().value();
-    // `GetSystemTime` is UTC by definition, and `civil_utc` takes Unix
-    // seconds, so the 1601 epoch comes off first: a `FILETIME` is since 1601
-    // and `time_t` since 1970.
-    let seconds = (units / 10_000_000) as i64 - EPOCH as i64;
+    let seconds = unix_seconds_now();
     // SAFETY: checked non-null.
     unsafe { out.write(civil_utc(seconds)) };
 }
@@ -152,11 +175,9 @@ pub unsafe extern "win64" fn GetLocalTime(out: *mut SystemTime) {
     if out.is_null() {
         return;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let seconds = unix_seconds_now();
     // SAFETY: checked non-null.
-    unsafe { out.write(civil(now.as_secs() as i64)) };
+    unsafe { out.write(civil(seconds)) };
 }
 
 /// Civil date and time from Unix seconds, in the host's zone.

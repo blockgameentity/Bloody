@@ -210,6 +210,9 @@ impl Mirror {
 
     /// Frees the heap. Called from `Drop`.
     fn release(&mut self) {
+        if let Some(address) = self.heap.address() {
+            crate::sanitize::retired_at(address);
+        }
         // SAFETY: this is the only owner, nothing is recording against the
         // memory (the caller drops the mirror only when the title has freed
         // every resource placed in it), and it is called once (`take`-style

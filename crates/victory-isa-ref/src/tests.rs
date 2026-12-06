@@ -170,18 +170,27 @@ fn bitfield_extract_insert_and_field_mask() {
     assert_eq!(lane(Op::VBfmB32, &[32, 0], 0), 0xffff_ffff);
     assert_eq!(lane(Op::VBfmB32, &[0, 5], 0), 0);
     assert_eq!(one(Op::SBfmB32, &[4, 28]), 0xf000_0000);
-    // v_bfi_b32(base, mask, insert): the mask's clear bits come from the base.
+    // v_bfi_b32(mask, insert, keep): `(S0 & S1) | (~S0 & S2)`, so the *first*
+    // source is the mask.
     assert_eq!(
-        lane(Op::VBfiB32, &[0x0f0f_0f0f, 0xffff_0000, 0x0000_ffff], 0),
-        0x0000_0f0f
+        lane(Op::VBfiB32, &[0xffff_0000, 0x0f0f_0f0f, 0x0000_ffff], 0),
+        0x0f0f_ffff
     );
     assert_eq!(
-        lane(Op::VBfiB32, &[0xdead_beef, 0xff00_ff00, 0x1234_5678], 0),
-        0x12ad_56ef
+        lane(Op::VBfiB32, &[0xff00_ff00, 0xdead_beef, 0x1234_5678], 0),
+        0xde34_be78
     );
     assert_eq!(
         lane(Op::VBfiB32, &[0, 0xffff_ffff, 0xabcd_1234], 0),
         0xabcd_1234
+    );
+    assert_eq!(
+        lane(Op::VBfiB32, &[0xffff_ffff, 0, 0xabcd_1234], 0),
+        0
+    );
+    assert_eq!(
+        lane(Op::VBfiB32, &[0x7fff_ffff, 1.0f32.to_bits(), (-2.5f32).to_bits()], 0),
+        (-1.0f32).to_bits()
     );
     // s_bitset0/1 take the bit index from the second source, modulo 32.
     assert_eq!(one(Op::SBitset1B32, &[0, 31]), INT_MIN);
@@ -249,17 +258,18 @@ fn min_max_median_signed_is_not_unsigned() {
 // --- shift-add ----------------------------------------------------------
 
 #[test]
-fn shift_add_is_shift_of_the_second_source() {
-    // v_lshl_add_u32(shift, value, addend) = (value << shift) + addend
-    assert_eq!(lane(Op::VLshlAddU32, &[4, 1, 3], 0), 19);
+fn shift_add_is_shift_of_the_first_source() {
+    // v_lshl_add_u32(value, shift, addend) = (value << shift) + addend
+    assert_eq!(lane(Op::VLshlAddU32, &[1, 4, 3], 0), 19);
     assert_eq!(
-        lane(Op::VLshlAddU32, &[32, 1, 7], 0),
+        lane(Op::VLshlAddU32, &[1, 32, 7], 0),
         7,
         "shift 32 zeroes the shifted term"
     );
-    assert_eq!(lane(Op::VLshlAddU32, &[0, 0xffff_ffff, 1], 0), 0);
+    assert_eq!(lane(Op::VLshlAddU32, &[0xffff_ffff, 0, 1], 0), 0);
     assert_eq!(lane(Op::VAddLshlU32, &[0xffff_ffff, 1, 1], 0), 0);
-    assert_eq!(lane(Op::VLshlOrB32, &[4, 1, 3], 0), 19);
+    assert_eq!(lane(Op::VLshlOrB32, &[1, 4, 3], 0), 19);
+    assert_eq!(lane(Op::VLshlrevB32, &[4, 1], 0), 16);
     assert_eq!(one(Op::SLshl3AddU32, &[1, 2]), 10);
     assert_eq!(one(Op::SLshl4AddU32, &[0x1000_0000, 0]), 0, "wrapping");
 }

@@ -113,6 +113,28 @@ fn scalar_branches_stay_uniform() {
 }
 
 #[test]
+fn a_meet_only_costs_what_its_constraints_share() {
+    // `wide` is the parity of 40 atoms: no assignment of them decides it
+    // early, so a search that enumerates them spends 2^40. The two `narrow`
+    // constraints contradict each other without touching any of them, and
+    // the answer is that contradiction, not the enumeration.
+    let mut b = Bools::new();
+    let mut wide = Bool::FALSE;
+    for i in 0..40 {
+        let atom = b.atom(Atom::Lane(Value(i)), 0);
+        wide = b.xor(wide, atom);
+    }
+    let narrow = b.atom(Atom::Lane(Value(40)), 0);
+    assert!(!b.meet(&[(wide, true), (narrow, true), (narrow, false)]));
+    // The same two without the contradiction still meet, as does `wide`.
+    assert!(b.meet(&[(wide, true), (narrow, true)]));
+    assert!(b.meet(&[(wide, false)]));
+    // Constants stand on their own and still decide.
+    assert!(!b.meet(&[(wide, true), (Bool::TRUE, false)]));
+    assert!(b.meet(&[(wide, true), (Bool::TRUE, true)]));
+}
+
+#[test]
 fn irreducible_loops_are_split() {
     let p = build(
         &[

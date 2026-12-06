@@ -41,6 +41,35 @@ impl<'a> Emitter<'a> {
         Ok(b.bitcast(self.types.i32_, id))
     }
 
+    /// The refusal for a lane exchange one host wave cannot make.
+    ///
+    /// A console wave64 is two host waves on a GPU whose waves are 32 lanes
+    /// wide, and SPIR-V's cross-lane operations stay inside one subgroup: the
+    /// value of lane 40 belongs to the other host wave, and a shuffle index at
+    /// or past `SubgroupSize` is undefined. Naming that is the only honest
+    /// answer, because reading some other lane is a wrong value with no error
+    /// anywhere (PLAN §24 R7). A wave32 program is never refused: no lane of it
+    /// crosses a wave.
+    pub(crate) fn lane_past_host_wave(&self, inst: &Inst, lane: Option<Operand>) -> Option<Error> {
+        if !self.split_wave() {
+            return None;
+        }
+        let lane = super::wave::constant_lane(lane?)?;
+        if lane < self.host_lanes {
+            return None;
+        }
+        let what = format!(
+            "{} of lane {lane} on a host of {}-lane waves: a console wave of {} lanes is two host waves",
+            inst.name(),
+            self.host_lanes,
+            super::wave::CONSOLE_WAVE
+        );
+        Some(Error::Unsupported {
+            offset: inst.machine.offset,
+            what: super::static_name(&what),
+        })
+    }
+
     /// Every lane's copy of the first active lane's value.
     pub(crate) fn first_lane(
         &mut self,

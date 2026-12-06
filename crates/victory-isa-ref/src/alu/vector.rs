@@ -85,10 +85,13 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         ),
 
         VAdd3U32 => (a.wrapping_add(b).wrapping_add(c), None),
-        VLshlAddU32 => (shl32(b, a).wrapping_add(c), None),
+        // `v_lshl_add_u32` is `(S0 << S1[4:0]) + S2` -- the *first* source is
+        // the value. There is no `rev` in the name, and the reversed reading
+        // is what `v_lshlrev_b32` is for; this had `(S1 << S0) + S2`.
+        VLshlAddU32 => (shl32(a, b).wrapping_add(c), None),
         VAddLshlU32 => (shl32(a.wrapping_add(b), c), None),
         VXadU32 => ((a ^ b).wrapping_add(c), None),
-        VLshlOrB32 => (shl32(b, a) | c, None),
+        VLshlOrB32 => (shl32(a, b) | c, None),
         VAndOrB32 => ((a & b) | c, None),
         VOr3B32 => (a | b | c, None),
         VBfeU32 => {
@@ -101,9 +104,10 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
             (sign_extend(field, size), None)
         }
         VBfmB32 => (bfm_b32(a, b), None),
-        // `v_bfi_b32`: the bits `b` selects, from `a` where clear and `c` where
-        // set.
-        VBfiB32 => ((a & !b) | (c & b), None),
+        // `v_bfi_b32` is `D = (S0 & S1) | (~S0 & S2)`: **S0 is the mask**, S1
+        // the bits inserted where it is set, S2 the bits kept where it is
+        // clear.
+        VBfiB32 => ((a & b) | (!a & c), None),
         VAlignbitB32 => (alignbit_b32(a, b, c), None),
         VAlignbyteB32 => (alignbyte_b32(a, b, c), None),
         VPermB32 => (perm_b32(a, b, c), None),

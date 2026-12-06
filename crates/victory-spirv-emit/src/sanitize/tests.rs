@@ -426,8 +426,14 @@ fn the_switch_on_declares_the_table_and_counts_the_misses() {
         .filter(|i| i.op == victory_spirv::ops::Op::AtomicIAdd as u32)
         .count();
     assert_eq!(counted, 1, "one counter increment per refused load");
-    // Each of the eight entries is compared, so the scan is the bounded one
-    // the module doc names and not a search with a path through it.
+    // The scan is a loop over the entries in use, not the table unrolled at
+    // every access: unrolled over 64 entries it made the title's culling
+    // kernels 10-22 MB of SPIR-V that the driver never finished compiling.
+    let loops = instructions
+        .iter()
+        .filter(|i| i.op == victory_spirv::ops::Op::LoopMerge as u32)
+        .count();
+    assert_eq!(loops, 1, "one loop scans the table");
     let compared = instructions
         .iter()
         .filter(|i| {
@@ -435,7 +441,14 @@ fn the_switch_on_declares_the_table_and_counts_the_misses() {
                 || i.op == victory_spirv::ops::Op::UGreaterThanEqual as u32
         })
         .count();
-    assert!(compared >= 16, "two compares per entry, got {compared}");
+    assert_eq!(compared, 2, "one entry's two compares, in the loop body");
+    let off = with_ptr_check(false, guarded_load_program);
+    assert!(
+        on.len() < off.len() + 4096,
+        "the guard costs a loop, not the table: {} words on, {} off",
+        on.len(),
+        off.len()
+    );
 }
 
 #[test]

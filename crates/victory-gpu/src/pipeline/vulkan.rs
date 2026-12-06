@@ -63,9 +63,13 @@ static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
 /// having no set bound.
 pub(super) static BOUND: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
 
-/// Pipelines made, and refused, since the start: what a report says instead of
-/// leaving a pipeline that never appeared to be guessed at.
+/// Graphics pipelines made, and refused, since the start: what a report says
+/// instead of leaving a pipeline that never appeared to be guessed at.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Compute pipelines refused since the start, tracked separately from graphics
+/// [`COUNTS`] so `keys = made + refused + in_flight` compares like with like.
+static COMPUTE_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines asked for before any pass existed: not failures, but not
 /// pipelines either. A report distinguishes the two.
@@ -94,12 +98,17 @@ pub(crate) fn waiting() -> u64 {
     WITHOUT_FORMATS.load(Ordering::Relaxed)
 }
 
-/// `(made, refused)`.
+/// `(made, graphics_refused)`.
 pub(crate) fn counts() -> (u64, u64) {
     (
         COUNTS[0].load(Ordering::Relaxed),
         COUNTS[1].load(Ordering::Relaxed),
     )
+}
+
+/// Compute pipelines refused so far.
+pub(crate) fn compute_refused_count() -> u64 {
+    COMPUTE_REFUSED.load(Ordering::Relaxed)
 }
 
 /// Remembers `command` as the bind in force on list `this`, and the shaders it
@@ -117,6 +126,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// does not.
 pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, command: Command) {
     super::draw_state::edit(this, |d| {
+        d.bind_topology = Some(d.topology_class());
         d.bind = Some((command, Arc::clone(shaders)));
     });
 }
@@ -126,6 +136,16 @@ pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, co
 pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
     super::compute::dump_refused(shaders);
     let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");
+    }
+}
+
+/// Refusal path for compute pipelines (`super::compute`), counted separately
+/// from graphics refusals.
+pub(super) fn compute_refused(shaders: &[Arc<Shader>], why: &str) {
+    super::compute::dump_refused(shaders);
+    let n = COMPUTE_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");
     }
@@ -227,6 +247,7 @@ pub(crate) fn bind_for(
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     super::async_make::submit(Box::new(move || {
+                        let _complete = slot.completion();
                         let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements));
                         let _ = slot.cell.set(made);
                         super::counters::publish();
@@ -254,19 +275,66 @@ pub(crate) fn bind_for(
 /// hand and this is the whole of what it can say about which pipeline is legal
 /// there.
 pub(crate) fn bind_in(draw: &State, shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
+    bind_in_inner(draw, shaders, command, false)
+}
+
+/// Submission-time form: waits for the compile this bind started instead of
+/// emitting a second null bind into a one-shot stream.
+pub(crate) fn bind_in_at_submission(
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    command: &Command,
+) -> Option<Command> {
+    bind_in_inner(draw, shaders, command, true)
+}
+
+fn bind_in_inner(
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    command: &Command,
+    wait: bool,
+) -> Option<Command> {
     let Command::BeginTarget { color, depth, .. } = command else {
         return None;
     };
     // `as_raw` rather than the type's name: this crate has no `ash`, and a
     // format is a word here for the same reason it is one in `key`.
     let color: smallvec::SmallVec<[i32; 8]> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
-    bind_for(
-        draw,
-        shaders,
-        &color,
-        depth.map(|(_, _, format)| format.as_raw()),
-        draw.topology_class(),
-    )
+    let depth = depth.map(|(_, _, format)| format.as_raw());
+    let topology = draw.bind_topology.unwrap_or_else(|| draw.topology_class());
+    if wait
+        && super::async_make::enabled()
+        && let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology)
+        && slot.cell.get().is_none()
+    {
+        slot.wait();
+    }
+    let made = bind_for(draw, shaders, &color, depth, topology);
+    if wait && super::async_make::enabled() && made.is_none() {
+        // This may be the first call that had pass formats, and therefore the
+        // call that started the compile. Waiting only for slots that already
+        // existed above would still submit this one-shot list with a null.
+        if let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology) {
+            slot.wait();
+            return bind_for(draw, shaders, &color, depth, topology);
+        }
+    }
+    made
+}
+
+fn pipeline_slot(
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+) -> Option<Made> {
+    if shaders.is_empty() {
+        return None;
+    }
+    let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
+    let key = key_with_vertex(shaders, color, depth, topology, draw);
+    MADE.get()?.lock().get(&key).cloned()
 }
 
 /// The command that binds the descriptor sets every pipeline here uses, or
@@ -305,6 +373,7 @@ pub(crate) fn sets_command_for(offset: u32, point: Point) -> Option<Command> {
             offset: u64::from(offset),
             range: victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES,
             sampled_set: bound.sampled_set(),
+            storage_set: bound.storage_set(),
         })
     } else {
         Some(Command::BindDescriptorSets {
@@ -355,6 +424,14 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
         .clone()
 }
 
+/// First graphics stage that Vulkan graphics does not translate yet.
+fn unsupported_graphics_stage(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    shaders
+        .iter()
+        .find(|s| !matches!(s.stage, "vertex" | "pixel"))
+        .map(|s| s.stage)
+}
+
 /// The pipeline a title pipeline's containers make, or `None`.
 /// `elements` is the title's input layout, for the vertex attributes it fetches
 /// as integers ([`super::integer_inputs`]).
@@ -368,6 +445,16 @@ fn make(
     let queue = crate::record::shared()?;
     let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
+    // Refuse pipelines carrying stages Vulkan graphics does not translate yet
+    // (mesh, amplification, domain, hull, geometry) instead of skipping the
+    // stage and compiling a broken fragment-only pipeline.
+    if let Some(stage) = unsupported_graphics_stage(shaders) {
+        refused(
+            shaders,
+            &format!("graphics pipeline stage {stage} is not translated yet"),
+        );
+        return None;
+    }
     let mut modules = Vec::new();
     let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
@@ -599,7 +686,13 @@ pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str 
         return "no pass formats yet";
     };
     let depth = formats.1.filter(|_| super::dynamic::uses_depth(draw));
-    let key = key_with_vertex(shaders, &formats.0, depth, draw.topology_class(), draw);
+    let key = key_with_vertex(
+        shaders,
+        &formats.0,
+        depth,
+        draw.bind_topology.unwrap_or_else(|| draw.topology_class()),
+        draw,
+    );
     let Some(slot) = MADE.get().and_then(|m| m.lock().get(&key).cloned()) else {
         return "never asked for under this pass's formats";
     };
@@ -640,7 +733,51 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_uses_the_bind_topology_not_a_later_dynamic_change() {
+        let draw = State {
+            formats: Some(std::sync::Arc::new((vec![37], None))),
+            topology: Some(17),
+            bind_topology: Some(4),
+            ..State::default()
+        };
+        let opening = Command::BeginTarget {
+            color: vec![(Default::default(), Default::default(), victory_vulkan::stream::handles::format(37))],
+            depth: None,
+            extent: Default::default(),
+            clear: [0.0; 4],
+        };
+        let Command::BeginTarget { color, depth, .. } = opening else { unreachable!() };
+        let color: smallvec::SmallVec<[i32; 8]> = color.iter().map(|(_, _, f)| f.as_raw()).collect();
+        let expected = key_with_vertex(&[], &color, None, 4, &draw);
+        let actual = key_with_vertex(
+            &[],
+            &color,
+            depth.map(|(_, _, f)| f.as_raw()),
+            draw.bind_topology.unwrap_or_else(|| draw.topology_class()),
+            &draw,
+        );
+        assert_eq!(actual, expected);
+        assert_ne!(actual, key_with_vertex(&[], &color, None, 17, &draw));
+    }
+
+    #[test]
     fn a_bind_needs_a_shader() {
         assert!(bind_command(&State::default(), &[]).is_none());
+    }
+
+    #[test]
+    fn compute_refusals_do_not_increment_graphics_refusals_and_mesh_stages_are_rejected() {
+        let graphics_before = counts().1;
+        let compute_before = compute_refused_count();
+        compute_refused(&[], "synthetic compute failure");
+        assert_eq!(counts().1, graphics_before);
+        assert_eq!(compute_refused_count(), compute_before + 1);
+
+        let vs = super::super::shader("vertex", b"vs");
+        let ps = super::super::shader("pixel", b"ps");
+        let ms = super::super::shader("mesh", b"ms");
+        assert_eq!(unsupported_graphics_stage(&[vs, ps.clone()]), None);
+        assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps]), Some("mesh"));
+        assert_eq!(unsupported_graphics_stage(&[ms]), Some("mesh"));
     }
 }

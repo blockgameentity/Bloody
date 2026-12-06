@@ -109,6 +109,20 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
     Some(format)
 }
 
+/// [`from_console`], resolving typeless formats whose Vulkan role depends on
+/// `D3D12_RESOURCE_FLAGS` (`ALLOW_DEPTH_STENCIL = 0x2`).
+pub fn from_console_for_flags(value: u32, flags: u32) -> Option<vk::Format> {
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    match value {
+        39 => Some(if flags & ALLOW_DEPTH_STENCIL != 0 {
+            vk::Format::D32_SFLOAT
+        } else {
+            vk::Format::R32_SFLOAT
+        }),
+        _ => from_console(value),
+    }
+}
+
 /// How many bytes the texels of a `width` x `height` image in `format`
 /// occupy, or `None` for a format whose size this backend does not state.
 ///
@@ -139,6 +153,19 @@ pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
         }
         _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+/// Whether `vkCmdCopyImage` between raw Vulkan formats `from` and `to` has
+/// matching aspects and avoids cross-format depth/stencil copies.
+pub fn copy_image_formats_compatible(from: i32, to: i32) -> bool {
+    use ash::vk::Handle as _;
+    let a = aspect(vk::Format::from_raw(from));
+    let b = aspect(vk::Format::from_raw(to));
+    if a == vk::ImageAspectFlags::COLOR && b == vk::ImageAspectFlags::COLOR {
+        true
+    } else {
+        from == to
     }
 }
 
@@ -217,6 +244,10 @@ mod tests {
             None,
             "R32_TYPELESS: depth or colour, not guessed"
         );
+        assert_eq!(from_console_for_flags(39, 0x2), Some(vk::Format::D32_SFLOAT));
+        assert_eq!(from_console_for_flags(39, 0x8030_0002), Some(vk::Format::D32_SFLOAT));
+        assert_eq!(from_console_for_flags(39, 0x0), Some(vk::Format::R32_SFLOAT));
+        assert_eq!(from_console_for_flags(39, 0x1), Some(vk::Format::R32_SFLOAT));
         assert_eq!(from_console(u32::MAX), None);
     }
 
@@ -315,6 +346,18 @@ mod tests {
             vk::ImageAspectFlags::COLOR
         );
         assert_eq!(aspect(vk::Format::UNDEFINED), vk::ImageAspectFlags::COLOR);
+        assert!(copy_image_formats_compatible(
+            vk::Format::R32G32B32A32_UINT.as_raw(),
+            vk::Format::BC7_UNORM_BLOCK.as_raw()
+        ));
+        assert!(!copy_image_formats_compatible(
+            vk::Format::D32_SFLOAT_S8_UINT.as_raw(),
+            vk::Format::D32_SFLOAT.as_raw()
+        ));
+        assert!(copy_image_formats_compatible(
+            vk::Format::D32_SFLOAT.as_raw(),
+            vk::Format::D32_SFLOAT.as_raw()
+        ));
     }
 }
 

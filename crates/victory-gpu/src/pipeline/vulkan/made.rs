@@ -3,7 +3,9 @@
 //! pipeline gets.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+// `std::sync::Mutex`: `finished` is a `std::sync::Condvar`, whose `wait`
+// hands this guard back (AGENTS.md's exception).
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use victory_vulkan::pipeline::Pipeline;
 
@@ -16,6 +18,11 @@ use super::{COUNTS, MADE_US, layout_with_sets};
 pub(super) struct Slot {
     pub(super) cell: OnceLock<Option<Arc<Pipeline>>>,
     pub(super) started: std::sync::atomic::AtomicBool,
+    done: Mutex<bool>,
+    finished: Condvar,
+    /// A submission already waited [`wait_limit`] for this compile and it
+    /// was not done: later submissions do not wait for it again.
+    gave_up: std::sync::atomic::AtomicBool,
     /// A fast-linked pipeline's optimised relink (`super::super::linked::relinks`),
     /// bound instead once it is made. The fast one stays in `cell`: lists
     /// already recorded name it.
@@ -27,6 +34,72 @@ impl Slot {
     pub(super) fn current(&self) -> Option<&Arc<Pipeline>> {
         self.better.get().or_else(|| self.cell.get()?.as_ref())
     }
+
+    /// Waits only for a compile that was actually started, and at most
+    /// [`wait_limit`]; a compile that outlived that once is not waited for
+    /// again (its binds are null until it lands, as on a recording thread).
+    ///
+    /// Submission runs on the title's own thread (`ExecuteCommandLists`). An
+    /// unbounded wait there sat behind a 10-17 s compute compile on the shared
+    /// worker pool, the title's frame heartbeat stopped, and its hang watchdog
+    /// wrote to null 30 s later (`+0x23cf683`, `target/loop/mips-3`: the
+    /// submitting thread in this wait at both `--stacks-at 42,52`, `pipeline-0`
+    /// inside `create_compute_pipelines`).
+    pub(super) fn wait(&self) {
+        if !self.started.load(Ordering::Acquire) || self.gave_up.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + wait_limit();
+        // Poison is recovered; a pipeline worker's panic must not strand
+        // every later submission.
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.gave_up.store(true, Ordering::Release);
+                let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::info!(
+                        gave_up = n,
+                        limit_ms = wait_limit().as_millis() as u64,
+                        "a submission stopped waiting for a pipeline compile: its draws are dropped until it lands"
+                    );
+                }
+                return;
+            }
+            done = self.finished.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Completes a started compile on both normal return and unwind. The
+    /// worker catches the panic after this guard has released the waiters.
+    pub(super) fn completion(self: &Arc<Self>) -> impl Drop {
+        struct Complete(Arc<Slot>);
+        impl Drop for Complete {
+            fn drop(&mut self) {
+                let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                self.0.finished.notify_all();
+            }
+        }
+        Complete(Arc::clone(self))
+    }
+}
+
+/// Submission-time waits that gave up on a compile ([`Slot::wait`]).
+pub(crate) static GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long one submission waits for a started compile:
+/// `VICTORY_SUBMIT_PIPELINE_WAIT_MS` (default 20, `0` = never wait).
+fn wait_limit() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20)
+    });
+    std::time::Duration::from_millis(ms)
 }
 
 /// `made`'s pipeline, with its optimised relink started on a worker when it
@@ -35,7 +108,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
     let (pipeline, linked) = made?;
     if let Some(linked) = linked.filter(|_| super::super::linked::relinks()) {
         let slot = Arc::clone(slot);
-        super::super::async_make::submit(Box::new(move || {
+        super::super::async_make::submit_to(super::super::async_make::Lane::Background, Box::new(move || {
             let Some(queue) = crate::record::shared() else { return };
             let device = queue.device();
             let Some(layout) = layout_with_sets(device, &[]) else { return };
@@ -60,6 +133,48 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
 
 /// What [`make`] made: the pipeline, and the parts it was linked from when it was.
 pub(super) type Built = (Arc<Pipeline>, Option<super::super::linked::Linked>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unstarted_slot_never_waits() {
+        Slot::default().wait();
+    }
+
+    /// A compile that never finishes costs one submission the limit, and
+    /// later ones nothing: the title's thread is never parked behind it.
+    #[test]
+    fn a_slow_compile_is_waited_for_once_and_boundedly() {
+        let slot = Slot::default();
+        slot.started.store(true, Ordering::Release);
+        let first = std::time::Instant::now();
+        slot.wait();
+        let took = first.elapsed();
+        assert!(took >= wait_limit(), "waited {took:?}");
+        assert!(took < wait_limit() + std::time::Duration::from_secs(2), "waited {took:?}");
+        let again = std::time::Instant::now();
+        slot.wait();
+        assert!(again.elapsed() < std::time::Duration::from_millis(5), "a given-up slot is not waited for");
+    }
+
+    #[test]
+    fn completion_releases_a_waiter_even_when_the_build_unwinds() {
+        let slot = Arc::new(Slot::default());
+        slot.started.store(true, Ordering::Release);
+        let waiting = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || waiting.wait());
+        std::thread::yield_now();
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            let _complete = worker_slot.completion();
+            panic!("synthetic pipeline build panic");
+        });
+        assert!(worker.join().is_err());
+        waiter.join().expect("panic completion releases the submission");
+    }
+}
 
 /// A pipeline that was made: counted, timed, registered for the frame dump.
 pub(super) fn made_ok(

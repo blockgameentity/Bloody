@@ -165,7 +165,7 @@ impl ResourceDesc {
 
     /// The Vulkan texture this describes, or why there is none.
     pub(crate) fn vulkan_image(&self) -> Result<victory_vulkan::image::Description, String> {
-        self.content().image()
+        self.content().image_with_flags(self.flags)
     }
 
     /// Reconstructs a `ResourceDesc` from the 14 raw `u32` words stored in
@@ -246,6 +246,20 @@ mod translation_tests {
         };
         let error = description.vulkan_image().expect_err("a buffer");
         assert!(error.contains("65536"), "{error}");
+    }
+
+    #[test]
+    fn r32_typeless_resolves_from_resource_flags() {
+        let mut desc = ResourceDesc::sampled(39, 2560, 1440);
+        assert_eq!(
+            desc.vulkan_image().expect("colour r32").format,
+            victory_vulkan::format::from_console(41).expect("R32_SFLOAT")
+        );
+        desc.flags = 0x8030_0002;
+        assert_eq!(
+            desc.vulkan_image().expect("depth d32").format,
+            victory_vulkan::format::from_console(40).expect("D32_SFLOAT")
+        );
     }
 }
 

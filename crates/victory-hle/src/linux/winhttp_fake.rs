@@ -153,10 +153,18 @@ pub fn add_headers(h: Hinternet, headers: *const u16, len: u32) -> i32 {
     i32::from(ok.is_some())
 }
 
+fn free_owned_info(status: u32, info: usize) {
+    if matches!(status, WRITE_COMPLETE | DATA_AVAILABLE) && info != 0 {
+        // SAFETY: owned by this notification (see `write` and `available`).
+        drop(unsafe { Box::from_raw(info as *mut u32) });
+    }
+}
+
 /// Runs `status` for `h` on a thread of ours when the title subscribed.
 fn notify(h: Hinternet, status: u32, info: usize, len: u32) {
     let Some((cb, mask, ctx)) = with_request(h, |r| (r.callback, r.notifications, r.context))
     else {
+        free_owned_info(status, info);
         return;
     };
     tracing::debug!(
@@ -167,6 +175,7 @@ fn notify(h: Hinternet, status: u32, info: usize, len: u32) {
         "fake WinHTTP notify"
     );
     if cb == 0 || mask & status == 0 {
+        free_owned_info(status, info);
         return;
     }
     std::thread::spawn(move || {
@@ -174,6 +183,7 @@ fn notify(h: Hinternet, status: u32, info: usize, len: u32) {
         // SAFETY: the title's WINHTTP_STATUS_CALLBACK.
         let cb: Callback = unsafe { std::mem::transmute::<usize, Callback>(cb) };
         cb(h, ctx, status, info as *mut c_void, len);
+        free_owned_info(status, info);
     });
 }
 
@@ -242,11 +252,9 @@ pub fn write(h: Hinternet, buffer: *const c_void, len: u32, written: *mut u32) -
         // SAFETY: checked non-null.
         unsafe { written.write(len) };
     }
-    let cell = with_request(h, |r| {
-        r.wrote = len;
-        &raw const r.wrote as usize
-    })
-    .unwrap_or(0);
+    // The callback runs after the request map is unlocked. A pointer into
+    // the stored Request would dangle if another request makes it rehash.
+    let cell = Box::into_raw(Box::new(len)) as usize;
     notify(h, WRITE_COMPLETE, cell, 4);
     1
 }
@@ -341,7 +349,7 @@ pub fn available(h: Hinternet, out: *mut u32) -> i32 {
         // SAFETY: checked non-null.
         unsafe { out.write(n) };
     }
-    let cell = with_request(h, |r| &raw const r.avail as usize).unwrap_or(0);
+    let cell = Box::into_raw(Box::new(n)) as usize;
     notify(h, DATA_AVAILABLE, cell, 4);
     1
 }

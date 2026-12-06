@@ -9,8 +9,10 @@
 //! them: a loading screen's first batch is ~4000 reads and 750 ms of inflate
 //! one after the other.
 //!
-//! Each read decodes straight into its destination when that is plain memory,
-//! so a 64 KiB chunk is not inflated into a buffer and then copied again.
+//! Each read decodes straight into its destination when that is plain memory
+//! or physical pages can be mapped, so a 64 KiB chunk is not inflated into a
+//! buffer and then copied again. Scattered pages get one temporary contiguous
+//! view of their actual backing, keeping zlib and BCPack output sequential.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -126,44 +128,58 @@ fn execute_read_inner(req: &Request) -> Result<(), i32> {
     read_source(req, &mut src)?;
     let decoding = lap(Phase::Read, started);
 
-    if !pages && (use_zlib || bc_fmt != 0) {
-        // SAFETY: as above; the decoder writes at most `destination_size` bytes.
-        let out = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len) };
-        let written = if use_zlib && bc_fmt != 0 {
-            let mid = inflate_to_vec(
+    if use_zlib || bc_fmt != 0 {
+        // The console's order is zlib then BCPack. Only the compressed input
+        // to that second decoder needs an intermediate allocation.
+        let mid = if use_zlib && bc_fmt != 0 {
+            Some(inflate_to_vec(
                 &src,
                 req.intermediate_size.max(req.destination_size) as usize,
-            )?;
-            unpack_bcpack(&mid, bc_fmt, out)?;
-            dst_len
-        } else if use_zlib {
-            inflate_zlib(&src, out)?
+            )?)
         } else {
-            unpack_bcpack(&src, bc_fmt, out)?;
-            dst_len
+            None
         };
-        lap(Phase::Decode, decoding);
+        let source = mid.as_deref().unwrap_or(&src);
+        let decode = |out: &mut [u8]| -> Result<usize, i32> {
+            if bc_fmt != 0 {
+                unpack_bcpack(source, bc_fmt, out)?;
+                Ok(out.len())
+            } else {
+                inflate_zlib(source, out)
+            }
+        };
+
+        if !pages {
+            // SAFETY: as above; the decoder writes at most `destination_size` bytes.
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len) };
+            let written = decode(out)?;
+            lap(Phase::Decode, decoding);
+            bytes(src_len, written);
+            return Ok(());
+        }
+
+        if let Some(mut window) = destination_window(req, dst_len) {
+            let written = decode(window.bytes())?;
+            let writing = lap(Phase::Decode, decoding);
+            bytes(src_len, written);
+            window.finish(written);
+            lap(Phase::Write, writing);
+            return Ok(());
+        }
+
+        // A host mapping failure retains the old copy fallback. Unknown pages
+        // are diagnosed by `write_pages`, just as they were before.
+        let mut out = vec![0u8; dst_len];
+        let written = decode(&mut out)?;
+        let writing = lap(Phase::Decode, decoding);
         bytes(src_len, written);
-        return Ok(());
+        let res = write_pages(req, &out[..written]);
+        lap(Phase::Write, writing);
+        return res;
     }
 
-    let payload = if use_zlib && bc_fmt != 0 {
-        let mid = inflate_to_vec(
-            &src,
-            req.intermediate_size.max(req.destination_size) as usize,
-        )?;
-        let mut out = vec![0u8; dst_len];
-        unpack_bcpack(&mid, bc_fmt, &mut out)?;
-        out
-    } else if use_zlib {
-        inflate_to_vec(&src, dst_len)?
-    } else if bc_fmt != 0 {
-        let mut out = vec![0u8; dst_len];
-        unpack_bcpack(&src, bc_fmt, &mut out)?;
-        out
-    } else {
-        src
-    };
+    let payload = src;
     let writing = lap(Phase::Decode, decoding);
     let write_len = payload.len().min(dst_len);
     bytes(src_len, write_len);
@@ -202,6 +218,16 @@ fn write_pages(req: &Request, bytes: &[u8]) -> Result<(), i32> {
         );
         Err(E_INVALIDARG)
     }
+}
+
+fn destination_window(req: &Request, len: usize) -> Option<crate::modules::xmem::PageWindow> {
+    const PAGE: usize = 64 * 1024;
+    let offset = (req.page_offset & 0xffff) as usize;
+    let count = (offset + len).div_ceil(PAGE);
+    // SAFETY: the title's page list for this request has one entry per
+    // destination page. `page_window` validates the entries before decoding.
+    let pages = unsafe { std::slice::from_raw_parts(req.destination.cast::<usize>(), count) };
+    crate::modules::xmem::page_window(pages, offset, len)
 }
 
 fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
@@ -278,12 +304,23 @@ pub(super) fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, i32> 
     }
 }
 
-fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
+fn bcpack_tables() -> Result<&'static Tables, i32> {
+    #[cfg(test)]
+    if let Some(tables) = TEST_TABLES.get() {
+        return Ok(tables);
+    }
     static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    let tables = TABLES
+    TABLES
         .get_or_init(|| Tables::builtin().map_err(|e| e.to_string()))
         .as_ref()
-        .map_err(|_| E_NOTIMPL)?;
+        .map_err(|_| E_NOTIMPL)
+}
+
+#[cfg(test)]
+static TEST_TABLES: OnceLock<Tables> = OnceLock::new();
+
+fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
+    let tables = bcpack_tables()?;
     bcpack::decode(fmt, source, out, tables).map_err(|_| INVALID_DATA)
 }
 
@@ -363,5 +400,170 @@ mod tests {
         );
         assert_eq!(&out[..300], &source[..]);
         assert!(out[300..].iter().all(|&b| b == 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    const PAGE: usize = 64 * 1024;
+
+    #[cfg(target_os = "linux")]
+    struct PageGuard(Vec<usize>);
+
+    #[cfg(target_os = "linux")]
+    impl PageGuard {
+        fn allocate(n: usize) -> Self {
+            let mut pages = vec![0usize; n];
+            let mut count = n;
+            assert_eq!(
+                crate::modules::xmem::XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr(),),
+                1
+            );
+            Self(pages)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for PageGuard {
+        fn drop(&mut self) {
+            assert_eq!(
+                crate::modules::xmem::XMemFreePhysicalPages(self.0.len(), self.0.as_ptr()),
+                1
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn page_read(source: &[u8], pages: &mut [usize], len: usize, options: u64) -> Request {
+        let mut out = Vec::new();
+        let mut request = memory_read(source, &mut out, options | PAGE_DESTINATION);
+        request.destination = pages.as_mut_ptr().cast();
+        request.destination_size = len as u32;
+        request.page_offset = PAGE as u64 - 37;
+        request
+    }
+
+    #[cfg(target_os = "linux")]
+    fn page_bytes(pages: &[usize], offset: usize, len: usize) -> Vec<u8> {
+        crate::modules::xmem::page_window(pages, offset, len)
+            .expect("test pages map")
+            .bytes()
+            .to_vec()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dstorage_writes() -> (u64, u64) {
+        let mut fields = Vec::new();
+        victory_gpu::counters::memory::fields(&mut fields);
+        fields
+            .into_iter()
+            .fold((0, 0), |(calls, bytes), (name, value)| {
+                if name.starts_with("write.dstorage.") && name.ends_with(".count") {
+                    (calls + value, bytes)
+                } else if name.starts_with("write.dstorage.") && name.ends_with(".bytes") {
+                    (calls, bytes + value)
+                } else {
+                    (calls, bytes)
+                }
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zlib_decodes_sequentially_into_scattered_pages_without_touching_guards() {
+        let plain: Vec<u8> = (0..PAGE + 113usize).map(|i| (i * 29) as u8).collect();
+        let packed = deflate(&plain);
+        let first = PageGuard::allocate(1);
+        let last = PageGuard::allocate(2);
+        // Separate allocations, out of order: this cannot be one pre-existing map.
+        let mut list = vec![last.0[1], first.0[0], last.0[0]];
+        let offset = PAGE - 37;
+        let before = page_bytes(&list, 0, 3 * PAGE);
+        let writes_before = dstorage_writes();
+        let request = page_read(&packed, &mut list, plain.len(), ZLIB);
+
+        assert_eq!(execute_read_inner(&request), Ok(()));
+        assert_eq!(page_bytes(&list, offset, plain.len()), plain);
+        let after = page_bytes(&list, 0, 3 * PAGE);
+        assert_eq!(&after[..offset], &before[..offset], "leading guard");
+        assert_eq!(
+            &after[offset + plain.len()..],
+            &before[offset + plain.len()..],
+            "trailing guard"
+        );
+        let writes_after = dstorage_writes();
+        assert_eq!(
+            (
+                writes_after.0 - writes_before.0,
+                writes_after.1 - writes_before.1
+            ),
+            (1, plain.len() as u64),
+            "the direct mapping retains DirectStorage write provenance"
+        );
+
+        let empty = deflate(&[]);
+        let request = page_read(&empty, &mut list, 0, ZLIB);
+        assert_eq!(
+            execute_read_inner(&request),
+            Ok(()),
+            "valid empty stream needs no output mapping"
+        );
+        assert_eq!(dstorage_writes(), writes_after, "no empty write event");
+    }
+
+    fn install_test_tables() {
+        TEST_TABLES.get_or_init(|| {
+            let mut raw = Vec::new();
+            for model in 0..128 {
+                let group = model / 16;
+                for bucket in 0..9 {
+                    let frequency: u16 = if bucket < group + 2 {
+                        1 << (15 - group)
+                    } else {
+                        0
+                    };
+                    raw.extend_from_slice(&frequency.to_le_bytes());
+                }
+            }
+            raw.extend([0; 256 + 64 + 256]);
+            raw.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
+            raw.resize(bcpack::TABLES_SIZE, 0);
+            Tables::parse(&raw).expect("focused BCPack tables")
+        });
+    }
+
+    // Two BC4 blocks from the format decoder's test encoder.
+    const BC4_STREAM: [u8; 88] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
+        0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
+        0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bcpack_and_zlib_then_bcpack_decode_into_the_actual_pages() {
+        install_test_tables();
+        let mut expected = [0u8; 16];
+        unpack_bcpack(&BC4_STREAM, 4, &mut expected).unwrap();
+        let pages = PageGuard::allocate(1);
+        let mut list = vec![pages.0[0]];
+
+        for chained in [false, true] {
+            let (source, options) = if chained {
+                (deflate(&BC4_STREAM), ZLIB | (4 << 1))
+            } else {
+                (BC4_STREAM.to_vec(), 4 << 1)
+            };
+            let mut request = page_read(&source, &mut list, expected.len(), options);
+            request.intermediate_size = BC4_STREAM.len() as u32;
+            assert_eq!(execute_read_inner(&request), Ok(()), "chained: {chained}");
+            assert_eq!(page_bytes(&list, PAGE - 37, expected.len()), expected);
+        }
+
+        let request = page_read(&[], &mut list, 0, 4 << 1);
+        assert_eq!(
+            execute_read_inner(&request),
+            Err(INVALID_DATA),
+            "empty BCPack remains invalid"
+        );
     }
 }

@@ -1,9 +1,40 @@
 # PLAN: memory homes, textures and a stall-free GPU path on Vulkan 1.4
 
-Status: revision 4, 2026-12-05. **P0 done; P4, P5(a) and P5(b) landed and on
-by default; P1 is next.** See §0 for what is measured and what is not. The user
-owns the order. Every phase ends in a measurement and a commit (AGENTS.md
-"Commits"); no phase is done on reasoning alone.
+Status: revision 6, 2026-12-05. **P0, P4, P5(a) and the staging-upload
+fallback of P5(b) are done; P1's plumbing is done; P2/P3 and the remaining
+rendering/memory phases are open.** The default asynchronous world path now
+passes the non-black picture gate with no Xid or validation errors. Its latest
+bounded run later exits on a guest null-pointer write, so stable gameplay is
+therefore **not** checked off.
+
+**Current completion checklist** (verified against code, tests and the latest
+bounded runs; historical sections below retain their original measurements):
+
+- [x] P0: counters, `VK_KHR_device_fault`, GPU safety tooling and profile work.
+- [x] G1 placed ReBAR mapping, G2 unmap-reserve, G4 descriptor heap, G5 block-texel views, G6 shared-memfd imports.
+- [x] G3 refused and documented as card-faulting; it is not marked passed.
+- [x] P4 image suballocation and BAR1-safe staging uploads.
+- [x] P5(a) lazy image creation with valid stamped addresses.
+- [x] P5(b) staging-buffer upload fallback, including mapped-texture refreshes.
+- [x] Black Set 1 composite slot-mask fix and root-parameter in-flight overwrite fix.
+- [x] P1 device plumbing: mirror heap, descriptor writers, per-pass bindings and untyped-pointer prerequisites.
+- [x] `VICTORY_PTR_CHECK` wired end to end and enabled by default; no Xid in the latest runs.
+- [x] Physical-page imports enabled by default for the world path.
+- [x] R0 GPU guard, R1 frame-clock/input plumbing, R2 shader names and R3/R4 CPU-side dump/range tooling.
+- [x] R5 reference interpreter and edge corpus; device differential fuzzing remains open.
+- [x] R6 initial sampler/depth/format conformance tables and BC decode tests.
+- [x] R7 wave-width CPU work and opt-in BVH-node lowering; full device/RT support remains open.
+- [x] Console FP state, `--trace-dt` emission, HLE parking_lot sweep and arena bound.
+- [x] Fake online token/security results sufficient to advance past the original authentication blocker.
+- [x] World-load fixes: realloc ownership, owned WinHTTP callback payloads, DirectStorage `Signal` slot, and description-aware texture-image reuse.
+- [x] Latest verification: 230 GPU and 104 emitter tests pass; default asynchronous rendering records 5,444,437 non-bg pixels with no Xid/VUIDs.
+- [x] Non-black world rendering with default asynchronous pipelines (stable progression still open).
+- [ ] Next world-progression blocker: guest null-pointer write at `game_scarlett_master.exe+0x23cf683`.
+- [ ] Render-watchdog/job-progress fix in the synchronous diagnostic path.
+- [ ] P1 translator and full heap-indexed shader path.
+- [ ] P2 write-combined memory in VRAM and P3 remaining cached-memory work.
+- [ ] P5(b) GPU detile and P5(c) residency feedback.
+- [ ] P6–P12 remaining budgets, GPU DirectStorage, write-back, precompile and device conformance work.
 
 **State on 2026-12-05** (trust this over older bullets):
 - **GPU STOP at 02:29, 2026-12-05: 37 faulting runs this boot, 10 game loads
@@ -99,9 +130,12 @@ owns the order. Every phase ends in a measurement and a commit (AGENTS.md
   (`ee0b484`) and each one tallies (`16e9dae`); every site has a fixture. The
   counter is read from the table's mapping into `pointer_refused`
   (`da77abf`).
-- **Not done:** P2, P3, P5(c), P6-P12. A 60 s game load still stops at
-  ~38 s on Xid 31 MMU at `0x1813f8_009262ff`; the title has not passed the
-  loading screen.
+- **Not done:** P2, P3, P5(c), P6-P12 and stable gameplay. The latest
+  world-load soak (`target/loop/world-owned-callbacks`) survived 90.7 s with
+  4,336 presents, no crash and no Xid, but ended on a black asynchronous
+  frame. `target/loop/world-owned-sync` measured a non-black 3D scene before
+  the title's render watchdog fired. The old Xid 31/109 failure is historical,
+  not the current blocker.
 
 Labels used throughout: **[device]** = read from `vulkaninfo` on this machine
 (2026-12-04); **[measured]** = from a soak, with its output dir; **[code]** =

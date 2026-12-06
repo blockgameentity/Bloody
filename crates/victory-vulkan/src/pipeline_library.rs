@@ -192,6 +192,7 @@ fn create(
     mut info: vk::GraphicsPipelineCreateInfo<'_>,
     cache: vk::PipelineCache,
     kind: Kind,
+    binary: Option<crate::pipeline_binary::Description>,
 ) -> Result<Pipeline, String> {
     // Whether the cache answered (core 1.3): what proves a part `victory
     // precompile` made is the one a run gets. No per-stage feedback (a count
@@ -202,12 +203,28 @@ fn create(
     asked.p_next = info.p_next;
     info.p_next = std::ptr::from_ref(&asked).cast();
     let began = std::time::Instant::now();
-    // SAFETY: every pointer inside `info` is a local of the caller or of this
-    // function that outlives this call; the layout belongs to this device.
-    let made = unsafe {
-        device
-            .device()
-            .create_graphics_pipelines(cache, &[info], None)
+    let raw = device.device().clone();
+    let made = if let Some(description) = binary {
+        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
+        crate::pipeline_binary::create(
+            device,
+            &description,
+            &pipeline_create,
+            info.p_next,
+            |p_next| {
+                info.p_next = p_next;
+                // SAFETY: every pointer inside `info` is a local of the
+                // caller or of this function that outlives this call.
+                unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+                    .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+            },
+        )
+    } else {
+        // SAFETY: every pointer inside `info` is a local of the caller or of
+        // this function that outlives this call; the layout belongs to this device.
+        unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+            .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
     };
     let us = began.elapsed().as_micros() as u64;
     let what = kind.name();
@@ -233,7 +250,7 @@ fn create(
                 .map(|&raw| Pipeline::from_raw(device, raw, layout))
                 .ok_or_else(|| format!("vkCreateGraphicsPipelines made no {what} library"))
         }
-        Err((_, e)) => Err(format!("vkCreateGraphicsPipelines ({what}): {e}")),
+        Err(e) => Err(format!("vkCreateGraphicsPipelines ({what}): {e}")),
     }
 }
 
@@ -265,6 +282,7 @@ pub fn vertex_input(
         info,
         cache,
         Kind::VertexInput,
+        None,
     )
 }
 
@@ -308,7 +326,7 @@ pub fn pre_raster(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, Kind::PreRaster)
+    create(device, layout.handle(), info, cache, Kind::PreRaster, None)
 }
 
 /// The fragment shader. Its depth and stencil state is dynamic.
@@ -344,7 +362,7 @@ pub fn fragment_shader(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, Kind::Fragment)
+    create(device, layout.handle(), info, cache, Kind::Fragment, None)
 }
 
 /// The fragment-output interface: the attachment formats of the pass.
@@ -390,6 +408,7 @@ pub fn fragment_output(
         info,
         cache,
         Kind::Output,
+        None,
     )
 }
 
@@ -401,6 +420,7 @@ pub fn link(
     layout: &Layout,
     parts: &[&Pipeline],
     optimized: bool,
+    binary_description: Option<crate::pipeline_binary::Description>,
     cache: vk::PipelineCache,
 ) -> Result<Pipeline, String> {
     let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
@@ -424,5 +444,6 @@ pub fn link(
         } else {
             Kind::Link
         },
+        binary_description,
     )
 }

@@ -55,6 +55,9 @@ pub(super) fn texture_to_texture(
     }
     let (from, _, from_format, ..) = crate::target::handles(src.resource).ok_or("the source has no image")?;
     let (to, _, to_format, ..) = crate::target::handles(dst.resource).ok_or("the destination has no image")?;
+    if !victory_vulkan::format::copy_image_formats_compatible(from_format, to_format) {
+        return Err("a cross-format depth copy needs a staging pass");
+    }
     let region = ImageRegion {
         from: handles::image(from),
         to: handles::image(to),

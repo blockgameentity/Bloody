@@ -60,6 +60,8 @@ pub(super) struct Want {
     pub addr: u64,
     pub desc: ResourceDesc,
     pub words: [u32; 3],
+    /// The view's most detailed mip (`resource::first_mip`).
+    pub first: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,16 +108,27 @@ pub(super) struct Wants {
 
 impl Wants {
     pub(super) fn new(cap: usize) -> Wants {
-        Wants { cap, ..Wants::default() }
+        Wants {
+            cap,
+            ..Wants::default()
+        }
     }
 
     /// Slot `slot` wants `want`. Slots dropped to stay within the cap are
     /// pushed onto `dropped`.
-    pub(super) fn owe(&mut self, slot: u64, want: Want, now: Instant, dropped: &mut Vec<u64>) -> Owe {
+    pub(super) fn owe(
+        &mut self,
+        slot: u64,
+        want: Want,
+        now: Instant,
+        dropped: &mut Vec<u64>,
+    ) -> Owe {
         let out = match self.entries.get_mut(&slot) {
             Some(e) if e.want == want => match e.phase {
                 Phase::Queued | Phase::Making => return Owe::Pending,
-                Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => return Owe::Pending,
+                Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => {
+                    return Owe::Pending;
+                }
                 Phase::Failed(_) => {
                     e.phase = Phase::Queued;
                     self.queued += 1;
@@ -134,15 +147,27 @@ impl Wants {
                 Owe::Queued
             }
             None => {
-                self.entries.insert(slot, Entry { want, phase: Phase::Queued });
+                self.entries.insert(
+                    slot,
+                    Entry {
+                        want,
+                        phase: Phase::Queued,
+                    },
+                );
                 self.queued += 1;
                 self.order.push_back(slot);
                 Owe::Queued
             }
         };
         while self.queued > self.cap || self.order.len() > 2 * self.cap + 16 {
-            let Some(old) = self.order.pop_front() else { break };
-            if self.entries.get(&old).is_some_and(|e| e.phase == Phase::Queued) {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old)
+                .is_some_and(|e| e.phase == Phase::Queued)
+            {
                 self.entries.remove(&old);
                 self.queued -= 1;
                 dropped.push(old);
@@ -169,7 +194,9 @@ impl Wants {
     /// exists. The caller stores the slot while holding the lock on a
     /// [`Finish::Write`].
     pub(super) fn finish(&mut self, slot: u64, want: &Want, made: bool, now: Instant) -> Finish {
-        let Some(e) = self.entries.get_mut(&slot) else { return Finish::Superseded };
+        let Some(e) = self.entries.get_mut(&slot) else {
+            return Finish::Superseded;
+        };
         if e.want != *want || e.phase != Phase::Making {
             return Finish::Superseded;
         }
@@ -185,6 +212,21 @@ impl Wants {
     pub(super) fn queued(&self) -> usize {
         self.queued
     }
+
+    /// Drops any tracked wants inside `[start, end)` (e.g. a released heap).
+    pub(super) fn retire_range(&mut self, start: u64, end: u64) {
+        self.entries.retain(|&slot, e| {
+            let keep = slot < start || slot >= end;
+            if !keep && e.phase == Phase::Queued {
+                self.queued = self.queued.saturating_sub(1);
+            }
+            keep
+        });
+        if self.entries.is_empty() {
+            self.order.clear();
+            self.queued = 0;
+        }
+    }
 }
 
 static STATE: Mutex<Option<Wants>> = Mutex::new(None);
@@ -197,6 +239,7 @@ static NO_ADDRESS: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
 static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static HIGH: AtomicU64 = AtomicU64::new(0);
 static NOW: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +267,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("dropped", &DROPPED),
         ("made", &MADE),
         ("failed", &FAILED),
+        ("budget_refused", &BUDGET_REFUSED),
         ("superseded", &SUPERSEDED),
         ("queue_high", &HIGH),
         ("queue_now", &NOW),
@@ -249,6 +293,24 @@ pub(super) fn store_slot(slot: u64, value: u32) {
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
 }
 
+/// Whether a 32-byte descriptor slot at `slot` lies in readable memory.
+pub(super) fn slot_readable(slot: u64) -> bool {
+    slot >= 0x10000
+        && crate::resource::readable_end(slot).is_some_and(|end| slot.saturating_add(32) <= end)
+}
+
+/// Retires any pending wants in `[start, end)` (a dropped descriptor heap).
+pub(crate) fn retire_range(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let mut state = STATE.lock();
+    if let Some(wants) = state.as_mut() {
+        wants.retire_range(start, end);
+        NOW.store(wants.queued() as u64, Relaxed);
+    }
+}
+
 /// Slot `slot` (its address already stamped as `dev_addr`) is owed the texture
 /// `want`: stores the stand-in and queues it. `false` = not owed, the caller
 /// stamps it as nothing: the descriptor has no address (H1), so nothing is
@@ -261,9 +323,16 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
     debug_assert_ne!(dev_addr, 0, "an owed descriptor always carries its address");
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
-        tracing::info!(workers = WORKERS, cap = QUEUE_MOST, "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline)");
+        tracing::info!(
+            workers = WORKERS,
+            cap = QUEUE_MOST,
+            "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline)"
+        );
         for n in 0..WORKERS {
-            if let Err(why) = std::thread::Builder::new().name(format!("tex-make-{n}")).spawn(run) {
+            if let Err(why) = std::thread::Builder::new()
+                .name(format!("tex-make-{n}"))
+                .spawn(run)
+            {
                 tracing::warn!(%why, "a texture making thread did not start");
             }
         }
@@ -272,6 +341,9 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
     let mut dropped = Vec::new();
     let result = {
         let mut state = STATE.lock();
+        if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
+            return false;
+        }
         let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
         let result = wants.owe(slot, want, Instant::now(), &mut dropped);
         // Under the lock, so a worker's store cannot land between the queue
@@ -310,26 +382,62 @@ fn run() {
     }
 }
 
+/// The conservative pre-allocation check: only new lazy worker images are
+/// gated. An existing cache entry stays usable, and drivers without live
+/// usage retain the old allocation behavior. The actual Vulkan requirement
+/// may exceed this mip-0 estimate; exact requirement admission is device work.
+fn fits_budget(sampled: bool, desc: &ResourceDesc) -> bool {
+    if !sampled {
+        return true;
+    }
+    let Some(bytes) = desc.vulkan_image().ok().and_then(|image| {
+        victory_vulkan::upload::byte_size(image.format, image.width, image.height)
+    }) else {
+        return true;
+    };
+    victory_vulkan::budget::admits_for_frame(crate::frame::current(), bytes)
+}
+
 /// Makes the image of one want and stores its slot, if the slot still wants it.
 fn make(slot: u64, want: Want) {
     // The record is the title's to rewrite: if it did, this want is dead.
-    let current = crate::descriptor::record_at(slot) == Some(want.words);
-    let tex = if current { crate::pipeline::vulkan::bind_placed_texture(want.addr, &want.desc) } else { 0 };
+    let current = slot_readable(slot) && crate::descriptor::record_at(slot) == Some(want.words);
+    let fits = fits_budget(current, &want.desc);
+    if current && !fits {
+        BUDGET_REFUSED.fetch_add(1, Relaxed);
+    }
+    let tex = if current && fits {
+        crate::pipeline::vulkan::bind_placed_texture(want.addr, &want.desc, want.first)
+    } else {
+        0
+    };
     let outcome = {
         let mut state = STATE.lock();
         let Some(wants) = state.as_mut() else { return };
         let outcome = wants.finish(slot, &want, tex != 0, Instant::now());
-        if outcome == Finish::Write {
-            // SAFETY: the descriptor slot, 8 bytes at `+16`.
-            let address = unsafe { ((slot + 16) as *const u64).read_unaligned() };
-            if address == 0 {
-                ZERO_ADDRESS.fetch_add(1, Relaxed);
-                tracing::warn!(slot = format_args!("{slot:#x}"), "a texture's slot stored in a descriptor with no address");
+        let final_outcome = if outcome == Finish::Write {
+            // Re-verify right before storing: the guest may have freed/reused
+            // the descriptor slot while `bind_placed_texture` ran.
+            if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
+                Finish::Superseded
+            } else {
+                // SAFETY: the descriptor slot, 8 bytes at `+16`.
+                let address = unsafe { ((slot + 16) as *const u64).read_unaligned() };
+                if address == 0 {
+                    ZERO_ADDRESS.fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        slot = format_args!("{slot:#x}"),
+                        "a texture's slot stored in a descriptor with no address"
+                    );
+                }
+                store_slot(slot, tex);
+                Finish::Write
             }
-            store_slot(slot, tex);
-        }
+        } else {
+            outcome
+        };
         NOW.store(wants.queued() as u64, Relaxed);
-        outcome
+        final_outcome
     };
     match outcome {
         Finish::Write => {
@@ -350,7 +458,12 @@ mod tests {
     use super::*;
 
     fn want(addr: u64) -> Want {
-        Want { addr, desc: ResourceDesc::from_words([0; 14]), words: [1, addr as u32, 0] }
+        Want {
+            addr,
+            desc: ResourceDesc::from_words([0; 14]),
+            words: [1, addr as u32, 0],
+            first: 0,
+        }
     }
 
     #[test]
@@ -376,7 +489,11 @@ mod tests {
         assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Queued);
         assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Pending);
         let (slot, got) = w.take().unwrap();
-        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Pending, "being made");
+        assert_eq!(
+            w.owe(32, want(1), now, &mut dropped),
+            Owe::Pending,
+            "being made"
+        );
         assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
         assert_eq!(w.queued(), 0);
     }
@@ -388,8 +505,16 @@ mod tests {
         let mut dropped = vec![];
         w.owe(32, want(1), now, &mut dropped);
         let (slot, old) = w.take().unwrap();
-        assert_eq!(w.owe(32, want(2), now, &mut dropped), Owe::Queued, "another texture in the slot");
-        assert_eq!(w.finish(slot, &old, true, now), Finish::Superseded, "the old image is not stored");
+        assert_eq!(
+            w.owe(32, want(2), now, &mut dropped),
+            Owe::Queued,
+            "another texture in the slot"
+        );
+        assert_eq!(
+            w.finish(slot, &old, true, now),
+            Finish::Superseded,
+            "the old image is not stored"
+        );
         let (_, new) = w.take().unwrap();
         assert_eq!(new.addr, 2);
         assert_eq!(w.finish(slot, &new, true, now), Finish::Write);
@@ -423,7 +548,10 @@ mod tests {
         let (slot, got) = w.take().unwrap();
         assert_eq!(w.finish(slot, &got, false, t0), Finish::Failed);
         assert_eq!(w.owe(32, want(1), t0, &mut dropped), Owe::Pending);
-        assert_eq!(w.owe(32, want(1), t0 + RETRY_AFTER, &mut dropped), Owe::Queued);
+        assert_eq!(
+            w.owe(32, want(1), t0 + RETRY_AFTER, &mut dropped),
+            Owe::Queued
+        );
         assert_eq!(w.queued(), 1);
     }
 
@@ -432,7 +560,10 @@ mod tests {
         let before = NO_ADDRESS.load(Relaxed);
         assert!(!owe(0x1000, want(1), 0), "address 0: not deferred");
         assert_eq!(NO_ADDRESS.load(Relaxed), before + 1);
-        assert!(STATE.lock().as_ref().is_none_or(|w| w.queued() == 0), "nothing was queued for it");
+        assert!(
+            STATE.lock().as_ref().is_none_or(|w| w.queued() == 0),
+            "nothing was queued for it"
+        );
     }
 
     #[test]
@@ -443,6 +574,26 @@ mod tests {
         store_slot(base, 0x1234_5678);
         let words: &[u8] = &slot[start..start + 32];
         assert_eq!(&words[24..28], &0x1234_5678u32.to_le_bytes());
-        assert!(words[..24].iter().chain(&words[28..]).all(|b| *b == 0xAA), "no other byte changed");
+        assert!(
+            words[..24].iter().chain(&words[28..]).all(|b| *b == 0xAA),
+            "no other byte changed"
+        );
+    }
+
+    #[test]
+    fn retiring_a_heap_range_drops_only_slots_in_that_range() {
+        let mut w = Wants::new(8);
+        let now = Instant::now();
+        let mut dropped = vec![];
+        w.owe(0x1000_0000, want(1), now, &mut dropped);
+        w.owe(0x1000_0020, want(2), now, &mut dropped);
+        w.owe(0x2000_0000, want(3), now, &mut dropped);
+        assert_eq!(w.queued(), 3);
+        w.retire_range(0x1000_0000, 0x1000_0100);
+        assert_eq!(w.queued(), 1);
+        let (slot, got) = w.take().unwrap();
+        assert_eq!(slot, 0x2000_0000);
+        assert_eq!(w.finish(0x1000_0000, &want(1), true, now), Finish::Superseded);
+        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
     }
 }

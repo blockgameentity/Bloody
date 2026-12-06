@@ -37,7 +37,15 @@ const SLOT_DEV_ADDR_OFFSET: u32 = 16;
 /// Magic tag (`"vVIE"`, `0x4549_5676`) written at byte `+0` of every 32-byte
 /// descriptor slot. Checking this before reading `+16` prevents non-table root
 /// buffers from having their payload bytes dereferenced as 64-bit pointers.
-const VIEW_TAG: u32 = 0x4549_5676;
+pub(crate) const VIEW_TAG: u32 = 0x4549_5676;
+
+/// Reserved ids for per-module helper functions, emitted lazily after `main`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HelperFns {
+    pub admits: Option<Id>,
+    pub refused: Option<Id>,
+    pub resolve_table: Option<Id>,
+}
 
 impl<'a> Emitter<'a> {
     /// MIMG: `image_sample`, through set 1's combined image samplers.
@@ -70,7 +78,7 @@ impl<'a> Emitter<'a> {
                 );
                 let magic = b.constant_i32(VIEW_TAG as i32);
                 let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                // Set 1 has SAMPLED_COUNT = 65,536 entries, not 256: the
+                // Set 1 has SAMPLED_COUNT = 262,144 entries, not 256: the
                 // old 8-bit mask turned slot 319 into 63, so a composite
                 // sampling a texture bound above 255 read a different one
                 // (the black frame). Keep the whole slot.
@@ -176,7 +184,8 @@ impl<'a> Emitter<'a> {
         b.select(self.types.u32_, over, ceiling, offset)
     }
     /// Reads the 64-bit buffer device address stored at `table_addr + 16`,
-    /// returning `0` if the table's root parameter is null.
+    /// returning `0` if the table's root parameter is null, via the per-module
+    /// `resolve_table_address` helper function.
     pub(crate) fn resolve_table_address(
         &mut self,
         b: &mut Builder,
@@ -186,6 +195,23 @@ impl<'a> Emitter<'a> {
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
         let u64_ = b.int(64, false);
+        let fn_id = *self.helpers.resolve_table.get_or_insert_with(|| b.id());
+        Ok(b.call(u64_, fn_id, &[table_u64, table_off]))
+    }
+
+    /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
+    fn emit_resolve_table_fn(&mut self, b: &mut Builder, fn_id: Id) {
+        let u64_ = b.int(64, false);
+        let (function, params) = b.function_with_params_at(
+            fn_id,
+            "resolve_table_address",
+            u64_,
+            &[u64_, self.types.u32_],
+            victory_spirv::enums::function_control::DONT_INLINE,
+        );
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let [table_u64, table_off] = [params[0], params[1]];
         let zero64 = b.constant_u64(0);
         let out_var = self.new_variable(b, u64_);
         b.store(out_var, zero64);
@@ -209,8 +235,9 @@ impl<'a> Emitter<'a> {
         let is_view = b.iequal(self.types.bool_, tag, want_tag);
         let off16 = b.constant_u32(SLOT_DEV_ADDR_OFFSET);
         let at = b.iadd(self.types.u32_, table_off, off16);
-        let lo_ptr = self.dword_pointer(b, base, at, 0);
-        let hi_ptr = self.dword_pointer(b, base, at, 1);
+        let base_idx = self.dword_index(b, at);
+        let lo_ptr = self.dword_pointer_at(b, base, base_idx, 0);
+        let hi_ptr = self.dword_pointer_at(b, base, base_idx, 1);
         let lo = b.load_aligned(self.types.u32_, lo_ptr, DWORD);
         let hi = b.load_aligned(self.types.u32_, hi_ptr, DWORD);
         let lo64 = b.uconvert(u64_, lo);
@@ -224,7 +251,24 @@ impl<'a> Emitter<'a> {
 
         b.label(merge_label);
         self.block = merge_label;
-        Ok(b.load(u64_, out_var))
+        let result = b.load(u64_, out_var);
+        b.return_value(result);
+        b.end_function(function);
+    }
+
+    /// Emits whichever helper functions `main` called, after `main` ends.
+    pub(crate) fn emit_helper_functions(&mut self, b: &mut Builder) {
+        let helpers = self.helpers;
+        if let Some(id) = helpers.admits {
+            self.emit_ptr_check_admits_fn(b, id);
+        }
+        if let Some(id) = helpers.refused {
+            self.emit_ptr_check_refused_fn(b, id);
+        }
+        if let Some(id) = helpers.resolve_table {
+            self.emit_resolve_table_fn(b, id);
+        }
+        self.decls_at = None;
     }
 
     /// Reads `n` dwords from `base_u64 + offset` into `dst(0..n)`, storing
@@ -267,8 +311,9 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base_idx = self.dword_index(b, offset);
         for k in 0..n {
-            let ptr = self.dword_pointer(b, base, offset, k);
+            let ptr = self.dword_pointer_at(b, base, base_idx, k);
             let value = b.load_aligned(self.types.u32_, ptr, DWORD);
             let bits = b.bitcast(self.types.i32_, value);
             self.store_i32(b, dst(k), bits);
@@ -343,8 +388,9 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base_idx = self.dword_index(b, offset);
         for (k, &bits) in values.iter().enumerate() {
-            let ptr = self.dword_pointer(b, base, offset, k as u8);
+            let ptr = self.dword_pointer_at(b, base, base_idx, k as u8);
             b.store_aligned(ptr, bits, DWORD);
         }
         b.branch(merge_block);

@@ -281,46 +281,45 @@ static IMPORTS: LazyLock<Mutex<Vec<(u64, u64)>>> = LazyLock::new(|| Mutex::new(V
 /// The built table, or `None` when an import has landed since it was built.
 static TABLE: LazyLock<Mutex<Option<ImportTable>>> = LazyLock::new(|| Mutex::new(None));
 
-/// How many imports have landed since the process started: `imported`
-/// republishes the table for the first few and then every 256th, so the sort
-/// stays off the import path.
-static IMPORTS_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether `IMPORTS` has changed since the last GPU table publish.
+static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records `bytes` at device address `base` as imported and rebuilds the table
-/// the shader would read.
+/// Records `bytes` at device address `base` as imported and marks the GPU table
+/// dirty for the next submission (`flush_if_dirty`).
 ///
 /// Called by [`crate::mirror::import`] for every host-pointer import -- which
 /// is both a per-mapping import and a chunk of title pages -- and by
 /// [`crate::mirror::Mirror::new`] for a mirrored title heap. Re-recording the
 /// same address replaces the entry, so a second call is not a second range.
 ///
-/// The rebuild is deferred to the next [`table`]: an import happens thousands
-/// of times in a run and the table is read once per upload, and merging the
-/// whole list per import would put a sort on the import path for no reader.
+/// The merge and upload are deferred to [`flush_if_dirty`] (called before each
+/// Vulkan submission) so a burst of imports coalesces into one sort/upload off
+/// the import hot path while guaranteeing every shader sees all live ranges.
 pub fn imported(base: u64, bytes: u64) {
     if Range::new(base, bytes).is_none() {
         return;
     }
     let mut all = IMPORTS.lock();
-    match all.iter_mut().find(|e| e.0 == base) {
-        Some(entry) => entry.1 = bytes,
-        None => all.push((base, bytes)),
-    }
+    let changed = match all.iter_mut().find(|e| e.0 == base) {
+        Some(entry) => {
+            let changed = entry.1 != bytes;
+            entry.1 = bytes;
+            changed
+        }
+        None => {
+            all.push((base, bytes));
+            true
+        }
+    };
     drop(all);
-    *TABLE.lock() = None;
-    // The shader's copy has to follow: a table published once at start-up is
-    // empty, because every import comes after it. Republishing on every import
-    // would put a sort of the whole list on the import path (thousands of
-    // times a run), so it is amortised: the first 64 imports each republish,
-    // then every 256th. The guard refuses an access into a range it has not
-    // been told about, which is the safe direction between republishes.
-    let n = IMPORTS_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n <= 64 || n % 256 == 0 {
-        upload();
+    if changed {
+        *TABLE.lock() = None;
+        DIRTY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
-/// Forgets every recorded range that starts at `base`, and rebuilds the table.
+/// Forgets every recorded range that starts at `base`, and marks the GPU table
+/// dirty for the next submission (`flush_if_dirty`).
 ///
 /// A dropped [`crate::mirror::Held`] or [`crate::mirror::Mirror`] calls this:
 /// the address it covered is one a shader can no longer reach, and a table
@@ -334,7 +333,13 @@ pub fn retired_at(base: u64) {
     drop(all);
     if changed {
         *TABLE.lock() = None;
+        DIRTY.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Whether the host's import list has un-uploaded changes.
+pub fn is_dirty() -> bool {
+    DIRTY.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The table as it stands: every live import, merged, sorted, truncated to
@@ -408,13 +413,16 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
         mapped: at.as_ptr() as usize,
         address,
     };
-    write_table(&mut table);
+    let built = self::table();
+    warn_if_dropped(&built);
+    write_table(&mut table, &built);
+    DIRTY.store(false, std::sync::atomic::Ordering::Release);
     *held = Some(table);
-    crate::stats::pointer_table_published(self::table().len());
+    crate::stats::pointer_table_published(built.len());
     tracing::info!(
         address = format_args!("{address:#x}"),
         bytes = TABLE_BYTES,
-        entries = self::table().len(),
+        entries = built.len(),
         "VICTORY_PTR_CHECK: the imported-range table is published"
     );
     Ok(())
@@ -460,24 +468,66 @@ fn refused_now(table: &TableBuffer) -> u32 {
 /// Every refusal counted before the current table was written.
 static REFUSED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Logs once per higher watermark when `ImportTable::of` had to drop ranges
+/// beyond [`MAX_ENTRIES`].
+fn warn_if_dropped(built: &ImportTable) {
+    let dropped = built.dropped();
+    if dropped == 0 {
+        return;
+    }
+    static LAST_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let prev = LAST_DROPPED.fetch_max(dropped, std::sync::atomic::Ordering::Relaxed);
+    if dropped > prev {
+        tracing::warn!(
+            dropped,
+            kept = built.len(),
+            max = MAX_ENTRIES,
+            "VICTORY_PTR_CHECK: imported ranges exceeded {MAX_ENTRIES}; narrowest ranges dropped and accesses inside them will be refused"
+        );
+    }
+}
+
+/// Rewrites the table from the current imports if any import or retirement
+/// landed since the last publish. Answers whether a publish ran.
+pub fn flush_if_dirty() -> bool {
+    if !DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut held = TABLE_BUFFER.lock();
+    let Some(table) = held.as_mut() else {
+        return false;
+    };
+    if !DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return false;
+    }
+    let built = self::table();
+    warn_if_dropped(&built);
+    write_table(table, &built);
+    crate::stats::pointer_table_published(built.len());
+    true
+}
+
 /// Rewrites the table from the current imports. A no-op until [`open`] ran.
 pub fn upload() {
     let mut held = TABLE_BUFFER.lock();
     if let Some(table) = held.as_mut() {
-        write_table(table);
-        crate::stats::pointer_table_published(self::table().len());
+        DIRTY.store(false, std::sync::atomic::Ordering::Release);
+        let built = self::table();
+        warn_if_dropped(&built);
+        write_table(table, &built);
+        crate::stats::pointer_table_published(built.len());
     }
 }
 
-/// Writes `table()`'s [`ImportTable::words`] into the heap's mapping, zeroing
+/// Writes `built`'s [`ImportTable::words`] into the heap's mapping, zeroing
 /// the rest so a stale entry past the count is never read as a range.
-fn write_table(table: &mut TableBuffer) {
+fn write_table(table: &mut TableBuffer, built: &ImportTable) {
     // Bank what the guard refused against the table being replaced, before its
     // counter is zeroed by the rewrite below.
     let since = refused_now(table);
     REFUSED_TOTAL.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
     let at = table.mapped as *mut u8;
-    let words = self::table().words();
+    let words = built.words();
     // SAFETY: `Class::Upload` is host-visible and coherent, so the mapping is
     // the heap's first `TABLE_BYTES` bytes and is ours to write; the heap was
     // asked for exactly that size. The copy is bounded by both lengths.

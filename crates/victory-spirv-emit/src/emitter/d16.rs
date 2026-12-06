@@ -95,8 +95,9 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base_idx = self.dword_index(b, offset);
         for (k, &variable) in scratch.iter().enumerate() {
-            let ptr = self.dword_pointer(b, base, offset, k as u8);
+            let ptr = self.dword_pointer_at(b, base, base_idx, k as u8);
             let value = b.load_aligned(u32_, ptr, 4);
             let bits = b.bitcast(i32_, value);
             b.store(variable, bits);

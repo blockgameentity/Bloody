@@ -24,11 +24,12 @@
 //! | `128` | the entry count, one `u32` (`ImportTable::len`) |
 //! | `132` | the counter, one `u32`: how many accesses the guard refused |
 //!
-//! The scan reads all eight entries and `OpSelect`s on `count > i`, so the
-//! reads stay inside the host's buffer whatever the count is: a linear scan
-//! of at most eight entries, not a binary search, because eight compares are
-//! bounded work and a binary search over a runtime array is control flow the
-//! emitter cannot prove it structured.
+//! The scan is a structured loop over `min(count, MAX_RANGES)` entries that
+//! stops at the first one holding the access, so the reads stay inside the
+//! host's buffer whatever the count is. It was the table unrolled at every
+//! access (all entries read, `OpSelect` on `count > i`); with 64 entries that
+//! made ~1,800 instructions per access and 10-22 MB culling kernels the
+//! driver never finished compiling.
 //!
 //! # What is checked
 //!
@@ -141,9 +142,8 @@ impl<'a> Emitter<'a> {
     /// Dwords and not a `u64[]`: the builder caches one `u64[]` type, the
     /// parameter block's, and decorating it a second time with its stride is
     /// "decorated with ArrayStride multiple times".
-    fn word_at(&self, b: &mut Builder, dwords: Id, at: u32) -> Id {
+    fn word_at(&self, b: &mut Builder, dwords: Id, offset: Id) -> Id {
         let u64_ = b.int(64, false);
-        let offset = b.constant_u32(at);
         let lo_ptr = self.dword_pointer(b, dwords, offset, 0);
         let hi_ptr = self.dword_pointer(b, dwords, offset, 1);
         let lo = b.load_aligned(self.types.u32_, lo_ptr, 4);
@@ -156,25 +156,37 @@ impl<'a> Emitter<'a> {
     }
 
     /// Whether `span` bytes at `base + offset` lie wholly inside one of the
-    /// table's ranges: the check a guarded access takes before it is
-    /// dereferenced.
-    ///
-    /// Answers true when the host pushed no table address, because then there
-    /// is nothing to compare against and the caller's own null test is what
-    /// refuses the access -- reading the entries of a null table would be the
-    /// fault this exists to prevent, so they are not read at all.
+    /// table's ranges: calls the per-module `ptr_check_admits` helper
+    /// function instead of inlining the 64-entry scan loop at every access.
     pub(crate) fn ptr_check_admits(
         &mut self,
         b: &mut Builder,
-        check: PtrCheck,
+        _check: PtrCheck,
         base: Id,
         offset: Id,
         span: u64,
     ) -> Id {
+        let fn_id = *self.helpers.admits.get_or_insert_with(|| b.id());
+        let span_id = b.constant_u64(span);
+        b.call(self.types.bool_, fn_id, &[base, offset, span_id])
+    }
+
+    /// Emits the body of the per-module `ptr_check_admits` helper `OpFunction`.
+    pub(crate) fn emit_ptr_check_admits_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let bool_ = self.types.bool_;
         let count_ty = self.types.u32_;
         let u64_ = b.int(64, false);
-        let table = self.table_address(b, check);
+        let (function, params) = b.function_with_params_at(
+            fn_id,
+            "ptr_check_admits",
+            bool_,
+            &[u64_, count_ty, u64_],
+            victory_spirv::enums::function_control::DONT_INLINE,
+        );
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let [base, offset, width] = [params[0], params[1], params[2]];
+        let table = self.table_address(b, PtrCheck);
         let null = b.constant_u64(0);
         let live = b.inotequal(bool_, table, null);
         // The answer lives in a variable so the scan can be a selection: a
@@ -198,54 +210,96 @@ impl<'a> Emitter<'a> {
         let count = b.load_aligned(count_ty, count_ptr, 4);
         let addr = b.uconvert(u64_, offset);
         let addr = b.iadd(u64_, base, addr);
-        let width = b.constant_u64(span);
         let end = b.iadd(u64_, addr, width);
         // An access whose end wrapped past the top of the address space has no
         // end to bound, so it is refused whatever the table says.
         let wrapped = b.ult(bool_, end, addr);
-        let mut inside = None;
-        for i in 0..MAX_RANGES {
-            let at = i * ENTRY_BYTES;
-            let entry = self.word_at(b, dwords, at);
-            let entry_span = self.word_at(b, dwords, at + 8);
-            let ceil = b.iadd(u64_, entry, entry_span);
-            let above = b.uge(bool_, addr, entry);
-            let below = b.ule(bool_, end, ceil);
-            let index = b.constant_u32(i);
-            let used = b.ugt(bool_, count, index);
-            let bounded = b.logical_and(bool_, above, below);
-            let holds = b.logical_and(bool_, bounded, used);
-            inside = Some(match inside {
-                None => holds,
-                Some(seen) => b.logical_or(bool_, seen, holds),
-            });
-        }
-        let inside = inside.unwrap_or_else(|| b.constant_bool(false));
         let finite = b.logical_not(bool_, wrapped);
-        let holds = b.logical_and(bool_, inside, finite);
+        // A loop over the `min(count, MAX_RANGES)` entries in use, stopping at
+        // the first that holds the access. Emitted once per module as a
+        // `DONT_INLINE` helper function instead of inlining at every access.
+        let most = b.constant_u32(MAX_RANGES);
+        let over = b.ugt(bool_, count, most);
+        let used = b.select(count_ty, over, most, count);
+        let index = self.new_variable(b, count_ty);
+        let first = b.constant_u32(0);
+        b.store(index, first);
+        let header = b.reserve_label().label;
+        let body = b.reserve_label().label;
+        let next = b.reserve_label().label;
+        let done = b.reserve_label().label;
+        let (header_block, body_block, next_block, done_block) =
+            (b.at(header), b.at(body), b.at(next), b.at(done));
+        b.branch(header_block);
+
+        b.label(header);
+        self.block = header;
+        let i = b.load(count_ty, index);
+        let more = b.ult(bool_, i, used);
+        let found = b.load(bool_, admitted);
+        let searching = b.logical_not(bool_, found);
+        let go = b.logical_and(bool_, more, searching);
+        b.loop_merge(done_block, next_block, 0);
+        b.branch_conditional(go, body_block, done_block);
+
+        b.label(body);
+        self.block = body;
+        let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
+        let at = b.shift_left(count_ty, i, shift);
+        let eight = b.constant_u32(8);
+        let span_at = b.iadd(count_ty, at, eight);
+        let entry = self.word_at(b, dwords, at);
+        let entry_span = self.word_at(b, dwords, span_at);
+        let ceil = b.iadd(u64_, entry, entry_span);
+        let above = b.uge(bool_, addr, entry);
+        let below = b.ule(bool_, end, ceil);
+        let bounded = b.logical_and(bool_, above, below);
+        let holds = b.logical_and(bool_, bounded, finite);
         b.store(admitted, holds);
+        b.branch(next_block);
+
+        b.label(next);
+        self.block = next;
+        let one = b.constant_u32(1);
+        let i_next = b.iadd(count_ty, i, one);
+        b.store(index, i_next);
+        b.branch(header_block);
+
+        b.label(done);
+        self.block = done;
         b.branch(merge_block);
 
         b.label(merge_label);
         self.block = merge_label;
-        b.load(bool_, admitted)
+        let result = b.load(bool_, admitted);
+        b.return_value(result);
+        b.end_function(function);
     }
 
-    /// Adds one to the table's refused-access counter.
-    ///
-    /// A null table has no counter to bump, and dereferencing its address to
-    /// find one is the fault the guard exists to prevent, so the increment is
-    /// itself guarded. `OpAtomicIAdd` and not a load-add-store: several
-    /// invocations of one wave refuse at once and a plain read-modify-write
-    /// would lose all but one of them, leaving the host a counter that
-    /// under-reports the case it is meant to explain.
-    /// `live` says the access was not refused for a null base: an unbound
-    /// descriptor is not a range the table is missing, and counting it would
-    /// bury the accesses the switch exists to report.
-    pub(crate) fn ptr_check_refused(&mut self, b: &mut Builder, check: PtrCheck, live: Id) {
+    /// Adds one to the table's refused-access counter via the per-module
+    /// `ptr_check_refused` helper function.
+    pub(crate) fn ptr_check_refused(&mut self, b: &mut Builder, _check: PtrCheck, live: Id) {
+        let fn_id = *self.helpers.refused.get_or_insert_with(|| b.id());
+        let void_ty = b.void();
+        b.call(void_ty, fn_id, &[live]);
+    }
+
+    /// Emits the body of the per-module `ptr_check_refused` helper `OpFunction`.
+    pub(crate) fn emit_ptr_check_refused_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
-        let table = self.table_address(b, check);
+        let void_ty = b.void();
+        let (function, params) = b.function_with_params_at(
+            fn_id,
+            "ptr_check_refused",
+            void_ty,
+            &[bool_],
+            victory_spirv::enums::function_control::DONT_INLINE,
+        );
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let live = params[0];
+        let table = self.table_address(b, PtrCheck);
         let null = b.constant_u64(0);
         let present = b.inotequal(bool_, table, null);
         let live = b.logical_and(bool_, present, live);
@@ -270,5 +324,7 @@ impl<'a> Emitter<'a> {
 
         b.label(merge_label);
         self.block = merge_label;
+        b.return_void();
+        b.end_function(function);
     }
 }

@@ -192,12 +192,14 @@ fn bc7_mode_6_expands_a_four_bit_index_into_a_six_bit_weight() {
 }
 
 #[test]
-fn bc6h_is_refused_by_name_rather_than_zero_filled() {
+fn bc6h_reserved_mode_is_refused_rather_than_zero_filled() {
+    let mut reserved = [0u8; 16];
+    reserved[0] = 0x1F;
     for format in [BcFormat::Bc6hUf16, BcFormat::Bc6hSf16] {
-        let err = decode_block(format as u32, &[0u8; 16]).expect_err("BC6H is refused");
+        let err = decode_block(format as u32, &reserved).expect_err("reserved BC6H mode is refused");
         assert!(err.contains("BC6H"), "{err}");
-        assert!(err.contains(format.name()), "{err}");
-        let err = decode_to_rgba(format as u32, 4, 4, &[0u8; 16]).expect_err("refused");
+        assert!(err.contains("reserved"), "{err}");
+        let err = decode_to_rgba(format as u32, 4, 4, &reserved).expect_err("refused");
         assert!(err.contains("BC6H"), "{err}");
     }
 }

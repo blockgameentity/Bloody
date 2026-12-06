@@ -40,6 +40,10 @@ pub enum Op {
     /// Read back from a module `spirv-as` assembled from the *name* and
     /// `spirv-val` accepted: `OpTypeUntypedPointerKHR` writes 4417.
     TypeUntypedPointerKHR = 4417,
+    /// `SPV_EXT_descriptor_heap`: a buffer descriptor's storage class.
+    TypeBufferEXT = 5115,
+    /// `SPV_EXT_descriptor_heap`: turn a buffer descriptor into a pointer.
+    BufferPointerEXT = 5119,
     ConstantTrue = 41,
     ConstantFalse = 42,
     Constant = 43,
@@ -74,6 +78,7 @@ pub enum Op {
     ArrayLength = 68,
     Decorate = 71,
     MemberDecorate = 72,
+    DecorateId = 332,
     VectorExtractDynamic = 77,
     VectorInsertDynamic = 78,
     VectorShuffle = 79,
@@ -251,9 +256,9 @@ pub enum Capability {
     Int8 = 39,
     ImageQuery = 50,
     DerivativeControl = 51,
-    SampledBuffer = 62,
-    StorageImageReadWithoutFormat = 68,
-    StorageImageWriteWithoutFormat = 69,
+    SampledBuffer = 46,
+    StorageImageReadWithoutFormat = 55,
+    StorageImageWriteWithoutFormat = 56,
     MultiViewport = 70,
     ClipDistance = 32,
     CullDistance = 33,

@@ -70,6 +70,8 @@ impl ImageKey {
 struct Declared {
     void: Option<Id>,
     bool_: Option<Id>,
+    bool_true: Option<Id>,
+    bool_false: Option<Id>,
     /// By `(bits, signed)`.
     ints: rustc_hash::FxHashMap<(u32, bool), Id>,
     floats: rustc_hash::FxHashMap<u32, Id>,
@@ -101,6 +103,10 @@ pub struct Builder {
     /// insertion); an open-addressed table, so a lookup touches one cache line
     /// instead of walking a bucket pointer.
     pub(super) constant_cache: ConstantCache,
+    /// Module-scope variables referenced by the entry point (SPIR-V 1.4+).
+    interface: Vec<Id>,
+    /// Input/output globals, the only interface allowed before SPIR-V 1.4.
+    io_interface: Vec<Id>,
 }
 
 /// A table this many quarters full grows before the next insert.
@@ -296,6 +302,16 @@ impl Builder {
         self.module.insert_function_words(at, words);
     }
 
+    /// Every module-scope variable declared so far.
+    pub fn globals(&self) -> &[Id] {
+        &self.interface
+    }
+
+    /// Raises the module's SPIR-V version for a stage-specific interface.
+    pub fn require_version(&mut self, version: u32) {
+        self.module.require_version(version);
+    }
+
     /// The module as a file, header and all.
     pub fn finish(self) -> Vec<u8> {
         self.module.finish()
@@ -383,6 +399,13 @@ impl Builder {
         t
     }
 
+    /// A descriptor-heap runtime array, with its stride declared before it.
+    pub fn heap_array(&mut self, element: Id, stride: Id) -> Id {
+        let t = self.runtime_array(element);
+        self.decorate_id(t, 5124, stride);
+        t
+    }
+
     /// An array whose length the pipeline fixes (`OpTypeRuntimeArray`).
     pub fn runtime_array(&mut self, element: Id) -> Id {
         if let Some(&t) = self.declared.arrays.get(&(element.0, 0)) {
@@ -460,25 +483,34 @@ impl Builder {
     pub fn untyped_variable(&mut self, space: StorageClass, data: Option<Id>) -> Id {
         let ty = self.untyped_pointer(space);
         let v = self.module.id();
-        let data = data.map_or(0, |d| d.0);
-        self.module.op(
-            Op::UntypedVariableKHR,
-            Some(ty),
-            Some(v),
-            &[data, space as u32],
-        );
+        let mut operands = vec![space as u32];
+        if let Some(data) = data {
+            operands.push(data.0);
+        }
+        self.module.op(Op::UntypedVariableKHR, Some(ty), Some(v), &operands);
         v
     }
+
 
     /// A function type: `result` from `params`.
     pub fn function_type(&mut self, result: Id, params: &[Id]) -> Id {
         let key: Box<[u32]> = params.iter().map(|p| p.0).collect();
+        if let Some(&t) = self.declared.functions.get(&(result.0, key.clone())) {
+            return t;
+        }
         let t = self.module.id();
         self.module.op_with(Op::TypeFunction, None, Some(t), |o| {
             o.push(result.0);
             o.extend(&key);
         });
         self.declared.functions.insert((result.0, key), t);
+        t
+    }
+
+    /// `SPV_EXT_descriptor_heap`: a buffer descriptor in `space`.
+    pub fn buffer_descriptor(&mut self, space: StorageClass) -> Id {
+        let t = self.module.id();
+        self.module.op(Op::TypeBufferEXT, None, Some(t), &[space as u32]);
         t
     }
 

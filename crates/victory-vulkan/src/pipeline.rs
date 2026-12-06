@@ -46,9 +46,16 @@ pub const SAMPLED_SET: u32 = 1;
 
 /// The binding of the sampled-image array within [`SAMPLED_SET`].
 pub const SAMPLED_BINDING: u32 = 0;
+/// The storage-image array's set; it shares the sampled slots at `+24`.
+pub const STORAGE_SET: u32 = 2;
+/// The binding of the storage-image array within [`STORAGE_SET`].
+pub const STORAGE_BINDING: u32 = 0;
 
 /// How many sampled images a set offers: the largest index a shader can name.
-pub const SAMPLED_COUNT: u32 = 65_536;
+/// Must match `victory_spirv_emit::emitter::SAMPLED_COUNT`. Half (`1..PLACED_BASE`)
+/// holds ordinary sampled textures and half (`PLACED_BASE..SAMPLED_COUNT`) holds
+/// placed textures, so 131,072 placed slots fit a full world load without wrapping.
+pub const SAMPLED_COUNT: u32 = 262_144;
 
 /// The bindings a pipeline layout offers: the parameter block, and the
 /// sampled-image array a shader that samples a texture reads.
@@ -67,6 +74,11 @@ pub fn bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(SAMPLED_COUNT)
             .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(STORAGE_BINDING)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(SAMPLED_COUNT)
+            .stage_flags(vk::ShaderStageFlags::ALL),
     ]
 }
 
@@ -77,6 +89,9 @@ pub struct Layout {
     layout: vk::PipelineLayout,
     sets: Vec<vk::DescriptorSetLayout>,
     push_parameters: bool,
+    signature_key: Vec<u8>,
+    descriptor_indexing: bool,
+    push_descriptor: bool,
 }
 
 impl Layout {
@@ -112,7 +127,7 @@ impl Layout {
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
             let mut partial =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-            if b.binding == SAMPLED_BINDING
+            if (b.binding == SAMPLED_BINDING || b.binding == STORAGE_BINDING)
                 && b.descriptor_count == SAMPLED_COUNT
                 && device.extensions.descriptor_indexing
             {
@@ -142,6 +157,13 @@ impl Layout {
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         // SAFETY: both set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
+        let mut signature_key = Vec::new();
+        for binding in bindings() {
+            signature_key.extend_from_slice(&binding.binding.to_le_bytes());
+            signature_key.extend_from_slice(&binding.descriptor_type.as_raw().to_le_bytes());
+            signature_key.extend_from_slice(&binding.descriptor_count.to_le_bytes());
+            signature_key.extend_from_slice(&binding.stage_flags.as_raw().to_le_bytes());
+        }
         let layout = match unsafe { device.device().create_pipeline_layout(&info, None) } {
             Ok(layout) => layout,
             Err(e) => {
@@ -157,6 +179,9 @@ impl Layout {
             layout,
             sets,
             push_parameters,
+            signature_key,
+            descriptor_indexing: device.extensions.descriptor_indexing,
+            push_descriptor: device.extensions.push_descriptor,
         })
     }
 
@@ -210,6 +235,14 @@ impl Layout {
                     .size(8),
             );
         }
+        let mut signature_key = Vec::new();
+        for binding in &lowered.bindings {
+            signature_key.extend_from_slice(&binding.binding.to_le_bytes());
+            signature_key.extend_from_slice(&binding.descriptor_type.as_raw().to_le_bytes());
+            signature_key.extend_from_slice(&binding.descriptor_count.to_le_bytes());
+            signature_key.extend_from_slice(&binding.stage_flags.as_raw().to_le_bytes());
+        }
+        signature_key.extend_from_slice(&lowered.push_constants.to_le_bytes());
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         if lowered.push_constants > 0 || crate::command::pointer_check_enabled() {
             // Vulkan refuses a `size` of zero, so an empty range is omitted
@@ -232,6 +265,9 @@ impl Layout {
             layout,
             sets,
             push_parameters: false,
+            signature_key,
+            descriptor_indexing: device.extensions.descriptor_indexing,
+            push_descriptor: device.extensions.push_descriptor,
         })
     }
 
@@ -248,6 +284,23 @@ impl Layout {
     /// Whether set 0 (the parameters block) uses Vulkan 1.4 `pushDescriptor`.
     pub fn uses_push_descriptor(&self) -> bool {
         self.push_parameters
+    }
+
+    /// The fixed layout state, not runtime descriptor-set handles. Serialized
+    /// bindings distinguish translated root signatures as well as the default
+    /// two-set layout; feature flags distinguish push/indexed variants.
+    pub(crate) fn binary_key(&self) -> Vec<u8> {
+        let mut out = b"pipeline-layout-v1\0".to_vec();
+        out.extend_from_slice(&u32::from(self.push_parameters).to_le_bytes());
+        out.extend_from_slice(&u32::from(self.descriptor_indexing).to_le_bytes());
+        out.extend_from_slice(&u32::from(self.push_descriptor).to_le_bytes());
+        out.extend_from_slice(&u32::from(crate::command::pointer_check_enabled()).to_le_bytes());
+        out.extend_from_slice(&(self.sets.len() as u32).to_le_bytes());
+        // A lowered root signature's bindings are serialized at construction;
+        // the default layout is represented by its set count and flags.
+        out.extend_from_slice(&(self.signature_key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.signature_key);
+        out
     }
 }
 
@@ -938,6 +991,16 @@ impl Bound {
         self.buffer
     }
 
+    /// Set 2 (the storage-image descriptor set).
+    pub fn storage_set(&self) -> Option<vk::DescriptorSet> {
+        let index = if self.push_parameters {
+            STORAGE_SET as usize - 1
+        } else {
+            STORAGE_SET as usize
+        };
+        self.sets.as_ref().and_then(|sets| sets.get(index))
+    }
+
     /// Set 1 (the sampled-image descriptor set).
     pub fn sampled_set(&self) -> Option<vk::DescriptorSet> {
         let index = if self.push_parameters {
@@ -973,6 +1036,28 @@ impl Bound {
             .image_info(&info)];
         // SAFETY: `set` belongs to `self.sets` on `self.device`, `slot < SAMPLED_COUNT`,
         // and `image` is a live `VkImageView` whose layout matches `layout`.
+        unsafe { self.device.update_descriptor_sets(&write, &[]) };
+    }
+
+    /// Writes a UAV into the same slot of set 2, in the image's `GENERAL`
+    /// layout. Slot zero is deliberately left unwritten and guarded in SPIR-V.
+    pub fn update_storage_raw(&self, slot: u32, view_raw: u64) {
+        use ash::vk::Handle as _;
+        let Some(set) = self.storage_set() else { return };
+        if slot == 0 || slot >= SAMPLED_COUNT || view_raw == 0 {
+            return;
+        }
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(vk::ImageView::from_raw(view_raw))
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(STORAGE_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&info)];
+        // SAFETY: `set` belongs to this bound pipeline and the caller owns a
+        // live whole-resource colour view of a storage-capable image.
         unsafe { self.device.update_descriptor_sets(&write, &[]) };
     }
 
@@ -1329,14 +1414,25 @@ impl Pipeline {
             .render_pass(vk::RenderPass::null())
             .subpass(0);
         info.p_next = std::ptr::from_mut(&mut rendering).cast::<std::ffi::c_void>();
-        // SAFETY: every pointer inside `info` is a local of this function
-        // that outlives the call, the layout was made by this device, and
-        // each stage borrows a live module.
-        let created = unsafe {
-            device
-                .device()
-                .create_graphics_pipelines(cache, &[info], None)
-        };
+        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
+        let description =
+            crate::pipeline_binary::Description::graphics(layout, stages, &color, depth, &state);
+        let raw = device.device().clone();
+        let created = crate::pipeline_binary::create(
+            device,
+            &description,
+            &pipeline_create,
+            std::ptr::from_ref(&rendering).cast::<std::ffi::c_void>(),
+            |p_next| {
+                info.p_next = p_next;
+                // SAFETY: every pointer inside `info` is a local of this
+                // function that outlives the call, the layout was made by
+                // this device, and each stage borrows a live module.
+                unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+                    .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+            },
+        );
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => Ok(Pipeline {
@@ -1348,7 +1444,7 @@ impl Pipeline {
                 }),
                 None => Err("vkCreateGraphicsPipelines made nothing".to_owned()),
             },
-            Err((_, e)) => Err(format!("vkCreateGraphicsPipelines: {e}")),
+            Err(e) => Err(e),
         }
     }
 
@@ -1392,13 +1488,23 @@ impl Pipeline {
         if device.extensions.pipeline_robustness && device.extensions.robustness2 {
             info.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
         }
-        // SAFETY: the stage borrows a live module, the layout was made by
-        // this device, and no pipeline cache is given.
-        let created = unsafe {
-            device
-                .device()
-                .create_compute_pipelines(cache, &[info], None)
-        };
+        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
+        let description = crate::pipeline_binary::Description::compute(layout, module);
+        let raw = device.device().clone();
+        let created = crate::pipeline_binary::create(
+            device,
+            &description,
+            &pipeline_create,
+            info.p_next,
+            |p_next| {
+                info.p_next = p_next;
+                // SAFETY: the stage borrows a live module, the layout was
+                // made by this device, and the cache belongs to it.
+                unsafe { raw.create_compute_pipelines(cache, &[info], None) }
+                    .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
+            },
+        );
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => Ok(Pipeline {
@@ -1410,7 +1516,7 @@ impl Pipeline {
                 }),
                 None => Err("vkCreateComputePipelines made nothing".to_owned()),
             },
-            Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),
+            Err(e) => Err(e),
         }
     }
 
@@ -1492,8 +1598,8 @@ mod tests {
         let bindings = bindings();
         assert_eq!(
             bindings.len(),
-            2,
-            "the parameter block and the sampled images"
+            3,
+            "the parameter block, sampled images and storage images"
         );
         let binding = &bindings[0];
         assert_eq!(binding.binding, PARAMETERS_BINDING);
@@ -1518,6 +1624,12 @@ mod tests {
         assert_eq!(sampled.descriptor_count, SAMPLED_COUNT);
         assert_eq!(sampled.stage_flags, vk::ShaderStageFlags::ALL);
         assert_eq!(SAMPLED_SET, 1);
+        let storage = &bindings[2];
+        assert_eq!(storage.binding, STORAGE_BINDING);
+        assert_eq!(storage.descriptor_type, vk::DescriptorType::STORAGE_IMAGE);
+        assert_eq!(storage.descriptor_count, SAMPLED_COUNT);
+        assert_eq!(storage.stage_flags, vk::ShaderStageFlags::ALL);
+        assert_eq!(STORAGE_SET, 2);
     }
 
     #[test]

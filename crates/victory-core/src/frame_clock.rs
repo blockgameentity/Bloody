@@ -108,6 +108,20 @@ pub fn now() -> Option<u64> {
     clock().map(|c| c.now(real_ns()))
 }
 
+/// The wall-clock instant (ns since the Unix epoch) the run started from,
+/// pinned once when the frame clock is enabled so date readers (`FILETIME`,
+/// `SYSTEMTIME`, `_time64`, `_ftime64`) advance strictly with the frame clock.
+pub fn wall_start() -> Option<u64> {
+    clock().map(|_| {
+        static WALL: OnceLock<u64> = OnceLock::new();
+        *WALL.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+        })
+    })
+}
+
 /// The current title frame: presents seen so far (`0` before the first), or
 /// `None` when the frame clock is off, because frame numbers do not exist
 /// without a locked clock. Input scripts key on this (`VICTORY_PAD`'s `f<N>:`).

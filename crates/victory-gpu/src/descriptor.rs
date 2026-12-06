@@ -1003,12 +1003,19 @@ pub(crate) fn constant_slot(
     }
 }
 
-#[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write();
-        heaps.retain(|&(_, _, h)| h != at);
+        #[cfg(windows)]
+        {
+            let at = std::ptr::from_ref::<Heap>(self) as usize;
+            let mut heaps = SHADER_HEAPS.write();
+            heaps.retain(|&(_, _, h)| h != at);
+        }
+        if self.desc.flags & SHADER_VISIBLE != 0 && self.desc.kind == VIEWS_KIND {
+            let bytes = u64::from(self.desc.count).saturating_mul(32);
+            crate::list::heap_roots::retire(self.start, self.desc.count);
+            crate::list::tex_lazy::retire_range(self.start, self.start.saturating_add(bytes));
+        }
     }
 }
 
@@ -1883,18 +1890,17 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     (words[0] == VIEW_TAG).then_some(words)
 }
 
+/// The view recorded by `words` (`[tag, i, generation]`), if valid and alive.
+pub(crate) fn view_of_record(words: [u32; 3]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
-    if handle == 0 {
-        return None;
-    }
-    crate::counters::memory::read_sampled(crate::counters::memory::Reader::Descriptor, handle, 12);
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag != VIEW_TAG {
-        return None;
-    }
-    view_at(i, generation)
+    record_at(handle).and_then(view_of_record)
 }
 
 /// A description of `N` words, if the title passes one.

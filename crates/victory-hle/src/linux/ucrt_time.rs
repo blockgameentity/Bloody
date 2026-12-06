@@ -100,9 +100,9 @@ fn to_host(t: &Tm) -> libc::tm {
 }
 
 pub extern "win64" fn _time64(out: *mut i64) -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    // The title's clock, not the host's: with `VICTORY_FRAME_STEP` set this is
+    // the frame clock's instant (`victory_core::frame_clock`, PLAN §24 R1).
+    let now = super::w32_base::unix_seconds_now();
     if !out.is_null() {
         // SAFETY: the title's __time64_t.
         unsafe { *out = now };
@@ -115,17 +115,15 @@ pub extern "win64" fn _ftime64(out: *mut Timeb64) {
         invalid(EINVAL);
         return;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = now.as_secs() as i64;
+    // One read, so seconds and milliseconds belong to the same instant.
+    let (seconds, millitm) = super::w32_base::unix_time_with_millis();
     let mut local = Tm::default();
     _localtime64_s(&mut local, &seconds);
     // SAFETY: checked for null; the title's struct.
     unsafe {
         *out = Timeb64 {
             time: seconds,
-            millitm: now.subsec_millis() as u16,
+            millitm,
             timezone: (zone_west() / 60) as i16,
             dstflag: i16::from(local.isdst > 0),
         }

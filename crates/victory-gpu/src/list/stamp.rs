@@ -25,23 +25,42 @@ pub(crate) enum Stamp {
     Owed,
 }
 
+/// Writes the buffer address at `+16` of the slot at `slot_addr`.
+fn write_addr(slot_addr: u64, dev_addr: u64) {
+    // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
+    // (verified by `descriptor::view_of_record` and `slot_readable`): bytes
+    // 16..24 hold the resolved buffer device address.
+    unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
+    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 8);
+}
+
 /// Writes the buffer address at `+16` and the texture slot at `+24` of the
 /// slot at `slot_addr`.
 fn write_words(slot_addr: u64, dev_addr: u64, tex_slot: u32) {
-    // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
-    // (verified by `descriptor::view`): bytes 16..24 hold the resolved buffer
-    // device address and bytes 24..28 the Set 1 texture slot index (`1..=255`,
-    // or `0` for the stand-in).
-    unsafe { ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr) };
+    write_addr(slot_addr, dev_addr);
     tex_lazy::store_slot(slot_addr, tex_slot);
-    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 16, 8);
 }
 
 /// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
 pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
+    stamp_slot_with(slot_addr, None)
+}
+
+/// Stamps one 32-byte descriptor slot if it still carries `expected` (when
+/// given) and remains unchanged across resource resolution.
+pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
-    let Some(view) = crate::descriptor::view(slot_addr) else {
+    if !tex_lazy::slot_readable(slot_addr) {
+        return Stamp::Nothing;
+    }
+    let Some(words) = crate::descriptor::record_at(slot_addr) else {
+        return Stamp::Nothing;
+    };
+    if expected.is_some_and(|exp| exp != words) {
+        return Stamp::Nothing;
+    }
+    let Some(view) = crate::descriptor::view_of_record(words) else {
         return Stamp::Nothing;
     };
     let target_host = match view {
@@ -68,26 +87,39 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
+            // The view's most detailed mip: a streamed texture's view starts
+            // past the levels it has no memory for yet.
+            let first = crate::resource::first_mip(&view_words);
             if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
-                crate::pipeline::vulkan::bind_placed_texture(addr, &desc)
-            } else if let Some(slot) = crate::pipeline::vulkan::placed_texture_cached(addr, &desc) {
+                crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first)
+            } else if let Some(slot) = crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first) {
                 slot
             } else {
-                // The image is a worker's to make; the record's words say
-                // which texture the slot wants.
-                owed = crate::descriptor::record_at(slot_addr).map(|words| Want { addr, desc, words });
+                // The image is a worker's to make; `words` says which texture
+                // the slot wanted when stamping started.
+                owed = Some(Want { addr, desc, words, first });
                 0
             }
         }
         _ => 0,
     };
-    write_words(slot_addr, dev_addr, tex_slot);
-    if let Some(want) = owed
-        && tex_lazy::owe(slot_addr, want, dev_addr)
-    {
-        return Stamp::Owed;
+    // Eliminate TOCTOU clobbers: if the guest freed or overwrote the slot while
+    // `import_at` / texture lookup ran, do not write stamped words into it.
+    if !tex_lazy::slot_readable(slot_addr) || crate::descriptor::record_at(slot_addr) != Some(words) {
+        return Stamp::Nothing;
+    }
+    if let Some(want) = owed {
+        write_addr(slot_addr, dev_addr);
+        if tex_lazy::owe(slot_addr, want, dev_addr) {
+            return Stamp::Owed;
+        }
+        if tex_lazy::slot_readable(slot_addr) && crate::descriptor::record_at(slot_addr) == Some(words) {
+            tex_lazy::store_slot(slot_addr, 0);
+        }
+    } else {
+        write_words(slot_addr, dev_addr, tex_slot);
     }
     note_stamped(slot_addr, dev_addr);
     if dev_addr != 0 { Stamp::Done } else { Stamp::Nothing }
@@ -162,5 +194,19 @@ mod tests {
         let base = (mem.as_ptr() as u64 + 7) & !7;
         assert_eq!(stamp_slot(base), Stamp::Nothing);
         assert!(mem.iter().all(|b| *b == 0x11));
+    }
+
+    #[test]
+    fn a_slot_whose_record_changed_before_stamp_is_left_alone() {
+        let mut slot = [0x5Au8; 40];
+        let base = (slot.as_mut_ptr() as u64 + 7) & !7;
+        let at = (base - slot.as_ptr() as u64) as usize;
+        // Write a view tag and inline constant descriptor at +0..+12, then pass
+        // a different `expected` record to simulate a concurrent guest overwrite.
+        let cbv = [0x4549_5676u32, 0x0010_0000, 0x4001_0000];
+        slot[at..at + 12].copy_from_slice(bytemuck::cast_slice(&cbv));
+        let expected = [0x4549_5676u32, 0x0020_0000, 0x4001_0000];
+        assert_eq!(stamp_slot_with(base, Some(expected)), Stamp::Nothing);
+        assert!(slot[at + 16..at + 28].iter().all(|&b| b == 0x5A));
     }
 }

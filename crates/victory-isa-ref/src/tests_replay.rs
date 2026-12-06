@@ -39,7 +39,7 @@ fn fixture() -> Program {
             inst(
                 VLshlAddU32,
                 Reg::Vgpr(3),
-                &[Reg::Imm(1), Reg::Vgpr(0), Reg::Vgpr(2)],
+                &[Reg::Vgpr(0), Reg::Imm(1), Reg::Vgpr(2)],
             ),
             // VCC = V2 == 0x20
             inst(VCmpEqU32, Reg::Vcc, &[Reg::Vgpr(2), Reg::Imm(0x20)]),

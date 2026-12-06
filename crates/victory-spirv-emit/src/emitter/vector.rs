@@ -210,8 +210,7 @@ impl<'a> Emitter<'a> {
                 let thirty_two = b.constant_u32(32);
                 let below = b.isub(u32_, thirty_two, size);
                 let reach = b.shift_right_logical(u32_, all, below);
-                let near_full = b.bitwise_or(u32_, reach, all);
-                let mask = b.select(u32_, empty, zero, near_full);
+                let mask = b.select(u32_, empty, zero, reach);
                 let shifted = b.shift_left(u32_, mask, offset);
                 b.bitcast(i32_, shifted)
             }
@@ -341,7 +340,14 @@ impl<'a> Emitter<'a> {
             // lane's. A per-lane write is what the state machine's register
             // file already is, so with no cross-lane exchange this stores the
             // source in every lane's copy of the destination.
-            "v_writelane_b32" => self.src_bits(b, inst, &v, 0),
+            "v_writelane_b32" => {
+                // The lane is the second source; one at or past the host's
+                // wave belongs to the other half (PLAN §24 R7).
+                if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
+                    return Err(past);
+                }
+                self.src_bits(b, inst, &v, 0)
+            }
             // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from
             // `b` or `c` -- `copysign(1.0, x)` is `v_bfi_b32 0x7fffffff, 1.0, x`.
             "v_bfi_b32" => {
@@ -497,7 +503,12 @@ impl<'a> Emitter<'a> {
             // the two read lane 0 where the program named lane 33. The index
             // is masked to the wave's own width, which is what makes it a
             // lane of this wave rather than of a 32-lane host subgroup.
-            "v_readlane_b32" => self.read_lane(b, inst, &v)?,
+            "v_readlane_b32" => {
+                if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
+                    return Err(past);
+                }
+                self.read_lane(b, inst, &v)?
+            }
             // A compare writes a lane mask. Its value as a dword is the
             // per-lane condition, which is what a lane reading its own bit
             // sees; a mask read as data goes through a ballot.

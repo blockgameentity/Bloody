@@ -169,3 +169,73 @@ fn an_entry_points_name_precedes_its_interface() {
     let interface = &entry.operands[2 + name_words.len()..];
     assert_eq!(interface.len(), 3, "{interface:?}");
 }
+
+#[test]
+fn a_bool_constant_is_declared_once() {
+    let mut b = Builder::new();
+    let t1 = b.constant_bool(true);
+    let t2 = b.constant_bool(true);
+    let f1 = b.constant_bool(false);
+    let f2 = b.constant_bool(false);
+    assert_eq!(t1, t2);
+    assert_eq!(f1, f2);
+    assert_ne!(t1, f1);
+    let module = b.finish();
+    let instructions = parse(&module).unwrap();
+    let trues = instructions
+        .iter()
+        .filter(|i| i.op == Op::ConstantTrue as u32)
+        .count();
+    let falses = instructions
+        .iter()
+        .filter(|i| i.op == Op::ConstantFalse as u32)
+        .count();
+    assert_eq!(trues, 1);
+    assert_eq!(falses, 1);
+}
+
+#[test]
+fn a_function_with_params_declares_parameters_before_label() {
+    let mut b = Builder::new();
+    b.capability(crate::ops::Capability::Shader);
+    b.memory_model(
+        crate::ops::AddressingModel::Logical,
+        crate::ops::MemoryModel::Glsl450,
+    );
+    let void = b.void();
+    let u32_ = b.int(32, false);
+    let (helper, params) = b.function_with_params(
+        "add_one",
+        u32_,
+        &[u32_],
+        crate::enums::function_control::DONT_INLINE,
+    );
+    let one = b.constant_u32(1);
+    let sum = b.iadd(u32_, params[0], one);
+    b.return_value(sum);
+    b.end_function(helper);
+
+    // Calling `function_type` again with the same signature reuses the type.
+    let same_ty_a = b.function_type(u32_, &[u32_]);
+    let same_ty_b = b.function_type(u32_, &[u32_]);
+    assert_eq!(same_ty_a, same_ty_b);
+
+    let main = b.function("main", void, &[], crate::enums::function_control::NONE);
+    let arg = b.constant_u32(41);
+    let _ = b.call(u32_, helper.id, &[arg]);
+    b.return_void();
+    b.end_function(main);
+    b.entry_point(crate::ops::ExecutionModel::GlCompute, main.id, "main", &[]);
+
+    let words = b.finish();
+    let m = rspirv_loads(&words);
+    assert_eq!(m.functions.len(), 2);
+    assert_eq!(m.types_global_values.iter().filter(|i| i.class.opcode == rspirv::spirv::Op::TypeFunction).count(), 2);
+    let instructions = parse(&words).unwrap();
+    let fn_pos = instructions
+        .iter()
+        .position(|i| i.op == Op::Function as u32)
+        .unwrap();
+    assert_eq!(instructions[fn_pos + 1].op, Op::FunctionParameter as u32);
+    assert_eq!(instructions[fn_pos + 2].op, Op::Label as u32);
+}

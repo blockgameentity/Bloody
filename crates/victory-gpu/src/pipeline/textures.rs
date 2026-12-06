@@ -80,20 +80,20 @@ pub(crate) fn bind_sampled_texture(resource: usize) -> u32 {
 
 /// By the address and the description: the title places another texture
 /// where one was, and maps other pages under the same one (`target::stale`).
-static PLACED_SLOTS: Mutex<Option<HashMap<u64, (u32, crate::resource::ResourceDesc)>>> = Mutex::new(None);
+static PLACED_SLOTS: Mutex<Option<HashMap<u64, (u32, crate::resource::ResourceDesc, u32)>>> = Mutex::new(None);
 
 /// The slot of the placed texture at `addr` if its image exists and is still
 /// what the title has there. A stale one is retired and forgotten, so the next
 /// [`make_placed_texture`] makes it again and nobody is handed the retired
 /// image's slot meanwhile. Never makes an image: this is the part a guest
 /// thread may do.
-pub(crate) fn placed_texture_cached(addr: u64, desc: &crate::resource::ResourceDesc) -> Option<u32> {
+pub(crate) fn placed_texture_cached(addr: u64, desc: &crate::resource::ResourceDesc, first: u32) -> Option<u32> {
     if addr < 0x10000 {
         return None;
     }
     let mut map = PLACED_SLOTS.lock();
-    let &(slot, then) = map.as_ref()?.get(&addr)?;
-    if then == *desc && !crate::target::stale(addr as usize) {
+    let &(slot, then, then_first) = map.as_ref()?.get(&addr)?;
+    if then == *desc && then_first == first && !crate::target::stale(addr as usize) {
         victory_vulkan::stats::slot_named(slot);
         return Some(slot);
     }
@@ -106,13 +106,13 @@ pub(crate) fn placed_texture_cached(addr: u64, desc: &crate::resource::ResourceD
 
 /// Binds a `View::Placed` 2D texture at `addr` into Descriptor Set 1 via
 /// Vulkan 1.4 `hostImageCopy` and returns its slot (`PLACED_BASE..`), or `0`.
-pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
-    placed_texture_cached(addr, desc).unwrap_or_else(|| make_placed_texture(addr, desc))
+pub(crate) fn bind_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc, first: u32) -> u32 {
+    placed_texture_cached(addr, desc, first).unwrap_or_else(|| make_placed_texture(addr, desc, first))
 }
 
 /// The image and the slot of [`bind_placed_texture`] when there is none yet:
 /// the slow part (readability, image, detile, upload). Worker threads call it.
-pub(crate) fn make_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc) -> u32 {
+pub(crate) fn make_placed_texture(addr: u64, desc: &crate::resource::ResourceDesc, first: u32) -> u32 {
     if addr < 0x10000 {
         return 0;
     }
@@ -124,7 +124,7 @@ pub(crate) fn make_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
         return 0;
     };
     let Some((view_raw, shader_read_only)) =
-        crate::target::sampled_placed_view(recorder.device(), addr, desc)
+        crate::target::sampled_placed_view(recorder.device(), addr, desc, first)
     else {
         return 0;
     };
@@ -136,7 +136,7 @@ pub(crate) fn make_placed_texture(addr: u64, desc: &crate::resource::ResourceDes
     PLACED_SLOTS
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(addr, (slot, *desc));
+        .insert(addr, (slot, *desc, first));
     if said_bind() {
         tracing::info!(
             addr = format_args!("{addr:#x}"),

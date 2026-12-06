@@ -31,6 +31,10 @@ pub struct Report {
     pub cached: u64,
     /// Translations of another stage (compute, geometry), or unreadable.
     pub other: usize,
+    /// Compute driver binaries published to `BinaryStore` (`VICTORY_PIPELINE_BINARIES=1`).
+    pub binaries: usize,
+    /// Compute driver binaries already present in `BinaryStore`.
+    pub binaries_cached: usize,
     /// `(hash, why)` of every part the driver refused.
     pub refused: Vec<(String, String)>,
     pub seconds: f64,
@@ -57,6 +61,8 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     let before: u64 = [Kind::PreRaster, Kind::Fragment].iter().map(|&k| library::counts(k).cache_hits).sum();
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 4]; // vertex, rect, pixel, other
+    let binary_counts = [const { AtomicUsize::new(0) }; 2]; // published, already cached
+    let publish_binaries = victory_vulkan::pipeline_binary::active(device);
     let refused = Mutex::new(Vec::new());
     let (done, last) = (AtomicUsize::new(0), Mutex::new(began));
     std::thread::scope(|s| {
@@ -73,6 +79,23 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
                             (1, parts::pre_raster(device, layout, hash, &translation, true)),
                         ],
                         Some(4) => vec![(2, parts::fragment(device, layout, hash, &translation))],
+                        Some(5) if publish_binaries => {
+                            let outcome = device.shader_module(&translation.spirv).and_then(|module| {
+                                victory_vulkan::pipeline_binary::publish_compute(
+                                    device,
+                                    layout,
+                                    &module,
+                                    cache.handle(),
+                                )
+                            });
+                            match outcome {
+                                Ok(true) => _ = binary_counts[0].fetch_add(1, Ordering::Relaxed),
+                                Ok(false) => _ = binary_counts[1].fetch_add(1, Ordering::Relaxed),
+                                Err(why) => refused.lock().push((hash.clone(), why)),
+                            }
+                            checkpoint(&last, began, &done, wanted.len(), cache);
+                            continue;
+                        }
                         _ => {
                             counts[3].fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -95,6 +118,7 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     let mut refused = refused.into_inner();
     refused.sort();
     let [vertex, rect, pixel, other] = counts.map(AtomicUsize::into_inner);
+    let [binaries, binaries_cached] = binary_counts.map(AtomicUsize::into_inner);
     Ok(Report {
         translations: hashes.len(),
         asked: wanted.len(),
@@ -103,6 +127,8 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
         pixel,
         cached: after - before,
         other,
+        binaries,
+        binaries_cached,
         refused,
         seconds: began.elapsed().as_secs_f64(),
         cache: cache.path().map(PathBuf::from),
@@ -149,10 +175,34 @@ impl Report {
                 if self.written { "written" } else { "nothing to write" }
             ),
         ];
+        if self.binaries > 0 || self.binaries_cached > 0 {
+            out.push(format!(
+                "binaries       {} compute published ({} already in store)",
+                self.binaries, self.binaries_cached
+            ));
+        }
         out.extend(self.refused.iter().take(20).map(|(hash, why)| format!("  refused      {hash}: {why}")));
         if self.refused.len() > 20 {
             out.push(format!("  refused      ... {} more", self.refused.len() - 20));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Report;
+
+    #[test]
+    fn report_lines_include_binaries_only_when_present() {
+        let bare = Report::default().lines();
+        assert!(!bare.iter().any(|l| l.starts_with("binaries")));
+        let with = Report {
+            binaries: 3,
+            binaries_cached: 2,
+            ..Report::default()
+        }
+        .lines();
+        assert!(with.iter().any(|l| l == "binaries       3 compute published (2 already in store)"));
     }
 }

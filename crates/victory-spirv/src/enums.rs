@@ -44,6 +44,9 @@ pub enum Decoration {
     NoContraction = 42,
     InputAttachmentIndex = 43,
     Alignment = 44,
+    /// `SPV_EXT_descriptor_heap`: an array's stride given as the id of a
+    /// constant (`OpDecorateId`), not as a literal (spirv-as: 5124).
+    ArrayStrideIdEXT = 5124,
 }
 
 /// A value the API supplies or the pipeline expects.
@@ -91,6 +94,8 @@ pub enum BuiltIn {
     BaseInstance = 4425,
     DrawIndex = 4426,
     FragStencilRefEXT = 5014,
+    ResourceHeapEXT = 5123,
+    SamplerHeapEXT = 5122,
 }
 
 /// Where a variable lives.

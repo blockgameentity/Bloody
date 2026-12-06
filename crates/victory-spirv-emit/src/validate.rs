@@ -38,9 +38,18 @@ impl Validity {
 /// on disk and a read-only cache directory still validates.
 pub fn validate(spirv: &[u8]) -> Validity {
     let tool = std::env::var_os("VICTORY_SPIRV_VAL").unwrap_or_else(|| "spirv-val".into());
+    let version = spirv
+        .get(4..8)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("four version bytes")))
+        .unwrap_or(victory_spirv::VERSION);
+    let target = match version {
+        0x0001_0400..=0x0001_0500 => "vulkan1.2",
+        0x0001_0600 => "vulkan1.3",
+        _ => "vulkan1.1",
+    };
     let child = Command::new(&tool)
         .arg("--target-env")
-        .arg("vulkan1.1")
+        .arg(target)
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -10,6 +10,11 @@ use super::Builder;
 impl Builder {
     /// `OpCapability`.
     pub fn capability(&mut self, capability: Capability) {
+        let required = match capability {
+            Capability::UntypedPointersKHR | Capability::DescriptorHeapEXT => 0x0001_0600,
+            _ => crate::VERSION,
+        };
+        self.module.require_version(required);
         self.module
             .op(Op::Capability, None, None, &[capability as u32]);
     }
@@ -60,6 +65,11 @@ impl Builder {
         // through `op_string` (which puts the string last).
         let mut operands = vec![model as u32, function.0];
         operands.extend(crate::module::literal_string(name));
+        let interface = if self.module.version() < 0x0001_0400 {
+            &self.io_interface
+        } else {
+            interface
+        };
         operands.extend(interface.iter().map(|i| i.0));
         self.module.op(Op::EntryPoint, None, None, &operands);
     }
@@ -106,6 +116,16 @@ impl Builder {
             o.push(decoration as u32);
             o.extend(operands);
         });
+    }
+
+    /// `OpDecorateId`: a decoration whose operand is an id, not a literal.
+    pub fn decorate_id(&mut self, id: Id, decoration: u32, operand: Id) {
+        self.module.op(
+            Op::DecorateId,
+            None,
+            None,
+            &[id.0, decoration, operand.0],
+        );
     }
 
     /// `BuiltIn` on `id`.

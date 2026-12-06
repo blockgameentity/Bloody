@@ -19,6 +19,8 @@ pub struct Module {
     sections: [Vec<u32>; Section::COUNT],
     /// One past the largest id handed out.
     bound: u32,
+    /// Header version; heap interfaces require SPIR-V 1.6.
+    version: u32,
     /// Operand words for [`Module::op_with`]: an inline array that spills to
     /// the heap only for an instruction with more than eight operands.
     operands: Operands,
@@ -35,6 +37,7 @@ impl Default for Module {
         Module {
             sections: Default::default(),
             bound: 1,
+            version: VERSION,
             result_types: Vec::new(),
             operands: Operands::default(),
         }
@@ -154,7 +157,7 @@ impl Section {
             | Op::MemberName
             | Op::String
             | Op::Line => Section::Debug,
-            Op::Decorate | Op::MemberDecorate => Section::Annotation,
+            Op::Decorate | Op::MemberDecorate | Op::DecorateId => Section::Annotation,
             Op::TypeVoid
             | Op::TypeBool
             | Op::TypeInt
@@ -181,6 +184,9 @@ impl Section {
             | Op::SpecConstant
             | Op::SpecConstantComposite
             | Op::Undef
+            | Op::TypeUntypedPointerKHR
+            | Op::TypeBufferEXT
+            | Op::UntypedVariableKHR
             | Op::Variable => Section::Type,
             _ => Section::Function,
         }
@@ -193,9 +199,20 @@ impl Module {
         Module {
             sections: Default::default(),
             bound: 1,
+            version: VERSION,
             result_types: Vec::new(),
             operands: Operands::default(),
         }
+    }
+
+    /// The selected SPIR-V header version.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Raises the header version to at least what a capability requires.
+    pub fn require_version(&mut self, version: u32) {
+        self.version = self.version.max(version);
     }
 
     /// A fresh id. Ids are never reused.
@@ -385,7 +402,7 @@ impl Module {
         let total: usize = self.sections.iter().map(|s| s.len()).sum();
         let mut all = Vec::with_capacity(total + 5);
         all.push(MAGIC);
-        all.push(VERSION);
+        all.push(self.version);
         all.push(0); // generator: none, deliberately
         all.push(self.bound.max(1));
         all.push(0); // schema

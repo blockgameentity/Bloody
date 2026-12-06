@@ -222,4 +222,53 @@ mod tests {
             unsafe { XMemFree(block, attributes) };
         }
     }
+
+    /// Scattering `0` over a previously mapped page replaces the physical page
+    /// with a zeroed private page and drops the alias from `Books`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scatter_zero_page_unmaps_and_forgets_previous_mapping() {
+        const PAGE: usize = 64 * 1024;
+        let mut count: usize = 2;
+        let mut pages = [0usize; 2];
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        let data = vec![0x5Au8; 64];
+        assert!(super::write_physical(&pages, 0, &data));
+        assert!(super::write_physical(&pages, PAGE, &data));
+
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let addrs = [base, unsafe { base.cast::<u8>().add(PAGE).cast() }];
+        unsafe {
+            assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, pages.as_ptr()), 1);
+            assert_eq!(*addrs[0].cast::<u8>(), 0x5A);
+            assert_eq!(*addrs[1].cast::<u8>(), 0x5A);
+
+            let unmap_first = [0usize, pages[1]];
+            assert_eq!(
+                XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, unmap_first.as_ptr()),
+                1
+            );
+            assert_eq!(*addrs[0].cast::<u8>(), 0, "unmapped slot is zeroed");
+            assert_eq!(*addrs[1].cast::<u8>(), 0x5A, "mapped slot stays");
+            assert!(
+                !alias::map_alias(addrs[0] as u64, addrs[0] as u64, PAGE as u64),
+                "unmapped slot has no physical slice in Books"
+            );
+            libc::munmap(base, 2 * PAGE);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
 }

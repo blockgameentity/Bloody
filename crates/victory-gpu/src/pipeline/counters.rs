@@ -109,6 +109,7 @@ fn json(s: &Seen) -> String {
         ("keys", s.keys),
         ("made", made),
         ("refused", refused),
+        ("compute_refused", super::vulkan::compute_refused_count()),
         ("waited_for_pass", super::vulkan::waiting()),
         ("vertex_shaders", s.vertex.len() as u64),
         ("pixel_shaders", s.pixel.len() as u64),

@@ -77,11 +77,14 @@ pub struct Module {
     /// The compute workgroup size, once the emitter knows the console's
     /// thread group (see [`Module::set_local_size`]).
     local_size: Option<[u32; 3]>,
+    depth_replacing: bool,
     /// Whether `GroupNonUniform` has been declared (see
     /// [`Module::require_subgroup`]).
     subgroup: bool,
     /// The sampled-image array, made once (see [`Module::sampled_images`]).
     sampled: Option<Variable>,
+    /// The unsigned storage-image array, made on the first UAV store.
+    storage: Option<Variable>,
     /// The `VICTORY_PTR_CHECK` push constant, made once (see
     /// [`Module::pointer_check`]).
     pointer_check: Option<Variable>,
@@ -159,8 +162,10 @@ impl Module {
             bool_vecs,
             glsl,
             local_size: None,
+            depth_replacing: false,
             subgroup: false,
             sampled: None,
+            storage: None,
             pointer_check: None,
             interface: Vec::new(),
             void,
@@ -270,6 +275,9 @@ impl Module {
         // interpolation decoration: `NoPerspective` on a fragment-stage
         // Output is VUID-StandaloneSpirv-Flat-06201.
         self.interface.push(id);
+        if builtin == BuiltIn::FragDepth {
+            self.depth_replacing = true;
+        }
         Variable { id, ty, space }
     }
 
@@ -328,6 +336,37 @@ impl Module {
         self.sampled = Some(variable);
         variable
     }
+    /// Set 2: unsigned 2D storage images. Format zero means the view's
+    /// format; `StorageImageWriteWithoutFormat` is the feature that permits
+    /// the write. A partial mask is never guessed into a whole-texel store.
+    pub fn storage_images(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage {
+            return existing;
+        }
+        let u32_ = self.u32_ty;
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: u32_,
+            dim: victory_spirv::enums::Dim::TwoD,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 2,
+            format: 0,
+        });
+        let array = self.builder.array(image, count);
+        let space = victory_spirv::enums::StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.builder.capability(Capability::StorageImageWriteWithoutFormat);
+        let variable = Variable { id, ty: array, space };
+        self.storage = Some(variable);
+        // SPIR-V 1.4 and later list every global referenced by the entry
+        // point, not only Input/Output variables.
+        self.interface.push(id);
+        variable
+    }
+
     /// The parameter block: a storage buffer of dwords, one per root
     /// parameter.
     ///
@@ -356,6 +395,7 @@ impl Module {
             .variable(block, StorageClass::StorageBuffer, None);
         self.builder.decorate(id, Decoration::DescriptorSet, &[0]);
         self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.interface.push(id);
         Variable {
             id,
             ty: block,
@@ -410,7 +450,15 @@ impl Module {
     /// data buffer), with no initializer.
     pub fn global(&mut self, ty: Id, space: StorageClass) -> Variable {
         let id = self.builder.variable(ty, space, None);
+        self.interface.push(id);
         Variable { id, ty, space }
+    }
+
+    /// Adds a global referenced by the entry point (SPIR-V 1.4+).
+    pub fn include_global(&mut self, id: Id) {
+        if !self.interface.contains(&id) {
+            self.interface.push(id);
+        }
     }
 
     /// Finishes `body` into the module and returns the file.
@@ -438,6 +486,13 @@ impl Module {
                 victory_spirv::ops::ExecutionMode::OriginUpperLeft,
                 &[],
             );
+            if self.depth_replacing {
+                self.builder.execution_mode(
+                    function.id,
+                    victory_spirv::ops::ExecutionMode::DepthReplacing,
+                    &[],
+                );
+            }
         }
         // A compute shader must declare its workgroup size: Vulkan has no
         // default, and `spirv-val` rejects a `GLCompute` entry point
@@ -453,9 +508,12 @@ impl Module {
             );
         }
         body(&mut self.builder, function);
-        let interface = self.interface.clone();
+        // LDS and other non-I/O globals are declared lazily while the body is
+        // emitted. The builder tracks them for SPIR-V 1.4+'s expanded
+        // entry-point interface rule.
+        self.interface = self.builder.globals().to_vec();
         self.builder
-            .entry_point(self.stage.model(), function.id, name, &interface);
+            .entry_point(self.stage.model(), function.id, name, &self.interface);
         self.builder.finish()
     }
 }

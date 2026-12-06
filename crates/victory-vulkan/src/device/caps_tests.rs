@@ -8,11 +8,13 @@ use super::*;
 fn everything() -> Caps {
     Caps {
         descriptor_heap: true,
+        pipeline_binary: true,
         host_image_copy: true,
         graphics_pipeline_library: true,
         gpl_fast_linking: true,
         gpl_independent_interpolation_decoration: true,
         extras: super::super::extras::Extras {
+            memory_budget: true,
             memory_priority: true,
             pageable_device_local_memory: true,
             device_fault: true,
@@ -41,6 +43,7 @@ fn the_pascal_preset_hides_the_whole_table() {
     assert!(!caps.graphics_pipeline_library);
     assert!(!caps.gpl_fast_linking);
     assert!(!caps.gpl_independent_interpolation_decoration);
+    assert!(!caps.extras.memory_budget);
     assert!(!caps.extras.memory_priority);
     assert!(!caps.extras.pageable_device_local_memory);
     assert!(!caps.extras.device_fault);
@@ -50,7 +53,7 @@ fn the_pascal_preset_hides_the_whole_table() {
     assert!(!caps.ray_tracing.ray_query);
     // Everything but the query alone is in the preset, and it says so.
     let mask = CapsMask::parse("pascal").expect("pascal");
-    assert_eq!(mask.count(), 14);
+    assert_eq!(mask.count(), 15);
     assert!(!mask.hides(Feature::RayQuery));
     assert_eq!(mask.names()[0], "descriptor_heap");
     // And the mask on its own hides it without touching the fallback.
@@ -119,6 +122,9 @@ fn a_name_the_device_does_not_have_is_a_no_op() {
         vec!["mesh_shader"]
     );
     // ... and the same on a device that does have it: only the field goes.
+    let budget = apply("VK_EXT_memory_budget", everything()).expect("valid");
+    assert!(!budget.extras.memory_budget);
+    assert!(budget.extras.memory_priority);
     let caps = apply("memory_priority", everything()).expect("valid");
     assert!(!caps.extras.memory_priority);
     assert_eq!(caps, {
@@ -182,6 +188,6 @@ fn extension_names_and_case_are_accepted() {
         CapsMask::parse("pascal,ray_query")
             .expect("preset plus one")
             .count(),
-        15
+        16
     );
 }

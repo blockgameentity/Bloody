@@ -38,7 +38,9 @@ mod flow;
 mod guard;
 mod half;
 mod half_packed;
+mod heap_chain;
 mod immediate;
+mod image_store;
 mod interp;
 mod lanes;
 mod lds;
@@ -61,6 +63,7 @@ mod trans;
 mod typed;
 mod valu_more;
 mod vector;
+mod wave;
 
 pub(crate) use body::{has_effect, operands, static_name, unsupported};
 
@@ -82,6 +85,8 @@ mod tests_heap;
 mod tests_lane;
 #[cfg(test)]
 mod tests_lds;
+#[cfg(test)]
+mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_register;
@@ -103,7 +108,7 @@ use victory_spirv::enums::{Decoration, StorageClass};
 /// How many sampled images set 1 declares: the number
 /// `victory_vulkan::pipeline::SAMPLED_COUNT` gives the layout, because an
 /// array shorter than the layout's would index past its own type.
-pub(crate) const SAMPLED_COUNT: u32 = 65_536;
+pub(crate) const SAMPLED_COUNT: u32 = 262_144;
 use victory_spirv::module::Id;
 
 use crate::Error;
@@ -131,6 +136,9 @@ pub(crate) struct Types {
     pub sampled: Id,
     /// Set 1's array variable, which `image_sample` indexes.
     pub sampled_block: Id,
+    /// One unsigned storage image and set 2's array variable.
+    pub storage: Id,
+    pub storage_block: Id,
 }
 
 /// A shader's translation in progress.
@@ -201,6 +209,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) code_table: Option<code_table::CodeTable>,
     /// Whether the module declares `Float64` (a double was used).
     pub(crate) float64: bool,
+    /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
+    pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
@@ -208,6 +218,8 @@ pub(crate) struct Emitter<'a> {
     /// The `VICTORY_PTR_CHECK` guard, when the switch is on ([`ptr_check`]).
     /// `None` everywhere else: an unset switch emits no instruction at all.
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
+    /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
+    pub(crate) helpers: memory_guard::HelperFns,
 }
 
 impl<'a> Emitter<'a> {
@@ -262,6 +274,8 @@ impl<'a> Emitter<'a> {
                 u32_array: Id(0),
                 sampled: Id(0),
                 sampled_block: Id(0),
+                storage: Id(0),
+                storage_block: Id(0),
             },
             vars: HashMap::new(),
             regs,
@@ -291,10 +305,22 @@ impl<'a> Emitter<'a> {
             shared: None,
             code_table: None,
             float64: false,
+            host_lanes: wave::host_lanes(),
             subgroup_lane: None,
             guards: guard::Guards::new(st),
             ptr_check: None,
+            helpers: memory_guard::HelperFns::default(),
         }
+    }
+
+    /// Whether this program's console wave is wider than one host wave.
+    ///
+    /// True for a wave64 program on a host of 32-lane waves: the console's one
+    /// wave is then two host subgroups, so a cross-lane instruction whose reach
+    /// is the whole console wave has no host form ([`wave`]). A wave32 program
+    /// is never split: one host wave of 32 lanes carries all of it.
+    pub(crate) fn split_wave(&self) -> bool {
+        self.ir.wave64 && self.host_lanes < wave::CONSOLE_WAVE
     }
 
     /// The stage's module model.
@@ -330,9 +356,31 @@ impl<'a> Emitter<'a> {
         // because an unused binding is legal and a module that samples needs
         // it declared before the function is written.
         let sampled_var = module.sampled_images(SAMPLED_COUNT).id;
+        // Storage images in the vertex/fragment interface require ShaderLayer
+        // on this validator and are not part of the established sampled path.
+        // Keep the new set-2 binding limited to compute until those stages'
+        // device capabilities and bindings are implemented together.
+        let (storage_var, storage_image) = if stage == crate::module::Stage::Compute {
+            let var = module.storage_images(SAMPLED_COUNT).id;
+            let image = module.builder().image(victory_spirv::builder::ImageType {
+                sampled: u32_ty,
+                dim: victory_spirv::enums::Dim::TwoD,
+                depth: 0,
+                arrayed: false,
+                multisampled: false,
+                sampled_kind: 2,
+                format: 0,
+            });
+            (var, image)
+        } else {
+            (Id(0), Id(0))
+        };
         // Two statements, not one expression: each `builder()` borrows the
         // module mutably, so nesting them is a double borrow.
         let f32_ = module.f32_ty;
+        if stage == crate::module::Stage::Compute {
+            module.builder().require_version(0x0001_0500);
+        }
         let image = module.builder().image(victory_spirv::builder::ImageType {
             sampled: f32_,
             dim: victory_spirv::enums::Dim::TwoD,
@@ -359,6 +407,8 @@ impl<'a> Emitter<'a> {
             u32_array,
             sampled: sampled_type,
             sampled_block: sampled_var,
+            storage: storage_image,
+            storage_block: storage_var,
         };
         self.interface = Interface::build(module, stage, self.io);
         // One block dword per root parameter: the value *is* the address of
@@ -485,6 +535,7 @@ impl<'a> Emitter<'a> {
         // is unreachable but keeps a module valid when a block's exit was a
         // branch into a label that no block owns.
         b.end_function(function);
+        self.emit_helper_functions(b);
     }
 
     /// Loads every fetched vertex attribute into the register the IR gave it.

@@ -221,6 +221,18 @@ impl Recorder {
         self.slots
     }
 
+    /// Grows the ring and slot-tracking vector so at least `needed` lists can
+    /// be recorded in one submission without dropping frames.
+    fn ensure_slots(&mut self, needed: usize) -> Result<(), String> {
+        if needed <= self.slots {
+            return Ok(());
+        }
+        self.ring.ensure(needed)?;
+        self.slot_values.resize(needed, 0);
+        self.slots = needed;
+        Ok(())
+    }
+
     /// The fence value the GPU has reached: `GetCompletedValue`.
     ///
     /// A lost device has no counter to read -- the query itself answers
@@ -268,13 +280,7 @@ impl Recorder {
             self.next = value;
             return Ok(value);
         }
-        if lists.len() > self.slots {
-            return Err(format!(
-                "{} lists in one submission, but the queue has {} slots",
-                lists.len(),
-                self.slots
-            ));
-        }
+        self.ensure_slots(lists.len())?;
         let value = self.next + 1;
         // Record each list into its own slot first, so a recording error (an
         // extension the device lacks) leaves the fence untouched rather than
@@ -326,13 +332,7 @@ impl Recorder {
             self.next = value;
             return Ok(value);
         }
-        if streams.len() > self.slots {
-            return Err(format!(
-                "{} lists in one submission, but the queue has {} slots",
-                streams.len(),
-                self.slots
-            ));
-        }
+        self.ensure_slots(streams.len())?;
         // `VICTORY_FAULT_TEST=1`: loses the device on the first submission by a
         // store through `0xdead0000`, to see what `VK_EXT_device_fault` reports.
         static FAULT_TEST: std::sync::Once = std::sync::Once::new();
@@ -579,7 +579,7 @@ pub fn shared() -> Option<&'static Shared> {
     static QUEUE: std::sync::OnceLock<Option<Shared>> =
         std::sync::OnceLock::new();
     QUEUE
-        .get_or_init(|| match Recorder::open(c"victory", &[], 16) {
+        .get_or_init(|| match Recorder::open(c"victory", &[], 64) {
             Ok(Some(recorder)) => Some(Shared::new(recorder)),
             Ok(None) => {
                 tracing::warn!(
@@ -709,5 +709,29 @@ mod tests {
         };
         assert_eq!(recorder.slots(), 2);
         assert_eq!(recorder.completed().unwrap(), 0, "a fresh fence is at 0");
+    }
+
+    #[test]
+    fn a_recorder_grows_its_slots_past_its_initial_ring() {
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _serial = LOCK.lock();
+        let mut recorder = match Recorder::open(c"victory grow test", &[], 2) {
+            Ok(Some(recorder)) => recorder,
+            Ok(None) => return, // no loader or no adapter here
+            Err(e) => panic!("a machine that has Vulkan must give a queue: {e}"),
+        };
+        let streams = vec![
+            victory_vulkan::stream::Stream::new(),
+            victory_vulkan::stream::Stream::new(),
+            victory_vulkan::stream::Stream::new(),
+            victory_vulkan::stream::Stream::new(),
+        ];
+        assert_eq!(recorder.execute_streams(&streams).unwrap(), 1);
+        assert_eq!(recorder.slots(), 4);
+        assert_eq!(recorder.slot_values.len(), 4);
+        let mut lists = vec![List::new(), List::new(), List::new(), List::new(), List::new()];
+        assert_eq!(recorder.execute(&mut lists).unwrap(), 2);
+        assert_eq!(recorder.slots(), 5);
+        recorder.finish(2, &mut lists).unwrap();
     }
 }

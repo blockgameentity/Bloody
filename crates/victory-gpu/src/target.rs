@@ -36,6 +36,12 @@ pub(crate) struct Target {
     /// A view of every mip and layer, in the image's own format: what a
     /// rendering pass's attachment names.
     pub(crate) view: ImageView,
+    /// Views that start at a later mip, by that mip: what a streamed
+    /// texture's view names (`placed::sampled_placed_view`).
+    pub(crate) firsts: Vec<(u32, ImageView)>,
+    /// The first level whose content came from memory; the ones before it
+    /// hold nothing (a streamed texture made before they were resident).
+    pub(crate) from: u32,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -62,6 +68,8 @@ mod keep;
 mod level;
 mod made;
 mod placed;
+mod probe;
+pub(crate) use probe::probe_dump;
 mod refused;
 mod shown;
 #[cfg(not(windows))]
@@ -118,8 +126,9 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
                 .lock()
                 .get_or_insert_with(Default::default)
                 .insert(*desc);
-            if COUNTS[1].fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(%why, "a title texture has no Vulkan image");
+            let refused = COUNTS[1].fetch_add(1, Relaxed) + 1;
+            if refused::first_time(&format!("{desc:?}")) {
+                tracing::warn!(%why, shape = ?desc, refused, "a title texture has no Vulkan image");
             }
             return None;
         }
@@ -174,7 +183,7 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     if let Some(target) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
         key,
-        Target { image, view },
+        Target { image, view, firsts: Vec::new(), from: 0 },
     ) {
         drop(target);
     } else {
@@ -539,65 +548,6 @@ pub(crate) unsafe fn refresh(
     let target = targets.as_ref()?.get(&key)?;
     // SAFETY: the caller vouches for `mip0`.
     Some(unsafe { victory_vulkan::upload::refresh_region(device, &target.image, mip0, rect) })
-}
-
-/// `VICTORY_TEXTURE_DUMP=<resource hex>:<dir>`: once that texture is bound,
-/// writes its mip 0 memory to `<dir>/<n>.bin` every 3 s (a probe).
-pub(crate) fn probe_dump(resource: usize) {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    let Ok(spec) = std::env::var("VICTORY_TEXTURE_DUMP") else {
-        return;
-    };
-    let Some((which, dir)) = spec.split_once(':') else {
-        return;
-    };
-    let a8 = crate::resource::texture_memory(resource as This)
-        .and_then(|(_, d)| d.vulkan_image().ok())
-        .is_some_and(|i| format!("{:?}", i.format) == "A8_UNORM");
-    // "ramp": every 256x1 and 2x2 float texture, each in its own file (`<dir>/<resource>-<n>.bin`).
-    let ramp = which == "ramp"
-        && crate::resource::texture_memory(resource as This)
-            .and_then(|(_, d)| d.vulkan_image().ok())
-            .is_some_and(|i| {
-                (i.width == 256 && i.height == 1 || i.width == 2 && i.height == 2)
-                    && format!("{:?}", i.format) == "R32G32B32A32_SFLOAT"
-            });
-    let named = usize::from_str_radix(which.trim_start_matches("0x"), 16).ok() == Some(resource);
-    if !(named || ramp || (which == "a8" && a8)) || (!ramp && STARTED.swap(true, Relaxed)) {
-        return;
-    }
-    let dir = dir.to_owned();
-    std::thread::spawn(move || {
-        for n in 0.. {
-            let Some((ptr, desc)) = crate::resource::texture_memory(resource as This) else {
-                return;
-            };
-            let Ok(image) = desc.vulkan_image() else {
-                return;
-            };
-            let Some(needed) =
-                victory_vulkan::upload::byte_size(image.format, image.width, image.height)
-            else {
-                return;
-            };
-            // SAFETY: a probe on a texture this backend already uploaded whole.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(
-                format!(
-                    "{dir}/{}{n:04}.bin",
-                    if ramp {
-                        format!("{resource:x}-")
-                    } else {
-                        String::new()
-                    }
-                ),
-                bytes,
-            );
-            std::thread::sleep(std::time::Duration::from_secs(3));
-        }
-    });
 }
 
 /// Whether the image kept for `resource` was made from title memory (a

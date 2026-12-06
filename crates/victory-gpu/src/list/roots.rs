@@ -16,6 +16,8 @@
 //! its positions are not fetched -- they come out of the root arguments. An
 //! empty block is a zero clip position, no fragment, and a black frame.
 
+use std::collections::HashMap;
+
 use parking_lot::Mutex;
 
 /// The most root parameters any signature here declares: a console signature
@@ -31,22 +33,48 @@ pub(crate) enum Root {
     Address(u64),
 }
 
-/// The graphics and compute root arguments in force.
-static ROOTS: Mutex<[[Root; SLOTS]; 2]> = Mutex::new([[Root::None; SLOTS]; 2]);
+struct Tables {
+    /// Graphics (`[0]`) and compute (`[1]`) root arguments per command list.
+    lists: HashMap<usize, [[Root; SLOTS]; 2]>,
+    /// Most recent graphics/compute snapshot for [`publish`] (`queue.rs`) and
+    /// [`parameters`] (`frame_dump`).
+    last: [[Root; SLOTS]; 2],
+}
+
+impl Tables {
+    fn new() -> Self {
+        Self {
+            lists: HashMap::new(),
+            last: [[Root::None; SLOTS]; 2],
+        }
+    }
+}
+
+/// The graphics and compute root arguments in force, per command list.
+static ROOTS: Mutex<Option<Tables>> = Mutex::new(None);
+
+fn with_tables<R>(f: impl FnOnce(&mut Tables) -> R) -> R {
+    let mut guard = ROOTS.lock();
+    f(guard.get_or_insert_with(Tables::new))
+}
 
 /// Which array a call names.
 fn which(compute: bool) -> usize {
     usize::from(compute)
 }
 
-/// Records `address` at `slot`, refusing a slot past the block rather than
-/// wrapping into its neighbour.
-pub(crate) fn set(compute: bool, slot: u32, address: u64) {
-    // The title states a CPU address, and it stays one here: `content_of`
-    // resolves a descriptor slot by *reading* it, which needs the pointer. The
-    // conversion to the device address a shader dereferences happens once, in
-    // `publish`.
-    let address = address;
+/// Records `address` at `slot` for `list` (`is_table` only for
+/// `Set*RootDescriptorTable`), refusing a slot past the block.
+pub(crate) fn set_for(
+    list: super::This,
+    compute: bool,
+    slot: u32,
+    address: u64,
+    is_table: bool,
+) {
+    if is_table && address >= 0x10000 {
+        stamp_table_slots(address);
+    }
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SET: AtomicU64 = AtomicU64::new(0);
@@ -64,22 +92,57 @@ pub(crate) fn set(compute: bool, slot: u32, address: u64) {
     if at >= SLOTS {
         return;
     }
-    ROOTS.lock()[which(compute)][at] = if address == 0 {
+    let root = if address == 0 {
         Root::None
     } else {
         Root::Address(address)
     };
+    with_tables(|t| {
+        let entry = t
+            .lists
+            .entry(list as usize)
+            .or_insert([[Root::None; SLOTS]; 2]);
+        entry[which(compute)][at] = root;
+        t.last[which(compute)][at] = root;
+    });
+}
+
+/// Records `address` at `slot` (legacy/test wrapper without a list handle).
+#[allow(dead_code)]
+pub(crate) fn set(compute: bool, slot: u32, address: u64) {
+    set_for(std::ptr::null(), compute, slot, address, false);
+}
+
+/// Clears all root arguments for `list` (called on `Reset`).
+pub(crate) fn clear_list(list: super::This) {
+    with_tables(|t| {
+        t.lists.remove(&(list as usize));
+    });
+}
+
+/// Clears the graphics or compute root arguments for `list` (root-sig change).
+pub(crate) fn clear_kind(list: super::This, compute: bool) {
+    with_tables(|t| {
+        if let Some(entry) = t.lists.get_mut(&(list as usize)) {
+            entry[which(compute)] = [Root::None; SLOTS];
+        }
+    });
+}
+
+/// Drops per-list root state when `list` is released.
+pub(crate) fn drop_list(list: super::This) {
+    clear_list(list);
 }
 
 /// Every set root argument, as `(slot, address)` pairs.
 pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
-    set_roots(compute).to_vec()
+    let roots = with_tables(|t| t.last[which(compute)]);
+    collect_roots(&roots).to_vec()
 }
 
 /// [`parameters`] without a heap allocation: a signature has at most 64
 /// slots and a draw sets a handful.
-fn set_roots(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
-    let roots = ROOTS.lock()[which(compute)];
+fn collect_roots(roots: &[Root; SLOTS]) -> smallvec::SmallVec<[(u32, u64); 16]> {
     roots
         .iter()
         .enumerate()
@@ -115,14 +178,33 @@ fn stamp_table_slots(table_host: u64) {
     if table_host < 0x10000 {
         return;
     }
+    let Some(end) = crate::resource::readable_end(table_host) else {
+        return;
+    };
+    let max_slots = ((end.saturating_sub(table_host)) / 32).min(16);
+    if max_slots == 0 {
+        return;
+    }
     // Check if slot 0..3 looks like a descriptor table before scanning.
-    let is_table = (0..4u64).any(|i| crate::descriptor::view(table_host + i * 32).is_some());
-    dump_table(table_host);
+    let is_table = (0..max_slots.min(4))
+        .any(|i| crate::descriptor::view(table_host + i * 32).is_some());
+    dump_table(table_host, end);
     if !is_table {
         return;
     }
-    for i in 0..16u64 {
-        stamp_slot(table_host + i * 32);
+    for i in 0..max_slots {
+        let slot_addr = table_host + i * 32;
+        // SAFETY: `slot_addr..slot_addr + 32 <= end`, checked above.
+        let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+        if words[0] != 0x4549_5676 {
+            if words == [0; 3] {
+                continue;
+            }
+            // Stop at the first non-zero non-descriptor slot so a small table
+            // never walks into adjacent floats or guest objects.
+            break;
+        }
+        super::stamp::stamp_slot_with(slot_addr, Some(words));
     }
 }
 
@@ -132,7 +214,10 @@ pub(crate) use super::stamp::stamp_slot;
 /// One line per distinct table (the first 24): its first four slots, which
 /// are view records, and what each constant-buffer view holds -- the values
 /// a blit pass multiplies by, read when the root argument is set.
-fn dump_table(table_host: u64) {
+fn dump_table(table_host: u64, readable_end: u64) {
+    if table_host.saturating_add(128) > readable_end {
+        return;
+    }
     // How often each table has been published, not just whether it has: a CBV
     // that reads as zeros the first frame may be filled on the next, and one
     // dump per address cannot tell a buffer that is late from one that is
@@ -159,8 +244,7 @@ fn dump_table(table_host: u64) {
         return;
     }
     let mut bytes = [0u8; 128];
-    // SAFETY: the table is title memory `stamp_table_slots` reads and writes
-    // in place; on this target `host::read_into` is a stub that reads nothing.
+    // SAFETY: `table_host + 128 <= readable_end` was checked above.
     unsafe { std::ptr::copy_nonoverlapping(table_host as *const u8, bytes.as_mut_ptr(), 128) };
     let words: Vec<String> = bytes
         .chunks_exact(4)
@@ -173,9 +257,13 @@ fn dump_table(table_host: u64) {
     // `s_buffer_load` reads, which is the colour a blit pass writes.
     let constants: Vec<(u64, u64, u64, Vec<String>)> = (0..4u64)
         .filter_map(|i| match crate::descriptor::view(table_host + i * 32) {
-            Some(crate::descriptor::View::Constant(buf, size)) if buf >= 0x10000 => {
+            Some(crate::descriptor::View::Constant(buf, size))
+                if buf >= 0x10000
+                    && crate::resource::readable_end(buf)
+                        .is_some_and(|end| buf.saturating_add(64) <= end) =>
+            {
                 let mut cb = [0u8; 64];
-                // SAFETY: a buffer a title CBV names, in title memory.
+                // SAFETY: `buf + 64 <= readable_end` was checked above.
                 unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, cb.as_mut_ptr(), 64) };
                 let floats = cb
                     .chunks_exact(4)
@@ -228,12 +316,37 @@ fn content_of(address: u64) -> u64 {
 }
 
 pub(crate) fn publish() -> u32 {
+    let roots = with_tables(|t| t.last[0]);
+    publish_graphics(&roots)
+}
+
+/// [`publish`] for `list` and `compute` root arguments.
+pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
+    let roots = with_tables(|t| {
+        let roots = t
+            .lists
+            .get(&(list as usize))
+            .map(|l| l[which(compute)])
+            .unwrap_or([Root::None; SLOTS]);
+        t.last[which(compute)] = roots;
+        roots
+    });
+    if compute {
+        let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots));
+        COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
+        at
+    } else {
+        publish_graphics(&roots)
+    }
+}
+
+fn publish_graphics(roots: &[Root; SLOTS]) -> u32 {
     {
         use std::sync::atomic::{AtomicU64, Ordering as O};
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, O::Relaxed) + 1;
         if n <= 3 || n == 8 || n == 32 {
-            let all = parameters(false);
+            let all = collect_roots(roots);
             let resolved: Vec<(u32, String)> = all
                 .iter()
                 .map(|(slot, at)| (*slot, format!("{:#x} -> {:#x}", at, content_of(*at))))
@@ -246,11 +359,11 @@ pub(crate) fn publish() -> u32 {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
-            let all = parameters(false);
+            let all = collect_roots(roots);
             tracing::info!(publishes = n, words = ?all, "the block a frame reads");
         }
     }
-    victory_vulkan::pipeline::write_parameters(&device_words(false))
+    victory_vulkan::pipeline::write_parameters(&device_words(roots))
 }
 
 /// The compute root arguments' slice, written by [`publish_compute`]: what a
@@ -259,8 +372,10 @@ static COMPUTE_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 
 /// [`publish`] for the compute root arguments: a slice of its own, so a
 /// dispatch reads what `SetComputeRoot*` stated and a draw does not.
+#[allow(dead_code)]
 pub(crate) fn publish_compute() -> u32 {
-    let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(true));
+    let roots = with_tables(|t| t.last[1]);
+    let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots));
     COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
     at
 }
@@ -271,17 +386,69 @@ pub(crate) fn compute_offset() -> u32 {
 }
 
 /// The root arguments in force as the device addresses a shader reads.
-fn device_words(compute: bool) -> smallvec::SmallVec<[(u32, u64); 16]> {
-    let mut words: smallvec::SmallVec<[(u32, u64); 16]> = set_roots(compute)
+fn device_words(roots: &[Root; SLOTS]) -> smallvec::SmallVec<[(u32, u64); 16]> {
+    let mut words: smallvec::SmallVec<[(u32, u64); 16]> = collect_roots(roots)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
         .map(|(slot, at)| {
             let imported = crate::resource::import_at(at);
-            stamp_table_slots(at);
             crate::resource::note_published(slot, at, imported);
             (slot, crate::resource::device_address_of(at))
         })
         .collect();
     words.extend(super::heap_roots::word());
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_list_roots_are_isolated_and_cleared_on_reset_or_sig_change() {
+        let a = 0x1001 as super::super::This;
+        let b = 0x1002 as super::super::This;
+        set_for(a, false, 0, 0xAAAA_0000, false);
+        set_for(b, false, 1, 0xBBBB_0000, false);
+        set_for(a, true, 2, 0xCCCC_0000, false);
+
+        with_tables(|t| {
+            assert_eq!(t.lists[&(a as usize)][0][0], Root::Address(0xAAAA_0000));
+            assert_eq!(t.lists[&(a as usize)][0][1], Root::None);
+            assert_eq!(t.lists[&(b as usize)][0][0], Root::None);
+            assert_eq!(t.lists[&(b as usize)][0][1], Root::Address(0xBBBB_0000));
+        });
+
+        clear_kind(a, false);
+        with_tables(|t| {
+            assert_eq!(t.lists[&(a as usize)][0][0], Root::None);
+            assert_eq!(t.lists[&(a as usize)][1][2], Root::Address(0xCCCC_0000));
+            assert_eq!(t.lists[&(b as usize)][0][1], Root::Address(0xBBBB_0000));
+        });
+
+        clear_list(a);
+        drop_list(b);
+        with_tables(|t| {
+            assert!(!t.lists.contains_key(&(a as usize)));
+            assert!(!t.lists.contains_key(&(b as usize)));
+        });
+    }
+
+    #[test]
+    fn stamp_table_slots_stops_at_non_descriptor_data() {
+        // Slot 0: inline constant view; Slot 1: non-descriptor float data;
+        // Slot 2: stale VIEW_TAG bytes behind the float data (must not be stamped).
+        let mut buf = [[0x55u32; 8]; 4];
+        buf[0][0] = 0x4549_5676;
+        buf[0][1] = 0x0010_0000;
+        buf[0][2] = 0x4001_0000;
+        buf[1][0] = 0xbf80_0000; // -1.0f
+        buf[2][0] = 0x4549_5676;
+        buf[2][1] = 0x0020_0000;
+        buf[2][2] = 0x4001_0000;
+        let sentinel = buf[2][4];
+        stamp_table_slots(buf.as_ptr() as u64);
+        assert_eq!(buf[0][4], 0x0010_0000, "slot 0 stamped");
+        assert_eq!(buf[2][4], sentinel, "slot 2 past float data untouched");
+    }
 }

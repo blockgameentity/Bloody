@@ -12,7 +12,17 @@ use victory_spirv::parse::parse;
 /// tests that call it skip silently otherwise, so the suite runs on a
 /// machine without the SPIR-V tools.
 pub(super) fn validate(module: &[u8]) -> Option<String> {
+    let version = module
+        .get(4..8)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("four version bytes")))
+        .unwrap_or(victory_spirv::VERSION);
+    let target = match version {
+        0x0001_0400..=0x0001_0500 => "vulkan1.2",
+        0x0001_0600 => "vulkan1.3",
+        _ => "vulkan1.1",
+    };
     let mut child = Command::new("spirv-val")
+        .args(["--target-env", target])
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

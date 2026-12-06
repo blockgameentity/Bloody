@@ -171,6 +171,17 @@ pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
     super::heap_roots::set(unsafe { std::slice::from_raw_parts(heaps, count as usize) });
 }
 
+/// `SetComputeRootSignature` / `SetGraphicsRootSignature`: clear that point's
+/// root arguments for `this` list so stale slots from an earlier signature do
+/// not outlive it.
+pub(super) extern "win64" fn compute_root_signature(this: This, _: This) {
+    super::roots::clear_kind(this, true);
+}
+
+pub(super) extern "win64" fn graphics_root_signature(this: This, _: This) {
+    super::roots::clear_kind(this, false);
+}
+
 /// One root argument, recorded and published: `(slot, address)` becomes part
 /// of the block a translated shader reads its addresses from.
 ///
@@ -179,13 +190,14 @@ pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
 /// block is code's to write, and this title needs it written: its vertex
 /// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
 /// so its positions come out of the root arguments rather than a vertex buffer.
-fn root(this: This, compute: bool, slot: u32, address: u64) {
+fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool) {
     crate::probe!("root");
-    super::roots::set(compute, slot, address);
+    super::roots::set_for(this, compute, slot, address, is_table);
+    let offset = super::roots::publish_for(this, compute);
     let bind = if compute {
-        crate::pipeline::compute::sets_command(super::roots::publish_compute())
+        crate::pipeline::compute::sets_command(offset)
     } else {
-        crate::pipeline::vulkan::sets_command_at(super::roots::publish())
+        crate::pipeline::vulkan::sets_command_at(offset)
     };
     if let Some(bind) = bind {
         super::record(this, bind);
@@ -194,40 +206,40 @@ fn root(this: This, compute: bool, slot: u32, address: u64) {
 
 /// `SetGraphicsRootDescriptorTable`.
 pub(super) extern "win64" fn root_table(this: This, slot: u32, handle: u64) {
-    root(this, false, slot, handle);
+    root(this, false, slot, handle, true);
 }
 
 /// `SetGraphicsRootShaderResourceView`.
 pub(super) extern "win64" fn root_srv(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address);
+    root(this, false, slot, address, false);
 }
 
 /// `SetGraphicsRootConstantBufferView`.
 pub(super) extern "win64" fn root_cbv(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address);
+    root(this, false, slot, address, false);
 }
 
 /// `SetGraphicsRootUnorderedAccessView`.
 pub(super) extern "win64" fn root_uav(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address);
+    root(this, false, slot, address, false);
 }
 
 /// The same four for a compute list: one block, and a dispatch reads the same
 /// slots.
 pub(super) extern "win64" fn root_table_c(this: This, slot: u32, handle: u64) {
-    root(this, true, slot, handle);
+    root(this, true, slot, handle, true);
 }
 
 pub(super) extern "win64" fn root_srv_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address);
+    root(this, true, slot, address, false);
 }
 
 pub(super) extern "win64" fn root_cbv_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address);
+    root(this, true, slot, address, false);
 }
 
 pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address);
+    root(this, true, slot, address, false);
 }
 
 pub(super) use super::ignored_state as scissors;

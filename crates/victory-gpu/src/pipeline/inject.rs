@@ -20,13 +20,13 @@ fn opens_pass(command: &Command) -> bool {
 ///
 /// The commands are moved into the result, not cloned: the stream is the
 /// list's own recording, handed over for submission.
-pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
+pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>]) -> Stream {
     crate::probe!("inject_passes");
     if draw.bind.is_none() {
         return stream;
     }
     let openings = stream.commands().iter().filter(|c| opens_pass(c)).count();
-    if openings == 0 {
+    if openings == 0 && nulls.is_empty() {
         return stream;
     }
     // The state at each opening, when this list recorded one per opening: a
@@ -44,6 +44,10 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
         edges::unmatched();
     }
     let mut opened = 0usize;
+    let mut null = 0usize;
+    // The formats of the pass a recorded null bind belongs to. A title often
+    // binds after `BeginTarget`, so the following command is not the opening.
+    let mut current_opening: Option<Command> = None;
     let commands = stream.into_commands();
     // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * 16);
@@ -55,20 +59,45 @@ pub(crate) fn passes(stream: Stream, draw: &Draw) -> Stream {
                 edges::opening_without_pipeline();
                 SmallVec::new()
             } else {
-                at_opening(at, &command)
+                at_opening(at, &command, true)
             }
         } else {
             SmallVec::new()
         };
-        with.push(command);
+        let replace = if null_bind(&command) {
+            let original = nulls.get(null).and_then(|state| {
+                let (_, shaders) = state.bind.as_ref()?;
+                let opening = current_opening.as_ref()?;
+                super::vulkan::bind_in_at_submission(state, shaders, opening)
+            });
+            null += 1;
+            original
+        } else {
+            None
+        };
+        if opens_pass(&command) {
+            current_opening = Some(command.clone());
+        } else if matches!(command, Command::EndRendering) {
+            current_opening = None;
+        }
+        with.push(replace.unwrap_or(command));
         with.extend(put);
     }
     Stream::from_commands(with)
 }
 
+fn null_bind(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::BindPipeline { point, pipeline, .. }
+            if *point == victory_vulkan::stream::handles::graphics()
+                && victory_vulkan::stream::handles::pipeline_raw(*pipeline) == 0
+    )
+}
+
 /// What goes in after the command `opening`, which opens a pass, for the list
 /// state `draw` held there.
-fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 16]> {
+fn at_opening(draw: &State, opening: &Command, submission: bool) -> SmallVec<[Command; 16]> {
     let mut put = SmallVec::new();
     let Some((bind, shaders)) = &draw.bind else {
         return put;
@@ -77,7 +106,11 @@ fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 16]> {
     // was made for, so the bind this list needs is the one for *this*
     // pass -- the remembered command is right only when the formats
     // agree (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`).
-    let made = super::vulkan::bind_in(draw, shaders, opening);
+    let made = if submission {
+        super::vulkan::bind_in_at_submission(draw, shaders, opening)
+    } else {
+        super::vulkan::bind_in(draw, shaders, opening)
+    };
     if made.is_none()
         && let Command::BindPipeline { pipeline, .. } = bind
         && victory_vulkan::stream::handles::pipeline_raw(*pipeline) == 0
@@ -92,7 +125,19 @@ fn at_opening(draw: &State, opening: &Command) -> SmallVec<[Command; 16]> {
     if let Some(heaps) = victory_vulkan::desc_heap::bind_command() {
         put.push(heaps);
     }
-    put.push(made.unwrap_or_else(|| bind.clone()));
+    // With async compilation, `made` is also `None` while this pass's
+    // pipeline is still being made. The remembered bind may have been made
+    // for another pass's attachment formats, and submitting it here would
+    // draw through that incompatible pipeline. As with a pending bind, use
+    // no pipeline and let the next submission retry the pass-correct one.
+    let waiting = matches!(opening, Command::BeginTarget { .. });
+    put.push(made.unwrap_or_else(|| {
+        if waiting {
+            Command::unbind(victory_vulkan::stream::handles::graphics())
+        } else {
+            bind.clone()
+        }
+    }));
     // And the descriptor sets that bind belongs with: a pipeline
     // without them is `-08600`.
     if let Some(sets) = super::vulkan::sets_command() {
@@ -191,6 +236,39 @@ mod tests {
         Command::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }
     }
 
+    fn target() -> Command {
+        Command::BeginTarget {
+            color: vec![(Default::default(), Default::default(), Default::default())],
+            depth: None,
+            extent: Default::default(),
+            clear: [0.0; 4],
+        }
+    }
+
+    #[test]
+    fn an_unmade_pass_bind_does_not_reuse_another_pass_pipeline() {
+        use std::sync::Arc;
+        use ash::vk::Handle as _;
+        use victory_vulkan::stream::handles::{graphics, pipeline_raw};
+
+        let stale = Command::BindPipeline {
+            point: graphics(),
+            pipeline: ash::vk::Pipeline::from_raw(1),
+            layout: Default::default(),
+        };
+        let draw = State {
+            bind: Some((stale, Arc::default())),
+            ..State::default()
+        };
+        let put = at_opening(&draw, &target(), false);
+        let Command::BindPipeline { pipeline, .. } = put[0] else {
+            panic!("a pass starts with its pipeline bind");
+        };
+        // Async compilation answers None for empty shaders before it can
+        // touch a device. The old fallback sent the non-null stale pipeline.
+        assert_eq!(pipeline_raw(pipeline), 0);
+    }
+
     #[test]
     fn a_list_without_a_pipeline_counts_its_draws_and_an_empty_one_nothing() {
         let before = edges::totals();
@@ -205,6 +283,6 @@ mod tests {
     #[test]
     fn a_stream_without_state_is_left_as_it_is() {
         let stream = Stream::from_commands(vec![draw()]);
-        assert_eq!(passes(stream, &Draw::default()).len(), 1);
+        assert_eq!(passes(stream, &Draw::default(), &[]).len(), 1);
     }
 }

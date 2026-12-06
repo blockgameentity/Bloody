@@ -112,6 +112,19 @@ impl Content {
 
     /// The texture this describes, or why Vulkan cannot have it.
     pub fn image(&self) -> Result<Description, String> {
+        self.image_with(format::from_console)
+    }
+
+    /// [`image`](Self::image), resolving typeless formats (`R32_TYPELESS`)
+    /// using the console resource `flags` (`ALLOW_DEPTH_STENCIL = 0x2`).
+    pub fn image_with_flags(&self, flags: u32) -> Result<Description, String> {
+        self.image_with(|f| format::from_console_for_flags(f, flags))
+    }
+
+    fn image_with(
+        &self,
+        format_of: impl FnOnce(u32) -> Option<vk::Format>,
+    ) -> Result<Description, String> {
         if self.is_buffer() {
             return Err(format!("a buffer of {} bytes is not an image", self.width));
         }
@@ -132,7 +145,7 @@ impl Content {
                 self.samples
             ));
         }
-        let Some(format) = format::from_console(self.format) else {
+        let Some(format) = format_of(self.format) else {
             return Err(format!(
                 "console format {} has no Vulkan format (see `format::from_console` for the \
                  set this backend knows)",
@@ -501,6 +514,16 @@ mod tests {
         let mut three = Content::texture(28, 64, 64);
         three.dimension = 4;
         assert!(three.image().is_err(), "a 3D texture is not a 2D one");
+
+        let r32_color = Content::texture(39, 2560, 1440)
+            .image_with_flags(0)
+            .expect("R32_TYPELESS without depth flag");
+        assert_eq!(r32_color.format, vk::Format::R32_SFLOAT);
+
+        let r32_depth = Content::texture(39, 2560, 1440)
+            .image_with_flags(0x8030_0002)
+            .expect("R32_TYPELESS with depth flag");
+        assert_eq!(r32_depth.format, vk::Format::D32_SFLOAT);
 
         let empty = Content::texture(28, 0, 64).image().expect_err("no texels");
         assert!(empty.contains('0'), "{empty}");

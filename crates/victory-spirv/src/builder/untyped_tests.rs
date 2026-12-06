@@ -7,8 +7,77 @@
 //! pipeline creation, with no useful message.
 
 use super::*;
-use crate::enums::StorageClass;
-use crate::module::Module;
+fn validate(module: &[u8]) {
+    let file = std::env::temp_dir().join(format!("victory-spirv-heap-{}.spv", std::process::id()));
+    std::fs::write(&file, module).unwrap();
+    let result = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.4"])
+        .arg(&file)
+        .output();
+    let _ = std::fs::remove_file(&file);
+    if let Ok(result) = result {
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+}
+
+#[test]
+fn a_builder_heap_module_has_the_spec_section_order() {
+    let mut b = Builder::default();
+    b.capability(Capability::Shader);
+    b.capability(Capability::UntypedPointersKHR);
+    b.capability(Capability::DescriptorHeapEXT);
+    b.extension("SPV_KHR_untyped_pointers");
+    b.extension("SPV_EXT_descriptor_heap");
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let void = b.void();
+    let function = b.function("main", void, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, function.id, "main", &[]);
+    b.execution_mode(function.id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    b.return_void();
+    b.end_function(function);
+    validate(&b.module.finish());
+}
+
+#[test]
+fn a_heap_image_load_validates() {
+    let mut b = Builder::default();
+    b.capability(Capability::Shader);
+    b.capability(Capability::UntypedPointersKHR);
+    b.capability(Capability::DescriptorHeapEXT);
+    b.extension("SPV_KHR_untyped_pointers");
+    b.extension("SPV_EXT_descriptor_heap");
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+
+    let u32_ty = b.int(32, false);
+    let image_ty = b.image(ImageType {
+        sampled: u32_ty,
+        dim: Dim::TwoD,
+        depth: 0,
+        arrayed: false,
+        multisampled: false,
+        sampled_kind: 1,
+        format: 0,
+    });
+    let stride = b.constant_u32(32);
+    let array = b.heap_array(image_ty, stride);
+    let heap = b.untyped_variable(StorageClass::UniformConstant, None);
+    b.decorate_builtin(heap, BuiltIn::ResourceHeapEXT);
+
+    let void = b.void();
+    let function = b.function("main", void, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, function.id, "main", &[heap]);
+    b.execution_mode(function.id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let ptr = b.untyped_pointer(StorageClass::UniformConstant);
+    let index = b.constant_u32(2);
+    let access = b.untyped_access_chain(ptr, array, heap, &[index]);
+    let loaded = b.load(image_ty, access);
+    let _ = loaded;
+    b.return_void();
+    b.end_function(function);
+    validate(&b.module.finish());
+}
+
+use crate::enums::{BuiltIn, Dim, StorageClass};
 use crate::ops::{AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel};
 
 /// The names round-trip through the assembler to the numbers `ops.rs` uses.

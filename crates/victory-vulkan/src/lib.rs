@@ -43,6 +43,7 @@ pub mod instance;
 pub mod loader;
 pub mod mirror;
 pub mod pipeline;
+pub mod pipeline_binary;
 pub mod pipeline_library;
 pub mod png;
 pub mod present;

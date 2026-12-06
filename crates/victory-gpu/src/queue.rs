@@ -875,16 +875,23 @@ fn submit_to_vulkan(lists: &[This]) {
     // between its `Reset` and now. A list that set none has none (D3D12: a
     // fresh list has no pipeline): its draws are refused at recording and
     // counted (`inject::edges`), never run under another list's pipeline.
+    let nulls: Vec<Vec<std::sync::Arc<crate::pipeline::draw_state::State>>> = lists
+        .iter()
+        .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
+        .collect();
     let streams: Vec<victory_vulkan::stream::Stream> = streams
         .into_iter()
         .zip(lists.iter().copied())
-        .map(|(stream, list)| {
+        .zip(nulls)
+        .map(|((stream, list), nulls)| {
             let own = crate::pipeline::draw_state::snapshot(list);
             if own.bind.is_none() {
                 crate::pipeline::inject::edges::list_without_pipeline(&stream);
-                return stream;
+                if nulls.is_empty() {
+                    return stream;
+                }
             }
-            crate::pipeline::inject::passes(stream, &own)
+            crate::pipeline::inject::passes(stream, &own, &nulls)
         })
         .collect();
     let Some(queue) = crate::record::shared() else {
@@ -906,6 +913,7 @@ fn submit_to_vulkan(lists: &[This]) {
         tracing::warn!(%e, "a slot wait outside the queue lock failed; the submission waits under it");
     }
     let mut queue = queue.lock();
+    victory_vulkan::sanitize::flush_if_dirty();
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;

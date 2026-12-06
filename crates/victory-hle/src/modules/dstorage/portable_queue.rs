@@ -100,19 +100,19 @@ pub fn file_vtable() -> &'static [usize] {
     VT.get_or_init(|| {
         Box::leak(
             vec![
-                query_instance::<QueueState> as usize,
-                add_ref_instance::<QueueState> as usize,
-                release_instance::<QueueState> as usize,
-                enqueue_request as usize, // 0x18
-                enqueue_status as usize,  // 0x20
-                enqueue_signal as usize,  // 0x28
-                submit as usize,          // 0x30
-                file_stub as usize,       // 0x38 cancel
-                queue_close as usize,     // 0x40
-                error_event as usize,     // 0x48
-                error_record as usize,    // 0x50
-                query_queue as usize,     // 0x58
-                file_stub as usize,       // 0x60
+                query_instance::<DStorageFile> as usize,   // 0x00 QueryInterface
+                add_ref_instance::<DStorageFile> as usize, // 0x08 AddRef
+                release_instance::<DStorageFile> as usize, // 0x10 Release
+                file_close as usize,                       // 0x18 Close
+                file_stub as usize,                        // 0x20 GetFileInformation
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
+                file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,
                 file_stub as usize,
@@ -321,9 +321,9 @@ extern "win64" fn submit(this: QueueRef) {
             }
             Command::Signal { fence, value } => {
                 batch_err = run_reads(q, &mut reads, batch_err);
-                // ID3D12Fence::Signal is at vtable offset 0x48 (slot 9).
+                // ID3D12Fence::Signal is at vtable offset 0x50 (slot 10).
                 let _ = unsafe {
-                    com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x48)(fence, value)
+                    com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value)
                 };
                 let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
             }
@@ -495,5 +495,33 @@ mod tests {
         assert!(!plausible_object(std::ptr::null()));
         assert!(!plausible_object(1 as *const c_void), "odd address");
         assert!(plausible_object(0x1000 as *const c_void));
+    }
+
+    /// `file_vtable` binds `DStorageFile`'s own COM methods (`Release` drops
+    /// `DStorageFile`, not `QueueState`, and `Close` is `file_close`).
+    #[test]
+    fn file_vtable_drops_dstorage_file_cleanly() {
+        let slots = file_vtable();
+        assert_eq!(slots[0], query_instance::<DStorageFile> as usize, "0x00");
+        assert_eq!(slots[1], add_ref_instance::<DStorageFile> as usize, "0x08");
+        assert_eq!(slots[2], release_instance::<DStorageFile> as usize, "0x10");
+        assert_eq!(slots[3], file_close as usize, "0x18 Close");
+        assert_eq!(slots[4], file_stub as usize, "0x20");
+
+        let file = std::fs::File::open("/dev/null").expect("/dev/null");
+        let obj = Instance::create(
+            slots,
+            DStorageFile {
+                file,
+                path: "test-file-path-longer-than-sso".to_owned(),
+            },
+        );
+        let obj_addr = obj as usize;
+        unsafe {
+            com::<extern "win64" fn(usize)>(obj_addr, 0x18)(obj_addr);
+            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x08)(obj_addr), 2);
+            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x10)(obj_addr), 1);
+            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x10)(obj_addr), 0);
+        }
     }
 }

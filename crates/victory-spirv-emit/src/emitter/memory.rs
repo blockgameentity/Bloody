@@ -58,6 +58,7 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => {
                 self.image_bvh(b, inst)
             }
+            Fields::Image { .. } if inst.name() == "image_store" => self.image_store(b, inst),
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
@@ -406,20 +407,36 @@ impl<'a> Emitter<'a> {
         self.types.u32_array
     }
 
-    /// The pointer to dword `k` of the buffer `base` at `offset`.
-    pub(crate) fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
+    /// The dword index for byte `offset`: `offset >> 2`.
+    pub(crate) fn dword_index(&self, b: &mut Builder, offset: Id) -> Id {
+        let two = b.constant_u32(2);
+        b.shift_right_logical(self.types.u32_, offset, two)
+    }
+
+    /// The pointer to dword `k` from a precomputed dword `base_index`.
+    pub(crate) fn dword_pointer_at(&self, b: &mut Builder, base: Id, base_index: Id, k: u8) -> Id {
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
+        let index = if k == 0 {
+            base_index
+        } else {
+            let step = b.constant_u32(u32::from(k));
+            b.iadd(self.types.u32_, base_index, step)
+        };
+        b.access_chain(ptr_ty, base, &[index])
+    }
+
+    /// The pointer to dword `k` of the buffer `base` at byte `offset`.
+    pub(crate) fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
         let at = if k == 0 {
             offset
         } else {
             let step = b.constant_u32(u32::from(k) * DWORD);
             b.iadd(self.types.u32_, offset, step)
         };
-        // The console's address is a byte address, so the byte offset is the
-        // index into a byte array; a `u32` element is what is read or
-        // written, so the index is the byte offset over four.
-        let four = b.constant_u32(DWORD);
-        let index = b.udiv(self.types.u32_, at, four);
+        // The console's address is a byte address, so the dword index is
+        // `at >> 2`, avoiding an integer division per dword.
+        let index = self.dword_index(b, at);
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
         b.access_chain(ptr_ty, base, &[index])
     }
 

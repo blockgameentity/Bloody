@@ -29,6 +29,10 @@ impl Builder {
         };
         self.module
             .op(Op::Variable, Some(ptr), Some(id), &operands[..len]);
+        self.interface.push(id);
+        if matches!(space, StorageClass::Input | StorageClass::Output) {
+            self.io_interface.push(id);
+        }
         id
     }
 

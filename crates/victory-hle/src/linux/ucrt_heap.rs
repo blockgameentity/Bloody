@@ -60,17 +60,24 @@ pub extern "win64" fn malloc(n: usize) -> *mut u8 {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // A host with no C library here still needs an answer: a leaked
-        // allocation is better than a crash, and this branch is compiled only
-        // where the Linux layer is not.
-        let layout = std::alloc::Layout::from_size_align(n.max(1), 16);
-        match layout {
-            Ok(layout) => {
-                // SAFETY: the layout is non-zero (`max(1)`) and 16-aligned.
-                unsafe { std::alloc::alloc(layout) }
-            }
-            Err(_) => std::ptr::null_mut(),
+        // A host with no C library here still needs an answer: track the
+        // allocated size in `SIZES` so `realloc` and `free` match the layout.
+        let actual = n.max(1);
+        let Ok(layout) = std::alloc::Layout::from_size_align(actual, 16) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the layout is non-zero (`max(1)`) and 16-aligned.
+        let p = unsafe { std::alloc::alloc(layout) };
+        if p.is_null() {
+            super::ucrt_runtime::errno_set(ENOMEM);
+        } else {
+            remember(p);
+            SIZES
+                .lock()
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(p as usize, actual);
         }
+        p
     }
 }
 
@@ -87,6 +94,10 @@ pub extern "win64" fn malloc(n: usize) -> *mut u8 {
 /// recorded one. A pointer that is not ours is *ignored*, which is what a
 /// title's own static storage deserves: it is not ours to release.
 static GRANTED: parking_lot::Mutex<Option<std::collections::HashSet<usize>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(not(target_os = "linux"))]
+static SIZES: parking_lot::Mutex<Option<std::collections::HashMap<usize, usize>>> =
     parking_lot::Mutex::new(None);
 
 /// Records a block as ours.
@@ -130,9 +141,12 @@ pub unsafe extern "win64" fn free(p: *mut u8) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // Nothing to give back: the layout is not known here, and a wrong one
-        // would be a corrupt heap rather than a leak.
-        let _ = p;
+        if let Some(size) = SIZES.lock().as_mut().and_then(|m| m.remove(&(p as usize)))
+            && let Ok(layout) = std::alloc::Layout::from_size_align(size, 16)
+        {
+            // SAFETY: `p` was allocated by `malloc` with `layout`.
+            unsafe { std::alloc::dealloc(p, layout) };
+        }
     }
 }
 
@@ -162,6 +176,11 @@ pub extern "win64" fn calloc(n: usize, size: usize) -> *mut u8 {
 
 /// `realloc(p, n)`: the same block moved, or null with the old one intact.
 pub unsafe extern "win64" fn realloc(p: *mut u8, n: usize) -> *mut u8 {
+    if n > MOST {
+        // Keep the old allocation intact, exactly as a host failure would.
+        super::ucrt_runtime::errno_set(ENOMEM);
+        return std::ptr::null_mut();
+    }
     // A pointer this layer never gave out is not one the host may reallocate:
     // the block behind it is the title's own storage.
     if !p.is_null() && !forget(p) {
@@ -177,28 +196,57 @@ pub unsafe extern "win64" fn realloc(p: *mut u8, n: usize) -> *mut u8 {
         // requires; `realloc` leaves the old block alone on failure.
         let q = unsafe { libc::realloc(p.cast(), n.max(1)) }.cast::<u8>();
         if q.is_null() {
+            // `realloc` leaves the old allocation alive on failure, so keep
+            // it in the book as well: its later free is still ours.
+            if !p.is_null() {
+                remember(p);
+            }
             super::ucrt_runtime::errno_set(ENOMEM);
+        } else {
+            // The pointer may have moved. Without this, the next realloc or
+            // free rejected a valid block and the title kept a -1 sentinel
+            // that later became an invalid container/object pointer.
+            remember(q);
         }
         q
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // A copy is the only safe answer without the layout: allocate, copy
-        // what the caller asked for, and leak the old block.
         let q = malloc(n);
         if q.is_null() {
+            if !p.is_null() {
+                remember(p);
+            }
             return q;
         }
-        if !p.is_null() {
-            // SAFETY: the caller promises `p` holds `n` readable bytes, and
-            // `q` is a fresh `n`-byte allocation.
-            unsafe { std::ptr::copy_nonoverlapping(p, q, n) };
+        if !p.is_null()
+            && let Some(old) = SIZES.lock().as_mut().and_then(|m| m.remove(&(p as usize)))
+        {
+            // SAFETY: `old` is `p`'s tracked allocation size and `q` holds `n.max(1)`.
+            unsafe { std::ptr::copy_nonoverlapping(p, q, old.min(n)) };
+            if let Ok(layout) = std::alloc::Layout::from_size_align(old, 16) {
+                // SAFETY: `p` was allocated by `malloc` with `layout`.
+                unsafe { std::alloc::dealloc(p, layout) };
+            }
         }
         q
     }
 }
 
+/// A grown allocation stays in the book at its new address, and a failed
+/// growth leaves the old address freeable, as `realloc` requires.
+#[test]
+fn realloc_tracks_the_new_block_and_preserves_it_on_failure() {
+    let p = malloc(8);
+    assert!(!p.is_null());
+    let q = unsafe { realloc(p, 32) };
+    assert!(!q.is_null());
+    assert!(unsafe { realloc(q, MOST + 1) }.is_null());
+    unsafe { free(q) };
+}
+
 /// `_set_new_mode`: whether `malloc`'s failure runs the C++ new handler.
+
 ///
 /// `1` is the default on Windows, and it is the answer a program that replaces
 /// `operator new` expects, so it is remembered and reported.

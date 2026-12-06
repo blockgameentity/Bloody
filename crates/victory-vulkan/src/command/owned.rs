@@ -87,6 +87,27 @@ impl Ring {
         self.buffers.is_empty()
     }
 
+    /// Grows the ring to hold at least `needed` command buffers, allocating
+    /// extra primary buffers from the existing pool when a submission has more
+    /// lists than the initial count.
+    pub fn ensure(&mut self, needed: usize) -> Result<(), String> {
+        if needed <= self.buffers.len() {
+            return Ok(());
+        }
+        let extra = u32::try_from(needed - self.buffers.len())
+            .map_err(|_| format!("too many command buffers requested: {needed}"))?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(extra);
+        // SAFETY: `self.pool` belongs exclusively to this `Ring` and outlives
+        // all allocated command buffers (freed together in `Drop`).
+        let more = unsafe { self.device.device().allocate_command_buffers(&allocate) }
+            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
+        self.buffers.extend(more);
+        Ok(())
+    }
+
     /// Resets `slot`, records into it with `record`, and ends it, so the
     /// buffer is submittable when this returns.
     ///
@@ -172,5 +193,25 @@ impl Drop for Ring {
         unsafe {
             self.device.device().destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_ring_grows_for_larger_submissions() {
+        let Ok(Some(device)) = crate::device::create(c"victory ring test", &[]) else {
+            return;
+        };
+        let mut ring = Ring::new(device, 2).expect("2-slot ring");
+        assert_eq!(ring.len(), 2);
+        ring.ensure(2).expect("already big enough");
+        assert_eq!(ring.len(), 2);
+        ring.ensure(5).expect("grows to 5");
+        assert_eq!(ring.len(), 5);
+        ring.ensure(3).expect("does not shrink");
+        assert_eq!(ring.len(), 5);
     }
 }

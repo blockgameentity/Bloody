@@ -129,7 +129,7 @@ pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
     // fails the same way whether it is short, misaligned or foreign.
     let magic = read_word(module, 0);
     let version = read_word(module, 4);
-    if magic != MAGIC || version != VERSION {
+    if magic != MAGIC || !matches!(version, 0x0001_0000..=0x0001_0600) {
         return None;
     }
     Some(out)

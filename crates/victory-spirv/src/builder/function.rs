@@ -40,19 +40,51 @@ impl Builder {
     /// Starts a function `result` from `params` with `control` flags. The
     /// entry block is created and labelled, as the layout demands.
     pub fn function(&mut self, name: &str, result: Id, params: &[Id], control: u32) -> Function {
-        let ty = self.function_type(result, params);
+        self.function_with_params(name, result, params, control).0
+    }
+
+    /// Starts a function with parameters, emitting `OpFunctionParameter`s
+    /// before the entry block's `OpLabel` as SPIR-V requires.
+    pub fn function_with_params(
+        &mut self,
+        name: &str,
+        result: Id,
+        params: &[Id],
+        control: u32,
+    ) -> (Function, Vec<Id>) {
         let id = self.module.id();
+        self.function_with_params_at(id, name, result, params, control)
+    }
+
+    /// Starts a function at a previously reserved `id`, emitting
+    /// `OpFunctionParameter`s before the entry block's `OpLabel`.
+    pub fn function_with_params_at(
+        &mut self,
+        id: Id,
+        name: &str,
+        result: Id,
+        params: &[Id],
+        control: u32,
+    ) -> (Function, Vec<Id>) {
+        let ty = self.function_type(result, params);
         // `OpFunction`: result type is the function's return type, then the
         // result id, the control flags and the function type.
         self.module
             .op(Op::Function, Some(result), Some(id), &[control, ty.0]);
+        let param_ids = params
+            .iter()
+            .map(|&param| self.function_parameter(param))
+            .collect();
         let label = self.module.id();
         self.module.op(Op::Label, None, Some(label), &[]);
         self.name(id, name);
-        Function {
-            id,
-            entry: Block { label, done: false },
-        }
+        (
+            Function {
+                id,
+                entry: Block { label, done: false },
+            },
+            param_ids,
+        )
     }
 
     /// A new block, which becomes the current one.
@@ -184,6 +216,18 @@ impl Builder {
                 o.push(base.0);
                 o.extend_ids(indices);
             });
+        id
+    }
+
+    /// `OpBufferPointerEXT`: the storage pointer a heap buffer descriptor names.
+    pub fn buffer_pointer(&mut self, result_ty: Id, descriptor: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(
+            Op::BufferPointerEXT,
+            Some(result_ty),
+            Some(id),
+            &[descriptor.0],
+        );
         id
     }
 

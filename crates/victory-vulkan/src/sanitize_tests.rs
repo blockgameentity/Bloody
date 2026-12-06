@@ -249,6 +249,23 @@ fn an_import_is_rebuilt_into_the_table_and_retired_from_it() {
     sanitize::retired_at(base);
 }
 
+#[test]
+fn dirty_flag_tracks_imports_and_retirements() {
+    let base = 0x7000_9000_0000u64;
+    let bytes = 0x10_000u64;
+    // Without an open device table buffer, flush_if_dirty returns false cleanly.
+    sanitize::imported(base, bytes);
+    assert!(sanitize::is_dirty(), "new import marks table dirty");
+    assert!(
+        !sanitize::flush_if_dirty(),
+        "no device table buffer means nothing to upload yet"
+    );
+    sanitize::retired_at(base);
+    assert!(sanitize::is_dirty(), "retirement marks table dirty");
+    // Retiring an absent range does not panic or lose state.
+    sanitize::retired_at(base);
+}
+
 /// The refusal count is a run's total, not the last table's: a publish zeroes
 /// the word the guard increments, and a report that read only that word would
 /// say `0` for a run that had refused thousands before its last publish.

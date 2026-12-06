@@ -8,8 +8,16 @@
 //! the first bind starts the compile on a worker and answers "not yet", which is what a bind with no pipeline
 //! already is: the draws that use it are dropped until it is ready (the next
 //! frame that binds it finds it), instead of the whole frame waiting.
+//!
+//! **Lanes.** Graphics links, compute compiles and optimised relinks each have
+//! their own workers. With one FIFO of 4 workers a world load queued ~600
+//! graphics pipelines (GPL fast links, microseconds each) behind compute
+//! compiles of seconds each, three workers sat in `create_compute_pipelines`
+//! for over 10 s, and every world pass drew nothing: `draws=4864 drawn=0`,
+//! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use parking_lot::{Condvar, Mutex};
@@ -21,7 +29,42 @@ struct Pool {
     ready: Condvar,
 }
 
-static POOL: OnceLock<&'static Pool> = OnceLock::new();
+/// Which workers a job runs on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lane {
+    /// A graphics pipeline a bind is waiting for.
+    Graphics,
+    /// A compute pipeline a bind is waiting for: the slow compiles.
+    Compute,
+    /// Work no bind waits for (an optimised relink of a pipeline that exists).
+    Background,
+}
+
+impl Lane {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Lane::Graphics => "pipeline",
+            Lane::Compute => "pipeline-cs",
+            Lane::Background => "pipeline-bg",
+        }
+    }
+
+    /// Workers: a quarter of the machine each for the two lanes binds wait
+    /// on (at most 6), two for the background.
+    fn workers(self) -> usize {
+        let quarter = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 6));
+        match self {
+            Lane::Graphics | Lane::Compute => quarter,
+            Lane::Background => 2,
+        }
+    }
+}
+
+static POOLS: [OnceLock<&'static Pool>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
 /// makes the binding thread wait for the compiler, the old way.
@@ -30,29 +73,78 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_ASYNC_PIPELINES").is_some_and(|v| v == "0"))
 }
 
-/// Runs `job` on a worker, in the order jobs arrive.
+/// Runs `job` on a graphics worker, in the order jobs arrive.
 pub(crate) fn submit(job: Job) {
-    let pool = POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
-        for n in 0..workers {
-            let _ = std::thread::Builder::new().name(format!("pipeline-{n}")).spawn(move || {
-                loop {
-                    let job = {
-                        let mut queue = pool.queue.lock();
-                        loop {
-                            if let Some(job) = queue.pop_front() {
-                                break job;
-                            }
-                            pool.ready.wait(&mut queue);
-                        }
-                    };
-                    job();
-                }
-            });
-        }
-        pool
-    });
+    submit_to(Lane::Graphics, job);
+}
+
+/// Runs `job` on a worker of `lane`, in the order that lane's jobs arrive.
+pub(crate) fn submit_to(lane: Lane, job: Job) {
+    let pool = POOLS[lane.index()].get_or_init(|| start(lane));
     pool.queue.lock().push_back(job);
     pool.ready.notify_one();
+}
+
+fn start(lane: Lane) -> &'static Pool {
+    let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
+    for n in 0..lane.workers() {
+        let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
+            loop {
+                let job = {
+                    let mut queue = pool.queue.lock();
+                    loop {
+                        if let Some(job) = queue.pop_front() {
+                            break job;
+                        }
+                        pool.ready.wait(&mut queue);
+                    }
+                };
+                // A pipeline build must finish its own slot even when it panics.
+                // Run the completion outside the unwind so a worker survives and
+                // queued pipelines are not stranded behind a permanently empty slot.
+                let mut job = Some(job);
+                let complete = AssertUnwindSafe(|| job.take().expect("pipeline job")());
+                let _ = catch_unwind(complete).inspect_err(|_| {
+                    tracing::warn!("an asynchronous pipeline build panicked");
+                });
+                debug_assert!(job.is_none());
+            }
+        });
+    }
+    pool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_job_does_not_stop_the_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit(Box::new(|| panic!("synthetic pipeline build panic")));
+        submit(Box::new(move || tx.send(()).expect("test receiver")));
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the queued pipeline should still run");
+    }
+
+    /// A graphics job runs while every compute worker is busy: the lanes do
+    /// not share workers.
+    #[test]
+    fn graphics_does_not_wait_behind_compute() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(parking_lot::Mutex::new(held));
+        for _ in 0..Lane::Compute.workers() + 1 {
+            let held = std::sync::Arc::clone(&held);
+            submit_to(Lane::Compute, Box::new(move || {
+                let _ = held.lock().recv_timeout(std::time::Duration::from_secs(20));
+            }));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit(Box::new(move || tx.send(()).expect("test receiver")));
+        let ran = rx.recv_timeout(std::time::Duration::from_secs(5));
+        for _ in 0..Lane::Compute.workers() + 1 {
+            let _ = release.send(());
+        }
+        ran.expect("a graphics job ran while compute was full");
+    }
 }

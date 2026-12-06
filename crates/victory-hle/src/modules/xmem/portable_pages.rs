@@ -267,6 +267,19 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                         (s.index * PAGE) as libc::off_t,
                     );
                 }
+            } else {
+                // Match `map_contiguous_runs`: a zero entry unmaps the previous
+                // physical page and replaces it with a fresh zeroed page.
+                unsafe {
+                    libc::mmap(
+                        addr,
+                        PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    );
+                }
             }
         }
         super::alias::record_scatter(addrs, &slices);
@@ -323,6 +336,161 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
     }
 }
 
+fn physical_slices(pages: &[usize], offset: usize, len: usize) -> Option<Vec<PageSlice>> {
+    let end = offset.checked_add(len)?;
+    let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let t = table().read();
+    numbers.iter().map(|&n| t.get(n).cloned()).collect()
+}
+
+/// A writable, contiguous view of physical pages, including a scatter list.
+/// The mappings alias the pages' memfds: decoding into [`Self::bytes`] writes
+/// the destination itself, not a staging copy. The pages stay alive until the
+/// window is dropped, and its temporary virtual mappings are then removed.
+pub(crate) struct PageWindow {
+    base: *mut u8,
+    mapped: usize,
+    within: usize,
+    len: usize,
+    pages: Vec<PageSlice>,
+}
+
+impl PageWindow {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: `base` is a live mapping of `mapped` bytes and
+        // `within + len` does not exceed it.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.base.add(self.within), self.len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        unreachable!("non-empty physical windows are only available on Linux")
+    }
+
+    /// Retains the usual DirectStorage accounting and mapped-alias refresh
+    /// after a decoder has written `written` bytes through this window.
+    pub(crate) fn finish(self, written: usize) {
+        assert!(written <= self.len);
+        #[cfg(target_os = "linux")]
+        note_write(&self.pages, self.within, written);
+    }
+}
+
+impl Drop for PageWindow {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.mapped != 0 {
+            // SAFETY: this window's own reservation, still wholly mapped.
+            unsafe {
+                libc::munmap(self.base.cast(), self.mapped);
+            }
+        }
+    }
+}
+
+/// Maps bytes `[offset, offset + len)` of `pages` as one sequential output
+/// slice. Returns `None` for an unknown page or a host mapping failure, so a
+/// caller can retain its buffered fallback. An empty output needs no pages.
+pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let slices = physical_slices(pages, offset, len)?;
+    let within = offset % PAGE;
+    if len == 0 {
+        return Some(PageWindow {
+            base: std::ptr::null_mut(),
+            mapped: 0,
+            within,
+            len,
+            pages: slices,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mapped = (within + len).div_ceil(PAGE).checked_mul(PAGE)?;
+        // Reserve every virtual page first. MAP_FIXED below can therefore only
+        // replace this window's own reservation, never an unrelated mapping.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mapped,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return None;
+        }
+        let window = PageWindow {
+            base: base.cast(),
+            mapped,
+            within,
+            len,
+            pages: slices,
+        };
+        let mut i = 0usize;
+        while i < window.pages.len() {
+            let first = &window.pages[i];
+            let mut run = 1usize;
+            while i + run < window.pages.len() {
+                let next = &window.pages[i + run];
+                if !Arc::ptr_eq(&first.backing, &next.backing) || next.index != first.index + run {
+                    break;
+                }
+                run += 1;
+            }
+            let at = unsafe { window.base.add(i * PAGE) };
+            let mapped_run = unsafe {
+                libc::mmap(
+                    at.cast(),
+                    run * PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    first.backing.fd,
+                    (first.index * PAGE) as libc::off_t,
+                )
+            };
+            if mapped_run == libc::MAP_FAILED {
+                // Dropping the window unmaps the reservation and earlier runs.
+                return None;
+            }
+            i += run;
+        }
+        Some(window)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn note_write(slices: &[PageSlice], within: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let touched = &slices[..(within + len).div_ceil(PAGE)];
+    // An image the GPU side made from these pages, wherever they are shown,
+    // is made again from the new bytes (`victory_gpu::remap`).
+    // Which class of memory the bytes landed in, by where the first page is shown.
+    if let Some(first) = touched.first() {
+        let at = super::alias::shown_at(first).first().copied().unwrap_or(0);
+        victory_gpu::counters::memory::wrote(
+            victory_gpu::counters::memory::Writer::DStorage,
+            at as u64,
+            len as u64,
+        );
+    }
+    for slice in touched {
+        for at in super::alias::shown_at(slice) {
+            victory_gpu::remap::memory_written(at as u64, PAGE as u64);
+        }
+    }
+}
+
 /// Copies `data` into physical pages `pages` (64 KiB page numbers, as
 /// `XMemAllocatePhysicalPages` hands them out), from `offset` bytes into the
 /// first, whether or not they are mapped anywhere: a DirectStorage
@@ -330,17 +498,7 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
 /// `MAP_SHARED` view of them, now or later, sees them. False if a page is
 /// unknown, the list is too short, or a write fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(end) = offset.checked_add(data.len()) else {
-        return false;
-    };
-    let Some(numbers) = pages.get(offset / PAGE..end.div_ceil(PAGE)) else {
-        return false;
-    };
-    let slices: Option<Vec<PageSlice>> = {
-        let t = table().read();
-        numbers.iter().map(|&n| t.get(n).cloned()).collect()
-    };
-    let Some(slices) = slices else {
+    let Some(slices) = physical_slices(pages, offset, data.len()) else {
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0usize);
@@ -351,24 +509,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         }
         (within, done) = (0, done + k);
     }
-    // An image the GPU side made from these pages, wherever they are shown,
-    // is made again from the new bytes (`victory_gpu::remap`).
-    // Which class of memory the bytes landed in, by where the first page is shown.
     #[cfg(target_os = "linux")]
-    if let Some(first) = slices.first() {
-        let at = super::alias::shown_at(first).first().copied().unwrap_or(0);
-        victory_gpu::counters::memory::wrote(
-            victory_gpu::counters::memory::Writer::DStorage,
-            at as u64,
-            data.len() as u64,
-        );
-    }
-    #[cfg(target_os = "linux")]
-    for slice in &slices {
-        for at in super::alias::shown_at(slice) {
-            victory_gpu::remap::memory_written(at as u64, PAGE as u64);
-        }
-    }
+    note_write(&slices, offset % PAGE, data.len());
     true
 }
 

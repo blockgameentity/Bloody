@@ -31,6 +31,8 @@ pub enum Feature {
     MapMemoryPlaced,
     /// Vulkan 1.4 `hostImageCopy`: the upload path, and NVIDIA's BAR1 cost.
     HostImageCopy,
+    /// `VK_EXT_memory_budget`.
+    MemoryBudget,
     /// `VK_EXT_memory_priority`.
     MemoryPriority,
     /// `VK_EXT_pageable_device_local_memory`.
@@ -58,11 +60,12 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature a mask may name, in the order a listing prints them.
-    pub const ALL: [Feature; 15] = [
+    pub const ALL: [Feature; 16] = [
         Feature::DescriptorHeap,
         Feature::Rebar,
         Feature::MapMemoryPlaced,
         Feature::HostImageCopy,
+        Feature::MemoryBudget,
         Feature::MemoryPriority,
         Feature::PageableDeviceLocalMemory,
         Feature::SparseResidencyImage2D,
@@ -83,6 +86,7 @@ impl Feature {
             Feature::Rebar => "rebar",
             Feature::MapMemoryPlaced => "map_memory_placed",
             Feature::HostImageCopy => "host_image_copy",
+            Feature::MemoryBudget => "memory_budget",
             Feature::MemoryPriority => "memory_priority",
             Feature::PageableDeviceLocalMemory => "pageable_device_local_memory",
             Feature::SparseResidencyImage2D => "sparse_residency_image2d",
@@ -106,6 +110,7 @@ impl Feature {
             "rebar" | "resizable_bar" => Feature::Rebar,
             "map_memory_placed" | "vk_ext_map_memory_placed" => Feature::MapMemoryPlaced,
             "host_image_copy" | "vk_ext_host_image_copy" => Feature::HostImageCopy,
+            "memory_budget" | "vk_ext_memory_budget" => Feature::MemoryBudget,
             "memory_priority" | "vk_ext_memory_priority" => Feature::MemoryPriority,
             "pageable_device_local_memory" | "vk_ext_pageable_device_local_memory" => {
                 Feature::PageableDeviceLocalMemory
@@ -288,8 +293,8 @@ impl CapsMask {
     ///
     /// Features with no field on [`Extensions`] yet (`rebar`,
     /// `map_memory_placed`, `sparse_residency_image2d`,
-    /// `memory_decompression`, `barycentrics`, `mesh_shader`,
-    /// `pipeline_binary`) change nothing here: no phase offers them today, and
+    /// `memory_decompression`, `barycentrics` and `mesh_shader`) change
+    /// nothing here: no phase offers them today, and
     /// the mask still names them, so a phase that grows one asks
     /// [`hides`](Self::hides) rather than assuming. `descriptor_heap` has a
     /// field now (P1) and is hidden below.
@@ -300,6 +305,9 @@ impl CapsMask {
             // hiding the heap hides the untyped pointers with it.
             caps.shader_untyped_pointers = false;
         }
+        if self.hides(Feature::PipelineBinary) {
+            caps.pipeline_binary = false;
+        }
         if self.hides(Feature::HostImageCopy) {
             caps.host_image_copy = false;
         }
@@ -307,6 +315,9 @@ impl CapsMask {
             caps.graphics_pipeline_library = false;
             caps.gpl_fast_linking = false;
             caps.gpl_independent_interpolation_decoration = false;
+        }
+        if self.hides(Feature::MemoryBudget) {
+            caps.extras.memory_budget = false;
         }
         if self.hides(Feature::MemoryPriority) {
             caps.extras.memory_priority = false;

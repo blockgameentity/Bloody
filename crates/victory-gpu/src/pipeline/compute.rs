@@ -65,7 +65,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         if slot.cell.get().is_none() {
             if !slot.started.swap(true, Ordering::AcqRel) {
                 let shaders = shaders.to_vec();
-                super::async_make::submit(Box::new(move || {
+                super::async_make::submit_to(super::async_make::Lane::Compute, Box::new(move || {
                     if let Some(shader) = shaders.iter().find(|s| s.stage == "compute") {
                         let _ = slot.cell.set(make(&shaders, shader));
                     }
@@ -93,7 +93,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
         match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
             Ok(pair) => pair,
             Err(e) => {
-                super::vulkan::refused(
+                super::vulkan::compute_refused(
                     shaders,
                     &format!("compute {hash} does not translate: {e}"),
                 );
@@ -108,11 +108,14 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     let module = match device.shader_module(&translation.spirv) {
         Ok(module) => module,
         Err(e) => {
-            super::vulkan::refused(shaders, &format!("compute {hash} is not a module: {e}"));
+            super::vulkan::compute_refused(shaders, &format!("compute {hash} is not a module: {e}"));
             return None;
         }
     };
     let began = std::time::Instant::now();
+    // A compile that never logs its end below is one the driver is still in
+    // (or hung in): this line names it.
+    tracing::info!(hash = %hash, spirv_bytes = translation.spirv.len(), "a title compute pipeline is being compiled");
     match Pipeline::compute(device, layout, &module, Default::default()) {
         Ok(pipeline) => {
             crate::frame_dump::label_pipeline(
@@ -127,7 +130,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
             Some(Arc::new(pipeline))
         }
         Err(e) => {
-            super::vulkan::refused(shaders, &e);
+            super::vulkan::compute_refused(shaders, &e);
             None
         }
     }

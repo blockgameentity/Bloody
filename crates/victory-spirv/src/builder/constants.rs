@@ -47,8 +47,16 @@ impl Builder {
         self.constant_typed(ty, &words)
     }
 
-    /// `true` and `false`.
+    /// `true` and `false`, cached once per module.
     pub fn constant_bool(&mut self, value: bool) -> Id {
+        let cached = if value {
+            self.declared.bool_true
+        } else {
+            self.declared.bool_false
+        };
+        if let Some(id) = cached {
+            return id;
+        }
         let ty = self.bool();
         let op = if value {
             Op::ConstantTrue
@@ -57,6 +65,11 @@ impl Builder {
         };
         let id = self.module.id();
         self.module.op(op, Some(ty), Some(id), &[]);
+        if value {
+            self.declared.bool_true = Some(id);
+        } else {
+            self.declared.bool_false = Some(id);
+        }
         id
     }
 

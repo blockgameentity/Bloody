@@ -168,11 +168,6 @@ extern "win64" fn security_info_result(
     if hr >= 0 && !info.is_null() && !buffer.is_null() {
         // SAFETY: checked non-null; the structure is in the title's buffer.
         unsafe { info.write(buffer.cast()) };
-        // The thumbprint list is the 16-byte entry appended after the
-        // `SecurityInfo` (see `security`). Point `list` at it *inside the
-        // title's buffer*, so the title reads a valid entry instead of the
-        // null pointer that crashed it (`0xc0000005` on the vtable call into
-        // the security object).
         if size >= std::mem::size_of::<SecurityInfo>() + 16 {
             let list_at = unsafe { buffer.add(std::mem::size_of::<SecurityInfo>()) };
             let info_struct = buffer.cast::<SecurityInfo>();

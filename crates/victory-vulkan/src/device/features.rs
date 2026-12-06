@@ -79,6 +79,8 @@ pub struct Extensions {
     pub shader_subgroup_rotate: bool,
     /// Vulkan 1.4 `pipelineRobustness`.
     pub pipeline_robustness: bool,
+    /// `VK_KHR_pipeline_binary` with `pipelineBinaries` enabled (P11).
+    pub pipeline_binary: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -214,6 +216,7 @@ impl Extensions {
             dynamic_rendering_local_read = self.dynamic_rendering_local_read,
             maintenance5 = self.maintenance5,
             maintenance6 = self.maintenance6,
+            pipeline_binary = self.pipeline_binary,
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());
@@ -232,6 +235,7 @@ pub(super) struct Offered {
     pub(super) shader_int64: bool,
     /// `shaderFloat64`: a translated shader that computes in doubles (`v_add_f64`).
     pub(super) shader_float64: bool,
+    pub(super) storage_write_without_format: bool,
     pub(super) fragment_stores: bool,
     pub(super) vertex_stores: bool,
     /// `geometryShader`: the stage that completes a console rectangle list.
@@ -253,6 +257,8 @@ pub(super) struct Offered {
     pub(super) shader_float_controls2: bool,
     pub(super) shader_expect_assume: bool,
     pub(super) pipeline_robustness: bool,
+    /// `VK_KHR_pipeline_binary`'s extension and feature bit (P11).
+    pub(super) pipeline_binary: bool,
     /// `ray_tracing.rs`: the ray-tracing groups this adapter offers. What the
     /// adapter offers, not what a run may use: `VICTORY_CAPS_MASK` is applied
     /// to the finished `Extensions` (`caps.rs`).
@@ -274,6 +280,9 @@ impl Offered {
             // (`VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000`):
             // the core bit is in `pEnabledFeatures`, the 2 bit in the chain.
             core = core.robust_buffer_access(true);
+        }
+        if self.storage_write_without_format {
+            core = core.shader_storage_image_write_without_format(true);
         }
         if self.fragment_stores {
             core = core.fragment_stores_and_atomics(true);
@@ -329,6 +338,15 @@ impl Offered {
             .pipeline_robustness(self.pipeline_robustness)
     }
 
+    /// The `VK_KHR_pipeline_binary` feature struct, chained only when its
+    /// extension name is enabled too.
+    pub(super) fn pipeline_binary_features(
+        &self,
+    ) -> vk::PhysicalDevicePipelineBinaryFeaturesKHR<'static> {
+        vk::PhysicalDevicePipelineBinaryFeaturesKHR::default()
+            .pipeline_binaries(self.pipeline_binary)
+    }
+
     /// The `VK_EXT_descriptor_heap` feature struct (P1): enabling the
     /// extension's *name* without its feature bit is not a usable device, and
     /// `descriptorHeap` is what every `vkCmdBindResourceHeapEXT` rests on.
@@ -341,6 +359,23 @@ impl Offered {
 
 /// `VK_EXT_descriptor_heap`'s `descriptorHeap` bit, queried in a chain of its
 /// own because it is not part of the core 1.4 struct.
+fn query_pipeline_binary(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    offered: bool,
+) -> bool {
+    if !offered {
+        return false;
+    }
+    let mut binaries = vk::PhysicalDevicePipelineBinaryFeaturesKHR::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default();
+    query.p_next = std::ptr::from_mut(&mut binaries).cast::<std::ffi::c_void>();
+    // SAFETY: `physical` belongs to `instance`, and the feature structs live
+    // across this query.
+    unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    binaries.pipeline_binaries == vk::TRUE
+}
+
 fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     let mut heap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
@@ -390,6 +425,7 @@ pub(super) fn available_features(
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,
+        storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,
@@ -425,6 +461,13 @@ pub(super) fn available_features(
         // name alone (in `wanted`) is not a device that may call
         // `vkCmdBindResourceHeapEXT`.
         descriptor_heap: query_descriptor_heap(instance, physical),
+        pipeline_binary: query_pipeline_binary(
+            instance,
+            physical,
+            available_extensions(instance, physical)
+                .iter()
+                .any(|name| name == "VK_KHR_pipeline_binary"),
+        ),
         // A new `p_next` chain of its own (`ray_tracing.rs`): the three
         // ray-tracing structs are not in the 1.4 one above. What comes back is
         // offered, not granted: `VICTORY_CAPS_MASK` hides it afterwards.
