@@ -144,6 +144,9 @@ pub struct Options {
     /// Dump one presented frame's render passes, draws, and presented shaders
     /// (`--frame-dump`, child `VICTORY_FRAME_DUMP=<out>/frame-dump.txt`).
     pub frame_dump: bool,
+    /// R3: Dump per-pass target images and HTML index for a specific frame
+    /// (`--pass-dump <frame>`, child `VICTORY_PASS_DUMP=<frame>`).
+    pub pass_dump: Option<u64>,
     /// Trace the deltas the title derived its frame times from (`--trace-dt`,
     /// PLAN §24 Physics), child `VICTORY_TRACE_DT=<out>/trace-dt-<n>.txt`: one
     /// `<frame> <dt_ns>` line per frame, summarised in the report. A frame the
@@ -231,6 +234,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         diff: None,
         stacks_at: Vec::new(),
         frame_dump: false,
+        pass_dump: None,
         bisect_blank: false,
         trace_dt: false,
         bisect_hidden: None,
@@ -320,6 +324,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
+            "--pass-dump" => {
+                let n = value("--pass-dump")?;
+                options.pass_dump = Some(n.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--pass-dump wants a whole frame number, not `{n}`")
+                })?);
+            }
             "--trace-dt" => options.trace_dt = true,
             "--bisect-blank" => options.bisect_blank = true,
             "--bisect-hidden" => {

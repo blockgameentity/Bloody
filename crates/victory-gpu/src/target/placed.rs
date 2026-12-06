@@ -111,6 +111,14 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         None => needed,
     };
     crate::counters::memory::texture_made(addr, span);
+    super::warm_list::record(super::warm_list::WarmEntry {
+        addr,
+        width: img_desc.width,
+        height: img_desc.height,
+        format: victory_vulkan::format::to_console(img_desc.format).unwrap_or(0),
+        mips: img_desc.mips as u16,
+        layers: img_desc.layers as u16,
+    });
     uploaded(key, addr, span, desc);
     Some((raw, true))
 }

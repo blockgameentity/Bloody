@@ -79,6 +79,7 @@ pub(crate) use probe::probe_dump;
 mod refused;
 pub(crate) mod residency;
 mod shown;
+pub(crate) mod warm_list;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, uploaded};

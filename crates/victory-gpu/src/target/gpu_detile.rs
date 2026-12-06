@@ -203,6 +203,17 @@ impl PushParams {
 /// Builds the SPIR-V compute shader that detiles 8-byte (`R32G32`) or 16-byte
 /// (`R32G32B32A32`) BC blocks from BDA `src_addr` into storage image `(0, 0)`.
 pub(crate) fn detile_spirv(view: BlockView) -> Vec<u8> {
+    build_tile_shader(view, false)
+}
+
+/// P9: Builds the inverse SPIR-V compute shader that retiles 8-byte (`R32G32`)
+/// or 16-byte (`R32G32B32A32`) BC blocks from storage image `(0, 0)` back into
+/// console-tiled BDA `src_addr` (destination) for GPU->CPU texture readback.
+pub(crate) fn retile_spirv(view: BlockView) -> Vec<u8> {
+    build_tile_shader(view, true)
+}
+
+fn build_tile_shader(view: BlockView, retile: bool) -> Vec<u8> {
     let dwords = match view {
         BlockView::R32G32 => 2u32,
         BlockView::R32G32B32A32 => 4u32,
@@ -212,7 +223,11 @@ pub(crate) fn detile_spirv(view: BlockView) -> Vec<u8> {
     b.capability(Capability::Shader);
     b.capability(Capability::Int64);
     b.capability(Capability::PhysicalStorageBufferAddresses);
-    b.capability(Capability::StorageImageWriteWithoutFormat);
+    if retile {
+        b.capability(Capability::StorageImageReadWithoutFormat);
+    } else {
+        b.capability(Capability::StorageImageWriteWithoutFormat);
+    }
     b.memory_model(
         AddressingModel::PhysicalStorageBuffer64,
         MemoryModel::Glsl450,
@@ -253,7 +268,11 @@ pub(crate) fn detile_spirv(view: BlockView) -> Vec<u8> {
     let img_var = b.variable(img_ty, StorageClass::UniformConstant, None);
     b.decorate(img_var, Decoration::DescriptorSet, &[0]);
     b.decorate(img_var, Decoration::Binding, &[0]);
-    b.decorate(img_var, Decoration::NonReadable, &[]);
+    if retile {
+        b.decorate(img_var, Decoration::NonWritable, &[]);
+    } else {
+        b.decorate(img_var, Decoration::NonReadable, &[]);
+    }
 
     // GlobalInvocationId builtin.
     let gid_var = b.variable(uvec3, StorageClass::Input, None);
@@ -353,17 +372,33 @@ pub(crate) fn detile_spirv(view: BlockView) -> Vec<u8> {
     let byte_off64 = b.uconvert(u64_, byte_off);
     let elem_addr = b.iadd(u64_, src_addr, byte_off64);
 
-    let mut words = [c0; 4];
-    for k in 0..dwords {
-        let k_off = b.constant_u64(u64::from(k * 4));
-        let w_addr = b.iadd(u64_, elem_addr, k_off);
-        let w_ptr = b.convert_u_to_ptr(phys_u32_ptr, w_addr);
-        words[k as usize] = b.load_aligned(u32_, w_ptr, 4);
-    }
-    let texel = b.composite_construct(uvec4, &words);
     let coord = b.composite_construct(uvec2, &[gx, gy]);
     let img = b.load(img_ty, img_var);
-    b.image_write(img, coord, texel);
+    if retile {
+        let texel = b.image_read(
+            uvec4,
+            img,
+            coord,
+            victory_spirv::builder::ImageOperands::None,
+        );
+        for k in 0..dwords {
+            let word = b.composite_extract(u32_, texel, k);
+            let k_off = b.constant_u64(u64::from(k * 4));
+            let w_addr = b.iadd(u64_, elem_addr, k_off);
+            let w_ptr = b.convert_u_to_ptr(phys_u32_ptr, w_addr);
+            b.store_aligned(w_ptr, word, 4);
+        }
+    } else {
+        let mut words = [c0; 4];
+        for k in 0..dwords {
+            let k_off = b.constant_u64(u64::from(k * 4));
+            let w_addr = b.iadd(u64_, elem_addr, k_off);
+            let w_ptr = b.convert_u_to_ptr(phys_u32_ptr, w_addr);
+            words[k as usize] = b.load_aligned(u32_, w_ptr, 4);
+        }
+        let texel = b.composite_construct(uvec4, &words);
+        b.image_write(img, coord, texel);
+    }
     b.branch(exit_blk);
 
     b.label(exit_blk.label);
@@ -382,13 +417,14 @@ mod tests {
     #[test]
     fn detile_spirv_8b_and_16b_pass_spirv_val() {
         for view in [BlockView::R32G32, BlockView::R32G32B32A32] {
-            let spv = detile_spirv(view);
-            assert_eq!(spv.len() % 4, 0);
-            match victory_spirv_emit::validate::validate(&spv) {
-                victory_spirv_emit::validate::Validity::Valid
-                | victory_spirv_emit::validate::Validity::Unavailable => {}
-                victory_spirv_emit::validate::Validity::Invalid(why) => {
-                    panic!("P5(b) detile SPIR-V ({view:?}) failed spirv-val: {why}");
+            for (kind, spv) in [("detile", detile_spirv(view)), ("retile", retile_spirv(view))] {
+                assert_eq!(spv.len() % 4, 0);
+                match victory_spirv_emit::validate::validate(&spv) {
+                    victory_spirv_emit::validate::Validity::Valid
+                    | victory_spirv_emit::validate::Validity::Unavailable => {}
+                    victory_spirv_emit::validate::Validity::Invalid(why) => {
+                        panic!("P5(b)/P9 {kind} SPIR-V ({view:?}) failed spirv-val: {why}");
+                    }
                 }
             }
         }

@@ -116,6 +116,7 @@ pub fn soak_with_env(
         .env("VICTORY_COUNTERS", &counters_path)
         .env("VICTORY_DEVICE_FAULT", &fault_path)
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
+        .envs(options.pass_dump.map(|f| ("VICTORY_PASS_DUMP", f.to_string())))
         .envs(options.gpu_av.then_some(("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")))
         .envs(options.gpu_av.then_some((
             "VK_LAYER_ENABLES",

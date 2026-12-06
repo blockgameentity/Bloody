@@ -27,19 +27,13 @@ Updated: **2026-12-06** (only open items; completed milestones live in git histo
 - Use `SPARSE_RESIDENCY` 64 KiB tiles + `vkQueueBindSparse` for huge atlases (`> 32 MiB`) if needed on `< 16 GiB` GPUs.
 - If VRAM still binds, back provenance-tracked read-only texture ranges with sparse buffers and unbind pages after P5 detiles them.
 
-### P7 / P11.2–P11.4. GPU BCPack & Native Texture Cache
+### P7. GPU BCPack (Conditional)
 - Port `victory_formats::bcpack` to a GPU compute shader if CPU `decode_ms` remains a bottleneck.
-- **P11.2:** Cache driver-tiled texture bytes (`VK_HOST_IMAGE_COPY_MEMCPY` keyed by `optimalTilingLayoutUUID` + P7 provenance) for zero-detile subsequent boots.
-- **P11.4:** Record first-N-seconds wanted texture list and pre-warm on next boot.
 
-### P9. GPU Texture Write-Back (Retile)
-- Add on-demand GPU retile back to title memory if the title reads a GPU-written texture by CPU address.
-
-### R3–R8. On-Card Diagnostics & Conformance
-- **R3/R4:** Wire `Texels` readback into `frame_dump::dump` for `--pass-dump <frame>` and `VICTORY_RANGE_PROBE=1` (GPU min/max/NaN/Inf).
+### R3–R7. On-Card Diagnostics & Conformance
+- **R3/R4:** Wire `Texels` readback into `frame_dump::dump` for `VICTORY_RANGE_PROBE=1` GPU min/max/NaN/Inf reduction.
 - **R5:** Run `victory-isa-ref` edge corpus against emitted SPIR-V compute shaders on card.
 - **R7:** Verify 64-lane LDS atomics / wave64 ops on 32-wide NVIDIA subgroups; wire `VICTORY_BVH_RAY_QUERY` to `VK_KHR_ray_query`.
-- **R8:** Optional `VK_NV_device_diagnostic_checkpoints` per-pass breadcrumbs.
 
 ---
 
