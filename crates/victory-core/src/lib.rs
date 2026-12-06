@@ -20,6 +20,8 @@ pub mod hash;
 pub mod logging;
 /// O4: AVX2 non-temporal streaming copy for bulk staging/DirectStorage writes.
 pub mod nt_copy;
+/// O0.2: Lock-free Perfetto / Chrome Trace Event exporter (`VICTORY_TRACE_EXPORT`).
+pub mod perfetto;
 pub mod policy;
 pub mod profile;
 pub mod publish;
