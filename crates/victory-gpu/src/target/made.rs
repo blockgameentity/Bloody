@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::{TARGETS, UPLOADED};
 use crate::resource::ResourceDesc;
@@ -48,9 +48,80 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     Some(linear)
 }
 
-/// The title memory each image in [`UPLOADED`] was made from, by key:
-/// `(start, end)`. What [`memory_changed`] looks an address up in.
-static MADE_FROM: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+/// 4 MiB address buckets for O(1) overlap queries in [`memory_changed`].
+const BUCKET_SHIFT: u32 = 22;
+
+#[derive(Default)]
+struct MadeIndex {
+    by_key: HashMap<usize, (u64, u64)>,
+    buckets: HashMap<u64, Vec<(usize, u64, u64)>>,
+}
+
+impl MadeIndex {
+    fn insert(&mut self, key: usize, start: u64, end: u64) {
+        if let Some((old_s, old_e)) = self.by_key.insert(key, (start, end)) {
+            self.remove_from_buckets(key, old_s, old_e);
+        }
+        if end <= start {
+            return;
+        }
+        let b0 = start >> BUCKET_SHIFT;
+        let b1 = (end - 1) >> BUCKET_SHIFT;
+        for b in b0..=b1 {
+            self.buckets.entry(b).or_default().push((key, start, end));
+        }
+    }
+
+    fn remove(&mut self, key: usize) {
+        if let Some((s, e)) = self.by_key.remove(&key) {
+            self.remove_from_buckets(key, s, e);
+        }
+    }
+
+    fn remove_from_buckets(&mut self, key: usize, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let b0 = start >> BUCKET_SHIFT;
+        let b1 = (end - 1) >> BUCKET_SHIFT;
+        for b in b0..=b1 {
+            if let Some(list) = self.buckets.get_mut(&b) {
+                list.retain(|&(k, _, _)| k != key);
+                if list.is_empty() {
+                    self.buckets.remove(&b);
+                }
+            }
+        }
+    }
+
+    fn overlapping(&self, start: u64, end: u64) -> Vec<usize> {
+        if end <= start {
+            return Vec::new();
+        }
+        let b0 = start >> BUCKET_SHIFT;
+        let b1 = (end - 1) >> BUCKET_SHIFT;
+        let mut hit = Vec::new();
+        for b in b0..=b1 {
+            if let Some(list) = self.buckets.get(&b) {
+                for &(key, s, e) in list {
+                    if s < end && start < e {
+                        hit.push(key);
+                    }
+                }
+            }
+        }
+        hit
+    }
+}
+
+/// The title memory each image in [`UPLOADED`] was made from, indexed by 4 MiB
+/// buckets behind an `RwLock` so concurrent DirectStorage workers never
+/// contend or O(N)-scan 40k textures in [`memory_changed`].
+static MADE_FROM: std::sync::OnceLock<RwLock<MadeIndex>> = std::sync::OnceLock::new();
+
+fn made_from() -> &'static RwLock<MadeIndex> {
+    MADE_FROM.get_or_init(|| RwLock::new(MadeIndex::default()))
+}
 
 /// Keys whose memory changed since their image was made ([`stale`]).
 static DIRTY: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
@@ -75,10 +146,7 @@ pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     }
     keep_shadow(key, start, len);
     let end = start.saturating_add(len);
-    MADE_FROM
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(key, (start, end));
+    made_from().write().insert(key, start, end);
     MADE_MIN.fetch_min(start, std::sync::atomic::Ordering::Release);
     MADE_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
@@ -97,16 +165,7 @@ pub(crate) fn memory_changed(start: u64, end: u64) -> u64 {
     {
         return 0;
     }
-    let hit: Vec<usize> = {
-        let made = MADE_FROM.lock();
-        let Some(made) = made.as_ref() else {
-            return 0;
-        };
-        made.iter()
-            .filter(|&(_, &(s, e))| s < end && start < e)
-            .map(|(&key, _)| key)
-            .collect()
-    };
+    let hit = made_from().read().overlapping(start, end);
     if hit.is_empty() {
         return 0;
     }
@@ -140,9 +199,7 @@ pub(crate) fn stale(key: usize) -> bool {
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
 pub(crate) fn retire(key: usize) {
     UPLOADED.lock().as_mut().map(|set| set.remove(&key));
-    if let Some(made) = MADE_FROM.lock().as_mut() {
-        made.remove(&key);
-    }
+    made_from().write().remove(key);
     if let Some(descriptions) = super::DESCRIPTIONS.lock().as_mut() {
         descriptions.remove(&key);
     }

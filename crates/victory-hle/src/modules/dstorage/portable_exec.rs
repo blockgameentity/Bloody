@@ -67,7 +67,6 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("dstorage-{i}"))
-            .start_handler(|_| victory_core::topology::pin_background_worker())
             .build()
             .inspect_err(
                 |e| tracing::warn!(%e, "dstorage(portable): no read pool, reads run inline"),
