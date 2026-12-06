@@ -197,8 +197,11 @@ fn hugepages_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn memfd_punch_enabled() -> bool {
+    // Opt-in only (`VICTORY_MEMFD_PUNCH=1`): Xbox `XMemFreePhysicalPages` can
+    // be called while virtual aliases (`0xf3_XXXX_XXXX`) still map the pages;
+    // punching holes in the shared memfd zeroes live title pointers (`world-rel-33..38`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_MEMFD_PUNCH").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMFD_PUNCH").is_some_and(|v| v == "1"))
 }
 
 /// O6: Reclaims freed 64 KiB pages inside still-live `memfd` backings by
