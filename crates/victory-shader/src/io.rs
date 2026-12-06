@@ -268,6 +268,13 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             (loaded, &[][..], &ms.outputs[..])
         }
+        (_, HwStage::Gs) => {
+            let loaded = vec![
+                (Reg::V(5), Input::MeshGroup),
+                (Reg::S(3), Input::MergedWaveInfo),
+            ];
+            (loaded, &[][..], &[][..])
+        }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
     let inputs: Vec<(Value, Input)> = p

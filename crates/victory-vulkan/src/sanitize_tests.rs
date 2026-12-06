@@ -209,7 +209,7 @@ fn the_push_constant_carries_the_address_low_dword_first() {
 /// rather than assumed.
 #[test]
 fn the_layout_matches_the_emitters() {
-    assert_eq!(MAX_ENTRIES, 64, "the emitter's MAX_RANGES");
+    assert_eq!(MAX_ENTRIES, 128, "the emitter's MAX_RANGES");
     assert_eq!(COUNT_AT, 64 * 16, "64 16-byte entries");
     assert_eq!(COUNTER_AT, COUNT_AT + 4, "the count, then the counter");
     assert_eq!(

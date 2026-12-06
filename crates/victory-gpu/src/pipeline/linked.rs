@@ -61,18 +61,18 @@ fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
 }
 
 /// What a linked pipeline was made from: its parts, kept for an optimised
-/// relink of the same four, and their stages for the frame dump.
+/// relink of the same parts, and their stages for the frame dump.
 pub(super) struct Linked {
     pub(super) stages: Vec<(String, String, Vec<u8>)>,
-    parts: [Arc<Part>; 4],
+    parts: Vec<Arc<Part>>,
     description: victory_vulkan::pipeline_binary::Description,
 }
 
 impl Linked {
-    /// The same four parts linked again with link-time optimisation: the
+    /// The same parts linked again with link-time optimisation: the
     /// pipeline the driver would have compiled whole.
     pub(super) fn optimized(&self, device: &Device, layout: &Layout) -> Result<Pipeline, String> {
-        let parts = self.parts.each_ref().map(|part| &part.pipeline);
+        let parts: Vec<&Pipeline> = self.parts.iter().map(|part| &part.pipeline).collect();
         library::link(
             device,
             layout,
@@ -134,59 +134,76 @@ pub(super) fn make(
     if !library::missing(device).is_empty() {
         return None;
     }
-    let vs = shaders.iter().find(|s| s.stage == "vertex")?;
-    let ps = shaders.iter().find(|s| s.stage == "pixel")?;
     if shaders.len() != 2 {
         return None;
     }
-    let rects = shape.rects;
-    // The topology's class, as the whole pipeline names it (`vulkan::make`):
-    // a rectangle list is a triangle list into the stage that completes it.
-    let class = victory_vulkan::translate::topology(shape.vulkan).ok();
-    let vertex_input = slot(&VERTEX_INPUT, format!("{class:?}"))
-        .get_or_init(|| {
-            made(
-                "vertex-input",
-                "",
-                library::vertex_input(device, class, cache!(device)).map(|pipeline| {
-                    let mut part = Part::bare(pipeline);
-                    part.description.kind = "vertex-input";
-                    part.description.topology =
-                        class.map(victory_vulkan::pipeline_binary::format_topology);
-                    part
-                }),
-            )
-        })
-        .clone()?;
-    // Keyed like the whole pipeline on the integer attributes
-    // (`vulkan::key_with_vertex`): a retyped module is another part.
-    let ints = super::vertex_layout::integer_inputs(elements);
-    let count = if ints == 0 { 0 } else { elements.len() };
-    let mut pre = slot(&PRE, format!("{}|{rects}|{ints:x}|{count}", vs.hash()))
-        .get_or_init(|| {
-            let translation = translation(vs, elements)?;
-            let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
-            made(
-                "pre-rasterization",
-                &named,
-                parts::pre_raster(device, layout, vs.hash(), &translation, rects),
-            )
-        })
-        .clone()?;
-    // The vertex input a list states is read off the shader (`dynamic`).
-    vs.set_inputs(&pre.inputs);
-    // All attributes that differ in integer class participate in the part's
-    // key. Their final SPIR-V is already included; this also records the
-    // requested input shape that produced that retype.
-    if let Some(pre) = Arc::get_mut(&mut pre) {
-        pre.description.integer_inputs = vs
-            .inputs()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| ints & (1 << index) != 0)
-            .map(|(_, input)| *input)
-            .collect();
-    }
+    let ps = shaders.iter().find(|s| s.stage == "pixel")?;
+    let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
+        // Mesh graphics pipelines have no vertex-input library (3-part GPL:
+        // pre-rasterization mesh + fragment shader + fragment output).
+        let pre = slot(&PRE, format!("mesh|{}", ms.hash()))
+            .get_or_init(|| {
+                let translation = translation(ms, &[])?;
+                made(
+                    "pre-rasterization",
+                    ms.hash(),
+                    parts::pre_raster_mesh(device, layout, ms.hash(), &translation),
+                )
+            })
+            .clone()?;
+        (None, pre)
+    } else {
+        let vs = shaders.iter().find(|s| s.stage == "vertex")?;
+        let rects = shape.rects;
+        // The topology's class, as the whole pipeline names it (`vulkan::make`):
+        // a rectangle list is a triangle list into the stage that completes it.
+        let class = victory_vulkan::translate::topology(shape.vulkan).ok();
+        let vertex_input = slot(&VERTEX_INPUT, format!("{class:?}"))
+            .get_or_init(|| {
+                made(
+                    "vertex-input",
+                    "",
+                    library::vertex_input(device, class, cache!(device)).map(|pipeline| {
+                        let mut part = Part::bare(pipeline);
+                        part.description.kind = "vertex-input";
+                        part.description.topology =
+                            class.map(victory_vulkan::pipeline_binary::format_topology);
+                        part
+                    }),
+                )
+            })
+            .clone()?;
+        // Keyed like the whole pipeline on the integer attributes
+        // (`vulkan::key_with_vertex`): a retyped module is another part.
+        let ints = super::vertex_layout::integer_inputs(elements);
+        let count = if ints == 0 { 0 } else { elements.len() };
+        let mut pre = slot(&PRE, format!("{}|{rects}|{ints:x}|{count}", vs.hash()))
+            .get_or_init(|| {
+                let translation = translation(vs, elements)?;
+                let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
+                made(
+                    "pre-rasterization",
+                    &named,
+                    parts::pre_raster(device, layout, vs.hash(), &translation, rects),
+                )
+            })
+            .clone()?;
+        // The vertex input a list states is read off the shader (`dynamic`).
+        vs.set_inputs(&pre.inputs);
+        // All attributes that differ in integer class participate in the part's
+        // key. Their final SPIR-V is already included; this also records the
+        // requested input shape that produced that retype.
+        if let Some(pre) = Arc::get_mut(&mut pre) {
+            pre.description.integer_inputs = vs
+                .inputs()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| ints & (1 << index) != 0)
+                .map(|(_, input)| *input)
+                .collect();
+        }
+        (Some(vertex_input), pre)
+    };
     let fragment = slot(&FRAGMENT, ps.hash().to_owned())
         .get_or_init(|| {
             let translation = translation(ps, &[])?;
@@ -218,12 +235,21 @@ pub(super) fn make(
             )
         })
         .clone()?;
-    let parts = [vertex_input, pre, fragment, output];
+    let mut parts = Vec::with_capacity(4);
+    if let Some(vi) = vertex_input {
+        parts.push(vi);
+    }
+    let pre_idx = parts.len();
+    parts.push(pre);
+    let frag_idx = parts.len();
+    parts.push(fragment);
+    parts.push(output);
+    let part_refs: Vec<&Pipeline> = parts.iter().map(|p| &p.pipeline).collect();
     let optimized = library::optimized();
     let pipeline = library::link(
         device,
         layout,
-        &parts.each_ref().map(|p| &p.pipeline),
+        &part_refs,
         optimized,
         Some(victory_vulkan::pipeline_binary::Description::linked(
             layout,
@@ -235,10 +261,10 @@ pub(super) fn make(
     )
     .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
     .ok()?;
-    let stages = parts[1]
+    let stages = parts[pre_idx]
         .stages
         .iter()
-        .chain(&parts[2].stages)
+        .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
     let description = victory_vulkan::pipeline_binary::Description::linked(

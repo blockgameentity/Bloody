@@ -463,6 +463,35 @@ impl<'a> Emitter<'a> {
                 let shifted = b.shift_left(u32_, mask, offset);
                 b.bitcast(i32_, shifted)
             }
+            "s_bfm_b64" => {
+                let u32_ = self.types.u32_;
+                let u64_ = b.int(64, false);
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let sixty_three = b.constant_u32(63);
+                let a_bits = b.bitcast(u32_, a);
+                let c_bits = b.bitcast(u32_, c);
+                let size32 = b.bitwise_and(u32_, a_bits, sixty_three);
+                let off32 = b.bitwise_and(u32_, c_bits, sixty_three);
+                let size = b.uconvert(u64_, size32);
+                let offset = b.uconvert(u64_, off32);
+                let zero = b.constant_u64(0);
+                let one = b.constant_u64(1);
+                let empty = b.iequal(bool_, size, zero);
+                let sh = b.shift_left(u64_, one, size);
+                let raw_mask = b.isub(u64_, sh, one);
+                let mask = b.select(u64_, empty, zero, raw_mask);
+                let shifted = b.shift_left(u64_, mask, offset);
+                let lo32 = b.uconvert(u32_, shifted);
+                let sh32 = b.constant_u64(32);
+                let hi64 = b.shift_right_logical(u64_, shifted, sh32);
+                let hi32 = b.uconvert(u32_, hi64);
+                if let Reg::S(code) = dst {
+                    let hi_bits = b.bitcast(i32_, hi32);
+                    self.store_i32(b, Reg::S(code.wrapping_add(1)), hi_bits);
+                }
+                b.bitcast(i32_, lo32)
+            }
             // `s_bitset0_b32` / `s_bitset1_b32`: clear or set one bit, chosen
             // by the low five bits of the source.
             "s_bitset0_b32" | "s_bitset1_b32" => {

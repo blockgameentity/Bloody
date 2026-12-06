@@ -1613,7 +1613,7 @@ fn mesh_pipelines() -> &'static parking_lot::RwLock<std::collections::HashSet<u6
     SET.get_or_init(|| parking_lot::RwLock::new(std::collections::HashSet::new()))
 }
 
-fn register_mesh_pipeline(pipeline: vk::Pipeline) {
+pub(crate) fn register_mesh_pipeline(pipeline: vk::Pipeline) {
     use ash::vk::Handle;
     mesh_pipelines().write().insert(pipeline.as_raw());
 }

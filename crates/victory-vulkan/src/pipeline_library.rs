@@ -308,7 +308,25 @@ pub fn pre_raster(
             info
         })
         .collect();
-    let dynamic = states(part);
+    let has_mesh = stages
+        .iter()
+        .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
+    let dynamic: Vec<vk::DynamicState> = if has_mesh {
+        states(part)
+            .into_iter()
+            .filter(|s| {
+                !matches!(
+                    *s,
+                    vk::DynamicState::VERTEX_INPUT_EXT
+                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                )
+            })
+            .collect()
+    } else {
+        states(part)
+    };
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
@@ -326,7 +344,11 @@ pub fn pre_raster(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, Kind::PreRaster, None)
+    let pipeline = create(device, layout.handle(), info, cache, Kind::PreRaster, None)?;
+    if has_mesh {
+        crate::pipeline::register_mesh_pipeline(pipeline.handle());
+    }
+    Ok(pipeline)
 }
 
 /// The fragment shader. Its depth and stencil state is dynamic.
@@ -434,7 +456,10 @@ pub fn link(
         .flags(flags)
         .layout(layout.handle());
     info.p_next = std::ptr::from_ref(&libraries).cast();
-    create(
+    let has_mesh = parts
+        .iter()
+        .any(|p| crate::pipeline::is_mesh_pipeline(p.handle()));
+    let pipeline = create(
         device,
         layout.handle(),
         info,
@@ -445,5 +470,9 @@ pub fn link(
             Kind::Link
         },
         binary_description,
-    )
+    )?;
+    if has_mesh {
+        crate::pipeline::register_mesh_pipeline(pipeline.handle());
+    }
+    Ok(pipeline)
 }

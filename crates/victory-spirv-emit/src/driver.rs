@@ -43,7 +43,7 @@ impl Translation {
         match self.stage {
             HwStage::Ps => Stage::Pixel,
             HwStage::Cs => Stage::Compute,
-            HwStage::Ms => Stage::Mesh,
+            HwStage::Ms | HwStage::Gs => Stage::Mesh,
             _ => Stage::Vertex,
         }
     }
@@ -61,12 +61,12 @@ pub fn translate(container: &[u8]) -> Result<Translation, Error> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(victory_shader::ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
     translate_program(&program)
 }
@@ -195,7 +195,7 @@ fn assemble<'a>(
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
         HwStage::Cs => Stage::Compute,
-        HwStage::Ms => Stage::Mesh,
+        HwStage::Ms | HwStage::Gs => Stage::Mesh,
         _ => Stage::Vertex,
     };
     let mut module = Module::new(stage);
@@ -207,6 +207,10 @@ fn assemble<'a>(
         StageIo::Ms(ms) => {
             module.set_local_size(ms.threads.clamp(1, 128), 1, 1);
             module.set_mesh_limits(ms.max_vertices, ms.max_primitives);
+        }
+        _ if stage == Stage::Mesh => {
+            module.set_local_size(64, 1, 1);
+            module.set_mesh_limits(256, 256);
         }
         _ => {}
     }

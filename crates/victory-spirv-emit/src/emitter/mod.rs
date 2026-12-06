@@ -334,7 +334,7 @@ impl<'a> Emitter<'a> {
         match self.program.stage {
             victory_shader::native::HwStage::Ps => Stage::Pixel,
             victory_shader::native::HwStage::Cs => Stage::Compute,
-            victory_shader::native::HwStage::Ms => Stage::Mesh,
+            victory_shader::native::HwStage::Ms | victory_shader::native::HwStage::Gs => Stage::Mesh,
             _ => Stage::Vertex,
         }
     }

@@ -454,11 +454,11 @@ fn make(
     let device = queue.device();
     let layout = layout_with_sets(device, shaders)?;
     // Refuse pipelines carrying stages Vulkan graphics does not translate yet
-    // (amplification, domain, hull, geometry, or mesh unless VICTORY_MESH_SHADERS=1
-    // and VK_EXT_mesh_shader is enabled) instead of skipping the stage and
-    // compiling a broken fragment-only pipeline.
+    // (amplification, domain, hull, geometry, or mesh when disabled via
+    // VICTORY_MESH_SHADERS=0 or unsupported by the device) instead of skipping
+    // the stage and compiling a broken fragment-only pipeline.
     let mesh_enabled = device.extensions.mesh_shader
-        && std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "1");
+        && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0");
     if let Some(stage) = unsupported_graphics_stage(shaders, mesh_enabled) {
         refused(
             shaders,

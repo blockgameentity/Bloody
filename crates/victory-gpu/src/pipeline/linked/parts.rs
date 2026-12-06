@@ -90,6 +90,37 @@ pub(crate) fn pre_raster(
     })
 }
 
+/// The pre-rasterization part of mesh shader `hash` (`VK_EXT_mesh_shader`).
+pub(crate) fn pre_raster_mesh(
+    device: &Device,
+    layout: &Layout,
+    hash: &str,
+    translation: &CachedSpirv,
+) -> Result<Part, String> {
+    let module = device.shader_module(&translation.spirv)?;
+    let stage = Stage {
+        stage: victory_vulkan::warm::stage_of(6)?,
+        module: &module,
+    };
+    let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device))?;
+    Ok(Part {
+        pipeline,
+        stages: vec![(
+            "mesh".to_owned(),
+            hash.to_owned(),
+            translation.spirv.clone(),
+        )],
+        inputs: Vec::new(),
+        description: victory_vulkan::pipeline_binary::PartDescription {
+            kind: "pre-rasterization",
+            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
+                &stage,
+            )],
+            ..Default::default()
+        },
+    })
+}
+
 /// The fragment-shader part of pixel shader `hash`.
 pub(crate) fn fragment(
     device: &Device,

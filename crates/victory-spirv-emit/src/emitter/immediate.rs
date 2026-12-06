@@ -124,6 +124,10 @@ impl<'a> Emitter<'a> {
                 Ok(())
             }
             "s_sendmsg" if (imm & 0xF) == ORDERED_PS_DONE => Ok(()),
+            // `MSG_GS` (2) and `MSG_GS_DONE` (3): legacy GS emit/cut/done
+            // notifications; mesh output counts are already declared via
+            // `GS_ALLOC_REQ` (9) / `OpSetMeshOutputsEXT`.
+            "s_sendmsg" if matches!(imm & 0xF, 2 | 3) => Ok(()),
             "s_endpgm" => {
                 // In the state machine a block may not return: the return
                 // would leave the loop and the switch through an edge that

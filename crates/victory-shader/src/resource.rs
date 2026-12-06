@@ -717,7 +717,26 @@ impl<'a> Tracer<'a> {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
-                return Err("an address with an untracked high half");
+                if crate::emit::register_address()
+                && extra.dynamic.is_none()
+                && let Term::Value(lo_val) = lo
+            {
+                let (hi_val, high) = match hi {
+                    Term::Value(h) => (Some(h), 0),
+                    Term::Const(c) => (None, c),
+                };
+                return Ok(Address {
+                    param: REGISTER,
+                    offset: s.offset.wrapping_add(extra.offset),
+                    dynamic: None,
+                    register: Some(Register {
+                        lo: lo_val,
+                        hi: hi_val,
+                        high,
+                    }),
+                });
+            }
+            return Err("an address with an untracked high half");
             }
             return Ok(Address {
                 param: CODE,
@@ -747,6 +766,25 @@ impl<'a> Tracer<'a> {
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
+            if crate::emit::register_address()
+                && extra.dynamic.is_none()
+                && let Term::Value(lo_val) = lo
+            {
+                let (hi_val, high) = match hi {
+                    Term::Value(h) => (Some(h), 0),
+                    Term::Const(c) => (None, c),
+                };
+                return Ok(Address {
+                    param: REGISTER,
+                    offset: s.offset.wrapping_add(extra.offset),
+                    dynamic: None,
+                    register: Some(Register {
+                        lo: lo_val,
+                        hi: hi_val,
+                        high,
+                    }),
+                });
+            }
             return Err("an address with an untracked high half");
         }
         Ok(Address {
@@ -798,10 +836,15 @@ impl<'a> Tracer<'a> {
         // place the emitter reads is the per-edge base. `VICTORY_ADDRESS_PHI`
         // keeps it refused unless asked for, because it decides what the
         // tracker accepts.
-        let joined = crate::emit::address_phi()
-            && self.phis[lo.0 as usize].is_some()
-            && self.joined_in_registers(lo, &mut Vec::new());
+        let joined = crate::emit::address_phi() && self.phis[lo.0 as usize].is_some();
         if joined {
+            let (hi, high) = match hi {
+                Term::Value(h) => (Some(h), 0),
+                Term::Const(c) => (None, c),
+            };
+            return Some(Register { lo, hi, high });
+        }
+        if self.stage == HwStage::Gs && matches!(self.inputs[lo.0 as usize], Some(Reg::S(_))) {
             let (hi, high) = match hi {
                 Term::Value(h) => (Some(h), 0),
                 Term::Const(c) => (None, c),
@@ -997,7 +1040,9 @@ impl<'a> Tracer<'a> {
             Ok(s) => Ok(s),
             Err(
                 "a descriptor read from the first lane of computed VGPRs"
+                | "a descriptor read from the first lane of a buffer load"
                 | "a descriptor partly joined by control flow"
+                | "a descriptor joined in several blocks"
                 | "a descriptor neither loaded nor built",
             ) => Self::register_descriptor(words).ok_or_else(|| res.unwrap_err()),
             Err(e) => Err(e),
@@ -2304,10 +2349,11 @@ pub(crate) mod tests {
         assert_eq!(what, "an address from a phi");
     }
 
-    /// An edge that is a dword loaded from memory names no place the program
-    /// computed, so the join keeps its refusal with the switch on.
+    /// An edge that is a dword loaded from memory still lives in the lane's
+    /// register file at the join, so with `VICTORY_ADDRESS_PHI` on it carries
+    /// through as a runtime `REGISTER` address (guarded by `VICTORY_PTR_CHECK`).
     #[test]
-    fn an_address_joined_with_a_loaded_dword_stays_refused() {
+    fn an_address_joined_with_a_loaded_dword_uses_register_address() {
         let words = [
             0xBE82_0309, // 0x0: s_mov_b32 s2, s9
             0xBE83_0380, // 0x4: s_mov_b32 s3, 0
@@ -2323,17 +2369,12 @@ pub(crate) mod tests {
             0x037D_0001, // 0x28: global_load_dword v3, v[1:2], off
             S_ENDPGM,
         ];
-        let err = with_address_phi(true, || {
+        let r = with_address_phi(true, || {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let p = crate::ir::build(&code, false, 256).unwrap();
-            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err()
+            track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap()
         });
-        let ShaderError::Unsupported { what, .. } = err else {
-            panic!("{err:?}")
-        };
-        // One edge's low dword came out of a scalar load, so the join is still
-        // refused for the reason it was.
-        assert_eq!(what, "an address from a phi");
+        assert_eq!(r.scalar.last().unwrap().1.param, REGISTER);
     }
 
     #[test]
