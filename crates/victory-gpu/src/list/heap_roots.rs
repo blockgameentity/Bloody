@@ -34,9 +34,18 @@ pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 /// Most descriptors looked at: a heap is a million or so.
 const MOST: u32 = 1 << 21;
 
-/// Descriptors the round-robin looks at per publish, for writes that no
-/// descriptor call announced (a title that copies records as bytes).
+/// Descriptors the round-robin looks at per sweep when O17 fast scan is on
+/// (every ~4 ms, bounded to `high_written + MARGIN`), vs the legacy per-publish
+/// window when `VICTORY_HEAP_SCAN_FAST=0`.
 const WINDOW: usize = 8192;
+const FAST_WINDOW: usize = 1024;
+const FAST_MARGIN: usize = 4096;
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn fast_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0"))
+}
 
 /// Dirty ranges kept before the next publish rescans the whole heap instead.
 const DIRTY_MOST: usize = 1 << 15;
@@ -61,6 +70,10 @@ struct Heap {
     seen: Vec<([u32; 3], State)>,
     /// Where the round-robin goes on from.
     cursor: usize,
+    /// Highest descriptor index announced by `wrote` or observed non-zero.
+    high_written: usize,
+    /// Last time the background round-robin sweep ran (O17 throttle).
+    last_sweep: Option<std::time::Instant>,
     /// Descriptor ranges written since the last publish, `(address, count)`.
     dirty: Vec<(u64, u32)>,
     /// Too many writes to list: everything is looked at.
@@ -73,6 +86,8 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     step: 32,
     seen: Vec::new(),
     cursor: 0,
+    high_written: 0,
+    last_sweep: None,
     dirty: Vec::new(),
     rescan: false,
 });
@@ -100,7 +115,17 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     );
     let count = count.min(MOST);
     crate::counters::heap_set(start, count);
-    *heap = Heap { start, count, step, seen: Vec::new(), cursor: 0, dirty: Vec::new(), rescan: true };
+    *heap = Heap {
+        start,
+        count,
+        step,
+        seen: Vec::new(),
+        cursor: 0,
+        high_written: 0,
+        last_sweep: None,
+        dirty: Vec::new(),
+        rescan: true,
+    };
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Relaxed);
 }
@@ -115,6 +140,8 @@ pub(crate) fn retire(start: u64, count: u32) {
             step: 32,
             seen: Vec::new(),
             cursor: 0,
+            high_written: 0,
+            last_sweep: None,
             dirty: Vec::new(),
             rescan: false,
         };
@@ -129,7 +156,9 @@ pub(crate) fn wrote(at: u64, count: u32) {
         return;
     }
     let mut heap = HEAP.lock();
-    crate::counters::heap_written((at - heap.start) / heap.step.max(1) + u64::from(count));
+    let end = (at - heap.start) / heap.step.max(1) + u64::from(count);
+    crate::counters::heap_written(end);
+    heap.high_written = heap.high_written.max(end as usize);
     if heap.dirty.len() >= DIRTY_MOST {
         heap.rescan = true;
     } else {
@@ -219,13 +248,35 @@ impl Heap {
                     n += 1;
                 }
             }
-            let from = self.cursor % readable;
-            for k in 0..WINDOW.min(readable) {
-                self.check((from + k) % readable, &mut jobs, &mut high);
+            let mut swept = 0usize;
+            if fast_scan() {
+                let now = std::time::Instant::now();
+                let due = self
+                    .last_sweep
+                    .is_none_or(|t| now.duration_since(t) >= SWEEP_INTERVAL);
+                if due {
+                    self.last_sweep = Some(now);
+                    let span = (self.high_written + FAST_MARGIN).min(readable).max(1);
+                    let from = self.cursor % span;
+                    let win = FAST_WINDOW.min(span);
+                    for k in 0..win {
+                        self.check((from + k) % span, &mut jobs, &mut high);
+                    }
+                    self.cursor = (from + win) % span;
+                    swept = win;
+                }
+            } else {
+                let from = self.cursor % readable;
+                let win = WINDOW.min(readable);
+                for k in 0..win {
+                    self.check((from + k) % readable, &mut jobs, &mut high);
+                }
+                self.cursor = (from + win) % readable;
+                swept = win;
             }
-            self.cursor = (from + WINDOW) % readable;
-            looked = n + WINDOW.min(readable);
+            looked = n + swept;
         }
+        self.high_written = self.high_written.max(high);
         crate::counters::heap_nonzero(high as u64);
         crate::counters::memory::read_many(crate::counters::memory::Reader::HeapScan, self.start, looked as u64, 12);
         // A dirty range and the window can name the same descriptor.
@@ -353,6 +404,8 @@ mod tests {
             step: 32,
             seen: Vec::new(),
             cursor: 0,
+            high_written: 0,
+            last_sweep: None,
             dirty: Vec::new(),
             rescan: true,
         }

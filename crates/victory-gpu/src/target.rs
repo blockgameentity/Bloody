@@ -28,6 +28,8 @@ use victory_vulkan::image::{Image, ImageView};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod gpu_detile;
+
 /// One title resource's image on this device, and its whole-resource view.
 pub(crate) struct Target {
     /// The image itself. Wrapped in `Arc` so upload/readback paths can clone a
@@ -119,7 +121,7 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     {
         return None;
     }
-    let description = match desc.vulkan_image() {
+    let mut description = match desc.vulkan_image() {
         Ok(description) => description,
         Err(why) => {
             UNSUPPORTED
@@ -133,6 +135,10 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             return None;
         }
     };
+    if gpu_detile::enabled() && victory_vulkan::image::block_view_format(description.format).is_some()
+    {
+        description.block_view_compatible = true;
+    }
     let create = crate::counters::time(crate::counters::Stage::ImageCreate);
     let image = Image::new(device, description);
     create.done();

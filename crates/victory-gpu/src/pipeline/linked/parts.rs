@@ -40,6 +40,25 @@ macro_rules! cache {
 }
 pub(crate) use cache;
 
+/// Whether to retain SPIR-V bytes on cached GPL `Part`s and `Linked` pipelines
+/// (O6): only needed when `VICTORY_FRAME_DUMP` is active or opted out via
+/// `VICTORY_DROP_SHADER_BYTES=0`.
+fn keep_spirv_bytes() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var_os("VICTORY_FRAME_DUMP").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VICTORY_DROP_SHADER_BYTES").is_some_and(|v| v == "0")
+    })
+}
+
+fn kept_bytes(spirv: &[u8]) -> Vec<u8> {
+    if keep_spirv_bytes() {
+        spirv.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The pre-rasterization part of vertex shader `hash`: `translation` as it
 /// stands (a run has already retyped its integer attributes), and the stage
 /// that completes a rectangle list's fourth corner when `rects`.
@@ -55,12 +74,12 @@ pub(crate) fn pre_raster(
     let mut stages = vec![(
         "vertex".to_owned(),
         hash.to_owned(),
-        translation.spirv.clone(),
+        kept_bytes(&translation.spirv),
     )];
     let rect = if rects {
         let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&translation.vertex_outputs);
         let made = device.shader_module(&spirv)?;
-        stages.push(("rect".to_owned(), String::new(), spirv));
+        stages.push(("rect".to_owned(), String::new(), kept_bytes(&spirv)));
         Some((victory_vulkan::warm::stage_of(4)?, made))
     } else {
         None
@@ -108,7 +127,7 @@ pub(crate) fn pre_raster_mesh(
         stages: vec![(
             "mesh".to_owned(),
             hash.to_owned(),
-            translation.spirv.clone(),
+            kept_bytes(&translation.spirv),
         )],
         inputs: Vec::new(),
         description: victory_vulkan::pipeline_binary::PartDescription {
@@ -139,7 +158,7 @@ pub(crate) fn fragment(
         stages: vec![(
             "pixel".to_owned(),
             hash.to_owned(),
-            translation.spirv.clone(),
+            kept_bytes(&translation.spirv),
         )],
         inputs: Vec::new(),
         description: victory_vulkan::pipeline_binary::PartDescription {

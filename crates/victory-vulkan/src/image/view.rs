@@ -38,6 +38,16 @@ impl ImageView {
         range: vk::ImageSubresourceRange,
         format: vk::Format,
     ) -> Result<ImageView, String> {
+        let d = image.description();
+        if d.block_view_compatible && format == d.format {
+            return ImageView::with_range_and_usage(
+                device,
+                image,
+                range,
+                format,
+                d.usage & !vk::ImageUsageFlags::STORAGE,
+            );
+        }
         let info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -45,6 +55,33 @@ impl ImageView {
             .subresource_range(range);
         // SAFETY: the image is live (borrowed) and the range is inside what
         // it was created with.
+        let view = unsafe { device.device().create_image_view(&info, None) }
+            .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        Ok(ImageView {
+            device: device.device().clone(),
+            view,
+        })
+    }
+
+    /// A view with an explicit range, format, and `VkImageViewUsageCreateInfo`
+    /// subset (required by P5(b) `EXTENDED_USAGE` images so compressed views
+    /// omit `STORAGE` and block-texel views carry only `STORAGE`).
+    pub fn with_range_and_usage(
+        device: &Device,
+        image: &Image,
+        range: vk::ImageSubresourceRange,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<ImageView, String> {
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(image.handle())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(range);
+        info.p_next = std::ptr::from_mut(&mut usage_info).cast();
+        // SAFETY: the image is live (borrowed), `usage_info` outlives the call,
+        // and the range is inside what the image was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
         Ok(ImageView {

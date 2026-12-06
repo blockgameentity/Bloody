@@ -149,6 +149,51 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
     1
 }
 
+#[cfg(target_os = "linux")]
+fn hugepages_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0"))
+}
+
+#[cfg(target_os = "linux")]
+fn memfd_punch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_MEMFD_PUNCH").is_some_and(|v| v == "0"))
+}
+
+/// O6: Reclaims freed 64 KiB pages inside still-live `memfd` backings by
+/// coalescing contiguous runs and issuing `FALLOC_FL_PUNCH_HOLE`.
+#[cfg(target_os = "linux")]
+fn punch_freed_pages(gone: &[PageSlice]) {
+    if gone.is_empty() || !memfd_punch_enabled() {
+        return;
+    }
+    let mut i = 0usize;
+    while i < gone.len() {
+        let first = &gone[i];
+        let mut run = 1usize;
+        while i + run < gone.len()
+            && Arc::ptr_eq(&first.backing, &gone[i + run].backing)
+            && gone[i + run].index == first.index + run
+        {
+            run += 1;
+        }
+        // If `first.backing` has other live references (otherwise dropping it
+        // closes the fd and reclaims everything automatically), punch the hole.
+        if Arc::strong_count(&first.backing) > run {
+            unsafe {
+                libc::fallocate(
+                    first.backing.fd,
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    (first.index * PAGE) as libc::off_t,
+                    (run * PAGE) as libc::off_t,
+                );
+            }
+        }
+        i += run;
+    }
+}
+
 /// `XMemFreePhysicalPages(n, pages) -> BOOL`.
 pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i32 {
     if pages.is_null() {
@@ -158,6 +203,8 @@ pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i3
     let mut t = table().write();
     let gone: Vec<PageSlice> = numbers.iter().filter_map(|&num| t.remove(num)).collect();
     drop(t);
+    #[cfg(target_os = "linux")]
+    punch_freed_pages(&gone);
     drop(gone);
     1
 }
@@ -349,15 +396,19 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
             }
         }
         let addr = (base + i * PAGE) as *mut c_void;
+        let bytes = run * PAGE;
         unsafe {
             libc::mmap(
                 addr,
-                run * PAGE,
+                bytes,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 first.backing.fd,
                 (first.index * PAGE) as libc::off_t,
             );
+            if bytes >= 2 * 1024 * 1024 && hugepages_enabled() {
+                libc::madvise(addr, bytes, libc::MADV_HUGEPAGE);
+            }
         }
         super::alias::record(addr as usize, first, run);
         i += run;

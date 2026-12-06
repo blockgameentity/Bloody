@@ -224,6 +224,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_limits: (u32, u32),
     /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
     pub(crate) mesh_sync: Option<Id>,
+    /// P1 `SPV_EXT_descriptor_heap` chain when `VICTORY_DESC_HEAP=1`.
+    pub(crate) desc_heap: Option<heap_chain::HeapChain>,
 }
 
 impl<'a> Emitter<'a> {
@@ -316,6 +318,7 @@ impl<'a> Emitter<'a> {
             helpers: memory_guard::HelperFns::default(),
             mesh_limits: (256, 256),
             mesh_sync: None,
+            desc_heap: None,
         }
     }
 
@@ -439,6 +442,21 @@ impl<'a> Emitter<'a> {
                 let lds_arr = module.builder().array(u32_ty, memory::LDS_DWORDS);
                 self.shared = Some(module.global(lds_arr, StorageClass::Workgroup).id);
             }
+        }
+        if std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1") {
+            let b = module.builder();
+            b.require_version(0x0001_0600);
+            b.extension("SPV_KHR_untyped_pointers");
+            b.extension("SPV_EXT_descriptor_heap");
+            b.capability(victory_spirv::ops::Capability::UntypedPointersKHR);
+            b.capability(victory_spirv::ops::Capability::DescriptorHeapEXT);
+            let heap = b.untyped_variable(StorageClass::UniformConstant, None);
+            b.decorate(
+                heap,
+                Decoration::BuiltIn,
+                &[victory_spirv::enums::BuiltIn::ResourceHeapEXT as u32],
+            );
+            self.desc_heap = Some(heap_chain::HeapChain::declare(b, heap));
         }
         self.declare_ptr_check(module);
     }

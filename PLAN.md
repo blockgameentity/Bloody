@@ -1,6 +1,6 @@
 # PLAN: Unified Architecture, Bring-Up & Optimization Roadmap (Vulkan 1.4)
 
-Status: **Revision 8, 2026-12-06** (fused `PLAN.md` + `PLAN_GEMINI.md`, updated with load-time wins, deadlock-free `Stage::Mesh`, 99.3% shader translation, and O16/O17 bottlenecks from `world-rel-15`).
+Status: **Revision 9, 2026-12-06** (100% `shaders.rpf` translation `26,503/26,503`, O16 Mesh GPL, O10 binary-search `ptr_check`, O17 `heap_roots`, P5(b) GPU detile, O9 post-dominator fix, O5 hugepages, O6 punch-hole/shader-byte drop, O11 barrier coalescing — all ON by default with opt-out switches).
 
 This document is the single roadmap for **Bloody**:
 - **Part I (Bring-Up & Core Architecture — P1–P12, R3–R8):** Remaining work to reach visually complete, stable 3D world gameplay on Vulkan 1.4 with bounded RAM/VRAM and full fallback parity.
@@ -24,7 +24,12 @@ The following foundation work is landed, tested, and verified on the RTX 4090 (d
   - `Operands` spill fix, connected-component structurizer `Bools::meet`, `ptr_check` `DONT_INLINE` helpers (`CS_Tree_BatchCull` 2.12 MB → 1.13 MB, 0 `OpUDiv`, 2 `OpLoopMerge`), barycentrics, `StorageImageWriteWithoutFormat` + full `image_store` variants (`dmask`, `d16`, `_mip`/`_pck`, 1D/2D/3D).
   - Linux `ExecuteIndirect` (`Draw`, `DrawIndexed`, `Dispatch`, `DispatchSingle`, `DispatchMesh`, counted and uncounted).
   - `VK_EXT_mesh_shader` device/pipeline/command support + `Stage::Mesh` SPIR-V (`SPV_EXT_mesh_shader`) + `DispatchMesh` / `DispatchMeshX`, with deadlock-free uniform `mesh_sync_step` barriers/`OpSetMeshOutputsEXT`, `s_barrier`/`s_sendmsg` block splitting, `Stage::Mesh` Workgroup LDS, and `CommandBuffer::can_draw_mesh()` pipeline-type guard (0 Xids, 0 VUIDs in 150 s live 3D world soak `world-rel-15`).
-  - Dynamic `s_setpc_b64` + runtime `REGISTER` descriptor fallback + loop-carried register-phi tracking: **100% of VS/PS/CS/MS shaders** in `shaders.rpf` translate and pass `spirv-val` (only the 195 GS/HS/DS-only containers remain).
+  - Dynamic `s_setpc_b64` + runtime `REGISTER` descriptor fallback + loop-carried register-phi tracking: **100.000% of `shaders.rpf` (`26,503 / 26,503`, `0` refusals)** translate and pass `spirv-val`.
+  - **O16 Mesh GPL** (`VK_EXT_graphics_pipeline_library` 3-part `[pre-raster mesh, fragment, output]` — cut compile time 6.5× `322.7 s → 49.7 s`, `< 45 µs` fast links).
+  - **O10 branchless binary-search `ptr_check_admits`** (`MAX_ENTRIES=256`, ≤9 steps vs 256), `Stage::Mesh` `2048` step budget, and **O9 immediate post-dominator fix** (`size > best` in `structure.rs`, verified `26,503/26,503` `spirv-val`-clean).
+  - **P5(b) GPU Texture Detile** (ON by default, `VICTORY_TEX_GPU_DETILE=0` off): `victory-spirv` compute shaders (`R32G32_UINT` / `R32G32B32A32_UINT`), `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` images, BDA-covered P3 reads + cached pattern tables, async timeline-tracked compute dispatch in `victory-vulkan::detile`, automatic CPU fallback.
+  - **O17 `heap_roots` throttled bounded scan** (ON by default, `VICTORY_HEAP_SCAN_FAST=0` off), **O11 adjacent barrier coalescing** in `Stream` (ON by default, `VICTORY_BARRIER_COALESCE=0` off), **O5 `MADV_HUGEPAGE`** on `>= 2 MiB` mappings (ON by default, `VICTORY_HUGEPAGES=0` off), **O6 `FALLOC_FL_PUNCH_HOLE`** on freed `memfd` pages + **`VICTORY_DROP_SHADER_BYTES`** on cached GPL `Part`s (both ON by default), and **P3 dynamic RAM-scaled import cap** (`16 GiB` on 32 GiB RAM).
+  - **P1 Descriptor Heap Emitter** (`VICTORY_DESC_HEAP=1` opt-in until Vulkan heap bind side is wired).
 - **Load-Time & Threading Fixes (2026-12-06, cut world entry ~120–174 s → ~55–90 s):**
   - `stamp_slot` settled empty/non-record slots as `Stamp::Done` (62.6× fewer calls: `231.8M → 3.70M`; `publish` p99 `851 µs → 131 µs`).
   - `Target.image` wrapped in `Arc<Image>`; CPU detile & `upload_levels` moved outside `TARGETS.lock()`.

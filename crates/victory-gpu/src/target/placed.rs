@@ -64,36 +64,37 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         return None;
     }
     image(device, key as This, desc)?;
-    let img_desc = {
+    let (img, img_desc) = {
         let targets = TARGETS.lock();
-        targets.as_ref()?.get(&key)?.image.description()
+        let img = std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image);
+        let d = img.description();
+        (img, d)
     };
-    let detiling = crate::counters::time(crate::counters::Stage::Detile);
-    let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
-    let rest = levels(addr, desc, img_desc, base);
-    detiling.done();
-    let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
-    if let Some(detiled) = &mip0 {
-        if detiled.is_none() {
-            crate::counters::memory::read(crate::counters::memory::Reader::Upload, addr, needed);
+    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &img, addr, desc, base);
+    if !gpu_detiled {
+        let detiling = crate::counters::time(crate::counters::Stage::Detile);
+        let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
+        let rest = levels(addr, desc, img_desc, base);
+        detiling.done();
+        let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
+        if let Some(detiled) = &mip0 {
+            if detiled.is_none() {
+                crate::counters::memory::read(crate::counters::memory::Reader::Upload, addr, needed);
+            }
+            // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
+            let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
+            levels.push(((0, 0), detiled.as_deref().unwrap_or(raw)));
+        } else if rest.is_empty() {
+            return None;
         }
-        // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
-        let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
-        levels.push(((0, 0), detiled.as_deref().unwrap_or(raw)));
-    } else if rest.is_empty() {
-        return None;
-    }
-    levels.extend(rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
-    let img = {
-        let targets = TARGETS.lock();
-        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
-    };
-    let uploading = crate::counters::time(crate::counters::Stage::Upload);
-    let sent = victory_vulkan::upload::upload_levels(device, &img, &levels);
-    uploading.done();
-    if let Err(why) = sent {
-        tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
-        return None;
+        levels.extend(rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
+        let uploading = crate::counters::time(crate::counters::Stage::Upload);
+        let sent = victory_vulkan::upload::upload_levels(device, &img, &levels);
+        uploading.done();
+        if let Err(why) = sent {
+            tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
+            return None;
+        }
     }
     let raw = {
         let mut targets = TARGETS.lock();

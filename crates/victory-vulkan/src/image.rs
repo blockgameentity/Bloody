@@ -25,7 +25,7 @@ use crate::device::Device;
 mod description;
 mod view;
 
-pub use description::{Description, default_usage};
+pub use description::{Description, block_view_format, default_usage};
 pub use view::{ImageView, Sampler, SamplerDescription};
 
 use description::{optimal_features, supported_usage};
@@ -98,6 +98,22 @@ impl Image {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
         description.usage = supported_usage(description.usage, features);
+        // P5(b): BC images written by the GPU detile compute shader need
+        // `STORAGE` via `EXTENDED_USAGE` (carried only on the uncompressed
+        // `R32G32_UINT` / `R32G32B32A32_UINT` view; stripped on compressed
+        // views via `VkImageViewUsageCreateInfo`).
+        if description.block_view_compatible {
+            let ok = block_view_format(description.format).is_some_and(|vf| {
+                features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+                    && optimal_features(device, vf)
+                        .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+            });
+            if ok {
+                description.usage |= vk::ImageUsageFlags::STORAGE;
+            } else {
+                description.block_view_compatible = false;
+            }
+        }
         // `maintenance4` sizes the image before it exists; without it the
         // image is created first and asked afterwards (`PLAN.md` §2.1).
         let info = description.create_info();

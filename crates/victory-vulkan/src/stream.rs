@@ -596,6 +596,58 @@ impl Command {
     }
 }
 
+/// Whether O11 adjacent-barrier coalescing is on (default on;
+/// `VICTORY_BARRIER_COALESCE=0` opts out).
+fn barrier_coalesce_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_BARRIER_COALESCE").is_some_and(|v| v == "0"))
+}
+
+/// Returns `true` when `next` can be merged into a preceding `Command::Barrier`
+/// without reordering two layout transitions on the same `vk::Image`.
+fn can_coalesce_barriers(prev: &[Barrier], next: &[Barrier]) -> bool {
+    for b in next {
+        if let Barrier::Image { image, .. } = b {
+            let collides = prev
+                .iter()
+                .any(|p| matches!(p, Barrier::Image { image: pi, .. } if pi == image));
+            if collides {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Merges `next` into `prev`: `Barrier::Memory` masks are bitwise-ORed into an
+/// existing memory barrier in `prev`, and non-conflicting image barriers are
+/// appended into the same `vkCmdPipelineBarrier2` batch.
+fn coalesce_barriers(prev: &mut Vec<Barrier>, next: Vec<Barrier>) {
+    for b in next {
+        match b {
+            Barrier::Memory {
+                src_access,
+                dst_access,
+            } => {
+                if let Some(Barrier::Memory {
+                    src_access: ps,
+                    dst_access: pd,
+                }) = prev.iter_mut().find(|p| matches!(p, Barrier::Memory { .. }))
+                {
+                    *ps |= src_access;
+                    *pd |= dst_access;
+                } else {
+                    prev.push(Barrier::Memory {
+                        src_access,
+                        dst_access,
+                    });
+                }
+            }
+            Barrier::Image { .. } => prev.push(b),
+        }
+    }
+}
+
 /// A recorded sequence of [`Command`]s: what a console command list holds.
 ///
 /// Appending is a `Vec` push; a stream can be built with no device, no pool
@@ -617,17 +669,31 @@ impl Stream {
         self.commands.extend(commands);
     }
 
-    /// Appends one command.
+    /// Appends one command, coalescing adjacent `Command::Barrier` batches
+    /// when O11 barrier coalescing is enabled (`VICTORY_BARRIER_COALESCE=0`
+    /// opts out).
     pub fn push(&mut self, command: Command) {
+        if let Command::Barrier(barriers) = command {
+            self.barrier(barriers);
+            return;
+        }
         self.commands.push(command);
     }
 
-    /// Appends a barrier set, dropping an empty one: a list that records no
-    /// barrier is not a list that records an empty barrier.
+    /// Appends a barrier set, dropping an empty one and coalescing with a
+    /// preceding `Command::Barrier` when no image transition conflicts.
     pub fn barrier(&mut self, barriers: Vec<Barrier>) {
-        if !barriers.is_empty() {
-            self.commands.push(Command::Barrier(barriers));
+        if barriers.is_empty() {
+            return;
         }
+        if barrier_coalesce_enabled()
+            && let Some(Command::Barrier(prev)) = self.commands.last_mut()
+            && can_coalesce_barriers(prev, &barriers)
+        {
+            coalesce_barriers(prev, barriers);
+            return;
+        }
+        self.commands.push(Command::Barrier(barriers));
     }
 
     /// The commands, in the order they were recorded.
@@ -1554,5 +1620,67 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "no two variants share a name");
         assert!(names.iter().all(|n| !n.is_empty()));
+    }
+
+    #[test]
+    fn adjacent_memory_barriers_coalesce_with_ored_masks() {
+        let mut stream = Stream::new();
+        stream.barrier(vec![Barrier::Memory {
+            src_access: vk::AccessFlags2::SHADER_WRITE,
+            dst_access: vk::AccessFlags2::SHADER_READ,
+        }]);
+        stream.barrier(vec![Barrier::Memory {
+            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+            dst_access: vk::AccessFlags2::UNIFORM_READ,
+        }]);
+        assert_eq!(stream.len(), 1);
+        let Command::Barrier(bs) = &stream.commands()[0] else {
+            panic!("expected coalesced barrier");
+        };
+        assert_eq!(bs.len(), 1);
+        let Barrier::Memory {
+            src_access,
+            dst_access,
+        } = bs[0]
+        else {
+            panic!("expected memory barrier");
+        };
+        assert_eq!(
+            src_access,
+            vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE
+        );
+        assert_eq!(
+            dst_access,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::UNIFORM_READ
+        );
+    }
+
+    #[test]
+    fn image_barriers_on_distinct_images_coalesce_but_same_image_does_not() {
+        use ash::vk::Handle;
+        let img_a = vk::Image::from_raw(10);
+        let img_b = vk::Image::from_raw(20);
+        let mk = |image| Barrier::Image {
+            image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            from: vk::ImageLayout::UNDEFINED,
+            to: vk::ImageLayout::GENERAL,
+            src: vk::PipelineStageFlags2::ALL_COMMANDS,
+            dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+            src_access: vk::AccessFlags2::MEMORY_WRITE,
+            dst_access: vk::AccessFlags2::MEMORY_READ,
+        };
+        let mut stream = Stream::new();
+        stream.barrier(vec![mk(img_a)]);
+        stream.barrier(vec![mk(img_b)]);
+        assert_eq!(stream.len(), 1, "distinct images merge into one barrier batch");
+        let Command::Barrier(bs) = &stream.commands()[0] else {
+            panic!("expected barrier");
+        };
+        assert_eq!(bs.len(), 2);
+
+        // A second transition on img_a must start a fresh Command::Barrier.
+        stream.barrier(vec![mk(img_a)]);
+        assert_eq!(stream.len(), 2, "same image keeps sequential barrier order");
     }
 }

@@ -229,9 +229,9 @@ fn post_dominators(n: usize, successors: &[Vec<usize>]) -> Vec<Vec<u64>> {
 /// The immediate post-dominator of block `i`: the first block every path
 /// from it reaches.
 ///
-/// The strict post-dominators of `i` are nested; the nearest is the one with
-/// the fewest post-dominators of its own, which is the one with the smallest
-/// popcount.
+/// The strict post-dominators of `i` are nested; the nearest is the one that
+/// still reaches every farther post-dominator, which is the one with the
+/// *largest* popcount.
 fn immediate(post: &[Vec<u64>], i: usize) -> Option<usize> {
     let n = post.len();
     let set = post.get(i)?;
@@ -241,7 +241,7 @@ fn immediate(post: &[Vec<u64>], i: usize) -> Option<usize> {
             continue;
         }
         let size: u32 = post[candidate].iter().map(|w| w.count_ones()).sum();
-        if best.is_none_or(|(best, _)| size < best) {
+        if best.is_none_or(|(best, _)| size > best) {
             best = Some((size, candidate));
         }
     }

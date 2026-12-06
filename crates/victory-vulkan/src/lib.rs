@@ -28,6 +28,7 @@ pub mod copy_region;
 pub mod depth_stencil;
 pub mod desc_heap;
 pub mod descriptor;
+pub mod detile;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;

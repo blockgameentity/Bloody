@@ -30,6 +30,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_PTR_CHECK",
+    "VICTORY_DESC_HEAP",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

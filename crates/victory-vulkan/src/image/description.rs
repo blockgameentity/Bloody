@@ -26,6 +26,11 @@ pub struct Description {
     /// `PLAN.md` §10: an image above 64 MiB, or one whose driver requirements
     /// say so, is dedicated whatever this says.
     pub prefers_dedicated: bool,
+    /// P5(b): create a block-compressed image with
+    /// `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` and
+    /// `STORAGE` usage so a compute shader can detile directly into its
+    /// `R32G32_UINT` / `R32G32B32A32_UINT` block-texel view.
+    pub block_view_compatible: bool,
 }
 
 impl Description {
@@ -43,7 +48,15 @@ impl Description {
             layers: 1,
             usage: default_usage(),
             prefers_dedicated: false,
+            block_view_compatible: false,
         }
+    }
+
+    /// Enables P5(b) block-texel storage views when the format is BC1..BC7
+    /// and the adapter supports `STORAGE_IMAGE` on the uncompressed view.
+    pub fn with_block_view(mut self) -> Description {
+        self.block_view_compatible = true;
+        self
     }
 
     /// The same image, asking for an allocation of its own (`PLAN.md` §10).
@@ -85,7 +98,15 @@ impl Description {
 
     /// The `VkImageCreateInfo` this description states.
     pub fn create_info(&self) -> vk::ImageCreateInfo<'static> {
+        let flags = if self.block_view_compatible {
+            vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
+                | vk::ImageCreateFlags::MUTABLE_FORMAT
+                | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else {
+            vk::ImageCreateFlags::empty()
+        };
         vk::ImageCreateInfo::default()
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(self.format)
             .extent(vk::Extent3D {
@@ -106,6 +127,32 @@ impl Description {
             .usage(self.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
+    }
+}
+
+/// The uncompressed integer view format paired with a BC1..BC7 image for
+/// P5(b) GPU detile (`R32G32_UINT` for 8-byte blocks, `R32G32B32A32_UINT` for
+/// 16-byte blocks), or `None` for non-BC formats.
+pub fn block_view_format(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    match format {
+        F::BC1_RGB_UNORM_BLOCK
+        | F::BC1_RGB_SRGB_BLOCK
+        | F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK
+        | F::BC4_UNORM_BLOCK
+        | F::BC4_SNORM_BLOCK => Some(F::R32G32_UINT),
+        F::BC2_UNORM_BLOCK
+        | F::BC2_SRGB_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC3_SRGB_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK
+        | F::BC7_SRGB_BLOCK => Some(F::R32G32B32A32_UINT),
+        _ => None,
     }
 }
 

@@ -1404,6 +1404,27 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     address
 }
 
+/// Returns the 64-bit GPU device address of `address` ONLY when the entire
+/// byte range `address .. address + size` lies inside a mirrored heap or an
+/// imported memory range (P3). Used by P5(b) GPU detile so the compute shader
+/// never dereferences an unimported host address.
+pub(crate) fn device_address_covered(address: u64, size: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    if let Some((range, &(_, device))) = MIRRORS.lock().get_key_value(&address) {
+        if range.end.saturating_sub(address) >= size {
+            return Some(device + (address - range.start));
+        }
+    }
+    if let Some((range, &(_, device, _))) = IMPORTS.lock().get_key_value(&address) {
+        if range.end.saturating_sub(address) >= size {
+            return Some(device + (address - range.start));
+        }
+    }
+    None
+}
+
 /// Whether an imported range covers `address .. address + size`, and by how
 /// much it misses when it does not.
 ///
