@@ -170,6 +170,12 @@ fn main() -> Result<()> {
             );
             let shown_cache =
                 victory_shaders::fast_cache::spirv_cache_dir().unwrap_or_else(|| cache_dir.clone());
+            if let Some(fast_dir) = victory_shaders::fast_cache::spirv_cache_dir()
+                && victory_shaders::packfile::enabled()
+                && let Ok(packed) = victory_shaders::packfile::rebuild(&fast_dir)
+            {
+                println!("  packfile: {} entries ({}/shaders.pack)", packed, fast_dir.display());
+            }
             println!("  cache: {}", shown_cache.display());
             // What to implement next, in order. A refusal count says a build
             // is not done; this says which instruction, so the top line is

@@ -110,8 +110,15 @@ fn entry_path(dir: &std::path::Path, hash: &str) -> PathBuf {
 }
 
 /// Loads a cached SPIR-V entry by hex `hash`, if present and valid.
+/// Checks the O8 single `mmap` packfile (`shaders.pack`) first, falling back
+/// to per-file `<prefix>/<hash>.zst`.
 pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
     let dir = spirv_cache_dir()?;
+    if let Some(bytes) = crate::packfile::load_bytes(&dir, hash)
+        && let Ok(entry) = decode_zstd(&bytes)
+    {
+        return Some(entry);
+    }
     let bytes = std::fs::read(entry_path(&dir, hash)).ok()?;
     decode_zstd(&bytes).ok()
 }

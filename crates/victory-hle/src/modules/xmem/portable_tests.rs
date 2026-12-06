@@ -117,6 +117,35 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mem_decommit_zeroes_subrange_and_keeps_reservation_alive() {
+        const MEM_DECOMMIT: u32 = 0x4000;
+        let size = 3 * 4096;
+        // SAFETY: fresh 3-page reservation, released below.
+        let base = unsafe {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!base.is_null());
+        let ptr = base as *mut u8;
+        // SAFETY: all 3 pages are mapped read-write.
+        unsafe {
+            std::ptr::write_bytes(ptr, 0xAA, size);
+            // Decommit only the middle page.
+            assert_eq!(XMemVirtualFree(ptr.add(4096).cast(), 4096, MEM_DECOMMIT), 1);
+            assert_eq!(ptr.read(), 0xAA, "first page untouched");
+            assert_eq!(ptr.add(4096).read(), 0x00, "middle page zeroed by MADV_DONTNEED");
+            assert_eq!(ptr.add(8192).read(), 0xAA, "third page untouched");
+            assert_eq!(XMemVirtualFree(base, 0, MEM_RELEASE), 1);
+        }
+    }
+
     /// Physical pages allocate sparse memfd-backed 64 KiB pages with 16-aligned frame numbers.
     #[test]
     fn physical_pages_allocate_and_free() {

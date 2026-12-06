@@ -1580,9 +1580,88 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     Some(import.buffer)
 }
 
+/// Fast O(log N) VMA lookup via Linux 6.11+ `PROCMAP_QUERY` ioctl on a cached
+/// `/proc/self/maps` fd (~1-2 us vs ~4.2 ms text parsing of 27k lines).
+/// Returns `Ok(Some((start, end)))` on hit, `Ok(None)` on `ENOENT` (unmapped),
+/// or `Err(())` when the kernel does not support `PROCMAP_QUERY` (fallback).
+#[cfg(target_os = "linux")]
+fn procmap_query_range(address: u64) -> Result<Option<(u64, u64)>, ()> {
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[repr(C)]
+    struct ProcmapQuery {
+        size: u64,
+        query_flags: u64,
+        query_addr: u64,
+        vma_start: u64,
+        vma_end: u64,
+        vma_flags: u64,
+        vma_page_size: u64,
+        vma_offset: u64,
+        inode: u64,
+        dev_major: u32,
+        dev_minor: u32,
+        vma_name_size: u32,
+        build_id_size: u32,
+        vma_name_addr: u64,
+        build_id_addr: u64,
+    }
+
+    const PROCMAP_QUERY: u64 = 0xC068_6611; // _IOWR('f', 17, 104)
+    static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    if UNSUPPORTED.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    static MAPS_FD: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let fd = MAPS_FD
+        .get_or_init(|| std::fs::File::open("/proc/self/maps").ok())
+        .as_ref()
+        .ok_or(())?
+        .as_raw_fd();
+
+    let mut q = ProcmapQuery {
+        size: std::mem::size_of::<ProcmapQuery>() as u64,
+        query_flags: 0,
+        query_addr: address,
+        vma_start: 0,
+        vma_end: 0,
+        vma_flags: 0,
+        vma_page_size: 0,
+        vma_offset: 0,
+        inode: 0,
+        dev_major: 0,
+        dev_minor: 0,
+        vma_name_size: 0,
+        build_id_size: 0,
+        vma_name_addr: 0,
+        build_id_addr: 0,
+    };
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    // SAFETY: `fd` is an open `/proc/self/maps` descriptor and `q` matches
+    // Linux's `struct procmap_query` (104 bytes) with `size` initialized.
+    let rc = unsafe { ioctl(fd, PROCMAP_QUERY, &mut q as *mut ProcmapQuery) };
+    if rc == 0 {
+        return Ok(Some((q.vma_start, q.vma_end)));
+    }
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if err == 2 /* ENOENT */ {
+        return Ok(None);
+    }
+    UNSUPPORTED.store(true, Ordering::Relaxed);
+    Err(())
+}
+
 /// The host mapping that holds `address`, from `/proc/self/maps`:
 /// `(start, end)` of the range the kernel has there.
 pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    if let Ok(res) = procmap_query_range(address) {
+        return res;
+    }
     use std::io::BufRead;
     let file = std::fs::File::open("/proc/self/maps").ok()?;
     for line in std::io::BufReader::new(file).lines() {

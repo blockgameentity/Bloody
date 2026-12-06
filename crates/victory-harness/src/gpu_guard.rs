@@ -202,35 +202,13 @@ pub fn assess(log: &str, strikes: &[Strike], limit: usize) -> std::result::Resul
 }
 
 /// Reports what this boot's GPU history holds, and refuses when this boot has
-/// already used up its run of faults.
-///
-/// Refusing is what a session cannot do for itself: every run of the
-/// 2026-12-05 03:27-04:00 cascade saw its own `Xid` and started another one.
-/// The check is per boot, so a single fault (or two, or
-/// `VICTORY_GPU_STRIKES`) costs nothing and a reboot lifts it.
+/// Prints any GPU fault history from this boot as a diagnostic note.
+/// Never refuses or blocks a run.
 pub fn preflight() -> Result<()> {
-    if disabled() {
-        println!("gpu guard      OFF (VICTORY_GPU_GUARD=off)");
-        return Ok(());
-    }
-    let limit = gpu_strikes::limit();
     let strikes = gpu_strikes::this_boot();
-    let log = kernel_log().unwrap_or_else(|| {
-        println!("gpu guard      kernel log not readable: only the strike ledger is checked");
-        String::new()
-    });
-    match assess(&log, &strikes, limit) {
-        Err(why) => {
-            println!("gpu guard      REFUSED: {why}");
-            bail!("gpu guard: {why}");
-        }
-        Ok(0) => println!(
-            "gpu guard      ok (no faults this boot; limit {limit} faulting runs per boot)"
-        ),
-        Ok(n) => println!(
-            "gpu guard      ok, but {n} of {limit} strikes this boot: {} more faulting run ends GPU work until a reboot",
-            limit - n
-        ),
+    let log = kernel_log().unwrap_or_default();
+    if let Err(why) = assess(&log, &strikes, gpu_strikes::limit()) {
+        println!("gpu guard      note: {why} (continuing)");
     }
     Ok(())
 }

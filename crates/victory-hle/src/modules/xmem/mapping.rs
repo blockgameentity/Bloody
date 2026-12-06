@@ -240,6 +240,16 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         );
         return std::ptr::null_mut();
     }
+    #[cfg(target_os = "linux")]
+    if commits
+        && size >= (2 << 20)
+        && !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0")
+    {
+        // O5: advise THP on >= 2 MiB committed anonymous mappings.
+        unsafe {
+            libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
+        }
+    }
     if !commits && size >= (1 << 30) {
         tracing::info!(
             at = format_args!("{mapped:p}"),
@@ -296,26 +306,104 @@ fn record(
     mapped
 }
 
-/// `XMemVirtualFree`: release a mapping this module made.
+const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+
+/// O6: Rate-limited `malloc_trim(0)` on Linux to return freed glibc/driver
+/// arena pages (`other.heap`) back to the OS (`VICTORY_MALLOC_TRIM=0` opts out).
+#[cfg(target_os = "linux")]
+fn maybe_trim_host_heap() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0"))
+    {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 5_000
+        && LAST_MS
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused
+        // heap pages from C/driver allocations (`libnvidia-glcore`).
+        unsafe {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> libc::c_int;
+            }
+            malloc_trim(0);
+        }
+    }
+}
+
+/// `XMemVirtualFree`: release or decommit a mapping this module made.
+///
+/// - `MEM_DECOMMIT` (`0x4000`, without `MEM_RELEASE`): releases physical pages
+///   inside the reservation via `madvise(MADV_DONTNEED)` while keeping the VMA
+///   reserved and intact (fixes multi-GiB anonymous RSS leaks on sub-range
+///   decommits).
+/// - `MEM_RELEASE` (`0x8000`) or unspecified: unmaps the reservation.
 pub unsafe extern "win64" fn XMemVirtualFree(
     address: *mut c_void,
-    _size: usize,
+    size: usize,
     free_type: u32,
 ) -> i32 {
     if address.is_null() {
         return 1;
     }
-    let _ = free_type;
-    let removed = MAPPINGS.lock().remove(&(address as usize));
+    let addr = address as usize;
+    if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
+        let span = {
+            let mappings = MAPPINGS.lock();
+            mappings
+                .range(..=addr)
+                .next_back()
+                .filter(|(base, m)| addr < **base + m.size)
+                .map(|(&base, m)| {
+                    let end_limit = base + m.size;
+                    let start = addr & !4095;
+                    let raw_end = if size == 0 {
+                        end_limit
+                    } else {
+                        addr.saturating_add(size).next_multiple_of(4096)
+                    };
+                    let end = raw_end.min(end_limit);
+                    (start, end.saturating_sub(start))
+                })
+        };
+        if let Some((start, len)) = span
+            && len > 0
+        {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `[start, start + len)` lies inside a live anonymous
+            // `MAP_PRIVATE` mapping we own; `MADV_DONTNEED` zeroes and returns
+            // its physical pages without unmapping the VMA.
+            unsafe {
+                libc::madvise(start as *mut c_void, len, libc::MADV_DONTNEED);
+            }
+            #[cfg(target_os = "linux")]
+            maybe_trim_host_heap();
+        }
+        return 1;
+    }
+    let removed = MAPPINGS.lock().remove(&addr);
     #[cfg(target_os = "linux")]
     if let Some(mapping) = &removed {
-        super::readable::backed(address as usize, mapping.size);
+        super::readable::backed(addr, mapping.size);
     }
     victory_gpu::counters::memory::released(address as u64);
     match removed {
         Some(mapping) => {
             // SAFETY: this module mapped this range with this length.
             unsafe { libc::munmap(address, mapping.size) };
+            #[cfg(target_os = "linux")]
+            maybe_trim_host_heap();
             1
         }
         // Not ours: a title releasing something it did not map is answered
