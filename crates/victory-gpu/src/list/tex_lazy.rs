@@ -295,6 +295,51 @@ pub(super) fn store_slot(slot: u64, value: u32) {
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
 }
 
+/// Clears `+24..+32` to zero when queueing a deferred `View::Placed` slot so
+/// [`cas_slot_from_zero`] can detect if the guest reuses the page for a
+/// 64-bit pointer (e.g. the allocator's cleanup node at `page_end - 0x48`)
+/// without touching `+0..+12`.
+fn clear_slot_qword(slot: u64) {
+    let at = slot + 24;
+    // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
+    unsafe {
+        if at.is_multiple_of(8) {
+            AtomicU64::from_ptr(at as *mut u64).store(0, Release);
+        } else {
+            (at as *mut u64).write_unaligned(0);
+        }
+    }
+    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
+}
+
+/// Atomically stores `value` into `+24..+32` ONLY if all 8 bytes are still 0.
+/// Returns `false` if the guest overwrote `+24..+32` while the worker ran.
+fn cas_slot_from_zero(slot: u64, value: u32) -> bool {
+    let at = slot + 24;
+    // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
+    let ok = unsafe {
+        if at.is_multiple_of(8) {
+            AtomicU64::from_ptr(at as *mut u64)
+                .compare_exchange(
+                    0,
+                    u64::from(value),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        } else if (at as *const u64).read_unaligned() == 0 {
+            (at as *mut u64).write_unaligned(u64::from(value));
+            true
+        } else {
+            false
+        }
+    };
+    if ok {
+        crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
+    }
+    ok
+}
+
 /// Whether a 32-byte descriptor slot at `slot` lies in readable memory.
 pub(super) fn slot_readable(slot: u64) -> bool {
     slot >= 0x10000
@@ -350,8 +395,10 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
         let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
         let result = wants.owe(slot, want, Instant::now(), &mut dropped);
         // Under the lock, so a worker's store cannot land between the queue
-        // saying "owed" and the stand-in going in.
-        store_slot(slot, 0);
+        // saying "owed" and the stand-in going in. Clear all 8 bytes at +24..+32
+        // so `cas_slot_from_zero` detects if the guest later writes a 64-bit
+        // pointer into this recycled page without touching +0..+12.
+        clear_slot_qword(slot);
         let queued = wants.queued() as u64;
         NOW.store(queued, Relaxed);
         HIGH.fetch_max(queued, Relaxed);
@@ -434,8 +481,11 @@ fn make(slot: u64, want: Want) {
                         "a texture's slot stored in a descriptor with no address"
                     );
                 }
-                store_slot(slot, tex);
-                Finish::Write
+                if cas_slot_from_zero(slot, tex) {
+                    Finish::Write
+                } else {
+                    Finish::Superseded
+                }
             }
         } else {
             outcome
