@@ -44,6 +44,10 @@ pub(crate) struct Target {
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
+    /// Last frame index that sampled or created this target (for P6 LRU eviction).
+    pub(crate) last_used_frame: u64,
+    /// Estimated VRAM footprint in bytes (for P6 LRU eviction).
+    pub(crate) vram_bytes: u64,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -73,6 +77,7 @@ mod placed;
 mod probe;
 pub(crate) use probe::probe_dump;
 mod refused;
+pub(crate) mod residency;
 mod shown;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
@@ -171,9 +176,8 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     };
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let (format, width, height) = (description.format, description.width, description.height);
-    crate::counters::image_made(
-        victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0),
-    );
+    let vram_bytes = victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0);
+    crate::counters::image_made(vram_bytes);
     if made <= 16 || made.is_power_of_two() || made % 1000 == 0 {
         tracing::info!(
             resources = made,
@@ -191,7 +195,14 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     if let Some(target) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
         key,
-        Target { image: std::sync::Arc::new(image), view, firsts: Vec::new(), from: 0 },
+        Target {
+            image: std::sync::Arc::new(image),
+            view,
+            firsts: Vec::new(),
+            from: 0,
+            last_used_frame: crate::frame::current(),
+            vram_bytes,
+        },
     ) {
         drop(target);
     } else {

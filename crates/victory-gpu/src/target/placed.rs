@@ -40,6 +40,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         let mut targets = TARGETS.lock();
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
             if target.from <= base {
+                target.last_used_frame = crate::frame::current();
                 return view_from(device, target, base).map(|raw| (raw, true));
             }
             // Made from a later level than this view reads: make it again.
@@ -63,6 +64,8 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     if addr.saturating_add(reads) > end {
         return None;
     }
+    let frame = crate::frame::current();
+    super::residency::evict_lru_if_over_budget(frame);
     image(device, key as This, desc)?;
     let (img, img_desc) = {
         let targets = TARGETS.lock();

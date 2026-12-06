@@ -184,7 +184,8 @@ pub fn refresh() {
     PEAK.fetch_max(usage, Relaxed);
 }
 
-fn current() -> Option<Sample> {
+/// Latest cached VRAM budget & usage sample, if `init()` and `refresh()` ran.
+pub fn current() -> Option<Sample> {
     let budget = BUDGET.load(Relaxed);
     (budget != 0).then(|| Sample {
         budget,

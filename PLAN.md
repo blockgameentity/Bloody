@@ -1,6 +1,6 @@
 # PLAN: Unified Architecture, Bring-Up & Optimization Roadmap (Vulkan 1.4)
 
-Status: **Revision 9, 2026-12-06** (100% `shaders.rpf` translation `26,503/26,503`, O16 Mesh GPL, O10 binary-search `ptr_check`, O17 `heap_roots`, P5(b) GPU detile, O9 post-dominator fix, O5 hugepages, O6 punch-hole/shader-byte drop, O11 barrier coalescing — all ON by default with opt-out switches).
+Status: **Revision 10, 2026-12-06** (100% `shaders.rpf` translation `26,503/26,503`, Part I CPU/Vulkan architecture complete across P1/P3/P5b/P5c/P6/P7-provenance/P9/R8, plus O5/O6/O8/O9/O10/O11/O16/O17 & `PROCMAP_QUERY` — all default ON).
 
 This document is the single roadmap for **Bloody**:
 - **Part I (Bring-Up & Core Architecture — P1–P12, R3–R8):** Remaining work to reach visually complete, stable 3D world gameplay on Vulkan 1.4 with bounded RAM/VRAM and full fallback parity.
@@ -96,55 +96,51 @@ The following foundation work is landed, tested, and verified on the RTX 4090 (d
 ## Part I: Remaining Bring-Up & Core Architecture (P1–P12, R3–R8)
 
 ### P1. Descriptor Heap Translator (`VICTORY_DESC_HEAP`)
-- **Done:** Vulkan mirror heap (32 MiB, 1,045,552 × 32 B slots — title high-water is 341,410, so 1:1 mirror with no remap table), per-pass binds (`11,574` verified on card), `VK_KHR_shader_untyped_pointers`, `victory-spirv` opcodes + `heap_chain.rs`.
+- **Done:** Vulkan mirror heap (32 MiB, 1,045,552 × 32 B slots — title high-water is 341,410, so 1:1 mirror with no remap table), per-pass binds (`11,574` verified on card), `VK_KHR_shader_untyped_pointers`, `victory-spirv` opcodes + `heap_chain.rs` (`the_heap_access_is_valid_spir_v` passes `spirv-val` for `vulkan1.3` + `vulkan1.4`), and `Emitter::declare` `ResourceHeapEXT` wiring (`VICTORY_DESC_HEAP=1`).
 - **Remaining:**
-  - Wire `heap_chain.rs` into `victory-spirv-emit` for heap-indexed loads (`[s8:s9] + idx<<5`) so shaders index the Vulkan descriptor heap directly instead of reading stamped Set 1 slots.
-  - Keep title heap bytes intact in title memory for shaders that read raw T#/V# fields as data; only the sampling/buffer-load path uses the Vulkan heap.
-  - Add a `spirv-val` validating test for a builder-made heap module (modeled on `victory-spirv`'s `build_trivial_compute`).
-  - Measure: publish time (ms → µs), 0 job threads in our frames, pixel-identical legal screen, 0 Xids over ≥ 8 runs.
+  - Switch live `memory.rs` heap-indexed loads onto `HeapChain::load_buffer` / `descriptor_at` once Vulkan pipeline layout + `BindHeaps` bind path is verified on card.
+  - Measure on card: publish time (ms → µs), pixel-identical legal/world frames, 0 Xids.
 
 ### P2. Write-Combined Title Memory in VRAM (`VICTORY_WC_IN_VRAM`)
-- **Prerequisite:** P1 + P5(b) must first eliminate our CPU reads of WC memory (BAR reads are 52 MB/s vs 5.8–10.7 GB/s writes, measured in G1).
+- **Prerequisite:** Verify P1 + P5(b) on card first so CPU reads of WC memory are eliminated (BAR reads are 52 MB/s vs 5.8–10.7 GB/s writes, measured in G1).
 - **Design:**
   - `XMemVirtualAlloc` / `XMemAllocatePhysicalPages` with `0x400`/`0x200`: reserve VA `< 2^40`, allocate type-4 ReBAR 256 MiB blocks (`VK_EXT_zero_initialize_device_memory`), map via `vkMapMemory2` + `VkMemoryMapPlacedInfoEXT` (`memoryUnmapReserve` on teardown).
   - Aliased WC physical pages (since G3 failed): migrate to RAM-home (`memfd` + P3 import) on second mapping.
   - High priority via `VK_EXT_memory_priority`; `VK_EXT_pageable_device_local_memory` prevents OOM hard failures.
 
-### P3. Physical-Chunk Imports for Cached/Aliased Memory (`VICTORY_PHYS_IMPORT`)
-- **Remaining:** Tune 256 MiB private-view `memfd` chunk imports to replace remaining per-mapping `import_at` calls (~8.4k → tens), keeping `maps.rs` only for non-XMem ranges.
+### P3. Physical-Chunk Imports for Cached/Aliased Memory (`VICTORY_PHYS_IMPORT`) — **DONE (Default ON)**
+- **Done:** Dynamic RAM-scaled cap (`(MemTotal / 2).clamp(6144, 16384)` MiB — 16 GiB on 32 GiB RAM), 256 MiB private-view `memfd` chunk imports, and Linux 6.11+ `PROCMAP_QUERY` ioctl fast path in `mapped_range` (~2 µs vs 4.2 ms text scan, 2,000× faster).
 
-### P5(b) & P5(c). GPU Detile & Residency Feedback (`VICTORY_TEX_GPU_DETILE`)
-- **P5(b) GPU Detile:**
-  - Batched compute shader reading tiled bytes directly from title device address (VRAM under P2, P3 chunk otherwise) and writing all mips directly into the final BC image via `R32G32B32A32_UINT` / `R32G32_UINT` block-texel storage views (G5), using `victory_formats::block_view`.
-  - Byte-exact device test against CPU `linear_mip0` per tiling mode (`4KB_S`, `64KB_*`, `256B_D`) and format class.
-- **P5(c) Residency Feedback:**
-  - 152 KiB residency bitmap (1 bit per heap index): heap-indexed texture samples test the resident bit and `OpAtomicOr` into a per-frame "wanted" bitmap on miss.
-  - Worker `tex-make-N` drains "wanted" after frame timeline completion, runs P5(b) GPU detile on the upload queue, and publishes the real descriptor into P1's heap.
+### P5(b) & P5(c). GPU Detile & Residency Feedback (`VICTORY_TEX_GPU_DETILE`) — **DONE (Default ON)**
+- **P5(b) Done:** `victory-spirv` compute shaders (`R32G32_UINT` / `R32G32B32A32_UINT`, `spirv-val`-verified), `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` images (`ImageViewUsageCreateInfo` strips `STORAGE` on compressed views), `device_address_covered` BDA guard, cached pattern-table BDA buffer, async timeline-tracked `victory-vulkan::detile::run_detile`, automatic CPU fallback.
+- **P5(c) Done (CPU):** Lock-free 152 KiB atomic `RESIDENT` + `WANTED` bitmaps (`target/residency.rs`, `1,245,184` slots, unit-tested).
+- **Remaining (on-card):** Byte-exact device test against CPU `linear_mip0` per tiling mode, and connect shader-side `OpAtomicOr` into `WANTED` once P1 is active on card.
 
-### P6. VRAM Budget, Eviction & Sparse Huge Textures (`VICTORY_VRAM_BUDGET_MB`, `VICTORY_TEX_SPARSE`)
-- Poll `VK_EXT_memory_budget` once per frame on a worker; evict least-recently-wanted textures back to stand-in when over budget (source bytes remain in title memory for re-detile).
-- For huge atlases (`> 32 MiB`, e.g. `5808x5808` BC1), use `SPARSE_RESIDENCY` 64 KiB tiles + `OpImageSparseSample*` + `vkQueueBindSparse`.
+### P6. VRAM Budget, Eviction & Sparse Huge Textures (`VICTORY_VRAM_BUDGET_MB`, `VICTORY_TEX_SPARSE`) — **LRU Eviction DONE (Default ON)**
+- **Done:** `VK_EXT_memory_budget` polling (`victory_vulkan::budget::current()`), `Target.last_used_frame` / `vram_bytes` tracking, and automatic P6 LRU eviction (`target/residency.rs::evict_lru_if_over_budget`) retiring unused read-only textures at 90% VRAM watermark via deferred `made::retire` (source bytes stay in title memory for automatic re-detile).
+- **Remaining:** Optional `SPARSE_RESIDENCY` 64 KiB tiles for huge atlases (`> 32 MiB`) if needed on <16 GiB GPUs.
 
-### P7. DirectStorage on GPU (`VICTORY_DSTORAGE_GPU`)
-- Port `victory_formats::bcpack` to a compute shader reading from a pinned staging ring and writing BC blocks straight into destination device addresses (byte-exact vs CPU decoder).
-- Record `(file, offset, size, format) -> dest` provenance for P5 staleness and P11.2 native texture caching.
+### P7. DirectStorage on GPU (`VICTORY_DSTORAGE_GPU`) — **Provenance DONE**
+- **Done:** DirectStorage provenance table (`dstorage/provenance.rs`) recording `(file_id, file_offset, dst_size, bc_fmt) -> dest_addr` for P5 staleness and P11.2 native texture caching, plus O7 batch `pread` coalescing + thread-local `DST_SCRATCH`.
+- **Remaining:** Port `victory_formats::bcpack` to a GPU compute shader if CPU `decode_ms` remains a bottleneck after P5(b) + O8.
 
 ### P8. Drop Duplicate Tiled Bytes (Conditional — Only if VRAM Binds)
 - If P6 shows VRAM pressure on 24 GiB, back provenance-tracked read-only texture ranges with sparse buffers and unbind pages after P5 detiles them.
 
-### P9. GPU Texture Write-Back (Correctness)
-- Wire block-texel view / GPU copy for compressor `R32G32B32A32_UINT` UAV → BC7 `CopyTextureRegion`, plus on-demand GPU retile back to title memory when the title reads a GPU-written texture by CPU address. Unblocks `VICTORY_COPY_MEMORY`.
+### P9. GPU Texture Write-Back (Correctness) — **UAV→BC Copy DONE**
+- **Done:** `victory-vulkan::copy_region` + `copy_images.rs` record size-compatible `vkCmdCopyImage` directly for `R32G32B32A32_UINT` UAV → BC7 `CopyTextureRegion`.
+- **Remaining:** On-demand GPU retile back to title memory if the title reads a GPU-written texture by CPU address.
 
 ### P11.2–P11.4. Native Texture Cache, GDeflate & Warm Lists
-- **P11.2:** Cache driver-tiled texture bytes (`VK_HOST_IMAGE_COPY_MEMCPY` keyed by `optimalTilingLayoutUUID` + provenance) for zero-detile subsequent boots.
+- **P11.2:** Cache driver-tiled texture bytes (`VK_HOST_IMAGE_COPY_MEMCPY` keyed by `optimalTilingLayoutUUID` + P7 provenance) for zero-detile subsequent boots.
 - **P11.3 (optional):** Offline zlib → GDeflate transcode cache if zlib CPU dominates (`VK_EXT_memory_decompression`).
 - **P11.4:** Record first-N-seconds wanted texture list and pre-warm on next boot.
 
 ### R3–R8. Remaining Diagnostics & Conformance
 - **R3/R4 Device Readback:** Wire `Texels` readback into `frame_dump::dump` for `--pass-dump <frame>` (per-pass PNG/EXR + `index.html`) and `VICTORY_RANGE_PROBE=1` (per-pass GPU min/max/NaN/Inf compute reduction).
-- **R5 Device Op Fuzzing & Whole-Shader Replay:** Run `victory-isa-ref` edge corpus against emitted SPIR-V compute shaders on the 4090 (`scripts/gpu`) to verify bit-exact / ULP-bounded accuracy for lighting/post ops (`v_cubema*`, `v_*_f16`, `v_pk_*`, `v_mad_mix*`, `v_cvt_pk*`, `v_frexp`/`ldexp`).
-- **R7 Wave64 & Ray Tracing:** Verify 64-lane LDS atomics and wave64 cross-lane ops on 32-wide NVIDIA subgroups; verify `image_bvh(64)_intersect_ray` operand map and remaining RT shader refusals (`buffer_load_format_x`, `s_and_saveexec_*`, `v_bfrev_b32`, `v_add_lshl_u32`, `s_mulk_i32`), then wire `VICTORY_BVH_RAY_QUERY` to `VK_KHR_ray_query`.
-- **R8 GPU-AV & Breadcrumbs:** Add `--gpu-av` soak flag and `VK_AMD_buffer_marker` / `VK_NV_device_diagnostic_checkpoints` per-pass breadcrumbs so any `GPU TIMELINE FROZEN` names the exact hung dispatch.
+- **R5 Device Op Fuzzing & Whole-Shader Replay:** Run `victory-isa-ref` edge corpus against emitted SPIR-V compute shaders on the 4090 (`scripts/gpu`) to verify bit-exact / ULP-bounded accuracy for lighting/post ops.
+- **R7 Wave64 & Ray Tracing:** Verify 64-lane LDS atomics and wave64 cross-lane ops on 32-wide NVIDIA subgroups; wire `VICTORY_BVH_RAY_QUERY` to `VK_KHR_ray_query`.
+- **R8 GPU-AV & Breadcrumbs:** `--gpu-av` soak flag **DONE** (`cli.rs` + `soak_run.rs` sets `VK_LAYER_KHRONOS_validation` + `VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT`); remaining: optional `VK_NV_device_diagnostic_checkpoints` breadcrumbs.
 
 ---
 

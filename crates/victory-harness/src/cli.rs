@@ -128,6 +128,9 @@ pub struct Options {
     /// Fail on any validation layer error (`--fail-on-vuid`): a tree that
     /// reintroduces a VUID is a red run, not a footnote.
     pub fail_on_vuid: bool,
+    /// Enable Vulkan GPU-Assisted Validation (`--gpu-av`, R8): attaches
+    /// `VK_LAYER_KHRONOS_validation` with `VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT`.
+    pub gpu_av: bool,
     /// How many frames a run must present to count (`--min-frames N`): a run
     /// that presents fewer is `INCONCLUSIVE`, not a stall lookalike.
     pub min_frames: Option<u64>,
@@ -223,6 +226,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         cwd: None,
         assert_picture: None,
         fail_on_vuid: false,
+        gpu_av: false,
         min_frames: None,
         diff: None,
         stacks_at: Vec::new(),
@@ -307,6 +311,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--cwd" => options.cwd = Some(PathBuf::from(value("--cwd")?)),
             "--assert-picture" => options.assert_picture = Some(value("--assert-picture")?),
             "--fail-on-vuid" => options.fail_on_vuid = true,
+            "--gpu-av" => options.gpu_av = true,
             "--min-frames" => {
                 let n = value("--min-frames")?;
                 options.min_frames = Some(n.trim().parse().map_err(|_| {

@@ -297,6 +297,15 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
             let out =
                 unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len) };
             let written = decode(out)?;
+            if (req.options & MEMORY_SOURCE) == 0 && !req.source.is_null() {
+                super::provenance::record(
+                    req.destination as u64,
+                    req.source as u64,
+                    req.offset,
+                    written as u32,
+                    bc_fmt,
+                );
+            }
             lap(Phase::Decode, decoding);
             bytes(src_len, written);
             return Ok(());

@@ -19,6 +19,8 @@ use crate::{HleModule, hle_export};
 mod exec;
 #[path = "portable_reads.rs"]
 mod portable_reads;
+#[path = "provenance.rs"]
+pub mod provenance;
 #[path = "portable_queue.rs"]
 mod queue;
 
