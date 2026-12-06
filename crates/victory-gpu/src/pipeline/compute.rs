@@ -70,17 +70,36 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
                 } else {
                     super::async_make::Lane::Compute
                 };
-                super::async_make::submit_to(lane, Box::new(move || {
-                    if let Some(shader) = shaders.iter().find(|s| s.stage == "compute") {
-                        let _ = slot.cell.set(make(&shaders, shader));
-                    }
-                }));
+                super::async_make::submit_to(lane, Box::new(move || build(slot, shaders, false)));
             }
             return None;
         }
         return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
     }
-    slot.cell.get_or_init(|| make(shaders, shader)).as_ref().map(|pipeline| pipeline.bind_command())
+    let made = slot.cell.get_or_init(|| match make(shaders, shader, true) {
+        Built::Done(made) => made,
+        Built::Giant => None,
+    });
+    made.as_ref().map(|pipeline| pipeline.bind_command())
+}
+
+/// The worker half of an asynchronous compile: fills `slot`, or hands a giant
+/// translation to the giant lane so this lane's worker is free again (a
+/// giant waiting for `BIG_COMPILE` on a worker held every pipeline queued
+/// behind it, the culling kernels' small neighbours among them).
+fn build(slot: Made, shaders: Vec<Arc<Shader>>, giant_here: bool) {
+    let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
+        return;
+    };
+    match make(&shaders, shader, giant_here) {
+        Built::Done(made) => {
+            let _ = slot.cell.set(made);
+        }
+        Built::Giant => super::async_make::submit_to(
+            super::async_make::Lane::GiantCompute,
+            Box::new(move || build(slot, shaders, true)),
+        ),
+    }
 }
 
 /// The descriptor sets a dispatch reads, at the compute point, with the
@@ -89,10 +108,26 @@ pub(crate) fn sets_command(offset: u32) -> Option<Command> {
     super::vulkan::sets_command_for(offset, victory_vulkan::stream::handles::compute())
 }
 
-fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
-    let queue = crate::record::shared()?;
+/// SPIR-V above this is compiled on [`super::async_make::Lane::GiantCompute`].
+const GIANT_SPIRV: usize = 400 * 1024;
+
+/// What [`make`] did: built (or refused) the pipeline, or found it giant and
+/// left the compile to the giant lane.
+enum Built {
+    Done(Option<Arc<Pipeline>>),
+    Giant,
+}
+
+/// Makes the pipeline; with `giant_here` false a giant translation is not
+/// compiled but answered [`Built::Giant`], before any module is created.
+fn make(shaders: &[Arc<Shader>], shader: &Shader, giant_here: bool) -> Built {
+    let Some(queue) = crate::record::shared() else {
+        return Built::Done(None);
+    };
     let device = queue.device();
-    let layout = super::vulkan::layout_with_sets(device, shaders)?;
+    let Some(layout) = super::vulkan::layout_with_sets(device, shaders) else {
+        return Built::Done(None);
+    };
     let hash = shader.hash();
     let (translation, _cached) =
         match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
@@ -102,9 +137,12 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
                     shaders,
                     &format!("compute {hash} does not translate: {e}"),
                 );
-                return None;
+                return Built::Done(None);
             }
         };
+    if !giant_here && translation.spirv.len() > GIANT_SPIRV {
+        return Built::Giant;
+    }
     if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -114,7 +152,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
         Ok(module) => module,
         Err(e) => {
             super::vulkan::compute_refused(shaders, &format!("compute {hash} is not a module: {e}"));
-            return None;
+            return Built::Done(None);
         }
     };
     let began = std::time::Instant::now();
@@ -126,7 +164,7 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
     // never holds multiple multi-gigabyte compiler IR graphs in RAM at once,
     // without stalling medium shaders on `Lane::Compute`.
     static BIG_COMPILE: Mutex<()> = Mutex::new(());
-    let _big_guard = (spirv_bytes > 400 * 1024).then(|| BIG_COMPILE.lock());
+    let _big_guard = (spirv_bytes > GIANT_SPIRV).then(|| BIG_COMPILE.lock());
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);
@@ -145,11 +183,11 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader) -> Option<Arc<Pipeline>> {
                 ms = began.elapsed().as_secs_f64() * 1e3,
                 "a title compute pipeline is now a Vulkan pipeline"
             );
-            Some(Arc::new(pipeline))
+            Built::Done(Some(Arc::new(pipeline)))
         }
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);
-            None
+            Built::Done(None)
         }
     }
 }

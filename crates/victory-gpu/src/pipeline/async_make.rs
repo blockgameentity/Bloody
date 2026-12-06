@@ -43,6 +43,11 @@ pub(crate) enum Lane {
     /// Giant compute pipelines (> 8 KiB console code, 10–40 s compiles):
     /// isolated on 1 worker so they never starve normal compute or multiply RAM.
     BigCompute,
+    /// Compute pipelines whose SPIR-V is giant (> 400 KiB; the instance
+    /// culling kernels, 20-40 s in the driver): one at a time so
+    /// `libnvidia-glcore` never holds two compiler IR graphs of gigabytes, and
+    /// on their own worker so no other lane's worker waits for them.
+    GiantCompute,
     /// Work no bind waits for (an optimised relink of a pipeline that exists).
     Background,
 }
@@ -58,6 +63,7 @@ impl Lane {
             Lane::Graphics => "pipeline",
             Lane::Compute => "pipeline-cs",
             Lane::BigCompute => "pipeline-cs-big",
+            Lane::GiantCompute => "pipeline-cs-giant",
             Lane::Background => "pipeline-bg",
         }
     }
@@ -74,12 +80,14 @@ impl Lane {
             Lane::Graphics => (cores / 6).clamp(2, 4),
             Lane::Compute => (cores / 8).clamp(2, 3),
             Lane::BigCompute => 1,
+            Lane::GiantCompute => 1,
             Lane::Background => 1,
         }
     }
 }
 
-static POOLS: [OnceLock<&'static Pool>; 5] = [
+static POOLS: [OnceLock<&'static Pool>; 6] = [
+    OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
