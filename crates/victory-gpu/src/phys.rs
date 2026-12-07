@@ -361,6 +361,18 @@ pub(crate) fn place(address: u64) -> Option<Place> {
     })
 }
 
+/// Returns `(backing, offset)` if `address..address+len` lies inside one
+/// contiguous physical-page run in the title's XMem books.
+pub(crate) fn backing_of(address: u64, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let run = LOOKUP.get()?(address)?;
+    let end = address.checked_add(len)?;
+    let run_end = run.va.checked_add(run.len)?;
+    (address >= run.va && end <= run_end).then(|| (run.backing, run.offset + (address - run.va)))
+}
+
 /// The adapter's limits, asked once.
 fn limits(device: &victory_vulkan::device::Device) -> Option<victory_vulkan::mirror::HostImportLimits> {
     static LIMITS: OnceLock<Option<victory_vulkan::mirror::HostImportLimits>> = OnceLock::new();

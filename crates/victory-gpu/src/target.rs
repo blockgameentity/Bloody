@@ -19,6 +19,7 @@
 //! instead of a second translation of the same description.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -35,6 +36,8 @@ pub(crate) struct Target {
     /// The image itself. Wrapped in `Arc` so upload/readback paths can clone a
     /// handle and drop `TARGETS` before touching the staging ring or driver.
     pub(crate) image: std::sync::Arc<Image>,
+    /// Tracks unique `VkImage` ownership across physically aliased targets.
+    pub(crate) _tracked: std::sync::Arc<phys_cache::TrackedImage>,
     /// A view of every mip and layer, in the image's own format: what a
     /// rendering pass's attachment names.
     pub(crate) view: ImageView,
@@ -45,12 +48,14 @@ pub(crate) struct Target {
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
     /// O14 mip shift applied when allocating the host Vulkan image (0 normally,
-    /// 1 when a `>= 1024` read-only placed texture starts at console mip 1).
+    /// or `base` when a read-only placed texture starts at console mip `base`).
     pub(crate) mip_shift: u32,
     /// Last frame index that sampled or created this target (for P6 LRU eviction).
-    pub(crate) last_used_frame: u64,
+    pub(crate) last_used_frame: AtomicU64,
     /// Estimated VRAM footprint in bytes (for P6 LRU eviction).
     pub(crate) vram_bytes: u64,
+    /// Set 1 descriptor slots that point to views of this target.
+    pub(crate) bound_slots: Vec<u32>,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -76,6 +81,8 @@ mod keep;
 #[cfg(not(windows))]
 mod level;
 mod made;
+mod mapped;
+mod phys_cache;
 mod placed;
 mod probe;
 pub(crate) use probe::probe_dump;
@@ -85,9 +92,19 @@ mod shown;
 pub(crate) mod warm_list;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
-use made::{linear_mip0, span, uploaded};
-pub(crate) use made::{memory_changed, note_mapped, refresh_mapped, retire, stale};
-pub(crate) use shown::source as shown_source;
+use made::{linear_mip0, span, uploaded_with_phys};
+pub(crate) use made::{
+    memory_changed, memory_changed_kind, note_bound_slot, retire, retire_resource, stale, touch,
+};
+pub(crate) use mapped::{note_mapped, refresh_mapped};
+#[cfg(test)]
+pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
+    made::uploaded(key, start, len, desc);
+}
+
+pub(crate) use shown::{
+    key_of_image, last_pass_area, set_last_color, source as shown_source, write_png, write_png_of,
+};
 
 /// How many were made and how many could not be, for a run's report: a
 /// texture Vulkan cannot express is refused by
@@ -119,6 +136,7 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             .and_then(|descriptions| descriptions.get(&key))
             == Some(desc);
         if same {
+            touch(key);
             return Some(());
         }
         made::retire(key);
@@ -180,8 +198,9 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     };
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let (format, width, height) = (description.format, description.width, description.height);
-    let vram_bytes = victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0);
-    crate::counters::image_made(vram_bytes);
+    let mip0_bytes = victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0);
+    let tracked = phys_cache::TrackedImage::new(image, mip0_bytes);
+    let vram_bytes = tracked.vram_bytes;
     if made <= 16 || made.is_power_of_two() || made % 1000 == 0 {
         tracing::info!(
             resources = made,
@@ -200,13 +219,15 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
         TARGETS.lock().get_or_insert_with(HashMap::new),
         key,
         Target {
-            image: std::sync::Arc::new(image),
+            image: std::sync::Arc::clone(&tracked.image),
+            _tracked: tracked,
             view,
             firsts: Vec::new(),
             from: 0,
             mip_shift: 0,
-            last_used_frame: crate::frame::current(),
+            last_used_frame: AtomicU64::new(crate::frame::current()),
             vram_bytes,
+            bound_slots: Vec::new(),
         },
     ) {
         drop(target);
@@ -217,191 +238,6 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             .insert(key, *desc);
     }
     Some(())
-}
-
-/// The colour target the title last opened a pass on: what a `Present`
-/// shows.
-static LAST_COLOR: Mutex<Option<usize>> = Mutex::new(None);
-
-/// Remembers `resource` as the frame's colour target, called when a pass
-/// opens on it.
-pub(crate) fn set_last_color(resource: This) {
-    let key = resource as usize;
-    if key != 0 {
-        *LAST_COLOR.lock() = Some(key);
-        PASSED
-            .lock()
-            .get_or_insert_with(std::collections::HashSet::new)
-            .insert(key);
-    }
-}
-
-/// Every resource a rendering pass has opened on.
-///
-/// A screenshot asks one question a run cannot answer from a frame count:
-/// was the texture the title presented one a pass ever drew into? The
-/// presented resource and the last colour target are different resources in
-/// a title that composites into one texture and presents another, and a
-/// picture of the first is a clear and nothing else.
-static PASSED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-
-/// Returns the title resource key that owns `image_raw`, if any.
-pub(crate) fn key_of_image(image_raw: u64) -> Option<usize> {
-    let targets = TARGETS.lock();
-    targets.as_ref()?.iter().find_map(|(&key, target)| {
-        let raw = victory_vulkan::stream::handles::image_raw(target.image.handle());
-        (raw == image_raw).then_some(key)
-    })
-}
-
-/// Writes the frame the title last drew into `png`, if it drew into one.
-///
-/// This is the title's own present: there is no swapchain in this path (the
-/// console's `Present` is a queue method and the images are the title's), so
-/// the picture is the last colour target a pass opened on, read back from the
-/// device. `png` is a path, not a folder -- a later frame of the same name
-/// replaces it, which is what `current.png` means.
-///
-/// The form is `RGBA8`, which is what `write_png` takes; a target in any
-/// other format is refused by name rather than decoded as if it were pixels.
-pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, u32), String> {
-    write_png_of(device, png, None)
-}
-
-/// [`write_png`], for a caller that knows which title resource the frame is.
-///
-/// `shown` is the resource the title's `Present` named. The last colour
-/// target a pass opened on is only a guess at it -- a title that composites
-/// into one texture and presents another shows the second, and the first is
-/// what the guess reads, which is a black picture of a pass that cleared and
-/// nothing else. A resource the present names but no pass ever opened on has
-/// no image, and then the guess is what is left.
-pub(crate) fn write_png_of(
-    device: &Device,
-    png: &std::path::Path,
-    shown: Option<usize>,
-) -> Result<(u32, u32), String> {
-    // A presented resource only stands in for the frame when a pass drew into
-    // it *and* it has an image here: the title presents a resource our
-    // runtime never saw a pass on for its first frames, and reading that name
-    // is reading nothing.
-    let presented = shown.filter(|key| {
-        PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
-    });
-    let key = presented.or_else(|| *LAST_COLOR.lock()).ok_or_else(|| {
-        "no pass has opened on a title target, so there is nothing to screenshot".to_owned()
-    })?;
-    tracing::info!(
-        shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
-        read = format_args!("{key:#x}"),
-        presented = presented.is_some(),
-        "a screenshot reads the frame"
-    );
-    let targets = TARGETS.lock();
-    let target = targets
-        .as_ref()
-        .and_then(|all| all.get(&key))
-        .ok_or_else(|| "the last colour target has no image".to_owned())?;
-    let _description = target.image.description();
-    // The layout the pass left it in. `read_image_rgba` assumes `GENERAL`,
-    // and a barrier that claims the wrong source layout is undefined
-    // behaviour, not an error -- the device is simply lost, which is what the
-    // first screenshot attempt did.
-    // No `vkDeviceWaitIdle` here, and that is a correction rather than an
-    // optimisation: idle waits for *every* queue and every submission the
-    // process has made, which the readback does not need (it submits on the
-    // same queue, so the queue's own ordering already puts it after this
-    // frame's work) and which changes the run being measured. Measured on this
-    // tree: a 20 s soak without `--screenshot` presents 518 frames and reports
-    // no lost device; the same soak with `--screenshot 3` reports 1105 failed
-    // submissions from frame 3. An instrument that only sees the fault when it
-    // is on is measuring its own wait.
-    //
-    // What still has to be waited for is the readback's own copy, and
-    // `read_image_rgba_in` does that with a fence on its submission.
-    // `VICTORY_READBACK_TEST=skip` answers a blank frame of the right size
-    // without submitting anything: the experiment that says whether the
-    // readback's own transition-copy-transition is what loses the device, when
-    // the picture is a known black and the fault only appears with a capture
-    // (measured: a run without `--screenshot` never reports a loss at all).
-    if std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip") {
-        let extent = target.image.extent();
-        tracing::warn!(
-            width = extent.width,
-            height = extent.height,
-            "the readback is skipped (VICTORY_READBACK_TEST=skip): the picture is a blank frame of \
-             this size, and the device is not asked to copy anything"
-        );
-        return Ok((extent.width, extent.height));
-    }
-    let (width, height, rgba) = victory_vulkan::readback::read_image_rgba(device, &target.image)
-        .map_err(|why| format!("read back {key:#x}: {why}"))?;
-    if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
-    }
-    // What the frame holds, counted: a picture of one flat colour and a picture
-    // of a scene are both "written", and only the colours say which. Every
-    // 64th pixel is sampled (an image the size of the target is not walked),
-    // and the count of distinct colours plus the two most common are enough to
-    // tell a clear from content.
-    {
-        let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-        let pixels = rgba.chunks_exact(4).step_by(64);
-        let mut sampled = 0u32;
-        for px in pixels {
-            // Keyed in RGBA order, which is how the harness prints a picture
-            // (`#rrggbbaa`). `u32::from_le_bytes` would key the same bytes as
-            // `#aabbggrr`, and one run reading its own log that way is enough
-            // to invert red and black -- measured: a probe exporting black was
-            // read as red, and a correct finding was withdrawn because of it.
-            let at = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
-            *seen.entry(at).or_insert(0) += 1;
-            sampled += 1;
-        }
-        let mut counts: Vec<(u32, u32)> = seen.into_iter().collect();
-        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        let top: Vec<String> = counts
-            .iter()
-            .take(3)
-            .map(|(at, n)| format!("#{at:08x}x{n}"))
-            .collect();
-        // The first bytes as they are, not only the arithmetic that summarises
-        // them: a channel order or an alpha the reader dropped is invisible in
-        // "colours=1", and every conclusion drawn from a picture depends on
-        // this being the target's own bytes.
-        let head: Vec<String> = rgba
-            .chunks_exact(4)
-            .take(4)
-            .map(|p| format!("{p:02x?}"))
-            .collect();
-        tracing::info!(
-            key = format_args!("{key:#x}"),
-            width,
-            height,
-            colours = counts.len(),
-            sampled,
-            top = ?top,
-            head = ?head,
-            "the frame read back"
-        );
-    }
-    std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
-        .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
-    Ok((width, height))
-}
-
-/// The area of the last pass a title target opened, `(width, height)`.
-///
-/// A draw into a zero-area pass covers nothing, and that looks exactly like a
-/// draw whose shader writes nothing -- so the number is worth a line at the
-/// draw.
-pub(crate) fn last_pass_area() -> Option<(u32, u32)> {
-    let key = (*LAST_COLOR.lock())?;
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    let extent = target.image.extent();
-    Some((extent.width, extent.height))
 }
 
 /// Returns `(view_raw, shader_read_only)` for sampling `resource` in Set 1.
@@ -419,6 +255,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
     if let Some(targets) = TARGETS.lock().as_ref()
         && let Some(target) = targets.get(&key)
     {
+        target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
         return Some((target.view.raw(), false));
     }
     let (ptr, desc) = crate::resource::texture_memory(resource)?;
@@ -489,7 +326,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         }
     }
     crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
-    uploaded(key, ptr as u64, span(&desc, needed), &desc);
+    uploaded_with_phys(key, ptr as u64, span(&desc, needed), &desc, None);
     Some((raw, true))
 }
 
@@ -503,6 +340,7 @@ pub(crate) use placed::sampled_placed_view;
 pub(crate) fn handles(resource: This) -> Option<(u64, u64, i32, u32, u32)> {
     let targets = TARGETS.lock();
     let target = targets.as_ref()?.get(&(resource as usize))?;
+    target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
     let description = target.image.description();
     Some((
         target.image.raw(),
@@ -583,6 +421,9 @@ pub(crate) unsafe fn refresh(
     drop(uploaded);
     let targets = TARGETS.lock();
     let target = targets.as_ref()?.get(&key)?;
+    if target.mip_shift != 0 {
+        return None;
+    }
     // SAFETY: the caller vouches for `mip0`.
     Some(unsafe { victory_vulkan::upload::refresh_region(device, &target.image, mip0, rect) })
 }

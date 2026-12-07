@@ -118,6 +118,13 @@ impl ResourceDesc {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mips_and_flags(mut self, mips: u16, flags: u32) -> Self {
+        self.mip_levels = mips;
+        self.flags = flags;
+        self
+    }
+
     /// Subresource `index` as `(mip, layer, width, height)` in texels, for a
     /// 2D texture: D3D12 numbers them `mip + mips * layer`.
     pub(crate) fn subresource(&self, index: u32) -> Option<(u32, u32, u32, u32)> {
@@ -5037,6 +5044,15 @@ fn hand_out_resource(
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
+#[cfg(not(windows))]
+impl Drop for Resource {
+    fn drop(&mut self) {
+        let key = std::ptr::from_ref::<Resource>(self) as usize;
+        crate::target::retire_resource(key);
+        crate::descriptor::forget(key);
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
@@ -7668,5 +7684,38 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_resource_on_linux_retires_target_tracking() {
+        let null = std::ptr::null();
+        let desc = ResourceDesc::sampled(28, 64, 64);
+        let addr = 0x7_F000_0000u64;
+        let mut res = null;
+        assert_eq!(
+            create_at_address(
+                null,
+                addr,
+                &desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut res,
+            ),
+            S_OK
+        );
+        crate::target::test_mark_uploaded(res as usize, addr, 0x1000, &desc);
+        assert_eq!(crate::target::memory_changed(addr, addr + 0x1000), 1);
+        resource_release(res);
+        assert_eq!(
+            crate::target::memory_changed(addr, addr + 0x1000),
+            0,
+            "Resource::drop on Linux must retire target state"
+        );
     }
 }

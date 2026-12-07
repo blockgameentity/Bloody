@@ -374,7 +374,8 @@ pub(crate) fn sets_command() -> Option<Command> {
 }
 
 pub(crate) use super::textures::{
-    bind_placed_texture, bind_sampled_texture, make_placed_texture, placed_texture_cached,
+    bind_placed_texture, bind_sampled_texture, clear_sampled_slot_if, forget_texture_slots,
+    make_placed_texture, placed_texture_cached,
 };
 
 /// Same as [`sets_command`], binding the parameters ring at `offset`.

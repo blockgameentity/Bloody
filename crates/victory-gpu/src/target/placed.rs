@@ -14,13 +14,19 @@
 //!   there up close.
 //!
 //! So the image is filled from level [`crate::resource::read_from`]`(first)`
-//! on, and the view handed out starts there.
+//! on, and the view handed out starts there (and for read-only placed textures
+//! with `base > 0`, the `VkImage` itself starts at mip `base` so unmapped
+//! higher mips take zero VRAM).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
 
-use super::made::{linear_mip0, uploaded};
-use super::{TARGETS, Target, This, image};
+use super::made::{linear_mip0, uploaded_with_phys};
+use super::phys_cache::{self, PhysKey};
+use super::{DESCRIPTIONS, TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
 /// O14: Returns `1` for large (`>= 1024`) read-only placed textures with at
@@ -36,6 +42,62 @@ fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
     }
 }
 
+/// Selects the host `VkImage` mip shift: read-only placed textures with a
+/// known layout drop all unmapped mips `0..base` directly (even when `base >= 2`);
+/// writable textures or missing layouts cap at O14's `wanted_shift`.
+fn mip_shift_for(desc: &ResourceDesc, has_layout: bool, base: u32) -> u32 {
+    let wanted_shift = mip_clamp_shift(desc, has_layout);
+    if !desc.gpu_writable() && has_layout {
+        base
+    } else {
+        wanted_shift.min(base)
+    }
+}
+
+/// Inserts a `Target` backed by an already-uploaded physical `TrackedImage`.
+fn insert_aliased_target(
+    device: &Device,
+    key: usize,
+    desc: &ResourceDesc,
+    tracked: std::sync::Arc<phys_cache::TrackedImage>,
+    from: u32,
+    mip_shift: u32,
+    base: u32,
+    frame: u64,
+) -> Option<u64> {
+    let img_desc = tracked.image.description();
+    let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
+    let vram_bytes = tracked.vram_bytes;
+    let candidate = Target {
+        image: std::sync::Arc::clone(&tracked.image),
+        _tracked: tracked,
+        view,
+        firsts: Vec::new(),
+        from,
+        mip_shift,
+        last_used_frame: AtomicU64::new(frame),
+        vram_bytes,
+        bound_slots: Vec::new(),
+    };
+    let loser = super::keep::keep_first(
+        TARGETS.lock().get_or_insert_with(HashMap::new),
+        key,
+        candidate,
+    );
+    if let Some(loser) = loser {
+        drop(loser);
+    } else {
+        DESCRIPTIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(key, *desc);
+    }
+    let mut targets = TARGETS.lock();
+    let target = targets.as_mut()?.get_mut(&key)?;
+    target.last_used_frame.store(frame, Ordering::Relaxed);
+    view_from(device, target, base)
+}
+
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr` whose
 /// view starts at mip `first`, creating its Vulkan image and uploading its
 /// levels through the staging ring on first use.
@@ -44,19 +106,19 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         return None;
     }
     let key = addr as usize;
+    let frame = crate::frame::current();
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
-    let wanted_shift = mip_clamp_shift(desc, texture.is_some());
-    let eff_first = first.max(wanted_shift);
+    let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
     let base = match &texture {
         Some(t) if eff_first > 0 => crate::resource::read_from(&t.planes[0].layout, eff_first),
         _ => 0,
     };
-    let mip_shift = wanted_shift.min(base);
+    let mip_shift = mip_shift_for(desc, texture.is_some(), base);
     {
         let mut targets = TARGETS.lock();
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
             if target.from <= base {
-                target.last_used_frame = crate::frame::current();
+                target.last_used_frame.store(frame, Ordering::Relaxed);
                 return view_from(device, target, base).map(|raw| (raw, true));
             }
             // Made from a later level than this view reads: make it again.
@@ -67,11 +129,6 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     let vk_desc = desc.vulkan_image().ok()?;
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let needed = victory_vulkan::upload::byte_size(vk_desc.format, vk_desc.width, vk_desc.height)?;
-    // The bytes the image is read from: mip 0's (and the whole layout for the
-    // rest, checked in `levels`), or the levels from `base` on. A mapping that
-    // merely *contains* the range is not enough: a `PROT_NONE` reservation
-    // faulted the copy inside libnvidia-glcore. Unreadable memory is not
-    // turned into an image yet; a later bind, once it is mapped, makes it.
     let reads = match &texture {
         Some(t) if base > 0 => t.planes[0].layout.bytes_from(base),
         _ => needed,
@@ -80,17 +137,43 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     if addr.saturating_add(reads) > end {
         return None;
     }
-    let frame = crate::frame::current();
-    super::residency::evict_lru_if_over_budget(frame);
+    super::residency::maintain(frame);
+    let span = match &texture {
+        Some(_) if base > 0 => reads,
+        Some(t) => t.size.max(needed),
+        None => needed,
+    };
+    let phys_key = crate::phys::backing_of(addr, span)
+        .filter(|_| !desc.gpu_writable())
+        .map(|(backing, offset)| PhysKey {
+            backing,
+            offset,
+            desc: *desc,
+        });
+    if let Some(pk) = phys_key
+        && let Some((tracked, cached_from, cached_shift)) = phys_cache::lookup(pk, base, key)
+        && let Some(raw) = insert_aliased_target(
+            device,
+            key,
+            desc,
+            tracked,
+            cached_from,
+            cached_shift,
+            base,
+            frame,
+        )
+    {
+        uploaded_with_phys(key, addr, span, desc, Some(pk));
+        return Some((raw, true));
+    }
     let alloc_desc = desc.mip_shifted(mip_shift);
     image(device, key as This, &alloc_desc)?;
-    let (img, img_desc) = {
+    let (tracked, img_desc) = {
         let targets = TARGETS.lock();
-        let img = std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image);
-        let d = img.description();
-        (img, d)
+        let t = targets.as_ref()?.get(&key)?;
+        (std::sync::Arc::clone(&t._tracked), t.image.description())
     };
-    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &img, addr, desc, base, mip_shift);
+    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
     if !gpu_detiled {
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
         let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
@@ -105,14 +188,16 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
             let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
             levels.push(((0, 0), detiled.as_deref().unwrap_or(raw)));
         } else if rest.is_empty() {
+            super::made::retire(key);
             return None;
         }
         levels.extend(rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
         let uploading = crate::counters::time(crate::counters::Stage::Upload);
-        let sent = victory_vulkan::upload::upload_levels(device, &img, &levels);
+        let sent = victory_vulkan::upload::upload_levels(device, &tracked.image, &levels);
         uploading.done();
         if let Err(why) = sent {
             tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
+            super::made::retire(key);
             return None;
         }
     }
@@ -123,11 +208,9 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         target.mip_shift = mip_shift;
         view_from(device, target, base)?
     };
-    let span = match &texture {
-        Some(_) if base > 0 => reads,
-        Some(t) => t.size.max(needed),
-        None => needed,
-    };
+    if let Some(pk) = phys_key {
+        phys_cache::record(pk, &tracked, base, mip_shift, key);
+    }
     crate::counters::memory::texture_made(addr, span);
     super::warm_list::record(super::warm_list::WarmEntry {
         addr,
@@ -137,7 +220,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         mips: img_desc.mips as u16,
         layers: img_desc.layers as u16,
     });
-    uploaded(key, addr, span, desc);
+    uploaded_with_phys(key, addr, span, desc, phys_key);
     Some((raw, true))
 }
 
@@ -225,4 +308,21 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
         tracing::info!(levels = n, base, "placed textures: levels past mip 0 uploaded");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mip_shift_for_drops_unmapped_high_mips_for_readonly_streamed_textures() {
+        let ro = ResourceDesc::sampled(71, 2048, 2048).with_mips_and_flags(12, 0);
+        assert_eq!(mip_shift_for(&ro, true, 3), 3);
+        assert_eq!(mip_shift_for(&ro, true, 0), 0);
+        // Without a layout, fall back cleanly to 0 (no mip shift).
+        assert_eq!(mip_shift_for(&ro, false, 3), 0);
+        // GPU-writable textures stay capped at O14's <= 1 shift (0 for writable).
+        let rw = ro.with_mips_and_flags(12, 0x4); // ALLOW_UNORDERED_ACCESS
+        assert_eq!(mip_shift_for(&rw, true, 4), 0);
+    }
 }

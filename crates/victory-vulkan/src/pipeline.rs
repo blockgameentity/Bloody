@@ -581,6 +581,8 @@ pub struct Bound {
     _stand_in: StandIn,
     /// Whether set 0 uses Vulkan 1.4 `pushDescriptor` (not allocated in `sets`).
     push_parameters: bool,
+    /// Serializes `vkUpdateDescriptorSets` on Set 1 across worker/submission threads.
+    update_lock: parking_lot::Mutex<()>,
 }
 
 /// Where the parameters block is mapped, once [`Bound`] has made one.
@@ -970,6 +972,7 @@ impl Bound {
             memory,
             _stand_in: stand_in,
             push_parameters,
+            update_lock: parking_lot::Mutex::new(()),
         })
     }
 
@@ -1038,7 +1041,17 @@ impl Bound {
             .image_info(&info)];
         // SAFETY: `set` belongs to `self.sets` on `self.device`, `slot < SAMPLED_COUNT`,
         // and `image` is a live `VkImageView` whose layout matches `layout`.
+        let _guard = self.update_lock.lock();
         unsafe { self.device.update_descriptor_sets(&write, &[]) };
+    }
+
+    /// Resets `slot` (`1..SAMPLED_COUNT`) back to the stand-in texture so a
+    /// retired `VkImageView` is never left dangling in Set 1.
+    pub fn clear_sampled(&self, slot: u32) {
+        if slot == 0 || slot >= SAMPLED_COUNT {
+            return;
+        }
+        self.update_sampled(slot, self._stand_in.view(), StandIn::layout());
     }
 
     /// Writes a UAV into the same slot of set 2, in the image's `GENERAL`

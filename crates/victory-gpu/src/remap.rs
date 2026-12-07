@@ -63,19 +63,19 @@ pub fn memory_remapped(start: u64, len: u64) {
             tracing::info!(imports = n, "imports retired by remaps so far");
         }
     }
-    images(start, len);
+    images(start, len, false);
 }
 
 /// The bytes at `[start, start + len)` changed without a GPU command doing it
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {
     reported(4);
-    images(start, len);
+    images(start, len, true);
 }
 
 /// Marks the images made from `[start, start + len)`.
-fn images(start: u64, len: u64) {
-    let marked = crate::target::memory_changed(start, start.saturating_add(len));
+fn images(start: u64, len: u64, content_changed: bool) {
+    let marked = crate::target::memory_changed_kind(start, start.saturating_add(len), content_changed);
     if marked > 0 {
         let n = COUNTS[1].fetch_add(marked, Relaxed) + marked;
         if n == marked || n.is_power_of_two() {

@@ -10,7 +10,7 @@
 //!   via `made::retire` (safe deferred destruction; source bytes remain in
 //!   title memory for automatic re-detile on next use).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 
@@ -21,11 +21,17 @@ pub const MAX_SLOTS: u32 = (BITMAP_WORDS * 64) as u32;
 const EVICT_WATERMARK_PCT: u64 = 55;
 const EVICT_HEADROOM_BYTES: u64 = 128 << 20;
 const EVICT_MIN_AGE_FRAMES: u64 = 16;
+const DEAD_SWEEP_INTERVAL_FRAMES: u64 = 32;
+const DEAD_DIRTY_AGE_FRAMES: u64 = 16;
+const DEAD_WINDOW_SIZE: usize = 512;
 
 static RESIDENT: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
 static WANTED: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
 static EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_DEAD_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_EVICT_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_DEAD_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+static DEAD_SWEEP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether heap slot `slot` currently has a resident GPU texture.
 pub fn is_resident(slot: u32) -> bool {
@@ -89,9 +95,88 @@ pub fn evicted_total() -> u64 {
     EVICTED_TOTAL.load(Ordering::Relaxed)
 }
 
+/// Total number of dead/unmapped/abandoned textures reclaimed in this process.
+pub fn reclaimed_dead_total() -> u64 {
+    RECLAIMED_DEAD_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
+pub(crate) fn maintain(current_frame: u64) {
+    reclaim_dead_targets(current_frame);
+    evict_lru_if_over_budget(current_frame);
+}
+
+/// Reclaims read-only textures that are provably dead:
+/// 1) Marked dirty by remap/overwrite at least `DEAD_DIRTY_AGE_FRAMES` ago
+///    and never re-bound since;
+/// 2) Rolling window of `MADE_FROM` whose first page is no longer readable.
+pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
+    if current_frame == 0 {
+        return 0;
+    }
+    let prev = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed);
+    if current_frame < prev.saturating_add(DEAD_SWEEP_INTERVAL_FRAMES) {
+        return 0;
+    }
+    if LAST_DEAD_SWEEP_FRAME
+        .compare_exchange(prev, current_frame, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+    let mut retired = 0u64;
+    let max_dirty_frame = current_frame.saturating_sub(DEAD_DIRTY_AGE_FRAMES);
+    for key in super::made::abandoned_dirty(max_dirty_frame, DEAD_WINDOW_SIZE) {
+        super::made::retire(key);
+        retired += 1;
+    }
+    let cursor = DEAD_SWEEP_CURSOR.load(Ordering::Relaxed);
+    let (next_cursor, sample) = super::made::sample_made_window(cursor, DEAD_WINDOW_SIZE);
+    DEAD_SWEEP_CURSOR.store(next_cursor, Ordering::Relaxed);
+    for (key, start, end) in sample {
+        let probe = start.saturating_add(end.saturating_sub(start).min(4096));
+        let mapped = crate::resource::readable_end(start).is_some_and(|r| probe <= r);
+        if !mapped {
+            super::made::retire(key);
+            retired += 1;
+        }
+    }
+    if retired > 0 {
+        shrink_maps();
+        let total = RECLAIMED_DEAD_TOTAL.fetch_add(retired, Ordering::Relaxed) + retired;
+        if total == retired || total.is_power_of_two() || retired >= 64 {
+            tracing::info!(
+                reclaimed = retired,
+                total_reclaimed = total,
+                frame = current_frame,
+                "reclaimed unmapped or abandoned dirty textures"
+            );
+        }
+    }
+    retired
+}
+
+fn shrink_maps() {
+    if let Some(targets) = TARGETS.lock().as_mut()
+        && targets.capacity() > targets.len().saturating_mul(4).max(4096)
+    {
+        targets.shrink_to(targets.len().saturating_mul(2).max(2048));
+    }
+    if let Some(uploaded) = UPLOADED.lock().as_mut()
+        && uploaded.capacity() > uploaded.len().saturating_mul(4).max(4096)
+    {
+        uploaded.shrink_to(uploaded.len().saturating_mul(2).max(2048));
+    }
+    if let Some(descs) = DESCRIPTIONS.lock().as_mut()
+        && descs.capacity() > descs.len().saturating_mul(4).max(4096)
+    {
+        descs.shrink_to(descs.len().saturating_mul(2).max(2048));
+    }
+}
+
 /// P6: Checks `VK_EXT_memory_budget` at most once per frame and evicts
 /// least-recently-used read-only uploaded textures when VRAM usage exceeds
-/// 90% of budget. Returns `(evicted_count, freed_bytes_est)`.
+/// the watermark. Returns `(evicted_count, freed_bytes_est)`.
 pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     if current_frame == 0 {
         return (0, 0);
@@ -142,10 +227,11 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
                     return None;
                 }
                 let t = targets.get(&key)?;
-                if t.last_used_frame > min_frame {
+                let last_used = t.last_used_frame.load(Ordering::Relaxed);
+                if last_used > min_frame {
                     return None;
                 }
-                Some((t.last_used_frame, t.vram_bytes.max(4096), key))
+                Some((last_used, t.vram_bytes.max(4096), key))
             })
             .collect()
     };
@@ -166,18 +252,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
         }
     }
     if count > 0 {
-        // Reclaim excess host HashMap/HashSet capacity after large LRU evictions
-        // so `other.mimalloc` shrinks alongside VRAM.
-        if let Some(targets) = TARGETS.lock().as_mut()
-            && targets.capacity() > targets.len().saturating_mul(4).max(4096)
-        {
-            targets.shrink_to(targets.len().saturating_mul(2).max(2048));
-        }
-        if let Some(uploaded) = UPLOADED.lock().as_mut()
-            && uploaded.capacity() > uploaded.len().saturating_mul(4).max(4096)
-        {
-            uploaded.shrink_to(uploaded.len().saturating_mul(2).max(2048));
-        }
+        shrink_maps();
         let total = EVICTED_TOTAL.fetch_add(count, Ordering::Relaxed) + count;
         tracing::info!(
             evicted = count,
@@ -219,5 +294,29 @@ mod tests {
 
         mark_evicted(s0);
         assert!(!is_resident(s0));
+    }
+
+    #[test]
+    fn reclaim_dead_targets_clears_abandoned_dirty_after_age_limit() {
+        let key = 0xDEAD_1000usize;
+        let start = 0x5_0000_0000u64;
+        let desc = crate::resource::ResourceDesc::sampled(71, 64, 64);
+        super::super::made::uploaded(key, start, 0x1000, &desc);
+        let marked_frame = crate::frame::current();
+        assert_eq!(super::super::made::memory_changed_kind(start, start + 0x1000, false), 1);
+
+        // Before reaching DEAD_SWEEP_INTERVAL_FRAMES / DEAD_DIRTY_AGE_FRAMES, nothing reclaims.
+        assert_eq!(reclaim_dead_targets(marked_frame + 1), 0);
+        assert!(super::super::made::abandoned_dirty(marked_frame, 64).contains(&key));
+
+        let before = reclaimed_dead_total();
+        let retired = reclaim_dead_targets(marked_frame + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);
+        assert!(retired >= 1);
+        assert_eq!(reclaimed_dead_total(), before + retired);
+        assert_eq!(
+            super::super::made::memory_changed_kind(start, start + 0x1000, false),
+            0,
+            "reclaimed target is removed from MADE_FROM"
+        );
     }
 }
