@@ -786,6 +786,7 @@ impl Stream {
         };
         let mut draws_in_pass: usize = 0;
         let mut stencil_reference = 0u32;
+        let mut depth_compare: Option<vk::CompareOp> = None;
         let mut run: Vec<&crate::copy_memory::MemoryCopy> = Vec::new();
         for (command_index, command) in self.commands.iter().enumerate() {
             if !crate::bisect::enabled(command, command_index) {
@@ -945,7 +946,10 @@ impl Stream {
             if let Command::SetStencilReference(reference) = command {
                 stencil_reference = *reference;
             }
-            command.record(commands)?;
+            if let Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(op)) = command {
+                depth_compare = Some(*op);
+            }
+            command.record_with_depth_cmp(commands, depth_compare)?;
             if opens {
                 commands.set_stencil_reference(stencil_reference);
             }
@@ -1014,9 +1018,33 @@ impl Stream {
     }
 }
 
+/// Default depth clear value for an `UNDEFINED` depth attachment.
+///
+/// Modern consoles (including GTA 6) use reversed-Z (`GREATER` /
+/// `GREATER_OR_EQUAL`, far = `0.0`, near = `1.0`): clearing an `UNDEFINED`
+/// depth buffer to `1.0` rejects every reversed-Z fragment (`0.0 <= z < 1.0`).
+/// When forward-Z (`LESS` / `LESS_OR_EQUAL`) is active, clear to `1.0`;
+/// otherwise (reversed-Z or unset) clear to `0.0`.
+fn default_depth_clear(compare: Option<vk::CompareOp>) -> f32 {
+    match compare {
+        Some(vk::CompareOp::LESS | vk::CompareOp::LESS_OR_EQUAL) => 1.0,
+        _ => 0.0,
+    }
+}
+
 impl Command {
     /// Records this one command.
     pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        self.record_with_depth_cmp(commands, None)
+    }
+
+    /// Records this one command, using `depth_compare` to choose the default
+    /// `UNDEFINED` depth clear value (`1.0` for forward-Z, `0.0` for reversed-Z).
+    fn record_with_depth_cmp(
+        &self,
+        commands: &CommandBuffer<'_>,
+        depth_compare: Option<vk::CompareOp>,
+    ) -> Result<(), String> {
         match self {
             Command::Barrier(barriers) => commands.barrier(barriers),
             Command::BeginRendering {
@@ -1143,7 +1171,7 @@ impl Command {
                 if depth.is_some() {
                     clears.push(vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 1.0,
+                            depth: default_depth_clear(depth_compare),
                             stencil: 0,
                         },
                     });
@@ -1720,5 +1748,17 @@ mod tests {
         let cap_before = stream.commands.capacity();
         stream.clear();
         assert_eq!(stream.commands.capacity(), cap_before);
+    }
+
+    #[test]
+    fn undefined_depth_clear_defaults_to_reversed_z_zero() {
+        assert_eq!(default_depth_clear(None), 0.0);
+        assert_eq!(default_depth_clear(Some(vk::CompareOp::GREATER)), 0.0);
+        assert_eq!(
+            default_depth_clear(Some(vk::CompareOp::GREATER_OR_EQUAL)),
+            0.0
+        );
+        assert_eq!(default_depth_clear(Some(vk::CompareOp::LESS)), 1.0);
+        assert_eq!(default_depth_clear(Some(vk::CompareOp::LESS_OR_EQUAL)), 1.0);
     }
 }

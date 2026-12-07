@@ -158,7 +158,7 @@ pub fn record_clear(
                     color_attachment: 0,
                     clear_value: vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: depth.unwrap_or(1.0),
+                            depth: depth.unwrap_or(0.0),
                             stencil: u32::from(stencil.unwrap_or(0)),
                         },
                     },
@@ -199,7 +199,7 @@ pub fn record_clear(
                     vk::ImageLayout::GENERAL,
                     aspect,
                     vk::ClearDepthStencilValue {
-                        depth: depth.unwrap_or(1.0),
+                        depth: depth.unwrap_or(0.0),
                         stencil: u32::from(stencil.unwrap_or(0)),
                     },
                 );
