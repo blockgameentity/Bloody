@@ -404,6 +404,9 @@ impl<'a> Emitter<'a> {
         b.store(p2_w, two_u);
         b.branch(mark_done);
         b.label(mark_done.label);
+        // Ensure every warp sees `mesh_sync[2] == 2` before the next block
+        // runs `export.rs`'s `mesh_sync[2] == 2` guard.
+        b.control_barrier(scope, scope, sem);
         b.branch(alloc_done);
         b.label(alloc_done.label);
 

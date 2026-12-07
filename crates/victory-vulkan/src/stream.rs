@@ -786,7 +786,6 @@ impl Stream {
         };
         let mut draws_in_pass: usize = 0;
         let mut stencil_reference = 0u32;
-        let mut depth_compare: Option<vk::CompareOp> = None;
         let mut run: Vec<&crate::copy_memory::MemoryCopy> = Vec::new();
         for (command_index, command) in self.commands.iter().enumerate() {
             if !crate::bisect::enabled(command, command_index) {
@@ -946,10 +945,12 @@ impl Stream {
             if let Command::SetStencilReference(reference) = command {
                 stencil_reference = *reference;
             }
-            if let Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(op)) = command {
-                depth_compare = Some(*op);
-            }
-            command.record_with_depth_cmp(commands, depth_compare)?;
+            let pass_cmp = if matches!(command, Command::BeginTarget { .. }) {
+                pass_depth_compare(&self.commands, command_index)
+            } else {
+                None
+            };
+            command.record_with_depth_cmp(commands, pass_cmp)?;
             if opens {
                 commands.set_stencil_reference(stencil_reference);
             }
@@ -1016,6 +1017,25 @@ impl Stream {
         }
         Ok(())
     }
+}
+
+/// Returns the first `DynamicState::DepthCompare` set inside the pass starting
+/// at `commands[start]` (up to `EndRendering` or the next pass open). A prior
+/// pass's `DepthCompare` (such as `LESS_OR_EQUAL` on a `depth=None` pass) must
+/// never leak into a subsequent pass's `UNDEFINED` depth clear.
+fn pass_depth_compare(commands: &[Command], start: usize) -> Option<vk::CompareOp> {
+    for cmd in &commands[start + 1..] {
+        match cmd {
+            Command::EndRendering
+            | Command::BeginTarget { .. }
+            | Command::BeginRendering { .. } => break,
+            Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(op)) => {
+                return Some(*op);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Default depth clear value for an `UNDEFINED` depth attachment.
@@ -1760,5 +1780,61 @@ mod tests {
         );
         assert_eq!(default_depth_clear(Some(vk::CompareOp::LESS)), 1.0);
         assert_eq!(default_depth_clear(Some(vk::CompareOp::LESS_OR_EQUAL)), 1.0);
+    }
+
+    #[test]
+    fn prior_pass_less_or_equal_does_not_leak_into_reversed_z_pass() {
+        let mut stream = Stream::new();
+        let begin = |s: &mut Stream| {
+            s.push(Command::BeginTarget {
+                color: Vec::new(),
+                depth: None,
+                extent: vk::Extent2D {
+                    width: 64,
+                    height: 64,
+                },
+                clear: [0.0; 4],
+            });
+        };
+        // Pass 0 (e.g. sky / UI with depth=None) sets LESS_OR_EQUAL.
+        begin(&mut stream);
+        stream.push(Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(
+            vk::CompareOp::LESS_OR_EQUAL,
+        )));
+        stream.push(Command::EndRendering);
+        // Pass 1 (GBuffer reversed-Z) sets GREATER_OR_EQUAL inside itself.
+        let pass1_idx = stream.len();
+        begin(&mut stream);
+        stream.push(Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(
+            vk::CompareOp::GREATER_OR_EQUAL,
+        )));
+        stream.push(Command::EndRendering);
+        // Pass 2 has no DepthCompare set at all.
+        let pass2_idx = stream.len();
+        begin(&mut stream);
+        stream.push(Command::EndRendering);
+        // Pass 3 explicitly sets LESS_OR_EQUAL inside itself.
+        let pass3_idx = stream.len();
+        begin(&mut stream);
+        stream.push(Command::Dynamic(crate::dynamic::DynamicState::DepthCompare(
+            vk::CompareOp::LESS_OR_EQUAL,
+        )));
+        stream.push(Command::EndRendering);
+
+        assert_eq!(
+            default_depth_clear(pass_depth_compare(stream.commands(), pass1_idx)),
+            0.0,
+            "reversed-Z pass must clear depth to 0.0 despite prior LESS_OR_EQUAL pass"
+        );
+        assert_eq!(
+            default_depth_clear(pass_depth_compare(stream.commands(), pass2_idx)),
+            0.0,
+            "pass without DepthCompare must default to 0.0"
+        );
+        assert_eq!(
+            default_depth_clear(pass_depth_compare(stream.commands(), pass3_idx)),
+            1.0,
+            "forward-Z pass with LESS_OR_EQUAL inside itself clears to 1.0"
+        );
     }
 }
