@@ -871,18 +871,23 @@ impl Stream {
                 crate::copy_memory::record_run(commands, &run);
                 run.clear();
             }
-            // A dispatch or an image copy cannot be inside a rendering pass: the
-            // pass is closed (attachments to GENERAL), the command runs, and the pass is
+            // A dispatch, an image copy, or a full-pipe memory barrier cannot
+            // be inside a dynamic rendering pass: the pass is closed
+            // (attachments to GENERAL), the command runs, and the pass is
             // opened again over the same targets, loading them, with the
             // graphics bind and sets a closed pass loses.
-            if matches!(
-                command,
-                Command::Dispatch { .. }
-                    | Command::DispatchIndirect { .. }
-                    | Command::CopyImageRegion(_)
-                    | Command::CopyImageToBuffer(_)
-            ) && commands.pass_is_open()
-                && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
+            let is_non_empty_barrier =
+                matches!(command, Command::Barrier(barriers) if !barriers.is_empty());
+            let needs_reopen = is_non_empty_barrier
+                || (matches!(
+                    command,
+                    Command::Dispatch { .. }
+                        | Command::DispatchIndirect { .. }
+                        | Command::CopyImageRegion(_)
+                        | Command::CopyImageToBuffer(_)
+                ) && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0"));
+            if needs_reopen
+                && commands.pass_is_open()
                 && let Some(begin) = last_begin
             {
                 commands.end_rendering();

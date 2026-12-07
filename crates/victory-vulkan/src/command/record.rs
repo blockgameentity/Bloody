@@ -374,6 +374,18 @@ impl CommandBuffer<'_> {
             tracing::warn!("a barrier was skipped: the device has no synchronization2");
             return;
         }
+        // `vkCmdPipelineBarrier2` with `ALL_COMMANDS` is illegal inside a
+        // dynamic rendering pass (VUID-vkCmdPipelineBarrier2-renderpass).
+        // `Stream::record` closes and reopens the pass around non-empty
+        // barriers; guard here as well in case a caller invokes `barrier`
+        // directly inside `begin_rendering`.
+        if self.pass_is_open() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("a barrier inside an open dynamic render pass was skipped");
+            });
+            return;
+        }
         crate::stats::barrier();
         let memory: Vec<vk::MemoryBarrier2<'_>> =
             barriers.iter().filter_map(|b| b.memory()).collect();

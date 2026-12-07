@@ -950,14 +950,40 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether `VICTORY_BARRIER_TEST=skip` disabled title barriers.
+fn skip_barriers() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| std::env::var_os("VICTORY_BARRIER_TEST").is_some_and(|v| v == "skip"))
+}
+
+/// Records a full memory barrier into the list's Vulkan stream.
+///
+/// Covers read-after-write (including `INDIRECT_COMMAND_READ` and shader reads)
+/// and write-after-write (e.g. clear -> atomic add -> overwrite) across all
+/// commands, matching the host `UAV_BARRIER`.
+fn record_memory_barrier(this: This) {
+    if skip_barriers() {
+        return;
+    }
+    record(
+        this,
+        victory_vulkan::stream::Command::Barrier(vec![
+            victory_vulkan::command::Barrier::Memory {
+                src_access: victory_vulkan::command::ALL_WRITES,
+                dst_access: victory_vulkan::command::ALL_READS
+                    | victory_vulkan::command::ALL_WRITES,
+            },
+        ]),
+    );
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     // `VICTORY_BARRIER_TEST=skip` records the dependency without recording
     // the barrier: the experiment that says whether a submission's barriers are
     // what the GPU faults on, when nothing in the validation layers names the
     // command.
-    let skip = std::env::var_os("VICTORY_BARRIER_TEST").is_some_and(|v| v == "skip");
-    if count > 0 && !barriers.is_null() && !skip {
+    if count > 0 && !barriers.is_null() && !skip_barriers() {
         // SAFETY: the title passes `count` barriers.
         let title = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         record_barriers(this, title);
@@ -1092,39 +1118,10 @@ extern "win64" fn copy_buffer_region(
 /// no host resource to name, so a barrier on one waits for every shader write
 /// before it, and the recorded access masks say so.
 fn record_barriers(this: This, barriers: &[Barrier]) {
-    use victory_vulkan::stream::Command;
-    // A copy, an unordered access, or a render target write: any of them can
-    // have written what follows, so the source side is `SHADER_WRITE`.
-    let mut named = false;
-    for b in barriers {
-        if b.first.is_null() {
-            continue;
-        }
-        if crate::resource::buffer_address(b.first).is_some() {
-            // A buffer: every shader write before this must be visible.
-            record(
-                this,
-                Command::Barrier(vec![victory_vulkan::command::Barrier::Memory {
-                    src_access: victory_vulkan::command::ALL_WRITES,
-                    dst_access: victory_vulkan::command::ALL_READS,
-                }]),
-            );
-            named = true;
-            break;
-        }
+    if barriers.is_empty() {
+        return;
     }
-    if !named {
-        // Resources the stream cannot name yet (their Vulkan images land with
-        // the resource translation): the dependency is still recorded, as the
-        // full memory barrier the host list uses for the same call.
-        record(
-            this,
-            Command::Barrier(vec![victory_vulkan::command::Barrier::Memory {
-                src_access: victory_vulkan::command::ALL_WRITES,
-                dst_access: victory_vulkan::command::ALL_READS,
-            }]),
-        );
-    }
+    record_memory_barrier(this);
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
@@ -1577,6 +1574,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    record_memory_barrier(this);
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -2624,6 +2622,9 @@ fn group_waits_set() -> u8 {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count > 0 {
+        record_memory_barrier(this);
+    }
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as
     // before, and nothing of them is looked at.

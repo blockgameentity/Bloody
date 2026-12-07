@@ -103,6 +103,85 @@ use crate::object::slot;
         }
     }
 
+    /// Enhanced barriers (`barrier_groups`) and Xbox pipeline syncs (`sync`)
+    /// must record a full Vulkan memory barrier (`ALL_WRITES -> ALL_READS | ALL_WRITES`,
+    /// covering `INDIRECT_COMMAND_READ` and compute-to-compute RAW/WAW hazards)
+    /// into the list's stream, not just on Windows.
+    #[test]
+    fn enhanced_barriers_and_pipeline_syncs_record_memory_barriers() {
+        use victory_vulkan::command::{ALL_READS, ALL_WRITES, Barrier as VkBarrier};
+        use victory_vulkan::stream::Command;
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let is_full_mem_barrier = |cmd: &Command| {
+            matches!(
+                cmd,
+                Command::Barrier(bs)
+                    if bs.len() == 1
+                        && matches!(
+                            bs[0],
+                            VkBarrier::Memory { src_access, dst_access }
+                                if src_access == ALL_WRITES && dst_access == (ALL_READS | ALL_WRITES)
+                        )
+            )
+        };
+
+        // Zero-count enhanced barrier records nothing.
+        barrier_groups(list, 0, null.cast());
+        // SAFETY: the list is ours.
+        assert!(unsafe { &(*list.cast::<List>()).vulkan }.lock().stream().commands().is_empty());
+
+        // Non-zero enhanced barrier records a full memory barrier.
+        barrier_groups(list, 1, null.cast());
+        {
+            // SAFETY: the list is ours.
+            let guard = unsafe { &(*list.cast::<List>()).vulkan }.lock();
+            let cmds = guard.stream().commands();
+            assert_eq!(cmds.len(), 1);
+            assert!(
+                is_full_mem_barrier(&cmds[0]),
+                "barrier_groups must record ALL_WRITES -> ALL_READS | ALL_WRITES"
+            );
+        }
+
+        // Adjacent pipeline sync coalesces into the same memory barrier.
+        sync(list, 0, 0, 0, 0);
+        {
+            // SAFETY: the list is ours.
+            let guard = unsafe { &(*list.cast::<List>()).vulkan }.lock();
+            assert_eq!(guard.stream().commands().len(), 1);
+        }
+
+        // After a non-barrier command, sync records a fresh memory barrier.
+        record(list, Command::Dispatch { x: 1, y: 1, z: 1 });
+        sync(list, 0, 0, 0, 0);
+        {
+            // SAFETY: the list is ours.
+            let guard = unsafe { &(*list.cast::<List>()).vulkan }.lock();
+            let cmds = guard.stream().commands();
+            assert_eq!(cmds.len(), 3);
+            assert!(
+                is_full_mem_barrier(&cmds[2]),
+                "sync must record ALL_WRITES -> ALL_READS | ALL_WRITES"
+            );
+        }
+
+        let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
     /// A back-copied texture written, whose memory the title then reuses
     /// (its ticket goes stale), and written again in the same list: the
     /// second write re-registers the read-back. The old dedup stopped at the
