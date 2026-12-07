@@ -370,7 +370,9 @@ impl<'a> Emitter<'a> {
             "v_xad_u32" => self.xad(b, inst, &v)?,
             // `v_add_co_u32` / `v_subrev_co_u32`: the add or reverse subtract
             // with SCC set to the carry or borrow out.
-            "v_add_co_u32" | "v_subrev_co_u32" => self.add_co(b, inst, &v, name)?,
+            "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" => {
+                self.add_co(b, inst, &v, name)?
+            }
             // `v_alignbit_b32` / `v_alignbyte_b32`: the 64-bit `{src1:src0}`
             // shifted right by the third source's low bits, keeping the low
             // dword. A shift of 32 or more is the other dword, so the two

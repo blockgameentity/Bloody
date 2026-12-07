@@ -485,6 +485,25 @@ impl<'a> Emitter<'a> {
                 };
                 self.bool_value(b, condition)
             }
+            // `s_bitcmp0_b32` / `s_bitcmp1_b32`: tests bit `(src1 & 31)` of
+            // `src0` and writes the boolean result to SCC.
+            "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
+                let bool_ = self.types.bool_;
+                let c = self.scalar_operand(b, inst, src[1]);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, c, mask31);
+                let shifted = b.shift_right_logical(i32_, a, shift);
+                let one = b.constant_i32(1);
+                let bit = b.bitwise_and(i32_, shifted, one);
+                let zero = b.constant_i32(0);
+                let cond = if name == "s_bitcmp0_b32" {
+                    b.iequal(bool_, bit, zero)
+                } else {
+                    b.inotequal(bool_, bit, zero)
+                };
+                self.store_bit(b, Reg::Scc, cond);
+                return Ok(());
+            }
             // `s_bfm_b32`: a mask of `size` bits starting at `offset`, each
             // taken from the low five bits of its operand. A size of 0 makes
             // the whole mask 0, which the shift-then-mask pair cannot say on
@@ -611,37 +630,43 @@ impl<'a> Emitter<'a> {
 
     /// `s_bfe_*`: the field `control` selects, out of `value`.
     ///
-    /// The console packs the offset in bits 0-4 and the width in bits 16-21
-    /// of the control dword, and a width of 0 means the whole register. The
-    /// field is extracted with a shift, a mask, and a sign extension for the
-    /// signed forms.
+    /// The console packs the offset in bits 0-4 and the width in bits 16-22
+    /// (7 bits) of the control dword: a width of 0 returns 0, a width >= 32
+    /// extracts all remaining bits from `offset`, and the signed form sign-
+    /// extends from bit `width - 1` (or bit `31 - offset` when `offset + width >= 32`).
     fn bitfield_extract(&mut self, b: &mut Builder, value: Id, control: Id, signed: bool) -> Id {
         let i32_ = self.types.i32_;
         let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
         let thirty_one = b.constant_u32(31);
+        let mask127 = b.constant_u32(0x7f);
         let sixteen = b.constant_u32(16);
-        // offset = control & 31.
-        let offset = b.bitwise_and(u32_, control, thirty_one);
-        // width = (control >> 16) & 31, and 0 means 32.
-        let shifted = b.shift_right_logical(u32_, control, sixteen);
-        let width = b.bitwise_and(u32_, shifted, thirty_one);
-        let zero = b.constant_u32(0);
+        let zero_u = b.constant_u32(0);
+        let zero_i = b.constant_i32(0);
         let thirty_two = b.constant_u32(32);
-        let is_zero = b.iequal(self.types.bool_, width, zero);
-        let width = b.select(u32_, is_zero, thirty_two, width);
-        // The field: `(value >> offset)` masked to `width` bits.
-        let field = b.shift_right_logical(i32_, value, offset);
+        // offset = control & 31; width = (control >> 16) & 0x7f.
+        let offset = b.bitwise_and(u32_, control, thirty_one);
+        let shifted = b.shift_right_logical(u32_, control, sixteen);
+        let raw_width = b.bitwise_and(u32_, shifted, mask127);
+        let is_zero = b.iequal(bool_, raw_width, zero_u);
+        // Clamp width to [1, 32] so `32 - width` stays in [0, 31] (no 32-bit shift UB).
+        let ge32 = b.uge(bool_, raw_width, thirty_two);
+        let one_u = b.constant_u32(1);
+        let safe_w = b.select(u32_, is_zero, one_u, raw_width);
+        let width = b.select(u32_, ge32, thirty_two, safe_w);
         let bits = b.isub(u32_, thirty_two, width);
+        let field = b.shift_right_logical(i32_, value, offset);
         let all = b.constant_u32(!0u32);
-        let reach = b.shift_right_arithmetic(u32_, all, bits);
+        let reach = b.shift_right_logical(u32_, all, bits);
         let reach = b.bitcast(i32_, reach);
         let masked = b.bitwise_and(i32_, field, reach);
-        if !signed {
-            return masked;
-        }
-        // Sign-extend: `(field << (32 - width)) >> (32 - width)`.
-        let shifted = b.shift_left(i32_, masked, bits);
-        b.shift_right_arithmetic(i32_, shifted, bits)
+        let out = if !signed {
+            masked
+        } else {
+            let shl = b.shift_left(i32_, masked, bits);
+            b.shift_right_arithmetic(i32_, shl, bits)
+        };
+        b.select(i32_, is_zero, zero_i, out)
     }
 
     /// `|x|`, as `max(x, -x)`.

@@ -259,15 +259,23 @@ impl<'a> Emitter<'a> {
         let bool_ = self.types.bool_;
         let a = self.bits_of(b, inst, v.src[0]);
         let c = self.bits_of(b, inst, v.src[1]);
-        let (out, out_of_range) = if name == "v_add_co_u32" {
-            let sum = b.iadd(i32_, a, c);
-            // A carry is the sum being below either addend.
-            let below = b.ult(bool_, sum, a);
-            (sum, below)
-        } else {
-            let out = b.isub(i32_, c, a);
-            let borrow = b.ult(bool_, c, a);
-            (out, borrow)
+        let (out, out_of_range) = match name {
+            "v_add_co_u32" => {
+                let sum = b.iadd(i32_, a, c);
+                // A carry is the sum being below either addend.
+                let below = b.ult(bool_, sum, a);
+                (sum, below)
+            }
+            "v_sub_co_u32" => {
+                let out = b.isub(i32_, a, c);
+                let borrow = b.ult(bool_, a, c);
+                (out, borrow)
+            }
+            _ => {
+                let out = b.isub(i32_, c, a);
+                let borrow = b.ult(bool_, c, a);
+                (out, borrow)
+            }
         };
         self.store_carry(b, v, out_of_range);
         Ok(out)

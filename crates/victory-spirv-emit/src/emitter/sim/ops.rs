@@ -213,6 +213,10 @@ pub(super) fn exec(
             let wide = u64::from(v(2).u()) * u64::from(v(3).u());
             out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
         }
+        152 => {
+            let wide = (i64::from(signed(2)) * i64::from(signed(3))) as u64;
+            out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
+        }
         156 => bool_(v(2).f().is_nan()),
         164 => bool_(v(2).b() == v(3).b()),
         165 => bool_(v(2).b() != v(3).b()),

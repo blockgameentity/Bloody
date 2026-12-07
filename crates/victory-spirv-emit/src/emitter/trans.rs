@@ -335,18 +335,32 @@ impl<'a> Emitter<'a> {
         d: Id,
         float: bool,
     ) -> Id {
+        if float {
+            // RDNA2 `v_min3_f32`/`v_max3_f32`/`v_med3_f32` follow IEEE-754
+            // minNum/maxNum (NaN-ignoring): use `GLSL.std.450` `NMin`/`NMax`.
+            let f32_ = self.types.f32_;
+            if name.contains("med3") {
+                let low = self.glsl(b, f32_, Glsl::NMin, &[a, c]);
+                let high = self.glsl(b, f32_, Glsl::NMax, &[a, c]);
+                let middle = self.glsl(b, f32_, Glsl::NMin, &[high, d]);
+                return self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+            }
+            let op = if name.contains("min3") {
+                Glsl::NMin
+            } else {
+                Glsl::NMax
+            };
+            let first = self.glsl(b, f32_, op, &[a, c]);
+            return self.glsl(b, f32_, op, &[first, d]);
+        }
         let bool_ = self.types.bool_;
-        let ty = if float {
-            self.types.f32_
-        } else {
-            self.types.i32_
-        };
+        let ty = self.types.i32_;
         let signed = !name.ends_with("u32");
         let less = |b: &mut Builder, x: Id, y: Id| -> Id {
-            match (float, signed) {
-                (true, _) => b.ford_less_than(bool_, x, y),
-                (false, true) => b.slt(bool_, x, y),
-                (false, false) => b.ult(bool_, x, y),
+            if signed {
+                b.slt(bool_, x, y)
+            } else {
+                b.ult(bool_, x, y)
             }
         };
         let pick = |b: &mut Builder, min: bool, x: Id, y: Id| -> Id {
