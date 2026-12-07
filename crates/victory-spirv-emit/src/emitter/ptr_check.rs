@@ -229,16 +229,52 @@ impl<'a> Emitter<'a> {
         let finite = b.logical_not(bool_, wrapped);
         // Binary search over the `min(count, MAX_RANGES)` sorted, disjoint
         // entries (at most `ceil(log2(MAX_RANGES + 1))` = 9 steps for 256
-        // ranges instead of a 256-step linear scan). Emitted once per module
-        // as a `DONT_INLINE` helper function.
+        // ranges). Fast-path rejects `used == 0`, wrapped addresses, and
+        // `addr < entry[0].base` before entering the loop, and admits hits in
+        // `entry[0]` in 1 probe; inside the loop `entry_span` is only loaded
+        // when `addr >= entry` (halving memory traffic on left steps).
         let most = b.constant_u32(MAX_RANGES);
         let over = b.ugt(bool_, count, most);
         let used = b.select(count_ty, over, most, count);
+        let first = b.constant_u32(0);
+        let one = b.constant_u32(1);
+        let eight = b.constant_u32(8);
+        let has_entries = b.ugt(bool_, used, first);
+        let can_search = b.logical_and(bool_, has_entries, finite);
         let lo_var = self.new_variable(b, count_ty);
         let hi_var = self.new_variable(b, count_ty);
-        let first = b.constant_u32(0);
         b.store(lo_var, first);
+        b.store(hi_var, first);
+
+        let probe0_label = b.reserve_label().label;
+        let search_done_label = b.reserve_label().label;
+        let (probe0_block, search_done_block) = (b.at(probe0_label), b.at(search_done_label));
+        b.selection_merge(search_done_block, 0);
+        b.branch_conditional(can_search, probe0_block, search_done_block);
+
+        b.label(probe0_label);
+        self.block = probe0_label;
+        let base0 = self.word_at(b, dwords, first);
+        let ge_base0 = b.uge(bool_, addr, base0);
+        let in0_label = b.reserve_label().label;
+        let in0_merge = b.reserve_label().label;
+        let (in0_block, in0_merge_block) = (b.at(in0_label), b.at(in0_merge));
+        b.selection_merge(in0_merge_block, 0);
+        b.branch_conditional(ge_base0, in0_block, in0_merge_block);
+
+        b.label(in0_label);
+        self.block = in0_label;
+        let span0 = self.word_at(b, dwords, eight);
+        let ceil0 = b.iadd(u64_, base0, span0);
+        let hit0 = b.ule(bool_, end, ceil0);
+        b.store(admitted, hit0);
+        // Entry 0 already checked; binary search starts at [1, used).
+        b.store(lo_var, one);
         b.store(hi_var, used);
+        b.branch(in0_merge_block);
+
+        b.label(in0_merge);
+        self.block = in0_merge;
         let header = b.reserve_label().label;
         let body = b.reserve_label().label;
         let next = b.reserve_label().label;
@@ -260,27 +296,38 @@ impl<'a> Emitter<'a> {
 
         b.label(body);
         self.block = body;
-        let one = b.constant_u32(1);
         let sum = b.iadd(count_ty, lo, hi);
         let mid = b.shift_right_logical(count_ty, sum, one);
         let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
         let at = b.shift_left(count_ty, mid, shift);
-        let eight = b.constant_u32(8);
-        let span_at = b.iadd(count_ty, at, eight);
         let entry = self.word_at(b, dwords, at);
+        let less = b.ult(bool_, addr, entry);
+        let right_label = b.reserve_label().label;
+        let left_label = b.reserve_label().label;
+        let step_merge = b.reserve_label().label;
+        let (right_block, left_block, step_merge_block) =
+            (b.at(right_label), b.at(left_label), b.at(step_merge));
+        b.selection_merge(step_merge_block, 0);
+        b.branch_conditional(less, left_block, right_block);
+
+        b.label(left_label);
+        self.block = left_label;
+        b.store(hi_var, mid);
+        b.branch(step_merge_block);
+
+        b.label(right_label);
+        self.block = right_label;
+        let span_at = b.iadd(count_ty, at, eight);
         let entry_span = self.word_at(b, dwords, span_at);
         let ceil = b.iadd(u64_, entry, entry_span);
-        let above = b.uge(bool_, addr, entry);
         let below = b.ule(bool_, end, ceil);
-        let bounded = b.logical_and(bool_, above, below);
-        let holds = b.logical_and(bool_, bounded, finite);
-        b.store(admitted, holds);
-        let less = b.ult(bool_, addr, entry);
+        b.store(admitted, below);
         let mid_plus_1 = b.iadd(count_ty, mid, one);
-        let next_lo = b.select(count_ty, less, lo, mid_plus_1);
-        let next_hi = b.select(count_ty, less, mid, hi);
-        b.store(lo_var, next_lo);
-        b.store(hi_var, next_hi);
+        b.store(lo_var, mid_plus_1);
+        b.branch(step_merge_block);
+
+        b.label(step_merge);
+        self.block = step_merge;
         b.branch(next_block);
 
         b.label(next);
@@ -289,6 +336,10 @@ impl<'a> Emitter<'a> {
 
         b.label(done);
         self.block = done;
+        b.branch(search_done_block);
+
+        b.label(search_done_label);
+        self.block = search_done_label;
         b.branch(merge_block);
 
         b.label(merge_label);

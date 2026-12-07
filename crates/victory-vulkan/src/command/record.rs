@@ -53,6 +53,14 @@ pub enum Barrier {
         /// What the reads or writes that must observe them are.
         dst_access: vk::AccessFlags2,
     },
+    /// A global memory barrier with explicit stage scopes (e.g. from D3D12
+    /// Enhanced Barriers), avoiding full `ALL_COMMANDS` pipeline stalls.
+    MemoryScoped {
+        src_stage: vk::PipelineStageFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_access: vk::AccessFlags2,
+    },
 }
 
 impl Barrier {
@@ -69,9 +77,192 @@ impl Barrier {
                     .src_access_mask(src_access)
                     .dst_access_mask(dst_access),
             ),
+            Barrier::MemoryScoped {
+                src_stage,
+                dst_stage,
+                src_access,
+                dst_access,
+            } => Some(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .dst_stage_mask(dst_stage)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access),
+            ),
             Barrier::Image { .. } => None,
         }
     }
+}
+
+/// Translates a D3D12 `D3D12_BARRIER_SYNC` mask into Vulkan `PipelineStageFlags2`.
+/// Returns `ALL_COMMANDS` for `D3D12_BARRIER_SYNC_ALL` (`0x1`) or any unknown bit.
+pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    if sync == 0 {
+        return S::NONE;
+    }
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400
+        | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x80_0000 | 0x200_0000;
+    // `0x1` (ALL), `0x100` (RAYTRACING — avoid emitting `RAY_TRACING_SHADER_KHR`
+    // when RT isn't enabled), or any unknown bit falls back to `ALL_COMMANDS`.
+    if sync & (0x1 | 0x100) != 0 || sync & !KNOWN != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let mut out = S::NONE;
+    if sync & 0x2 != 0 {
+        out |= S::ALL_GRAPHICS;
+    }
+    if sync & 0x4 != 0 {
+        out |= S::INDEX_INPUT;
+    }
+    if sync & 0x8 != 0 {
+        out |= S::VERTEX_ATTRIBUTE_INPUT
+            | S::VERTEX_SHADER
+            | S::MESH_SHADER_EXT
+            | S::TASK_SHADER_EXT;
+    }
+    if sync & 0x10 != 0 {
+        out |= S::FRAGMENT_SHADER;
+    }
+    if sync & 0x20 != 0 {
+        out |= S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+    }
+    if sync & 0x40 != 0 {
+        out |= S::COLOR_ATTACHMENT_OUTPUT;
+    }
+    if sync & 0x80 != 0 {
+        out |= S::COMPUTE_SHADER;
+    }
+    if sync & (0x200 | 0x400 | 0x80_0000 | 0x200_0000) != 0 {
+        out |= S::ALL_TRANSFER | S::COMPUTE_SHADER;
+    }
+    if sync & (0x800 | 0x1000) != 0 {
+        out |= S::DRAW_INDIRECT;
+    }
+    if sync & 0x2000 != 0 {
+        out |= S::VERTEX_ATTRIBUTE_INPUT
+            | S::VERTEX_SHADER
+            | S::MESH_SHADER_EXT
+            | S::TASK_SHADER_EXT
+            | S::FRAGMENT_SHADER
+            | S::COMPUTE_SHADER;
+    }
+    if sync & 0x4000 != 0 {
+        out |= S::VERTEX_ATTRIBUTE_INPUT
+            | S::VERTEX_SHADER
+            | S::MESH_SHADER_EXT
+            | S::TASK_SHADER_EXT
+            | S::COMPUTE_SHADER;
+    }
+    out
+}
+
+/// Translates a D3D12 `D3D12_BARRIER_ACCESS` mask into Vulkan `AccessFlags2`.
+///
+/// Uses stage-agnostic `MEMORY_WRITE` / `MEMORY_READ | MEMORY_WRITE` for
+/// `COMMON` (`0`) or unmapped bits so narrowed stage masks never violate
+/// `VUID-VkMemoryBarrier2-srcAccessMask-03900..03912`.
+pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
+    use super::ALL_WRITES;
+    use vk::AccessFlags2 as A;
+    let generic = if is_src {
+        A::MEMORY_WRITE
+    } else {
+        A::MEMORY_READ | A::MEMORY_WRITE
+    };
+    if access == 0x8000_0000 {
+        return A::NONE;
+    }
+    if access == 0 {
+        return generic;
+    }
+    let mut out = A::NONE;
+    if access & 0x1 != 0 {
+        out |= A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ;
+    }
+    if access & 0x2 != 0 {
+        out |= A::INDEX_READ;
+    }
+    if access & 0x4 != 0 {
+        out |= A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
+    }
+    if access & 0x8 != 0 {
+        out |= A::SHADER_READ | A::SHADER_WRITE;
+    }
+    if access & 0x10 != 0 {
+        out |= A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ;
+    }
+    if access & 0x20 != 0 {
+        out |= A::DEPTH_STENCIL_ATTACHMENT_READ;
+    }
+    if access & 0x40 != 0 {
+        out |= A::SHADER_READ;
+    }
+    if access & 0x100 != 0 {
+        out |= A::INDIRECT_COMMAND_READ;
+    }
+    if access & 0x200 != 0 {
+        out |= A::TRANSFER_WRITE;
+    }
+    if access & 0x400 != 0 {
+        out |= A::TRANSFER_READ;
+    }
+    if access & (0x800 | 0x1000) != 0 {
+        out |= A::TRANSFER_READ | A::TRANSFER_WRITE;
+    }
+    if access & (0x2000 | 0x4000) != 0 {
+        out |= A::SHADER_READ | A::SHADER_WRITE;
+    }
+    if out.is_empty() {
+        return generic;
+    }
+    if is_src {
+        out & ALL_WRITES
+    } else {
+        out
+    }
+}
+
+/// Builds a scoped [`Barrier`] from aggregated D3D12 Enhanced Barrier masks,
+/// returning `None` for pure no-sync barriers and falling back to `Barrier::Memory`
+/// when both stages are `ALL_COMMANDS`.
+pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
+    use super::{ALL_READS, ALL_WRITES};
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let mut src_stage = S::NONE;
+    let mut dst_stage = S::NONE;
+    let mut src_access = A::NONE;
+    let mut dst_access = A::NONE;
+    for &[sync_before, sync_after, acc_before, acc_after] in barriers {
+        let s_before = d3d12_sync_to_stage(sync_before);
+        let s_after = d3d12_sync_to_stage(sync_after);
+        src_stage |= s_before;
+        dst_stage |= s_after;
+        if !s_before.is_empty() {
+            src_access |= d3d12_access_to_vk(acc_before, true);
+        }
+        if !s_after.is_empty() {
+            dst_access |= d3d12_access_to_vk(acc_after, false);
+        }
+    }
+    if src_stage.is_empty() || dst_stage.is_empty() {
+        return None;
+    }
+    if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
+        return Some(Barrier::Memory {
+            src_access: ALL_WRITES,
+            dst_access: ALL_READS | ALL_WRITES,
+        });
+    }
+    Some(Barrier::MemoryScoped {
+        src_stage,
+        dst_stage,
+        src_access,
+        dst_access,
+    })
+}
+
+impl Barrier {
 
     /// The image barrier this states, for the image case.
     fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
@@ -98,7 +289,7 @@ impl Barrier {
                     .image(image)
                     .subresource_range(whole_of(aspect)),
             ),
-            Barrier::Memory { .. } => None,
+            Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => None,
         }
     }
 
@@ -106,7 +297,7 @@ impl Barrier {
     pub fn image(&self) -> Option<vk::Image> {
         match self {
             Barrier::Image { image, .. } => Some(*image),
-            Barrier::Memory { .. } => None,
+            Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => None,
         }
     }
 
@@ -114,7 +305,7 @@ impl Barrier {
     pub fn layouts(&self) -> Option<(vk::ImageLayout, vk::ImageLayout)> {
         match self {
             Barrier::Image { from, to, .. } => Some((*from, *to)),
-            Barrier::Memory { .. } => None,
+            Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => None,
         }
     }
 
@@ -129,6 +320,11 @@ impl Barrier {
             | Barrier::Memory {
                 src_access,
                 dst_access,
+            }
+            | Barrier::MemoryScoped {
+                src_access,
+                dst_access,
+                ..
             } => (*src_access, *dst_access),
         }
     }

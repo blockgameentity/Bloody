@@ -2619,14 +2619,32 @@ fn group_waits_set() -> u8 {
     })
 }
 
+/// Records scoped Vulkan memory barriers from D3D12 Enhanced Barrier groups,
+/// falling back safely to `ALL_COMMANDS` when `groups` is null or unknown.
+fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
+    if skip_barriers() || count == 0 {
+        return;
+    }
+    let mut raw: Vec<[u32; 4]> = Vec::new();
+    // SAFETY: `groups` points to `count` title barrier groups (or null).
+    let parsed = unsafe { group_barriers(groups, count, |_, words| raw.push(words)) };
+    if !parsed {
+        record_memory_barrier(this);
+        return;
+    }
+    if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
+        record(this, victory_vulkan::stream::Command::Barrier(vec![b]));
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+/// first, so only their ordering matters: scoped stage/access barriers from
+/// the title's `SyncBefore`/`SyncAfter`/`AccessBefore`/`AccessAfter`.
 extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
-        record_memory_barrier(this);
+        record_enhanced_barrier(this, count, groups);
     }
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as

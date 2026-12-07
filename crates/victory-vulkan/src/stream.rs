@@ -638,6 +638,34 @@ fn coalesce_barriers(prev: &mut Vec<Barrier>, next: Vec<Barrier>) {
                     });
                 }
             }
+            Barrier::MemoryScoped {
+                src_stage,
+                dst_stage,
+                src_access,
+                dst_access,
+            } => {
+                if let Some(Barrier::MemoryScoped {
+                    src_stage: ps,
+                    dst_stage: pd,
+                    src_access: pa,
+                    dst_access: pb,
+                }) = prev
+                    .iter_mut()
+                    .find(|p| matches!(p, Barrier::MemoryScoped { .. }))
+                {
+                    *ps |= src_stage;
+                    *pd |= dst_stage;
+                    *pa |= src_access;
+                    *pb |= dst_access;
+                } else {
+                    prev.push(Barrier::MemoryScoped {
+                        src_stage,
+                        dst_stage,
+                        src_access,
+                        dst_access,
+                    });
+                }
+            }
             Barrier::Image { .. } => prev.push(b),
         }
     }

@@ -4,6 +4,37 @@
 use super::*;
 use crate::object::slot;
 
+#[test]
+fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
+    use victory_vulkan::command::{Barrier, enhanced_memory_barrier};
+    // Compute -> ExecuteIndirect (typical meshlet culling -> draw_mesh_indirect)
+    assert!(matches!(
+        enhanced_memory_barrier(&[[0x80, 0x800, 0x8, 0x100]]),
+        Some(Barrier::MemoryScoped { .. })
+    ));
+    // ALL -> ALL falls back safely to Barrier::Memory
+    assert!(matches!(
+        enhanced_memory_barrier(&[[0x1, 0x1, 0, 0]]),
+        Some(Barrier::Memory { .. })
+    ));
+    // Pure layout/no-sync barrier produces None
+    assert!(enhanced_memory_barrier(&[[0, 0, 0x8000_0000, 0x8000_0000]]).is_none());
+    // COMMON (access == 0) with narrowed COMPUTE_SHADER uses stage-agnostic
+    // MEMORY_WRITE / MEMORY_READ|MEMORY_WRITE (never COLOR_ATTACHMENT_WRITE).
+    let Some(Barrier::MemoryScoped {
+        src_stage,
+        dst_stage,
+        src_access,
+        dst_access,
+    }) = enhanced_memory_barrier(&[[0x80, 0x80, 0, 0]])
+    else {
+        panic!("expected MemoryScoped for compute->compute COMMON barrier");
+    };
+    assert_eq!(src_stage, dst_stage);
+    assert_eq!(src_access.as_raw(), 0x10000); // VK_ACCESS_2_MEMORY_WRITE_BIT
+    assert_eq!(dst_access.as_raw(), 0x8000 | 0x10000); // MEMORY_READ | MEMORY_WRITE
+}
+
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
     #[cfg(windows)]

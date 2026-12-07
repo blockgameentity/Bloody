@@ -38,30 +38,35 @@ pub fn choose_format(available: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
 
 /// The presentation mode to create the swapchain with.
 ///
-/// By default `FIFO`: it always exists, it cannot tear, and it is the mode a
-/// title written for a 60 Hz console expects. But `FIFO` is also a
-/// **frame-rate cap** -- it blocks the title in `vkQueuePresentKHR` until the
-/// display's next vertical blank, so on a 60 Hz output nothing can exceed
-/// 60 fps however fast the card is.
-///
-/// `VICTORY_PRESENT=<mode>` unlocks that:
-///
-/// | value | mode | what it does |
-/// |---|---|---|
-/// | unset, `fifo` | `FIFO` | v-sync, capped at the display's refresh |
-/// | `mailbox` | `MAILBOX` | no tearing, no cap, the newest image wins |
-/// | `immediate` | `IMMEDIATE` | uncapped and unsynced; may tear |
-/// | `latest` | `FIFO_LATEST_READY` | v-sync, the newest queued frame wins (else `FIFO`) |
-/// | `vsync-off`, `off` | `MAILBOX`, else `IMMEDIATE` | the usual meaning |
-///
-/// A mode the surface does not offer falls back to the next best, and a mode
-/// this build does not know is `FIFO` rather than a guess: a title that
-/// presents in a mode its surface did not list fails to create the swapchain
-/// at all.
+/// By default uncapped (`IMMEDIATE`, then `MAILBOX`, falling back to `FIFO`),
+/// aligned with `PLAN_UX.md` (`V-Sync / present mode`). Set `VICTORY_VSYNC=1`
+/// or `VICTORY_PRESENT=fifo` / `VICTORY_PRESENT_MODE=fifo` to cap at display
+/// refresh (`FIFO`).
 pub fn choose_present_mode(available: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    let asked = std::env::var("VICTORY_PRESENT").ok();
-    let preference: &[vk::PresentModeKHR] = match asked.as_deref() {
-        None | Some("fifo") | Some("vsync") | Some("on") => &[
+    let asked = std::env::var("VICTORY_PRESENT")
+        .or_else(|_| std::env::var("VICTORY_PRESENT_MODE"))
+        .ok();
+    let vsync = std::env::var("VICTORY_VSYNC").as_deref() == Ok("1");
+    choose_present_mode_with(available, asked.as_deref(), vsync)
+}
+
+fn choose_present_mode_with(
+    available: &[vk::PresentModeKHR],
+    asked: Option<&str>,
+    vsync: bool,
+) -> vk::PresentModeKHR {
+    let preference: &[vk::PresentModeKHR] = match asked {
+        None if vsync => &[
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ],
+        None | Some("vsync-off") | Some("off") => &[
+            vk::PresentModeKHR::IMMEDIATE,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::FIFO,
+        ],
+        Some("fifo") | Some("vsync") | Some("on") => &[
             vk::PresentModeKHR::FIFO,
             vk::PresentModeKHR::MAILBOX,
             vk::PresentModeKHR::IMMEDIATE,
@@ -74,30 +79,14 @@ pub fn choose_present_mode(available: &[vk::PresentModeKHR]) -> vk::PresentModeK
             vk::PresentModeKHR::FIFO,
         ],
         Some("immediate") => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
-        Some("vsync-off") | Some("off") => {
-            &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
-        }
         // An unknown value is not a reason to guess a mode the surface may
-        // not have; v-sync is the safe answer and it is what the title asks
-        // for anyway.
+        // not have; v-sync is the safe answer.
         Some(_) => &[vk::PresentModeKHR::FIFO],
     };
     for mode in preference {
         if available.contains(mode) {
             return *mode;
         }
-    }
-    // Nothing preferred is offered. `FIFO` is guaranteed to exist by the
-    // specification, so it is the answer even when the surface listed
-    // nothing -- except when v-sync was explicitly turned off, where falling
-    // back to it would silently re-cap the frame rate the caller asked to
-    // unlock.
-    let unlocked = matches!(
-        asked.as_deref(),
-        Some("mailbox") | Some("immediate") | Some("vsync-off") | Some("off")
-    );
-    if unlocked && available.contains(&vk::PresentModeKHR::IMMEDIATE) {
-        return vk::PresentModeKHR::IMMEDIATE;
     }
     vk::PresentModeKHR::FIFO
 }
@@ -203,5 +192,34 @@ mod mode_tests {
             Some(vk::PresentModeKHR::FIFO_LATEST_READY)
         );
         assert_eq!(parse_mode("nope"), None);
+    }
+
+    #[test]
+    fn default_present_mode_is_uncapped_unless_vsync_or_fifo_asked() {
+        let all = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        assert_eq!(
+            choose_present_mode_with(&all, None, false),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+        assert_eq!(
+            choose_present_mode_with(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX], None, false),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            choose_present_mode_with(&[vk::PresentModeKHR::FIFO], None, false),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            choose_present_mode_with(&all, None, true),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            choose_present_mode_with(&all, Some("fifo"), false),
+            vk::PresentModeKHR::FIFO
+        );
     }
 }
