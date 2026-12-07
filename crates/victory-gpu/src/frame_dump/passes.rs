@@ -174,6 +174,8 @@ mod tests {
             depth_write: None,
             depth_compare: None,
             cull_mode: None,
+            stencil_test: None,
+            clear_ds: None,
             draws: Vec::new(),
         };
         for _ in 0..draws {

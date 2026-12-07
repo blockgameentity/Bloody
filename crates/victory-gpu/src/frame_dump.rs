@@ -211,6 +211,8 @@ struct PassRecord {
     depth_write: Option<bool>,
     depth_compare: Option<String>,
     cull_mode: Option<String>,
+    stencil_test: Option<bool>,
+    clear_ds: Option<(Option<f32>, Option<u8>)>,
     draws: Vec<DrawRecord>,
 }
 
@@ -242,6 +244,7 @@ struct FrameState {
     queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
     queued_roots: Vec<String>,
     last_pass_metas: Vec<PassTargetMeta>,
+    root_constants_slot4: HashMap<u64, [u32; 2]>,
 }
 
 impl FrameState {
@@ -255,8 +258,21 @@ impl FrameState {
             queued_draw_inputs: Vec::new(),
             queued_roots: Vec::new(),
             last_pass_metas: Vec::new(),
+            root_constants_slot4: HashMap::new(),
         }
     }
+}
+
+/// Records the first two dwords of inline root constants for `slot 4` at
+/// parameter-ring offset `offset` (only when `VICTORY_FRAME_DUMP` is active).
+pub(crate) fn record_root_constants_slot4(offset: u32, words: [u32; 2]) {
+    if dump_path().is_none() {
+        return;
+    }
+    state()
+        .lock()
+        .root_constants_slot4
+        .insert(u64::from(offset), words);
 }
 
 static STATE: OnceLock<Mutex<FrameState>> = OnceLock::new();
@@ -279,8 +295,21 @@ pub(crate) fn record_submission(streams: &[Stream]) {
         let mut cur_depth_write: Option<bool> = None;
         let mut cur_depth_compare: Option<String> = None;
         let mut cur_cull_mode: Option<String> = None;
+        let mut cur_stencil_test: Option<bool> = None;
+        let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         for cmd in stream.commands() {
             match cmd {
+                Command::ClearTarget {
+                    value:
+                        victory_vulkan::target_layout::ClearValue::DepthStencil { depth, stencil },
+                    ..
+                } => {
+                    let pair = (*depth, *stencil);
+                    pending_clear_ds = Some(pair);
+                    if let Some(p) = st.passes.last_mut() {
+                        p.clear_ds = Some(pair);
+                    }
+                }
                 Command::Dynamic(d) => {
                     use victory_vulkan::dynamic::DynamicState;
                     match d {
@@ -310,6 +339,12 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 p.cull_mode = Some(s);
                             }
                         }
+                        DynamicState::StencilTest(v) => {
+                            cur_stencil_test = Some(*v);
+                            if let Some(p) = st.passes.last_mut() {
+                                p.stencil_test = Some(*v);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -337,6 +372,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         depth_write: cur_depth_write,
                         depth_compare: cur_depth_compare.clone(),
                         cull_mode: cur_cull_mode.clone(),
+                        stencil_test: cur_stencil_test,
+                        clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
                 }
@@ -352,6 +389,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         depth_write: cur_depth_write,
                         depth_compare: cur_depth_compare.clone(),
                         cull_mode: cur_cull_mode.clone(),
+                        stencil_test: cur_stencil_test,
+                        clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
                 }
@@ -492,6 +531,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
     let draw_inputs = std::mem::take(&mut st.draw_inputs);
+    let rc4_map = std::mem::take(&mut st.root_constants_slot4);
     if !passes.is_empty() {
         let labels = LABELS.get().map(|m| m.lock());
         st.last_pass_metas = passes::collect_pass_metas(&passes, labels.as_deref());
@@ -543,11 +583,15 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             (None, None) => "unknown".to_owned(),
         };
         let tag = if is_presented { " [PRESENTED]" } else { "" };
+        let clear_ds_str = pass.clear_ds.map_or_else(String::new, |(d, s)| {
+            format!(" clear_ds=({d:?},{s:?})")
+        });
         let ds_str = format!(
-            " depth_test={:?} depth_write={:?} depth_cmp={} cull={}",
+            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} cull={}{clear_ds_str}",
             pass.depth_test,
             pass.depth_write,
             pass.depth_compare.as_deref().unwrap_or("none"),
+            pass.stencil_test,
             pass.cull_mode.as_deref().unwrap_or("none"),
         );
         out.push_str(&format!(
@@ -579,6 +623,11 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 .map(|m| format!("{} topo={} {}", m.label, m.topology, m.state))
                 .unwrap_or_else(|| format!("pipe:{:#x}", k.pipeline_raw));
             let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
+            let rc4_str = off
+                .and_then(|o| rc4_map.get(&o))
+                .map_or_else(String::new, |[w0, w1]| {
+                    format!(" rc4=[{w0:#x},{w1:#x}]")
+                });
             let range = if k.kind == "draw_indexed" {
                 format!(" first={} base={}", k.first_index, k.vertex_offset)
             } else if k.first_index != 0 {
@@ -587,7 +636,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 String::new()
             };
             out.push_str(&format!(
-                "  {}x {}({}x{}{range}) param={off_str} {pipe_str}\n",
+                "  {}x {}({}x{}{range}) param={off_str}{rc4_str} {pipe_str}\n",
                 times, k.kind, k.count, k.instances
             ));
             if k.kind == "draw_indexed"

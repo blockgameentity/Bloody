@@ -464,7 +464,11 @@ fn publish_graphics(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> u32 {
             tracing::info!(publishes = n, words = ?all, "the block a frame reads");
         }
     }
-    victory_vulkan::pipeline::write_parameters(&device_words(roots, consts))
+    let at = victory_vulkan::pipeline::write_parameters(&device_words(roots, consts));
+    if let Some((_, words, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
+        crate::frame_dump::record_root_constants_slot4(at, [words[0], words[1]]);
+    }
+    at
 }
 
 /// The compute root arguments' slice, written by [`publish_compute`]: what a
