@@ -92,10 +92,11 @@ mod shown;
 pub(crate) mod warm_list;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
-use made::{linear_mip0, span, uploaded_with_phys};
+use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
     memory_changed, memory_changed_kind, note_bound_slot, retire, retire_resource, stale, touch,
 };
+pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
 pub(crate) use mapped::{note_mapped, refresh_mapped};
 #[cfg(test)]
 pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
@@ -112,14 +113,79 @@ pub(crate) use shown::{
 static COUNTS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The image standing in for `resource`, made on `device` if it is not there
-/// yet.
-///
-/// `None` where Vulkan cannot express the description (a 3D or 1D texture, a
-/// multisampled one, a format [`victory_vulkan::format::from_console`] does
-/// not know) or the device refused it. The reason is logged once per shape,
-/// because a title makes thousands of textures and one reason is the answer.
+fn resolve_phys_key(
+    resource: This,
+    desc: &ResourceDesc,
+    mip0_bytes: u64,
+) -> Option<(u64, u64, phys_cache::PhysKey)> {
+    if !crate::resource::at_title_address(resource) {
+        return None;
+    }
+    let (ptr, _) = crate::resource::texture_memory(resource)?;
+    let addr = ptr as u64;
+    if addr < 0x10000 {
+        return None;
+    }
+    let span_bytes = span(desc, mip0_bytes);
+    let backing = crate::phys::backing_of(addr, span_bytes)?;
+    Some((
+        addr,
+        span_bytes,
+        phys_cache::PhysKey {
+            backing,
+            desc: phys_cache::PhysDescKey::from_desc(desc),
+        },
+    ))
+}
+
+fn insert_reused_target(
+    device: &Device,
+    key: usize,
+    desc: &ResourceDesc,
+    tracked: &std::sync::Arc<phys_cache::TrackedImage>,
+    frame: u64,
+) -> Option<bool> {
+    let img_desc = tracked.image.description();
+    let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
+    let candidate = Target {
+        image: std::sync::Arc::clone(&tracked.image),
+        _tracked: std::sync::Arc::clone(tracked),
+        view,
+        firsts: Vec::new(),
+        from: 0,
+        mip_shift: 0,
+        last_used_frame: AtomicU64::new(frame),
+        vram_bytes: tracked.vram_bytes,
+        bound_slots: Vec::new(),
+    };
+    if let Some(loser) = keep::keep_first(
+        TARGETS.lock().get_or_insert_with(HashMap::new),
+        key,
+        candidate,
+    ) {
+        drop(loser);
+        return Some(false);
+    }
+    DESCRIPTIONS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, *desc);
+    Some(true)
+}
+
+/// The image standing in for `resource`, made on `device` (or reused from
+/// `phys_cache` when an aliased `at_title_address` backing matches) if it is not
+/// there yet.
 pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Option<()> {
+    image_or_reuse(device, resource, desc, Some(false)).map(|_| ())
+}
+
+fn image_or_reuse(
+    device: &Device,
+    resource: This,
+    desc: &ResourceDesc,
+    want_read_only: Option<bool>,
+) -> Option<(bool, bool, Option<(u64, u64, phys_cache::PhysKey)>)> {
     use std::sync::atomic::Ordering::Relaxed;
     let key = resource as usize;
     if key == 0 {
@@ -137,7 +203,7 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             == Some(desc);
         if same {
             touch(key);
-            return Some(());
+            return Some((true, false, None));
         }
         made::retire(key);
     }
@@ -162,6 +228,23 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             return None;
         }
     };
+    let mip0_bytes =
+        victory_vulkan::upload::byte_size(description.format, description.width, description.height)
+            .unwrap_or(0);
+    let frame = crate::frame::current();
+    let phys_info = resolve_phys_key(resource, desc, mip0_bytes);
+    if let Some((ptr, span_bytes, ref pk)) = phys_info
+        && let Some((tracked, _, _, sro)) = phys_cache::lookup(pk, 0, want_read_only, key)
+        && let Some(won) = insert_reused_target(device, key, desc, &tracked, frame)
+    {
+        if won {
+            phys_cache::note_hit(false, &tracked, pk);
+            if desc.gpu_writable() {
+                track_writable_phys(key, ptr, span_bytes, pk.clone());
+            }
+        }
+        return Some((true, sro, phys_info));
+    }
     if !desc.gpu_writable()
         && gpu_detile::enabled()
         && victory_vulkan::image::block_view_format(description.format).is_some()
@@ -182,9 +265,6 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             return None;
         }
     };
-    // The aspect is the image's own (`Image::whole` derives it from the
-    // format), so a depth target gets a depth view here exactly as on the
-    // Windows path.
     let range = image.whole();
     let made_view = crate::counters::time(crate::counters::Stage::ImageView);
     let view = ImageView::with_range(device, &image, range, description.format);
@@ -199,8 +279,6 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
         }
     };
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
-    let (format, width, height) = (description.format, description.width, description.height);
-    let mip0_bytes = victory_vulkan::upload::byte_size(format, width, height).unwrap_or(0);
     let tracked = phys_cache::TrackedImage::new(image, mip0_bytes);
     let vram_bytes = tracked.vram_bytes;
     if made <= 16 || made.is_power_of_two() || made % 1000 == 0 {
@@ -214,20 +292,17 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             "a title texture is now a Vulkan image"
         );
     }
-    // A second thread may have made the same key while this one was in the
-    // driver: the first image stays (its staged copy may be on the queue),
-    // and the loser is dropped here, before any list can name it.
     if let Some(target) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
         key,
         Target {
             image: std::sync::Arc::clone(&tracked.image),
-            _tracked: tracked,
+            _tracked: std::sync::Arc::clone(&tracked),
             view,
             firsts: Vec::new(),
             from: 0,
             mip_shift: 0,
-            last_used_frame: AtomicU64::new(crate::frame::current()),
+            last_used_frame: AtomicU64::new(frame),
             vram_bytes,
             bound_slots: Vec::new(),
         },
@@ -238,8 +313,15 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             .lock()
             .get_or_insert_with(HashMap::new)
             .insert(key, *desc);
+        if desc.gpu_writable()
+            && want_read_only == Some(false)
+            && let Some((ptr, span_bytes, ref pk)) = phys_info
+        {
+            phys_cache::record(pk.clone(), &tracked, 0, 0, key, false, span_bytes);
+            track_writable_phys(key, ptr, span_bytes, pk.clone());
+        }
     }
-    Some(())
+    Some((false, true, phys_info))
 }
 
 /// Returns `(view_raw, shader_read_only)` for sampling `resource` in Set 1.
@@ -265,18 +347,33 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         return None;
     }
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
-    image(device, resource, &desc)?;
-    let (img, raw, img_desc) = {
+    let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
+    let (img, raw, img_desc, tracked) = {
         let targets = TARGETS.lock();
         let target = targets.as_ref()?.get(&key)?;
         (
             std::sync::Arc::clone(&target.image),
             target.view.raw(),
             target.image.description(),
+            std::sync::Arc::clone(&target._tracked),
         )
     };
     let needed =
         victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
+    if reused {
+        if !desc.gpu_writable() {
+            let span_bytes = span(&desc, needed);
+            uploaded_with_phys(
+                key,
+                ptr as u64,
+                span_bytes,
+                &desc,
+                phys_info.map(|(_, _, pk)| pk),
+                false,
+            );
+        }
+        return Some((raw, sro));
+    }
     // The driver reads `needed` bytes from `ptr` on the host, so a texture
     // whose memory is not readable that far faults inside the driver
     // (libnvidia-glcore), where our handler cannot name it. Such a texture is
@@ -327,8 +424,21 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
             return None;
         }
     }
-    crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
-    uploaded_with_phys(key, ptr as u64, span(&desc, needed), &desc, None, false);
+    let span_bytes = span(&desc, needed);
+    crate::counters::memory::texture_made(ptr as u64, span_bytes);
+    uploaded_with_phys(
+        key,
+        ptr as u64,
+        span_bytes,
+        &desc,
+        phys_info.as_ref().map(|(_, _, pk)| pk.clone()),
+        false,
+    );
+    if !desc.gpu_writable()
+        && let Some((_, cached_span, pk)) = phys_info
+    {
+        phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
+    }
     Some((raw, true))
 }
 

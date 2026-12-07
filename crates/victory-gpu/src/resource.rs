@@ -125,6 +125,12 @@ impl ResourceDesc {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_alignment(mut self, alignment: u64) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
     /// Subresource `index` as `(mip, layer, width, height)` in texels, for a
     /// 2D texture: D3D12 numbers them `mip + mips * layer`.
     pub(crate) fn subresource(&self, index: u32) -> Option<(u32, u32, u32, u32)> {
@@ -146,6 +152,23 @@ impl ResourceDesc {
     /// access): its image's content is then the GPU's, not its memory's.
     pub(crate) fn gpu_writable(&self) -> bool {
         self.flags & (1 | 2 | 4) != 0
+    }
+
+    /// Canonical image-shaping signature for physical-backing deduplication,
+    /// ignoring `alignment`, `sample_quality`, and console metadata flags that
+    /// do not affect `vulkan_image` or `texture_layout`.
+    pub(crate) fn phys_signature(&self) -> (u32, u64, u32, u16, u16, u32, u32, u32, u32) {
+        (
+            self.dimension,
+            self.width,
+            self.height,
+            self.depth_or_array_size,
+            self.mip_levels,
+            self.format,
+            self.sample_count,
+            self.layout,
+            self.flags & (1 | 2 | 4),
+        )
     }
 
     /// O14: Returns whether this read-only texture is eligible for mip-clamped

@@ -254,4 +254,11 @@ fn a_view_of_a_real_memfd_reads_the_bytes_the_title_address_does() {
                 offset: 3 * PAGE + 64
             }
         );
+
+        let mut visited = Vec::new();
+        c.for_each_page(2 * PAGE - 64, |p| visited.push(p));
+        assert_eq!(visited, vec![(2, 3 * PAGE), (2, 4 * PAGE)]);
+
+        let written = backing::pages_in_range_with(mock_lookup, 0x1000_0000 + 512, 0x1000_0000 + 2 * PAGE);
+        assert_eq!(written, vec![(1, 5 * PAGE), (1, 2 * PAGE)]);
     }

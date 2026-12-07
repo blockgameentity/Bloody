@@ -25,7 +25,7 @@ use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
 
 use super::made::{linear_mip0, uploaded_with_phys};
-use super::phys_cache::{self, PhysKey};
+use super::phys_cache::{self, PhysDescKey, PhysKey};
 use super::{DESCRIPTIONS, TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
@@ -147,21 +147,23 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         .filter(|_| !desc.gpu_writable())
         .map(|backing| PhysKey {
             backing,
-            desc: *desc,
+            desc: PhysDescKey::from_desc(desc),
         });
     if let Some(ref pk) = phys_key
-        && let Some((tracked, cached_from, cached_shift)) = phys_cache::lookup(pk, base, key)
+        && let Some((tracked, cached_from, cached_shift, _)) =
+            phys_cache::lookup(pk, base, Some(true), key)
         && let Some(raw) = insert_aliased_target(
             device,
             key,
             desc,
-            tracked,
+            std::sync::Arc::clone(&tracked),
             cached_from,
             cached_shift,
             base,
             frame,
         )
     {
+        phys_cache::note_hit(true, &tracked, pk);
         uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
         return Some((raw, true));
     }
@@ -208,7 +210,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         view_from(device, target, base)?
     };
     if let Some(ref pk) = phys_key {
-        phys_cache::record(pk.clone(), &tracked, base, mip_shift, key);
+        phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
     }
     crate::counters::memory::texture_made(addr, span);
     super::warm_list::record(super::warm_list::WarmEntry {

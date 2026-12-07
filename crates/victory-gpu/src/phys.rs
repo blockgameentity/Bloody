@@ -362,7 +362,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 }
 
 mod backing;
-pub(crate) use backing::{PhysBacking, backing_of};
+pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
 
 /// The adapter's limits, asked once.
 fn limits(device: &victory_vulkan::device::Device) -> Option<victory_vulkan::mirror::HostImportLimits> {

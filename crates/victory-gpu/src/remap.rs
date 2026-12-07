@@ -70,6 +70,7 @@ pub fn memory_remapped(start: u64, len: u64) {
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {
     reported(4);
+    crate::target::invalidate_written_phys(start, start.saturating_add(len));
     images(start, len, true);
 }
 

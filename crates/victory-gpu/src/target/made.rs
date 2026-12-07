@@ -53,9 +53,18 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
 /// 4 MiB address buckets for O(1) overlap queries in [`memory_changed`].
 const BUCKET_SHIFT: u32 = 22;
 
+#[derive(Clone)]
+struct MadeRecord {
+    start: u64,
+    end: u64,
+    phys: Option<PhysKey>,
+    is_placed: bool,
+    writable: bool,
+}
+
 #[derive(Default)]
 struct MadeIndex {
-    by_key: HashMap<usize, (u64, u64, Option<PhysKey>, bool)>,
+    by_key: HashMap<usize, MadeRecord>,
     buckets: HashMap<u64, Vec<(usize, u64, u64)>>,
 }
 
@@ -67,12 +76,20 @@ impl MadeIndex {
         end: u64,
         phys: Option<PhysKey>,
         is_placed: bool,
+        writable: bool,
     ) {
-        if let Some((old_s, old_e, old_phys, _)) =
-            self.by_key.insert(key, (start, end, phys.clone(), is_placed))
-        {
-            self.remove_from_buckets(key, old_s, old_e);
-            if let Some(old_pk) = old_phys
+        if let Some(old) = self.by_key.insert(
+            key,
+            MadeRecord {
+                start,
+                end,
+                phys: phys.clone(),
+                is_placed,
+                writable,
+            },
+        ) {
+            self.remove_from_buckets(key, old.start, old.end);
+            if let Some(old_pk) = old.phys
                 && Some(&old_pk) != phys.as_ref()
             {
                 phys_cache::detach_va(&old_pk, key, false);
@@ -89,9 +106,9 @@ impl MadeIndex {
     }
 
     fn remove(&mut self, key: usize) -> Option<PhysKey> {
-        if let Some((s, e, phys, _)) = self.by_key.remove(&key) {
-            self.remove_from_buckets(key, s, e);
-            return phys;
+        if let Some(old) = self.by_key.remove(&key) {
+            self.remove_from_buckets(key, old.start, old.end);
+            return old.phys;
         }
         None
     }
@@ -112,7 +129,7 @@ impl MadeIndex {
         }
     }
 
-    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, Option<PhysKey>)> {
+    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, Option<PhysKey>, bool)> {
         if end <= start {
             return Vec::new();
         }
@@ -123,8 +140,10 @@ impl MadeIndex {
             if let Some(list) = self.buckets.get(&b) {
                 for &(key, s, e) in list {
                     if s < end && start < e {
-                        let phys = self.by_key.get(&key).and_then(|v| v.2.clone());
-                        hit.push((key, phys));
+                        let rec = self.by_key.get(&key);
+                        let phys = rec.and_then(|v| v.phys.clone());
+                        let writable = rec.is_some_and(|v| v.writable);
+                        hit.push((key, phys, writable));
                     }
                 }
             }
@@ -140,16 +159,16 @@ impl MadeIndex {
         let start_idx = cursor % len;
         let take = limit.min(len);
         let mut out = Vec::with_capacity(take);
-        for (&key, &(s, e, _, is_placed)) in self.by_key.iter().skip(start_idx).take(take) {
-            if is_placed {
-                out.push((key, s, e));
+        for (&key, rec) in self.by_key.iter().skip(start_idx).take(take) {
+            if rec.is_placed {
+                out.push((key, rec.start, rec.end));
             }
         }
         if start_idx + take > len {
             let wrap = (start_idx + take) - len;
-            for (&key, &(s, e, _, is_placed)) in self.by_key.iter().take(wrap) {
-                if is_placed {
-                    out.push((key, s, e));
+            for (&key, rec) in self.by_key.iter().take(wrap) {
+                if rec.is_placed {
+                    out.push((key, rec.start, rec.end));
                 }
             }
         }
@@ -217,7 +236,19 @@ pub(super) fn uploaded_with_phys(
     let end = start.saturating_add(len);
     made_from()
         .write()
-        .insert(key, start, end, phys, is_placed);
+        .insert(key, start, end, phys, is_placed, false);
+    MADE_MIN.fetch_min(start, Ordering::Release);
+    MADE_MAX.fetch_max(end, Ordering::Release);
+}
+
+/// Tracks a `gpu_writable` title-address resource (`0x2000...` RT/UAV/DSV) in
+/// [`MADE_FROM`] solely for VA-remap detachment of its `PhysCache` entry and
+/// `Target` retirement (never marks it `DIRTY` for CPU re-upload).
+pub(super) fn track_writable_phys(key: usize, start: u64, len: u64, phys: PhysKey) {
+    let end = start.saturating_add(len);
+    made_from()
+        .write()
+        .insert(key, start, end, Some(phys), false, true);
     MADE_MIN.fetch_min(start, Ordering::Release);
     MADE_MAX.fetch_max(end, Ordering::Release);
 }
@@ -245,19 +276,43 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
         return 0;
     }
     let frame = crate::frame::current();
-    for &(key, ref phys) in &hit {
-        if let Some(pk) = phys {
+    let mut writable_remapped = Vec::new();
+    let mut dirty_keys = Vec::new();
+    for (key, phys, writable) in hit {
+        if writable {
+            if !content_changed {
+                if let Some(ref pk) = phys {
+                    phys_cache::detach_va(pk, key, false);
+                }
+                writable_remapped.push(key);
+            }
+            continue;
+        }
+        if let Some(ref pk) = phys {
             phys_cache::detach_va(pk, key, content_changed);
         }
+        dirty_keys.push(key);
     }
-    let mut dirty = DIRTY.lock();
-    let dirty = dirty.get_or_insert_with(Default::default);
-    let before = dirty.len();
-    for (key, _) in hit {
-        dirty.entry(key).or_insert(frame);
+    let added = if dirty_keys.is_empty() {
+        0
+    } else {
+        let mut dirty = DIRTY.lock();
+        let dirty = dirty.get_or_insert_with(Default::default);
+        let before = dirty.len();
+        for key in dirty_keys {
+            dirty.entry(key).or_insert(frame);
+        }
+        ANY_DIRTY.store(true, Ordering::Release);
+        (dirty.len() - before) as u64
+    };
+    if !writable_remapped.is_empty() {
+        writable_remapped.sort_unstable();
+        writable_remapped.dedup();
+        for key in writable_remapped {
+            retire(key);
+        }
     }
-    ANY_DIRTY.store(true, Ordering::Release);
-    (dirty.len() - before) as u64
+    added
 }
 
 /// Whether the image for `key` has to be made again: its memory changed
@@ -408,5 +463,23 @@ mod tests {
             0,
             "retired: no longer made from it"
         );
+    }
+
+    #[test]
+    fn writable_phys_targets_ignore_writes_and_retire_on_remap() {
+        let pk = PhysKey {
+            backing: crate::phys::PhysBacking::Contiguous {
+                backing: 9,
+                offset: 0x20000,
+            },
+            desc: super::phys_cache::PhysDescKey::from_desc(&ResourceDesc::sampled(28, 128, 128).with_mips_and_flags(1, 1)),
+        };
+        track_writable_phys(99, 0x9000_0000, 0x1_0000, pk);
+        // Content write does not mark writable target dirty for CPU re-upload.
+        assert_eq!(memory_changed_kind(0x9000_0000, 0x9000_1000, true), 0);
+        assert!(!stale(99));
+        // Remap detaches/retires the writable entry cleanly without marking dirty.
+        assert_eq!(memory_changed_kind(0x9000_0000, 0x9000_1000, false), 0);
+        assert!(made_from().read().by_key.get(&99).is_none());
     }
 }
