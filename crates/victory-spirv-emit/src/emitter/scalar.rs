@@ -42,6 +42,15 @@ impl<'a> Emitter<'a> {
                 None => b.constant_i32(0),
             };
             self.store_i32(b, dst, a);
+            if name == "s_wqm_b64"
+                && let Reg::S(code) = dst
+            {
+                let hi = match src.first() {
+                    Some(operand) => self.high_dword(b, inst, *operand),
+                    None => b.constant_i32(0),
+                };
+                self.store_i32(b, Reg::S(code.wrapping_add(1)), hi);
+            }
             return Ok(());
         }
         // `s_addk_i32` / `s_mulk_i32`: the *destination* is the accumulator and
@@ -204,17 +213,25 @@ impl<'a> Emitter<'a> {
                 }
                 return Ok(());
             }
-            // `s_bfe_u32`: `(value >> offset) & mask`, where the offset is
-            // the low 5 bits and the width the high 5 bits of the control
-            // dword (width 0 means 32).
-            "s_bfe_u32" | "s_bfe_i32" | "s_bfe_u64" | "s_bfe_i64" => {
+            // `s_bfe_u32` / `s_bfe_i32`: `(value >> offset) & mask`, where the
+            // offset is bits 0..4 and width is bits 16..22 of control.
+            "s_bfe_u32" | "s_bfe_i32" => {
                 let control = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                self.bitfield_extract(
-                    b,
-                    a,
-                    control,
-                    name.ends_with("i32") || name.ends_with("i64"),
-                )
+                self.bitfield_extract(b, a, control, name.ends_with("i32"))
+            }
+            // `s_bfe_u64` / `s_bfe_i64`: full 64-bit bitfield extract with
+            // 6-bit offset (0..63) and 7-bit width (0..64), writing both `dst`
+            // and `dst + 1`.
+            "s_bfe_u64" | "s_bfe_i64" => {
+                let hi_in = self.high_dword(b, inst, a_reg);
+                let control = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let (out_lo, out_hi) =
+                    self.bitfield_extract_64(b, a, hi_in, control, name.ends_with("i64"));
+                self.store_i32(b, dst, out_lo);
+                if let Reg::S(code) = dst {
+                    self.store_i32(b, Reg::S(code.wrapping_add(1)), out_hi);
+                }
+                return Ok(());
             }
             // `s_and_or_b32`: `(a & b) | c`, the three-input bitwise form.
             "s_and_or_b32" => {
@@ -411,23 +428,26 @@ impl<'a> Emitter<'a> {
                 let count = b.isub(i32_, thirty_one, msb);
                 b.select(i32_, none, minus_one, count)
             }
-            // `s_andn2_wrexec_b32/b64`: `a & ~b`, narrowed by EXEC -- which the
-            // guard already is, so the value is the and-not and EXEC is
-            // rewritten to it, as the console does.
+            // `s_andn2_wrexec_b32/b64`: SOP1 instruction `D = S0 & ~EXEC; EXEC = D`.
             "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let not = b.bitwise_not(i32_, c);
-                let out = b.bitwise_and(i32_, a, not);
-                self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out);
-                // A wave64 mask is the pair `s[126:127]`: writing only the
-                // low dword left lanes 32-63 at the mask the block arrived
-                // with, so the half the instruction excludes kept running.
-                let second = src.get(1).copied().unwrap_or(a_reg);
-                let op = super::masks::MaskOp::AndNot;
-                if let Some(high) = self.mask_high(b, inst, name, a_reg, second, op) {
-                    self.store_exec_high(b, high);
+                let exec_lo_var = self.var_of(b, Reg::S(victory_shader::ir::EXEC));
+                let exec_lo = b.load(i32_, exec_lo_var);
+                let not_lo = b.bitwise_not(i32_, exec_lo);
+                let out_lo = b.bitwise_and(i32_, a, not_lo);
+                self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out_lo);
+                self.store_i32(b, dst, out_lo);
+                if name == "s_andn2_wrexec_b64" {
+                    let a_hi = self.high_dword(b, inst, a_reg);
+                    let exec_hi_var = self.var_of(b, Reg::S(victory_shader::ir::EXEC + 1));
+                    let exec_hi = b.load(i32_, exec_hi_var);
+                    let not_hi = b.bitwise_not(i32_, exec_hi);
+                    let out_hi = b.bitwise_and(i32_, a_hi, not_hi);
+                    self.store_exec_high(b, out_hi);
+                    if let Reg::S(code) = dst {
+                        self.store_i32(b, Reg::S(code.wrapping_add(1)), out_hi);
+                    }
                 }
-                out
+                return Ok(());
             }
             // The 64-bit compares: the console's `s[code:code+1]` pair against
             // another pair, unsigned. Two dwords each, so the comparison is
@@ -537,30 +557,6 @@ impl<'a> Emitter<'a> {
                 self.store_bit(b, Reg::Scc, carried);
                 out
             }
-            // `s_cmpk_*`: the register against the embedded literal, which is
-            // sign-extended. SCC is the result, as with any other compare.
-            "s_cmpk_eq_u32" | "s_cmpk_lg_u32" | "s_cmpk_gt_u32" | "s_cmpk_ge_u32"
-            | "s_cmpk_lt_u32" | "s_cmpk_le_u32" | "s_cmpk_eq_i32" | "s_cmpk_lg_i32"
-            | "s_cmpk_gt_i32" | "s_cmpk_ge_i32" | "s_cmpk_lt_i32" | "s_cmpk_le_i32" => {
-                let bool_ = self.types.bool_;
-                let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
-                // `lg` is the console's "not equal" in both families, and the
-                // signed family differs only in which comparisons are signed.
-                let signed = name.ends_with("_i32");
-                let condition = match name.get(7..9) {
-                    Some("eq") => b.iequal(bool_, a, literal),
-                    Some("lg") => b.inotequal(bool_, a, literal),
-                    Some("gt") if signed => b.sgt(bool_, a, literal),
-                    Some("ge") if signed => b.sge(bool_, a, literal),
-                    Some("lt") if signed => b.slt(bool_, a, literal),
-                    Some("le") if signed => b.sle(bool_, a, literal),
-                    Some("gt") => b.ugt(bool_, a, literal),
-                    Some("ge") => b.uge(bool_, a, literal),
-                    Some("lt") => b.ult(bool_, a, literal),
-                    _ => b.ule(bool_, a, literal),
-                };
-                self.bool_value(b, condition)
-            }
             // `s_bitcmp0_b32` / `s_bitcmp1_b32`: tests bit `(src1 & 31)` of
             // `src0` and writes the boolean result to SCC.
             "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
@@ -599,8 +595,7 @@ impl<'a> Emitter<'a> {
                 let thirty_two = b.constant_u32(32);
                 let below = b.isub(u32_, thirty_two, size);
                 let reach = b.shift_right_logical(u32_, all, below);
-                let near_full = b.bitwise_or(u32_, reach, all);
-                let mask = b.select(u32_, empty, zero, near_full);
+                let mask = b.select(u32_, empty, zero, reach);
                 let shifted = b.shift_left(u32_, mask, offset);
                 b.bitcast(i32_, shifted)
             }
@@ -610,17 +605,21 @@ impl<'a> Emitter<'a> {
                 let bool_ = self.types.bool_;
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 let sixty_three = b.constant_u32(63);
+                let sixty_four = b.constant_u32(64);
+                let zero32 = b.constant_u32(0);
+                let one32 = b.constant_u32(1);
                 let a_bits = b.bitcast(u32_, a);
                 let c_bits = b.bitcast(u32_, c);
                 let size32 = b.bitwise_and(u32_, a_bits, sixty_three);
                 let off32 = b.bitwise_and(u32_, c_bits, sixty_three);
-                let size = b.uconvert(u64_, size32);
+                let empty = b.iequal(bool_, size32, zero32);
+                let safe_size = b.select(u32_, empty, one32, size32);
+                let below32 = b.isub(u32_, sixty_four, safe_size);
+                let below64 = b.uconvert(u64_, below32);
                 let offset = b.uconvert(u64_, off32);
                 let zero = b.constant_u64(0);
-                let one = b.constant_u64(1);
-                let empty = b.iequal(bool_, size, zero);
-                let sh = b.shift_left(u64_, one, size);
-                let raw_mask = b.isub(u64_, sh, one);
+                let all64 = b.constant_u64(!0u64);
+                let raw_mask = b.shift_right_logical(u64_, all64, below64);
                 let mask = b.select(u64_, empty, zero, raw_mask);
                 let shifted = b.shift_left(u64_, mask, offset);
                 let lo32 = b.uconvert(u32_, shifted);
@@ -633,19 +632,20 @@ impl<'a> Emitter<'a> {
                 }
                 b.bitcast(i32_, lo32)
             }
-            // `s_bitset0_b32` / `s_bitset1_b32`: clear or set one bit, chosen
-            // by the low five bits of the source.
+            // `s_bitset0_b32` / `s_bitset1_b32` (SOP1): clear or set one bit in
+            // `dst`, chosen by the low five bits of `src0`.
             "s_bitset0_b32" | "s_bitset1_b32" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let dst_var = self.var_of(b, dst);
+                let old = b.load(i32_, dst_var);
                 let thirty_one = b.constant_i32(31);
-                let at = b.bitwise_and(i32_, c, thirty_one);
+                let at = b.bitwise_and(i32_, a, thirty_one);
                 let one = b.constant_i32(1);
                 let bit = b.shift_left(i32_, one, at);
                 if name == "s_bitset1_b32" {
-                    b.bitwise_or(i32_, a, bit)
+                    b.bitwise_or(i32_, old, bit)
                 } else {
                     let clear = b.bitwise_not(i32_, bit);
-                    b.bitwise_and(i32_, a, clear)
+                    b.bitwise_and(i32_, old, clear)
                 }
             }
             "s_abs_i32" => self.absolute(b, a),
@@ -685,12 +685,13 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         self.store_i32(b, dst, result);
-        // EXEC is the pair `s[126:127]` in a wave64 program: an arm above
-        // computed one dword, so a mask write that stopped here left lanes
-        // 32-63 holding the mask the block arrived with.
+        // 64-bit scalar moves, bitwise ops, and `s_cselect_b64` write both
+        // `dst` and `dst + 1` (whether `dst` is `EXEC` or a regular SGPR pair).
         let second = src.get(1).copied().unwrap_or(a_reg);
-        if let Some(high) = self.exec_high_of(b, inst, name, dst, a_reg, second) {
-            self.store_exec_high(b, high);
+        if let Some(high) = self.pair_high_of(b, inst, name, dst, a_reg, second)
+            && let Reg::S(code) = dst
+        {
+            self.store_i32(b, Reg::S(code.wrapping_add(1)), high);
         }
         Ok(())
     }
@@ -747,6 +748,66 @@ impl<'a> Emitter<'a> {
             b.shift_right_arithmetic(i32_, shl, bits)
         };
         b.select(i32_, is_zero, zero_i, out)
+    }
+
+    /// `s_bfe_u64` / `s_bfe_i64`: 64-bit bitfield extract with 6-bit offset
+    /// (`control[5:0]`) and 7-bit width (`control[22:16]`), clamped to 64.
+    fn bitfield_extract_64(
+        &mut self,
+        b: &mut Builder,
+        lo: Id,
+        hi: Id,
+        control: Id,
+        signed: bool,
+    ) -> (Id, Id) {
+        let i32_ = self.types.i32_;
+        let u32_ = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let i64_ = b.int(64, true);
+        let bool_ = self.types.bool_;
+        let lo_u = b.bitcast(u32_, lo);
+        let hi_u = b.bitcast(u32_, hi);
+        let lo64 = b.uconvert(u64_, lo_u);
+        let hi64 = b.uconvert(u64_, hi_u);
+        let c32_64 = b.constant_u64(32);
+        let hi_sh = b.shift_left(u64_, hi64, c32_64);
+        let val64 = b.bitwise_or(u64_, lo64, hi_sh);
+
+        let ctrl_u = b.bitcast(u32_, control);
+        let mask63 = b.constant_u32(63);
+        let mask127 = b.constant_u32(0x7f);
+        let sixteen = b.constant_u32(16);
+        let zero_u32 = b.constant_u32(0);
+        let one_u32 = b.constant_u32(1);
+        let c64_u32 = b.constant_u32(64);
+        let off32 = b.bitwise_and(u32_, ctrl_u, mask63);
+        let off64 = b.uconvert(u64_, off32);
+        let shifted_ctrl = b.shift_right_logical(u32_, ctrl_u, sixteen);
+        let raw_w = b.bitwise_and(u32_, shifted_ctrl, mask127);
+        let is_zero = b.iequal(bool_, raw_w, zero_u32);
+        let ge64 = b.uge(bool_, raw_w, c64_u32);
+        let safe_w = b.select(u32_, is_zero, one_u32, raw_w);
+        let width32 = b.select(u32_, ge64, c64_u32, safe_w);
+        let bits32 = b.isub(u32_, c64_u32, width32);
+        let bits64 = b.uconvert(u64_, bits32);
+
+        let field = b.shift_right_logical(u64_, val64, off64);
+        let shl = b.shift_left(u64_, field, bits64);
+        let out = if !signed {
+            b.shift_right_logical(u64_, shl, bits64)
+        } else {
+            let s_shl = b.bitcast(i64_, shl);
+            let s_res = b.shift_right_arithmetic(i64_, s_shl, bits64);
+            b.bitcast(u64_, s_res)
+        };
+        let zero64 = b.constant_u64(0);
+        let final64 = b.select(u64_, is_zero, zero64, out);
+        let out_lo_u = b.uconvert(u32_, final64);
+        let out_lo = b.bitcast(i32_, out_lo_u);
+        let dropped = b.shift_right_logical(u64_, final64, c32_64);
+        let out_hi_u = b.uconvert(u32_, dropped);
+        let out_hi = b.bitcast(i32_, out_hi_u);
+        (out_lo, out_hi)
     }
 
     /// `|x|`, as `max(x, -x)`.
