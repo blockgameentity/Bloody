@@ -380,4 +380,26 @@ mod tests {
         let list = render_overlay(&state, &atlas, (1920, 1080));
         assert!(list.is_empty(), "hidden overlay must emit zero quads (Rule 2)");
     }
+
+    #[test]
+    fn settings_menu_rows_expose_pc_graphics_without_console_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("victory.toml");
+        let store = SettingsStore::open_with_env(path, Capabilities::default(), Box::new(|_| None))
+            .expect("store");
+        let menu = MenuController::new(None);
+        let rows = menu.rows(&store.snapshot());
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert!(!labels.iter().any(|l| l.contains("Console")));
+        for wanted in [
+            "Ray Tracing",
+            "LOD Quality",
+            "Shadow Quality",
+            "Reflections",
+            "Volumetrics",
+            "Vignette",
+        ] {
+            assert!(labels.contains(&wanted), "missing row {wanted} in {labels:?}");
+        }
+    }
 }

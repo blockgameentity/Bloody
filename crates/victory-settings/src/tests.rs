@@ -25,7 +25,7 @@ fn precedence_prefers_env_over_file_over_default_and_ignores_empty_env() {
         r#"
 [settings]
 VICTORY_VSYNC = "on"
-VICTORY_CONSOLE = "series-s"
+VICTORY_RAYTRACING = "off"
 "#,
     )
     .unwrap();
@@ -34,7 +34,7 @@ VICTORY_CONSOLE = "series-s"
         path,
         Capabilities::default(),
         env_from(&[
-            ("VICTORY_CONSOLE", "series-x"),
+            ("VICTORY_RAYTRACING", "on"),
             ("VICTORY_VSYNC", ""),
         ]),
     )
@@ -45,10 +45,10 @@ VICTORY_CONSOLE = "series-s"
     assert_eq!(vsync.value, "on", "empty env var must fall back to file");
     assert_eq!(vsync.env_override, None);
 
-    let console = snap.get("VICTORY_CONSOLE").unwrap();
-    assert_eq!(console.value, "series-x", "env must beat file");
-    assert_eq!(console.file_value.as_deref(), Some("series-s"));
-    assert_eq!(console.env_override.as_deref(), Some("series-x"));
+    let rt = snap.get("VICTORY_RAYTRACING").unwrap();
+    assert_eq!(rt.value, "on", "env must beat file");
+    assert_eq!(rt.file_value.as_deref(), Some("off"));
+    assert_eq!(rt.env_override.as_deref(), Some("on"));
 
     let skip = snap.get("VICTORY_SKIP_MOVIE").unwrap();
     assert_eq!(skip.value, "all", "absent key must use registry default");
@@ -92,7 +92,7 @@ fn pending_restart_setting_reverts_on_simulated_crash_and_clears_after_first_fra
     let path = dir.path().join("victory.toml");
     std::fs::write(
         &path,
-        "[settings]\nVICTORY_CONSOLE = \"series-x\"\n",
+        "[settings]\nVICTORY_RAYTRACING = \"on\"\n",
     )
     .unwrap();
 
@@ -101,19 +101,19 @@ fn pending_restart_setting_reverts_on_simulated_crash_and_clears_after_first_fra
         let store =
             SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
                 .unwrap();
-        let apply = store.set_value("VICTORY_CONSOLE", "series-s", true).unwrap();
+        let apply = store.set_value("VICTORY_RAYTRACING", "off", true).unwrap();
         assert_eq!(apply, Apply::Restart);
-        assert_eq!(store.snapshot().value("VICTORY_CONSOLE"), Some("series-s"));
+        assert_eq!(store.snapshot().value("VICTORY_RAYTRACING"), Some("off"));
         let raw = read_settings_file(&path).unwrap();
-        assert_eq!(raw.pending.as_deref(), Some("VICTORY_CONSOLE"));
+        assert_eq!(raw.pending.as_deref(), Some("VICTORY_RAYTRACING"));
     }
 
-    // Session 2 boots and detects `pending`, reverts to `series-x`, and records toast.
+    // Session 2 boots and detects `pending`, reverts to `on`, and records toast.
     let store2 =
         SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
             .unwrap();
     let snap2 = store2.snapshot();
-    assert_eq!(snap2.value("VICTORY_CONSOLE"), Some("series-x"));
+    assert_eq!(snap2.value("VICTORY_RAYTRACING"), Some("on"));
     assert!(
         snap2
             .startup_toast
@@ -123,14 +123,14 @@ fn pending_restart_setting_reverts_on_simulated_crash_and_clears_after_first_fra
     assert_eq!(read_settings_file(&path).unwrap().pending, None);
 
     // Session 2 now stages another change and calls `clear_pending()` after first frame.
-    store2.set_value("VICTORY_CONSOLE", "series-s", true).unwrap();
+    store2.set_value("VICTORY_RAYTRACING", "off", true).unwrap();
     store2.clear_pending().unwrap();
     assert_eq!(read_settings_file(&path).unwrap().pending, None);
 
-    // Session 3 boots cleanly without reverting `series-s`.
+    // Session 3 boots cleanly without reverting `off`.
     let store3 =
         SettingsStore::open_with_env(path, Capabilities::default(), env_from(&[])).unwrap();
-    assert_eq!(store3.snapshot().value("VICTORY_CONSOLE"), Some("series-s"));
+    assert_eq!(store3.snapshot().value("VICTORY_RAYTRACING"), Some("off"));
     assert_eq!(store3.snapshot().startup_toast, None);
 }
 
@@ -229,4 +229,58 @@ fn menu_controller_handles_chord_navigation_env_lock_disabled_reason_and_actions
     assert_eq!(menu.handle_key(MenuKey::Up, &store), MenuAction::Redraw);
     assert_eq!(menu.handle_key(MenuKey::Confirm, &store), MenuAction::Closed);
     assert!(!menu.is_open());
+}
+
+#[test]
+fn pc_graphics_settings_replace_console_profile() {
+    use crate::registry::{REGISTRY, meta_for};
+
+    assert!(meta_for("VICTORY_CONSOLE").is_none());
+    for meta in REGISTRY {
+        assert!(!meta.label.contains("Console"));
+        assert!(!meta.label.contains("Series"));
+        for choice in meta.values {
+            assert!(!choice.label.contains("Series X"));
+            assert!(!choice.label.contains("Series S"));
+        }
+    }
+
+    let expected = [
+        ("VICTORY_RAYTRACING", "Ray Tracing", "on", &["off", "on"][..]),
+        (
+            "VICTORY_LOD_QUALITY",
+            "LOD Quality",
+            "high",
+            &["low", "medium", "high", "ultra"][..],
+        ),
+        (
+            "VICTORY_SHADOW_QUALITY",
+            "Shadow Quality",
+            "high",
+            &["low", "medium", "high", "ultra"][..],
+        ),
+        (
+            "VICTORY_REFLECTIONS",
+            "Reflections",
+            "rt",
+            &["low", "high", "rt"][..],
+        ),
+        (
+            "VICTORY_VOLUMETRICS",
+            "Volumetrics",
+            "high",
+            &["low", "medium", "high"][..],
+        ),
+        ("VICTORY_VIGNETTE", "Vignette", "on", &["on", "off"][..]),
+    ];
+
+    for (key, label, default, vals) in expected {
+        let meta = meta_for(key).expect(key);
+        assert_eq!(meta.label, label);
+        assert_eq!(meta.default, default);
+        let actual_vals: Vec<&str> = meta.values.iter().map(|c| c.value).collect();
+        assert_eq!(actual_vals, vals, "values for {key}");
+    }
+    let refl = meta_for("VICTORY_REFLECTIONS").unwrap();
+    assert_eq!(refl.values[2].label, "RT");
 }
