@@ -235,7 +235,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     };
 
     let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
-    let device_cache = queue::DeviceCache::query(&instance, chosen.physical, extensions.maintenance4);
+    let device_cache = queue::DeviceCache::query(&instance, chosen.physical, &logical, &extensions);
 
     Ok(Some(Device {
         extensions,

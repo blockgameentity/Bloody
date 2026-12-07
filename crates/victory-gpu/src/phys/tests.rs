@@ -262,3 +262,15 @@ fn a_view_of_a_real_memfd_reads_the_bytes_the_title_address_does() {
         let written = backing::pages_in_range_with(mock_lookup, 0x1000_0000 + 512, 0x1000_0000 + 2 * PAGE);
         assert_eq!(written, vec![(1, 5 * PAGE), (1, 2 * PAGE)]);
     }
+
+    #[test]
+    fn prewarm_physical_backing_skips_small_or_dead_or_invalid_fd_cleanly() {
+        let dead: Weak<dyn Any + Send + Sync> = Weak::<()>::new();
+        // Below 16 MiB threshold, invalid fd, and already-dropped Weak must be
+        // safe no-ops even without a Vulkan device.
+        prewarm_physical_backing(1, -1, 64 << 20, dead.clone());
+        prewarm_physical_backing(2, 0, 1 << 20, dead.clone());
+        let live: Arc<dyn Any + Send + Sync> = Arc::new(());
+        prewarm_physical_backing(3, 999_999, 32 << 20, Arc::downgrade(&live));
+        drop(live);
+    }

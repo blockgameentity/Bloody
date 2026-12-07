@@ -47,6 +47,7 @@ mod alias_rt;
 mod ambient;
 mod buffer_dump;
 mod gpu_time;
+mod import_dedup;
 mod isolator;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -57,7 +58,7 @@ pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 #[cfg(target_os = "linux")]
 mod phys;
 #[cfg(target_os = "linux")]
-pub use phys::{PhysRun, set_title_memory_runs};
+pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
 pub mod alloc_probe;
 pub mod counters;
 pub mod console;

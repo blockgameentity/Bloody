@@ -61,7 +61,7 @@ fn books_read() -> parking_lot::RwLockReadGuard<'static, Books> {
 
 /// The GPU side's question: which pages does this title address show?
 fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
-    books().run_at(address as usize)
+    books_read().run_at(address as usize)
 }
 
 fn key(slice: &PageSlice) -> (usize, usize) {

@@ -53,27 +53,12 @@ pub fn host_import_limits(device: &Device) -> Option<HostImportLimits> {
     if !device.extensions.external_memory_host {
         return None;
     }
-    let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-    let mut v11 = ash::vk::PhysicalDeviceVulkan11Properties::default();
-    host.p_next = std::ptr::from_mut(&mut v11).cast();
-    let mut query = ash::vk::PhysicalDeviceProperties2::default();
-    query.p_next = std::ptr::from_mut(&mut host).cast();
-    // SAFETY: the chain is locals that outlive the call; the extension is
-    // enabled (checked above) and the instance is 1.1 or later.
-    unsafe {
-        device
-            .instance()
-            .get_physical_device_properties2(device.physical(), &mut query)
-    };
-    let max_size = if v11.max_memory_allocation_size == 0 {
-        1 << 30
-    } else {
-        v11.max_memory_allocation_size
-    };
-    Some(HostImportLimits {
-        alignment: host.min_imported_host_pointer_alignment.max(4096),
-        max_size,
-    })
+    device
+        .host_import_limits_raw()
+        .map(|(alignment, max_size)| HostImportLimits {
+            alignment,
+            max_size,
+        })
 }
 
 /// A heap of memory the CPU writes and the GPU reads, with no copy.
@@ -115,12 +100,7 @@ impl Mirror {
         }
         let class = Class::Upload;
         let want = class.properties();
-        // SAFETY: the adapter belongs to this device's instance.
-        let properties = unsafe {
-            device
-                .instance()
-                .get_physical_device_memory_properties(device.physical())
-        };
+        let properties = device.memory_properties();
         let Some(memory_type) =
             crate::resource::memory_type(u32::MAX, &properties.memory_types, want)
         else {
@@ -251,15 +231,17 @@ pub fn import(
     if !device.extensions.external_memory_host {
         return Err("the device has no VK_EXT_external_memory_host".to_owned());
     }
-    let host = ash::ext::external_memory_host::Device::load(device.instance(), device.device());
+    let get_props_fp = device.host_pointer_props_fp().unwrap_or_else(|| {
+        ash::ext::external_memory_host::Device::load(device.instance(), device.device())
+            .fp()
+            .get_memory_host_pointer_properties_ext
+    });
     let handle = pointer as *mut std::ffi::c_void;
     // SAFETY: `handle` is the title's allocation, which outlives this call and
     // the buffer made from it (the caller registers both together).
-    // The raw entry point: this fork's `ash` generates the extension struct
-    // but not its friendly methods.
     let mut properties = ash::vk::MemoryHostPointerPropertiesEXT::default();
     let code = unsafe {
-        (host.fp().get_memory_host_pointer_properties_ext)(
+        (get_props_fp)(
             device.device().handle(),
             external_type(),
             handle,
@@ -275,12 +257,7 @@ pub fn import(
     // the authority on which of its types can hold it.
     let want =
         ash::vk::MemoryPropertyFlags::HOST_VISIBLE | ash::vk::MemoryPropertyFlags::HOST_COHERENT;
-    // SAFETY: the adapter belongs to this device's instance.
-    let all = unsafe {
-        device
-            .instance()
-            .get_physical_device_memory_properties(device.physical())
-    };
+    let all = device.memory_properties();
     // A page range the title wrote is imported as *device-local* memory when the
     // adapter has such a type that is also host-visible (NVIDIA's BAR window):
     // that is the type a `PhysicalStorageBuffer` read belongs in, and it is the

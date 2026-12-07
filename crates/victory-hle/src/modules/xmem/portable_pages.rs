@@ -175,6 +175,17 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
         }));
     }
     drop(t);
+    #[cfg(target_os = "linux")]
+    if size >= (16 << 20) {
+        let weak_backing = Arc::downgrade(&backing);
+        let keep: std::sync::Weak<dyn std::any::Any + Send + Sync> = weak_backing;
+        victory_gpu::prewarm_physical_backing(
+            Arc::as_ptr(&backing) as u64,
+            backing.fd,
+            backing.size as u64,
+            keep,
+        );
+    }
     victory_gpu::counters::memory::physical_allocated(flags, n as u64);
     tracing::debug!(
         n,

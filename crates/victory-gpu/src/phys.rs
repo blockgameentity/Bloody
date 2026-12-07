@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 /// The chunk an import covers at most.
 pub(crate) const CHUNK: u64 = 256 << 20;
@@ -223,7 +223,7 @@ pub(crate) struct Place {
 }
 
 /// A chunk of a backing, imported.
-struct Chunk {
+pub(crate) struct Chunk {
     // Dropped first: the buffer and memory go before the view they cover.
     _held: victory_vulkan::mirror::Held,
     _view: View,
@@ -239,12 +239,14 @@ impl Drop for Chunk {
     }
 }
 
-enum Slot {
+pub(crate) enum Slot {
     Ready(Arc<Chunk>),
     Bad,
 }
 
-static CHUNKS: Mutex<Option<HashMap<(u64, u64), Slot>>> = Mutex::new(None);
+static CHUNKS: RwLock<Option<HashMap<(u64, u64), Slot>>> = RwLock::new(None);
+static IN_FLIGHT_CHUNKS: std::sync::LazyLock<crate::import_dedup::SingleFlight<(u64, u64), Arc<Chunk>>> =
+    std::sync::LazyLock::new(crate::import_dedup::SingleFlight::new);
 /// Bytes of chunks alive.
 static PINNED: AtomicU64 = AtomicU64::new(0);
 
@@ -337,7 +339,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
     };
     let key = (run.backing, plan.chunk);
     let chunk = {
-        let known = CHUNKS.lock().as_ref().and_then(|m| match m.get(&key) {
+        let known = CHUNKS.read().as_ref().and_then(|m| match m.get(&key) {
             Some(Slot::Ready(c)) if c.keep.strong_count() > 0 => Some(Some(c.clone())),
             Some(Slot::Bad) => Some(None),
             _ => None,
@@ -348,7 +350,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
                 count(6);
                 return None;
             }
-            None => make(&run, &plan, key)?,
+            None => make(&run, &plan)?,
         }
     };
     count(1);
@@ -362,7 +364,9 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 }
 
 mod backing;
+mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
+pub use prewarm::prewarm_physical_backing;
 
 /// The adapter's limits, asked once.
 fn limits(device: &victory_vulkan::device::Device) -> Option<victory_vulkan::mirror::HostImportLimits> {
@@ -374,70 +378,20 @@ fn limits(device: &victory_vulkan::device::Device) -> Option<victory_vulkan::mir
     })
 }
 
-fn make(run: &PhysRun, plan: &Plan, key: (u64, u64)) -> Option<Arc<Chunk>> {
-    if PINNED.load(Relaxed) + plan.len > cap() {
-        count(5);
-        return None;
-    }
+fn make(run: &PhysRun, plan: &Plan) -> Option<Arc<Chunk>> {
     let queue = crate::record::shared()?;
-    let Some(view) = map_view(run.fd, plan.start, plan.len, limits(queue.device())?.alignment) else {
-        count(7);
-        return None;
-    };
-    let imported = victory_vulkan::mirror::import(queue.device(), view.ptr as usize, plan.len);
-    let (import, memory, buffer) = match imported {
-        Ok(i) => i,
-        Err(why) => {
-            count(8);
-            tracing::warn!(backing = run.backing, chunk = plan.chunk, why, "a chunk of title pages was refused; those pages keep the per-mapping import");
-            CHUNKS.lock().get_or_insert_with(Default::default).insert(key, Slot::Bad);
-            return None;
-        }
-    };
-    let chunk = Arc::new(Chunk {
-        _held: victory_vulkan::mirror::Held::new(
-            queue.device(),
-            memory,
-            buffer,
-            import.device_address,
-        ),
-        _view: view,
-        keep: Arc::downgrade(&run.keep),
-        len: plan.len,
-        buffer: import.buffer,
-        device: import.device_address,
-    });
-    PINNED.fetch_add(plan.len, Relaxed);
-    count(0);
-    crate::counters::import_made(plan.len);
-    tracing::debug!(
-        backing = run.backing,
-        chunk = plan.chunk,
-        bytes = plan.len,
-        device = format_args!("{:#x}", import.device_address),
-        "a chunk of title pages is imported"
-    );
-    let mut all = CHUNKS.lock();
-    let map = all.get_or_insert_with(Default::default);
-    // Chunks of backings nobody holds any more go behind the running
-    // submissions (a list may still name their buffers).
-    let dead: Vec<_> = map
-        .iter()
-        .filter(|(_, s)| matches!(s, Slot::Ready(c) if c.keep.strong_count() == 0))
-        .map(|(k, _)| *k)
-        .collect();
-    for k in dead {
-        if let Some(Slot::Ready(c)) = map.remove(&k) {
-            crate::remap::retire(Box::new(c));
-        }
-    }
-    match map.insert(key, Slot::Ready(chunk.clone())) {
-        // Another thread made it meanwhile: keep theirs' slot's chunk alive
-        // until the GPU is past it.
-        Some(Slot::Ready(other)) => crate::remap::retire(Box::new(other)),
-        _ => {}
-    }
-    Some(chunk)
+    let align = limits(queue.device())?.alignment;
+    prewarm::ensure_chunk(
+        run.backing,
+        run.fd,
+        plan.start,
+        plan.len,
+        plan.chunk,
+        align,
+        &run.keep,
+        cap(),
+        true,
+    )
 }
 
 /// `VICTORY_PHYS_IMPORT=check`: maps three samples of the window's backing

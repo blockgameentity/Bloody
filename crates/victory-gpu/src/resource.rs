@@ -1319,8 +1319,8 @@ fn place<'a>(
 /// A title names memory the way the console does -- by the pointer it holds --
 /// and a command needs the `VkBuffer` those bytes live in. This is the one
 /// table that answers the second from the first.
-static MIRRORS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64)>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
+static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64)>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
 
 /// Counts a view whose address is in no mirrored heap, and names the first
 /// few: a bind dropped here is a draw that reads nothing, so the address is
@@ -1349,19 +1349,24 @@ pub(crate) fn unmirrored(address: u64) {
 /// `base..end -> (buffer, device address of base, offset of base in the buffer)` per imported
 /// range, `O(log n)` lookup. The offset is 0 for a host-pointer import of the range itself and
 /// the place in a chunk for a [`crate::phys`] one.
-static IMPORTS: std::sync::LazyLock<parking_lot::Mutex<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(rangemap::RangeMap::new()));
+static IMPORTS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
 
 /// What each import in [`IMPORTS`] is made of, by the base of its range.
 /// Wrapped in `Arc` so async GPU detile dispatches can pin the imported
 /// `VkDeviceMemory` across `remap::retire_imports` until their own timeline
 /// semaphore completes.
 static IMPORT_HELD: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<u64, std::sync::Arc<victory_vulkan::mirror::Held>>>,
+    parking_lot::RwLock<std::collections::HashMap<u64, std::sync::Arc<victory_vulkan::mirror::Held>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Single-flight deduplication for concurrent `import_at` callers targeting
+/// overlapping 64 MiB VMA windows. Never held across `(IMPORTS, IMPORT_HELD)`.
+static IN_FLIGHT_IMPORTS: std::sync::LazyLock<crate::import_dedup::SingleFlight<(u64, u64), u64>> =
+    std::sync::LazyLock::new(crate::import_dedup::SingleFlight::new);
+
 /// Lock-free bounding box of all ranges currently in [`IMPORTS`]: lets the
-/// 65,536+ `XMemMapPhysicalPages` remaps at boot skip the mutex when outside.
+/// 65,536+ `XMemMapPhysicalPages` remaps at boot skip the lock when outside.
 static IMPORT_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static IMPORT_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1381,8 +1386,8 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     // Hold `IMPORTS` and `IMPORT_HELD` together (matching `device_address_covered`'s
     // lock order) so a concurrent `import_at` cannot insert a new import between
     // `IMPORTS.remove` and `IMPORT_HELD.remove`.
-    let mut all = IMPORTS.lock();
-    let mut held = IMPORT_HELD.lock();
+    let mut all = IMPORTS.write();
+    let mut held = IMPORT_HELD.write();
     let ranges: Vec<std::ops::Range<u64>> = all
         .overlapping(&(start..end))
         .map(|(r, _)| r.clone())
@@ -1401,7 +1406,8 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
 }
 
 /// Atomically registers an import and its `Held` owner under `(IMPORTS, IMPORT_HELD)`,
-/// retiring any displaced concurrent `Held` instead of dropping it synchronously.
+/// preserving `IMPORT_HELD` start-key invariants across overlapping/split ranges and
+/// retiring any displaced `Held` instead of dropping it synchronously.
 fn register_import(
     base: u64,
     bytes: u64,
@@ -1413,15 +1419,39 @@ fn register_import(
         return;
     }
     let end = base.saturating_add(bytes);
-    let displaced = {
-        let mut all = IMPORTS.lock();
-        let mut held = IMPORT_HELD.lock();
+    let mut retired = Vec::new();
+    {
+        let mut all = IMPORTS.write();
+        let mut held = IMPORT_HELD.write();
+        let overlaps: Vec<std::ops::Range<u64>> = all
+            .overlapping(&(base..end))
+            .map(|(r, _)| r.clone())
+            .collect();
+        for r in overlaps {
+            if r.start == base {
+                continue;
+            }
+            if r.start > base {
+                if let Some(old_h) = held.remove(&r.start) {
+                    if r.end > end {
+                        held.insert(end, std::sync::Arc::clone(&old_h));
+                    }
+                    retired.push(old_h);
+                }
+            } else if r.end > end
+                && let Some(old_h) = held.get(&r.start).cloned()
+            {
+                held.insert(end, old_h);
+            }
+        }
         all.insert(base..end, (buffer, device, 0));
         IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
         IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
-        held.insert(base, held_owner)
-    };
-    if let Some(old) = displaced {
+        if let Some(old) = held.insert(base, held_owner) {
+            retired.push(old);
+        }
+    }
+    for old in retired {
         crate::remap::retire(Box::new(old));
     }
 }
@@ -1433,7 +1463,7 @@ pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
         return;
     }
     let end = base.saturating_add(bytes);
-    IMPORTS.lock().insert(base..end, (buffer, device, 0));
+    IMPORTS.write().insert(base..end, (buffer, device, 0));
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
@@ -1443,7 +1473,7 @@ pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
 /// chunk outlives every remap, and a remap only removes this entry.
 #[cfg(target_os = "linux")]
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
-    IMPORTS.lock().insert(
+    IMPORTS.write().insert(
         place.va_lo..place.va_hi,
         (place.buffer, place.device, place.into),
     );
@@ -1454,7 +1484,7 @@ pub(crate) fn hold_chunk(place: &crate::phys::Place) {
 /// The base of the imported range `address` sits in, for its offset.
 pub(crate) fn imported_base(address: u64) -> Option<u64> {
     IMPORTS
-        .lock()
+        .read()
         .get_key_value(&address)
         .map(|(range, &(_, _, into))| range.start - into)
 }
@@ -1471,7 +1501,7 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
 /// Falls back to `address` itself for an imported range, whose device memory is
 /// the title's own pages and whose address therefore is the title's.
 pub(crate) fn device_address_of(address: u64) -> u64 {
-    if let Some((range, &(_, device))) = MIRRORS.lock().get_key_value(&address) {
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
         return device + (address - range.start);
     }
     // An imported range is the title's own pages behind a `VkBuffer` the driver
@@ -1480,7 +1510,7 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     // the pointer: writing the pointer into the parameters block hands the
     // shader a host address, which `OpConvertUToPtr` dereferences as device
     // memory. A run that does it loses the device on frame 3.
-    if let Some((range, &(_, device, _))) = IMPORTS.lock().get_key_value(&address) {
+    if let Some((range, &(_, device, _))) = IMPORTS.read().get_key_value(&address) {
         return device + (address - range.start);
     }
     // Not one of our heaps, so the title's own pointer stands. Importing the
@@ -1503,15 +1533,15 @@ pub(crate) fn device_address_covered(
     if size == 0 {
         return None;
     }
-    if let Some((range, &(_, device))) = MIRRORS.lock().get_key_value(&address) {
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
         if range.end.saturating_sub(address) >= size {
             return Some((device + (address - range.start), None));
         }
     }
-    let imports = IMPORTS.lock();
+    let imports = IMPORTS.read();
     if let Some((range, &(_, device, _))) = imports.get_key_value(&address) {
         if range.end.saturating_sub(address) >= size {
-            let held = IMPORT_HELD.lock().get(&range.start).cloned();
+            let held = IMPORT_HELD.read().get(&range.start).cloned();
             return Some((device + (address - range.start), held));
         }
     }
@@ -1528,7 +1558,7 @@ pub(crate) fn device_address_covered(
 /// where the bind is made is what turns "the device was lost" into "this bind
 /// reaches past its import".
 pub(crate) fn import_covers(address: u64, size: u64) -> Option<(u64, u64)> {
-    let all = IMPORTS.lock();
+    let all = IMPORTS.read();
     let (range, _) = all.get_key_value(&address)?;
     let into = address - range.start;
     let left = range.end - address;
@@ -1547,7 +1577,7 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
     if !seen.lock().insert(slot) {
         return;
     }
-    let mirrored = MIRRORS.lock().contains_key(&host);
+    let mirrored = MIRRORS.read().contains_key(&host);
     // The bytes at the host address: a console resource descriptor holds a
     // base address in its first two dwords, so they say whether a shader that
     // reads them gets the title's memory or something else entirely.
@@ -1573,7 +1603,7 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
 /// The buffer and offset `address` names in an imported range.
 fn imported_place(address: u64) -> Option<(u64, u64)> {
     IMPORTS
-        .lock()
+        .read()
         .get_key_value(&address)
         .map(|(range, &(buffer, _, into))| (buffer, address - range.start + into))
 }
@@ -1637,6 +1667,29 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return None;
     }
     let queue = crate::record::shared()?;
+    let guard = match IN_FLIGHT_IMPORTS.acquire_range(address, (base, span)) {
+        crate::import_dedup::Flight::Joined(joined) => {
+            if let Some((buffer, _)) = imported_place(address) {
+                crate::counters::import_hit();
+                return Some(buffer);
+            }
+            if joined.is_some() {
+                if let Some((buffer, _)) = imported_place(address) {
+                    crate::counters::import_hit();
+                    return Some(buffer);
+                }
+            }
+            return None;
+        }
+        crate::import_dedup::Flight::Leader(guard) => guard,
+    };
+    // Re-check after acquiring leadership in case another leader finished right
+    // before we inserted into `IN_FLIGHT_IMPORTS`.
+    if let Some((buffer, _)) = imported_place(address) {
+        guard.finish(Some(buffer));
+        crate::counters::import_hit();
+        return Some(buffer);
+    }
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
     let imported = victory_vulkan::mirror::import(queue.device(), base as usize, span);
     vulkan.done();
@@ -1652,6 +1705,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
                     "a title range could not be imported"
                 );
             }
+            guard.finish(None);
             return None;
         }
     };
@@ -1671,6 +1725,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
             import.device_address,
         )),
     );
+    guard.finish(Some(import.buffer));
     crate::counters::import_made(span);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1797,7 +1852,7 @@ pub(crate) fn readable_end(address: u64) -> Option<u64> {
 /// is not in a mirrored heap.
 pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
     MIRRORS
-        .lock()
+        .read()
         .get_key_value(&address)
         .map(|(range, &(buffer, _))| (buffer, address - range.start))
         // A title's own pages, imported on first use: the memory its allocator
@@ -1810,11 +1865,11 @@ pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
 /// Title memory is imported on first use, as a vertex bind does. `None` when
 /// the address is in neither a mirrored heap nor an importable range.
 pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
-    if let Some((range, &(buffer, _))) = MIRRORS.lock().get_key_value(&address) {
+    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }
     import_at(address)?;
-    let all = IMPORTS.lock();
+    let all = IMPORTS.read();
     let (range, &(buffer, _, into)) = all.get_key_value(&address)?;
     Some((buffer, address - range.start + into, range.end - address))
 }
@@ -1975,7 +2030,7 @@ impl Memory {
         };
         let base = ptr.as_ptr() as u64;
         if placement.size > 0 {
-            MIRRORS.lock().insert(
+            MIRRORS.write().insert(
                 base..base.saturating_add(placement.size),
                 (placement.buffer, placement.device_address),
             );
@@ -2059,7 +2114,7 @@ impl Memory {
             // CPU pointer a title holds and does arithmetic on -- because that
             // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
             let base = ptr.as_ptr() as u64;
-            MIRRORS.lock().insert(
+            MIRRORS.write().insert(
                 base..base.saturating_add(info.size),
                 (device.buffer, device.device_address),
             );
