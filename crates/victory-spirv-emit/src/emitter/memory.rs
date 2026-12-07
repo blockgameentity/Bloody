@@ -464,7 +464,7 @@ impl<'a> Emitter<'a> {
         let offset = match address.dynamic {
             None => base,
             Some(d) => {
-                let Some(value) = self.load_i32(b, d) else {
+                let Some(value) = self.load_addr_term(b, d) else {
                     return Err(Error::Unsupported {
                         offset: 0,
                         what: "an untracked dynamic address term",

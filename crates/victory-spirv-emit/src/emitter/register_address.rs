@@ -42,7 +42,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let u64_ = b.int(64, false);
         let dword = |emit: &mut Self, b: &mut Builder, value, which| -> Result<Id, Error> {
-            let bits = emit.load_i32(b, value).ok_or(Error::Unsupported {
+            let bits = emit.load_addr_term(b, value).ok_or(Error::Unsupported {
                 offset: inst.machine.offset,
                 what: super::body::static_name(which),
             })?;

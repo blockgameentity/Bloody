@@ -60,6 +60,7 @@ impl<'a> Emitter<'a> {
         // A phi that a lane condition tests is captured as the block starts.
         let made: Vec<_> = block.phis.iter().map(|p| (p.reg, p.value)).collect();
         self.capture_atoms(b, &made);
+        self.capture_addr_terms(b, &made);
         // Whether the block's terminator has been written: `s_endpgm` is a
         // return, and the block's exit may be another.
         let mut terminated = false;
@@ -79,6 +80,7 @@ impl<'a> Emitter<'a> {
             self.site = (i, at);
             self.guarded(b, i, at, inst);
             self.capture_atoms(b, &inst.writes);
+            self.capture_addr_terms(b, &inst.writes);
             terminated = self.returned;
         }
         // The block's exit runs in every lane that reached it.

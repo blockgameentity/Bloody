@@ -133,4 +133,77 @@ impl<'a> Emitter<'a> {
         let bits = b.select(self.types.i32_, value, one, zero);
         b.store(var, bits);
     }
+
+    /// Collects every SSA `Value` referenced as a dynamic offset or register-
+    /// address dword in `res`. Because physical registers are mutable function
+    /// variables, an in-place clobber such as
+    /// `s_load_dwordx4 s[0:3], s[heap], s0` overwrites `s0` before a later
+    /// `buffer_load_dword` re-resolves the table offset; snapshotting each
+    /// tracked `Value` into its own variable preserves the un-clobbered value.
+    pub(crate) fn collect_addr_terms(
+        res: &victory_shader::resource::Resources,
+    ) -> std::collections::HashSet<Value> {
+        use victory_shader::resource::{Address, Source};
+        let mut out = std::collections::HashSet::new();
+        let mut add = |addr: &Address| {
+            if let Some(d) = addr.dynamic {
+                out.insert(d);
+            }
+            if let Some(reg) = addr.register {
+                out.insert(reg.lo);
+                if let Some(hi) = reg.hi {
+                    out.insert(hi);
+                }
+            }
+        };
+        for (_, addr) in &res.scalar {
+            add(addr);
+        }
+        for desc in &res.descriptors {
+            for leaf in desc.source.leaves() {
+                if let Source::Built { address, .. } = leaf {
+                    add(address);
+                }
+            }
+        }
+        out
+    }
+
+    /// Allocates and zero-initialises a dedicated function variable for each
+    /// tracked address term in deterministic order (called in the entry block).
+    pub(crate) fn init_addr_vars(&mut self, b: &mut Builder) {
+        if self.addr_terms.is_empty() {
+            return;
+        }
+        let mut terms: Vec<Value> = self.addr_terms.iter().copied().collect();
+        terms.sort_by_key(|v| v.0);
+        let zero = b.constant_i32(0);
+        for value in terms {
+            let var = self.new_variable(b, self.types.i32_);
+            b.store(var, zero);
+            self.addr_vars.insert(value, var);
+        }
+    }
+
+    /// Snapshots any newly written tracked address term from its physical
+    /// register into its dedicated SSA snapshot variable.
+    pub(crate) fn capture_addr_terms(&mut self, b: &mut Builder, writes: &[(Reg, Value)]) {
+        for &(_, value) in writes {
+            let Some(&var) = self.addr_vars.get(&value) else {
+                continue;
+            };
+            if let Some(bits) = self.load_i32(b, value) {
+                b.store(var, bits);
+            }
+        }
+    }
+
+    /// Loads a tracked address term from its un-clobbered snapshot variable
+    /// (falling back to the physical register for any untracked value).
+    pub(crate) fn load_addr_term(&mut self, b: &mut Builder, value: Value) -> Option<Id> {
+        if let Some(&var) = self.addr_vars.get(&value) {
+            return Some(b.load(self.types.i32_, var));
+        }
+        self.load_i32(b, value)
+    }
 }

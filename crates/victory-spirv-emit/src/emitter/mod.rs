@@ -246,6 +246,12 @@ pub(crate) struct Emitter<'a> {
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
     pub(crate) guards: guard::Guards,
+    /// Dedicated function variables snapshotting SSA `Value`s referenced as
+    /// dynamic address offsets (`Address::dynamic`) or register-address dwords
+    /// (`Address::register`), so an in-place clobber such as
+    /// `s_load_dwordx4 s[0:3], s[heap], s0` cannot corrupt later table lookups.
+    pub(crate) addr_terms: std::collections::HashSet<Value>,
+    pub(crate) addr_vars: HashMap<Value, Id>,
     /// The `VICTORY_PTR_CHECK` guard, when the switch is on ([`ptr_check`]).
     /// `None` everywhere else: an unset switch emits no instruction at all.
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
@@ -347,6 +353,8 @@ impl<'a> Emitter<'a> {
             host_lanes: wave::host_lanes(),
             subgroup_lane: None,
             guards: guard::Guards::new(st),
+            addr_terms: Self::collect_addr_terms(res),
+            addr_vars: HashMap::new(),
             ptr_check: None,
             helpers: memory_guard::HelperFns::default(),
             mesh_limits: (256, 256),
@@ -509,6 +517,7 @@ impl<'a> Emitter<'a> {
         // which `spirv-val` refuses and which is why six vertex modules in a
         // run never became pipelines.
         self.decls_at = Some(b.function_len());
+        self.init_addr_vars(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is
@@ -525,6 +534,8 @@ impl<'a> Emitter<'a> {
             self.load_compute_inputs(b);
         }
         self.load_root_constants(b);
+        let entry_inputs = self.ir.inputs.clone();
+        self.capture_addr_terms(b, &entry_inputs);
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
         // each label immediately followed by its own body. So the ids are

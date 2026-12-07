@@ -284,3 +284,79 @@ fn s_ff1_and_s_bcnt1_on_exec_use_subgroup_ballot() {
     assert_eq!(count(&module, Op::GroupNonUniformBallot), 2);
     assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
 }
+
+/// Regression (#140): when `s_load_dwordx4 s[0:3], s[heap], s0` overwrites `s0`
+/// in place after `s_lshl_b32 s0, s0, 5`, a subsequent `buffer_load_dword`
+/// using `s[0:3]` must resolve the table offset from the un-clobbered SSA
+/// snapshot variable rather than reloading the overwritten `s0` register.
+#[test]
+fn table_dynamic_offset_survives_in_place_s_load_clobber() {
+    use victory_shader::ir::Reg;
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    let words: [u32; 11] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE80_0383, // s_mov_b32 s0, 3
+        0x8F00_8500, // s_lshl_b32 s0, s0, 5
+        0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], s0
+        0x0000_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xE030_1000, // buffer_load_dword v2, v1, s[0:3], 0 offen
+        0x8000_0201,
+        0xBF81_0000, // s_endpgm
+    ];
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let (module, regs) = crate::driver::translate_with_registers(&program).expect("translates");
+    if let Some(error) = validate(&module) {
+        panic!("clobbered-offset module failed spirv-val: {error}");
+    }
+    let s0_var = regs
+        .iter()
+        .find(|(r, _)| *r == Reg::S(0))
+        .map(|(_, id)| *id)
+        .expect("s0 variable exists");
+    let insts = parse(&module).expect("valid module");
+    // Find the first `OpFunctionCall` (table load / resolve_table_*); its
+    // dynamic-offset argument must NOT come from loading `s0_var` after `s0_var`
+    // was overwritten by `s_load_dwordx4`. Specifically, there must be a
+    // dedicated snapshot variable stored with the shift result and loaded >= 2
+    // times (for `s_load_dwordx4` and `buffer_load_dword`'s table resolve).
+    let mut load_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut store_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for i in &insts {
+        if i.op == Op::Load as u32 {
+            *load_counts.entry(i.operands[2]).or_default() += 1;
+        } else if i.op == Op::Store as u32 {
+            *store_counts.entry(i.operands[0]).or_default() += 1;
+        }
+    }
+    // A dedicated snapshot var (distinct from `s0_var`) is initialized to 0,
+    // stored once after `s_lshl_b32` (total 2 stores), and loaded at least
+    // twice (for `s_load_dwordx4` and `buffer_load_dword`'s table resolution).
+    let has_snapshot = load_counts
+        .iter()
+        .any(|(&var, &loads)| var != s0_var && loads >= 2 && store_counts.get(&var) == Some(&2));
+    assert!(
+        has_snapshot,
+        "expected a dedicated snapshot variable distinct from s0 ({s0_var}), loads={load_counts:?}, stores={store_counts:?}"
+    );
+}
