@@ -311,7 +311,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
             return Ok(());
         }
 
-        // Decode into a thread-local scratch buffer and pwrite directly into the
+        // Decode into a thread-local scratch buffer and copy directly into the
         // physical memfd (no per-read mmap/munmap TLB shootdowns).
         let mut res = Ok(());
         DST_SCRATCH.with(|cell| {
@@ -328,6 +328,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
                 }
                 Err(e) => res = Err(e),
             }
+            shrink_scratch(&mut out);
         });
         return res;
     }
@@ -347,6 +348,14 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
     }
     lap(Phase::Write, writing);
     Ok(())
+}
+
+fn shrink_scratch(out: &mut Vec<u8>) {
+    const MAX_RETAINED_SCRATCH: usize = 256 << 10;
+    if out.capacity() > (1 << 20) {
+        out.truncate(MAX_RETAINED_SCRATCH);
+        out.shrink_to(MAX_RETAINED_SCRATCH);
+    }
 }
 
 /// A `PAGE_DESTINATION` read: `destination` is an array of 64 KiB physical
@@ -718,5 +727,17 @@ mod tests {
             Err(INVALID_DATA),
             "empty BCPack remains invalid"
         );
+    }
+
+    #[test]
+    fn scratch_shrinks_only_above_one_mib_threshold() {
+        let mut normal = Vec::with_capacity(512 << 10);
+        shrink_scratch(&mut normal);
+        assert_eq!(normal.capacity(), 512 << 10);
+
+        let mut spike = Vec::with_capacity(8 << 20);
+        spike.resize(8 << 20, 1);
+        shrink_scratch(&mut spike);
+        assert_eq!(spike.capacity(), 256 << 10);
     }
 }

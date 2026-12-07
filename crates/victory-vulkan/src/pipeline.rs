@@ -1438,25 +1438,34 @@ impl Pipeline {
                 .input_assembly_state(&input_assembly);
         }
         info.p_next = std::ptr::from_mut(&mut rendering).cast::<std::ffi::c_void>();
-        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-        let description =
-            crate::pipeline_binary::Description::graphics(layout, stages, &color, depth, &state);
         let raw = device.device().clone();
-        let created = crate::pipeline_binary::create(
-            device,
-            &description,
-            &pipeline_create,
-            std::ptr::from_ref(&rendering).cast::<std::ffi::c_void>(),
-            |p_next| {
-                info.p_next = p_next;
-                // SAFETY: every pointer inside `info` is a local of this
-                // function that outlives the call, the layout was made by
-                // this device, and each stage borrows a live module.
-                unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
-                    .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
-            },
-        );
+        let original_p_next = std::ptr::from_ref(&rendering).cast::<std::ffi::c_void>();
+        let created = if crate::pipeline_binary::active(device) {
+            let description =
+                crate::pipeline_binary::Description::graphics(layout, stages, &color, depth, &state);
+            let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+            pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
+            crate::pipeline_binary::create(
+                device,
+                &description,
+                &pipeline_create,
+                original_p_next,
+                |p_next| {
+                    info.p_next = p_next;
+                    // SAFETY: every pointer inside `info` is a local of this
+                    // function that outlives the call, the layout was made by
+                    // this device, and each stage borrows a live module.
+                    unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+                        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+                },
+            )
+        } else {
+            // SAFETY: every pointer inside `info` is a local of this
+            // function that outlives the call, the layout was made by
+            // this device, and each stage borrows a live module.
+            unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+        };
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => {
@@ -1517,23 +1526,31 @@ impl Pipeline {
         if device.extensions.pipeline_robustness && device.extensions.robustness2 {
             info.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
         }
-        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-        let description = crate::pipeline_binary::Description::compute(layout, module);
         let raw = device.device().clone();
-        let created = crate::pipeline_binary::create(
-            device,
-            &description,
-            &pipeline_create,
-            info.p_next,
-            |p_next| {
-                info.p_next = p_next;
-                // SAFETY: the stage borrows a live module, the layout was
-                // made by this device, and the cache belongs to it.
-                unsafe { raw.create_compute_pipelines(cache, &[info], None) }
-                    .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-            },
-        );
+        let original_p_next = info.p_next;
+        let created = if crate::pipeline_binary::active(device) {
+            let description = crate::pipeline_binary::Description::compute(layout, module);
+            let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+            pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
+            crate::pipeline_binary::create(
+                device,
+                &description,
+                &pipeline_create,
+                original_p_next,
+                |p_next| {
+                    info.p_next = p_next;
+                    // SAFETY: the stage borrows a live module, the layout was
+                    // made by this device, and the cache belongs to it.
+                    unsafe { raw.create_compute_pipelines(cache, &[info], None) }
+                        .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
+                },
+            )
+        } else {
+            // SAFETY: the stage borrows a live module, the layout was
+            // made by this device, and the cache belongs to it.
+            unsafe { raw.create_compute_pipelines(cache, &[info], None) }
+                .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
+        };
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => Ok(Pipeline {

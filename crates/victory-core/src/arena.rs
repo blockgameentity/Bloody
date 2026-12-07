@@ -123,11 +123,20 @@ pub fn limit_arenas() -> Option<i32> {
     }
 }
 
+fn trim_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0"))
+}
+
 /// Returns free glibc heap pages to the OS (`malloc_trim(0)`).
 ///
 /// Called after large shader compiles so temporary `libnvidia-glcore` compiler
-/// IR allocations do not stay resident in glibc arenas.
+/// IR allocations do not stay resident in glibc arenas. Disabled when
+/// `VICTORY_MALLOC_TRIM=0`.
 pub fn trim() {
+    if !trim_enabled() {
+        return;
+    }
     #[cfg(target_env = "gnu")]
     unsafe {
         unsafe extern "C" {
@@ -135,6 +144,37 @@ pub fn trim() {
         }
         let _ = malloc_trim(0);
     }
+}
+
+/// Minimum gap between rate-limited [`trim_soon`] calls.
+const TRIM_INTERVAL_MS: u64 = 2_000;
+
+/// Rate-limited [`trim`] (at most once every 2 s) for frequent callers like
+/// `XMemVirtualFree`, `ucrt_heap::free`, small pipeline compiles, and cache saves.
+pub fn trim_soon() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    if !trim_enabled() {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if should_trim_at(now_ms, &LAST_MS, TRIM_INTERVAL_MS) {
+        trim();
+    }
+}
+
+fn should_trim_at(now_ms: u64, last_ms: &std::sync::atomic::AtomicU64, interval_ms: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let prev = last_ms.load(Ordering::Relaxed);
+    // Allow immediate first trim when `prev == 0` once `now_ms > 0`, or after `interval_ms`.
+    (prev == 0 || now_ms.saturating_sub(prev) >= interval_ms)
+        && last_ms
+            .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
 }
 
 #[cfg(test)]
@@ -175,5 +215,15 @@ mod tests {
         assert_eq!(parse(Some("1025")), Some(1024));
         assert_eq!(parse(Some("-2")), Some(1));
         assert_eq!(parse(Some("999999999999999999999")), None);
+    }
+
+    #[test]
+    fn rate_limited_trim_respects_interval() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        assert!(should_trim_at(0, &last, 2_000));
+        assert!(!should_trim_at(500, &last, 2_000));
+        assert!(!should_trim_at(1_999, &last, 2_000));
+        assert!(should_trim_at(2_001, &last, 2_000));
+        assert!(!should_trim_at(2_500, &last, 2_000));
     }
 }

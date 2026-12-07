@@ -78,8 +78,53 @@ pub fn cache(device: &Device) -> Option<&'static Cache> {
         .as_ref()
 }
 
-/// Whether a write is already scheduled for when the second is up.
+/// Whether a write is already scheduled for when the cooldown is up.
 static SCHEDULED: AtomicBool = AtomicBool::new(false);
+static COMPUTE_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static LAST_COMPUTE_SAVE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+/// Serializes graphics and compute `vkGetPipelineCacheData` reads so two
+/// multi-hundred-MiB cache buffers are never live in memory at once.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn schedule_save(
+    cache: &'static Cache,
+    scheduled: &'static AtomicBool,
+    last_save: &'static Mutex<Option<(Instant, Duration)>>,
+    min_gap: Duration,
+    thread_name: &'static str,
+    count_saves: bool,
+) {
+    if scheduled.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let wait = {
+        let last = last_save.lock();
+        let gap = |cost: Duration| min_gap.max(cost * 20);
+        last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed()))
+            .unwrap_or(Duration::from_secs(1))
+    };
+    let _ = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            let _save_guard = SAVE_LOCK.lock();
+            let began = Instant::now();
+            let result = cache.save();
+            drop(_save_guard);
+            victory_core::arena::trim_soon();
+            if matches!(result, Ok(true)) {
+                *last_save.lock() = Some((Instant::now(), began.elapsed()));
+                if count_saves {
+                    SAVES.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if let Err(e) = result && count_saves {
+                tracing::warn!(%e, "the pipeline cache was not written");
+            }
+            scheduled.store(false, Ordering::Release);
+        });
+}
 
 /// Schedules a background write of the graphics pipeline cache so compiler
 /// workers never stall on `vkGetPipelineCacheData`.
@@ -87,31 +132,14 @@ pub(crate) fn save_soon() {
     let Some(Some(cache)) = CACHE.get() else {
         return;
     };
-    if SCHEDULED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let wait = {
-        let last = LAST_SAVE.lock();
-        let gap = |cost: Duration| Duration::from_secs(2).max(cost * 20);
-        last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed()))
-            .unwrap_or(Duration::from_secs(1))
-    };
-    let _ = std::thread::Builder::new()
-        .name("pipeline-cache-save".into())
-        .spawn(move || {
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
-            }
-            let began = Instant::now();
-            let result = cache.save();
-            if matches!(result, Ok(true)) {
-                *LAST_SAVE.lock() = Some((Instant::now(), began.elapsed()));
-                SAVES.fetch_add(1, Ordering::Relaxed);
-            } else if let Err(e) = result {
-                tracing::warn!(%e, "the pipeline cache was not written");
-            }
-            SCHEDULED.store(false, Ordering::Release);
-        });
+    schedule_save(
+        cache,
+        &SCHEDULED,
+        &LAST_SAVE,
+        Duration::from_secs(2),
+        "pipeline-cache-save",
+        true,
+    );
 }
 
 /// Separate `VkPipelineCache` for compute pipelines (stored under
@@ -149,20 +177,17 @@ pub fn compute_cache(device: &Device) -> Option<&'static Cache> {
 /// Saves the compute pipeline cache on a detached background thread so a
 /// worker never blocks on `vkGetPipelineCacheData`.
 pub(crate) fn save_compute_soon() {
-    static COMPUTE_SAVING: AtomicBool = AtomicBool::new(false);
     let Some(Some(cache)) = COMPUTE_CACHE.get() else {
         return;
     };
-    if COMPUTE_SAVING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("compute-cache-save".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            let _ = cache.save();
-            COMPUTE_SAVING.store(false, Ordering::Release);
-        });
+    schedule_save(
+        cache,
+        &COMPUTE_SCHEDULED,
+        &LAST_COMPUTE_SAVE,
+        Duration::from_secs(5),
+        "compute-cache-save",
+        false,
+    );
 }
 
 /// How many times the file has been written.

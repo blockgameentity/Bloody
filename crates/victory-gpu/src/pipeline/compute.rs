@@ -160,16 +160,17 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader, giant_here: bool) -> Built {
     // (or hung in): this line names it.
     let spirv_bytes = translation.spirv.len();
     tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
-    // Serialize giant compute compiles (>400 KiB SPIR-V) so `libnvidia-glcore`
-    // never holds multiple multi-gigabyte compiler IR graphs in RAM at once,
-    // without stalling medium shaders on `Lane::Compute`.
-    static BIG_COMPILE: Mutex<()> = Mutex::new(());
-    let _big_guard = (spirv_bytes > GIANT_SPIRV).then(|| BIG_COMPILE.lock());
+    // Serialize giant compute compiles (>400 KiB SPIR-V) across all lanes so
+    // `libnvidia-glcore` never holds multiple multi-gigabyte compiler IR graphs
+    // in RAM at once, without stalling medium shaders on `Lane::Compute`.
+    let _big_guard = (spirv_bytes > GIANT_SPIRV).then(super::async_make::big_compile_lock);
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);
     if spirv_bytes > 64 * 1024 {
         victory_core::arena::trim();
+    } else {
+        victory_core::arena::trim_soon();
     }
     match result {
         Ok(pipeline) => {

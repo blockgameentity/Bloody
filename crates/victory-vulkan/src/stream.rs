@@ -727,10 +727,14 @@ impl Stream {
         counts
     }
 
-    /// Forgets every command, keeping the allocation: what a list's reset
-    /// does.
+    /// Forgets every command, keeping normal allocation while shrinking
+    /// oversized spike capacity so a huge recording does not stay pinned.
     pub fn clear(&mut self) {
+        const MAX_RETAINED_COMMANDS: usize = 4096;
         self.commands.clear();
+        if self.commands.capacity() > MAX_RETAINED_COMMANDS {
+            self.commands.shrink_to(MAX_RETAINED_COMMANDS);
+        }
     }
 
     /// Replays the stream onto `commands`, in order.
@@ -1694,5 +1698,22 @@ mod tests {
         // A second transition on img_a must start a fresh Command::Barrier.
         stream.barrier(vec![mk(img_a)]);
         assert_eq!(stream.len(), 2, "same image keeps sequential barrier order");
+    }
+
+    #[test]
+    fn clear_retains_normal_capacity_and_shrinks_oversized_buffers() {
+        let mut stream = Stream::new();
+        stream.commands.reserve(10_000);
+        assert!(stream.commands.capacity() > 4096);
+        stream.clear();
+        assert!(
+            stream.commands.capacity() <= 8192 && stream.commands.capacity() >= 4096,
+            "unexpected capacity after shrink: {}",
+            stream.commands.capacity()
+        );
+        stream.commands.reserve(1024);
+        let cap_before = stream.commands.capacity();
+        stream.clear();
+        assert_eq!(stream.commands.capacity(), cap_before);
     }
 }

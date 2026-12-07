@@ -30,7 +30,7 @@ use victory_vulkan::pipeline_library as library;
 
 use super::Shader;
 
-mod parts;
+pub(super) mod parts;
 pub mod precompile;
 
 use parts::{Part, cache};
@@ -65,7 +65,8 @@ fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
 pub(super) struct Linked {
     pub(super) stages: Vec<(String, String, Vec<u8>)>,
     parts: Vec<Arc<Part>>,
-    description: victory_vulkan::pipeline_binary::Description,
+    description: Option<victory_vulkan::pipeline_binary::Description>,
+    big: bool,
 }
 
 impl Linked {
@@ -73,14 +74,22 @@ impl Linked {
     /// pipeline the driver would have compiled whole.
     pub(super) fn optimized(&self, device: &Device, layout: &Layout) -> Result<Pipeline, String> {
         let parts: Vec<&Pipeline> = self.parts.iter().map(|part| &part.pipeline).collect();
-        library::link(
+        let _big_guard = self.big.then(super::async_make::big_compile_lock);
+        let result = library::link(
             device,
             layout,
             &parts,
             true,
-            Some(self.description.clone()),
+            self.description.clone(),
             cache!(device),
-        )
+        );
+        drop(_big_guard);
+        if self.big {
+            victory_core::arena::trim();
+        } else {
+            victory_core::arena::trim_soon();
+        }
+        result
     }
 }
 
@@ -164,11 +173,10 @@ pub(super) fn make(
                     "vertex-input",
                     "",
                     library::vertex_input(device, class, cache!(device)).map(|pipeline| {
-                        let mut part = Part::bare(pipeline);
-                        part.description.kind = "vertex-input";
-                        part.description.topology =
-                            class.map(victory_vulkan::pipeline_binary::format_topology);
-                        part
+                        Part::bare(device, pipeline, "vertex-input", |desc| {
+                            desc.topology =
+                                class.map(victory_vulkan::pipeline_binary::format_topology);
+                        })
                     }),
                 )
             })
@@ -193,8 +201,10 @@ pub(super) fn make(
         // All attributes that differ in integer class participate in the part's
         // key. Their final SPIR-V is already included; this also records the
         // requested input shape that produced that retype.
-        if let Some(pre) = Arc::get_mut(&mut pre) {
-            pre.description.integer_inputs = vs
+        if let Some(pre) = Arc::get_mut(&mut pre)
+            && let Some(desc) = pre.description.as_mut()
+        {
+            desc.integer_inputs = vs
                 .inputs()
                 .iter()
                 .enumerate()
@@ -226,11 +236,10 @@ pub(super) fn make(
                 "fragment-output",
                 "",
                 part.map(|pipeline| {
-                    let mut part = Part::bare(pipeline);
-                    part.description.kind = "fragment-output";
-                    part.description.color = color.to_vec();
-                    part.description.depth = depth;
-                    part
+                    Part::bare(device, pipeline, "fragment-output", |desc| {
+                        desc.color = color.to_vec();
+                        desc.depth = depth;
+                    })
                 }),
             )
         })
@@ -245,40 +254,64 @@ pub(super) fn make(
     parts.push(fragment);
     parts.push(output);
     let part_refs: Vec<&Pipeline> = parts.iter().map(|p| &p.pipeline).collect();
+    let big = parts.iter().any(|p| p.big);
     let optimized = library::optimized();
+    let binary_active = victory_vulkan::pipeline_binary::active(device);
+    let part_descriptions = || {
+        parts
+            .iter()
+            .filter_map(|p| p.description.clone())
+            .collect::<Vec<_>>()
+    };
+    let initial_desc = binary_active.then(|| {
+        victory_vulkan::pipeline_binary::Description::linked(
+            layout,
+            parts.len(),
+            part_descriptions(),
+            optimized,
+        )
+    });
+    let _big_guard = (optimized && big).then(super::async_make::big_compile_lock);
     let pipeline = library::link(
         device,
         layout,
         &part_refs,
         optimized,
-        Some(victory_vulkan::pipeline_binary::Description::linked(
-            layout,
-            parts.len(),
-            parts.iter().map(|p| p.description.clone()).collect(),
-            optimized,
-        )),
+        initial_desc,
         cache!(device),
-    )
-    .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
-    .ok()?;
+    );
+    drop(_big_guard);
+    if optimized {
+        if big {
+            victory_core::arena::trim();
+        } else {
+            victory_core::arena::trim_soon();
+        }
+    }
+    let pipeline = pipeline
+        .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
+        .ok()?;
     let stages = parts[pre_idx]
         .stages
         .iter()
         .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
-    let description = victory_vulkan::pipeline_binary::Description::linked(
-        layout,
-        parts.len(),
-        parts.iter().map(|p| p.description.clone()).collect(),
-        true,
-    );
+    let description = (binary_active && relinks()).then(|| {
+        victory_vulkan::pipeline_binary::Description::linked(
+            layout,
+            parts.len(),
+            part_descriptions(),
+            true,
+        )
+    });
     Some((
         pipeline,
         Linked {
             stages,
             parts,
             description,
+            big,
         },
     ))
 }
@@ -288,7 +321,5 @@ pub(super) fn make(
 /// keeps the fast link; `VICTORY_GPL_LTO=1` optimises up front instead).
 pub(super) fn relinks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !library::optimized() && !std::env::var_os("VICTORY_GPL_RELINK").is_some_and(|v| v == "0")
-    })
+    *ON.get_or_init(|| !library::optimized() && library::relink_enabled())
 }

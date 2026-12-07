@@ -16,17 +16,32 @@ pub(crate) struct Part {
     /// A pre-rasterization part's vertex attributes. A shader that is another
     /// `Arc` with the same hash gets them from here when its part exists.
     pub(crate) inputs: Vec<(u32, u8)>,
-    pub(crate) description: victory_vulkan::pipeline_binary::PartDescription,
+    pub(crate) description: Option<victory_vulkan::pipeline_binary::PartDescription>,
+    pub(crate) big: bool,
 }
 
 impl Part {
     /// A part with no shader of its own (vertex input, fragment output).
-    pub(crate) fn bare(pipeline: Pipeline) -> Part {
+    pub(crate) fn bare(
+        device: &Device,
+        pipeline: Pipeline,
+        kind: &'static str,
+        configure: impl FnOnce(&mut victory_vulkan::pipeline_binary::PartDescription),
+    ) -> Part {
+        let description = victory_vulkan::pipeline_binary::active(device).then(|| {
+            let mut desc = victory_vulkan::pipeline_binary::PartDescription {
+                kind,
+                ..Default::default()
+            };
+            configure(&mut desc);
+            desc
+        });
         Part {
             pipeline,
             stages: Vec::new(),
             inputs: Vec::new(),
-            description: victory_vulkan::pipeline_binary::PartDescription::default(),
+            description,
+            big: false,
         }
     }
 }
@@ -51,11 +66,19 @@ fn keep_spirv_bytes() -> bool {
     })
 }
 
-fn kept_bytes(spirv: &[u8]) -> Vec<u8> {
+pub(crate) fn kept_bytes(spirv: &[u8]) -> Vec<u8> {
     if keep_spirv_bytes() {
         spirv.to_vec()
     } else {
         Vec::new()
+    }
+}
+
+fn trim_after_compile(spirv_bytes: usize) {
+    if spirv_bytes > 64 * 1024 {
+        victory_core::arena::trim();
+    } else {
+        victory_core::arena::trim_soon();
     }
 }
 
@@ -69,6 +92,7 @@ pub(crate) fn pre_raster(
     translation: &CachedSpirv,
     rects: bool,
 ) -> Result<Part, String> {
+    let spirv_bytes = translation.spirv.len();
     let module = device.shader_module(&translation.spirv)?;
     let flags = victory_vulkan::warm::stage_of(0)?;
     let mut stages = vec![(
@@ -92,12 +116,14 @@ pub(crate) fn pre_raster(
         stage: *stage,
         module,
     }));
-    let pipeline = library::pre_raster(device, layout, &infos, cache!(device))?;
-    Ok(Part {
-        pipeline,
-        stages,
-        inputs: translation.vertex_inputs.clone(),
-        description: victory_vulkan::pipeline_binary::PartDescription {
+    let big = spirv_bytes > 256 * 1024;
+    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let pipeline = library::pre_raster(device, layout, &infos, cache!(device));
+    drop(_big_guard);
+    trim_after_compile(spirv_bytes);
+    let pipeline = pipeline?;
+    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
+        victory_vulkan::pipeline_binary::PartDescription {
             kind: "pre-rasterization",
             stages: infos
                 .iter()
@@ -105,7 +131,14 @@ pub(crate) fn pre_raster(
                 .collect(),
             rectangles: rects,
             ..Default::default()
-        },
+        }
+    });
+    Ok(Part {
+        pipeline,
+        stages,
+        inputs: translation.vertex_inputs.clone(),
+        description,
+        big,
     })
 }
 
@@ -116,12 +149,27 @@ pub(crate) fn pre_raster_mesh(
     hash: &str,
     translation: &CachedSpirv,
 ) -> Result<Part, String> {
+    let spirv_bytes = translation.spirv.len();
     let module = device.shader_module(&translation.spirv)?;
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(6)?,
         module: &module,
     };
-    let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device))?;
+    let big = spirv_bytes > 128 * 1024;
+    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device));
+    drop(_big_guard);
+    trim_after_compile(spirv_bytes);
+    let pipeline = pipeline?;
+    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
+        victory_vulkan::pipeline_binary::PartDescription {
+            kind: "pre-rasterization",
+            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
+                &stage,
+            )],
+            ..Default::default()
+        }
+    });
     Ok(Part {
         pipeline,
         stages: vec![(
@@ -130,13 +178,8 @@ pub(crate) fn pre_raster_mesh(
             kept_bytes(&translation.spirv),
         )],
         inputs: Vec::new(),
-        description: victory_vulkan::pipeline_binary::PartDescription {
-            kind: "pre-rasterization",
-            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
-                &stage,
-            )],
-            ..Default::default()
-        },
+        description,
+        big,
     })
 }
 
@@ -147,12 +190,27 @@ pub(crate) fn fragment(
     hash: &str,
     translation: &CachedSpirv,
 ) -> Result<Part, String> {
+    let spirv_bytes = translation.spirv.len();
     let module = device.shader_module(&translation.spirv)?;
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(1)?,
         module: &module,
     };
-    let pipeline = library::fragment_shader(device, layout, &stage, cache!(device))?;
+    let big = spirv_bytes > 256 * 1024;
+    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let pipeline = library::fragment_shader(device, layout, &stage, cache!(device));
+    drop(_big_guard);
+    trim_after_compile(spirv_bytes);
+    let pipeline = pipeline?;
+    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
+        victory_vulkan::pipeline_binary::PartDescription {
+            kind: "fragment-shader",
+            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
+                &stage,
+            )],
+            ..Default::default()
+        }
+    });
     Ok(Part {
         pipeline,
         stages: vec![(
@@ -161,12 +219,7 @@ pub(crate) fn fragment(
             kept_bytes(&translation.spirv),
         )],
         inputs: Vec::new(),
-        description: victory_vulkan::pipeline_binary::PartDescription {
-            kind: "fragment-shader",
-            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
-                &stage,
-            )],
-            ..Default::default()
-        },
+        description,
+        big,
     })
 }

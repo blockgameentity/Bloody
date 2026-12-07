@@ -33,12 +33,26 @@ const LINK_TIME_OPTIMIZATION: vk::PipelineCreateFlags =
 /// what a link-time-optimised link needs.
 const RETAIN_LTO_INFO: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(0x0080_0000);
 
-/// Flags of a part: a library that keeps its link-time-optimisation info, so
-/// an optimised link can follow the fast one. Always the same flags: a part
-/// `victory precompile` made is a pipeline-cache hit for a run only when the
-/// two create it identically.
+/// `VICTORY_GPL_RELINK=0`: keep fast-linked pipelines instead of retaining LTO
+/// info and relinking them in the background.
+pub fn relink_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL_RELINK").is_some_and(|v| v == "0"))
+}
+
+fn part_flags_for(optimized: bool, relink: bool) -> vk::PipelineCreateFlags {
+    if optimized || relink {
+        LIBRARY | RETAIN_LTO_INFO
+    } else {
+        LIBRARY
+    }
+}
+
+/// Flags of a part: a library that keeps its link-time-optimisation info only
+/// when `VICTORY_GPL_LTO=1` or background relinking is enabled (`VICTORY_GPL_RELINK!=0`),
+/// avoiding multi-gigabyte driver compiler IR retention when relinking is off.
 fn part_flags() -> vk::PipelineCreateFlags {
-    LIBRARY | RETAIN_LTO_INFO
+    part_flags_for(optimized(), relink_enabled())
 }
 
 /// What a `vkCreateGraphicsPipelines` made, for the counters.
@@ -475,4 +489,17 @@ pub fn link(
         crate::pipeline::register_mesh_pipeline(pipeline.handle());
     }
     Ok(pipeline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_flags_only_retain_lto_info_when_needed() {
+        assert_eq!(part_flags_for(false, false), LIBRARY);
+        assert_eq!(part_flags_for(false, true), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(part_flags_for(true, false), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(part_flags_for(true, true), LIBRARY | RETAIN_LTO_INFO);
+    }
 }

@@ -114,9 +114,14 @@ fn remember(block: *mut u8) {
 /// Forgets a block, answering whether it was ours.
 fn forget(block: *mut u8) -> bool {
     let mut granted = GRANTED.lock();
-    granted
-        .as_mut()
-        .is_some_and(|set| set.remove(&(block as usize)))
+    let Some(set) = granted.as_mut() else {
+        return false;
+    };
+    let removed = set.remove(&(block as usize));
+    if removed && set.capacity() > 4096 && set.len() * 4 < set.capacity() {
+        set.shrink_to_fit();
+    }
+    removed
 }
 
 /// `free(p)`, tolerating null as the standard says.
@@ -138,6 +143,7 @@ pub unsafe extern "win64" fn free(p: *mut u8) {
         // SAFETY: `p` came from this module's `malloc`, and the title hands it
         // back exactly once.
         unsafe { libc::free(p.cast()) };
+        victory_core::arena::trim_soon();
     }
     #[cfg(not(target_os = "linux"))]
     {

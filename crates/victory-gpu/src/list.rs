@@ -833,7 +833,13 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().clear();
+    {
+        let mut guard = uploads.lock();
+        guard.clear();
+        if guard.capacity() > 64 {
+            guard.shrink_to(64);
+        }
+    }
     // The Vulkan recording of the calls so far goes with the reset, which is
     // what a console allocator's reuse means: the same list, a fresh
     // recording.

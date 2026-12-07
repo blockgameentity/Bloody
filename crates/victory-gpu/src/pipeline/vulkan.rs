@@ -487,6 +487,7 @@ fn make(
     let mut modules = Vec::new();
     let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
+    let mut max_spirv_bytes = 0usize;
     let shape = super::topology::of(topology);
     // Linked libraries (the default, `VICTORY_GPL=0` off): the vertex and pixel shader are each
     // compiled once however many keys they appear in, and the pipeline is the
@@ -558,21 +559,22 @@ fn make(
         let retyped = (stage == 0)
             .then(|| super::integer_inputs::retyped(elements, &translation.vertex_inputs, &translation.spirv))
             .flatten();
-        let spirv = match retyped {
+        let spirv: std::borrow::Cow<'_, [u8]> = match retyped {
             Some((_, spirv)) => {
                 if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
                     let name = format!("{}-{hash}-uint.spv", shader.stage);
                     let _ = std::fs::write(std::path::Path::new(&dir).join(name), &spirv);
                 }
-                spirv
+                std::borrow::Cow::Owned(spirv)
             }
-            None => translation.spirv.clone(),
+            None => std::borrow::Cow::Borrowed(&translation.spirv),
         };
         // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
         // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
-        let spirv = std::env::var_os("VICTORY_SPIRV_OVERRIDE")
+        let spirv: std::borrow::Cow<'_, [u8]> = std::env::var_os("VICTORY_SPIRV_OVERRIDE")
             .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join(format!("{}-{hash}.spv", shader.stage))).ok())
-            .unwrap_or(spirv);
+            .map_or(spirv, std::borrow::Cow::Owned);
+        max_spirv_bytes = max_spirv_bytes.max(spirv.len());
         let module = match device.shader_module(&spirv) {
             Ok(module) => module,
             Err(e) => {
@@ -598,7 +600,7 @@ fn make(
         dump_stages.push((
             shader.stage.to_owned(),
             hash.to_string(),
-            spirv,
+            super::linked::parts::kept_bytes(&spirv),
         ));
         modules.push((flags, module));
     }
@@ -634,7 +636,8 @@ fn make(
     let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
     let depth = depth.map(format);
     let began = std::time::Instant::now();
-    match Pipeline::graphics(
+    let _big_guard = (max_spirv_bytes > 256 * 1024).then(super::async_make::big_compile_lock);
+    let result = Pipeline::graphics(
         device,
         layout,
         &stages,
@@ -649,7 +652,14 @@ fn make(
             ..Default::default()
         },
         super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
-    ) {
+    );
+    drop(_big_guard);
+    if max_spirv_bytes > 64 * 1024 {
+        victory_core::arena::trim();
+    } else {
+        victory_core::arena::trim_soon();
+    }
+    match result {
         Ok(pipeline) => Some((made_ok(pipeline, topology, dump_stages, shaders, began), None)),
         Err(e) => {
             refused(shaders, &e);

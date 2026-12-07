@@ -70,20 +70,27 @@ impl Lane {
 
     /// Workers per lane.
     fn workers(self) -> usize {
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let _ = std::thread::available_parallelism();
         match self {
-            // 4 dedicated workers for non-mesh VS+PS passes (deferred lighting,
+            // Dedicated fast lane for non-mesh VS+PS passes (deferred lighting,
             // sky, fullscreen post/tonemap/present) — tiny shaders, low RAM.
-            Lane::FastGraphics => 4,
-            // Cap concurrent pipeline compilers so `libnvidia-glcore` does not
-            // multiply transient compiler IR RAM across many simultaneous threads.
-            Lane::Graphics => (cores / 6).clamp(2, 4),
-            Lane::Compute => (cores / 8).clamp(2, 3),
+            Lane::FastGraphics => 3,
+            // Cap concurrent pipeline compilers strictly so `libnvidia-glcore`
+            // does not multiply transient multi-GiB compiler IR across threads.
+            Lane::Graphics => 2,
+            Lane::Compute => 2,
             Lane::BigCompute => 1,
             Lane::GiantCompute => 1,
             Lane::Background => 1,
         }
     }
+}
+
+/// Serializes giant shader compiles across compute, graphics/mesh parts, and
+/// LTO relinks so `libnvidia-glcore` only holds one large IR graph at a time.
+pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static BIG_COMPILE: Mutex<()> = Mutex::new(());
+    BIG_COMPILE.lock()
 }
 
 static POOLS: [OnceLock<&'static Pool>; 6] = [

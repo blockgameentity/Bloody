@@ -22,6 +22,7 @@ pub struct Provenance {
     pub bc_fmt: u8,
 }
 
+const MAX_RECORDS: usize = 16_384;
 static RECORDS: Mutex<Option<HashMap<u64, Provenance>>> = Mutex::new(None);
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -36,10 +37,13 @@ pub fn record(dest_addr: u64, file_id: u64, file_offset: u64, dst_size: u32, bc_
         dst_size,
         bc_fmt,
     };
-    RECORDS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(dest_addr, entry);
+    let mut guard = RECORDS.lock();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_RECORDS && !map.contains_key(&dest_addr) {
+        map.clear();
+        map.shrink_to(MAX_RECORDS / 4);
+    }
+    map.insert(dest_addr, entry);
     COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -71,5 +75,15 @@ mod tests {
             })
         );
         assert!(recorded_count() >= 1);
+    }
+
+    #[test]
+    fn bounds_retained_records_at_max_records() {
+        for i in 0..(MAX_RECORDS as u64 + 128) {
+            record(0x8000_0000_0000 + i * 16, 1, i * 16, 64, 0);
+        }
+        let map_len = RECORDS.lock().as_ref().map_or(0, HashMap::len);
+        assert!(map_len <= MAX_RECORDS, "map_len={map_len}");
+        assert!(lookup(0x8000_0000_0000 + (MAX_RECORDS as u64 + 127) * 16).is_some());
     }
 }
