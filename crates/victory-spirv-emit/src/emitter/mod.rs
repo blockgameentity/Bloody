@@ -28,6 +28,7 @@ mod bvh_node;
 mod bvh_triangle;
 mod code_table;
 mod compare;
+mod compute_inputs;
 mod d16;
 mod diag;
 mod double;
@@ -86,6 +87,8 @@ mod tests_heap;
 mod tests_lane;
 #[cfg(test)]
 mod tests_lds;
+#[cfg(test)]
+mod tests_compute;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
@@ -487,6 +490,8 @@ impl<'a> Emitter<'a> {
             self.load_attributes(b);
         } else if self.stage() == Stage::Mesh {
             self.load_mesh_inputs(b);
+        } else if self.stage() == Stage::Compute {
+            self.load_compute_inputs(b);
         }
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with

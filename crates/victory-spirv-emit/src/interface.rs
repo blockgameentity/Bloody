@@ -118,6 +118,9 @@ impl Interface {
         if stage == Stage::Mesh {
             this.declare_mesh_inputs(module);
         }
+        if stage == Stage::Compute {
+            this.declare_compute_inputs(module, io);
+        }
         this.declare_outputs(module, stage, io);
         this
     }
@@ -146,6 +149,32 @@ impl Interface {
                 components: 3,
             },
         );
+    }
+
+    /// Compute inputs: `gl_LocalInvocationID` and `gl_WorkGroupID` (`uvec3`),
+    /// each declared only when the program reads a register it seeds
+    /// (`emitter::compute_inputs`).
+    fn declare_compute_inputs(&mut self, module: &mut Module, io: &Io) {
+        use victory_shader::io::Input;
+        let wants = |pick: fn(&Input) -> bool| io.inputs.iter().any(|(_, i)| pick(i));
+        let u32_ty = module.u32_ty;
+        let uvec3 = module.builder().vector(u32_ty, 3);
+        for (builtin, wanted) in [
+            (BuiltIn::LocalInvocationId, wants(|i| matches!(i, Input::ThreadIdInGroup(_)))),
+            (BuiltIn::WorkgroupId, wants(|i| matches!(i, Input::GroupId(_)))),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let variable = module.builtin(builtin, uvec3);
+            let row = Row {
+                location: None,
+                builtin: Some(builtin),
+                variable,
+                components: 3,
+            };
+            self.builtins.insert(builtin, row);
+        }
     }
 
     /// Pixel inputs: `gl_FragCoord` and each interpolated attribute.

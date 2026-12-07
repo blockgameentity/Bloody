@@ -758,6 +758,14 @@ fn translate_programs(
                     match victory_spirv_emit::driver::emit(&p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            // `VICTORY_EMIT_SAVE=<dir>`: every emitted module as
+                            // `<hash>-<stage>.spv`, valid or not (with
+                            // `VICTORY_TRANSLATE_ONLY`, the one to read with `spirv-dis`).
+                            if let Some(dir) = std::env::var_os("VICTORY_EMIT_SAVE") {
+                                let hash = victory_core::hash::hash(bytes).to_hex();
+                                let at = Path::new(&dir).join(format!("{}-{:?}.spv", &hash[..16], p.stage));
+                                let _ = std::fs::write(at, &shader.spirv);
+                            }
                             let line = label();
                             if line.contains("ff50dc44dd404070") {
                                 let (lds_reads, lds_writes) = emit::defrag_lds_sites();

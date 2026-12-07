@@ -100,18 +100,31 @@ pub fn f32_to_f16(x: f32) -> u32 {
 }
 
 pub fn run(module: &[u8]) -> Outcome {
+    run_with(module, &[])
+}
+
+/// [`run`], with the `Input` built-ins named in `builtins` (by their
+/// `BuiltIn` number) holding the given values instead of zero.
+pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
     let insts = parse(module).expect("a module");
     let mut types: HashMap<u32, Ty> = HashMap::new();
     let mut vals: HashMap<u32, Val> = HashMap::new();
     let mut vars: HashMap<u32, Val> = HashMap::new();
     let mut var_types: HashMap<u32, u32> = HashMap::new();
     let mut glsl_sets: Vec<u32> = Vec::new();
+    let mut preset: Vec<(u32, Val)> = Vec::new();
     // Where the function body starts.
     let mut body = None;
     for (at, i) in insts.iter().enumerate() {
         let o = &i.operands;
         match i.op {
             11 => glsl_sets.push(o[0]),
+            // `OpDecorate %id BuiltIn n`: a built-in a test may preset.
+            71 if o.get(1) == Some(&11) => {
+                if let Some((_, value)) = builtins.iter().find(|(n, _)| Some(n) == o.get(2)) {
+                    preset.push((o[0], value.clone()));
+                }
+            }
             19 => {
                 types.insert(o[0], Ty::Void);
             }
@@ -189,6 +202,9 @@ pub fn run(module: &[u8]) -> Outcome {
             54 if body.is_none() => body = Some(at + 1),
             _ => {}
         }
+    }
+    for (id, value) in preset {
+        vars.insert(id, value);
     }
     let body = body.expect("a function");
     // Block starts.
