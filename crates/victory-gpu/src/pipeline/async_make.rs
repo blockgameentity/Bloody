@@ -110,6 +110,9 @@ pub(crate) enum Lane {
     GiantCompute,
     /// Work no bind waits for (an optimised relink of a pipeline that exists).
     Background,
+    /// In-process background shader warmer (E-core + `SCHED_IDLE`, yields to
+    /// foreground binds and pauses whenever rolling frame p99 exceeds 16.6 ms).
+    Warm,
 }
 
 impl Lane {
@@ -125,6 +128,7 @@ impl Lane {
             Lane::BigCompute => "pipeline-cs-big",
             Lane::GiantCompute => "pipeline-cs-giant",
             Lane::Background => "pipeline-bg",
+            Lane::Warm => "pipeline-warm",
         }
     }
 
@@ -142,6 +146,7 @@ impl Lane {
             Lane::BigCompute => 2,
             Lane::GiantCompute => 1,
             Lane::Background => 1,
+            Lane::Warm => 1,
         }
     }
 }
@@ -162,7 +167,8 @@ pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()
     BIG_GRAPHICS_COMPILE.lock()
 }
 
-static POOLS: [OnceLock<&'static Pool>; 6] = [
+static POOLS: [OnceLock<&'static Pool>; 7] = [
+    OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -220,8 +226,32 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
     pool.ready.notify_one();
 }
 
-static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
+const P99_BUDGET_US: u64 = 16_600;
+/// Total compile-worker concurrency cap (counted across foreground + warm).
+const COMPILE_WORKER_CAP: usize = 11;
+
+static P99_US: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_COMPILERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct FrameWindow {
+    hist: hdrhistogram::Histogram<u64>,
+    started: std::time::Instant,
+}
+
+static FRAME_WINDOW: OnceLock<Mutex<FrameWindow>> = OnceLock::new();
+
+fn frame_window() -> &'static Mutex<FrameWindow> {
+    FRAME_WINDOW.get_or_init(|| {
+        let hist = hdrhistogram::Histogram::<u64>::new_with_bounds(1, 1_000_000, 3)
+            .expect("valid histogram bounds");
+        Mutex::new(FrameWindow {
+            hist,
+            started: std::time::Instant::now(),
+        })
+    })
+}
 
 fn is_foreground(lane: Lane) -> bool {
     matches!(
@@ -235,7 +265,8 @@ fn is_foreground(lane: Lane) -> bool {
 }
 
 /// Whether foreground pipeline workers currently hold active or queued compiles,
-/// used by background CPU warming ([`super::boot_warm`]) to yield immediately.
+/// used by background CPU warming ([`super::boot_warm`]) and [`Lane::Warm`] to
+/// yield immediately.
 pub(crate) fn foreground_busy() -> bool {
     FOREGROUND_ACTIVE.load(Ordering::Relaxed) > 0
         || pending(Lane::FastGraphics) > 0
@@ -245,35 +276,83 @@ pub(crate) fn foreground_busy() -> bool {
         || pending(Lane::GiantCompute) > 0
 }
 
-/// O15: Records the latest frame time in milliseconds so background pipeline
-/// compilation yields briefly when interactive frames exceed 14 ms.
-pub(crate) fn note_frame_ms(ms: u64) {
-    LAST_FRAME_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+/// Records the latest presented frame duration in milliseconds into the
+/// rolling 1-second `hdrhistogram` window used to pace [`Lane::Warm`].
+pub fn note_frame_ms(ms: f64) {
+    let us = (ms.max(0.001) * 1000.0).round().clamp(1.0, 1_000_000.0) as u64;
+    let mut win = frame_window().lock();
+    if win.started.elapsed() >= std::time::Duration::from_secs(1) && !win.hist.is_empty() {
+        P99_US.store(win.hist.value_at_quantile(0.99), Ordering::Relaxed);
+        win.hist.reset();
+        win.started = std::time::Instant::now();
+    }
+    let _ = win.hist.record(us);
+    if win.hist.len() >= 4 {
+        P99_US.store(win.hist.value_at_quantile(0.99), Ordering::Relaxed);
+    }
 }
 
-fn maybe_pace_compile() {
+/// Latest rolling 1-second frame-time p99 in milliseconds.
+pub fn frame_p99_ms() -> f64 {
+    P99_US.load(Ordering::Relaxed) as f64 / 1000.0
+}
+
+pub(crate) fn p99_exceeds_budget() -> bool {
+    P99_US.load(Ordering::Relaxed) > P99_BUDGET_US
+}
+
+#[cfg(target_os = "linux")]
+fn set_idle_priority() {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `pid = 0` configures the calling thread only; failure under
+    // restricted containers or cgroups is ignored cleanly.
+    unsafe {
+        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_idle_priority() {}
+
+fn maybe_pace_compile(lane: Lane) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0")) {
         return;
     }
-    if LAST_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed) > 14 {
+    if lane == Lane::Warm {
+        while foreground_busy()
+            || p99_exceeds_budget()
+            || ACTIVE_COMPILERS.load(Ordering::Relaxed) >= COMPILE_WORKER_CAP
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    } else if lane == Lane::Background && p99_exceeds_budget() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
-struct ActiveGuard(bool);
+struct ActiveGuard {
+    fg: bool,
+    counted: bool,
+}
+
 impl ActiveGuard {
-    fn enter(active: bool) -> Self {
-        if active {
+    fn enter(fg: bool) -> Self {
+        if fg {
             FOREGROUND_ACTIVE.fetch_add(1, Ordering::Relaxed);
         }
-        Self(active)
+        ACTIVE_COMPILERS.fetch_add(1, Ordering::Relaxed);
+        Self { fg, counted: true }
     }
 }
+
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        if self.0 {
+        if self.fg {
             FOREGROUND_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.counted {
+            ACTIVE_COMPILERS.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -287,6 +366,9 @@ fn start(lane: Lane) -> &'static Pool {
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_background_worker();
+            if lane == Lane::Warm {
+                set_idle_priority();
+            }
             loop {
                 let job = {
                     let mut queue = pool.queue.lock();
@@ -297,7 +379,7 @@ fn start(lane: Lane) -> &'static Pool {
                         pool.ready.wait(&mut queue);
                     }
                 };
-                maybe_pace_compile();
+                maybe_pace_compile(lane);
                 let _active = ActiveGuard::enter(track_fg);
                 // A pipeline build must finish its own slot even when it panics.
                 // Run the completion outside the unwind so a worker survives and
@@ -413,5 +495,19 @@ mod tests {
         let ran = rx.recv_timeout(std::time::Duration::from_secs(5));
         let _ = release.send(());
         ran.expect("second BigCompute job should run while first BigCompute worker is blocked");
+    }
+
+    #[test]
+    fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
+        for _ in 0..8 {
+            note_frame_ms(8.0);
+        }
+        assert!(frame_p99_ms() <= 16.6);
+        assert!(!p99_exceeds_budget());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_to(Lane::Warm, Box::new(move || tx.send(()).expect("warm ran")));
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Lane::Warm runs when foreground and p99 budget are clear");
     }
 }

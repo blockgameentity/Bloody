@@ -571,12 +571,19 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let frame = crate::frame::current();
+    let mut key16 = [0u8; 16];
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for shader in p.shaders.iter() {
         let h = shader.hash();
+        hasher.update(shader.stage.as_bytes());
+        hasher.update(h.as_bytes());
         #[cfg(not(windows))]
         boot_warm::note_bound_hash(h);
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %h, "first bind");
     }
+    key16.copy_from_slice(&hasher.digest128().to_le_bytes());
+    #[cfg(not(windows))]
+    warm_book::note_first_bind(key16, &p.shaders);
 }
 
     /// The containers a pipeline was made from: what its first bind
@@ -1232,9 +1239,11 @@ mod linked;
 #[cfg(not(windows))]
 pub use linked::precompile as library_precompile;
 #[cfg(not(windows))]
-mod async_make;
+pub mod async_make;
 #[cfg(not(windows))]
 pub mod boot_warm;
+#[cfg(not(windows))]
+pub mod warm_book;
 #[cfg(not(windows))]
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.
@@ -1260,7 +1269,12 @@ pub mod native_index;
 /// known hot shaders.
 pub fn use_shader_archive(archive: std::path::PathBuf, saved: Option<std::path::PathBuf>) {
     #[cfg(not(windows))]
-    boot_warm::start(archive.clone());
+    {
+        boot_warm::start(archive.clone());
+        if let Some(dir) = warm_book::default_book_dir() {
+            warm_book::start_warm_from_dir(dir);
+        }
+    }
     native_index::use_shader_archive(archive, saved);
 }
 /// The archive's containers, unpacked once and kept between runs.
