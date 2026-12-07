@@ -15,6 +15,8 @@ use super::caps::{self, CapsMask};
 use super::dynamic_state;
 use super::extras;
 use super::features::{Extensions, available_extensions, available_features};
+#[path = "ngx.rs"]
+mod ngx;
 use super::queue;
 use super::ray_tracing;
 
@@ -39,6 +41,7 @@ pub struct Device {
     pub(super) transfer: Option<queue::TransferQueue>,
     pub(super) transfer_sync: queue::TransferSync,
     pub(super) device_cache: queue::DeviceCache,
+    ngx: ngx::Offered,
 }
 
 impl Device {
@@ -174,12 +177,10 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     {
         wanted.push(surface);
     }
-    for name in extras::instance_extensions()
-        .into_iter()
-        .filter(|n| !wanted.contains(n))
-        .collect::<Vec<_>>()
-    {
-        wanted.push(name); // the swapchain maintenance pair (`device/extras.rs`)
+    for name in extras::instance_extensions() {
+        if !wanted.contains(&name) {
+            wanted.push(name); // the swapchain maintenance pair (`device/extras.rs`)
+        }
     }
     // Vulkan wants the extension names as a slice of raw pointers.
     let extensions: Vec<*const std::os::raw::c_char> =
@@ -226,7 +227,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         tracing::info!("no validation layer: this run cannot see a VUID, and cannot reproduce one");
     }
 
-    let (logical, queue, transfer, extensions) = match open(&instance, &chosen) {
+    let (logical, queue, transfer, extensions, ngx) = match open(&instance, &chosen) {
         Ok(opened) => opened,
         Err(e) => {
             adapter::close(&instance);
@@ -250,6 +251,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         transfer,
         transfer_sync: queue::TransferSync::default(),
         device_cache,
+        ngx,
     }))
 }
 
@@ -257,7 +259,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
 fn open(
     instance: &ash::Instance,
     chosen: &Chosen,
-) -> Result<(ash::Device, vk::Queue, Option<queue::TransferQueue>, Extensions), String> {
+) -> Result<(ash::Device, vk::Queue, Option<queue::TransferQueue>, Extensions, ngx::Offered), String> {
     // SAFETY: `chosen.physical` was enumerated from `instance`.
     let families = unsafe { instance.get_physical_device_queue_family_properties(chosen.physical) };
     let transfer_plan = if std::env::var_os("VICTORY_ASYNC_TRANSFER").is_some_and(|v| v == "0") {
@@ -340,6 +342,10 @@ fn open(
         enabled.contains(&ROBUSTNESS_2_NAME),
     );
     enabled.extend(extras_offered.extensions());
+    // SAFETY: `chosen.physical` was enumerated from `instance`.
+    let vendor_id = unsafe { instance.get_physical_device_properties(chosen.physical) }.vendor_id;
+    let ngx_offered = ngx::query(instance, chosen.physical, vendor_id, &available);
+    enabled.extend(ngx_offered.extensions());
     let offered = available_features(instance, chosen.physical);
     // Ray tracing (`device/ray_tracing.rs`): each group only when the
     // adapter listed its extension *and* its feature bit came back.
@@ -478,6 +484,8 @@ fn open(
     chain = dynamic_chain.link(&dynamic_offered, chain);
     let mut extras_chain = extras::Chain::default();
     chain = extras_chain.link(&extras_offered, chain);
+    let mut ngx_chain = ngx::Chain::default();
+    chain = ngx_chain.link(&ngx_offered, chain);
     let mut ray_chain = ray_tracing::Chain::default();
     chain = ray_chain.link(&offered.ray_tracing, chain);
     if enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME) && offered.pipeline_binary {
@@ -512,17 +520,9 @@ fn open(
         conditional_rendering: enabled.contains(&vk::EXT_CONDITIONAL_RENDERING_NAME),
         robustness2: want_robust,
         descriptor_indexing: offered.descriptor_indexing,
-        dma_buf: {
-            #[cfg(target_os = "linux")]
-            {
-                enabled.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-                    && enabled.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                false
-            }
-        },
+        dma_buf: cfg!(target_os = "linux")
+            && enabled.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+            && enabled.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME),
         external_memory_host: enabled.contains(&vk::EXT_EXTERNAL_MEMORY_HOST_NAME),
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
@@ -595,5 +595,5 @@ fn open(
             access: parking_lot::Mutex::new(()),
         }
     });
-    Ok((device, queue, transfer, extensions))
+    Ok((device, queue, transfer, extensions, ngx_offered))
 }

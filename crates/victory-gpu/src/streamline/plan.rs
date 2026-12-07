@@ -356,6 +356,41 @@ pub fn pair(value: Option<&str>) -> [f32; 2] {
     }
 }
 
+pub const COLOUR: usize = 0;
+pub const DEPTH: usize = 1;
+pub const MOTION: usize = 2;
+pub const EXPOSURE: usize = 3;
+pub const REACTIVE: usize = 4;
+pub const TRANSPARENCY: usize = 5;
+pub const OUTPUT: usize = 6;
+
+/// One captured FidelityFX `ffxDispatch` upscaling payload shared by Windows
+/// Streamline and Linux NGX.
+#[derive(Clone, Copy, Debug)]
+pub struct UpscaleDispatch {
+    pub context: usize,
+    pub list: *const crate::object::Object,
+    pub resources: [(*const crate::object::Object, u32); 7],
+    pub camera: Camera,
+    pub pre_exposure: f32,
+    pub frame_ms: f32,
+}
+
+// SAFETY: pointers to title objects live until the command list runs (the
+// title's part, as on the console); nothing else is shared.
+unsafe impl Send for UpscaleDispatch {}
+
+/// What became of an upscaling dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// DLSS took it: the title's own upscaler must not run.
+    Dlss,
+    /// Only noted for frame generation: the title's own upscaler runs.
+    Noted,
+    /// Neither took it: the title's own upscaler runs (with reason for log).
+    No(&'static str),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

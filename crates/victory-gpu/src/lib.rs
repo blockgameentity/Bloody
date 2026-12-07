@@ -177,6 +177,7 @@ pub mod streamline;
 #[cfg(not(windows))]
 #[path = "streamline/mod_portable.rs"]
 pub mod streamline;
+pub mod ngx;
 mod switch;
 // The D3D12 state translation checked against the console's own tables: tests
 // only, no code.

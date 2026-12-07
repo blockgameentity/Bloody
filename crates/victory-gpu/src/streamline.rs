@@ -33,7 +33,10 @@
 pub(crate) mod abi;
 pub mod plan;
 
-pub use plan::Mode;
+pub use plan::{
+    COLOUR, DEPTH, EXPOSURE, MOTION, Mode, OUTPUT, REACTIVE, TRANSPARENCY, Taken, UpscaleDispatch,
+};
+pub type Upscale = UpscaleDispatch;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -146,44 +149,7 @@ pub struct Available {
     pub fsr_framegen: bool,
 }
 
-/// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
-/// upscale, in its own terms (`victory_hle::modules::fidelityfx` reads it).
-#[derive(Clone, Copy, Debug)]
-pub struct Upscale {
-    /// The FidelityFX context.
-    pub context: usize,
-    /// The title's command list.
-    pub list: *const Object,
-    /// Colour, depth, motion vectors, exposure, reactive mask, transparency
-    /// and composition mask, output: the title's resource (null if none) and
-    /// the FidelityFX state it is in.
-    pub resources: [(*const Object, u32); 7],
-    pub camera: plan::Camera,
-    pub pre_exposure: f32,
-    pub frame_ms: f32,
-}
-
-// SAFETY: pointers to title objects that live until the list has run (the
-// title's part, as on the console); nothing else is shared.
-unsafe impl Send for Upscale {}
-
-pub const COLOUR: usize = 0;
-pub const DEPTH: usize = 1;
-pub const MOTION: usize = 2;
-pub const EXPOSURE: usize = 3;
-pub const REACTIVE: usize = 4;
-pub const OUTPUT: usize = 6;
-
-/// What became of an upscaling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Taken {
-    /// DLSS does it: the title's own must not run.
-    Dlss,
-    /// Only noted for frame generation: the title's own runs.
-    Noted,
-    /// Neither: the title's own runs. Why, for the log.
-    No(&'static str),
-}
+/// Shared `UpscaleDispatch`, `Taken`, and resource slot constants live in `plan`.
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{

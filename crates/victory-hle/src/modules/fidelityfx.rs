@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use victory_gpu::object::Object;
-use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
+use victory_gpu::streamline::{self, Taken, UpscaleDispatch, plan::Camera};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
@@ -100,10 +100,10 @@ const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
 const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
-type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
-type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+type Create = unsafe extern "win64" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
+type Destroy = unsafe extern "win64" fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
-type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
+type Call = unsafe extern "win64" fn(*mut *mut c_void, *mut Header) -> u32;
 
 /// The title's own functions, by [`NAMES`].
 static ORIGINALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
@@ -210,7 +210,7 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
         .then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
 }
 
-extern "C" fn ffxCreateContext(
+extern "win64" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
     memory: *const c_void,
@@ -289,7 +289,7 @@ extern "C" fn ffxCreateContext(
     code
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "win64" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     let Some(destroy) = original(1) else {
         return PARAMETER;
     };
@@ -304,7 +304,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     unsafe { std::mem::transmute::<*const (), Destroy>(destroy)(context, memory) }
 }
 
-extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "win64" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(configure) = original(2) else {
         return PARAMETER;
     };
@@ -312,7 +312,7 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
-extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(query) = original(3) else {
         return PARAMETER;
     };
@@ -333,7 +333,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
 }
 
-extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(dispatch) = original(4) else {
         return PARAMETER;
     };
@@ -416,13 +416,13 @@ fn first_dispatch(d: &DispatchUpscale, created: &Created) {
 
 /// An upscaling in `victory_gpu::streamline`'s terms. The output size is the
 /// context's largest when the dispatch names none (as FidelityFX reads it).
-fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
+fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> UpscaleDispatch {
     let output = if d.upscale_size == [0, 0] {
         created.max_output
     } else {
         d.upscale_size
     };
-    Upscale {
+    UpscaleDispatch {
         context,
         list: d.list.cast::<Object>().cast_const(),
         resources: d

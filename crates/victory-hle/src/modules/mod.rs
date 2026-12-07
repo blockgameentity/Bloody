@@ -22,7 +22,6 @@ pub mod dstorage;
 #[cfg(not(windows))]
 #[path = "dstorage/portable.rs"]
 pub mod dstorage;
-#[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
