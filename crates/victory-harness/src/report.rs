@@ -157,6 +157,10 @@ pub struct Report {
     pub device_fault: Vec<String>,
     /// Top 10 slowest GPU shaders and null/uncompiled pipeline triage (`run-*.log`).
     pub triage: Option<crate::report_triage::PipelineTriage>,
+    /// Deduplicated Vulkan validation error VUIDs from `run-*.log`.
+    pub vuids: crate::report_progress::VuidSummary,
+    /// Optional 3-line `--vs <dir|latest>` delta scoreboard.
+    pub vs_lines: Vec<String>,
     /// Comparison of the captured `shown.png` against `--golden <ref.png>`.
     pub golden: Option<crate::picture_diff::GoldenDiff>,
     pub revision: crate::revision::Revision,
@@ -207,6 +211,8 @@ impl Report {
             trace_dt: None,
             device_fault: Vec::new(),
             triage: None,
+            vuids: crate::report_progress::VuidSummary::default(),
+            vs_lines: Vec::new(),
             golden: None,
             revision: crate::revision::Revision::default(),
         }
@@ -248,7 +254,8 @@ impl Report {
     }
 
     pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
-        let mut lines = vec![
+        let mut lines = self.vs_lines.clone();
+        lines.extend([
             crate::env_banner::line(&self.overrides),
             format!(
                 "revision      {}{}",
@@ -280,7 +287,7 @@ impl Report {
                 self.pss_peak >> 20
             ),
             crate::vram_proc::ProcessVram::line(self.vram.as_ref()),
-        ];
+        ]);
         lines.extend(self.cost.report_lines());
         if self.progress.imports_bound > 0
             || self.progress.tls_callbacks > 0
@@ -359,6 +366,7 @@ impl Report {
         if let Some(triage) = &self.triage {
             lines.extend(triage.lines());
         }
+        lines.extend(self.vuids.lines());
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
             for line in &self.frame_dump {
@@ -589,7 +597,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -638,6 +646,7 @@ impl Report {
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_trace_dt::TraceDt::json),
             json_list(&self.device_fault),
+            self.vuids.json(),
         )
     }
 
@@ -730,10 +739,13 @@ impl Report {
     /// The known-gap warning ("every VUID-... is expected") used to make this
     /// read `yes` on a run with no validation error at all.
     fn first_validation_error(&self) -> String {
-        for line in &self.tail {
-            if strip_ansi(line).contains("Validation Error") {
-                return "yes".to_owned();
-            }
+        if self.vuids.total_errors > 0
+            || self
+                .tail
+                .iter()
+                .any(|line| strip_ansi(line).contains("Validation Error"))
+        {
+            return "yes".to_owned();
         }
         "never".to_owned()
     }
@@ -851,10 +863,12 @@ impl Report {
     /// with no validation error at all. Measured: `--fail-on-vuid` said
     /// `FAILED (1 validation error line(s))` on a clean run before this.
     pub fn validation_errors(&self) -> usize {
-        self.tail
+        let tail_count = self
+            .tail
             .iter()
             .filter(|l| strip_ansi(l).contains("Validation Error"))
-            .count()
+            .count();
+        self.vuids.total_errors.max(tail_count)
     }
 
     pub fn diagnosis(&self) -> Vec<String> {

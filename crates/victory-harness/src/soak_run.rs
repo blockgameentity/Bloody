@@ -129,7 +129,10 @@ pub fn soak_with_env(
         .envs(seeded_data.as_ref().map(|p| ("VICTORY_DATA_DIR", p)))
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(options.pass_dump.map(|f| ("VICTORY_PASS_DUMP", f.to_string())))
-        .envs(options.gpu_av.then_some(("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")))
+        .envs((options.validate || options.gpu_av).then_some((
+            "VK_INSTANCE_LAYERS",
+            "VK_LAYER_KHRONOS_validation",
+        )))
         .envs(options.gpu_av.then_some((
             "VK_LAYER_ENABLES",
             "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT",
@@ -566,6 +569,7 @@ pub fn soak_with_env(
     let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
     let counters = crate::report_counters::Counters::load(&counters_path);
     let triage = crate::report_triage::PipelineTriage::load(std::path::Path::new(&log_file));
+    let vuids = crate::report_progress::VuidSummary::load(std::path::Path::new(&log_file));
     if let Err(why) = crate::hot_shaders::extract_from_log(
         std::path::Path::new(&log_file),
         &options.out.join("hot-shaders.txt"),
@@ -617,7 +621,7 @@ pub fn soak_with_env(
         .map(|text| text.lines().map(str::to_owned).collect())
         .unwrap_or_default();
 
-    Ok(Report {
+    let mut report = Report {
         ran,
         status,
         crashed,
@@ -671,7 +675,11 @@ pub fn soak_with_env(
             .and_then(crate::report_trace_dt::TraceDt::load),
         device_fault,
         triage,
+        vuids,
+        vs_lines: Vec::new(),
         golden,
         revision: crate::revision::current(),
-    })
+    };
+    report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);
+    Ok(report)
 }

@@ -166,13 +166,53 @@ fn find_shaders_rpf(command: &[std::ffi::OsString]) -> Option<PathBuf> {
     None
 }
 
+fn warm_stamp(dir: &Path) -> Option<std::time::SystemTime> {
+    let hot = dir.join("hot-shaders.txt");
+    if let Ok(meta) = std::fs::metadata(&hot)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return meta.modified().ok();
+    }
+    let mut newest: Option<std::time::SystemTime> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension().and_then(|e| e.to_str()) == Some("log")
+            && let Ok(file) = std::fs::File::open(&p)
+            && !extract_from_reader(BufReader::new(file)).is_empty()
+            && let Ok(mtime) = entry.metadata().and_then(|m| m.modified())
+        {
+            newest = Some(newest.map_or(mtime, |cur| cur.max(mtime)));
+        }
+    }
+    newest
+}
+
+/// Resolves `--warm-from <path|latest>` for a run writing to `out`.
+pub fn resolve_warm_for_run(src: &Path, out: &Path) -> Result<PathBuf> {
+    if src == Path::new("latest") {
+        let sibling = crate::report_progress::newest_sibling_dir(out, warm_stamp).ok_or_else(
+            || {
+                let parent = out.parent().unwrap_or_else(|| Path::new("."));
+                anyhow::anyhow!(
+                    "--warm-from latest: no sibling dir with hot-shaders.txt or *.log hashes under {}",
+                    parent.display()
+                )
+            },
+        )?;
+        return resolve_warm_file(&sibling);
+    }
+    resolve_warm_file(src)
+}
+
 /// Runs `victory translate --warm <hot-shaders.txt> --jobs <nproc> [<shaders.rpf>]`
 /// across all CPU cores before launching the title when `--warm-from` is set.
 pub fn warm_from(options: &Options) -> Result<()> {
     let Some(ref src) = options.warm_from else {
         return Ok(());
     };
-    let hot_file = resolve_warm_file(src)?;
+    let hot_file = resolve_warm_for_run(src, &options.out)?;
     let bin = resolve_victory_bin(&options.command);
     let jobs = std::thread::available_parallelism()
         .map_or(8, |n| n.get())
@@ -253,5 +293,27 @@ INFO victory_gpu::memory: mapped at 0x0000018137800000 hash=40e9956a6e4ab26a
         assert!(resolve_warm_file(&log).is_ok());
         assert!(resolve_warm_file(&dir.join("missing.txt")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_from_latest_picks_newest_sibling_excluding_out() {
+        let base = std::env::temp_dir().join(format!("victory-warm-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let older = base.join("world-rel-97");
+        let newer = base.join("world-rel-98");
+        let current = base.join("world-rel-99");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(older.join("hot-shaders.txt"), "1111222233334444\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(newer.join("hot-shaders.txt"), "aaaabbbbccccdddd\n").unwrap();
+        // Even if current out dir already has a newer file, it must be skipped.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(current.join("hot-shaders.txt"), "deadbeefdeadbeef\n").unwrap();
+
+        let got = resolve_warm_for_run(Path::new("latest"), &current).unwrap();
+        assert_eq!(got, newer.join("hot-shaders.txt"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

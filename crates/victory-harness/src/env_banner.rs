@@ -132,6 +132,12 @@ pub fn collect_from(
     if let Some(ref_png) = options.golden.as_ref() {
         out.push(format!("--golden={}", ref_png.display()));
     }
+    if options.validate {
+        out.push("--validate".to_owned());
+    }
+    if let Some(vs) = options.vs.as_ref() {
+        out.push(format!("--vs={}", vs.display()));
+    }
     out.sort();
     out.dedup();
     out

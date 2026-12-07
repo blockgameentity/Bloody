@@ -128,6 +128,8 @@ pub struct Options {
     /// A picture the run must produce (`--assert-picture drawn|not-blank`):
     /// the bring-up goal as a gate rather than a line to read.
     pub assert_picture: Option<String>,
+    /// Enable Khronos validation layer + `--fail-on-vuid` (`--validate`).
+    pub validate: bool,
     /// Fail on any validation layer error (`--fail-on-vuid`): a tree that
     /// reintroduces a VUID is a red run, not a footnote.
     pub fail_on_vuid: bool,
@@ -182,6 +184,8 @@ pub struct Options {
     pub seed_data: Option<PathBuf>,
     /// Diff the run's captured `shown.png` against `<ref.png>` (`--golden <ref.png>`).
     pub golden: Option<PathBuf>,
+    /// Show a 3-line progress scoreboard against `<dir>` or newest sibling (`--vs <dir|latest>`).
+    pub vs: Option<PathBuf>,
 }
 
 impl Options {
@@ -239,6 +243,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         screenshot_dir: None,
         cwd: None,
         assert_picture: None,
+        validate: false,
         fail_on_vuid: false,
         gpu_av: false,
         min_frames: None,
@@ -258,6 +263,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         warm_from: None,
         seed_data: None,
         golden: None,
+        vs: None,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -331,6 +337,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--screenshot-dir" => options.screenshot_dir = Some(value("--screenshot-dir")?),
             "--cwd" => options.cwd = Some(PathBuf::from(value("--cwd")?)),
             "--assert-picture" => options.assert_picture = Some(value("--assert-picture")?),
+            "--validate" => {
+                options.validate = true;
+                options.fail_on_vuid = true;
+            }
             "--fail-on-vuid" => options.fail_on_vuid = true,
             "--gpu-av" => options.gpu_av = true,
             "--min-frames" => {
@@ -380,6 +390,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--seed-data" => options.seed_data = Some(PathBuf::from(value("--seed-data")?)),
             "--golden" => options.golden = Some(PathBuf::from(value("--golden")?)),
+            "--vs" => options.vs = Some(PathBuf::from(value("--vs")?)),
             "--stacks-at" => {
                 for part in value("--stacks-at")?
                     .split(',')
@@ -420,7 +431,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH] [--seed-data DIR] [--golden PNG] \
+                     [--warm-from PATH|latest] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );

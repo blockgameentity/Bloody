@@ -32,6 +32,7 @@ mod report_diff;
 mod report_extra;
 mod report_gpu;
 mod report_pipelines;
+mod report_progress;
 mod report_range_probe;
 mod report_trace_dt;
 mod report_triage;
