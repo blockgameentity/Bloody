@@ -278,12 +278,29 @@ impl<'a> Emitter<'a> {
             // -1 when there is none, which is `FindILsb` exactly.
             "s_ff1_i32_b32" => self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]),
             // `s_ff1_i32_b64`: the pair's lowest set bit, and -1 when neither
-            // dword has one. The high dword's index is 32 more than its own.
+            // dword has one. For `EXEC` (a per-lane active boolean in the
+            // emitter), ballot across the host subgroup and, on Wave32 running
+            // a Wave64 Compute/Mesh shader, offset by `(LocalInvocationIndex & 32)`
+            // so Wave 1 matches `v_mbcnt`'s `0..63` lane IDs.
             "s_ff1_i32_b64" => {
                 let bool_ = self.types.bool_;
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let low = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]);
-                let high = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[c]);
+                let u32_ = self.types.u32_;
+                let is_exec =
+                    matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. });
+                let (lo_i32, hi_i32) = if is_exec {
+                    let zero = b.constant_i32(0);
+                    let pred = b.inotequal(bool_, a, zero);
+                    let group = b.constant_u32(super::dpp::SUBGROUP);
+                    let uvec4 = b.vector(u32_, 4);
+                    let ballot = b.group_ballot(uvec4, group, pred);
+                    let bx = b.composite_extract(u32_, ballot, 0);
+                    let by = b.composite_extract(u32_, ballot, 1);
+                    (b.bitcast(i32_, bx), b.bitcast(i32_, by))
+                } else {
+                    (a, self.high_dword(b, inst, a_reg))
+                };
+                let low = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[lo_i32]);
+                let high = self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[hi_i32]);
                 let minus_one = b.constant_i32(-1);
                 let none_low = b.iequal(bool_, low, minus_one);
                 let thirty_two = b.constant_i32(32);
@@ -293,7 +310,23 @@ impl<'a> Emitter<'a> {
                 // pair answers -1 explicitly.
                 let none_high = b.iequal(bool_, high, minus_one);
                 let both = b.logical_and(bool_, none_low, none_high);
-                b.select(i32_, both, minus_one, picked)
+                let lsb = b.select(i32_, both, minus_one, picked);
+                if is_exec
+                    && self.split_wave()
+                    && let Some(row) = self
+                        .interface
+                        .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+                        .copied()
+                {
+                    let idx = b.load(u32_, row.variable.id);
+                    let c32_u = b.constant_u32(32);
+                    let wave_bits = b.bitwise_and(u32_, idx, c32_u);
+                    let wave_off = b.bitcast(i32_, wave_bits);
+                    let shifted = b.iadd(i32_, lsb, wave_off);
+                    b.select(i32_, both, minus_one, shifted)
+                } else {
+                    lsb
+                }
             }
             // `s_flbit_i32_b32`: 31 minus the most significant set bit, so a
             // zero answers 32: `31 - FindUMsb`, which is -1 for zero.
@@ -384,10 +417,23 @@ impl<'a> Emitter<'a> {
             // dwords summed is the same number.
             "s_bcnt1_i32_b32" => b.bit_count(i32_, a),
             "s_bcnt1_i32_b64" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let low = b.bit_count(i32_, a);
-                let high = b.bit_count(i32_, c);
-                b.iadd(i32_, low, high)
+                if matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. }) {
+                    let bool_ = self.types.bool_;
+                    let u32_ = self.types.u32_;
+                    let zero = b.constant_i32(0);
+                    let pred = b.inotequal(bool_, a, zero);
+                    let group = b.constant_u32(super::dpp::SUBGROUP);
+                    let uvec4 = b.vector(u32_, 4);
+                    let ballot = b.group_ballot(uvec4, group, pred);
+                    // GroupOperation::Reduce = 0.
+                    let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+                    b.bitcast(i32_, count)
+                } else {
+                    let c = self.high_dword(b, inst, a_reg);
+                    let low = b.bit_count(i32_, a);
+                    let high = b.bit_count(i32_, c);
+                    b.iadd(i32_, low, high)
+                }
             }
             // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
             // carry in, and SCC set to the carry out (a wrap) or the borrow

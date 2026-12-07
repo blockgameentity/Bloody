@@ -210,3 +210,77 @@ fn an_image_store_compute_shader_validates() {
     }
     assert_eq!(count(&module, Op::ImageWrite), 1);
 }
+
+/// `image_load`, `image_load_mip` (NSA), `image_load` with `a16`/`d16`, and
+/// `image_get_resinfo` must emit `OpImage` + `OpImageFetch` /
+/// `OpImageQuerySizeLod` / `OpImageQueryLevels` (never `OpImageSample*`).
+#[test]
+fn image_load_mip_a16_d16_and_resinfo_emit_fetch_and_query() {
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let module = compute_module_with(
+        &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0282, // v_mov_b32 v2, 2
+            // image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0xF000_1F08,
+            0x0002_0400,
+            // image_load v[8:9], v0, s[8:15] dmask:0x7 dim:SQ_RSRC_IMG_2D unorm a16 d16
+            0xF000_1708,
+            0xC002_0800,
+            // image_load_mip v10, [v0,v1,v2], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+            0xF004_110A,
+            0x0002_0A00,
+            0x0000_0201,
+            // image_get_resinfo v[12:15], v2, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0xF038_1F08,
+            0x0002_0C02,
+            0xBF81_0000, // s_endpgm
+        ],
+        16,
+        layout,
+    );
+    if let Some(error) = validate(&module) {
+        panic!("image_load/resinfo module failed spirv-val: {error}");
+    }
+    assert_eq!(count(&module, Op::Image), 4);
+    assert_eq!(count(&module, Op::ImageFetch), 3);
+    assert_eq!(count(&module, Op::ImageQuerySizeLod), 1);
+    assert_eq!(count(&module, Op::ImageQueryLevels), 1);
+    assert_eq!(count(&module, Op::ImageSampleExplicitLod), 0);
+    assert_eq!(count(&module, Op::ImageSampleImplicitLod), 0);
+}
+
+/// `s_ff1_i32_b64 s50, exec` and `s_bcnt1_i32_b64 s51, exec` must ballot the
+/// per-lane `EXEC` mask across the host subgroup so Wave 0 and Wave 1 both
+/// elect their real first active lane and count active lanes accurately.
+#[test]
+fn s_ff1_and_s_bcnt1_on_exec_use_subgroup_ballot() {
+    let module = compute_module_with(
+        &[
+            0xBEB2_147E, // s_ff1_i32_b64 s50, exec
+            0xBEB3_107E, // s_bcnt1_i32_b64 s51, exec
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+        Vec::new(),
+    );
+    if let Some(error) = validate(&module) {
+        panic!("s_ff1/s_bcnt1 on exec failed spirv-val: {error}");
+    }
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+}

@@ -61,6 +61,12 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if inst.name().starts_with("image_store") => {
                 self.image_store(b, inst)
             }
+            Fields::Image { .. } if inst.name() == "image_get_resinfo" => {
+                self.image_get_resinfo(b, inst)
+            }
+            Fields::Image { .. } if inst.name().starts_with("image_load") => {
+                self.image_load(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }

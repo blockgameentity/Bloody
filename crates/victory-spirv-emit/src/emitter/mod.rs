@@ -41,6 +41,7 @@ mod half;
 mod half_packed;
 mod heap_chain;
 mod immediate;
+mod image_load;
 mod image_store;
 mod interp;
 mod lanes;
@@ -138,6 +139,9 @@ pub(crate) struct Types {
     /// requires it.
     pub u32_array: Id,
     /// One sampled image: `texture2D` and its sampler (set 1's element).
+    /// Set 1's underlying 2D sampled `OpTypeImage` (`OpImage` target for `OpImageFetch`).
+    pub sampled_image: Id,
+    /// Set 1's `OpTypeSampledImage` over `sampled_image`.
     pub sampled: Id,
     /// Set 1's array variable, which `image_sample` indexes.
     pub sampled_block: Id,
@@ -214,6 +218,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) code_table: Option<code_table::CodeTable>,
     /// Whether the module declares `Float64` (a double was used).
     pub(crate) float64: bool,
+    /// Whether the module declares `ImageQuery` (`image_get_resinfo` was used).
+    pub(crate) image_query_cap: bool,
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
@@ -283,6 +289,7 @@ impl<'a> Emitter<'a> {
                 f32_3: Id(0),
                 f32_4: Id(0),
                 u32_array: Id(0),
+                sampled_image: Id(0),
                 sampled: Id(0),
                 sampled_block: Id(0),
                 storage: Id(0),
@@ -316,6 +323,7 @@ impl<'a> Emitter<'a> {
             shared: None,
             code_table: None,
             float64: false,
+            image_query_cap: false,
             host_lanes: wave::host_lanes(),
             subgroup_lane: None,
             guards: guard::Guards::new(st),
@@ -418,6 +426,7 @@ impl<'a> Emitter<'a> {
             f32_3: module.vec(module.f32_ty, 3),
             f32_4: module.vec(module.f32_ty, 4),
             u32_array,
+            sampled_image: image,
             sampled: sampled_type,
             sampled_block: sampled_var,
             storage: storage_image,
