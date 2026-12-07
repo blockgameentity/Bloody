@@ -1433,6 +1433,7 @@ extern "win64" fn present(
             // SAFETY: the plane lists `count` resources.
             .map(|plane| unsafe { *plane.resources } as usize)
     };
+    crate::isolator::on_present();
     crate::frame_dump::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);
     // The window, when this run has one: the frame is blitted into its

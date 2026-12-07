@@ -92,14 +92,20 @@ pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, 
     write_png_of(device, png, None)
 }
 
-/// Pixel statistics across an RGBA8 readback buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Pixel statistics across an RGBA8 readback buffer (plus optional float diagnostics).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RgbaSummary {
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) format_bits: i32,
     pub(crate) non_zero_px: u64,
+    pub(crate) nan_px: u64,
+    pub(crate) inf_px: u64,
+    pub(crate) neg_px: u64,
     pub(crate) min: [u8; 4],
     pub(crate) max: [u8; 4],
+    pub(crate) min_luma: f32,
+    pub(crate) max_luma: f32,
 }
 
 impl RgbaSummary {
@@ -111,23 +117,101 @@ impl RgbaSummary {
             (self.non_zero_px as f64 * 100.0) / total as f64
         }
     }
+
+    pub(crate) fn is_float_format(&self) -> bool {
+        matches!(self.format_bits, 76 | 83 | 90 | 97 | 100 | 103 | 106 | 109 | 122)
+    }
 }
 
-/// Summarizes non-zero RGB pixel counts and per-channel `[min..max]` bounds
-/// across an RGBA8 buffer without allocating.
-pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummary {
+/// Human-readable name for common Vulkan image format codes (`vk::Format::as_raw()`).
+pub(crate) fn format_name(bits: i32) -> String {
+    match bits {
+        37 => "R8G8B8A8_UNORM".into(),
+        43 => "R8G8B8A8_SRGB".into(),
+        44 => "B8G8R8A8_UNORM".into(),
+        50 => "B8G8R8A8_SRGB".into(),
+        64 => "A2B10G10R10_UNORM".into(),
+        76 => "R16_SFLOAT".into(),
+        83 => "R16G16_SFLOAT".into(),
+        97 => "R16G16B16A16_SFLOAT".into(),
+        100 => "R32_SFLOAT".into(),
+        103 => "R32G32_SFLOAT".into(),
+        109 => "R32G32B32A32_SFLOAT".into(),
+        122 => "B10G11R11_UFLOAT".into(),
+        126 => "D32_SFLOAT".into(),
+        129 => "D24_UNORM_S8_UINT".into(),
+        130 => "D32_SFLOAT_S8_UINT".into(),
+        other => format!("vk:{other}"),
+    }
+}
+
+/// Scans decoded RGBA `f32` quad pixels for NaN, Inf, negative channels, and
+/// min/max Rec.709 luminance.
+#[cfg(test)]
+pub(crate) fn scan_float_rgba(rgba_f32: &[f32]) -> (u64, u64, u64, f32, f32) {
+    let mut nan_px = 0u64;
+    let mut inf_px = 0u64;
+    let mut neg_px = 0u64;
+    let mut min_luma = f32::INFINITY;
+    let mut max_luma = f32::NEG_INFINITY;
+    for px in rgba_f32.chunks_exact(4) {
+        if px.iter().any(|v| v.is_nan()) {
+            nan_px += 1;
+            continue;
+        }
+        if px.iter().any(|v| v.is_infinite()) {
+            inf_px += 1;
+            continue;
+        }
+        if px.iter().any(|&v| v < 0.0) {
+            neg_px += 1;
+        }
+        let luma = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+        if luma.is_finite() {
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+        }
+    }
+    if min_luma.is_infinite() {
+        min_luma = 0.0;
+        max_luma = 0.0;
+    }
+    (nan_px, inf_px, neg_px, min_luma, max_luma)
+}
+
+/// Summarizes non-zero RGB pixel counts, per-channel `[min..max]` bounds, and
+/// normalized Rec.709 luminance range across an RGBA8 buffer without allocating.
+pub(crate) fn summarize_rgba_with_format(
+    width: u32,
+    height: u32,
+    format_bits: i32,
+    rgba: &[u8],
+) -> RgbaSummary {
     let mut chunks = rgba.chunks_exact(4);
     let Some(first) = chunks.next() else {
         return RgbaSummary {
             width,
             height,
+            format_bits,
             non_zero_px: 0,
+            nan_px: 0,
+            inf_px: 0,
+            neg_px: 0,
             min: [0; 4],
             max: [0; 4],
+            min_luma: 0.0,
+            max_luma: 0.0,
         };
+    };
+    let luma_of = |px: &[u8]| -> f32 {
+        (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+            / 255.0
     };
     let mut min = [first[0], first[1], first[2], first[3]];
     let mut max = min;
+    let first_luma = luma_of(first);
+    let mut min_luma = first_luma;
+    let mut max_luma = first_luma;
     let mut non_zero_px = u64::from((first[0] | first[1] | first[2]) != 0);
     for px in chunks {
         for c in 0..4 {
@@ -137,14 +221,28 @@ pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummar
         if (px[0] | px[1] | px[2]) != 0 {
             non_zero_px += 1;
         }
+        let l = luma_of(px);
+        min_luma = min_luma.min(l);
+        max_luma = max_luma.max(l);
     }
     RgbaSummary {
         width,
         height,
+        format_bits,
         non_zero_px,
+        nan_px: 0,
+        inf_px: 0,
+        neg_px: 0,
         min,
         max,
+        min_luma,
+        max_luma,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummary {
+    summarize_rgba_with_format(width, height, 37, rgba)
 }
 
 /// [`write_png`], for a caller that knows which title resource the frame is.
@@ -184,7 +282,7 @@ pub(crate) fn write_png_summary(
         .as_ref()
         .and_then(|all| all.get(&key))
         .ok_or_else(|| "the last colour target has no image".to_owned())?;
-    let _description = target.image.description();
+    let format_bits = target.image.format_bits();
     // The layout the pass left it in. `read_image_rgba` assumes `GENERAL`,
     // and a barrier that claims the wrong source layout is undefined
     // behaviour, not an error -- the device is simply lost, which is what the
@@ -217,9 +315,15 @@ pub(crate) fn write_png_summary(
         return Ok(RgbaSummary {
             width: extent.width,
             height: extent.height,
+            format_bits,
             non_zero_px: 0,
+            nan_px: 0,
+            inf_px: 0,
+            neg_px: 0,
             min: [0; 4],
             max: [0; 4],
+            min_luma: 0.0,
+            max_luma: 0.0,
         });
     }
     let (width, height, rgba) = victory_vulkan::readback::read_image_rgba(device, &target.image)
@@ -276,7 +380,7 @@ pub(crate) fn write_png_summary(
     }
     std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
         .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
-    Ok(summarize_rgba(width, height, &rgba))
+    Ok(summarize_rgba_with_format(width, height, format_bits, &rgba))
 }
 
 /// The area of the last pass a title target opened, `(width, height)`.
@@ -311,5 +415,16 @@ mod tests {
         assert_eq!(s1.min, [0, 0, 0, 0]);
         assert_eq!(s1.max, [255, 40, 200, 255]);
         assert!((s1.non_zero_pct() - 50.0).abs() < 1e-6);
+        assert!(s1.max_luma > 0.2 && s1.min_luma == 0.0);
+
+        let f32s = [
+            f32::NAN, 0.0, 0.0, 1.0,
+            f32::INFINITY, 1.0, 0.0, 1.0,
+            -0.5, 1.0, 0.0, 1.0,
+            0.25, 0.5, 0.1, 1.0,
+        ];
+        let (nan_px, inf_px, neg_px, min_l, max_l) = scan_float_rgba(&f32s);
+        assert_eq!((nan_px, inf_px, neg_px), (1, 1, 1));
+        assert!(min_l < max_l);
     }
 }

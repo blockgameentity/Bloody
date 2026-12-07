@@ -85,6 +85,11 @@ pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
         .insert(pipeline_raw, label);
 }
 
+/// Returns the recorded `stage:name+...` label for pipeline handle `pipeline_raw`, if known.
+pub(crate) fn pipeline_label(pipeline_raw: u64) -> Option<String> {
+    LABELS.get()?.lock().get(&pipeline_raw).cloned()
+}
+
 /// Appends the shaders of the pipeline with this handle to `out`, or the
 /// handle itself when it was not built here.
 pub(crate) fn write_label(out: &mut String, pipeline_raw: u64) {
@@ -180,9 +185,18 @@ fn write_probe_list(path: &Path, passes: &[PassRecord]) {
     }
     let _ = std::fs::write(path, list);
 }
-/// Unique render-target keys from the most recent frame, for `VICTORY_PASS_TARGETS`.
-pub(crate) fn last_pass_targets() -> Vec<usize> {
-    state().lock().last_pass_targets.clone()
+/// Metadata for each unique offscreen render pass target in the most recent frame.
+#[derive(Clone, Debug)]
+pub(crate) struct PassTargetMeta {
+    pub(crate) pass_idx: usize,
+    pub(crate) target_key: usize,
+    pub(crate) format_bits: i32,
+    pub(crate) shaders: String,
+}
+
+/// Unique render-target metadata from the most recent frame, for `VICTORY_PASS_TARGETS`.
+pub(crate) fn last_pass_metas() -> Vec<PassTargetMeta> {
+    state().lock().last_pass_metas.clone()
 }
 
 #[derive(Clone, Debug)]
@@ -223,7 +237,7 @@ struct FrameState {
     /// "last bind" made every draw of a frame show the last draw's buffers.
     queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
     queued_roots: Vec<String>,
-    last_pass_targets: Vec<usize>,
+    last_pass_metas: Vec<PassTargetMeta>,
 }
 
 impl FrameState {
@@ -236,7 +250,7 @@ impl FrameState {
             draw_inputs: HashMap::new(),
             queued_draw_inputs: Vec::new(),
             queued_roots: Vec::new(),
-            last_pass_targets: Vec::new(),
+            last_pass_metas: Vec::new(),
         }
     }
 }
@@ -431,15 +445,8 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let dispatches = std::mem::take(&mut st.dispatches);
     let draw_inputs = std::mem::take(&mut st.draw_inputs);
     if !passes.is_empty() {
-        let mut unique_targets = Vec::new();
-        for p in &passes {
-            if let Some(k) = p.target_key
-                && !unique_targets.contains(&k)
-            {
-                unique_targets.push(k);
-            }
-        }
-        st.last_pass_targets = unique_targets;
+        let labels = LABELS.get().map(|m| m.lock());
+        st.last_pass_metas = passes::collect_pass_metas(&passes, labels.as_deref());
     }
     let Some(path) = dump else {
         // A probe asked for alone needs no dump: the pass list is the whole
@@ -570,6 +577,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
 
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        crate::buffer_dump::dump_on_present(frame, parent);
+    } else {
+        crate::buffer_dump::dump_on_present(frame, Path::new("."));
     }
     let _ = std::fs::write(path, out);
 }

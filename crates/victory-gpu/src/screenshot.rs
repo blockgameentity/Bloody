@@ -136,30 +136,46 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
             && std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
         {
             let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            for (idx, key) in crate::frame_dump::last_pass_targets().into_iter().enumerate() {
+            let mut rows = Vec::new();
+            for meta in crate::frame_dump::last_pass_metas() {
+                let idx = meta.pass_idx;
+                let key = meta.target_key;
                 if shown == Some(key) {
                     continue;
                 }
-                let pass_path = dir.join(format!("pass-{idx}-{key:x}.png"));
+                let fname = format!("pass-{idx}-{key:x}.png");
+                let pass_path = dir.join(&fname);
                 if let Ok(s) = crate::target::write_png_summary(queue.device(), &pass_path, Some(key)) {
+                    let fmt_bits = if s.format_bits != 0 { s.format_bits } else { meta.format_bits };
+                    let fmt_name = crate::target::format_name(fmt_bits);
                     tracing::info!(
                         frame = number,
                         pass = idx,
                         addr = format_args!("{key:#x}"),
                         width = s.width,
                         height = s.height,
+                        format = %fmt_name,
                         non_zero_px = s.non_zero_px,
                         pct = format_args!("{:.2}%", s.non_zero_pct()),
+                        nan_px = s.nan_px,
+                        inf_px = s.inf_px,
+                        neg_px = s.neg_px,
+                        luma = format_args!("{:.4}..{:.4}", s.min_luma, s.max_luma),
                         r = format_args!("{}..{}", s.min[0], s.max[0]),
                         g = format_args!("{}..{}", s.min[1], s.max[1]),
                         b = format_args!("{}..{}", s.min[2], s.max[2]),
                         a = format_args!("{}..{}", s.min[3], s.max[3]),
                         path = %pass_path.display(),
-                        "pass target summary: pass={idx} addr={key:#x} {}x{} non_zero_px={} ({:.2}%) R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
+                        "pass target summary: pass={idx} addr={key:#x} {}x{} fmt={fmt_name} non_zero_px={} ({:.2}%) nan={} inf={} neg={} luma=[{:.3}..{:.3}] R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
                         s.width,
                         s.height,
                         s.non_zero_px,
                         s.non_zero_pct(),
+                        s.nan_px,
+                        s.inf_px,
+                        s.neg_px,
+                        s.min_luma,
+                        s.max_luma,
                         s.min[0],
                         s.max[0],
                         s.min[1],
@@ -169,7 +185,18 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
                         s.min[3],
                         s.max[3],
                     );
+                    rows.push(PassMdRow {
+                        pass_idx: idx,
+                        addr: key,
+                        summary: s,
+                        format_name: fmt_name,
+                        shaders: meta.shaders,
+                        png_name: fname,
+                    });
                 }
+            }
+            if !rows.is_empty() {
+                let _ = std::fs::write(dir.join("passes.md"), format_passes_md(number, &rows));
             }
         }
         res
@@ -205,6 +232,53 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
             "a screenshot could not be written"
         ),
     }
+}
+
+struct PassMdRow {
+    pass_idx: usize,
+    addr: usize,
+    summary: crate::target::RgbaSummary,
+    format_name: String,
+    shaders: String,
+    png_name: String,
+}
+
+fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "# Offscreen Pass Targets (frame {frame})\n\n\
+         | #N | addr | WxH | format | shaders | non-zero % | min/max luma | NaN / Inf / neg | PNG |\n\
+         |---:|---|---|---|---|---:|---|---|---|\n"
+    );
+    for row in rows {
+        let s = row.summary;
+        let shaders = if row.shaders.is_empty() {
+            "-".to_owned()
+        } else {
+            row.shaders.replace('|', "/")
+        };
+        let nan_inf = if s.is_float_format() {
+            format!("{} / {} / {}", s.nan_px, s.inf_px, s.neg_px)
+        } else {
+            format!("{} / {} / -", s.nan_px, s.inf_px)
+        };
+        let _ = writeln!(
+            out,
+            "| #{} | `{:#x}` | {}x{} | `{}` | {} | {:.2}% | {:.3}..{:.3} | {} | `{}` |",
+            row.pass_idx,
+            row.addr,
+            s.width,
+            s.height,
+            row.format_name,
+            shaders,
+            s.non_zero_pct(),
+            s.min_luma,
+            s.max_luma,
+            nan_inf,
+            row.png_name
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -243,5 +317,34 @@ mod tests {
         // (`all` is rate-limited by the clock, so only the shape is asserted.)
         assert!(wants("last", 1, false, false) || true);
         assert!(wants("LAST", 900, false, false) || true);
+    }
+
+    #[test]
+    fn format_passes_md_renders_expected_columns() {
+        let row = PassMdRow {
+            pass_idx: 5,
+            addr: 0x2004_cb82_800,
+            summary: crate::target::RgbaSummary {
+                width: 2560,
+                height: 1440,
+                format_bits: 97,
+                non_zero_px: 184320,
+                nan_px: 0,
+                inf_px: 0,
+                neg_px: 0,
+                min: [0, 0, 0, 255],
+                max: [200, 150, 100, 255],
+                min_luma: 0.0,
+                max_luma: 0.62,
+            },
+            format_name: "R16G16B16A16_SFLOAT".into(),
+            shaders: "vertex:1234(VS_Main)+pixel:5678(PS_DeferredTextured)".into(),
+            png_name: "pass-5-2004cb82800.png".into(),
+        };
+        let md = format_passes_md(18264, &[row]);
+        assert!(md.contains("| #5 | `0x2004cb82800` | 2560x1440 | `R16G16B16A16_SFLOAT` |"));
+        assert!(md.contains("5.00%"));
+        assert!(md.contains("0.000..0.620"));
+        assert!(md.contains("`pass-5-2004cb82800.png`"));
     }
 }

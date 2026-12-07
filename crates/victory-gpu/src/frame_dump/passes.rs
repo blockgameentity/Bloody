@@ -7,12 +7,44 @@
 //! readback) is deliberately not here: see [`dump_passes`] and the plan's own
 //! module documentation for the four steps it still needs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
 use super::plan::{self, PassInput};
-use super::{PassRecord, PipelineMeta};
+use super::{PassRecord, PassTargetMeta, PipelineMeta};
+
+/// Collects deduplicated pass-target metadata (`#N`, key, format, unique bound
+/// shader labels) for `VICTORY_PASS_TARGETS`.
+pub(super) fn collect_pass_metas(
+    passes: &[PassRecord],
+    labels: Option<&HashMap<u64, String>>,
+) -> Vec<PassTargetMeta> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (pass_idx, p) in passes.iter().enumerate() {
+        let Some(k) = p.target_key else { continue };
+        if !seen.insert(k) {
+            continue;
+        }
+        let mut shaders = Vec::new();
+        for d in &p.draws {
+            if d.key.pipeline_raw != 0
+                && let Some(lbl) = labels.and_then(|l| l.get(&d.key.pipeline_raw))
+                && !shaders.contains(lbl)
+            {
+                shaders.push(lbl.clone());
+            }
+        }
+        out.push(PassTargetMeta {
+            pass_idx,
+            target_key: k,
+            format_bits: p.formats.first().copied().or(p.depth_format).unwrap_or(0),
+            shaders: shaders.join(", "),
+        });
+    }
+    out
+}
 
 /// The frame `--pass-dump <frame>` / `VICTORY_PASS_DUMP` asks for, or `None`.
 ///

@@ -367,8 +367,15 @@ impl Recorder {
                 return Ok(value);
             }
         }
+        let filtered;
+        let active_streams: &[victory_vulkan::stream::Stream] = if crate::isolator::active() {
+            filtered = crate::isolator::filter_streams(streams);
+            &filtered
+        } else {
+            streams
+        };
         let value = self.next + 1;
-        for (slot, stream) in streams.iter().enumerate() {
+        for (slot, stream) in active_streams.iter().enumerate() {
             // The buffer is not recorded into again until the submission that
             // last used it has been reached: without this the ring resets a
             // buffer the GPU still has, and the driver loses the device.
@@ -380,7 +387,7 @@ impl Recorder {
             let timing = self.timing.take(self.ring.device(), slot);
             self.ring.record(slot, |commands| stream.record_with(commands, timing))?;
         }
-        let slots: Vec<usize> = (0..streams.len()).collect();
+        let slots: Vec<usize> = (0..active_streams.len()).collect();
         if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
             // The message spellings differ (`ERROR_DEVICE_LOST`,
             // "The logical device has been lost"), so the test is the word.
@@ -394,12 +401,12 @@ impl Recorder {
         // Only a submitted value names a slot: marked before the submit, a
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.
-        for slot in 0..streams.len() {
+        for slot in 0..active_streams.len() {
             if let Some(entry) = self.slot_values.get_mut(slot) {
                 *entry = value;
             }
         }
-        self.last_submit = Some((value, describe(streams)));
+        self.last_submit = Some((value, describe(active_streams)));
         self.next = value;
         victory_vulkan::stats::issued(value);
         Ok(value)
