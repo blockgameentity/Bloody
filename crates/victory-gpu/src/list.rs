@@ -19,6 +19,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) mod heap_roots;
+#[cfg(not(windows))]
+mod indirect_stats;
 pub(crate) mod roots;
 mod stamp;
 pub(crate) use stamp::SLOT_MARK;
@@ -2296,6 +2298,7 @@ extern "win64" fn execute_indirect(
                 }
             }
         }
+        indirect_stats::note(*kind, address, counter);
         ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
     }
     if ran {

@@ -92,19 +92,77 @@ pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, 
     write_png_of(device, png, None)
 }
 
+/// Pixel statistics across an RGBA8 readback buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RgbaSummary {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) non_zero_px: u64,
+    pub(crate) min: [u8; 4],
+    pub(crate) max: [u8; 4],
+}
+
+impl RgbaSummary {
+    pub(crate) fn non_zero_pct(&self) -> f64 {
+        let total = u64::from(self.width).saturating_mul(u64::from(self.height));
+        if total == 0 {
+            0.0
+        } else {
+            (self.non_zero_px as f64 * 100.0) / total as f64
+        }
+    }
+}
+
+/// Summarizes non-zero RGB pixel counts and per-channel `[min..max]` bounds
+/// across an RGBA8 buffer without allocating.
+pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummary {
+    let mut chunks = rgba.chunks_exact(4);
+    let Some(first) = chunks.next() else {
+        return RgbaSummary {
+            width,
+            height,
+            non_zero_px: 0,
+            min: [0; 4],
+            max: [0; 4],
+        };
+    };
+    let mut min = [first[0], first[1], first[2], first[3]];
+    let mut max = min;
+    let mut non_zero_px = u64::from((first[0] | first[1] | first[2]) != 0);
+    for px in chunks {
+        for c in 0..4 {
+            min[c] = min[c].min(px[c]);
+            max[c] = max[c].max(px[c]);
+        }
+        if (px[0] | px[1] | px[2]) != 0 {
+            non_zero_px += 1;
+        }
+    }
+    RgbaSummary {
+        width,
+        height,
+        non_zero_px,
+        min,
+        max,
+    }
+}
+
 /// [`write_png`], for a caller that knows which title resource the frame is.
-///
-/// `shown` is the resource the title's `Present` named. The last colour
-/// target a pass opened on is only a guess at it -- a title that composites
-/// into one texture and presents another shows the second, and the first is
-/// what the guess reads, which is a black picture of a pass that cleared and
-/// nothing else. A resource the present names but no pass ever opened on has
-/// no image, and then the guess is what is left.
 pub(crate) fn write_png_of(
     device: &Device,
     png: &std::path::Path,
     shown: Option<usize>,
 ) -> Result<(u32, u32), String> {
+    write_png_summary(device, png, shown).map(|s| (s.width, s.height))
+}
+
+/// [`write_png_of`], returning full-target pixel statistics (`RgbaSummary`) for
+/// pass-target non-blank diagnostics.
+pub(crate) fn write_png_summary(
+    device: &Device,
+    png: &std::path::Path,
+    shown: Option<usize>,
+) -> Result<RgbaSummary, String> {
     // A presented resource only stands in for the frame when a pass drew into
     // it *and* it has an image here: the title presents a resource our
     // runtime never saw a pass on for its first frames, and reading that name
@@ -156,7 +214,13 @@ pub(crate) fn write_png_of(
             "the readback is skipped (VICTORY_READBACK_TEST=skip): the picture is a blank frame of \
              this size, and the device is not asked to copy anything"
         );
-        return Ok((extent.width, extent.height));
+        return Ok(RgbaSummary {
+            width: extent.width,
+            height: extent.height,
+            non_zero_px: 0,
+            min: [0; 4],
+            max: [0; 4],
+        });
     }
     let (width, height, rgba) = victory_vulkan::readback::read_image_rgba(device, &target.image)
         .map_err(|why| format!("read back {key:#x}: {why}"))?;
@@ -212,7 +276,7 @@ pub(crate) fn write_png_of(
     }
     std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
         .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
-    Ok((width, height))
+    Ok(summarize_rgba(width, height, &rgba))
 }
 
 /// The area of the last pass a title target opened, `(width, height)`.
@@ -226,4 +290,26 @@ pub(crate) fn last_pass_area() -> Option<(u32, u32)> {
     let target = targets.as_ref()?.get(&key)?;
     let extent = target.image.extent();
     Some((extent.width, extent.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_rgba_tracks_nonzero_rgb_and_channel_bounds() {
+        let cleared = [0, 0, 0, 255, 0, 0, 0, 255];
+        let s0 = summarize_rgba(2, 1, &cleared);
+        assert_eq!(s0.non_zero_px, 0);
+        assert_eq!(s0.min, [0, 0, 0, 255]);
+        assert_eq!(s0.max, [0, 0, 0, 255]);
+        assert_eq!(s0.non_zero_pct(), 0.0);
+
+        let mixed = [0, 0, 0, 0, 12, 40, 200, 128, 255, 10, 0, 255, 0, 0, 0, 255];
+        let s1 = summarize_rgba(2, 2, &mixed);
+        assert_eq!(s1.non_zero_px, 2);
+        assert_eq!(s1.min, [0, 0, 0, 0]);
+        assert_eq!(s1.max, [255, 40, 200, 255]);
+        assert!((s1.non_zero_pct() - 50.0).abs() < 1e-6);
+    }
 }

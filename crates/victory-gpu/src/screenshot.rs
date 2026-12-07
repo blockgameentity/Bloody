@@ -141,15 +141,33 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
                     continue;
                 }
                 let pass_path = dir.join(format!("pass-{idx}-{key:x}.png"));
-                if let Ok((w, h)) = crate::target::write_png_of(queue.device(), &pass_path, Some(key)) {
+                if let Ok(s) = crate::target::write_png_summary(queue.device(), &pass_path, Some(key)) {
                     tracing::info!(
                         frame = number,
                         pass = idx,
-                        target = format_args!("{key:#x}"),
+                        addr = format_args!("{key:#x}"),
+                        width = s.width,
+                        height = s.height,
+                        non_zero_px = s.non_zero_px,
+                        pct = format_args!("{:.2}%", s.non_zero_pct()),
+                        r = format_args!("{}..{}", s.min[0], s.max[0]),
+                        g = format_args!("{}..{}", s.min[1], s.max[1]),
+                        b = format_args!("{}..{}", s.min[2], s.max[2]),
+                        a = format_args!("{}..{}", s.min[3], s.max[3]),
                         path = %pass_path.display(),
-                        width = w,
-                        height = h,
-                        "an offscreen pass target was written"
+                        "pass target summary: pass={idx} addr={key:#x} {}x{} non_zero_px={} ({:.2}%) R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
+                        s.width,
+                        s.height,
+                        s.non_zero_px,
+                        s.non_zero_pct(),
+                        s.min[0],
+                        s.max[0],
+                        s.min[1],
+                        s.max[1],
+                        s.min[2],
+                        s.max[2],
+                        s.min[3],
+                        s.max[3],
                     );
                 }
             }
@@ -165,13 +183,21 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
         give_back(&which);
     }
     match result {
-        Ok((width, height)) => tracing::info!(
-            frame = number,
-            path = %path.display(),
-            width,
-            height,
-            "a screenshot was written"
-        ),
+        Ok((width, height)) => {
+            if std::env::var_os("VICTORY_SCREENSHOT_KEEP")
+                .is_some_and(|v| !v.is_empty() && v != "0")
+            {
+                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let _ = std::fs::copy(&path, dir.join(format!("frame-{number:06}.png")));
+            }
+            tracing::info!(
+                frame = number,
+                path = %path.display(),
+                width,
+                height,
+                "a screenshot was written"
+            );
+        }
         Err(why) => tracing::warn!(
             frame = number,
             path = %path.display(),
