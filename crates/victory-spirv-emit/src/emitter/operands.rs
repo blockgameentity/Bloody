@@ -108,7 +108,11 @@ impl<'a> Emitter<'a> {
         }
         let raw = self.bits_of(b, inst, v.src[1]);
         let index = b.bitcast(u32_, raw);
-        let width = if self.ir.wave64 { 63 } else { 31 };
+        let width = if self.ir.wave64 {
+            self.host_lanes.saturating_sub(1).min(63)
+        } else {
+            31
+        };
         let mask = b.constant_u32(width);
         let index = b.bitwise_and(u32_, index, mask);
         let group = b.constant_u32(super::dpp::SUBGROUP);

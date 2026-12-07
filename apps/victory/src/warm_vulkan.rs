@@ -235,6 +235,10 @@ pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
     else {
         anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
     };
+    let subgroup_size = device.subgroup_size();
+    if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
+        victory_shader::emit::set_host_max_wave(subgroup_size);
+    }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     match victory_gpu::pipeline::library_precompile::libraries(&device, threads, limit) {

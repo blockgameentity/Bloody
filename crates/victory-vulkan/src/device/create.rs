@@ -33,6 +33,7 @@ pub struct Device {
     physical: vk::PhysicalDevice,
     queue_family: u32,
     queue: vk::Queue,
+    subgroup_size: u32,
     pub(super) queue_access: parking_lot::Mutex<()>,
     pub(crate) uploads: std::sync::OnceLock<Result<crate::staging::Uploads, String>>,
 }
@@ -98,6 +99,11 @@ impl Device {
     /// The family [`queue`](Self::queue) belongs to.
     pub fn queue_family(&self) -> u32 {
         self.queue_family
+    }
+
+    /// The adapter's default subgroup width (`VkPhysicalDeviceSubgroupProperties::subgroupSize`).
+    pub fn subgroup_size(&self) -> u32 {
+        self.subgroup_size
     }
 
     /// O12: Discovers dedicated async compute (`COMPUTE && !GRAPHICS`) and
@@ -258,6 +264,8 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         }
     };
 
+    let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
+
     Ok(Some(Device {
         extensions,
         instance,
@@ -265,6 +273,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         physical: chosen.physical,
         queue_family: chosen.family,
         queue,
+        subgroup_size,
         queue_access: parking_lot::Mutex::new(()),
         uploads: std::sync::OnceLock::new(),
     }))

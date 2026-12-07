@@ -77,35 +77,64 @@ where
         .map_err(|e| format!("rkyv deserialize: {e}"))
 }
 
+/// Subdirectory name under `<cache>/` for the SPIR-V cache.
+///
+/// Hosts whose waves are narrower than the console's 64 lanes (e.g. 32 on
+/// NVIDIA) get their own `-w<lanes>` folder so stale 64-lane translations are
+/// never served to a 32-lane device.
+fn spirv_cache_subdir(base_hash: &str, host_max_wave: u32) -> String {
+    if host_max_wave > 0 && host_max_wave < 64 {
+        format!("spirv-{base_hash}-w{host_max_wave}")
+    } else {
+        format!("spirv-{base_hash}")
+    }
+}
+
 /// Resolves the on-disk SPIR-V cache directory, or `None` when disabled/probed.
 pub fn spirv_cache_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
+    enum Base {
+        Disabled,
+        Custom(PathBuf),
+        Config(victory_core::Config),
+    }
+    static BASE: OnceLock<Base> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
         if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
-            return None;
+            return Base::Disabled;
         }
         if PROBE_VARS
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
         {
-            return None;
+            return Base::Disabled;
         }
         if let Some(custom) = std::env::var_os("VICTORY_SPIRV_CACHE_DIR")
             && !custom.is_empty()
         {
             let dir = PathBuf::from(custom);
             let _ = std::fs::create_dir_all(&dir);
-            return Some(dir);
+            return Base::Custom(dir);
         }
-        let cfg = victory_core::Config::load().ok()?;
-        // One folder per translator build (`build.rs`): a module an older
-        // emitter wrote is not this emitter's answer.
-        let sub = concat!("spirv-", env!("VICTORY_TRANSLATOR_HASH"));
-        let dir = cfg.cache_subdir(sub).ok()?;
-        let _ = std::fs::create_dir_all(&dir);
-        Some(dir)
-    })
-    .clone()
+        match victory_core::Config::load() {
+            Ok(cfg) => Base::Config(cfg),
+            Err(_) => Base::Disabled,
+        }
+    });
+    match base {
+        Base::Disabled => None,
+        Base::Custom(dir) => Some(dir.clone()),
+        Base::Config(cfg) => {
+            // One folder per translator build (`build.rs`) and host wave width:
+            // a 64-lane module must not be served to a 32-lane device.
+            let sub = spirv_cache_subdir(
+                env!("VICTORY_TRANSLATOR_HASH"),
+                victory_shader::emit::host_max_wave(),
+            );
+            let dir = cfg.cache_subdir(&sub).ok()?;
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir)
+        }
+    }
 }
 
 fn entry_path(dir: &std::path::Path, hash: &str) -> PathBuf {
@@ -293,5 +322,12 @@ mod tests {
             execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0])),
             None
         );
+    }
+
+    #[test]
+    fn spirv_cache_subdir_isolates_narrow_host_waves() {
+        assert_eq!(spirv_cache_subdir("abcd", 0), "spirv-abcd");
+        assert_eq!(spirv_cache_subdir("abcd", 64), "spirv-abcd");
+        assert_eq!(spirv_cache_subdir("abcd", 32), "spirv-abcd-w32");
     }
 }

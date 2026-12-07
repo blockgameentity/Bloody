@@ -212,7 +212,7 @@ const WATER_LIGHT: [&str; 2] = ["9c1b9eba2ed60a8d", "75e5d4a9ba704312"];
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
-        && victory_shader::emit::host_settings()[0] == 32
+        && victory_shader::emit::host_max_wave() == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 

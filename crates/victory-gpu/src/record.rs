@@ -175,6 +175,20 @@ impl Recorder {
     pub fn new(device: Device, slots: u32) -> Result<Recorder, String> {
         let clamps = victory_vulkan::robust::Clamps::of(&device);
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
+        let subgroup_size = device.subgroup_size();
+        if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
+            let override_wave = std::env::var("VICTORY_HOST_MAX_WAVE")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&n| n > 0);
+            let lanes = override_wave.unwrap_or(subgroup_size);
+            victory_shader::emit::set_host_max_wave(lanes);
+            tracing::info!(
+                subgroup_size,
+                host_max_wave = lanes,
+                "host subgroup size reported to shader translator"
+            );
+        }
         if !clamps.complete() {
             tracing::warn!(
                 kept = ?clamps.kept(),

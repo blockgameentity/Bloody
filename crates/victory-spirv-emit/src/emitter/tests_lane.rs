@@ -94,3 +94,89 @@ fn dpp_row_broadcasts_are_known_controls() {
     // above 0x16f, and an unknown one still refuses rather than guesses.
     assert!(!super::dpp::known(0x0FF0));
 }
+
+fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::Error> {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    crate::driver::translate_program(&program).map(|t| t.spirv)
+}
+
+/// On a 32-lane host (NVIDIA RTX), `v_readlane_b32 s3, v8, 63` in a wave64
+/// compute shader (`CS_DefragHeap_ComputeRelocations`, `#ff50dc44dd404070`)
+/// would read past `SubgroupSize` and spin forever in a loop waiting for lane
+/// 63. `lane_past_host_wave` must refuse it by name.
+#[test]
+fn v_readlane_of_lane_63_refused_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    // `v_readlane_b32 s3, v8, 63` (VOP3 0x360, src0=v8 (0x108), src1=inline 63 (0xbf)).
+    words.extend(vop3(0x360, 3, [V0 + 8, 128 + 63, 0]));
+    words.push(0xBF81_0000); // s_endpgm
+    let err = try_compute(&words, 8).expect_err("lane 63 must be refused on wave32");
+    victory_shader::emit::set_host_max_wave(0);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("v_readlane_b32 of lane 63 on a host of 32-lane waves"),
+        "unexpected error: {msg}"
+    );
+}
+
+/// Lanes 0..31 stay inside one host subgroup on a 32-lane GPU and still
+/// translate cleanly to `OpGroupNonUniformShuffle`.
+#[test]
+fn v_readlane_of_lane_31_allowed_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    // `v_readlane_b32 s3, v8, 31` (inline 31 = 128 + 31).
+    words.extend(vop3(0x360, 3, [V0 + 8, 128 + 31, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 8);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
+}
+
+/// `v_writelane_b32` targeting lane >= 32 is likewise refused on a 32-lane host.
+#[test]
+fn v_writelane_of_lane_32_refused_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    // `v_writelane_b32 v8, s3, 32` (VOP3 0x361, vdst=8, src0=s3, src1=inline 32).
+    words.extend(vop3(0x361, 8, [3, 128 + 32, 0]));
+    words.push(0xBF81_0000);
+    let err = try_compute(&words, 8).expect_err("lane 32 writelane must be refused");
+    victory_shader::emit::set_host_max_wave(0);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("v_writelane_b32 of lane 32 on a host of 32-lane waves"),
+        "unexpected error: {msg}"
+    );
+}
+
+/// A dynamic SGPR lane index (`v_readlane_b32 s2, v0, s4`) masks to 31 on a
+/// 32-lane host so `OpGroupNonUniformShuffle` can never receive an OOB index.
+#[test]
+fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = smov(4, 33);
+    words.extend(vop3(0x360, 2, [V0, 4, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 8);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
+    let parsed = victory_spirv::parse::parse(&module).expect("valid SPIR-V");
+    let has_31 = parsed
+        .iter()
+        .any(|inst| inst.op == Op::Constant as u32 && inst.operands.get(2) == Some(&31));
+    assert!(has_31, "expected lane mask constant 31 on 32-lane host");
+}

@@ -17,6 +17,19 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_WAVE32_SUBGROUP").is_some_and(|v| v == "0"))
 }
 
+/// Queries the adapter's default subgroup width
+/// (`VkPhysicalDeviceSubgroupProperties::subgroupSize`: 32 on NVIDIA,
+/// 32 or 64 on AMD).
+pub fn query_size(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u32 {
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default();
+    props.p_next = std::ptr::from_mut(&mut subgroup).cast::<std::ffi::c_void>();
+    // SAFETY: `physical` belongs to `instance`, and both property structs
+    // outlive the query.
+    unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    subgroup.subgroup_size
+}
+
 /// Builds a `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` requesting
 /// wave size 32 when supported by the adapter's subgroup size range.
 pub fn wave32_info(

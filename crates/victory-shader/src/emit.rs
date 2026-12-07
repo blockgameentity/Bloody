@@ -254,14 +254,15 @@ pub fn sampled_marks_on() -> bool {
 }
 
 /// The switches' values, as a cache key records them: the loop limit, the
-/// view heap's limit, where raw views start, whether the host is RDNA, and
-/// which of the console's memory rules the *driver* carries.
+/// view heap's limit, where raw views start, whether the host is RDNA, which
+/// of the console's memory rules the *driver* carries, and the host's maximum
+/// wave width.
 ///
-/// The last two are here because they change the emitted code: a module that
+/// The last three are here because they change the emitted code: a module that
 /// clamps its raw offsets is not the module a device with
-/// `robustBufferAccess2` wants, and serving one for the other is a shader
-/// that either faults or does needless work.
-pub fn host_settings() -> [u32; 6] {
+/// `robustBufferAccess2` wants, and a 64-lane module must not be served to a
+/// 32-lane host (PLAN §24 R7).
+pub fn host_settings() -> [u32; 7] {
     [
         loop_limit(),
         view_heap_limit(),
@@ -269,6 +270,7 @@ pub fn host_settings() -> [u32; 6] {
         u32::from(host_rdna()),
         u32::from(robust_null_descriptor()),
         u32::from(robust_buffer_access()),
+        host_max_wave(),
     ]
 }
 
@@ -466,8 +468,19 @@ mod tests {
     #[test]
     fn the_defaults_are_what_a_key_records() {
         assert_eq!(loop_limit(), DEFAULT_LOOP_LIMIT);
-        assert_eq!(host_settings().len(), 6);
+        assert_eq!(host_settings().len(), 7);
         assert_eq!(SLOT_STRIDES_COUNT, 4);
+    }
+
+    #[test]
+    fn host_max_wave_is_keyed() {
+        let before = host_settings();
+        set_host_max_wave(32);
+        assert_eq!(host_max_wave(), 32);
+        let wave32 = host_settings();
+        assert_ne!(wave32[6], before[6], "wave width changes the cache key");
+        set_host_max_wave(0);
+        assert_eq!(host_settings(), before);
     }
 
     /// An override has to be a real override: a `OnceLock` cannot be re-read,
