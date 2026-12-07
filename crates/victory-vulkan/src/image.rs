@@ -28,7 +28,7 @@ mod view;
 pub use description::{Description, block_view_format, default_usage};
 pub use view::{ImageView, Sampler, SamplerDescription};
 
-use description::{optimal_features, supported_usage};
+use description::supported_usage;
 
 /// An image and the memory it is bound to.
 ///
@@ -42,6 +42,7 @@ pub struct Image {
     image: vk::Image,
     memory: Memory,
     description: Description,
+    transfer_concurrent: bool,
 }
 
 /// The memory an image is bound to.
@@ -88,7 +89,7 @@ impl Image {
     /// the authority on which index has them.
     pub fn new(device: &Device, mut description: Description) -> Result<Image, String> {
         description.validate()?;
-        let features = optimal_features(device, description.format);
+        let features = device.optimal_format_features(description.format);
         // Only when asked for (`VICTORY_HOST_IMAGE_COPY=1`): the usage puts
         // the image in the BAR1-charged memory type. Without it the image is
         // plain VRAM and its bytes arrive through `crate::staging`.
@@ -105,7 +106,8 @@ impl Image {
         if description.block_view_compatible {
             let ok = block_view_format(description.format).is_some_and(|vf| {
                 features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
-                    && optimal_features(device, vf)
+                    && device
+                        .optimal_format_features(vf)
                         .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
             });
             if ok {
@@ -117,6 +119,20 @@ impl Image {
         // `maintenance4` sizes the image before it exists; without it the
         // image is created first and asked afterwards (`PLAN.md` §2.1).
         let mut info = description.create_info();
+        let concurrent_families = [device.queue_family(), device.transfer_family()];
+        let share_transfer = device.has_dedicated_transfer_family()
+            && description.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+            && !description.usage.intersects(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::HOST_TRANSFER,
+            );
+        if share_transfer {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&concurrent_families);
+        }
+        let transfer_concurrent = !device.has_dedicated_transfer_family() || share_transfer;
         // O13: whenever `MUTABLE_FORMAT` is set (P5(b) block-view images),
         // chain `VkImageFormatListCreateInfo` listing only the 2 view formats
         // so NVIDIA preserves hardware lossless DCC compression (default ON;
@@ -131,7 +147,7 @@ impl Image {
             format_list = vk::ImageFormatListCreateInfo::default().view_formats(&dcc_formats);
             info.p_next = std::ptr::from_mut(&mut format_list).cast();
         }
-        let sized = if maintenance4(device) {
+        let sized = if device.has_maintenance4() {
             let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
             let mut dedicated = vk::MemoryDedicatedRequirements::default();
             let mut out = vk::MemoryRequirements2::default();
@@ -164,13 +180,8 @@ impl Image {
         // without `maintenance4` is a driver whose block binding fails
         // visibly in `vkBindImageMemory` rather than silently.
         let dedicated_allocation = sized.is_some_and(|(_, dedicated)| dedicated);
-        // SAFETY: as above, for this adapter's memory table.
-        let properties = unsafe {
-            device
-                .instance()
-                .get_physical_device_memory_properties(device.physical())
-        };
-        let Some(index) = choose_type(&properties, requirements.memory_type_bits) else {
+        let properties = device.memory_properties();
+        let Some(index) = choose_type(properties, requirements.memory_type_bits) else {
             // SAFETY: the image exists and nothing else refers to it.
             unsafe { device.device().destroy_image(image, None) };
             return Err(format!(
@@ -181,7 +192,7 @@ impl Image {
         let request = crate::blocks::Request {
             size: requirements.size,
             alignment: requirements.alignment,
-            granularity: buffer_image_granularity(device),
+            granularity: device.buffer_image_granularity(),
             // Every image this type creates is `OPTIMAL`-tiled, and a block
             // holds nothing else.
             kind: crate::blocks::Kind::Optimal,
@@ -236,7 +247,13 @@ impl Image {
             image,
             memory,
             description,
+            transfer_concurrent,
         })
+    }
+
+    /// Whether staging transfers on [`Device::transfer_queue`] may touch this image directly.
+    pub fn is_transfer_concurrent(&self) -> bool {
+        self.transfer_concurrent
     }
 
     /// The memory it is bound to, and where in it.
@@ -371,42 +388,10 @@ fn choose_type(properties: &vk::PhysicalDeviceMemoryProperties, wanted: u32) -> 
         .or_else(|| types.into_iter().find(|i| wanted & (1 << i) != 0))
 }
 
-/// `VkPhysicalDeviceLimits::bufferImageGranularity`: the page two ranges of
-/// different tilings must not share. One where the adapter reports none.
-fn buffer_image_granularity(device: &Device) -> u64 {
-    // SAFETY: the adapter belongs to the instance this device came from.
-    let properties = unsafe {
-        device
-            .instance()
-            .get_physical_device_properties(device.physical())
-    };
-    properties.limits.buffer_image_granularity.max(1)
-}
-
 /// The device's `maintenance4` sizing, and the adapter's `bufferImageGranularity`
 /// with it: what a caller deciding an image's memory needs to know.
 pub fn memory_details(device: &Device) -> (bool, u64) {
-    (maintenance4(device), buffer_image_granularity(device))
-}
-
-/// Whether `vkGetDeviceImageMemoryRequirements` may be called: the
-/// `maintenance4` feature on a logical device that enabled it (`PLAN.md`
-/// §2.1's P4 row).
-fn maintenance4(device: &Device) -> bool {
-    if !device.extensions.maintenance4 {
-        return false;
-    }
-    let mut four = vk::PhysicalDeviceMaintenance4Features::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut four).cast::<std::ffi::c_void>();
-    // SAFETY: the adapter belongs to the instance this device came from, and
-    // `four` outlives the call.
-    unsafe {
-        device
-            .instance()
-            .get_physical_device_features2(device.physical(), &mut query);
-    }
-    four.maintenance4 == vk::TRUE
+    (device.has_maintenance4(), device.buffer_image_granularity())
 }
 
 /// Whether a memory type is device-local, which is where a texture belongs.

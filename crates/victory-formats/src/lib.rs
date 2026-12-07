@@ -10,6 +10,7 @@
 pub mod bcn;
 pub mod bcpack;
 pub mod block_view;
+mod detile_parallel;
 pub mod pixel;
 pub mod range_probe;
 pub mod texture;

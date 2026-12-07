@@ -27,9 +27,18 @@ impl Uploads {
     ) -> Result<u64, String> {
         let mut submit = self.submit.lock();
         let done = self.timeline.value().unwrap_or(0);
-        let cb = match submit.free.iter().position(|&(v, _)| v <= done) {
+        let use_transfer_queue = device.has_async_transfer()
+            && from == vk::ImageLayout::UNDEFINED
+            && image.is_transfer_concurrent();
+        let use_transfer_pool = use_transfer_queue && submit.transfer_pool.is_some();
+        let (pool, free_list) = if let Some(tp) = submit.transfer_pool.filter(|_| use_transfer_pool) {
+            (tp, &mut submit.free_transfer)
+        } else {
+            (submit.pool, &mut submit.free)
+        };
+        let cb = match free_list.iter().position(|&(v, _)| v <= done) {
             Some(at) => {
-                let (_, cb) = submit.free.swap_remove(at);
+                let (_, cb) = free_list.swap_remove(at);
                 // SAFETY: the timeline passed its last submission, and the
                 // pool is externally synchronised by `submit`'s lock.
                 unsafe {
@@ -41,7 +50,7 @@ impl Uploads {
             }
             None => {
                 let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(submit.pool)
+                    .command_pool(pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1);
                 // SAFETY: the pool is ours and locked.
@@ -50,27 +59,87 @@ impl Uploads {
             }
         };
         let value = submit.next + 1;
-        let recorded = commands::record(device, cb, image, from, region, staged.buffer.buffer());
+        let graphics_wait = submit
+            .last_graphics_value
+            .checked_sub(done)
+            .filter(|&d| d > 0)
+            .map(|_| submit.last_graphics_value);
+        let recorded = commands::record(
+            device,
+            cb,
+            image,
+            from,
+            region,
+            staged.buffer.buffer(),
+            use_transfer_queue,
+        );
         let sent = recorded.and_then(|()| {
-            let _queue = device.queue_access();
-            submit2::submit(
-                device,
-                &[cb],
-                &[],
-                &[Sem::timeline(self.timeline.handle(), value)],
-                vk::Fence::null(),
-            )
+            if use_transfer_queue {
+                let waits: [Sem; 1];
+                let wait_slice = match graphics_wait {
+                    Some(v) => {
+                        waits = [Sem::timeline(self.timeline.handle(), v)];
+                        &waits[..]
+                    }
+                    None => &[],
+                };
+                let _queue = device.transfer_access();
+                submit2::submit_on(
+                    device,
+                    device.transfer_queue(),
+                    &[cb],
+                    wait_slice,
+                    &[Sem::timeline(self.timeline.handle(), value)],
+                    vk::Fence::null(),
+                )
+            } else {
+                let _queue = device.queue_access();
+                submit2::submit(
+                    device,
+                    &[cb],
+                    &[],
+                    &[Sem::timeline(self.timeline.handle(), value)],
+                    vk::Fence::null(),
+                )
+            }
         });
         match sent {
             Ok(()) => {
+                if use_transfer_queue {
+                    device.note_transfer_submitted(value);
+                } else {
+                    submit.last_graphics_value = value;
+                }
                 submit.next = value;
-                submit.free.push((value, cb));
+                if use_transfer_pool {
+                    submit.free_transfer.push((value, cb));
+                } else {
+                    submit.free.push((value, cb));
+                }
                 Ok(value)
             }
             Err(e) => {
-                submit.free.push((0, cb));
+                if use_transfer_pool {
+                    submit.free_transfer.push((0, cb));
+                } else {
+                    submit.free.push((0, cb));
+                }
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn async_transfer_waits_for_unreached_graphics_timeline_value() {
+        let wait_for = |last_graphics_value: u64, done: u64| {
+            (last_graphics_value > done).then_some(last_graphics_value)
+        };
+        assert_eq!(wait_for(0, 0), None);
+        assert_eq!(wait_for(5, 5), None);
+        assert_eq!(wait_for(5, 6), None);
+        assert_eq!(wait_for(5, 3), Some(5));
     }
 }

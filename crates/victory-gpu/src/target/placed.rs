@@ -177,8 +177,17 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
     if !gpu_detiled {
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
-        let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
-        let rest = levels(addr, desc, img_desc, base, mip_shift);
+        let has_rest = base > 0 || img_desc.mips + mip_shift > 1 || img_desc.layers > 1;
+        let (mip0, rest) = if base == 0 && has_rest && needed >= 64 * 1024 {
+            rayon::join(
+                || Some(linear_mip0(addr as *const u8, desc, needed)),
+                || levels(addr, desc, img_desc, base, mip_shift),
+            )
+        } else {
+            let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
+            let rest = levels(addr, desc, img_desc, base, mip_shift);
+            (mip0, rest)
+        };
         detiling.done();
         let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
         if let Some(detiled) = &mip0 {
@@ -285,7 +294,8 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
     // SAFETY: those bytes lie in readable memory (checked).
     let tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
     let element = layout.desc.element_bytes as usize;
-    let mut out = Vec::with_capacity((d.mips * d.layers) as usize);
+    let mut specs = Vec::with_capacity((d.mips * d.layers) as usize);
+    let mut total_bytes = 0usize;
     for layer in 0..d.layers {
         for mip in base..orig_mips {
             if (mip, layer) == (0, 0) {
@@ -295,14 +305,37 @@ fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description,
                 return fail("mip outside the layout");
             };
             let row = m.width as usize * element;
-            let mut rows = vec![0u8; row * m.height as usize];
-            let len = rows.len();
-            if layout.detile(tiled, mip, layer, &mut rows, row, len).is_err() {
-                return fail("detile refused");
-            }
-            out.push(((mip - mip_shift, layer), rows));
+            let len = row * m.height as usize;
+            total_bytes = total_bytes.saturating_add(len);
+            specs.push((mip, layer, row, len));
         }
     }
+    let detile_one = |(mip, layer, row, len): (u32, u32, usize, usize)| {
+        let mut rows = vec![0u8; len];
+        layout
+            .detile(tiled, mip, layer, &mut rows, row, len)
+            .map(|()| ((mip - mip_shift, layer), rows))
+    };
+    let out: Vec<((u32, u32), Vec<u8>)> = if specs.len() > 1 && total_bytes >= 256 * 1024 {
+        use rayon::prelude::*;
+        let Ok(res) = specs
+            .into_par_iter()
+            .map(detile_one)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return fail("detile refused");
+        };
+        res
+    } else {
+        let Ok(res) = specs
+            .into_iter()
+            .map(detile_one)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return fail("detile refused");
+        };
+        res
+    };
     let n = LEVELS.fetch_add(out.len() as u64, Relaxed) + out.len() as u64;
     let before = n - out.len() as u64;
     if before == 0 || before.leading_zeros() != n.leading_zeros() {

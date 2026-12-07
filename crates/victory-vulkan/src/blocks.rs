@@ -255,6 +255,9 @@ impl Block {
 /// images are created off the recording path and there is no second
 /// allocator to keep in step with.
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(|| Mutex::new(Pool::default()));
+/// Serializes new block creation (`vkAllocateMemory`) without holding `POOL`
+/// across the driver allocation, so `release()` and block hits never stall.
+static CREATE_GATE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Default)]
 struct Pool {
@@ -303,8 +306,26 @@ pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u6
         })
         .map(|(key, block)| (block.allocation.largest_free(), *key))
         .collect();
-    order.sort();
+    if order.len() > 1 {
+        order.sort();
+    }
     order.into_iter().map(|(_, key)| key).collect()
+}
+
+fn try_place_existing(pool: &mut Pool, memory_type: u32, want: u64, request: &Request) -> Option<Placed> {
+    for key in best_fit(&pool.blocks, memory_type, want) {
+        if let Some(block) = pool.blocks.get_mut(&key)
+            && let Some(offset) = block.place(request)
+        {
+            return Some(Placed {
+                key,
+                memory: block.memory,
+                offset,
+                size: want,
+            });
+        }
+    }
+    None
 }
 
 /// Places `request` in a block of `memory_type`, making one when no existing
@@ -316,32 +337,26 @@ pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u6
 /// stubborn page does not fail the allocation while another block has room.
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
     let want = size_class(request.size, CLASS);
-    let mut pool = POOL.lock();
-    for key in best_fit(&pool.blocks, memory_type, want) {
-        if let Some(block) = pool.blocks.get_mut(&key) {
-            if let Some(offset) = block.place(request) {
-                return Ok(Placed {
-                    key,
-                    memory: block.memory,
-                    offset,
-                    size: want,
-                });
-            }
+    {
+        let mut pool = POOL.lock();
+        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
+            return Ok(placed);
         }
     }
-    // No block of this type has room, or every hole is blocked: one
-    // `VkDeviceMemory` of the block size, split from here on. A class above
-    // the block size is its own block, which is why `Request::dedicated`
-    // sends everything above 64 MiB elsewhere.
+    let _creating = CREATE_GATE.lock();
+    {
+        let mut pool = POOL.lock();
+        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
+            return Ok(placed);
+        }
+    }
+    // No block of this type has room, or every hole is blocked: allocate one
+    // `VkDeviceMemory` outside `POOL` so existing frees/hits never wait on
+    // `vkAllocateMemory`.
     let size = BLOCK.max(want);
     // SAFETY: the caller's device is live and `memory_type` is a type the
     // image's own requirements allowed.
     let memory = create(device, memory_type, size)?;
-    let key = Key {
-        memory_type,
-        id: pool.next_id,
-    };
-    pool.next_id += 1;
     let mut block = Block::new(memory, size);
     let Some(offset) = block.place(request) else {
         // A block that cannot hold its own first request would be a leak.
@@ -352,6 +367,12 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
             request.alignment
         ));
     };
+    let mut pool = POOL.lock();
+    let key = Key {
+        memory_type,
+        id: pool.next_id,
+    };
+    pool.next_id += 1;
     pool.blocks.insert(key, block);
     tracing::debug!(
         memory_type,

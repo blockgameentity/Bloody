@@ -190,24 +190,6 @@ pub(super) fn supported_usage(
     usage
 }
 
-/// The optimal-tiling features of `format` on this adapter
-/// (`VkFormatProperties3`, core since 1.3).
-pub(super) fn optimal_features(device: &Device, format: vk::Format) -> vk::FormatFeatureFlags2 {
-    let mut props3 = vk::FormatProperties3::default();
-    let mut props2 = vk::FormatProperties2::default();
-    props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
-    // SAFETY: `device.physical()` belongs to `device.instance()` and both
-    // output structs live for the duration of the call.
-    unsafe {
-        device.instance().get_physical_device_format_properties2(
-            device.physical(),
-            format,
-            &mut props2,
-        );
-    }
-    props3.optimal_tiling_features
-}
-
 /// What a sampled texture is used for, and what an upload needs.
 pub fn default_usage() -> vk::ImageUsageFlags {
     vk::ImageUsageFlags::SAMPLED

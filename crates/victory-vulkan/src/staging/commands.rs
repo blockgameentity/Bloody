@@ -27,6 +27,11 @@ use crate::image::Image;
 /// Records the copies `region` (each from `buffer` into one level of `image`,
 /// which is in `from`) on `cb`, ending with the image sampled-readable. One
 /// barrier pair for all of them: a texture's levels travel together.
+///
+/// When `transfer_only` is `true`, the image is freshly `UNDEFINED` and
+/// uploaded on the async transfer queue, so only transfer-queue-valid stages
+/// and accesses (`NONE -> ALL_TRANSFER -> NONE`) are used and cross-queue
+/// visibility is established by the staging timeline semaphore.
 pub(super) fn record(
     device: &Device,
     cb: vk::CommandBuffer,
@@ -34,6 +39,7 @@ pub(super) fn record(
     from: vk::ImageLayout,
     region: &[vk::BufferImageCopy],
     buffer: vk::Buffer,
+    transfer_only: bool,
 ) -> Result<(), String> {
     let range = vk::ImageSubresourceRange::default()
         .aspect_mask(image.aspects())
@@ -52,6 +58,7 @@ pub(super) fn record(
             from,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             true,
+            transfer_only,
         );
     } else {
         barrier1(
@@ -62,6 +69,7 @@ pub(super) fn record(
             from,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             true,
+            transfer_only,
         );
     }
     // SAFETY: recording is open; the image is made with `TRANSFER_DST` and is
@@ -85,6 +93,7 @@ pub(super) fn record(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             false,
+            transfer_only,
         );
     } else {
         barrier1(
@@ -95,6 +104,7 @@ pub(super) fn record(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             false,
+            transfer_only,
         );
     }
     commands.end()
@@ -102,6 +112,7 @@ pub(super) fn record(
 
 /// `opening`: before the copy (everything earlier -> the transfer), else
 /// after it (the transfer -> everything later).
+#[allow(clippy::too_many_arguments)]
 fn barrier2(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -110,22 +121,34 @@ fn barrier2(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
     opening: bool,
+    transfer_only: bool,
 ) {
     use vk::PipelineStageFlags2 as S;
-    let (src, dst, src_access, dst_access) = if opening {
-        (
+    let (src, dst, src_access, dst_access) = match (opening, transfer_only) {
+        (true, true) => (
+            S::NONE,
+            S::ALL_TRANSFER,
+            vk::AccessFlags2::NONE,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        ),
+        (false, true) => (
+            S::ALL_TRANSFER,
+            S::NONE,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::AccessFlags2::NONE,
+        ),
+        (true, false) => (
             S::ALL_COMMANDS,
             S::ALL_TRANSFER,
             ALL_WRITES,
             vk::AccessFlags2::TRANSFER_WRITE,
-        )
-    } else {
-        (
+        ),
+        (false, false) => (
             S::ALL_TRANSFER,
             S::ALL_COMMANDS,
             vk::AccessFlags2::TRANSFER_WRITE,
             ALL_READS,
-        )
+        ),
     };
     let barrier = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src)
@@ -145,6 +168,7 @@ fn barrier2(
 }
 
 /// The version-1 spelling of [`barrier2`].
+#[allow(clippy::too_many_arguments)]
 fn barrier1(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -153,24 +177,36 @@ fn barrier1(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
     opening: bool,
+    transfer_only: bool,
 ) {
     use vk::PipelineStageFlags as S;
-    let (src, dst, src_access, dst_access) = if opening {
-        (
+    let (src, dst, src_access, dst_access) = match (opening, transfer_only) {
+        (true, true) => (
+            S::TOP_OF_PIPE,
+            S::TRANSFER,
+            vk::AccessFlags::empty(),
+            vk::AccessFlags::TRANSFER_WRITE,
+        ),
+        (false, true) => (
+            S::TRANSFER,
+            S::BOTTOM_OF_PIPE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::empty(),
+        ),
+        (true, false) => (
             S::ALL_COMMANDS,
             S::TRANSFER,
             vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::TRANSFER_WRITE,
-        )
-    } else {
-        (
+        ),
+        (false, false) => (
             S::TRANSFER,
             S::ALL_COMMANDS,
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::MEMORY_READ
                 | vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::TRANSFER_READ,
-        )
+        ),
     };
     let barrier = [vk::ImageMemoryBarrier::default()
         .src_access_mask(src_access)

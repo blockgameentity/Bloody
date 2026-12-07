@@ -43,9 +43,9 @@ impl Sem {
     }
 }
 
-/// Submits `buffers` on the device's queue, waiting for `waits` and
-/// signalling `signals`, with `fence` (null for none). The caller holds the
-/// queue lock.
+/// Submits `buffers` on the device's primary queue, waiting for `waits` (plus
+/// any pending async staging transfer barrier) and signalling `signals`, with
+/// `fence` (null for none). The caller holds the queue lock.
 pub fn submit(
     device: &Device,
     buffers: &[vk::CommandBuffer],
@@ -53,8 +53,42 @@ pub fn submit(
     signals: &[Sem],
     fence: vk::Fence,
 ) -> Result<(), String> {
+    if let Some((sem, val)) = device.pending_transfer_wait() {
+        let mut all_waits = Vec::with_capacity(waits.len() + 1);
+        all_waits.extend_from_slice(waits);
+        all_waits.push(Sem::timeline(sem, val));
+        submit_raw(device, device.queue(), buffers, &all_waits, signals, fence)?;
+        device.mark_transfer_waited(val);
+        Ok(())
+    } else {
+        submit_raw(device, device.queue(), buffers, waits, signals, fence)
+    }
+}
+
+/// Submits `buffers` on an explicit `queue` (for example the async transfer
+/// queue), waiting for `waits` and signalling `signals`, without injecting a
+/// self-wait on pending transfer uploads. The caller holds `queue`'s lock.
+pub fn submit_on(
+    device: &Device,
+    queue: vk::Queue,
+    buffers: &[vk::CommandBuffer],
+    waits: &[Sem],
+    signals: &[Sem],
+    fence: vk::Fence,
+) -> Result<(), String> {
+    submit_raw(device, queue, buffers, waits, signals, fence)
+}
+
+fn submit_raw(
+    device: &Device,
+    queue: vk::Queue,
+    buffers: &[vk::CommandBuffer],
+    waits: &[Sem],
+    signals: &[Sem],
+    fence: vk::Fence,
+) -> Result<(), String> {
     if !device.extensions.synchronization2 {
-        return submit_v1(device, buffers, waits, signals, fence);
+        return submit_v1(device, queue, buffers, waits, signals, fence);
     }
     let wait_infos: Vec<_> = waits.iter().map(|s| s.info()).collect();
     let signal_infos: Vec<_> = signals.iter().map(|s| s.info()).collect();
@@ -66,20 +100,17 @@ pub fn submit(
         .wait_semaphore_infos(&wait_infos)
         .command_buffer_infos(&buffer_infos)
         .signal_semaphore_infos(&signal_infos);
-    // SAFETY: the queue is this device's and its lock is held by the caller;
+    // SAFETY: `queue` is this device's and its lock is held by the caller;
     // the infos are locals that outlive the call, and the buffers were
     // recorded before they got here.
-    unsafe {
-        device
-            .device()
-            .queue_submit2(device.queue(), &[info], fence)
-    }
-    .map_err(|e| format!("vkQueueSubmit2: {e}"))
+    unsafe { device.device().queue_submit2(queue, &[info], fence) }
+        .map_err(|e| format!("vkQueueSubmit2: {e}"))
 }
 
-/// The v1 form of [`submit`], for a device with no `synchronization2`.
+/// The v1 form of [`submit_raw`], for a device with no `synchronization2`.
 fn submit_v1(
     device: &Device,
+    queue: vk::Queue,
     buffers: &[vk::CommandBuffer],
     waits: &[Sem],
     signals: &[Sem],
@@ -99,13 +130,9 @@ fn submit_v1(
         .command_buffers(buffers)
         .signal_semaphores(&signal_semaphores);
     submit.p_next = std::ptr::from_ref(&timeline).cast();
-    // SAFETY: as `submit`.
-    unsafe {
-        device
-            .device()
-            .queue_submit(device.queue(), &[submit], fence)
-    }
-    .map_err(|e| format!("vkQueueSubmit: {e}"))
+    // SAFETY: as `submit_raw`.
+    unsafe { device.device().queue_submit(queue, &[submit], fence) }
+        .map_err(|e| format!("vkQueueSubmit: {e}"))
 }
 
 #[cfg(test)]

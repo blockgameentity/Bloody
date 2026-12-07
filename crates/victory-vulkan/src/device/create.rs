@@ -36,6 +36,9 @@ pub struct Device {
     subgroup_size: u32,
     pub(super) queue_access: parking_lot::Mutex<()>,
     pub(crate) uploads: std::sync::OnceLock<Result<crate::staging::Uploads, String>>,
+    pub(super) transfer: Option<queue::TransferQueue>,
+    pub(super) transfer_sync: queue::TransferSync,
+    pub(super) device_cache: queue::DeviceCache,
 }
 
 impl Device {
@@ -104,39 +107,6 @@ impl Device {
     /// The adapter's default subgroup width (`VkPhysicalDeviceSubgroupProperties::subgroupSize`).
     pub fn subgroup_size(&self) -> u32 {
         self.subgroup_size
-    }
-
-    /// O12: Discovers dedicated async compute (`COMPUTE && !GRAPHICS`) and
-    /// dedicated DMA transfer (`TRANSFER && !GRAPHICS && !COMPUTE`) queue
-    /// families on this adapter, if present.
-    pub fn async_queue_families(&self) -> (Option<u32>, Option<u32>) {
-        // SAFETY: `physical` belongs to `instance`.
-        let families = unsafe {
-            self.instance
-                .get_physical_device_queue_family_properties(self.physical)
-        };
-        let mut compute = None;
-        let mut transfer = None;
-        for (i, props) in families.iter().enumerate() {
-            if props.queue_count == 0 {
-                continue;
-            }
-            let f = props.queue_flags;
-            if compute.is_none()
-                && f.contains(vk::QueueFlags::COMPUTE)
-                && !f.contains(vk::QueueFlags::GRAPHICS)
-            {
-                compute = Some(i as u32);
-            }
-            if transfer.is_none()
-                && f.contains(vk::QueueFlags::TRANSFER)
-                && !f.contains(vk::QueueFlags::GRAPHICS)
-                && !f.contains(vk::QueueFlags::COMPUTE)
-            {
-                transfer = Some(i as u32);
-            }
-        }
-        (compute, transfer)
     }
 
     /// The adapter's name, as the driver reports it.
@@ -256,7 +226,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         tracing::info!("no validation layer: this run cannot see a VUID, and cannot reproduce one");
     }
 
-    let (logical, queue, extensions) = match open(&instance, &chosen) {
+    let (logical, queue, transfer, extensions) = match open(&instance, &chosen) {
         Ok(opened) => opened,
         Err(e) => {
             adapter::close(&instance);
@@ -265,6 +235,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     };
 
     let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
+    let device_cache = queue::DeviceCache::query(&instance, chosen.physical, extensions.maintenance4);
 
     Ok(Some(Device {
         extensions,
@@ -276,18 +247,40 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         subgroup_size,
         queue_access: parking_lot::Mutex::new(()),
         uploads: std::sync::OnceLock::new(),
+        transfer,
+        transfer_sync: queue::TransferSync::default(),
+        device_cache,
     }))
 }
 
-/// The logical device with its single queue.
+/// The logical device with its primary queue and optional async transfer queue.
 fn open(
     instance: &ash::Instance,
     chosen: &Chosen,
-) -> Result<(ash::Device, vk::Queue, Extensions), String> {
-    // The create info borrows the priority, so it lives until the device is
-    // made.
-    let priorities = [queue::PRIORITY];
-    let queue_info = [queue::create_info(chosen.family, &priorities)];
+) -> Result<(ash::Device, vk::Queue, Option<queue::TransferQueue>, Extensions), String> {
+    // SAFETY: `chosen.physical` was enumerated from `instance`.
+    let families = unsafe { instance.get_physical_device_queue_family_properties(chosen.physical) };
+    let transfer_plan = if std::env::var_os("VICTORY_ASYNC_TRANSFER").is_some_and(|v| v == "0") {
+        None
+    } else {
+        queue::transfer_plan(&families, chosen.family)
+    };
+    let single_prio = [queue::PRIORITY];
+    let dual_prios = [queue::PRIORITY, queue::TRANSFER_PRIORITY];
+    let xfer_prio = [queue::TRANSFER_PRIORITY];
+    let mut queue_info = Vec::with_capacity(2);
+    match transfer_plan {
+        Some(p) if !p.dedicated_family => {
+            queue_info.push(queue::create_info(chosen.family, &dual_prios));
+        }
+        Some(p) => {
+            queue_info.push(queue::create_info(chosen.family, &single_prio));
+            queue_info.push(queue::create_info(p.family, &xfer_prio));
+        }
+        None => {
+            queue_info.push(queue::create_info(chosen.family, &single_prio));
+        }
+    }
 
     // The backend asks for two extensions, and *asks for them here*: a
     // function ash only resolves when the extension is enabled is a hard
@@ -584,8 +577,23 @@ fn open(
         return Err("the adapter does not offer dynamic rendering (Vulkan 1.3)".to_owned());
     }
     extensions.log();
-    // SAFETY: the queue belongs to a device this function just created, and
-    // index 0 was asked for by its only queue create info.
+    // SAFETY: the queues belong to the device just created and match the
+    // `VkDeviceQueueCreateInfo` slice passed to `vkCreateDevice`.
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };
-    Ok((device, queue, extensions))
+    let transfer = transfer_plan.map(|p| {
+        let q = unsafe { device.get_device_queue(p.family, p.queue_index) };
+        tracing::info!(
+            transfer_family = p.family,
+            queue_index = p.queue_index,
+            dedicated_family = p.dedicated_family,
+            "async transfer queue enabled (VICTORY_ASYNC_TRANSFER=0 to disable)"
+        );
+        queue::TransferQueue {
+            family: p.family,
+            queue: q,
+            dedicated_family: p.dedicated_family,
+            access: parking_lot::Mutex::new(()),
+        }
+    });
+    Ok((device, queue, transfer, extensions))
 }

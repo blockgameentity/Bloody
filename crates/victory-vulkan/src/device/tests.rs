@@ -56,7 +56,9 @@ fn a_device_is_created_and_dropped() {
     };
     assert_ne!(device.physical(), vk::PhysicalDevice::null());
     assert_ne!(device.queue(), vk::Queue::null());
+    assert_ne!(device.transfer_queue(), vk::Queue::null());
     assert!(device.queue_family() < 64, "{}", device.queue_family());
+    assert!(device.transfer_family() < 64, "{}", device.transfer_family());
     // Dropping closes the device and the instance behind it; a second
     // creation proves the instance is reusable afterwards.
     drop(device);
@@ -87,4 +89,57 @@ fn the_dynamic_state_groups_are_recorded_and_described() {
     assert!(!e.gpl_fast_linking || e.graphics_pipeline_library);
     // `vkCmdSetDepthClipEnableEXT` needs the feature behind it as well.
     assert!(!e.eds3.depth_clip_enable || e.depth_clip_enable);
+}
+
+#[test]
+fn transfer_plan_prefers_dedicated_family_then_second_graphics_queue() {
+    use super::queue::{TransferPlan, transfer_plan};
+    let qf = |flags: vk::QueueFlags, count: u32| {
+        vk::QueueFamilyProperties::default()
+            .queue_flags(flags)
+            .queue_count(count)
+    };
+    let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+    let compute = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+    let transfer_only = vk::QueueFlags::TRANSFER;
+
+    // Adapter with dedicated DMA transfer family (e.g. RTX 4090)
+    let rtx = [qf(all, 16), qf(transfer_only, 2), qf(compute, 8)];
+    assert_eq!(
+        transfer_plan(&rtx, 0),
+        Some(TransferPlan {
+            family: 1,
+            queue_index: 0,
+            dedicated_family: true,
+        })
+    );
+
+    // Adapter without dedicated transfer family, but >= 2 graphics queues
+    let dual = [qf(all, 4), qf(compute, 2)];
+    assert_eq!(
+        transfer_plan(&dual, 0),
+        Some(TransferPlan {
+            family: 0,
+            queue_index: 1,
+            dedicated_family: false,
+        })
+    );
+
+    // Single-queue adapter
+    let single = [qf(all, 1)];
+    assert_eq!(transfer_plan(&single, 0), None);
+}
+
+#[test]
+fn transfer_sync_tracks_pending_uploads_lock_free() {
+    use std::sync::atomic::Ordering;
+    use ash::vk::Handle as _;
+    let sync = super::queue::TransferSync::default();
+    sync.semaphore.store(0x1234, Ordering::Release);
+    sync.submitted.fetch_max(3, Ordering::Release);
+    assert_eq!(sync.submitted.load(Ordering::Acquire), 3);
+    assert_eq!(sync.waited.load(Ordering::Acquire), 0);
+    sync.waited.fetch_max(3, Ordering::Release);
+    assert_eq!(sync.waited.load(Ordering::Acquire), 3);
+    assert_eq!(vk::Semaphore::from_raw(sync.semaphore.load(Ordering::Acquire)).as_raw(), 0x1234);
 }

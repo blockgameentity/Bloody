@@ -158,6 +158,11 @@ struct Submit {
     pool: vk::CommandPool,
     /// `(timeline value, buffer)`: reusable once the timeline reached it.
     free: Vec<(u64, vk::CommandBuffer)>,
+    transfer_pool: Option<vk::CommandPool>,
+    free_transfer: Vec<(u64, vk::CommandBuffer)>,
+    /// Highest timeline value submitted on `device.queue()`, awaited before
+    /// the next async transfer submission so signals stay strictly monotonic.
+    last_graphics_value: u64,
     next: u64,
 }
 
@@ -211,22 +216,41 @@ impl Uploads {
         let ring = HostBuffer::new(device, capacity)?;
         let overflow_max = env_mib("VICTORY_STAGING_OVERFLOW_MIB", 512, 0, 16384) << 20;
         let timeline = Timeline::new(device)?;
-        let info = vk::CommandPoolCreateInfo::default()
-            .flags(
-                vk::CommandPoolCreateFlags::TRANSIENT
-                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-            )
-            .queue_family_index(device.queue_family());
-        // SAFETY: the family is this device's own.
-        let pool = unsafe { device.device().create_command_pool(&info, None) }
-            .map_err(|e| format!("vkCreateCommandPool (staging): {e}"))?;
+        device.register_transfer_timeline(timeline.handle());
+        let create_pool = |family: u32| -> Result<vk::CommandPool, String> {
+            let info = vk::CommandPoolCreateInfo::default()
+                .flags(
+                    vk::CommandPoolCreateFlags::TRANSIENT
+                        | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                )
+                .queue_family_index(family);
+            // SAFETY: `family` belongs to `device`.
+            unsafe { device.device().create_command_pool(&info, None) }
+                .map_err(|e| format!("vkCreateCommandPool (staging): {e}"))
+        };
+        let pool = create_pool(device.queue_family())?;
+        let transfer_pool = if device.has_dedicated_transfer_family() {
+            match create_pool(device.transfer_family()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    // SAFETY: `pool` was created just above and is unused.
+                    unsafe { device.device().destroy_command_pool(pool, None) };
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         RING_BYTES.store(capacity, Relaxed);
         tracing::info!(
             capacity_mib = capacity >> 20,
             kind = ?ring.kind(),
             offset_align = limits.offset,
             row_pitch_align = limits.row_pitch,
-            "texture uploads: staging ring (vkCmdCopyBufferToImage on the title's queue, no HOST_TRANSFER)"
+            async_transfer = device.has_async_transfer(),
+            dedicated_transfer_family = device.has_dedicated_transfer_family(),
+            transfer_family = device.transfer_family(),
+            "texture uploads: staging ring (vkCmdCopyBufferToImage, no HOST_TRANSFER)"
         );
         Ok(Uploads {
             device: device.device().clone(),
@@ -242,6 +266,9 @@ impl Uploads {
             submit: Mutex::new(Submit {
                 pool,
                 free: Vec::new(),
+                transfer_pool,
+                free_transfer: Vec::new(),
+                last_graphics_value: 0,
                 next: 0,
             }),
             timeline,
@@ -534,8 +561,11 @@ impl Drop for Uploads {
         // everything below is ours. Idle first: a copy may still be reading.
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device
-                .destroy_command_pool(self.submit.get_mut().pool, None);
+            let submit = self.submit.get_mut();
+            self.device.destroy_command_pool(submit.pool, None);
+            if let Some(pool) = submit.transfer_pool {
+                self.device.destroy_command_pool(pool, None);
+            }
             for o in self.state.get_mut().overflow.drain(..) {
                 if let Some(buffer) = Arc::into_inner(o.buffer) {
                     buffer.destroy(&self.device);
