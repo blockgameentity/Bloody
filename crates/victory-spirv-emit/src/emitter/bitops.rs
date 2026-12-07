@@ -347,10 +347,12 @@ impl<'a> Emitter<'a> {
         let u64_ = b.int(64, false);
         let i64_ = b.int(64, true);
         let u32_ = self.types.u32_;
-        let (low, high) = self.pair(b, inst, v.src[0]);
+        // `v_*rev_b64`/`i64` are reverse-order: `src0` is the 32-bit shift
+        // amount (low 6 bits) and `src1` is the 64-bit register pair.
+        let amount = self.unsigned_bits(b, inst, v.src[0]);
+        let (low, high) = self.pair(b, inst, v.src[1]);
         let joined = self.combine(b, low, high);
         let whole = b.bitcast(u64_, joined);
-        let amount = self.unsigned_bits(b, inst, v.src[1]);
         let sixty_three = b.constant_u32(63);
         let amount32 = b.bitwise_and(u32_, amount, sixty_three);
         let amount = b.uconvert(u64_, amount32);

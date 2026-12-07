@@ -368,7 +368,7 @@ impl<'a> Emitter<'a> {
             // A 64-bit shift of a register pair: `v_lshlrev_b64` and its
             // rightward forms. The pair is one 64-bit value, so the shift is
             // SPIR-V's own.
-            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_b64" => {
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" | "v_ashrrev_b64" => {
                 self.shift64(b, inst, &v, name)?;
                 return Ok(());
             }

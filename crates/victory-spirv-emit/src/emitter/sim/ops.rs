@@ -164,6 +164,7 @@ pub(super) fn exec(
         124 => out(match (&types[&ty], v(2)) {
             (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
             (Ty::Int(64), Val::Double(d)) => Val::Long(d.to_bits()),
+            (Ty::Int(64), Val::Long(l)) => Val::Long(l),
             (Ty::Float, Val::Int(b)) => Val::Float(f32::from_bits(b)),
             (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
             (Ty::Int(32), Val::Int(b)) => int(b),
@@ -264,11 +265,18 @@ pub(super) fn exec(
             Val::Long(l) => Val::Long(if v(3).u() >= 64 { 0 } else { l >> v(3).u() }),
             a => int(if v(3).u() >= 32 { 0 } else { a.u() >> v(3).u() }),
         }),
-        195 => out(int(if v(3).u() >= 32 {
-            (signed(2) >> 31) as u32
-        } else {
-            (signed(2) >> v(3).u()) as u32
-        })),
+        195 => out(match v(2) {
+            Val::Long(l) => Val::Long(if v(3).u() >= 64 {
+                ((l as i64) >> 63) as u64
+            } else {
+                ((l as i64) >> v(3).u()) as u64
+            }),
+            _ => int(if v(3).u() >= 32 {
+                (signed(2) >> 31) as u32
+            } else {
+                (signed(2) >> v(3).u()) as u32
+            }),
+        }),
         196 => out(match v(2) {
             Val::Long(l) => Val::Long(if v(3).u() >= 64 { 0 } else { l << v(3).u() }),
             a => int(if v(3).u() >= 32 { 0 } else { a.u() << v(3).u() }),

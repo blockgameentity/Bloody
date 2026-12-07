@@ -79,11 +79,25 @@ impl<'a> Emitter<'a> {
         let i32_ = self.types.i32_;
         let result = match name {
             "s_mov_b32" | "s_mov_b64" => a,
-            "s_add_u32" | "s_add_i32" => {
+            "s_add_u32" => {
+                let c = self.scalar_operand(b, inst, src[1]);
+                let sum = b.iadd(i32_, a, c);
+                let carry = b.ult(self.types.bool_, sum, a);
+                self.store_bit(b, Reg::Scc, carry);
+                sum
+            }
+            "s_add_i32" => {
                 let c = self.scalar_operand(b, inst, src[1]);
                 b.iadd(i32_, a, c)
             }
-            "s_sub_u32" | "s_sub_i32" => {
+            "s_sub_u32" => {
+                let c = self.scalar_operand(b, inst, src[1]);
+                let diff = b.isub(i32_, a, c);
+                let borrow = b.ult(self.types.bool_, a, c);
+                self.store_bit(b, Reg::Scc, borrow);
+                diff
+            }
+            "s_sub_i32" => {
                 let c = self.scalar_operand(b, inst, src[1]);
                 b.isub(i32_, a, c)
             }
@@ -132,23 +146,63 @@ impl<'a> Emitter<'a> {
             // `s_lshl_b32` / `s_lshr_b32` / `s_ashr_i32`: RDNA2 masks the
             // shift amount to 5 bits (`& 31`), whereas SPIR-V leaves shifts
             // >= 32 undefined (NVIDIA SASS returns 0).
-            "s_lshl_b32" | "s_lshl_b64" => {
+            "s_lshl_b32" => {
                 let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 let mask31 = b.constant_i32(31);
                 let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_left(i32_, a, shift)
             }
-            "s_lshr_b32" | "s_lshr_b64" => {
+            "s_lshr_b32" => {
                 let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 let mask31 = b.constant_i32(31);
                 let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_right_logical(i32_, a, shift)
             }
-            "s_ashr_i32" | "s_ashr_i64" => {
+            "s_ashr_i32" => {
                 let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 let mask31 = b.constant_i32(31);
                 let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_right_arithmetic(i32_, a, shift)
+            }
+            // `s_lshl_b64` / `s_lshr_b64` / `s_ashr_i64`: full 64-bit pair
+            // shift with 6-bit shift count (`& 63`), writing both `dst` and
+            // `dst + 1`.
+            "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                let u32_ = self.types.u32_;
+                let u64_ = b.int(64, false);
+                let i64_ = b.int(64, true);
+                let hi_in = self.high_dword(b, inst, a_reg);
+                let lo_u = b.bitcast(u32_, a);
+                let hi_u = b.bitcast(u32_, hi_in);
+                let lo64 = b.uconvert(u64_, lo_u);
+                let hi64 = b.uconvert(u64_, hi_u);
+                let c32_64 = b.constant_u64(32);
+                let hi_shifted = b.shift_left(u64_, hi64, c32_64);
+                let whole = b.bitwise_or(u64_, lo64, hi_shifted);
+                let raw_sh = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let raw_sh_u = b.bitcast(u32_, raw_sh);
+                let mask63 = b.constant_u32(63);
+                let sh32 = b.bitwise_and(u32_, raw_sh_u, mask63);
+                let sh64 = b.uconvert(u64_, sh32);
+                let shifted = match name {
+                    "s_lshl_b64" => b.shift_left(u64_, whole, sh64),
+                    "s_lshr_b64" => b.shift_right_logical(u64_, whole, sh64),
+                    _ => {
+                        let signed = b.bitcast(i64_, whole);
+                        let res = b.shift_right_arithmetic(i64_, signed, sh64);
+                        b.bitcast(u64_, res)
+                    }
+                };
+                let lo_u32 = b.uconvert(u32_, shifted);
+                let out_lo = b.bitcast(i32_, lo_u32);
+                let dropped = b.shift_right_logical(u64_, shifted, c32_64);
+                let hi_u32 = b.uconvert(u32_, dropped);
+                let out_hi = b.bitcast(i32_, hi_u32);
+                self.store_i32(b, dst, out_lo);
+                if let Reg::S(code) = dst {
+                    self.store_i32(b, Reg::S(code.wrapping_add(1)), out_hi);
+                }
+                return Ok(());
             }
             // `s_bfe_u32`: `(value >> offset) & mask`, where the offset is
             // the low 5 bits and the width the high 5 bits of the control
@@ -596,9 +650,13 @@ impl<'a> Emitter<'a> {
             }
             "s_abs_i32" => self.absolute(b, a),
             "s_absdiff_i32" => {
+                // `|a - c|` without signed 32-bit overflow (`1 - INT_MIN = 0x8000_0001`):
+                // compute `max_signed(a, c) - min_signed(a, c)` in two's complement.
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let d = b.isub(i32_, a, c);
-                self.absolute(b, d)
+                let a_gt = b.sgt(self.types.bool_, a, c);
+                let hi = b.select(i32_, a_gt, a, c);
+                let lo = b.select(i32_, a_gt, c, a);
+                b.isub(i32_, hi, lo)
             }
             "s_getpc_b64" => {
                 // The program counter's value has no host meaning; what the
