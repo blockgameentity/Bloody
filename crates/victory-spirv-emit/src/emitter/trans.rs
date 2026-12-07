@@ -47,6 +47,8 @@ pub enum Glsl {
     FindILsb = 73,
     /// The 0-based index of the most significant set bit, or -1: for a signed
     /// value the highest bit that differs from the sign.
+    /// `x * 2^exp` (`GLSL.std.450` `Ldexp = 71`).
+    Ldexp = 71,
     FindSMsb = 74,
     /// The 0-based index of the most significant set bit of an unsigned value,
     /// or -1.
@@ -89,6 +91,7 @@ impl<'a> Emitter<'a> {
                 | "v_fract_f32"
                 | "v_fma_f32"
                 | "v_mad_f32"
+                | "v_ldexp_f32"
                 | "v_min3_f32"
                 | "v_max3_f32"
                 | "v_med3_f32"
@@ -243,6 +246,11 @@ impl<'a> Emitter<'a> {
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
                 self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+            }
+            "v_ldexp_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
+                let exp = self.src_bits(b, inst, &v, 1);
+                self.glsl(b, f32_, Glsl::Ldexp, &[a, exp])
             }
             "v_min3_f32" | "v_max3_f32" | "v_med3_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;

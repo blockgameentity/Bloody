@@ -113,6 +113,10 @@ impl<'a> Emitter<'a> {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 self.mul_hi_u32(b, a, c)
             }
+            "s_mul_hi_i32" => {
+                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                self.mul_hi_i32(b, a, c)
+            }
             "s_min_u32" | "s_min_i32" | "s_max_u32" | "s_max_i32" => {
                 let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
                 let signed = name.ends_with("i32");

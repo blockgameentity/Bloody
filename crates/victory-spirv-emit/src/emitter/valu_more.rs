@@ -100,6 +100,62 @@ impl<'a> Emitter<'a> {
                 incoming
             }
             "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => self.sub_co_ci(b, inst, v, name)?,
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                let a = self.src_bits(b, inst, v, 0);
+                let c = self.src_bits(b, inst, v, 1);
+                let bool_ = self.types.bool_;
+                let mask16 = b.constant_i32(0xffff);
+                let sixteen = b.constant_i32(16);
+                let (lo, hi) = if name == "v_cvt_pk_u16_u32" {
+                    let lo_hi = b.ugt(bool_, a, mask16);
+                    let hi_hi = b.ugt(bool_, c, mask16);
+                    (
+                        b.select(i32_, lo_hi, mask16, a),
+                        b.select(i32_, hi_hi, mask16, c),
+                    )
+                } else {
+                    let min_i = b.constant_i32(-32768);
+                    let max_i = b.constant_i32(32767);
+                    let clamp_i16 = |b: &mut Builder, x: Id| {
+                        let lt = b.slt(bool_, x, min_i);
+                        let x = b.select(i32_, lt, min_i, x);
+                        let gt = b.sgt(bool_, x, max_i);
+                        let x = b.select(i32_, gt, max_i, x);
+                        b.bitwise_and(i32_, x, mask16)
+                    };
+                    (clamp_i16(b, a), clamp_i16(b, c))
+                };
+                let shifted = b.shift_left(i32_, hi, sixteen);
+                b.bitwise_or(i32_, lo, shifted)
+            }
+            "v_cvt_pknorm_u16_f32" | "v_cvt_pknorm_i16_f32" => {
+                let f32_ = self.types.f32_;
+                let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                let lo_bound = b.constant_f32(if signed { -1.0 } else { 0.0 });
+                let hi_bound = b.constant_f32(1.0);
+                let scale = b.constant_f32(if signed { 32767.0 } else { 65535.0 });
+                let mask16 = b.constant_i32(0xffff);
+                let sixteen = b.constant_i32(16);
+                let mut pack_one = |x: Id| {
+                    let x = self.glsl(b, f32_, super::trans::Glsl::NMax, &[x, lo_bound]);
+                    let x = self.glsl(b, f32_, super::trans::Glsl::NMin, &[x, hi_bound]);
+                    let scaled = b.fmul(f32_, x, scale);
+                    let rounded = self.glsl(b, f32_, super::trans::Glsl::RoundEven, &[scaled]);
+                    let int_val = if signed {
+                        b.convert_f_to_s(i32_, rounded)
+                    } else {
+                        let u = b.convert_f_to_u(self.types.u32_, rounded);
+                        b.bitcast(i32_, u)
+                    };
+                    b.bitwise_and(i32_, int_val, mask16)
+                };
+                let lo = pack_one(a);
+                let hi = pack_one(c);
+                let shifted = b.shift_left(i32_, hi, sixteen);
+                b.bitwise_or(i32_, lo, shifted)
+            }
             _ => return Err(unsupported(inst)),
         })
     }

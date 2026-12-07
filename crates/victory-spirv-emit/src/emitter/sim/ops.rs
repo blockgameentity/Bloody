@@ -56,6 +56,12 @@ fn glsl(which: u32, a: &[Val]) -> Val {
             f(1)
         } else if f(1).is_nan() {
             f(0)
+        } else if f(0) == 0.0 && f(1) == 0.0 {
+            if f(0).is_sign_negative() || f(1).is_sign_negative() {
+                -0.0
+            } else {
+                0.0
+            }
         } else {
             f(0).min(f(1))
         }),
@@ -63,6 +69,12 @@ fn glsl(which: u32, a: &[Val]) -> Val {
             f(1)
         } else if f(1).is_nan() {
             f(0)
+        } else if f(0) == 0.0 && f(1) == 0.0 {
+            if f(0).is_sign_positive() || f(1).is_sign_positive() {
+                0.0
+            } else {
+                -0.0
+            }
         } else {
             f(0).max(f(1))
         }),
@@ -80,6 +92,7 @@ fn glsl(which: u32, a: &[Val]) -> Val {
                 Val::Float(f16_to_f32(bits >> 16)),
             ])
         }
+        71 => float(f(0) * (a[1].u() as i32 as f32).exp2()),
         73 => int(if a[0].u() == 0 {
             u32::MAX
         } else {

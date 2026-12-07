@@ -216,7 +216,9 @@ impl<'a> Emitter<'a> {
             }
             "v_bcnt_u32_b32" => {
                 let a = self.src_bits(b, inst, &v, 0);
-                b.bit_count(i32_, a)
+                let c = self.src_bits(b, inst, &v, 1);
+                let count = b.bit_count(i32_, a);
+                b.iadd(i32_, count, c)
             }
             "v_lshlrev_b32" => {
                 let raw = self.src_bits(b, inst, &v, 0);
@@ -268,12 +270,12 @@ impl<'a> Emitter<'a> {
             "v_min_f32" | "v_max_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                let condition = if name == "v_min_f32" {
-                    b.ford_less_than(bool_, a, c)
+                let op = if name == "v_min_f32" {
+                    super::trans::Glsl::NMin
                 } else {
-                    b.ford_greater_than(bool_, a, c)
+                    super::trans::Glsl::NMax
                 };
-                let picked = b.select(f32_, condition, a, c);
+                let picked = self.glsl(b, f32_, op, &[a, c]);
                 self.output_modifier(b, picked, &v)?
             }
             // `a * b + c`, fused: one instruction on the console and one in
