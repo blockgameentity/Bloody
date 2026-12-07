@@ -39,7 +39,7 @@ pub mod patch;
 pub mod pattern;
 pub mod scan;
 
-pub use binding::{Bindings, Complaint, Look};
+pub use binding::{Bindings, Complaint, Conflict, Look, SwapOffer};
 pub use button::Button;
 pub use glyph::{GlyphError, Replacement};
 pub use key::Key;

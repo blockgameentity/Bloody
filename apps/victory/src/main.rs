@@ -21,6 +21,8 @@ mod shader;
 mod shader_find;
 mod shader_names;
 mod translate;
+mod ux_polish;
+mod ux_runtime;
 mod windowed;
 // The Vulkan half of precompile: every host but Windows, which builds D3D12.
 #[cfg(windows)]

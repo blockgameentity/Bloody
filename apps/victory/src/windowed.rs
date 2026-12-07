@@ -31,17 +31,21 @@ pub struct WindowSink {
     /// the first presented frame (the hand a soak has).
     switches: Mutex<Vec<(std::time::Duration, victory_vulkan::PresentMode)>>,
     first: Mutex<Option<std::time::Instant>>,
+    last_frame: Mutex<Option<std::time::Instant>>,
+    pads: Arc<Option<victory_input::Devices>>,
     /// Lazily-built glyph atlas for the 2D overlay (Rule 2: `None` while hidden).
     atlas: Mutex<Option<victory_vulkan::overlay::GlyphAtlas>>,
 }
 
 impl WindowSink {
-    pub fn new() -> WindowSink {
+    pub fn new(pads: Arc<Option<victory_input::Devices>>) -> WindowSink {
         WindowSink {
             presenter: Mutex::new(None),
             failures: 0.into(),
             switches: Mutex::new(switch_script()),
             first: Mutex::new(None),
+            last_frame: Mutex::new(None),
+            pads,
             atlas: Mutex::new(None),
         }
     }
@@ -104,6 +108,50 @@ impl Sink for WindowSink {
                 }
             }
         }
+        let now = std::time::Instant::now();
+        let dt_ms = {
+            let mut last = self.last_frame.lock();
+            let dt = last
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            *last = Some(now);
+            dt
+        };
+        let held_keys = title::shared().held_keys();
+        let (pad_count, pad_buttons, pad_left, pad_right, pad_triggers) = match self.pads.as_ref() {
+            Some(devices) => {
+                let pads = devices.pads();
+                let mut buttons = 0u32;
+                let (mut lx, mut ly, mut rx, mut ry) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let (mut lt, mut rt) = (0.0f32, 0.0f32);
+                for p in &pads {
+                    buttons |= u32::from(p.buttons);
+                    let plx = f32::from(p.left.0) / 32767.0;
+                    let ply = f32::from(p.left.1) / 32767.0;
+                    let prx = f32::from(p.right.0) / 32767.0;
+                    let pry = f32::from(p.right.1) / 32767.0;
+                    if plx.abs() > lx.abs() { lx = plx; }
+                    if ply.abs() > ly.abs() { ly = ply; }
+                    if prx.abs() > rx.abs() { rx = prx; }
+                    if pry.abs() > ry.abs() { ry = pry; }
+                    lt = lt.max(f32::from(p.left_trigger) / 255.0);
+                    rt = rt.max(f32::from(p.right_trigger) / 255.0);
+                }
+                (pads.len(), buttons, (lx, ly), (rx, ry), (lt, rt))
+            }
+            None => (0, 0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)),
+        };
+        crate::ux_runtime::on_frame(
+            presenter,
+            dt_ms,
+            &held_keys,
+            pad_count,
+            pad_buttons,
+            pad_left,
+            pad_right,
+            pad_triggers,
+        );
+
         let win_size = title::shared().size();
         let test_spike = overlay_test_enabled();
         let presented = if test_spike {
@@ -151,12 +199,12 @@ pub enum Hosted {
 /// The host's input for the title's GameInput: gamepads from `victory-input`
 /// (gilrs), keys from the window's own events while it has focus.
 struct HostInput {
-    pads: Option<victory_input::Devices>,
+    pads: Arc<Option<victory_input::Devices>>,
 }
 
 impl victory_hle::modules::gameinput::Live for HostInput {
     fn pads(&self) -> Vec<victory_hle::modules::gameinput::HostPad> {
-        let Some(devices) = &self.pads else {
+        let Some(devices) = self.pads.as_ref() else {
             return Vec::new();
         };
         devices
@@ -181,14 +229,15 @@ impl victory_hle::modules::gameinput::Live for HostInput {
 /// before the title starts, because its GameInput chooses its source once, at
 /// the first call. (`VICTORY_PAD` set keeps the scripted pad regardless.)
 pub fn prepare() {
-    victory_gpu::window::install(Box::new(WindowSink::new()));
-    let pads = match victory_input::Devices::gamepads_only() {
+    let pads = Arc::new(match victory_input::Devices::gamepads_only() {
         Ok(devices) => Some(devices),
         Err(why) => {
             tracing::warn!(%why, "no gamepad system: the keyboard is the only input");
             None
         }
-    };
+    });
+    crate::ux_runtime::init();
+    victory_gpu::window::install(Box::new(WindowSink::new(Arc::clone(&pads))));
     victory_hle::modules::gameinput::install_live(Box::new(HostInput { pads }));
 }
 

@@ -112,6 +112,21 @@ pub struct Complaint {
     pub what: String,
 }
 
+/// A duplicate key assignment where two or more buttons share the same key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub key: Key,
+    pub buttons: Vec<Button>,
+}
+
+/// A swap offer produced when binding `target` to a `key` already owned by `existing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapOffer {
+    pub target: Button,
+    pub existing: Button,
+    pub key: Key,
+}
+
 /// The bindings in force.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bindings {
@@ -223,6 +238,50 @@ impl Bindings {
         out.push_str(&format!("invert_y = {}\n", self.look.invert_y));
         out
     }
+
+    /// Returns every non-`None` key bound to two or more buttons.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        let mut by_key: BTreeMap<Key, Vec<Button>> = BTreeMap::new();
+        for button in Button::ALL {
+            let key = self.key(button);
+            if key != Key::None {
+                by_key.entry(key).or_default().push(button);
+            }
+        }
+        by_key
+            .into_iter()
+            .filter(|(_, buttons)| buttons.len() > 1)
+            .map(|(key, buttons)| Conflict { key, buttons })
+            .collect()
+    }
+
+    /// Checks whether assigning `key` to `target` would conflict with another
+    /// button already bound to `key`, returning a [`SwapOffer`] if so.
+    pub fn conflict_for(&self, target: Button, key: Key) -> Option<SwapOffer> {
+        if key == Key::None {
+            return None;
+        }
+        Button::ALL
+            .into_iter()
+            .find(|&b| b != target && self.key(b) == key)
+            .map(|existing| SwapOffer {
+                target,
+                existing,
+                key,
+            })
+    }
+
+    /// Binds `target` to `key`; if another button `existing` already owns `key`,
+    /// swaps `existing` to `target`'s previous key so no duplicate binding is created.
+    pub fn bind_with_swap(&mut self, target: Button, key: Key) -> Option<SwapOffer> {
+        let prev = self.key(target);
+        let offer = self.conflict_for(target, key);
+        if let Some(swap) = offer {
+            self.bind(swap.existing, prev);
+        }
+        self.bind(target, key);
+        offer
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +357,32 @@ mod tests {
     #[test]
     fn a_missing_file_is_the_defaults() {
         assert!(Bindings::load(Path::new("/nonexistent/input.toml")).is_default());
+    }
+
+    #[test]
+    fn duplicate_bindings_are_detected_and_swap_resolves_conflicts() {
+        let mut b = Bindings::default();
+        assert!(b.conflicts().is_empty());
+        // Directly creating a duplicate binding surfaces in `conflicts()`.
+        b.bind(Button::B, Key::Space);
+        let conflicts = b.conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key, Key::Space);
+        assert_eq!(conflicts[0].buttons, vec![Button::A, Button::B]);
+
+        // Fresh default: `bind_with_swap` swaps A (Space) and B (LeftShift) cleanly.
+        let mut clean = Bindings::default();
+        let offer = clean.bind_with_swap(Button::B, Key::Space);
+        assert_eq!(
+            offer,
+            Some(SwapOffer {
+                target: Button::B,
+                existing: Button::A,
+                key: Key::Space,
+            })
+        );
+        assert_eq!(clean.key(Button::B), Key::Space);
+        assert_eq!(clean.key(Button::A), Key::LeftShift);
+        assert!(clean.conflicts().is_empty());
     }
 }

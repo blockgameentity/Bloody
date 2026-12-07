@@ -34,10 +34,14 @@ struct Queue {
 
 static QUEUE: OnceLock<Queue> = OnceLock::new();
 
+/// Opt-in (`VICTORY_PHYS_PREIMPORT=1`): eager background pinning of untouched
+/// `memfd_xmem` backings caused 46x slower `import_vulkan` under pinned-memory
+/// pressure (`world-rel-103` vs `world-rel-104`), so on-demand `phys::CHUNKS`
+/// + `import_dedup` is the default.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        mode() == Mode::On && !std::env::var_os("VICTORY_PHYS_PREIMPORT").is_some_and(|v| v == "0")
+        mode() == Mode::On && std::env::var_os("VICTORY_PHYS_PREIMPORT").is_some_and(|v| v == "1")
     })
 }
 
