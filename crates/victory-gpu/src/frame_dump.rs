@@ -232,6 +232,12 @@ struct DrawRecord {
     param_offset: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum Slot4Value {
+    Constants([u32; 2]),
+    Address(u64),
+}
+
 struct FrameState {
     passes: Vec<PassRecord>,
     dispatches: usize,
@@ -244,7 +250,7 @@ struct FrameState {
     queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
     queued_roots: Vec<String>,
     last_pass_metas: Vec<PassTargetMeta>,
-    root_constants_slot4: HashMap<u64, [u32; 2]>,
+    root_constants_slot4: HashMap<u64, Slot4Value>,
 }
 
 impl FrameState {
@@ -272,7 +278,19 @@ pub(crate) fn record_root_constants_slot4(offset: u32, words: [u32; 2]) {
     state()
         .lock()
         .root_constants_slot4
-        .insert(u64::from(offset), words);
+        .insert(u64::from(offset), Slot4Value::Constants(words));
+}
+
+/// Records a `Root::Address` on `slot 4` at parameter-ring offset `offset`
+/// so `frame-dump.txt` distinguishes `Root::Address` (`r4=addr`) from `Root::None`.
+pub(crate) fn record_root_address_slot4(offset: u32, addr: u64) {
+    if dump_path().is_none() {
+        return;
+    }
+    state()
+        .lock()
+        .root_constants_slot4
+        .insert(u64::from(offset), Slot4Value::Address(addr));
 }
 
 static STATE: OnceLock<Mutex<FrameState>> = OnceLock::new();
@@ -625,8 +643,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
             let rc4_str = off
                 .and_then(|o| rc4_map.get(&o))
-                .map_or_else(String::new, |[w0, w1]| {
-                    format!(" rc4=[{w0:#x},{w1:#x}]")
+                .map_or_else(String::new, |v| match *v {
+                    Slot4Value::Constants([w0, w1]) => format!(" rc4=[{w0:#x},{w1:#x}]"),
+                    Slot4Value::Address(addr) => format!(" r4={addr:#x}"),
                 });
             let range = if k.kind == "draw_indexed" {
                 format!(" first={} base={}", k.first_index, k.vertex_offset)

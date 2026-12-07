@@ -60,6 +60,10 @@ struct Tables {
     /// compute `[1]`), so `SetPipelineState` / `OMSetRenderTargets` on one
     /// list never rebinds another concurrently-recording thread's root slice.
     offsets: HashMap<usize, [Option<u32>; 2]>,
+    /// Currently bound root signature handle per command list (`[0]` graphics,
+    /// `[1]` compute): per D3D12/D3D12X, re-binding the same signature is a
+    /// no-op that preserves existing root arguments and inline constants.
+    sigs: HashMap<usize, [usize; 2]>,
     /// Most recent graphics/compute snapshot for [`publish`] (`queue.rs`) and
     /// [`parameters`] (`frame_dump`).
     last: [[Root; SLOTS]; 2],
@@ -71,6 +75,7 @@ impl Tables {
             lists: HashMap::new(),
             constants: HashMap::new(),
             offsets: HashMap::new(),
+            sigs: HashMap::new(),
             last: [[Root::None; SLOTS]; 2],
         }
     }
@@ -186,8 +191,30 @@ pub(crate) fn clear_list(list: super::This) {
     with_tables(|t| {
         t.lists.remove(&id);
         t.offsets.remove(&id);
+        t.sigs.remove(&id);
         t.constants.retain(|&(l, _, _), _| l != id);
     });
+}
+
+/// Binds `sig` as the graphics or compute root signature on `list`.
+/// Per D3D12/D3D12X, re-binding the **same** signature is a no-op and preserves
+/// existing root arguments & inline constants; only a different signature clears them.
+pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::This) {
+    let id = list as usize;
+    let w = which(compute);
+    let sig_id = sig as usize;
+    let changed = with_tables(|t| {
+        let entry = t.sigs.entry(id).or_insert([0, 0]);
+        if entry[w] == sig_id {
+            false
+        } else {
+            entry[w] = sig_id;
+            true
+        }
+    });
+    if changed {
+        clear_kind(list, compute);
+    }
 }
 
 /// Clears the graphics or compute root arguments for `list` (root-sig change).
@@ -467,6 +494,8 @@ fn publish_graphics(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> u32 {
     let at = victory_vulkan::pipeline::write_parameters(&device_words(roots, consts));
     if let Some((_, words, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
         crate::frame_dump::record_root_constants_slot4(at, [words[0], words[1]]);
+    } else if let Root::Address(addr) = roots[4] {
+        crate::frame_dump::record_root_address_slot4(at, addr);
     }
     at
 }
@@ -602,5 +631,36 @@ mod tests {
         stamp_table_slots(buf.as_ptr() as u64);
         assert_eq!(buf[0][4], 0x0010_0000, "slot 0 stamped");
         assert_eq!(buf[2][4], sentinel, "slot 2 past float data untouched");
+    }
+
+    #[test]
+    fn same_root_signature_preserves_slot4_constants_and_different_clears() {
+        let list = 0x2001 as super::super::This;
+        let sig_a = 0xAA00 as super::super::This;
+        let sig_b = 0xBB00 as super::super::This;
+        clear_list(list);
+
+        // Bind sig_a and set graphics slot-4 inline constants + compute slot-2.
+        set_root_signature(list, false, sig_a);
+        set_constants_for(list, false, 4, 0, &[0x1000_3493, 0x02d3_ad30]);
+        set_for(list, true, 2, 0xCAFE_0000, false);
+
+        // Re-binding the SAME root signature must preserve slot-4 constants.
+        set_root_signature(list, false, sig_a);
+        with_tables(|t| {
+            assert_eq!(t.lists[&(list as usize)][0][4], Root::Constants);
+            let &(words, len) = t.constants.get(&(list as usize, 0, 4)).expect("rc4 kept");
+            assert_eq!((words[0], words[1], len), (0x1000_3493, 0x02d3_ad30, 2));
+        });
+
+        // Binding a DIFFERENT root signature clears graphics slot-4 but keeps compute.
+        set_root_signature(list, false, sig_b);
+        with_tables(|t| {
+            assert_eq!(t.lists[&(list as usize)][0][4], Root::None);
+            assert!(!t.constants.contains_key(&(list as usize, 0, 4)));
+            assert_eq!(t.lists[&(list as usize)][1][2], Root::Address(0xCAFE_0000));
+        });
+
+        drop_list(list);
     }
 }

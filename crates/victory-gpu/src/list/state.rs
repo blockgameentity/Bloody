@@ -237,15 +237,15 @@ pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
     super::heap_roots::set(unsafe { std::slice::from_raw_parts(heaps, count as usize) });
 }
 
-/// `SetComputeRootSignature` / `SetGraphicsRootSignature`: clear that point's
-/// root arguments for `this` list so stale slots from an earlier signature do
-/// not outlive it.
-pub(super) extern "win64" fn compute_root_signature(this: This, _: This) {
-    super::roots::clear_kind(this, true);
+/// `SetComputeRootSignature` / `SetGraphicsRootSignature`: only clear that
+/// bind point's root arguments when the signature handle actually changes
+/// (per D3D12/D3D12X, re-binding the same signature preserves inline constants).
+pub(super) extern "win64" fn compute_root_signature(this: This, sig: This) {
+    super::roots::set_root_signature(this, true, sig);
 }
 
-pub(super) extern "win64" fn graphics_root_signature(this: This, _: This) {
-    super::roots::clear_kind(this, false);
+pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
+    super::roots::set_root_signature(this, false, sig);
 }
 
 /// One root argument, recorded and published: `(slot, address)` becomes part
