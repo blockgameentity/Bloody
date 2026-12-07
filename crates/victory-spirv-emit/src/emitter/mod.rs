@@ -374,8 +374,9 @@ impl<'a> Emitter<'a> {
         let (storage_var, storage_image) =
             if matches!(stage, crate::module::Stage::Compute | crate::module::Stage::Pixel) {
             let var = module.storage_images(SAMPLED_COUNT).id;
+            let f32_ty = module.f32_ty;
             let image = module.builder().image(victory_spirv::builder::ImageType {
-                sampled: u32_ty,
+                sampled: f32_ty,
                 dim: victory_spirv::enums::Dim::TwoD,
                 depth: 0,
                 arrayed: false,

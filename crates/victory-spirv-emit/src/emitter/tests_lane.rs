@@ -320,3 +320,22 @@ fn v_writelane_selects_only_target_lane() {
     assert_eq!(count(&module, Op::IEqual), 1, "must compare SubgroupLocalInvocationId == target_lane");
     assert_eq!(count(&module, Op::Select), 1, "must select new_val vs old_val");
 }
+
+/// On a 32-lane host, `v_readlane_b32 s3, v8, 32` (DXC's Wave64 upper-half
+/// reduction step in `InstanceCulling:*` / `depth_pyramid:*`) is lowered to
+/// constant `0` (no UB `OpGroupNonUniformShuffle`), while lane 63 stays refused.
+#[test]
+fn v_readlane_of_lane_32_returns_zero_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    // `v_readlane_b32 s3, v8, 32` (VOP3 0x360, src0=v8, src1=inline 32 (128+32)).
+    words.extend(vop3(0x360, 3, [V0 + 8, 128 + 32, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 10);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(
+        count(&module, Op::GroupNonUniformShuffle),
+        0,
+        "lane 32 on wave32 host must return 0 without emitting UB shuffle"
+    );
+}

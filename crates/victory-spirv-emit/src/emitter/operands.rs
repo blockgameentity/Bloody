@@ -129,6 +129,16 @@ impl<'a> Emitter<'a> {
         if lane < self.host_lanes {
             return None;
         }
+        // `v_readlane_b32 ..., 32` on a 32-lane host is DXC's standard Wave64
+        // cross-half reduction step (`WaveActiveSum` / `WaveActiveMax` /
+        // `WaveActiveMin`, e.g. `InstanceCulling:CS_Prop_BatchCull`,
+        // `depth_pyramid:CS_DepthPyramid4`). `read_lane` returns 0 so each
+        // 32-lane host wave reduces its own 32 lanes cleanly without UB.
+        // Lanes > 32 (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) and
+        // `v_writelane_b32` with lane >= 32 remain refused.
+        if inst.name() == "v_readlane_b32" && lane == self.host_lanes {
+            return None;
+        }
         let what = format!(
             "{} of lane {lane} on a host of {}-lane waves: a console wave of {} lanes is two host waves",
             inst.name(),
@@ -176,6 +186,12 @@ impl<'a> Emitter<'a> {
         // A scalar source is already every lane's copy.
         if !matches!(v.src[0], Operand::Vector { .. }) {
             return Ok(value);
+        }
+        // On a 32-lane host, `v_readlane_b32 ..., 32` is DXC's Wave64 upper-half
+        // reduction read; return 0 so each 32-lane host wave keeps its own
+        // 32-lane reduction without invoking UB on `OpGroupNonUniformShuffle`.
+        if self.split_wave() && super::wave::constant_lane(v.src[1]) == Some(self.host_lanes) {
+            return Ok(b.constant_i32(0));
         }
         let raw = self.bits_of(b, inst, v.src[1]);
         let index = b.bitcast(u32_, raw);

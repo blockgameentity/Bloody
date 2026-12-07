@@ -70,11 +70,10 @@ impl<'a> Emitter<'a> {
         };
         let coordinate_ty = b.vector(self.types.i32_, 2);
         let coordinate = b.composite_construct(coordinate_ty, &[x, y]);
+        let f32_ = self.types.f32_;
         let u32_ = self.types.u32_;
-        let zero_u = b.constant_u32(0);
-        let mask16 = b.constant_u32(0xffff);
-        let sixteen = b.constant_u32(16);
-        let mut words = [zero_u; 4];
+        let zero_f = b.constant_f32(0.0);
+        let mut words = [zero_f; 4];
         let mut lane = 0u8;
         for (ch, slot) in words.iter_mut().enumerate() {
             if (*dmask & (1 << ch)) == 0 {
@@ -88,23 +87,24 @@ impl<'a> Emitter<'a> {
                         dwords: 1,
                     });
                     let bits = b.bitcast(u32_, raw);
-                    *slot = if (lane & 1) == 0 {
-                        b.bitwise_and(u32_, bits, mask16)
-                    } else {
-                        b.shift_right_logical(u32_, bits, sixteen)
-                    };
+                    let pair = self.glsl(
+                        b,
+                        self.types.f32_2,
+                        super::trans::Glsl::UnpackHalf2x16,
+                        &[bits],
+                    );
+                    *slot = b.composite_extract(f32_, pair, u32::from(lane & 1));
                 }
             } else if lane < data_words {
                 let raw = self.bits_of(b, inst, Operand::Vector {
                     reg: data_reg.wrapping_add(lane),
                     dwords: 1,
                 });
-                *slot = b.bitcast(u32_, raw);
+                *slot = b.bitcast(f32_, raw);
             }
             lane += 1;
         }
-        let texel_ty = b.vector(u32_, 4);
-        let texel = b.composite_construct(texel_ty, &words);
+        let texel = b.composite_construct(self.types.f32_4, &words);
         b.image_write(image, coordinate, texel);
         b.branch(merge_at);
         b.label(merge);

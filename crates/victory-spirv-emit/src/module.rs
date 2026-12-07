@@ -405,16 +405,16 @@ impl Module {
         self.interface.push(id);
         variable
     }
-    /// Set 2: unsigned 2D storage images. Format zero means the view's
-    /// format; `StorageImageWriteWithoutFormat` is the feature that permits
-    /// the write. A partial mask is never guessed into a whole-texel store.
+    /// Set 2: floating-point / UNORM 2D storage images (`image2D`). Format zero
+    /// means the view's format; `StorageImageWriteWithoutFormat` permits the
+    /// write.
     pub fn storage_images(&mut self, count: u32) -> Variable {
         if let Some(existing) = self.storage {
             return existing;
         }
-        let u32_ = self.u32_ty;
+        let f32_ = self.f32_ty;
         let image = self.builder.image(victory_spirv::builder::ImageType {
-            sampled: u32_,
+            sampled: f32_,
             dim: victory_spirv::enums::Dim::TwoD,
             depth: 0,
             arrayed: false,
