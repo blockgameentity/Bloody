@@ -254,58 +254,70 @@ pub(crate) fn write_png_of(
     write_png_summary(device, png, shown).map(|s| (s.width, s.height))
 }
 
+fn resolve_target_key(shown: Option<usize>, allow_fallback: bool) -> Result<(usize, bool), String> {
+    let presented = shown.filter(|key| {
+        PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
+    });
+    if allow_fallback {
+        let key = presented.or_else(|| *LAST_COLOR.lock()).ok_or_else(|| {
+            "no pass has opened on a title target, so there is nothing to screenshot".to_owned()
+        })?;
+        Ok((key, presented.is_some()))
+    } else {
+        let key = presented.ok_or_else(|| {
+            "pass target is no longer live or has not opened a pass".to_owned()
+        })?;
+        Ok((key, true))
+    }
+}
+
 /// [`write_png_of`], returning full-target pixel statistics (`RgbaSummary`) for
-/// pass-target non-blank diagnostics.
+/// pass-target non-blank diagnostics. Falls back to `LAST_COLOR` when `shown`
+/// has not yet opened a pass.
 pub(crate) fn write_png_summary(
     device: &Device,
     png: &std::path::Path,
     shown: Option<usize>,
 ) -> Result<RgbaSummary, String> {
-    // A presented resource only stands in for the frame when a pass drew into
-    // it *and* it has an image here: the title presents a resource our
-    // runtime never saw a pass on for its first frames, and reading that name
-    // is reading nothing.
-    let presented = shown.filter(|key| {
-        PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
-    });
-    let key = presented.or_else(|| *LAST_COLOR.lock()).ok_or_else(|| {
-        "no pass has opened on a title target, so there is nothing to screenshot".to_owned()
-    })?;
+    write_png_summary_inner(device, png, shown, true)
+}
+
+/// [`write_png_summary`] for an explicit offscreen pass target (`VICTORY_PASS_TARGETS=1`),
+/// never falling back to `LAST_COLOR` if the target was retired.
+pub(crate) fn write_pass_png_summary(
+    device: &Device,
+    png: &std::path::Path,
+    key: usize,
+) -> Result<RgbaSummary, String> {
+    write_png_summary_inner(device, png, Some(key), false)
+}
+
+fn write_png_summary_inner(
+    device: &Device,
+    png: &std::path::Path,
+    shown: Option<usize>,
+    allow_fallback: bool,
+) -> Result<RgbaSummary, String> {
+    let (key, was_presented) = resolve_target_key(shown, allow_fallback)?;
     tracing::info!(
         shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
         read = format_args!("{key:#x}"),
-        presented = presented.is_some(),
+        presented = was_presented,
         "a screenshot reads the frame"
     );
-    let targets = TARGETS.lock();
-    let target = targets
-        .as_ref()
-        .and_then(|all| all.get(&key))
-        .ok_or_else(|| "the last colour target has no image".to_owned())?;
-    let format_bits = target.image.format_bits();
-    // The layout the pass left it in. `read_image_rgba` assumes `GENERAL`,
-    // and a barrier that claims the wrong source layout is undefined
-    // behaviour, not an error -- the device is simply lost, which is what the
-    // first screenshot attempt did.
-    // No `vkDeviceWaitIdle` here, and that is a correction rather than an
-    // optimisation: idle waits for *every* queue and every submission the
-    // process has made, which the readback does not need (it submits on the
-    // same queue, so the queue's own ordering already puts it after this
-    // frame's work) and which changes the run being measured. Measured on this
-    // tree: a 20 s soak without `--screenshot` presents 518 frames and reports
-    // no lost device; the same soak with `--screenshot 3` reports 1105 failed
-    // submissions from frame 3. An instrument that only sees the fault when it
-    // is on is measuring its own wait.
-    //
-    // What still has to be waited for is the readback's own copy, and
-    // `read_image_rgba_in` does that with a fence on its submission.
-    // `VICTORY_READBACK_TEST=skip` answers a blank frame of the right size
-    // without submitting anything: the experiment that says whether the
-    // readback's own transition-copy-transition is what loses the device, when
-    // the picture is a known black and the fault only appears with a capture
-    // (measured: a run without `--screenshot` never reports a loss at all).
+    // Clone the `Arc<Image>` and drop `TARGETS` immediately so texture uploads
+    // and retirements do not stall behind GPU fence waits or PNG encoding.
+    let image = {
+        let targets = TARGETS.lock();
+        let target = targets
+            .as_ref()
+            .and_then(|all| all.get(&key))
+            .ok_or_else(|| "the last colour target has no image".to_owned())?;
+        std::sync::Arc::clone(&target.image)
+    };
+    let format_bits = image.format_bits();
     if std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip") {
-        let extent = target.image.extent();
+        let extent = image.extent();
         tracing::warn!(
             width = extent.width,
             height = extent.height,
@@ -326,8 +338,13 @@ pub(crate) fn write_png_summary(
             max_luma: 0.0,
         });
     }
-    let (width, height, rgba) = victory_vulkan::readback::read_image_rgba(device, &target.image)
-        .map_err(|why| format!("read back {key:#x}: {why}"))?;
+    // Serialize layout lookup and readback submission against `execute_streams`
+    // so concurrent queues cannot transition the target mid-readback.
+    let (width, height, rgba) = {
+        let _submitting = crate::record::SUBMITTING.lock();
+        victory_vulkan::readback::read_image_rgba_tracked(device, &image)
+            .map_err(|why| format!("read back {key:#x}: {why}"))?
+    };
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
@@ -426,5 +443,15 @@ mod tests {
         let (nan_px, inf_px, neg_px, min_l, max_l) = scan_float_rgba(&f32s);
         assert_eq!((nan_px, inf_px, neg_px), (1, 1, 1));
         assert!(min_l < max_l);
+    }
+
+    #[test]
+    fn resolve_target_key_never_falls_back_for_explicit_pass_targets() {
+        let prev = *LAST_COLOR.lock();
+        *LAST_COLOR.lock() = Some(0xDEAD_0001);
+        let err = resolve_target_key(Some(0xBEEF_0002), false).unwrap_err();
+        assert!(err.contains("no longer live"));
+        assert_eq!(resolve_target_key(Some(0xBEEF_0002), true), Ok((0xDEAD_0001, false)));
+        *LAST_COLOR.lock() = prev;
     }
 }

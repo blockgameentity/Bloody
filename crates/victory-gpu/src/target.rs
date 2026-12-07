@@ -105,7 +105,7 @@ pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &Resour
 
 pub(crate) use shown::{
     RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color,
-    source as shown_source, write_png, write_png_of, write_png_summary,
+    source as shown_source, write_pass_png_summary, write_png, write_png_of, write_png_summary,
 };
 
 /// How many were made and how many could not be, for a run's report: a

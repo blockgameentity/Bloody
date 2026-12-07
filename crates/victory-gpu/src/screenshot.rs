@@ -99,9 +99,9 @@ fn wants_frame(which: &str, number: u64) -> bool {
     which.parse::<u64>() == Ok(number)
 }
 
-/// Gives `all`'s one-a-second budget back after a write that failed.
+/// Gives `all` / `last`'s one-a-second budget back after a write that failed.
 fn give_back(which: &str) {
-    if which.eq_ignore_ascii_case("all") {
+    if which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") {
         LAST_SECOND.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -145,7 +145,7 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
                 }
                 let fname = format!("pass-{idx}-{key:x}.png");
                 let pass_path = dir.join(&fname);
-                if let Ok(s) = crate::target::write_png_summary(queue.device(), &pass_path, Some(key)) {
+                if let Ok(s) = crate::target::write_pass_png_summary(queue.device(), &pass_path, key) {
                     let fmt_bits = if s.format_bits != 0 { s.format_bits } else { meta.format_bits };
                     let fmt_name = crate::target::format_name(fmt_bits);
                     tracing::info!(
@@ -317,6 +317,9 @@ mod tests {
         // (`all` is rate-limited by the clock, so only the shape is asserted.)
         assert!(wants("last", 1, false, false) || true);
         assert!(wants("LAST", 900, false, false) || true);
+        give_back("last");
+        assert_eq!(LAST_SECOND.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
+        assert!(wants("last", 901, false, false));
     }
 
     #[test]

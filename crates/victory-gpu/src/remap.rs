@@ -26,9 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use parking_lot::Mutex;
 
 /// Submissions a retired thing outlives the last one issued when it was
-/// retired: lists recorded before a remap are submitted within a frame or two,
-/// and a frame is a handful of submissions.
-const MARGIN: u64 = 16;
+/// retired: lists recorded before a remap may sit through bursts of compute or
+/// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
+const MARGIN: u64 = 256;
 
 /// The last timeline value the queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
@@ -136,11 +136,18 @@ mod tests {
     #[test]
     fn a_retired_thing_waits_for_the_queue() {
         note_issued(100);
-        let dropped = Arc::new(AtomicBool::new(false));
-        retire(Box::new(Flag(Arc::clone(&dropped))));
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let dropped_b = Arc::new(AtomicBool::new(false));
+        retire(Box::new(Flag(Arc::clone(&dropped_a))));
+        note_issued(150);
+        retire(Box::new(Flag(Arc::clone(&dropped_b))));
         release(100 + MARGIN - 1);
-        assert!(!dropped.load(Relaxed), "still in flight");
+        assert!(!dropped_a.load(Relaxed), "a still in flight");
+        assert!(!dropped_b.load(Relaxed), "b still in flight");
         release(100 + MARGIN);
-        assert!(dropped.load(Relaxed), "released");
+        assert!(dropped_a.load(Relaxed), "a released");
+        assert!(!dropped_b.load(Relaxed), "b waits for its own margin");
+        release(150 + MARGIN);
+        assert!(dropped_b.load(Relaxed), "b released");
     }
 }

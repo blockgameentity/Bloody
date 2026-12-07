@@ -50,6 +50,19 @@ pub fn read_image_rgba(device: &Device, image: &Image) -> Result<(u32, u32, Vec<
     read_image_rgba_in(device, image, vk::ImageLayout::GENERAL)
 }
 
+/// [`read_image_rgba`] using the image's last recorded [`crate::target_layout`],
+/// refusing `UNDEFINED` before submitting any barrier or copy.
+pub fn read_image_rgba_tracked(
+    device: &Device,
+    image: &Image,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let current = crate::target_layout::get(image.handle());
+    if current == vk::ImageLayout::UNDEFINED {
+        return Err("target layout is still UNDEFINED (not yet rendered)".to_owned());
+    }
+    read_image_rgba_in(device, image, current)
+}
+
 /// [`read_image_rgba`] for a caller that knows the layout its image is in.
 ///
 /// Whatever it was, the image is left in `GENERAL`.
@@ -223,6 +236,7 @@ fn staged_readback(
             },
         )
     }?;
+    let mut in_flight: Option<Fence> = None;
     let result = (|| -> Result<Vec<u8>, String> {
         let pool = device.pool()?;
         let mut commands = pool.buffer()?;
@@ -274,6 +288,8 @@ fn staged_readback(
         // to finish, and the wait is what makes the buffer's bytes readable.
         let fence = Fence::new(device)?;
         device.submit(&commands, &[], &[], fence.handle())?;
+        in_flight = Some(fence);
+        let fence = in_flight.as_ref().expect("just stored");
         // A *bounded* wait, not `vkWaitForFences(u64::MAX)`.
         //
         // Measured on this tree: the submission is accepted and the capture is
@@ -286,7 +302,10 @@ fn staged_readback(
         const CEILING: std::time::Duration = std::time::Duration::from_millis(2000);
         loop {
             match fence.signalled_now() {
-                Ok(true) => break,
+                Ok(true) => {
+                    in_flight = None;
+                    break;
+                }
                 Ok(false) => {}
                 Err(why) => return Err(format!("a readback fence: {why}")),
             }
@@ -302,6 +321,14 @@ fn staged_readback(
         // nothing else reads or writes this range.
         unsafe { buffer.read(0, size as usize) }
     })();
+    if let Some(pending_fence) = in_flight {
+        // Never free staging memory or the buffer while the submitted readback
+        // command buffer's fence has not signalled (timeout or device hang).
+        std::mem::forget(pending_fence);
+        std::mem::forget(buffer);
+        std::mem::forget(staging);
+        return result;
+    }
     // The heap's memory is freed only after the buffer that was bound into
     // it is dropped, so its `Drop` runs first.
     drop(buffer);

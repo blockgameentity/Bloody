@@ -1378,28 +1378,52 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     {
         return 0;
     }
-    let ranges: Vec<std::ops::Range<u64>> = {
-        let mut all = IMPORTS.lock();
-        let ranges: Vec<_> = all
-            .overlapping(&(start..end))
-            .map(|(r, _)| r.clone())
-            .collect();
-        if ranges.is_empty() {
-            return 0;
-        }
-        for r in &ranges {
-            all.remove(r.clone());
-        }
-        ranges
-    };
+    // Hold `IMPORTS` and `IMPORT_HELD` together (matching `device_address_covered`'s
+    // lock order) so a concurrent `import_at` cannot insert a new import between
+    // `IMPORTS.remove` and `IMPORT_HELD.remove`.
+    let mut all = IMPORTS.lock();
     let mut held = IMPORT_HELD.lock();
+    let ranges: Vec<std::ops::Range<u64>> = all
+        .overlapping(&(start..end))
+        .map(|(r, _)| r.clone())
+        .collect();
+    if ranges.is_empty() {
+        return 0;
+    }
     for r in &ranges {
+        all.remove(r.clone());
         if let Some(h) = held.remove(&r.start) {
             crate::counters::import_gone(r.end - r.start);
             crate::remap::retire(Box::new(h));
         }
     }
     ranges.len() as u64
+}
+
+/// Atomically registers an import and its `Held` owner under `(IMPORTS, IMPORT_HELD)`,
+/// retiring any displaced concurrent `Held` instead of dropping it synchronously.
+fn register_import(
+    base: u64,
+    bytes: u64,
+    buffer: u64,
+    device: u64,
+    held_owner: std::sync::Arc<victory_vulkan::mirror::Held>,
+) {
+    if bytes == 0 {
+        return;
+    }
+    let end = base.saturating_add(bytes);
+    let displaced = {
+        let mut all = IMPORTS.lock();
+        let mut held = IMPORT_HELD.lock();
+        all.insert(base..end, (buffer, device, 0));
+        IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
+        IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+        held.insert(base, held_owner)
+    };
+    if let Some(old) = displaced {
+        crate::remap::retire(Box::new(old));
+    }
 }
 
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
@@ -1635,10 +1659,11 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // ([`retire_imports`]), and then until the GPU is past them
     // (`crate::remap`): a buffer destroyed while a list names it is a
     // use-after-free the driver is entitled to report.
-    hold_import(base, span, import.buffer, import.device_address);
-    crate::counters::import_made(span);
-    IMPORT_HELD.lock().insert(
+    register_import(
         base,
+        span,
+        import.buffer,
+        import.device_address,
         std::sync::Arc::new(victory_vulkan::mirror::Held::new(
             queue.device(),
             memory,
@@ -1646,6 +1671,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
             import.device_address,
         )),
     );
+    crate::counters::import_made(span);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         buffer = format_args!("{:#x}", import.buffer),
