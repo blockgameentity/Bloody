@@ -260,7 +260,15 @@ impl<'a> Emitter<'a> {
         let out_var = self.new_variable(b, self.types.u32_);
         b.store(out_var, default_stride);
 
-        let ok = b.uge(self.types.bool_, table_u64, min_addr);
+        let live = b.uge(self.types.bool_, table_u64, min_addr);
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                // Reads tag at +0 and stamped stride at +24 (28 bytes total).
+                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 28);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);
@@ -314,7 +322,15 @@ impl<'a> Emitter<'a> {
         let out_var = self.new_variable(b, u64_);
         b.store(out_var, zero64);
 
-        let ok = b.uge(self.types.bool_, table_u64, min_addr);
+        let live = b.uge(self.types.bool_, table_u64, min_addr);
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                // Reads tag (+0), byte_len (+12), and dev_addr (+16..+24).
+                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 24);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);
@@ -384,18 +400,18 @@ impl<'a> Emitter<'a> {
                 self.emit_guarded_store_fn(b, id, (idx + 1) as u8);
             }
         }
+        if let Some(id) = self.helpers.resolve_table {
+            self.emit_resolve_table_fn(b, id);
+        }
+        if let Some(id) = self.helpers.resolve_stride {
+            self.emit_resolve_stride_fn(b, id);
+        }
         let helpers = self.helpers;
         if let Some(id) = helpers.admits {
             self.emit_ptr_check_admits_fn(b, id);
         }
         if let Some(id) = helpers.refused {
             self.emit_ptr_check_refused_fn(b, id);
-        }
-        if let Some(id) = helpers.resolve_table {
-            self.emit_resolve_table_fn(b, id);
-        }
-        if let Some(id) = helpers.resolve_stride {
-            self.emit_resolve_stride_fn(b, id);
         }
         self.decls_at = None;
     }

@@ -189,19 +189,27 @@ impl<'a> Emitter<'a> {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
+        let at_zero = b.constant_u32(0);
         let live = b.uge(bool_, address, min_addr);
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let span = u64::from(NODE_DWORDS) * u64::from(DWORD);
+                let inside = self.ptr_check_admits(b, check, address, at_zero, span);
+                b.logical_and(bool_, live, inside)
+            }
+        };
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);
         let merge_block = b.at(merge_label);
         b.selection_merge(merge_block, 0);
-        b.branch_conditional(live, then_block, merge_block);
+        b.branch_conditional(ok, then_block, merge_block);
         b.label(then_label);
         self.block = then_label;
         let array = self.physical_array(b);
         let pointer_type = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = b.convert_u_to_ptr(pointer_type, address);
-        let at_zero = b.constant_u32(0);
         for k in 0..NODE_DWORDS {
             let source = self.dword_pointer(b, base, at_zero, k);
             let value = b.load_aligned(u32_, source, DWORD);
