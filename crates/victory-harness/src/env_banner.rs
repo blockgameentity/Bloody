@@ -123,6 +123,15 @@ pub fn collect_from(
     if options.window {
         out.push("--window".to_owned());
     }
+    if let Some(path) = options.warm_from.as_ref() {
+        out.push(format!("--warm-from={}", path.display()));
+    }
+    if let Some(dir) = options.seed_data.as_ref() {
+        out.push(format!("--seed-data={}", dir.display()));
+    }
+    if let Some(ref_png) = options.golden.as_ref() {
+        out.push(format!("--golden={}", ref_png.display()));
+    }
     out.sort();
     out.dedup();
     out
@@ -360,5 +369,31 @@ mod tests {
             Some(201)
         );
         assert_eq!(parse_frame_number("unrelated frame=999"), None);
+    }
+
+    #[test]
+    fn speed_and_progression_flags_appear_in_overrides() {
+        let opts = cli::parse(
+            [
+                "--speed",
+                "2",
+                "--warm-from",
+                "/tmp/prev",
+                "--seed-data",
+                "/tmp/data",
+                "--golden",
+                "/tmp/ref.png",
+                "--",
+                "true",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        let got = collect_from(&opts, Vec::<(String, String)>::new());
+        assert!(got.contains(&"--speed=2".to_owned()), "{got:?}");
+        assert!(got.contains(&"--warm-from=/tmp/prev".to_owned()), "{got:?}");
+        assert!(got.contains(&"--seed-data=/tmp/data".to_owned()), "{got:?}");
+        assert!(got.contains(&"--golden=/tmp/ref.png".to_owned()), "{got:?}");
     }
 }

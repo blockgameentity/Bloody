@@ -175,6 +175,13 @@ pub struct Options {
     pub draw_limit: Option<usize>,
     /// Also dump offscreen pass targets alongside `current.png` (`--dump-passes`).
     pub dump_passes: bool,
+    /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
+    /// file or previous soak `--out` directory (`--warm-from <path>`).
+    pub warm_from: Option<PathBuf>,
+    /// Copy `<dir>` into `<out>/data` as a fresh `VICTORY_DATA_DIR` (`--seed-data <dir>`).
+    pub seed_data: Option<PathBuf>,
+    /// Diff the run's captured `shown.png` against `<ref.png>` (`--golden <ref.png>`).
+    pub golden: Option<PathBuf>,
 }
 
 impl Options {
@@ -248,6 +255,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         until_frame: None,
         draw_limit: None,
         dump_passes: false,
+        warm_from: None,
+        seed_data: None,
+        golden: None,
         // A headless run has nothing to show a movie on, and a movie that is
         // decoding is a decoder (and a frame buffer) a soak does not need: the
         // default skips every movie, which skips the decoding and leaves Bink2
@@ -367,6 +377,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 })?);
             }
             "--dump-passes" => options.dump_passes = true,
+            "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
+            "--seed-data" => options.seed_data = Some(PathBuf::from(value("--seed-data")?)),
+            "--golden" => options.golden = Some(PathBuf::from(value("--golden")?)),
             "--stacks-at" => {
                 for part in value("--stacks-at")?
                     .split(',')
@@ -407,6 +420,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
+                     [--warm-from PATH] [--seed-data DIR] [--golden PNG] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"
                 );
@@ -432,6 +446,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
     }
     if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
         anyhow::bail!("bisection runs one command at a time, not --repeat or --trials");
+    }
+    if options.golden.is_some() && options.screenshot.is_none() {
+        options.screenshot = Some("last".to_owned());
     }
     if options.command.is_empty() {
         anyhow::bail!("no command: pass `-- COMMAND [ARGS...]`");
@@ -527,5 +544,38 @@ mod tests {
         );
         assert!(duration_of("--stall", "-1").is_err());
         assert!(duration_of("--stall", "nan").is_err());
+    }
+
+    #[test]
+    fn warm_seed_golden_and_speed_flags_parse() {
+        let args = [
+            "--warm-from",
+            "/tmp/prev-soak",
+            "--seed-data",
+            "/tmp/seed",
+            "--golden",
+            "/tmp/ref.png",
+            "--speed",
+            "2",
+            "--",
+            "true",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from);
+        let opts = parse(args).unwrap();
+        assert_eq!(
+            opts.warm_from.as_deref(),
+            Some(std::path::Path::new("/tmp/prev-soak"))
+        );
+        assert_eq!(
+            opts.seed_data.as_deref(),
+            Some(std::path::Path::new("/tmp/seed"))
+        );
+        assert_eq!(
+            opts.golden.as_deref(),
+            Some(std::path::Path::new("/tmp/ref.png"))
+        );
+        assert_eq!(opts.screenshot.as_deref(), Some("last"));
+        assert_eq!(opts.speed_setting().as_deref(), Some("2"));
     }
 }

@@ -155,6 +155,10 @@ pub struct Report {
     pub trace_dt: Option<crate::report_trace_dt::TraceDt>,
     /// `VK_EXT_device_fault` lines the child wrote when the device was lost.
     pub device_fault: Vec<String>,
+    /// Top 10 slowest GPU shaders and null/uncompiled pipeline triage (`run-*.log`).
+    pub triage: Option<crate::report_triage::PipelineTriage>,
+    /// Comparison of the captured `shown.png` against `--golden <ref.png>`.
+    pub golden: Option<crate::picture_diff::GoldenDiff>,
     pub revision: crate::revision::Revision,
 }
 
@@ -202,6 +206,8 @@ impl Report {
             range_probe: None,
             trace_dt: None,
             device_fault: Vec::new(),
+            triage: None,
+            golden: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -320,6 +326,9 @@ impl Report {
                 lines.push(picture.stats.line());
             }
         }
+        if let Some(golden) = &self.golden {
+            lines.push(golden.line());
+        }
         if let Some(note) =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2)
         {
@@ -346,6 +355,9 @@ impl Report {
         // title did not advance on is not a slow frame, it is a stopped clock.
         if let Some(trace) = &self.trace_dt {
             lines.extend(trace.lines());
+        }
+        if let Some(triage) = &self.triage {
+            lines.extend(triage.lines());
         }
         if !self.frame_dump.is_empty() {
             lines.push("frame dump:".to_owned());
@@ -577,7 +589,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -590,6 +602,9 @@ impl Report {
                 .map(|f| f.to_string())
                 .unwrap_or_else(|| "null".to_owned()),
             json_quoted(&self.lost.first),
+            self.golden
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::picture_diff::GoldenDiff::json),
             self.capture
                 .0
                 .as_deref()
@@ -605,6 +620,9 @@ impl Report {
             self.gpu_stats
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_gpu::GpuStats::json),
+            self.triage
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_triage::PipelineTriage::json),
             self.counters
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_counters::Counters::json),

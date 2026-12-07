@@ -39,6 +39,68 @@ impl Moved {
     }
 }
 
+/// Golden-frame comparison (`--golden <ref.png>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoldenDiff {
+    pub against: String,
+    pub pixels: u64,
+    pub total: u64,
+    pub bbox: Option<(u32, u32, u32, u32)>,
+}
+
+impl GoldenDiff {
+    pub fn line(&self) -> String {
+        let share = self.pixels as f64 * 100.0 / self.total.max(1) as f64;
+        match self.bbox {
+            Some((x0, y0, x1, y1)) => format!(
+                "golden diff:  {} px moved ({share:.2}%) bbox ({x0},{y0})..({x1},{y1}) against {}; marked in golden-diff.png",
+                self.pixels, self.against
+            ),
+            None => format!("golden diff:  0 px moved against {}", self.against),
+        }
+    }
+
+    pub fn json(&self) -> String {
+        let share = self.pixels as f64 * 100.0 / self.total.max(1) as f64;
+        let bbox = match self.bbox {
+            Some((x0, y0, x1, y1)) => format!("[{x0},{y0},{x1},{y1}]"),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"against\":{},\"px_moved\":{},\"total_px\":{},\"pct\":{share:.4},\"bbox\":{bbox},\"diff_png\":\"golden-diff.png\"}}",
+            crate::report::json_quoted(&self.against),
+            self.pixels,
+            self.total,
+        )
+    }
+}
+
+/// Compares `golden` against `shown` (or `capture` if `golden` matches full
+/// capture dimensions), writing `diff_png`.
+pub fn compare_golden(
+    golden: &Path,
+    shown: Option<&Path>,
+    capture: &Path,
+    diff_png: &Path,
+) -> Result<GoldenDiff, String> {
+    let moved = match shown {
+        Some(shown_path) => match compare(golden, shown_path, diff_png) {
+            Ok(m) => m,
+            Err(err) if err.contains("not the same frame size") => {
+                compare(golden, capture, diff_png)?
+            }
+            Err(err) => return Err(err),
+        },
+        None => compare(golden, capture, diff_png)?,
+    };
+    Ok(GoldenDiff {
+        against: golden.display().to_string(),
+        pixels: moved.pixels,
+        total: moved.total,
+        bbox: moved.bbox,
+    })
+}
+
 /// Decodes a capture.
 fn read(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -182,7 +244,12 @@ mod tests {
         let moved = compare(&a, &b, &dir.join("d.png")).unwrap();
         assert_eq!(moved.pixels, 1);
         assert_eq!(moved.bbox, Some((0, 1, 0, 1)));
-        assert!(write_shown(&b).unwrap().exists());
+        let shown = write_shown(&b).unwrap();
+        assert!(shown.exists());
+        let golden = compare_golden(&a, Some(&shown), &b, &dir.join("golden-diff.png")).unwrap();
+        assert_eq!(golden.pixels, 1);
+        assert!(golden.line().starts_with("golden diff:  1 px moved"), "{}", golden.line());
+        assert!(golden.json().contains("\"px_moved\":1"), "{}", golden.json());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

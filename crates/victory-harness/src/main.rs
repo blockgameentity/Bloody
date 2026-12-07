@@ -19,6 +19,7 @@ mod gpu_bisect;
 mod gpu_guard;
 mod gpu_lines;
 mod gpu_strikes;
+mod hot_shaders;
 mod kernel_fault;
 mod picture;
 mod picture_diff;
@@ -33,6 +34,7 @@ mod report_gpu;
 mod report_pipelines;
 mod report_range_probe;
 mod report_trace_dt;
+mod report_triage;
 mod report_window;
 mod revision;
 mod revision_bisect;
@@ -201,6 +203,7 @@ fn run() -> Result<()> {
     for line in budget::lines(&budget) {
         println!("{line}");
     }
+    hot_shaders::warm_from(&options)?;
 
     if let Some(good) = options.bisect.as_deref() {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
@@ -249,12 +252,6 @@ fn run() -> Result<()> {
         Vec::new()
     };
     report::write_report(&options.out, &report, &disasm, &calls)?;
-    // The captured frame as a display shows it (alpha ignored), half size.
-    if let Some(picture) = &report.picture
-        && let Err(why) = picture_diff::write_shown(&picture.path)
-    {
-        println!("picture       shown.png not written: {why}");
-    }
     for line in report_extra::terminal_lines(&options.command, &report, &disasm, &calls) {
         println!("{line}");
     }

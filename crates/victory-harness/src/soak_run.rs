@@ -96,6 +96,18 @@ pub fn soak_with_env(
     let fault_path = &paths.device_fault;
     let range_probe_path = &paths.range_probe;
     let trace_dt_path = &paths.trace_dt;
+    let seeded_data = match options.seed_data.as_deref() {
+        Some(src) => {
+            let dst = options.out.join(if options.repeat.is_some() {
+                format!("data-{attempt_id}")
+            } else {
+                "data".to_owned()
+            });
+            crate::data_dir::seed_into(src, &dst)?;
+            Some(dst)
+        }
+        None => None,
+    };
 
     let mut cmd = Command::new(&options.command[0]);
     // `--window` is the one way a soak child is not headless: it says nothing, and
@@ -118,6 +130,7 @@ pub fn soak_with_env(
         .env("VICTORY_DEVICE_FAULT", &fault_path)
         .env("MIMALLOC_PURGE_DELAY", "10")
         .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+        .envs(seeded_data.as_ref().map(|p| ("VICTORY_DATA_DIR", p)))
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
         .envs(options.pass_dump.map(|f| ("VICTORY_PASS_DUMP", f.to_string())))
         .envs(options.gpu_av.then_some(("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")))
@@ -204,7 +217,13 @@ pub fn soak_with_env(
             .as_deref()
             .unwrap_or("(unset: the title's own)")
     );
-    if let Some(line) = crate::data_dir::warning() {
+    if let (Some(src), Some(dst)) = (options.seed_data.as_deref(), seeded_data.as_deref()) {
+        println!(
+            "data dir       seeded {} -> {}",
+            src.display(),
+            dst.display()
+        );
+    } else if let Some(line) = crate::data_dir::warning() {
         println!("{line}");
     }
     println!(
@@ -550,6 +569,37 @@ pub fn soak_with_env(
 
     let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
     let counters = crate::report_counters::Counters::load(&counters_path);
+    let triage = crate::report_triage::PipelineTriage::load(std::path::Path::new(&log_file));
+    if let Err(why) = crate::hot_shaders::extract_from_log(
+        std::path::Path::new(&log_file),
+        &options.out.join("hot-shaders.txt"),
+    ) {
+        tracing::debug!(%why, "could not write hot-shaders.txt");
+    }
+    let shown_path = picture
+        .as_ref()
+        .and_then(|p| match crate::picture_diff::write_shown(&p.path) {
+            Ok(shown) => Some(shown),
+            Err(why) => {
+                tracing::debug!(%why, "shown.png could not be written");
+                None
+            }
+        });
+    let golden = options.golden.as_deref().and_then(|ref_png| {
+        let pic = picture.as_ref()?;
+        match crate::picture_diff::compare_golden(
+            ref_png,
+            shown_path.as_deref(),
+            &pic.path,
+            &options.out.join("golden-diff.png"),
+        ) {
+            Ok(diff) => Some(diff),
+            Err(why) => {
+                tracing::warn!(%why, "golden diff failed");
+                None
+            }
+        }
+    });
     let presented_log = std::fs::read_to_string(&log_file)
         .map(|text| crate::report::presented_in(text.lines()))
         .unwrap_or(0);
@@ -624,6 +674,8 @@ pub fn soak_with_env(
             .as_deref()
             .and_then(crate::report_trace_dt::TraceDt::load),
         device_fault,
+        triage,
+        golden,
         revision: crate::revision::current(),
     })
 }

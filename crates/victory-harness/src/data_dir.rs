@@ -9,7 +9,39 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use victory_core::config::Config;
+
+/// Recursively copies `src` into a fresh directory at `dst`, removing any
+/// stale copy at `dst` first so each soak gets an isolated seeded `VICTORY_DATA_DIR`.
+pub fn seed_into(src: &Path, dst: &Path) -> Result<()> {
+    anyhow::ensure!(src.is_dir(), "--seed-data: {} is not a directory", src.display());
+    if dst.exists() {
+        std::fs::remove_dir_all(dst)
+            .with_context(|| format!("clearing stale seeded data dir {}", dst.display()))?;
+    }
+    copy_dir_all(src, dst)
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("creating seeded data dir {}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("reading seeded data dir {}", src.display()))?
+    {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &target).with_context(|| {
+                format!("copying {} -> {}", entry.path().display(), target.display())
+            })?;
+        }
+    }
+    Ok(())
+}
 
 /// The saves found under `data_dir` (`<data>/<title>/saves/**`), at most `cap`.
 fn saves_under(data_dir: &Path, cap: usize) -> Vec<PathBuf> {
@@ -69,5 +101,22 @@ mod tests {
         std::fs::write(save.join("0"), "x").unwrap();
         assert_eq!(saves_under(&root, 5), vec![save.join("0")]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_into_copies_tree_freshly_without_mutating_source() {
+        let base = std::env::temp_dir().join(format!("victory-seed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("out/data");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/save.bin"), b"abc").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("stale.txt"), b"old").unwrap();
+
+        seed_into(&src, &dst).unwrap();
+        assert!(!dst.join("stale.txt").exists());
+        assert_eq!(std::fs::read(dst.join("sub/save.bin")).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
