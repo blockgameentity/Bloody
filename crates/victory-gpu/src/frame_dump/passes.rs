@@ -170,6 +170,10 @@ mod tests {
             formats: vec![victory_vulkan::format::numbers::r16g16b16a16_sfloat()],
             depth_format: Some(victory_vulkan::format::numbers::d32_sfloat()),
             clear: [0.0; 4],
+            depth_test: None,
+            depth_write: None,
+            depth_compare: None,
+            cull_mode: None,
             draws: Vec::new(),
         };
         for _ in 0..draws {

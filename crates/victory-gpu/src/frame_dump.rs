@@ -207,6 +207,10 @@ struct PassRecord {
     formats: Vec<i32>,
     depth_format: Option<i32>,
     clear: [f32; 4],
+    depth_test: Option<bool>,
+    depth_write: Option<bool>,
+    depth_compare: Option<String>,
+    cull_mode: Option<String>,
     draws: Vec<DrawRecord>,
 }
 
@@ -271,8 +275,44 @@ pub(crate) fn record_submission(streams: &[Stream]) {
     for stream in streams {
         let mut active_pipeline: u64 = 0;
         let mut active_param_offset: Option<u64> = None;
+        let mut cur_depth_test: Option<bool> = None;
+        let mut cur_depth_write: Option<bool> = None;
+        let mut cur_depth_compare: Option<String> = None;
+        let mut cur_cull_mode: Option<String> = None;
         for cmd in stream.commands() {
             match cmd {
+                Command::Dynamic(d) => {
+                    use victory_vulkan::dynamic::DynamicState;
+                    match d {
+                        DynamicState::DepthTest(v) => {
+                            cur_depth_test = Some(*v);
+                            if let Some(p) = st.passes.last_mut() {
+                                p.depth_test = Some(*v);
+                            }
+                        }
+                        DynamicState::DepthWrite(v) => {
+                            cur_depth_write = Some(*v);
+                            if let Some(p) = st.passes.last_mut() {
+                                p.depth_write = Some(*v);
+                            }
+                        }
+                        DynamicState::DepthCompare(op) => {
+                            let s = format!("{op:?}");
+                            cur_depth_compare = Some(s.clone());
+                            if let Some(p) = st.passes.last_mut() {
+                                p.depth_compare = Some(s);
+                            }
+                        }
+                        DynamicState::CullMode(c) => {
+                            let s = format!("{c:?}");
+                            cur_cull_mode = Some(s.clone());
+                            if let Some(p) = st.passes.last_mut() {
+                                p.cull_mode = Some(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Command::BeginTarget {
                     color,
                     depth,
@@ -293,6 +333,10 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         formats,
                         depth_format,
                         clear: *clear,
+                        depth_test: cur_depth_test,
+                        depth_write: cur_depth_write,
+                        depth_compare: cur_depth_compare.clone(),
+                        cull_mode: cur_cull_mode.clone(),
                         draws: Vec::new(),
                     });
                 }
@@ -304,6 +348,10 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         formats: Vec::new(),
                         depth_format: None,
                         clear: [0.0; 4],
+                        depth_test: cur_depth_test,
+                        depth_write: cur_depth_write,
+                        depth_compare: cur_depth_compare.clone(),
+                        cull_mode: cur_cull_mode.clone(),
                         draws: Vec::new(),
                     });
                 }
@@ -495,8 +543,15 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             (None, None) => "unknown".to_owned(),
         };
         let tag = if is_presented { " [PRESENTED]" } else { "" };
+        let ds_str = format!(
+            " depth_test={:?} depth_write={:?} depth_cmp={} cull={}",
+            pass.depth_test,
+            pass.depth_write,
+            pass.depth_compare.as_deref().unwrap_or("none"),
+            pass.cull_mode.as_deref().unwrap_or("none"),
+        );
         out.push_str(&format!(
-            "pass #{idx}: target={target_label} {}x{} fmts={:?} depth={:?} clear=[{:.2},{:.2},{:.2},{:.2}] draws={}{tag}\n",
+            "pass #{idx}: target={target_label} {}x{} fmts={:?} depth={:?} clear=[{:.2},{:.2},{:.2},{:.2}]{ds_str} draws={}{tag}\n",
             pass.extent.0,
             pass.extent.1,
             pass.formats,

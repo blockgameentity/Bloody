@@ -180,12 +180,23 @@ impl<'a> Emitter<'a> {
     }
 
     /// The second dword of the pair an operand names, read as `i32`.
+    ///
+    /// Inline negative integer constants (`-1..=-16`, codes `193..=208`) sign-
+    /// extend to `-1` in the high dword; all other inline constants and 32-bit
+    /// literals zero-extend to `0`. (Falling through `register_of` mapped them
+    /// to `Reg::S(125)`, whose `+ 1` was `Reg::S(126) == EXEC`!)
     pub(crate) fn high_dword(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         operand: victory_shader::gfx10::Operand,
     ) -> Id {
+        use victory_shader::gfx10::Operand;
+        match operand {
+            Operand::Const(193..=208) => return b.constant_i32(-1),
+            Operand::Const(_) | Operand::Literal(_) => return b.constant_i32(0),
+            _ => {}
+        }
         let reg = super::operands::register_of(operand);
         let next = match reg {
             Reg::V(code) => Reg::V(code.wrapping_add(1)),

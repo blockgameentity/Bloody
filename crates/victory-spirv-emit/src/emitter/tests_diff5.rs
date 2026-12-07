@@ -316,6 +316,35 @@ fn differential_scalar_sopk_cselect_and_bfe64() {
                 want64.0, want64.1
             ));
         }
+        // Regression (#133): `s_cselect_b64 s[6:7], exec, 0` (inline const 128)
+        // and `s_cselect_b64 s[6:7], exec, -1` (inline const 193). Previously
+        // `high_dword(Const)` mapped through `Reg::S(125) + 1 = Reg::S(EXEC)`!
+        let (c0_lo, c0_hi, _) = run_emitted(&[
+            smov(126, 0xaaaa_1111),
+            smov(127, 0xbbbb_2222),
+            if scc_true { sopc(0x00, S0, S0) } else { sopc(0x01, S0, S0) },
+            sop2(0x0b, SDST, 126, 128), // s_cselect_b64 s[6:7], exec, 0
+        ]);
+        let want_c0 = if scc_true { (0xaaaa_1111, 0xbbbb_2222) } else { (0, 0) };
+        if (c0_lo, c0_hi) != want_c0 {
+            mismatches.push(format!(
+                "s_cselect_b64(exec, 0, scc={scc_true}): got ({c0_lo:#x},{c0_hi:#x}) want ({:#x},{:#x})",
+                want_c0.0, want_c0.1
+            ));
+        }
+        let (cm1_lo, cm1_hi, _) = run_emitted(&[
+            smov(126, 0xaaaa_1111),
+            smov(127, 0xbbbb_2222),
+            if scc_true { sopc(0x00, S0, S0) } else { sopc(0x01, S0, S0) },
+            sop2(0x0b, SDST, 126, 193), // s_cselect_b64 s[6:7], exec, -1
+        ]);
+        let want_cm1 = if scc_true { (0xaaaa_1111, 0xbbbb_2222) } else { (!0u32, !0u32) };
+        if (cm1_lo, cm1_hi) != want_cm1 {
+            mismatches.push(format!(
+                "s_cselect_b64(exec, -1, scc={scc_true}): got ({cm1_lo:#x},{cm1_hi:#x}) want ({:#x},{:#x})",
+                want_cm1.0, want_cm1.1
+            ));
+        }
     }
 
     // 4. s_cmpk_{eq,lg,gt,ge,lt,le}_{i32,u32} (SOPK 0x03..=0x0e)
