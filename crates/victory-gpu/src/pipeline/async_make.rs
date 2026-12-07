@@ -100,13 +100,13 @@ pub(crate) enum Lane {
     Graphics,
     /// A normal compute pipeline a bind is waiting for (10–50 ms compiles).
     Compute,
-    /// Giant compute pipelines (> 8 KiB console code, 10–40 s compiles):
-    /// isolated on 1 worker so they never starve normal compute or multiply RAM.
+    /// Large compute pipelines (16 KiB+ container / 96..512 KiB SPIR-V):
+    /// 2 workers so one slow ~300 KiB shader cannot stall core world culling
+    /// or lighting compute passes while still bounding peak compiler IR RAM.
     BigCompute,
-    /// Compute pipelines whose SPIR-V is giant (> 400 KiB; the instance
-    /// culling kernels, 20-40 s in the driver): one at a time so
-    /// `libnvidia-glcore` never holds two compiler IR graphs of gigabytes, and
-    /// on their own worker so no other lane's worker waits for them.
+    /// Compute pipelines whose SPIR-V is giant (> 512 KiB): one at a time so
+    /// `libnvidia-glcore` never holds two multi-hundred-MiB compiler IR graphs,
+    /// and on their own worker so no other lane's worker waits for them.
     GiantCompute,
     /// Work no bind waits for (an optimised relink of a pipeline that exists).
     Background,
@@ -139,18 +139,25 @@ impl Lane {
             // does not multiply transient multi-GiB compiler IR across threads.
             Lane::Graphics => 2,
             Lane::Compute => 3,
-            Lane::BigCompute => 1,
+            Lane::BigCompute => 2,
             Lane::GiantCompute => 1,
             Lane::Background => 1,
         }
     }
 }
 
-/// Serializes giant shader compiles across compute, graphics/mesh parts, and
-/// LTO relinks so `libnvidia-glcore` only holds one large IR graph at a time.
+/// Serializes giant compute shader compiles (> 512 KiB SPIR-V) so
+/// `libnvidia-glcore` only holds one giant compute IR graph at a time.
 pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
     static BIG_COMPILE: Mutex<()> = Mutex::new(());
     BIG_COMPILE.lock()
+}
+
+/// Serializes giant graphics/mesh shader compiles and LTO relinks separately
+/// from [`big_compile_lock`] so a slow compute compile cannot stall graphics.
+pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static BIG_GRAPHICS_COMPILE: Mutex<()> = Mutex::new(());
+    BIG_GRAPHICS_COMPILE.lock()
 }
 
 static POOLS: [OnceLock<&'static Pool>; 6] = [
@@ -325,5 +332,42 @@ mod tests {
             *order.lock(),
             vec!["front", "hot", "small", "med-1", "med-2", "big-1", "big-2"]
         );
+    }
+
+    #[test]
+    fn big_graphics_compile_lock_does_not_block_on_giant_compute_lock() {
+        let _compute_guard = big_compile_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _gfx_guard = big_graphics_compile_lock();
+            tx.send(()).expect("test receiver");
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("graphics compile lock should be decoupled from giant compute lock");
+    }
+
+    #[test]
+    fn big_compute_has_two_concurrent_workers() {
+        assert_eq!(Lane::BigCompute.workers(), 2);
+        assert_eq!(Lane::GiantCompute.workers(), 1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(Mutex::new(held));
+        submit_to(
+            Lane::BigCompute,
+            Box::new({
+                let held = std::sync::Arc::clone(&held);
+                move || {
+                    let _ = held.lock().recv_timeout(std::time::Duration::from_secs(10));
+                }
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_to(
+            Lane::BigCompute,
+            Box::new(move || tx.send(()).expect("test receiver")),
+        );
+        let ran = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = release.send(());
+        ran.expect("second BigCompute job should run while first BigCompute worker is blocked");
     }
 }

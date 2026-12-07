@@ -117,7 +117,7 @@ pub(crate) fn pre_raster(
         module,
     }));
     let big = spirv_bytes > 224 * 1024;
-    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::pre_raster(device, layout, &infos, cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
@@ -156,7 +156,7 @@ pub(crate) fn pre_raster_mesh(
         module: &module,
     };
     let big = spirv_bytes > 128 * 1024;
-    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
@@ -197,7 +197,7 @@ pub(crate) fn fragment(
         module: &module,
     };
     let big = spirv_bytes > 224 * 1024;
-    let _big_guard = big.then(super::super::async_make::big_compile_lock);
+    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::fragment_shader(device, layout, &stage, cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);

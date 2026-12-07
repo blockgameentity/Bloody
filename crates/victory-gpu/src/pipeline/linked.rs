@@ -74,7 +74,7 @@ impl Linked {
     /// pipeline the driver would have compiled whole.
     pub(super) fn optimized(&self, device: &Device, layout: &Layout) -> Result<Pipeline, String> {
         let parts: Vec<&Pipeline> = self.parts.iter().map(|part| &part.pipeline).collect();
-        let _big_guard = self.big.then(super::async_make::big_compile_lock);
+        let _big_guard = self.big.then(super::async_make::big_graphics_compile_lock);
         let result = library::link(
             device,
             layout,
@@ -271,7 +271,7 @@ pub(super) fn make(
             optimized,
         )
     });
-    let _big_guard = (optimized && big).then(super::async_make::big_compile_lock);
+    let _big_guard = (optimized && big).then(super::async_make::big_graphics_compile_lock);
     let pipeline = library::link(
         device,
         layout,
