@@ -390,6 +390,14 @@ impl<'a> Emitter<'a> {
             b.store(pointer, value);
             return Ok(());
         }
+        if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
+            let (lo_val, hi_val) = self.unpack_fp16_export(b, &export);
+            b.store(row.variable.id, lo_val);
+            if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
+                b.store(hi_row.variable.id, hi_val);
+            }
+            return Ok(());
+        }
         for k in 0..n {
             if let Some(colour) = painted {
                 parts.push(b.constant_f32(colour[k as usize]));
@@ -481,6 +489,15 @@ impl<'a> Emitter<'a> {
             let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
             let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
             b.store(at, tri);
+        } else if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
+            let (lo_val, hi_val) = self.unpack_fp16_export(b, export);
+            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
+            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
+            b.store(at, lo_val);
+            if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
+                let hi_at = b.access_chain(ptr_ty, hi_row.variable.id, &[local_idx]);
+                b.store(hi_at, hi_val);
+            }
         } else {
             let mut parts = Vec::with_capacity(4);
             for k in 0..4usize {
@@ -503,5 +520,63 @@ impl<'a> Emitter<'a> {
         b.branch(merge_blk);
         b.label(merge_blk.label);
         Ok(())
+    }
+
+    /// Returns `(fp16, pack2, row)` when `target` is a VS/MS parameter export
+    /// declared as 16-bit (`VsOutput.fp16`).
+    fn fp16_param_output(&self, target: &victory_shader::io::Target) -> Option<(bool, bool, u8)> {
+        let victory_shader::io::Target::Param { row, .. } = *target else {
+            return None;
+        };
+        let outputs: &[victory_shader::native::VsOutput] = match &self.program.io {
+            victory_shader::native::StageIo::Vs { outputs, .. } => outputs,
+            victory_shader::native::StageIo::Ms(ms) => &ms.outputs,
+            _ => return None,
+        };
+        outputs
+            .iter()
+            .find(|o| o.row == row && o.fp16)
+            .map(|o| (o.fp16, o.pack2, row))
+    }
+
+    fn param_output_row(&self, row: u8) -> Option<crate::interface::Row> {
+        self.interface
+            .output(&victory_shader::io::Target::Param {
+                usage: victory_shader::native::Usage::Generic,
+                row,
+            })
+            .copied()
+    }
+
+    /// Unpacks 4 packed-f16 dwords into `(lo_vec4, hi_vec4)` using `UnpackHalf2x16`.
+    fn unpack_fp16_export(
+        &mut self,
+        b: &mut Builder,
+        export: &victory_shader::io::Export,
+    ) -> (Id, Id) {
+        let f32_ = self.types.f32_;
+        let u32_ = self.types.u32_;
+        let mut lo_parts = Vec::with_capacity(4);
+        let mut hi_parts = Vec::with_capacity(4);
+        for k in 0..4usize {
+            if let Some(bits) = export.values[k].and_then(|v| self.load_i32(b, v)) {
+                let u = b.bitcast(u32_, bits);
+                let pair = self.glsl(
+                    b,
+                    self.types.f32_2,
+                    super::trans::Glsl::UnpackHalf2x16,
+                    &[u],
+                );
+                lo_parts.push(b.composite_extract(f32_, pair, 0));
+                hi_parts.push(b.composite_extract(f32_, pair, 1));
+            } else {
+                lo_parts.push(b.undef(f32_));
+                hi_parts.push(b.undef(f32_));
+            }
+        }
+        (
+            b.composite_construct(self.types.f32_4, &lo_parts),
+            b.composite_construct(self.types.f32_4, &hi_parts),
+        )
     }
 }

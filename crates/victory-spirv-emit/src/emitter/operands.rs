@@ -41,6 +41,77 @@ impl<'a> Emitter<'a> {
         Ok(b.bitcast(self.types.i32_, id))
     }
 
+    /// `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`:
+    ///
+    /// - When `src0 == -1` (the lane-ID idiom `v_mbcnt_lo(-1, 0)` +
+    ///   `v_mbcnt_hi(-1, v)`), uses `LocalInvocationIndex & 63` in Compute/Mesh
+    ///   wave64 shaders (so threads 0..63 keep their full 64-lane ID on 32-lane
+    ///   GPUs) and `SubgroupLocalInvocationId` otherwise:
+    ///   `lo = min(lane, 32) + src1`, `hi = select(lane >= 32, lane - 32, 0) + src1`.
+    /// - When `src0 != -1` (e.g. `v_mbcnt_lo(exec_lo, 0)` + `v_mbcnt_hi(exec_hi, v)`
+    ///   active-lane prefix count), `lo` ballots `src0 != 0` across the subgroup
+    ///   and computes `OpGroupNonUniformBallotBitCount(ExclusiveScan) + src1`,
+    ///   while `hi` passes `src1` through (the subgroup ballot already scanned
+    ///   every active lane in the host subgroup).
+    pub(crate) fn mbcnt(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        high: bool,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let all_ones = matches!(
+            v.src[0],
+            Operand::Const(193) | Operand::Literal(0xffff_ffff)
+        );
+        let add = {
+            let bits = self.bits_of(b, inst, v.src[1]);
+            b.bitcast(u32_, bits)
+        };
+        if all_ones {
+            let lane = if self.ir.wave64
+                && let Some(row) = self
+                    .interface
+                    .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+                    .copied()
+            {
+                let idx = b.load(u32_, row.variable.id);
+                let mask63 = b.constant_u32(63);
+                b.bitwise_and(u32_, idx, mask63)
+            } else {
+                let id = self.lane_index(b)?;
+                b.bitcast(u32_, id)
+            };
+            let c32 = b.constant_u32(32);
+            let zero = b.constant_u32(0);
+            let in_lo = b.ult(bool_, lane, c32);
+            let part = if high {
+                let hi = b.isub(u32_, lane, c32);
+                b.select(u32_, in_lo, zero, hi)
+            } else {
+                b.select(u32_, in_lo, lane, c32)
+            };
+            let sum = b.iadd(u32_, part, add);
+            return Ok(b.bitcast(i32_, sum));
+        }
+        if high {
+            return Ok(b.bitcast(i32_, add));
+        }
+        let mask_bits = self.bits_of(b, inst, v.src[0]);
+        let zero_i = b.constant_i32(0);
+        let pred = b.inotequal(bool_, mask_bits, zero_i);
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let uvec4 = b.vector(u32_, 4);
+        let ballot = b.group_ballot(uvec4, group, pred);
+        // GroupOperation::ExclusiveScan = 2.
+        let count = b.group_ballot_bit_count(u32_, group, 2, ballot);
+        let sum = b.iadd(u32_, count, add);
+        Ok(b.bitcast(i32_, sum))
+    }
+
     /// The refusal for a lane exchange one host wave cannot make.
     ///
     /// A console wave64 is two host waves on a GPU whose waves are 32 lanes

@@ -180,3 +180,97 @@ fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
         .any(|inst| inst.op == Op::Constant as u32 && inst.operands.get(2) == Some(&31));
     assert!(has_31, "expected lane mask constant 31 on 32-lane host");
 }
+
+/// `v_mbcnt_lo_u32_b32 v0, -1, 0` + `v_mbcnt_hi_u32_b32 v0, -1, v0` in a
+/// wave64 compute shader uses `LocalInvocationIndex & 63` (not 32-lane
+/// `SubgroupLocalInvocationId`), while non-`-1` mask arguments emit
+/// `OpGroupNonUniformBallot` + `OpGroupNonUniformBallotBitCount`.
+#[test]
+fn v_mbcnt_handles_lane_id_idiom_and_ballot_prefix_count() {
+    // 1. Lane-ID idiom: v_mbcnt_lo v0, -1, 0; v_mbcnt_hi v0, -1, v0
+    let mut lane_words = Vec::new();
+    lane_words.extend(vop3(0x365, 0, [193, 128, 0])); // v_mbcnt_lo_u32_b32 v0, -1, 0
+    lane_words.extend(vop3(0x366, 0, [193, V0, 0])); // v_mbcnt_hi_u32_b32 v0, -1, v0
+    lane_words.push(0xBF81_0000);
+    let module = compute_module(&lane_words, 4);
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 0);
+    let parsed = victory_spirv::parse::parse(&module).expect("valid SPIR-V");
+    assert!(
+        parsed
+            .iter()
+            .any(|inst| inst.op == Op::Constant as u32 && inst.operands.get(2) == Some(&63)),
+        "expected & 63 mask on LocalInvocationIndex for wave64 lane-ID idiom"
+    );
+
+    // 2. Non-`-1` bitmask prefix count: v_mbcnt_lo v0, s4, 0; v_mbcnt_hi v0, s5, v0
+    let mut ballot_words = smov(4, 1);
+    ballot_words.extend(vop3(0x365, 0, [4, 128, 0])); // v_mbcnt_lo_u32_b32 v0, s4, 0
+    ballot_words.extend(vop3(0x366, 0, [5, V0, 0])); // v_mbcnt_hi_u32_b32 v0, s5, v0
+    ballot_words.push(0xBF81_0000);
+    let module = compute_module(&ballot_words, 4);
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+}
+
+/// Mesh shader inputs seed `v5 = gl_WorkGroupID.x * threads` and `s3` bits
+/// `[27:24] = (LocalInvocationIndex >> 6) & 0xf`, and `fp16: true, pack2: true`
+/// mesh outputs declare both `attribute_location(row)` and `row + 1` with
+/// `UnpackHalf2x16` (`OpExtInst` 62).
+#[test]
+fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
+    use victory_shader::native::{HwStage, MeshIo, NativeProgram, StageIo, Usage, VsOutput};
+    let mut words = Vec::new();
+    // Read v5 via v_readfirstlane_b32 (as RDNA2 mesh shaders do) and export param0 (row=3, fp16+pack2).
+    words.extend(vop1(0x002, 0, V0 + 5)); // v_readfirstlane_b32 s0, v5
+    // exp param0, v0, v1, v2, v3 (target=32 => param0, en=0xf)
+    words.push(0xF800_020F);
+    words.push(0x0302_0100);
+    words.push(0xBF81_0000); // s_endpgm
+    let program = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![VsOutput {
+                usage: Usage::Generic,
+                row: 3,
+                param: 0,
+                fp16: true,
+                pack2: true,
+            }],
+            clip_cntl: 0,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("mesh shader translates");
+    if let Some(err) = super::tests::validate(&translation.spirv) {
+        panic!("invalid mesh SPIR-V: {err}");
+    }
+    let parsed = victory_spirv::parse::parse(&translation.spirv).expect("valid SPIR-V");
+    // Must multiply WorkgroupId.x by 128 (threads) and unpack half2x16 (GLSL ext 62) 4 times.
+    assert!(
+        parsed
+            .iter()
+            .any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&128)),
+        "expected threads=128 constant for v5 = WorkgroupId.x * threads"
+    );
+    let unpacks = parsed
+        .iter()
+        .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&62))
+        .count();
+    assert_eq!(unpacks, 4, "expected 4 UnpackHalf2x16 ops for packed fp16 param0");
+    // Must declare both Location 11 (row 3) and Location 12 (row 4).
+    let locs: Vec<u32> = parsed
+        .iter()
+        .filter(|i| i.op == Op::Decorate as u32 && i.operands.get(1) == Some(&30))
+        .filter_map(|i| i.operands.get(2).copied())
+        .collect();
+    assert!(locs.contains(&11) && locs.contains(&12), "expected Locations 11 and 12, got {locs:?}");
+}

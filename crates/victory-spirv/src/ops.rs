@@ -230,6 +230,10 @@ pub enum Op {
     // 338 in the SPIR-V spec; 352 is `OpGroupNonUniformFMul`, which takes a
     // group operation and made every `v_readfirstlane` module invalid.
     GroupNonUniformBroadcastFirst = 338,
+    /// `OpGroupNonUniformBallot`: per-lane boolean to 128-bit subgroup mask (339).
+    GroupNonUniformBallot = 339,
+    /// `OpGroupNonUniformBallotBitCount`: bitcount/scan of a ballot mask (342).
+    GroupNonUniformBallotBitCount = 342,
     /// `OpGroupNonUniformShuffle`: one lane's value, chosen per lane (345).
     GroupNonUniformShuffle = 345,
     ControlBarrier = 224,

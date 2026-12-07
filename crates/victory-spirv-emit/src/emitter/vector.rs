@@ -492,9 +492,10 @@ impl<'a> Emitter<'a> {
             // `v_perm_b32`: four bytes picked out of `{src1:src0}`.
             "v_perm_b32" => self.permute(b, inst, &v)?,
             // The lane's index within its wave: the console's
-            // `v_mbcnt_lo_u32_b32` counts the set bits below it, which is
-            // `SubgroupLocalInvocationId`.
-            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => self.lane_index(b)?,
+            // `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`: lane-ID idiom when
+            // `src0 == -1`, or active-lane exclusive prefix count otherwise.
+            "v_mbcnt_lo_u32_b32" => self.mbcnt(b, inst, &v, false)?,
+            "v_mbcnt_hi_u32_b32" => self.mbcnt(b, inst, &v, true)?,
             // Every lane's copy of the first active lane's value: a wave
             // broadcast, `OpGroupNonUniformBroadcastFirst`.
             "v_readfirstlane_b32" => self.first_lane(b, inst, &v)?,

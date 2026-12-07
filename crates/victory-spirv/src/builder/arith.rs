@@ -236,6 +236,31 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniformBallot`: per-lane boolean to `uvec4` subgroup bitmask.
+    pub fn group_ballot(&mut self, uvec4_ty: Id, group: Id, predicate: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(
+            Op::GroupNonUniformBallot,
+            Some(uvec4_ty),
+            Some(id),
+            &[group.0, predicate.0],
+        );
+        id
+    }
+
+    /// `OpGroupNonUniformBallotBitCount`: bitcount / scan (`op`: 0=Reduce,
+    /// 1=InclusiveScan, 2=ExclusiveScan) of a `uvec4` ballot mask.
+    pub fn group_ballot_bit_count(&mut self, u32_ty: Id, group: Id, op: u32, ballot: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(
+            Op::GroupNonUniformBallotBitCount,
+            Some(u32_ty),
+            Some(id),
+            &[group.0, op, ballot.0],
+        );
+        id
+    }
+
     /// `OpConvertUToPtr`: an address as a physical pointer.
     pub fn convert_u_to_ptr(&mut self, ty: Id, value: Id) -> Id {
         let id = self.module.id();

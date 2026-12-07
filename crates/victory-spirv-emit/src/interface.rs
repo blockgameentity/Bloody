@@ -80,7 +80,12 @@ impl Interface {
     ///
     /// The numbering is the signature's order, so a pipeline built from the
     /// same signature matches without a second description of it.
-    pub fn build(module: &mut Module, stage: Stage, io: &Io) -> Interface {
+    pub fn build(
+        module: &mut Module,
+        stage: Stage,
+        io: &Io,
+        stage_io: &victory_shader::native::StageIo,
+    ) -> Interface {
         let mut this = Interface::default();
         // Every console wave is one Vulkan subgroup, so a shader that needs
         // its lane index reads the built-in. `SubgroupLocalInvocationId` is
@@ -121,7 +126,7 @@ impl Interface {
         if stage == Stage::Compute {
             this.declare_compute_inputs(module, io);
         }
-        this.declare_outputs(module, stage, io);
+        this.declare_outputs(module, stage, io, stage_io);
         this
     }
 
@@ -175,6 +180,18 @@ impl Interface {
             };
             self.builtins.insert(builtin, row);
         }
+        // Also declare `LocalInvocationIndex` so wave64 compute shaders can
+        // reconstruct 0..63 lane IDs (`LocalInvocationIndex & 63`) on 32-lane hosts.
+        let local_idx = module.builtin(BuiltIn::LocalInvocationIndex, u32_ty);
+        self.builtins.insert(
+            BuiltIn::LocalInvocationIndex,
+            Row {
+                location: None,
+                builtin: Some(BuiltIn::LocalInvocationIndex),
+                variable: local_idx,
+                components: 1,
+            },
+        );
     }
 
     /// Pixel inputs: `gl_FragCoord` and each interpolated attribute.
@@ -316,7 +333,18 @@ impl Interface {
     }
 
     /// Outputs: the position, the depth, colour targets and parameters.
-    fn declare_outputs(&mut self, module: &mut Module, stage: Stage, io: &Io) {
+    fn declare_outputs(
+        &mut self,
+        module: &mut Module,
+        stage: Stage,
+        io: &Io,
+        stage_io: &victory_shader::native::StageIo,
+    ) {
+        let vs_outputs: &[victory_shader::native::VsOutput] = match stage_io {
+            victory_shader::native::StageIo::Vs { outputs, .. } => outputs,
+            victory_shader::native::StageIo::Ms(ms) => &ms.outputs,
+            _ => &[],
+        };
         let v4 = module.vec(module.f32_ty, 4);
         let (max_v, max_p) = module.mesh_limits();
         if stage == Stage::Vertex {
@@ -401,6 +429,33 @@ impl Interface {
                     components: 4,
                 },
             );
+            // Packed FP16 (`pack2: true`) carries a second 16-bit row in the
+            // high half of each dword; declare its own Location (`row + 1`) so
+            // the rasterizer interpolates unpacked `f32` values cleanly.
+            if let Key::Param { row } = key
+                && vs_outputs.iter().any(|o| o.row == row && o.pack2)
+            {
+                let hi_key = Key::Param {
+                    row: row.saturating_add(1),
+                };
+                if !self.outputs.contains_key(&hi_key) {
+                    let hi_loc = attribute_location(row.saturating_add(1));
+                    let hi_var = if stage == Stage::Mesh {
+                        module.mesh_output_at(hi_loc, max_v, v4)
+                    } else {
+                        module.output_at(hi_loc, v4)
+                    };
+                    self.outputs.insert(
+                        hi_key,
+                        Row {
+                            location: Some(hi_loc),
+                            builtin: None,
+                            variable: hi_var,
+                            components: 4,
+                        },
+                    );
+                }
+            }
         }
     }
 

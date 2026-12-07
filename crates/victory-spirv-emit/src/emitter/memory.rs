@@ -180,8 +180,28 @@ impl<'a> Emitter<'a> {
             }
             (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
         };
+        let is_mubuf_format = format.is_none() && d16.is_none() && name.contains("format_");
         let mut in_code = false;
         let access_base = self.access_base(inst)?;
+        let default_stride = b.constant_u32(u32::from(n) * DWORD);
+        // Resolve the view's element stride once when `idxen` or MUBUF
+        // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
+        // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
+        let table_stride = if (*idxen || is_mubuf_format)
+            && let AccessBase::Table(table_addr) = access_base
+        {
+            Some(self.resolve_table_stride(b, inst, table_addr, default_stride)?)
+        } else {
+            None
+        };
+        let format_span = if is_mubuf_format
+            && let Some(stride) = table_stride
+        {
+            let narrower = b.ult(self.types.bool_, stride, default_stride);
+            Some(b.select(self.types.u32_, narrower, stride, default_stride))
+        } else {
+            None
+        };
         let mut offset = match access_base {
             AccessBase::Direct(address) => {
                 in_code = address.param == CODE;
@@ -212,13 +232,7 @@ impl<'a> Emitter<'a> {
             // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, scaled
             // by the descriptor's `StructureByteStride` / typed element size
             // (stamped at `+24` for table views, falling back to `n * 4`).
-            let default_stride = b.constant_u32(u32::from(n) * DWORD);
-            let stride = match access_base {
-                AccessBase::Table(table_addr) => {
-                    self.resolve_table_stride(b, inst, table_addr, default_stride)?
-                }
-                AccessBase::Direct(_) => default_stride,
-            };
+            let stride = table_stride.unwrap_or(default_stride);
             let scaled = b.imul(self.types.u32_, idx, stride);
             offset = b.iadd(self.types.u32_, offset, scaled);
         }
@@ -246,7 +260,7 @@ impl<'a> Emitter<'a> {
                 let access_end = if allow_fallback {
                     b.constant_u32(0)
                 } else {
-                    let span = b.constant_u32(u32::from(n) * DWORD);
+                    let span = format_span.unwrap_or(default_stride);
                     let end = b.iadd(self.types.u32_, offset, span);
                     // Guard against 32-bit wraparound: if `end < offset`, pass 0 so
                     // `resolve_table_address` discards the write.
@@ -301,8 +315,55 @@ impl<'a> Emitter<'a> {
                 };
                 vals.push(b.bitcast(self.types.u32_, value));
             }
+            if let Some(span) = format_span
+                && n > 1
+            {
+                for (k, &val) in vals.iter().enumerate() {
+                    let byte_pos = b.constant_u32((k as u32) * DWORD);
+                    let in_stride = b.ult(self.types.bool_, byte_pos, span);
+                    let then_blk = b.reserve_label();
+                    let merge_blk = b.reserve_label();
+                    b.selection_merge(merge_blk, 0);
+                    b.branch_conditional(in_stride, then_blk, merge_blk);
+                    b.label(then_blk.label);
+                    let dw_off = if k == 0 {
+                        offset
+                    } else {
+                        b.iadd(self.types.u32_, offset, byte_pos)
+                    };
+                    self.guarded_store_u64(b, base_u64, dw_off, &[val])?;
+                    b.branch(merge_blk);
+                    b.label(merge_blk.label);
+                }
+                return Ok(());
+            }
             self.guarded_store_u64(b, base_u64, offset, &vals)
         } else {
+            if let Some(span) = format_span
+                && n > 1
+            {
+                let zero_i = b.constant_i32(0);
+                for k in 0..n {
+                    let dst_reg = Reg::V(reg.wrapping_add(k));
+                    self.store_i32(b, dst_reg, zero_i);
+                    let byte_pos = b.constant_u32(u32::from(k) * DWORD);
+                    let in_stride = b.ult(self.types.bool_, byte_pos, span);
+                    let then_blk = b.reserve_label();
+                    let merge_blk = b.reserve_label();
+                    b.selection_merge(merge_blk, 0);
+                    b.branch_conditional(in_stride, then_blk, merge_blk);
+                    b.label(then_blk.label);
+                    let dw_off = if k == 0 {
+                        offset
+                    } else {
+                        b.iadd(self.types.u32_, offset, byte_pos)
+                    };
+                    self.guarded_load_u64(b, base_u64, dw_off, 1, |_| dst_reg)?;
+                    b.branch(merge_blk);
+                    b.label(merge_blk.label);
+                }
+                return Ok(());
+            }
             self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
     }

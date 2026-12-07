@@ -422,7 +422,7 @@ impl<'a> Emitter<'a> {
             storage: storage_image,
             storage_block: storage_var,
         };
-        self.interface = Interface::build(module, stage, self.io);
+        self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of
         // what the parameter describes, which is what makes a console
         // shader's root signature one host descriptor.
@@ -656,14 +656,18 @@ impl<'a> Emitter<'a> {
     }
 
     /// Seeds a mesh shader's system registers (`v0` = `LocalInvocationIndex`,
-    /// `v5` = `WorkgroupId.x`).
+    /// `v5` = `WorkgroupId.x * threads`, `s3` = `threads | ((LocalInvocationIndex >> 6) << 24)`).
     fn load_mesh_inputs(&mut self, b: &mut Builder) {
-        if let Some(row) = self
+        let threads = match &self.program.io {
+            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 255),
+            _ => 64,
+        };
+        let local_idx = self
             .interface
             .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
             .copied()
-        {
-            let idx = b.load(self.types.u32_, row.variable.id);
+            .map(|row| b.load(self.types.u32_, row.variable.id));
+        if let Some(idx) = local_idx {
             let bits = b.bitcast(self.types.i32_, idx);
             self.store_i32(b, Reg::V(0), bits);
         }
@@ -675,15 +679,28 @@ impl<'a> Emitter<'a> {
             let uvec3 = b.vector(self.types.u32_, 3);
             let wg = b.load(uvec3, row.variable.id);
             let wg_x = b.composite_extract(self.types.u32_, wg, 0);
-            let bits = b.bitcast(self.types.i32_, wg_x);
+            // RDNA2 mesh shaders receive `WorkgroupId.x * threads` in `v5`
+            // (e.g. `s_lshr_b32 s19, s0, 7` recovers `WorkgroupId.x` for `threads=128`).
+            let stride = b.constant_u32(threads as u32);
+            let scaled = b.imul(self.types.u32_, wg_x, stride);
+            let bits = b.bitcast(self.types.i32_, scaled);
             self.store_i32(b, Reg::V(5), bits);
         }
-        // Seed `s3` (`MergedWaveInfo`) with the mesh workgroup thread count.
-        let threads = match &self.program.io {
-            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 255),
-            _ => 64,
+        // Seed `s3` (`MergedWaveInfo`): thread count in `[7:0]` and
+        // `wave_id_in_tg = (LocalInvocationIndex >> 6) & 0xf` in `[27:24]`.
+        let base_info = b.constant_u32(threads as u32);
+        let info_u32 = if let Some(idx) = local_idx {
+            let six = b.constant_u32(6);
+            let mask4 = b.constant_u32(0xf);
+            let sh24 = b.constant_u32(24);
+            let wave_id = b.shift_right_logical(self.types.u32_, idx, six);
+            let wave_id = b.bitwise_and(self.types.u32_, wave_id, mask4);
+            let wave_bits = b.shift_left(self.types.u32_, wave_id, sh24);
+            b.bitwise_or(self.types.u32_, base_info, wave_bits)
+        } else {
+            base_info
         };
-        let info = b.constant_i32(threads as i32);
+        let info = b.bitcast(self.types.i32_, info_u32);
         self.store_i32(b, Reg::S(3), info);
     }
 
