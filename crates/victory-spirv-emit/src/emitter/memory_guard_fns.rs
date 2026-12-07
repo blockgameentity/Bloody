@@ -13,7 +13,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::{StorageClass, function_control};
 
 use super::Emitter;
-use super::memory_guard::DWORD;
+use super::memory_guard::{DWORD, MIN_DEVICE_ADDRESS};
 
 const LOAD_NAMES: [&str; 4] = [
     "guarded_load_1",
@@ -66,8 +66,8 @@ impl<'a> Emitter<'a> {
         let out_var = self.new_variable(b, ret_ty);
         b.store(out_var, zero_ret);
 
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
+        let live = b.uge(self.types.bool_, base_u64, min_addr);
         let ok = match self.ptr_check {
             None => live,
             Some(check) => {
@@ -144,8 +144,8 @@ impl<'a> Emitter<'a> {
         let offset = params[1];
         let values = &params[2..];
 
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
+        let live = b.uge(self.types.bool_, base_u64, min_addr);
         let ok = match self.ptr_check {
             None => live,
             Some(check) => {

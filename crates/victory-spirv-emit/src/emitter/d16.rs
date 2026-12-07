@@ -68,8 +68,8 @@ impl<'a> Emitter<'a> {
         // The channels land in scratch variables, so the registers after the
         // last one written keep their contents.
         let scratch: Vec<Id> = (0..channels).map(|_| self.new_variable(b, i32_)).collect();
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
+        let live = b.uge(self.types.bool_, base_u64, min_addr);
         // `VICTORY_PTR_CHECK`: the same admission test the full-width load
         // takes, so a half-width read is refused outside every imported range
         // instead of faulting. The span is the channels' dwords: `channels`

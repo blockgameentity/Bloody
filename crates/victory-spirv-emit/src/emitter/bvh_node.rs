@@ -188,8 +188,8 @@ impl<'a> Emitter<'a> {
     fn load_node(&mut self, b: &mut Builder, node: Id, address: Id) {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
-        let zero = b.constant_u64(0);
-        let live = b.inotequal(bool_, address, zero);
+        let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
+        let live = b.uge(bool_, address, min_addr);
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);

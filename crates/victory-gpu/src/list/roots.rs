@@ -24,6 +24,20 @@ use parking_lot::Mutex;
 /// has at most 64, and a block of 64 addresses is 512 bytes.
 const SLOTS: usize = 64;
 
+/// Maximum 32-bit constants in a single root parameter slot (D3D12's hard
+/// limit for an entire root signature is 64 dwords).
+const MAX_CONSTANTS: usize = 64;
+
+/// First `u64` slot in the 1024-byte parameter slice that holds packed 32-bit
+/// root constants (slots `0..64` are root parameter addresses/indices).
+const CONSTANTS_BASE_SLOT: u32 = 64;
+
+/// Total `u64` slots in one 1024-byte parameter slice.
+const SLICE_U64_SLOTS: u32 = 128;
+
+type ConstantSlot = ([u32; MAX_CONSTANTS], u8);
+type ConstantSnapshot = smallvec::SmallVec<[(u32, [u32; MAX_CONSTANTS], u8); 4]>;
+
 /// What a root argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Root {
@@ -31,11 +45,17 @@ pub(crate) enum Root {
     None,
     /// The address of a buffer, view or descriptor table.
     Address(u64),
+    /// Inline 32-bit root constants (`Set*Root32BitConstant(s)`), stored in
+    /// `Tables::constants` keyed by `(list, which, slot)`.
+    Constants,
 }
 
 struct Tables {
     /// Graphics (`[0]`) and compute (`[1]`) root arguments per command list.
     lists: HashMap<usize, [[Root; SLOTS]; 2]>,
+    /// Inline 32-bit root constants keyed by `(list, which, slot)`.
+    /// `list == 0` holds the latest snapshot for `publish()` / `publish_compute()`.
+    constants: HashMap<(usize, usize, u8), ConstantSlot>,
     /// Last published parameters-ring offset per command list (graphics `[0]`,
     /// compute `[1]`), so `SetPipelineState` / `OMSetRenderTargets` on one
     /// list never rebinds another concurrently-recording thread's root slice.
@@ -49,6 +69,7 @@ impl Tables {
     fn new() -> Self {
         Self {
             lists: HashMap::new(),
+            constants: HashMap::new(),
             offsets: HashMap::new(),
             last: [[Root::None; SLOTS]; 2],
         }
@@ -118,23 +139,69 @@ pub(crate) fn set(compute: bool, slot: u32, address: u64) {
     set_for(std::ptr::null(), compute, slot, address, false);
 }
 
+/// Records inline 32-bit root constants at `(slot, offset..)` for `list`.
+pub(crate) fn set_constants_for(
+    list: super::This,
+    compute: bool,
+    slot: u32,
+    offset: u32,
+    values: &[u32],
+) {
+    let at = slot as usize;
+    if at >= SLOTS || values.is_empty() {
+        return;
+    }
+    let w = which(compute);
+    let key = (list as usize, w, slot as u8);
+    let last_key = (0usize, w, slot as u8);
+    with_tables(|t| {
+        let entry = t
+            .lists
+            .entry(list as usize)
+            .or_insert([[Root::None; SLOTS]; 2]);
+        let was_const = entry[w][at] == Root::Constants;
+        entry[w][at] = Root::Constants;
+        t.last[w][at] = Root::Constants;
+        let slot_buf = t.constants.entry(key).or_insert(([0u32; MAX_CONSTANTS], 0));
+        if !was_const {
+            *slot_buf = ([0u32; MAX_CONSTANTS], 0);
+        }
+        let start = offset as usize;
+        for (i, &v) in values.iter().enumerate() {
+            let idx = start.saturating_add(i);
+            if idx >= MAX_CONSTANTS {
+                break;
+            }
+            slot_buf.0[idx] = v;
+            slot_buf.1 = slot_buf.1.max((idx + 1) as u8);
+        }
+        let updated = *slot_buf;
+        t.constants.insert(last_key, updated);
+    });
+}
+
 /// Clears all root arguments for `list` (called on `Reset`).
 pub(crate) fn clear_list(list: super::This) {
+    let id = list as usize;
     with_tables(|t| {
-        t.lists.remove(&(list as usize));
-        t.offsets.remove(&(list as usize));
+        t.lists.remove(&id);
+        t.offsets.remove(&id);
+        t.constants.retain(|&(l, _, _), _| l != id);
     });
 }
 
 /// Clears the graphics or compute root arguments for `list` (root-sig change).
 pub(crate) fn clear_kind(list: super::This, compute: bool) {
+    let id = list as usize;
+    let w = which(compute);
     with_tables(|t| {
-        if let Some(entry) = t.lists.get_mut(&(list as usize)) {
-            entry[which(compute)] = [Root::None; SLOTS];
+        if let Some(entry) = t.lists.get_mut(&id) {
+            entry[w] = [Root::None; SLOTS];
         }
-        if let Some(offs) = t.offsets.get_mut(&(list as usize)) {
-            offs[which(compute)] = None;
+        if let Some(offs) = t.offsets.get_mut(&id) {
+            offs[w] = None;
         }
+        t.constants.retain(|&(l, kw, _), _| !(l == id && kw == w));
     });
 }
 
@@ -156,10 +223,23 @@ fn collect_roots(roots: &[Root; SLOTS]) -> smallvec::SmallVec<[(u32, u64); 16]> 
         .iter()
         .enumerate()
         .filter_map(|(slot, root)| match root {
-            Root::None => None,
+            Root::None | Root::Constants => None,
             Root::Address(address) => Some((slot as u32, *address)),
         })
         .collect()
+}
+
+fn snapshot_constants(t: &Tables, list: usize, w: usize, roots: &[Root; SLOTS]) -> ConstantSnapshot {
+    let mut out = ConstantSnapshot::new();
+    for (slot, root) in roots.iter().enumerate() {
+        if *root == Root::Constants
+            && let Some(&(words, len)) = t.constants.get(&(list, w, slot as u8))
+            && len > 0
+        {
+            out.push((slot as u32, words, len));
+        }
+    }
+    out
 }
 /// Writes the block a shader reads with the arguments in force.
 ///
@@ -325,37 +405,43 @@ fn content_of(address: u64) -> u64 {
 }
 
 pub(crate) fn publish() -> u32 {
-    let roots = with_tables(|t| t.last[0]);
-    publish_graphics(&roots)
+    let (roots, consts) = with_tables(|t| {
+        let roots = t.last[0];
+        let consts = snapshot_constants(t, 0, 0, &roots);
+        (roots, consts)
+    });
+    publish_graphics(&roots, &consts)
 }
 
 /// [`publish`] for `list` and `compute` root arguments.
 pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
-    let roots = with_tables(|t| {
+    let w = which(compute);
+    let (roots, consts) = with_tables(|t| {
         let roots = t
             .lists
             .get(&(list as usize))
-            .map(|l| l[which(compute)])
+            .map(|l| l[w])
             .unwrap_or([Root::None; SLOTS]);
-        t.last[which(compute)] = roots;
-        roots
+        t.last[w] = roots;
+        let consts = snapshot_constants(t, list as usize, w, &roots);
+        (roots, consts)
     });
     let at = if compute {
-        let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots));
+        let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots, &consts));
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
         at
     } else {
-        publish_graphics(&roots)
+        publish_graphics(&roots, &consts)
     };
     with_tables(|t| {
         t.offsets
             .entry(list as usize)
-            .or_insert([None, None])[which(compute)] = Some(at);
+            .or_insert([None, None])[w] = Some(at);
     });
     at
 }
 
-fn publish_graphics(roots: &[Root; SLOTS]) -> u32 {
+fn publish_graphics(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> u32 {
     {
         use std::sync::atomic::{AtomicU64, Ordering as O};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -378,7 +464,7 @@ fn publish_graphics(roots: &[Root; SLOTS]) -> u32 {
             tracing::info!(publishes = n, words = ?all, "the block a frame reads");
         }
     }
-    victory_vulkan::pipeline::write_parameters(&device_words(roots))
+    victory_vulkan::pipeline::write_parameters(&device_words(roots, consts))
 }
 
 /// The compute root arguments' slice, written by [`publish_compute`]: what a
@@ -389,8 +475,12 @@ static COMPUTE_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// dispatch reads what `SetComputeRoot*` stated and a draw does not.
 #[allow(dead_code)]
 pub(crate) fn publish_compute() -> u32 {
-    let roots = with_tables(|t| t.last[1]);
-    let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots));
+    let (roots, consts) = with_tables(|t| {
+        let roots = t.last[1];
+        let consts = snapshot_constants(t, 0, 1, &roots);
+        (roots, consts)
+    });
+    let at = victory_vulkan::pipeline::write_compute_parameters(&device_words(&roots, &consts));
     COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
     at
 }
@@ -418,8 +508,12 @@ pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
     })
 }
 
-/// The root arguments in force as the device addresses a shader reads.
-fn device_words(roots: &[Root; SLOTS]) -> smallvec::SmallVec<[(u32, u64); 16]> {
+/// The root arguments in force as the device addresses (and packed 32-bit root
+/// constants in slots `64..128`) a shader reads.
+fn device_words(
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+) -> smallvec::SmallVec<[(u32, u64); 16]> {
     let mut words: smallvec::SmallVec<[(u32, u64); 16]> = collect_roots(roots)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
@@ -429,8 +523,29 @@ fn device_words(roots: &[Root; SLOTS]) -> smallvec::SmallVec<[(u32, u64); 16]> {
             (slot, crate::resource::device_address_of(at))
         })
         .collect();
+    pack_constants(consts, &mut words);
     words.extend(super::heap_roots::word());
     words
+}
+
+/// Packs inline 32-bit root constants into `u64` slots `64..128` of the
+/// parameter slice and writes each slot's starting `u64` index at `block[slot]`.
+fn pack_constants(consts: &ConstantSnapshot, out: &mut smallvec::SmallVec<[(u32, u64); 16]>) {
+    let mut cursor = CONSTANTS_BASE_SLOT;
+    for &(slot, ref words, len) in consts {
+        let len = usize::from(len).min(MAX_CONSTANTS);
+        let pairs = (len as u32).div_ceil(2);
+        if pairs == 0 || cursor + pairs > SLICE_U64_SLOTS {
+            continue;
+        }
+        out.push((slot, u64::from(cursor)));
+        for p in 0..pairs as usize {
+            let lo = words[p * 2];
+            let hi = if p * 2 + 1 < len { words[p * 2 + 1] } else { 0 };
+            out.push((cursor + p as u32, u64::from(lo) | (u64::from(hi) << 32)));
+        }
+        cursor += pairs;
+    }
 }
 
 #[cfg(test)]

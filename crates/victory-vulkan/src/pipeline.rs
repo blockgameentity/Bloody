@@ -600,9 +600,11 @@ static PARAMETERS: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(N
 static PARAMETERS_COHERENT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// One draw's parameter slice: 64 `u64` root-argument slots = 512 bytes
-/// (a multiple of 256, satisfying every GPU's `minStorageBufferOffsetAlignment`).
-pub const PARAMETERS_SLICE_BYTES: u64 = 512;
+/// One draw's parameter slice: 64 `u64` root-argument slots (bytes 0..512)
+/// plus 64 `u64` slots (128 `u32`s, bytes 512..1024) for inline 32-bit root
+/// constants (`Set*Root32BitConstant(s)`), 1024 bytes total (a multiple of
+/// 256, satisfying every GPU's `minStorageBufferOffsetAlignment`).
+pub const PARAMETERS_SLICE_BYTES: u64 = 1024;
 
 /// Ring capacity: 65,536 per-draw parameter slices = 32 MiB.
 ///

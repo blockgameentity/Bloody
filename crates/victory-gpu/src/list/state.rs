@@ -166,12 +166,65 @@ pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
         list.stream_mut().extend(state);
     }
 }
-pub(super) use super::ignored_state as compute_constant;
-pub(super) use super::ignored_state as compute_constants;
+/// Inline 32-bit root constants (`Set*Root32BitConstant(s)`), recorded and
+/// published into slots `64..128` of the 1024-byte parameter slice.
+fn root_constants(this: This, compute: bool, slot: u32, offset: u32, values: &[u32]) {
+    if values.is_empty() {
+        return;
+    }
+    crate::probe!("root_constants");
+    super::roots::set_constants_for(this, compute, slot, offset, values);
+    let at = super::roots::publish_for(this, compute);
+    let bind = if compute {
+        crate::pipeline::compute::sets_command(at)
+    } else {
+        crate::pipeline::vulkan::sets_command_at(at)
+    };
+    if let Some(bind) = bind {
+        super::record(this, bind);
+    }
+}
+
+pub(super) extern "win64" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+    root_constants(this, true, slot, offset, &[value]);
+}
+
+pub(super) extern "win64" fn compute_constants(
+    this: This,
+    slot: u32,
+    count: u32,
+    values: *const u32,
+    offset: u32,
+) {
+    if values.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: the title passes `count` 32-bit words.
+    let slice = unsafe { std::slice::from_raw_parts(values, count as usize) };
+    root_constants(this, true, slot, offset, slice);
+}
+
+pub(super) extern "win64" fn graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
+    root_constants(this, false, slot, offset, &[value]);
+}
+
+pub(super) extern "win64" fn graphics_constants(
+    this: This,
+    slot: u32,
+    count: u32,
+    values: *const u32,
+    offset: u32,
+) {
+    if values.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: the title passes `count` 32-bit words.
+    let slice = unsafe { std::slice::from_raw_parts(values, count as usize) };
+    root_constants(this, false, slot, offset, slice);
+}
+
 pub(super) use super::ignored_state as compute_table;
 pub(super) use super::ignored_state as compute_view;
-pub(super) use super::ignored_state as graphics_constant;
-pub(super) use super::ignored_state as graphics_constants;
 pub(super) use super::ignored_state as graphics_table;
 pub(super) use super::ignored_state as graphics_view;
 /// `SetDescriptorHeaps`: the view heap is the base of what a bindless shader

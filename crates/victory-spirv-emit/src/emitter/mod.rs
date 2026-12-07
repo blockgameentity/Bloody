@@ -58,6 +58,7 @@ mod ptr_check;
 mod register_address;
 mod registers;
 mod relative;
+mod root_constants;
 mod scalar;
 mod sdwa;
 pub(crate) mod structure;
@@ -493,6 +494,7 @@ impl<'a> Emitter<'a> {
         } else if self.stage() == Stage::Compute {
             self.load_compute_inputs(b);
         }
+        self.load_root_constants(b);
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
         // each label immediately followed by its own body. So the ids are

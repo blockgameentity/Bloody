@@ -92,8 +92,8 @@ impl<'a> Emitter<'a> {
         let (base_u64, offset) = at;
         let count = if matches!(rmw, Rmw::CmpSwap) { 2 } else { 1 };
         let operands = self.dword_values(b, inst, reg, count)?;
-        let zero64 = b.constant_u64(0);
-        let live = b.inotequal(self.types.bool_, base_u64, zero64);
+        let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
+        let live = b.uge(self.types.bool_, base_u64, min_addr);
         // `VICTORY_PTR_CHECK`: an atomic outside every imported range must not
         // touch memory *at all*, so the admission test joins the same branch
         // the null check already takes. The `else` arm is what makes that true:

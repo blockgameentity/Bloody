@@ -27,6 +27,11 @@ use crate::Error;
 /// Alignment of a 32-bit dword access.
 pub(super) const DWORD: u32 = 4;
 
+/// Minimum valid 64-bit GPU device address. Any value below 64 KiB (including
+/// `0` and inline root-constants slice indices `64..128` in `block[slot]`) is
+/// treated as null so a stale or non-pointer slot can never fault page 0.
+pub(super) const MIN_DEVICE_ADDRESS: u64 = 0x10000;
+
 /// Maximum clamped byte offset within an imported range.
 const IMPORT_SPAN: u32 = 64 * 1024 * 1024;
 
@@ -250,12 +255,12 @@ impl<'a> Emitter<'a> {
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let [table_u64, table_off, default_stride] = [params[0], params[1], params[2]];
-        let zero64 = b.constant_u64(0);
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
         let zero32 = b.constant_u32(0);
         let out_var = self.new_variable(b, self.types.u32_);
         b.store(out_var, default_stride);
 
-        let ok = b.inotequal(self.types.bool_, table_u64, zero64);
+        let ok = b.uge(self.types.bool_, table_u64, min_addr);
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);
@@ -304,11 +309,12 @@ impl<'a> Emitter<'a> {
         let [table_u64, table_off, allow_fallback, access_end] =
             [params[0], params[1], params[2], params[3]];
         let zero64 = b.constant_u64(0);
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
         let zero32 = b.constant_u32(0);
         let out_var = self.new_variable(b, u64_);
         b.store(out_var, zero64);
 
-        let ok = b.inotequal(self.types.bool_, table_u64, zero64);
+        let ok = b.uge(self.types.bool_, table_u64, min_addr);
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let then_block = b.at(then_label);
