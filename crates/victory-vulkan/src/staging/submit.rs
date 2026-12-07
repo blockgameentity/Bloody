@@ -1,12 +1,29 @@
 //! Recording and submitting one staged copy on the title's queue (split out
 //! of `mod.rs` for the line cap).
 
+use std::sync::OnceLock;
+
 use ash::vk;
 
 use super::{Job, Staged, Uploads, commands, plan};
 use crate::device::Device;
 use crate::image::Image;
 use crate::submit2::{self, Sem};
+
+/// `VICTORY_ASYNC_TRANSFER=0` disables the async transfer queue for staging
+/// uploads (default on whenever the device exposes an async transfer queue).
+fn async_transfer_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC_TRANSFER").as_deref() != Ok("0"))
+}
+
+/// Returns the other queue's highest uncompleted timeline value that must be
+/// awaited before signaling `value` on this queue, guaranteeing strictly
+/// monotonic timeline signals across both `graphics -> transfer` and
+/// `transfer -> graphics` transitions.
+fn cross_queue_wait(other_queue_last: u64, done: u64) -> Option<u64> {
+    (other_queue_last > done).then_some(other_queue_last)
+}
 
 impl Uploads {
     /// Records and submits; answers the timeline value the copy signals.
@@ -27,7 +44,8 @@ impl Uploads {
     ) -> Result<u64, String> {
         let mut submit = self.submit.lock();
         let done = self.timeline.value().unwrap_or(0);
-        let use_transfer_queue = device.has_async_transfer()
+        let use_transfer_queue = async_transfer_enabled()
+            && device.has_async_transfer()
             && from == vk::ImageLayout::UNDEFINED
             && image.is_transfer_concurrent();
         let use_transfer_pool = use_transfer_queue && submit.transfer_pool.is_some();
@@ -59,11 +77,8 @@ impl Uploads {
             }
         };
         let value = submit.next + 1;
-        let graphics_wait = submit
-            .last_graphics_value
-            .checked_sub(done)
-            .filter(|&d| d > 0)
-            .map(|_| submit.last_graphics_value);
+        let graphics_wait = cross_queue_wait(submit.last_graphics_value, done);
+        let transfer_wait = cross_queue_wait(submit.last_transfer_value, done);
         let recorded = commands::record(
             device,
             cb,
@@ -93,19 +108,39 @@ impl Uploads {
                     vk::Fence::null(),
                 )
             } else {
+                // Explicitly wait on `last_transfer_value` even if a prior
+                // graphics submission already cleared `TransferSync::waited` —
+                // otherwise this graphics-queue staging copy can overlap the
+                // in-flight DMA transfer and signal `self.timeline = value`
+                // before `last_transfer_value` completes (non-monotonic signal
+                // + premature CB/HostBuffer reuse mid-DMA).
+                let waits: [Sem; 1];
+                let wait_slice = match transfer_wait {
+                    Some(v) => {
+                        waits = [Sem::timeline(self.timeline.handle(), v)];
+                        &waits[..]
+                    }
+                    None => &[],
+                };
                 let _queue = device.queue_access();
-                submit2::submit(
+                submit2::submit_on(
                     device,
+                    device.queue(),
                     &[cb],
-                    &[],
+                    wait_slice,
                     &[Sem::timeline(self.timeline.handle(), value)],
                     vk::Fence::null(),
-                )
+                )?;
+                if let Some(v) = transfer_wait {
+                    device.mark_transfer_waited(v);
+                }
+                Ok(())
             }
         });
         match sent {
             Ok(()) => {
                 if use_transfer_queue {
+                    submit.last_transfer_value = value;
                     device.note_transfer_submitted(value);
                 } else {
                     submit.last_graphics_value = value;
@@ -132,14 +167,18 @@ impl Uploads {
 
 #[cfg(test)]
 mod tests {
+    use super::cross_queue_wait;
+
     #[test]
-    fn async_transfer_waits_for_unreached_graphics_timeline_value() {
-        let wait_for = |last_graphics_value: u64, done: u64| {
-            (last_graphics_value > done).then_some(last_graphics_value)
-        };
-        assert_eq!(wait_for(0, 0), None);
-        assert_eq!(wait_for(5, 5), None);
-        assert_eq!(wait_for(5, 6), None);
-        assert_eq!(wait_for(5, 3), Some(5));
+    fn cross_queue_waits_enforce_strict_monotonicity_both_directions() {
+        // Neither queue has uncompleted work.
+        assert_eq!(cross_queue_wait(0, 0), None);
+        assert_eq!(cross_queue_wait(5, 5), None);
+        assert_eq!(cross_queue_wait(5, 6), None);
+        // Graphics -> transfer: transfer waits for unreached graphics value.
+        assert_eq!(cross_queue_wait(5, 3), Some(5));
+        // Transfer -> graphics: graphics staging upload waits for unreached
+        // transfer value even after a frame submit marked TransferSync waited.
+        assert_eq!(cross_queue_wait(100, 99), Some(100));
     }
 }

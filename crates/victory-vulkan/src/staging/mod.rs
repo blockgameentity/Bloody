@@ -163,6 +163,10 @@ struct Submit {
     /// Highest timeline value submitted on `device.queue()`, awaited before
     /// the next async transfer submission so signals stay strictly monotonic.
     last_graphics_value: u64,
+    /// Highest timeline value submitted on `device.transfer_queue()`, awaited
+    /// before the next graphics-queue staging submission even if a prior
+    /// graphics frame already marked `TransferSync` waited.
+    last_transfer_value: u64,
     next: u64,
 }
 
@@ -269,6 +273,7 @@ impl Uploads {
                 transfer_pool,
                 free_transfer: Vec::new(),
                 last_graphics_value: 0,
+                last_transfer_value: 0,
                 next: 0,
             }),
             timeline,
