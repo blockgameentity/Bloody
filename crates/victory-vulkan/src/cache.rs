@@ -27,7 +27,7 @@
 //! end in a working cache that is simply empty, never in a failure.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ash::vk;
@@ -92,6 +92,28 @@ fn mix(hash: u64, value: u64) -> u64 {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// Background disk read of `<directory>/pipeline.cache`, overlapped with
+/// device creation and title loading, then consumed by [`Cache::open_with_prefetch`].
+pub struct Prefetch {
+    path: PathBuf,
+    handle: std::thread::JoinHandle<Result<(u64, Vec<u8>), String>>,
+}
+
+/// Starts reading `<directory>/pipeline.cache` on a background thread so its
+/// bytes are ready in memory before [`Cache::open_with_prefetch`] is called.
+pub fn prefetch_async(directory: &Path) -> Prefetch {
+    let path = directory.join("pipeline.cache");
+    let thread_path = path.clone();
+    let handle = std::thread::Builder::new()
+        .name("vk-cache-prefetch".into())
+        .spawn(move || read_checked(&thread_path, None))
+        .unwrap_or_else(|e| {
+            // Fall back cleanly inside `open_with_prefetch` if thread spawn fails.
+            std::thread::spawn(move || Err(format!("spawn prefetch: {e}")))
+        });
+    Prefetch { path, handle }
+}
+
 impl Cache {
     /// An empty cache with no file: what a run that wants none gets.
     pub fn none(device: &Device) -> Result<Cache, String> {
@@ -112,19 +134,51 @@ impl Cache {
 
     /// Loads `<directory>/pipeline.cache`, or starts empty when it is
     /// missing, stale or unreadable.
-    ///
-    /// `directory` is created when it does not exist. Every failure here is
-    /// a `tracing::warn!` and an empty cache, except a cache the driver
-    /// refuses even with valid data, which is an `Err`.
     pub fn open(device: &Device, directory: &Path) -> Result<Cache, String> {
+        Self::open_with_prefetch(device, directory, None)
+    }
+
+    /// Like [`Cache::open`], consuming an optional background [`Prefetch`] when
+    /// its path matches `<directory>/pipeline.cache`.
+    pub fn open_with_prefetch(
+        device: &Device,
+        directory: &Path,
+        prefetch: Option<Prefetch>,
+    ) -> Result<Cache, String> {
         let path = directory.join("pipeline.cache");
         let want = fingerprint(device);
-        let data = match read(&path, want) {
-            Ok(data) => data,
-            Err(why) => {
-                tracing::debug!(?path, %why, "pipeline cache not reused");
-                None
-            }
+        let prefetched = match prefetch {
+            Some(p) if p.path == path => match p.handle.join() {
+                Ok(Ok((found, body))) if found == want => Some(Ok(body)),
+                Ok(Ok((found, body))) => {
+                    drop(body);
+                    victory_core::arena::trim();
+                    tracing::debug!(
+                        ?path,
+                        found = format_args!("{found:#x}"),
+                        want = format_args!("{want:#x}"),
+                        "prefetched pipeline cache fingerprint mismatch"
+                    );
+                    Some(Err(()))
+                }
+                Ok(Err(why)) => {
+                    tracing::debug!(?path, %why, "pipeline cache prefetch not reused");
+                    Some(Err(()))
+                }
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let data = match prefetched {
+            Some(Ok(body)) => Some(body),
+            Some(Err(())) => None,
+            None => match read(&path, want) {
+                Ok(data) => data,
+                Err(why) => {
+                    tracing::debug!(?path, %why, "pipeline cache not reused");
+                    None
+                }
+            },
         };
         let loaded = data.as_ref().map_or(0, Vec::len);
         let creating = match data {
@@ -273,38 +327,56 @@ fn remove_orphans(directory: &Path) {
     }
 }
 
-/// The bytes of a cache file written for `want`, or why it is not used.
-fn read(path: &Path, want: u64) -> Result<Option<Vec<u8>>, String> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+/// Reads the header first and then exact `length` bytes in a single buffer,
+/// checking `want` when supplied before allocating a ~277 MiB payload buffer.
+fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>), String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("no file yet".to_owned());
         }
         Err(e) => return Err(format!("{e}")),
     };
-    if bytes.len() < HEADER {
-        return Err(format!("{} bytes is shorter than a header", bytes.len()));
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {path:?}: {e}"))?
+        .len();
+    if file_len < HEADER as u64 {
+        return Err(format!("{file_len} bytes is shorter than a header"));
     }
-    if &bytes[..8] != MAGIC {
+    let mut hdr = [0u8; HEADER];
+    file.read_exact(&mut hdr).map_err(|e| format!("{e}"))?;
+    if &hdr[..8] != MAGIC {
         return Err("not a cache file of ours".to_owned());
     }
-    let version = u32::from_ne_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+    let version = u32::from_ne_bytes(hdr[8..12].try_into().unwrap_or([0; 4]));
     if version != VERSION {
         return Err(format!("version {version}, not {VERSION}"));
     }
-    let found = u64::from_ne_bytes(bytes[12..20].try_into().unwrap_or([0; 8]));
-    if found != want {
-        return Err(format!("written for fingerprint {found:#x}, not {want:#x}"));
-    }
-    let length = u64::from_ne_bytes(bytes[20..28].try_into().unwrap_or([0; 8]));
-    let body = &bytes[HEADER..];
-    if (length as usize) > body.len() {
+    let found = u64::from_ne_bytes(hdr[12..20].try_into().unwrap_or([0; 8]));
+    if let Some(expected) = want
+        && found != expected
+    {
         return Err(format!(
-            "the header says {length} bytes, the file has {}",
-            body.len()
+            "written for fingerprint {found:#x}, not {expected:#x}"
         ));
     }
-    Ok(Some(body[..length as usize].to_vec()))
+    let length = u64::from_ne_bytes(hdr[20..28].try_into().unwrap_or([0; 8]));
+    let available = file_len - HEADER as u64;
+    if length > available {
+        return Err(format!(
+            "the header says {length} bytes, the file has {available}"
+        ));
+    }
+    let len = usize::try_from(length).map_err(|_| "pipeline cache exceeds usize".to_owned())?;
+    let mut body = vec![0u8; len];
+    file.read_exact(&mut body).map_err(|e| format!("{e}"))?;
+    Ok((found, body))
+}
+
+/// The bytes of a cache file written for `want`, or why it is not used.
+fn read(path: &Path, want: u64) -> Result<Option<Vec<u8>>, String> {
+    read_checked(path, Some(want)).map(|(_, body)| Some(body))
 }
 
 #[cfg(test)]
@@ -396,6 +468,29 @@ mod tests {
         bytes.extend_from_slice(b"zzz");
         fs::write(&path, &bytes).expect("a temporary file");
         assert_eq!(read(&path, 7).unwrap(), Some(b"abc".to_vec()));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn prefetch_async_reads_valid_cache_payload() {
+        let directory = std::env::temp_dir().join(format!(
+            "victory-cache-prefetch-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&directory);
+        let path = directory.join("pipeline.cache");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&VERSION.to_ne_bytes());
+        bytes.extend_from_slice(&42u64.to_ne_bytes());
+        bytes.extend_from_slice(&5u64.to_ne_bytes());
+        bytes.extend_from_slice(b"hello");
+        fs::write(&path, &bytes).expect("write cache");
+
+        let pre = prefetch_async(&directory);
+        let (fp, body) = pre.handle.join().expect("join").expect("read");
+        assert_eq!(fp, 42);
+        assert_eq!(body, b"hello");
         let _ = fs::remove_dir_all(&directory);
     }
 }

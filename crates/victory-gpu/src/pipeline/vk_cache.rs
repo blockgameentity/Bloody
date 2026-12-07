@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use victory_vulkan::cache::Cache;
+use victory_vulkan::cache::{self, Cache, Prefetch};
 use victory_vulkan::device::Device;
 
 /// The graphics pipeline cache, opened on first use against the device.
@@ -28,6 +28,29 @@ static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 /// compute compile (`e72257eabafce4b8`) never locks the graphics cache mutex
 /// inside `libnvidia-glcore` and starves 400+ world graphics pipelines.
 static COMPUTE_CACHE: OnceLock<Option<Cache>> = OnceLock::new();
+
+static GRAPHICS_PREFETCH: Mutex<Option<Prefetch>> = Mutex::new(None);
+static COMPUTE_PREFETCH: Mutex<Option<Prefetch>> = Mutex::new(None);
+
+/// Starts reading `pipeline.cache` and `compute/pipeline.cache` on background
+/// threads at startup so they finish before device/pipeline initialization.
+pub fn prefetch() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        if !wanted() {
+            return;
+        }
+        let Some(dir) = directory() else {
+            return;
+        };
+        if CACHE.get().is_none() {
+            *GRAPHICS_PREFETCH.lock() = Some(cache::prefetch_async(&dir));
+        }
+        if COMPUTE_CACHE.get().is_none() {
+            *COMPUTE_PREFETCH.lock() = Some(cache::prefetch_async(&dir.join("compute")));
+        }
+    });
+}
 
 /// When it was last written, and how many times.
 /// (Started, and how long that write took.)
@@ -55,8 +78,9 @@ pub fn cache(device: &Device) -> Option<&'static Cache> {
             if !wanted() {
                 return None;
             }
+            let prefetch = GRAPHICS_PREFETCH.lock().take();
             let opened = match directory() {
-                Some(directory) => Cache::open(device, &directory),
+                Some(directory) => Cache::open_with_prefetch(device, &directory, prefetch),
                 None => Cache::none(device),
             };
             match opened {
@@ -151,8 +175,9 @@ pub fn compute_cache(device: &Device) -> Option<&'static Cache> {
                 return None;
             }
             let dir = directory().map(|d| d.join("compute"));
+            let prefetch = COMPUTE_PREFETCH.lock().take();
             let opened = match dir {
-                Some(directory) => Cache::open(device, &directory),
+                Some(directory) => Cache::open_with_prefetch(device, &directory, prefetch),
                 None => Cache::none(device),
             };
             match opened {

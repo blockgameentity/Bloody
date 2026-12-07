@@ -572,7 +572,10 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in p.shaders.iter() {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash(), "first bind");
+        let h = shader.hash();
+        #[cfg(not(windows))]
+        boot_warm::note_bound_hash(h);
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %h, "first bind");
     }
 }
 
@@ -1218,7 +1221,7 @@ pub(crate) mod dynamic;
 #[cfg(not(windows))]
 pub(crate) mod vertex_layout;
 #[cfg(not(windows))]
-pub(crate) mod vk_cache;
+pub mod vk_cache;
 /// The pipeline cache a run makes its pipelines against, kept on disk: what
 /// `victory precompile` fills for it.
 #[cfg(not(windows))]
@@ -1230,6 +1233,8 @@ mod linked;
 pub use linked::precompile as library_precompile;
 #[cfg(not(windows))]
 mod async_make;
+#[cfg(not(windows))]
+pub mod boot_warm;
 #[cfg(not(windows))]
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.
@@ -1250,7 +1255,14 @@ pub(crate) mod compute;
 /// Bare GFX10 code back to the container it came from, by its program header;
 /// the precompiler writes the index a run reads.
 pub mod native_index;
-pub use native_index::use_shader_archive;
+
+/// Indexes `shaders.rpf` and starts opportunistic boot shader warming for
+/// known hot shaders.
+pub fn use_shader_archive(archive: std::path::PathBuf, saved: Option<std::path::PathBuf>) {
+    #[cfg(not(windows))]
+    boot_warm::start(archive.clone());
+    native_index::use_shader_archive(archive, saved);
+}
 /// The archive's containers, unpacked once and kept between runs.
 mod native_unpacked;
 #[cfg(windows)]

@@ -1,0 +1,326 @@
+//! Opportunistic loading-screen shader pre-warmer and `<cache>/hot-shaders.txt`
+//! tracker.
+//!
+//! During splash/loading screens (before 3D rendering ramps up and whenever
+//! [`super::async_make`] has no foreground pipeline work), a bounded low-priority
+//! pool translates known hot shaders from `shaders.rpf` into the CPU SPIR-V
+//! cache (`spirv-*-w32`) via [`victory_shaders::fast_cache::precompile_container`]
+//! — producing zero `VkPipeline` / `libnvidia-glcore` IR bloat in `other.anon`.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
+
+/// Stop background warming once the title reaches this frame (3D rendering ramp).
+const RAMP_FRAME_STOP: u64 = 30;
+/// Cap retained entries in `<cache>/hot-shaders.txt`.
+const MAX_HOT_HASHES: usize = 16_384;
+/// How often bound shader hashes are flushed to disk while running.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+/// Pause duration while foreground pipeline compilation is busy.
+const YIELD_SLEEP: Duration = Duration::from_millis(25);
+
+/// Whether opportunistic boot warming is enabled (`VICTORY_BOOT_WARM=0` disables).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_BOOT_WARM").is_some_and(|v| v == "0"))
+}
+
+fn should_stop_on_frame(frame: u64) -> bool {
+    frame >= RAMP_FRAME_STOP
+}
+
+fn hot_shaders_path() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("VICTORY_HOT_SHADERS")
+        && !custom.is_empty()
+    {
+        return Some(PathBuf::from(custom));
+    }
+    let cfg = victory_core::Config::load().ok()?;
+    let path = cfg.cache_dir.join("hot-shaders.txt");
+    victory_core::ensure_outside_repo(&path).ok()?;
+    Some(path)
+}
+
+/// Extracts unique 16-hex shader hashes in first-seen lowercase order.
+fn parse_hot_hashes(text: &str) -> Vec<String> {
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if word.len() == 16 {
+            let lower = word.to_ascii_lowercase();
+            if seen.insert(lower.clone()) {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+/// Merges the current run's bound hashes ahead of previously saved hashes,
+/// deduplicating and bounding at `cap`.
+fn merge_hot_hashes(current: &[String], existing_text: &str, cap: usize) -> Vec<String> {
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::with_capacity(current.len().min(cap));
+    for h in current {
+        if out.len() >= cap {
+            break;
+        }
+        let lower = h.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    }
+    for h in parse_hot_hashes(existing_text) {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(h.clone()) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct BoundTracker {
+    seen: FxHashSet<String>,
+    order: Vec<String>,
+    dirty: bool,
+}
+
+static BOUND: Mutex<Option<BoundTracker>> = Mutex::new(None);
+static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+fn start_flush_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("hot-shaders-flush".into())
+            .spawn(|| loop {
+                std::thread::sleep(FLUSH_INTERVAL);
+                flush();
+            });
+    });
+}
+
+/// Records a bound 16-hex shader hash for persistence in `<cache>/hot-shaders.txt`.
+pub(crate) fn note_bound_hash(hash: &str) {
+    if !enabled() || hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let lower = hash.to_ascii_lowercase();
+    {
+        let mut guard = BOUND.lock();
+        let tracker = guard.get_or_insert_with(BoundTracker::default);
+        if tracker.seen.insert(lower.clone()) {
+            tracker.order.push(lower);
+            tracker.dirty = true;
+        }
+    }
+    start_flush_thread();
+}
+
+/// Atomically flushes bound shader hashes accumulated so far to `<cache>/hot-shaders.txt`.
+pub fn flush() {
+    let Some(path) = hot_shaders_path() else {
+        return;
+    };
+    let snapshot = {
+        let mut guard = BOUND.lock();
+        let Some(tracker) = guard.as_mut() else {
+            return;
+        };
+        if !tracker.dirty || tracker.order.is_empty() {
+            return;
+        }
+        tracker.dirty = false;
+        tracker.order.clone()
+    };
+    flush_to_path(&path, &snapshot);
+}
+
+fn flush_to_path(path: &Path, current: &[String]) {
+    if current.is_empty() {
+        return;
+    }
+    let _serial = FLUSH_LOCK.lock();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let merged = merge_hot_hashes(current, &existing, MAX_HOT_HASHES);
+    let mut body = String::with_capacity(merged.len() * 17);
+    for h in &merged {
+        body.push_str(h);
+        body.push('\n');
+    }
+    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Starts opportunistic CPU pre-warming of `<cache>/hot-shaders.txt` from
+/// `archive` (`shaders.rpf`) on a low-priority background pool.
+pub(crate) fn start(archive: PathBuf) {
+    if !enabled() {
+        return;
+    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("boot-warm".into())
+            .spawn(move || run_warm(archive));
+    });
+}
+
+fn wait_for_wave_width() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while victory_shader::emit::host_max_wave() == 0 {
+        if should_stop_on_frame(crate::frame::current()) || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+fn run_warm(archive: PathBuf) {
+    let Some(hot_path) = hot_shaders_path() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&hot_path) else {
+        return;
+    };
+    let wanted: FxHashSet<String> = parse_hot_hashes(&text).into_iter().collect();
+    if wanted.is_empty() || !wait_for_wave_width() {
+        return;
+    }
+    // Ensure `spirv-*-w32` (matching `host_max_wave`) is initialized and writable.
+    if victory_shaders::fast_cache::spirv_cache_dir().is_none() {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(&archive) else {
+        return;
+    };
+    // SAFETY: `archive` is the title's static `shaders.rpf` asset file.
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        return;
+    };
+    let jobs = victory_shaders::sources::sources(&map);
+    if jobs.is_empty() {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(4, 8)
+        .min(jobs.len());
+    let began = Instant::now();
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(FxHashSet::default());
+    // [translated, already_cached, stopped_early]
+    let counts = [const { AtomicUsize::new(0) }; 3];
+
+    std::thread::scope(|s| {
+        for worker_idx in 0..threads {
+            let _ = std::thread::Builder::new()
+                .name(format!("boot-warm-{worker_idx}"))
+                .spawn_scoped(s, || {
+                    victory_core::topology::pin_background_worker();
+                    loop {
+                        if should_stop_on_frame(crate::frame::current()) {
+                            counts[2].fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        while super::async_make::foreground_busy() {
+                            if should_stop_on_frame(crate::frame::current()) {
+                                counts[2].fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            std::thread::sleep(YIELD_SLEEP);
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(idx) else {
+                            break;
+                        };
+                        let Some(bytes) = job.bytes() else {
+                            continue;
+                        };
+                        let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
+                        if !wanted.contains(&hash) || !done.lock().insert(hash) {
+                            continue;
+                        }
+                        match victory_shaders::fast_cache::precompile_container(&bytes) {
+                            Ok(true) => counts[1].fetch_add(1, Ordering::Relaxed),
+                            Ok(false) => counts[0].fetch_add(1, Ordering::Relaxed),
+                            Err(_) => 0,
+                        };
+                        victory_core::arena::trim_thread_soon();
+                    }
+                });
+        }
+    });
+
+    #[cfg(unix)]
+    {
+        // SAFETY: read-only file mapping of `shaders.rpf`; drops linear-scan PTEs.
+        let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    }
+    drop(map);
+    victory_core::arena::trim();
+    tracing::info!(
+        wanted = wanted.len(),
+        translated = counts[0].load(Ordering::Relaxed),
+        cached = counts[1].load(Ordering::Relaxed),
+        stopped_early = counts[2].load(Ordering::Relaxed) > 0,
+        threads,
+        ms = began.elapsed().as_millis() as u64,
+        "boot shader pre-warmer finished"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_merge_hot_hashes_deduplicates_prioritizes_current_and_caps() {
+        let parsed = parse_hot_hashes("ABCD1234abcd1234 bad\n# comment\n1111222233334444 abcd1234abcd1234\n");
+        assert_eq!(parsed, vec!["abcd1234abcd1234", "1111222233334444"]);
+
+        let merged = merge_hot_hashes(
+            &["FFFFFFFF00000000".into(), "1111222233334444".into()],
+            "aaaa1111bbbb2222\n1111222233334444\ncccc3333dddd4444\n",
+            3,
+        );
+        assert_eq!(
+            merged,
+            vec!["ffffffff00000000", "1111222233334444", "aaaa1111bbbb2222"]
+        );
+    }
+
+    #[test]
+    fn flush_to_path_merges_and_persists_atomically() {
+        let dir = std::env::temp_dir().join(format!("victory-boot-warm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hot-shaders.txt");
+        std::fs::write(&path, "aaaa000000000001\n").expect("seed existing");
+
+        flush_to_path(&path, &["bbbb000000000002".into()]);
+        let saved = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(parse_hot_hashes(&saved), vec!["bbbb000000000002", "aaaa000000000001"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_gate_respects_3d_ramp_frame_threshold() {
+        assert!(!should_stop_on_frame(0));
+        assert!(!should_stop_on_frame(RAMP_FRAME_STOP - 1));
+        assert!(should_stop_on_frame(RAMP_FRAME_STOP));
+    }
+}

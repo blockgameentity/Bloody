@@ -221,6 +221,29 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 }
 
 static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn is_foreground(lane: Lane) -> bool {
+    matches!(
+        lane,
+        Lane::FastGraphics
+            | Lane::Graphics
+            | Lane::Compute
+            | Lane::BigCompute
+            | Lane::GiantCompute
+    )
+}
+
+/// Whether foreground pipeline workers currently hold active or queued compiles,
+/// used by background CPU warming ([`super::boot_warm`]) to yield immediately.
+pub(crate) fn foreground_busy() -> bool {
+    FOREGROUND_ACTIVE.load(Ordering::Relaxed) > 0
+        || pending(Lane::FastGraphics) > 0
+        || pending(Lane::Graphics) > 0
+        || pending(Lane::Compute) > 0
+        || pending(Lane::BigCompute) > 0
+        || pending(Lane::GiantCompute) > 0
+}
 
 /// O15: Records the latest frame time in milliseconds so background pipeline
 /// compilation yields briefly when interactive frames exceed 14 ms.
@@ -238,11 +261,29 @@ fn maybe_pace_compile() {
     }
 }
 
+struct ActiveGuard(bool);
+impl ActiveGuard {
+    fn enter(active: bool) -> Self {
+        if active {
+            FOREGROUND_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(active)
+    }
+}
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            FOREGROUND_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn start(lane: Lane) -> &'static Pool {
     let pool: &'static Pool = Box::leak(Box::new(Pool {
         queue: Mutex::new(Queue::default()),
         ready: Condvar::new(),
     }));
+    let track_fg = is_foreground(lane);
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_background_worker();
@@ -257,6 +298,7 @@ fn start(lane: Lane) -> &'static Pool {
                     }
                 };
                 maybe_pace_compile();
+                let _active = ActiveGuard::enter(track_fg);
                 // A pipeline build must finish its own slot even when it panics.
                 // Run the completion outside the unwind so a worker survives and
                 // queued pipelines are not stranded behind a permanently empty slot.

@@ -1018,9 +1018,10 @@ pub fn run(
             folder.join("shaders.rpf"),
         );
     }
-    // Start Vulkan instance + device creation in the background so its ~200 ms
-    // cost overlaps with PE mapping, DLL loading, and import binding.
+    // Prefetch `pipeline.cache` (~277 MiB) + `compute/pipeline.cache` before
+    // Vulkan device creation so disk reads overlap instance/device/PE init.
     if execute {
+        victory_gpu::pipeline::vk_cache::prefetch();
         let _ = std::thread::Builder::new()
             .name("vulkan-init".into())
             .spawn(|| {
@@ -1195,6 +1196,7 @@ pub fn run(
         match crate::windowed::host(main) {
             crate::windowed::Hosted::Done(result) => return finish(result),
             crate::windowed::Hosted::Closed => {
+                victory_gpu::pipeline::boot_warm::flush();
                 println!("window closed: the title is stopped");
                 std::process::exit(0);
             }
@@ -1214,6 +1216,7 @@ pub fn run(
 /// The title's end: its exit code, or the failure that stopped it.
 #[cfg(not(windows))]
 fn finish(joined: std::thread::Result<Result<u32>>) -> Result<()> {
+    victory_gpu::pipeline::boot_warm::flush();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
