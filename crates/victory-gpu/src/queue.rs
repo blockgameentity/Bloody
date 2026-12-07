@@ -700,7 +700,6 @@ pub(crate) struct Plane {
 /// Retail PresentX adds source-rectangle and destination pointers, a color
 /// space and seven option words after the common prefix. Older callers pass
 /// only the prefix for single-plane presents.
-#[cfg(windows)]
 #[repr(C)]
 struct RetailPlane {
     prefix: Plane,
@@ -709,8 +708,114 @@ struct RetailPlane {
     color_space: u32,
     options: [u32; 7],
 }
-#[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
+
+/// Colour space reported on a retail `PresentX` plane (`D3D12XBOX_COLOR_SPACE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneColorSpace {
+    Sdr709,
+    ScRgbLinear,
+    Hdr10Pq2020,
+    Other(u32),
+}
+
+impl PlaneColorSpace {
+    /// Decodes a raw `D3D12XBOX_COLOR_SPACE` / `DXGI_COLOR_SPACE_TYPE` value.
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Sdr709,
+            10 => Self::ScRgbLinear,
+            12 | 13 => Self::Hdr10Pq2020,
+            other => Self::Other(other),
+        }
+    }
+
+    pub fn to_raw(self) -> u32 {
+        match self {
+            Self::Sdr709 => 0,
+            Self::ScRgbLinear => 10,
+            Self::Hdr10Pq2020 => 12,
+            Self::Other(v) => v,
+        }
+    }
+
+    /// Whether the plane carries HDR content (HDR10 ST.2084 PQ or linear scRGB).
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::ScRgbLinear | Self::Hdr10Pq2020)
+    }
+}
+
+static LAST_PLANE_COLOR_SPACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the most recently observed primary `PresentX` plane colour space.
+pub fn last_plane_color_space() -> PlaneColorSpace {
+    PlaneColorSpace::from_raw(LAST_PLANE_COLOR_SPACE.load(Ordering::Relaxed))
+}
+
+/// Returns real display HDR10 luminance `(min, max, max_fall)` when `VICTORY_HDR`
+/// requests HDR (`auto`/`on`) and both H0 surface caps and H1 EDID agree.
+pub fn hdr_mode_luminance() -> Option<(f32, f32, f32)> {
+    victory_vulkan::hdr::active_hdr_luminance().map(victory_vulkan::hdr::HdrLuminance::as_tuple)
+}
+
+/// Returns the honest H3 disabled reason for `VICTORY_HDR` (`"display has no HDR"` when unavailable).
+pub fn hdr_disabled_reason() -> Option<String> {
+    victory_vulkan::hdr::probe_host_capability().disabled_reason
+}
+
+/// Returns an SDR fallback notice when `VICTORY_HDR` is `auto`/`on` on an SDR display.
+pub fn hdr_startup_notice() -> Option<String> {
+    let cap = victory_vulkan::hdr::probe_host_capability();
+    victory_vulkan::hdr::startup_fallback_notice(victory_vulkan::hdr::hdr_setting(), &cap)
+}
+
+fn read_plane_bytes(src: *const u8, dst: &mut [u8]) -> bool {
+    if src.is_null() || dst.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        crate::host::read_into(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        let addr = src as usize as u64;
+        if addr < 0x10000
+            || !crate::maps::readable_end(addr)
+                .is_some_and(|end| end >= addr.saturating_add(dst.len() as u64))
+        {
+            return false;
+        }
+        // SAFETY: `maps::readable_end` verified `[addr, addr + dst.len())` is mapped readable.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+        true
+    }
+}
+
+/// Extracts the primary retail plane's colour space if the 72-byte `RetailPlane`
+/// struct is readable at `parameters`.
+fn read_primary_color_space(parameters: *const Plane, planes: u32) -> Option<PlaneColorSpace> {
+    if planes == 0 || parameters.is_null() {
+        return None;
+    }
+    let mut raw = [0u8; size_of::<RetailPlane>()];
+    if !read_plane_bytes(parameters.cast::<u8>(), &mut raw) {
+        return None;
+    }
+    // SAFETY: `RetailPlane` is `#[repr(C)]` and `raw` holds its exact 72 bytes.
+    let retail = unsafe { raw.as_ptr().cast::<RetailPlane>().read_unaligned() };
+    Some(PlaneColorSpace::from_raw(retail.color_space))
+}
+
+fn note_plane_color_space(parameters: *const Plane, planes: u32) {
+    if let Some(cs) = read_primary_color_space(parameters, planes) {
+        let raw = cs.to_raw();
+        let prev = LAST_PLANE_COLOR_SPACE.swap(raw, Ordering::Relaxed);
+        if prev != raw {
+            tracing::info!(?cs, raw, "PresentX plane colour space changed");
+        }
+    }
+}
 
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
@@ -1623,7 +1728,7 @@ extern "win64" fn present(
         let _ = host;
     }
     #[cfg(not(windows))]
-    let _ = (planes, plane_parameters);
+    note_plane_color_space(plane_parameters, planes);
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
@@ -2004,5 +2109,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retail_plane_color_space_tracks_hdr_and_sdr_on_linux() {
+        assert!(!PlaneColorSpace::Sdr709.is_hdr());
+        assert!(PlaneColorSpace::Hdr10Pq2020.is_hdr());
+        assert!(PlaneColorSpace::ScRgbLinear.is_hdr());
+
+        let plane = RetailPlane {
+            prefix: Plane {
+                token: 1,
+                count: 0,
+                resources: std::ptr::null(),
+            },
+            source_rects: std::ptr::null(),
+            destination: std::ptr::null(),
+            color_space: 12,
+            options: [0; 7],
+        };
+        note_plane_color_space(&raw const plane.prefix, 1);
+        assert_eq!(last_plane_color_space(), PlaneColorSpace::Hdr10Pq2020);
+        assert_eq!(read_primary_color_space(std::ptr::null(), 1), None);
     }
 }

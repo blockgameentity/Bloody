@@ -57,13 +57,70 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "win64" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// Matches Xbox GDK `XDisplayHdrModeInfo`: tone-map luminances in nits.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HdrModeInfo {
+    pub min_tone_map_luminance: f32,
+    pub max_tone_map_luminance: f32,
+    pub max_full_frame_tone_map_luminance: f32,
+}
+
+/// Matches Xbox GDK `XDisplayHdrModeResult` / `XDisplayHdrModeStatus`.
+const HDR_MODE_ENABLED: u32 = 1;
+const HDR_MODE_DISABLED: u32 = 2;
+
+/// Returns the honest H3 disabled reason (`"display has no HDR"`) when HDR is unavailable.
+pub fn hdr_disabled_reason() -> Option<String> {
+    victory_gpu::queue::hdr_disabled_reason()
+}
+
+/// Returns a startup fallback notice when saved `auto`/`on` starts on an SDR display.
+pub fn hdr_startup_notice() -> Option<String> {
+    victory_gpu::queue::hdr_startup_notice()
+}
+
+fn try_enable_hdr_with(
+    preference: u32,
+    info: *mut c_void,
+    host_luminance: Option<(f32, f32, f32)>,
+    disabled_reason: Option<&str>,
+) -> u32 {
+    if let Some((min_nits, max_nits, max_fall_nits)) = host_luminance {
+        if !info.is_null() {
+            let mode_info = HdrModeInfo {
+                min_tone_map_luminance: min_nits,
+                max_tone_map_luminance: max_nits,
+                max_full_frame_tone_map_luminance: max_fall_nits,
+            };
+            // SAFETY: caller provides a writable `XDisplayHdrModeInfo` out-pointer.
+            unsafe { info.cast::<HdrModeInfo>().write_unaligned(mode_info) };
+        }
+        tracing::info!(
+            preference,
+            min_nits,
+            max_nits,
+            max_fall_nits,
+            "HDR mode: enabled (HDR10)"
+        );
+        return HDR_MODE_ENABLED;
+    }
+    tracing::info!(
+        preference,
+        reason = disabled_reason.unwrap_or("display has no HDR"),
+        "HDR mode: disabled (SDR presentation)"
+    );
+    HDR_MODE_DISABLED
+}
+
+extern "win64" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let luminance = victory_gpu::queue::hdr_mode_luminance();
+    let reason = if luminance.is_none() {
+        victory_gpu::queue::hdr_disabled_reason()
+    } else {
+        None
+    };
+    try_enable_hdr_with(preference, info, luminance, reason.as_deref())
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -203,5 +260,55 @@ mod tests {
             NOT_SUPPORTED => assert!(handle.is_null()),
             hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
         }
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+    use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn try_enable_hdr_populates_real_luminance_only_when_host_supports_hdr() {
+        let mut out = HdrModeInfo::default();
+        let res_off = try_enable_hdr_with(
+            0,
+            (&raw mut out).cast(),
+            None,
+            Some("display has no HDR"),
+        );
+        assert_eq!(res_off, HDR_MODE_DISABLED);
+        assert_eq!(out, HdrModeInfo::default());
+
+        let res_on = try_enable_hdr_with(
+            0,
+            (&raw mut out).cast(),
+            Some((0.005, 800.0, 400.0)),
+            None,
+        );
+        assert_eq!(res_on, HDR_MODE_ENABLED);
+        assert_eq!(
+            out,
+            HdrModeInfo {
+                min_tone_map_luminance: 0.005,
+                max_tone_map_luminance: 800.0,
+                max_full_frame_tone_map_luminance: 400.0,
+            }
+        );
+
+        // Null out-pointer remains safe.
+        assert_eq!(
+            try_enable_hdr_with(0, std::ptr::null_mut(), Some((0.0, 1000.0, 500.0)), None),
+            HDR_MODE_ENABLED
+        );
+    }
+
+    #[test]
+    fn vtable_try_enable_hdr_defaults_to_disabled_without_hdr_display() {
+        type Hdr = extern "win64" fn(This, u32, *mut c_void) -> u32;
+        assert_eq!(
+            method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
+            HDR_MODE_DISABLED
+        );
     }
 }

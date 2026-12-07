@@ -120,6 +120,30 @@ impl Swapchain {
         old: Option<vk::SwapchainKHR>,
         options: Options,
     ) -> Result<Swapchain, String> {
+        Self::with_hdr_options(
+            instance,
+            surface_loader,
+            device,
+            physical,
+            surface,
+            old,
+            options,
+            super::hdr::HdrOptions::for_blit(options.blit),
+        )
+    }
+
+    /// [`Swapchain::with_options`] with explicit [`super::hdr::HdrOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hdr_options(
+        instance: &ash::Instance,
+        surface_loader: &ash::khr::surface::Instance,
+        device: &ash::Device,
+        physical: vk::PhysicalDevice,
+        surface: Surface,
+        old: Option<vk::SwapchainKHR>,
+        options: Options,
+        hdr: super::hdr::HdrOptions,
+    ) -> Result<Swapchain, String> {
         let Surface {
             handle: surface,
             width,
@@ -129,8 +153,10 @@ impl Swapchain {
         let formats =
             unsafe { surface_loader.get_physical_device_surface_formats(physical, surface) }
                 .map_err(|e| format!("surface formats: {e}"))?;
+        crate::hdr::record_surface_caps(crate::surface::HdrCaps::from_formats(&formats));
+        let hdr_luminance = hdr.resolve_luminance();
         let format = if options.blit {
-            super::choose_blit_format(&formats)
+            super::choose_blit_format_for(&formats, hdr_luminance.is_some())
         } else {
             choose_format(&formats)
         };
@@ -244,6 +270,11 @@ impl Swapchain {
                 return Err(e);
             }
         };
+        if format.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+            && let Some(lum) = hdr_luminance
+        {
+            super::hdr::apply_hdr_metadata(instance, device, handle, lum);
+        }
         Ok(Swapchain {
             device: device.clone(),
             loader,
@@ -307,6 +338,11 @@ impl Swapchain {
     /// The format the images were created with.
     pub fn format(&self) -> vk::SurfaceFormatKHR {
         self.format
+    }
+
+    /// Whether the swapchain presents in HDR10 ST.2084 PQ colour space.
+    pub fn is_hdr(&self) -> bool {
+        self.format.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
     }
 
     /// The size every image has.

@@ -18,6 +18,35 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::device::Device;
 
+/// Per-surface HDR swapchain format support (H0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdrCaps {
+    /// Surface offers `A2B10G10R10_UNORM_PACK32` with `HDR10_ST2084_EXT`.
+    pub hdr10: bool,
+    /// Surface offers `R16G16B16A16_SFLOAT` with `EXTENDED_SRGB_LINEAR_EXT`.
+    pub linear: bool,
+}
+
+impl HdrCaps {
+    /// Classifies HDR swapchain capabilities from enumerated `VkSurfaceFormatKHR` entries.
+    pub fn from_formats(formats: &[vk::SurfaceFormatKHR]) -> Self {
+        let hdr10 = formats.iter().any(|f| {
+            f.format == vk::Format::A2B10G10R10_UNORM_PACK32
+                && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+        });
+        let linear = formats.iter().any(|f| {
+            f.format == vk::Format::R16G16B16A16_SFLOAT
+                && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
+        });
+        Self { hdr10, linear }
+    }
+
+    /// Whether the surface advertises any HDR presentation format.
+    pub fn any(self) -> bool {
+        self.hdr10 || self.linear
+    }
+}
+
 /// A surface, and the loader that destroys it.
 ///
 /// The handle is a `VkSurfaceKHR` from the instance the device was created
@@ -27,6 +56,7 @@ pub struct Surface {
     loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     device: ash::Device,
+    hdr_caps: HdrCaps,
 }
 
 /// Whether this run was asked to be headless.
@@ -118,6 +148,7 @@ impl Surface {
             loader: surface_loader,
             surface,
             device: device.device().clone(),
+            hdr_caps: HdrCaps::default(),
         })
     }
 
@@ -195,11 +226,35 @@ impl Surface {
                 ));
             }
         };
+        let loader = ash::khr::surface::Instance::load(entry, instance);
+        // SAFETY: `surface` was just created on `instance` and `device.physical()` is valid.
+        let hdr_caps = unsafe { loader.get_physical_device_surface_formats(device.physical(), surface) }
+            .map(|formats| HdrCaps::from_formats(&formats))
+            .unwrap_or_default();
+        crate::hdr::record_surface_caps(hdr_caps);
         Ok(Surface {
-            loader: ash::khr::surface::Instance::load(entry, instance),
+            loader,
             surface,
             device: device.device().clone(),
+            hdr_caps,
         })
+    }
+
+    /// HDR surface format capabilities enumerated on creation.
+    pub fn hdr_caps(&self) -> HdrCaps {
+        self.hdr_caps
+    }
+
+    /// Queries [`HdrCaps`] for any `VkSurfaceKHR` on `physical`.
+    pub fn query_hdr_caps(
+        loader: &ash::khr::surface::Instance,
+        physical: vk::PhysicalDevice,
+        surface: vk::SurfaceKHR,
+    ) -> HdrCaps {
+        // SAFETY: `surface` and `physical` come from the caller's live instance.
+        unsafe { loader.get_physical_device_surface_formats(physical, surface) }
+            .map(|formats| HdrCaps::from_formats(&formats))
+            .unwrap_or_default()
     }
 
     /// The handle a swapchain and a presenter take.
@@ -339,6 +394,45 @@ mod tests {
         assert_eq!(
             message,
             "a Windows display cannot be paired with a Wayland window"
+        );
+    }
+
+    #[test]
+    fn hdr_caps_detects_hdr10_and_linear_surface_formats() {
+        let sdr = [vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        assert_eq!(HdrCaps::from_formats(&sdr), HdrCaps::default());
+
+        let hdr10 = [
+            sdr[0],
+            vk::SurfaceFormatKHR {
+                format: vk::Format::A2B10G10R10_UNORM_PACK32,
+                color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+            },
+        ];
+        assert_eq!(
+            HdrCaps::from_formats(&hdr10),
+            HdrCaps {
+                hdr10: true,
+                linear: false,
+            }
+        );
+
+        let both = [
+            hdr10[1],
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R16G16B16A16_SFLOAT,
+                color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+            },
+        ];
+        assert_eq!(
+            HdrCaps::from_formats(&both),
+            HdrCaps {
+                hdr10: true,
+                linear: true,
+            }
         );
     }
 }

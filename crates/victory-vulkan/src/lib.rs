@@ -38,6 +38,7 @@ pub mod dynamic;
 pub mod footprint;
 pub mod format;
 pub mod frame;
+pub mod hdr;
 pub mod heap;
 pub mod host_copy;
 pub mod image;
@@ -145,6 +146,8 @@ pub fn image_mode(value: Option<&str>) -> MemoryMode {
 pub use ash::vk::PresentModeKHR as PresentMode;
 pub use device::{Caps, CapsMask, Device, MaskError, create};
 pub use instance::{
-    Info, SURFACE_EXTENSION, available, instance_extensions, loader_version, probe,
+    Info, SURFACE_EXTENSION, SWAPCHAIN_COLORSPACE_EXTENSION, available, hdr_instance_extensions,
+    instance_extensions, loader_version, probe, swapchain_colorspace_offered,
 };
 pub use presenter::Presenter;
+pub use surface::HdrCaps;

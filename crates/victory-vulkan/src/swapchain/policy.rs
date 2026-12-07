@@ -168,6 +168,30 @@ pub fn choose_blit_format(available: &[vk::SurfaceFormatKHR]) -> vk::SurfaceForm
     choose_format(available)
 }
 
+/// The HDR10 surface format when offered: 10-bit `A2B10G10R10_UNORM_PACK32`
+/// paired with `HDR10_ST2084_EXT`.
+pub fn choose_hdr10_format(available: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+    available
+        .iter()
+        .find(|f| {
+            f.format == vk::Format::A2B10G10R10_UNORM_PACK32
+                && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+        })
+        .copied()
+}
+
+/// Chooses the HDR10 format when `hdr` is true and supported, otherwise falls back
+/// to [`choose_blit_format`].
+pub fn choose_blit_format_for(
+    available: &[vk::SurfaceFormatKHR],
+    hdr: bool,
+) -> vk::SurfaceFormatKHR {
+    if hdr && let Some(hdr10) = choose_hdr10_format(available) {
+        return hdr10;
+    }
+    choose_blit_format(available)
+}
+
 /// A present mode by the name `VICTORY_PRESENT` and `VICTORY_PRESENT_SWITCH` use.
 pub fn parse_mode(name: &str) -> Option<vk::PresentModeKHR> {
     match name.trim() {
@@ -221,5 +245,22 @@ mod mode_tests {
             choose_present_mode_with(&all, Some("fifo"), false),
             vk::PresentModeKHR::FIFO
         );
+    }
+
+    #[test]
+    fn hdr10_format_is_chosen_only_when_offered_and_requested() {
+        let sdr = vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let hdr10 = vk::SurfaceFormatKHR {
+            format: vk::Format::A2B10G10R10_UNORM_PACK32,
+            color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+        };
+        assert_eq!(choose_hdr10_format(&[sdr]), None);
+        assert_eq!(choose_hdr10_format(&[sdr, hdr10]), Some(hdr10));
+        assert_eq!(choose_blit_format_for(&[sdr, hdr10], false), sdr);
+        assert_eq!(choose_blit_format_for(&[sdr, hdr10], true), hdr10);
+        assert_eq!(choose_blit_format_for(&[sdr], true), sdr);
     }
 }

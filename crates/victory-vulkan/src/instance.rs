@@ -180,3 +180,32 @@ pub fn loader_version() -> Option<(u32, u32, u32)> {
 
 /// The name the window layer will ask the loader for.
 pub const SURFACE_EXTENSION: &std::ffi::CStr = ash::khr::surface::NAME;
+
+/// Instance extension enabling non-sRGB swapchain colour spaces (`HDR10_ST2084_EXT`).
+pub const SWAPCHAIN_COLORSPACE_EXTENSION: &std::ffi::CStr = vk::EXT_SWAPCHAIN_COLORSPACE_NAME;
+
+/// Returns `VK_EXT_swapchain_colorspace` if listed in `available`.
+pub fn swapchain_colorspace_in(available: &[String]) -> Option<&'static std::ffi::CStr> {
+    let wanted = SWAPCHAIN_COLORSPACE_EXTENSION.to_string_lossy();
+    available
+        .iter()
+        .any(|ext| *ext == wanted)
+        .then_some(SWAPCHAIN_COLORSPACE_EXTENSION)
+}
+
+/// Whether the loader offers `VK_EXT_swapchain_colorspace`.
+pub fn swapchain_colorspace_offered() -> bool {
+    instance_extensions()
+        .ok()
+        .and_then(|exts| swapchain_colorspace_in(&exts))
+        .is_some()
+}
+
+/// Returns HDR-related instance extensions offered by the loader (`VK_EXT_swapchain_colorspace`).
+pub fn hdr_instance_extensions() -> Vec<&'static std::ffi::CStr> {
+    if swapchain_colorspace_offered() {
+        vec![SWAPCHAIN_COLORSPACE_EXTENSION]
+    } else {
+        Vec::new()
+    }
+}
