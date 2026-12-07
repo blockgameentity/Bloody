@@ -76,20 +76,56 @@ fn split_hex_tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Resolves `--warm-from <path>` (either a `hot-shaders.txt` file or a previous
-/// soak output directory containing `hot-shaders.txt`).
+/// Resolves `--warm-from <path>` (a `hot-shaders.txt` file, a `run-*.log`
+/// file, or a previous soak output directory with `hot-shaders.txt` or `run-*.log`).
 pub fn resolve_warm_file(path: &Path) -> Result<PathBuf> {
-    let resolved = if path.is_dir() {
-        path.join("hot-shaders.txt")
-    } else {
-        path.to_path_buf()
-    };
+    if path.is_dir() {
+        let hot = path.join("hot-shaders.txt");
+        if hot.is_file() {
+            return Ok(hot);
+        }
+        let mut merged = BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("log")
+                    && let Ok(file) = std::fs::File::open(&p)
+                {
+                    merged.extend(extract_from_reader(BufReader::new(file)));
+                }
+            }
+        }
+        anyhow::ensure!(
+            !merged.is_empty(),
+            "--warm-from: neither {} nor any shader hashes in *.log found under {}",
+            hot.display(),
+            path.display()
+        );
+        let body: String = merged.iter().map(|h| format!("{h}\n")).collect();
+        if std::fs::write(&hot, &body).is_ok() {
+            return Ok(hot);
+        }
+        let tmp = std::env::temp_dir().join(format!("victory-warm-{}.txt", std::process::id()));
+        std::fs::write(&tmp, body)?;
+        return Ok(tmp);
+    }
+    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("log") {
+        let tmp = std::env::temp_dir().join(format!("victory-warm-{}.txt", std::process::id()));
+        let count = extract_from_log(path, &tmp)?;
+        anyhow::ensure!(
+            count > 0,
+            "--warm-from: no shader hashes found in {}",
+            path.display()
+        );
+        return Ok(tmp);
+    }
     anyhow::ensure!(
-        resolved.is_file(),
+        path.is_file(),
         "--warm-from: {} does not exist",
-        resolved.display()
+        path.display()
     );
-    Ok(resolved)
+    Ok(path.to_path_buf())
 }
 
 fn resolve_victory_bin(command: &[std::ffi::OsString]) -> PathBuf {
@@ -200,10 +236,18 @@ INFO victory_gpu::memory: mapped at 0x0000018137800000 hash=40e9956a6e4ab26a
         let dir = std::env::temp_dir().join(format!("victory-warm-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("hot-shaders.txt");
-        std::fs::write(&file, "40e9956a6e4ab26a\n").unwrap();
-        assert_eq!(resolve_warm_file(&dir).unwrap(), file);
-        assert_eq!(resolve_warm_file(&file).unwrap(), file);
+        let log = dir.join("run-1-1.log");
+        std::fs::write(
+            &log,
+            "INFO victory_gpu::pipeline::compute: hash=40e9956a6e4ab26a\n",
+        )
+        .unwrap();
+        // Directory without hot-shaders.txt extracts from run-*.log automatically.
+        let extracted = resolve_warm_file(&dir).unwrap();
+        assert_eq!(extracted, dir.join("hot-shaders.txt"));
+        assert_eq!(std::fs::read_to_string(&extracted).unwrap(), "40e9956a6e4ab26a\n");
+        // Passing a .log file directly also works.
+        assert!(resolve_warm_file(&log).is_ok());
         assert!(resolve_warm_file(&dir.join("missing.txt")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

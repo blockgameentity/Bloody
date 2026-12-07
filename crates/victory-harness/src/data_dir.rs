@@ -12,10 +12,26 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use victory_core::config::Config;
 
+/// Returns a fresh destination directory outside any repository (`$TMPDIR/victory-soak-data/...`)
+/// so `victory_core::policy::ensure_outside_repo` accepts `--seed-data` even when
+/// `--out` lives under `target/`.
+pub fn seeded_dest(out: &Path, attempt_id: u64) -> PathBuf {
+    let tag = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "soak".to_owned());
+    std::env::temp_dir()
+        .join("victory-soak-data")
+        .join(format!("{tag}-{}-a{attempt_id}", std::process::id()))
+}
+
 /// Recursively copies `src` into a fresh directory at `dst`, removing any
 /// stale copy at `dst` first so each soak gets an isolated seeded `VICTORY_DATA_DIR`.
 pub fn seed_into(src: &Path, dst: &Path) -> Result<()> {
     anyhow::ensure!(src.is_dir(), "--seed-data: {} is not a directory", src.display());
+    victory_core::ensure_outside_repo(dst)
+        .with_context(|| format!("--seed-data destination {} must be outside repo", dst.display()))?;
     if dst.exists() {
         std::fs::remove_dir_all(dst)
             .with_context(|| format!("clearing stale seeded data dir {}", dst.display()))?;
@@ -108,15 +124,17 @@ mod tests {
         let base = std::env::temp_dir().join(format!("victory-seed-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = base.join("src");
-        let dst = base.join("out/data");
+        let dst = seeded_dest(Path::new("target/loop/world-rel-89"), 1);
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/save.bin"), b"abc").unwrap();
         std::fs::create_dir_all(&dst).unwrap();
         std::fs::write(dst.join("stale.txt"), b"old").unwrap();
 
         seed_into(&src, &dst).unwrap();
+        assert!(victory_core::ensure_outside_repo(&dst).is_ok());
         assert!(!dst.join("stale.txt").exists());
         assert_eq!(std::fs::read(dst.join("sub/save.bin")).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dst);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

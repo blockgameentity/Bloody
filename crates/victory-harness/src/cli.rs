@@ -178,7 +178,7 @@ pub struct Options {
     /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
     /// file or previous soak `--out` directory (`--warm-from <path>`).
     pub warm_from: Option<PathBuf>,
-    /// Copy `<dir>` into `<out>/data` as a fresh `VICTORY_DATA_DIR` (`--seed-data <dir>`).
+    /// Copy `<dir>` into a fresh temp `VICTORY_DATA_DIR` outside the repo (`--seed-data <dir>`).
     pub seed_data: Option<PathBuf>,
     /// Diff the run's captured `shown.png` against `<ref.png>` (`--golden <ref.png>`).
     pub golden: Option<PathBuf>,

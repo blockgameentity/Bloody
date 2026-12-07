@@ -98,11 +98,7 @@ pub fn soak_with_env(
     let trace_dt_path = &paths.trace_dt;
     let seeded_data = match options.seed_data.as_deref() {
         Some(src) => {
-            let dst = options.out.join(if options.repeat.is_some() {
-                format!("data-{attempt_id}")
-            } else {
-                "data".to_owned()
-            });
+            let dst = crate::data_dir::seeded_dest(&options.out, attempt_id);
             crate::data_dir::seed_into(src, &dst)?;
             Some(dst)
         }
