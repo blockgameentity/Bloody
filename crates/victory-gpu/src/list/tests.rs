@@ -7,11 +7,55 @@ use crate::object::slot;
 #[test]
 fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     use victory_vulkan::command::{Barrier, enhanced_memory_barrier};
-    // Compute -> ExecuteIndirect (typical meshlet culling -> draw_mesh_indirect)
-    assert!(matches!(
-        enhanced_memory_barrier(&[[0x80, 0x800, 0x8, 0x100]]),
-        Some(Barrier::MemoryScoped { .. })
-    ));
+    // Exact `d3d12.h` bits:
+    const SYNC_COMPUTE: u32 = 0x80;
+    const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+    const SYNC_ALL_SHADING: u32 = 0x1000;
+    const ACC_UAV: u32 = 0x10;
+    const ACC_INDIRECT: u32 = 0x200;
+    // Vulkan bit constants (avoids direct `ash` dep in victory-gpu):
+    const VK_STAGE_DRAW_INDIRECT: u64 = 0x2;
+    const VK_STAGE_COMPUTE_SHADER: u64 = 0x800;
+    const VK_ACC_INDIRECT_READ: u64 = 0x1;
+    const VK_ACC_SHADER_READ: u64 = 0x20;
+    const VK_ACC_SHADER_WRITE: u64 = 0x40;
+    const VK_ACC_MEMORY_READ: u64 = 0x8000;
+    const VK_ACC_MEMORY_WRITE: u64 = 0x10000;
+
+    // Compute UAV -> ExecuteIndirect (meshlet culling -> dispatch_indirect / draw_mesh_indirect)
+    let Some(Barrier::MemoryScoped {
+        src_stage,
+        dst_stage,
+        src_access,
+        dst_access,
+    }) = enhanced_memory_barrier(&[[SYNC_COMPUTE, SYNC_EXECUTE_INDIRECT, ACC_UAV, ACC_INDIRECT]])
+    else {
+        panic!("expected MemoryScoped for compute UAV -> ExecuteIndirect");
+    };
+    assert_eq!(src_stage.as_raw(), VK_STAGE_COMPUTE_SHADER);
+    assert_eq!(dst_stage.as_raw(), VK_STAGE_DRAW_INDIRECT);
+    assert_eq!(src_access.as_raw(), VK_ACC_SHADER_WRITE);
+    assert_eq!(dst_access.as_raw(), VK_ACC_INDIRECT_READ);
+
+    // ALL_SHADING (0x1000) must include COMPUTE_SHADER (and DRAW_INDIRECT on dst)
+    let Some(Barrier::MemoryScoped {
+        src_stage,
+        dst_stage,
+        src_access,
+        dst_access,
+    }) = enhanced_memory_barrier(&[[SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACC_UAV, ACC_UAV]])
+    else {
+        panic!("expected MemoryScoped for ALL_SHADING UAV -> UAV");
+    };
+    assert_ne!(src_stage.as_raw() & VK_STAGE_COMPUTE_SHADER, 0);
+    assert_ne!(dst_stage.as_raw() & VK_STAGE_COMPUTE_SHADER, 0);
+    assert_ne!(dst_stage.as_raw() & VK_STAGE_DRAW_INDIRECT, 0);
+    assert_eq!(src_access.as_raw(), VK_ACC_SHADER_WRITE);
+    assert_eq!(
+        dst_access.as_raw(),
+        VK_ACC_SHADER_READ | VK_ACC_SHADER_WRITE | VK_ACC_INDIRECT_READ
+    );
+
     // ALL -> ALL falls back safely to Barrier::Memory
     assert!(matches!(
         enhanced_memory_barrier(&[[0x1, 0x1, 0, 0]]),
@@ -19,20 +63,25 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     ));
     // Pure layout/no-sync barrier produces None
     assert!(enhanced_memory_barrier(&[[0, 0, 0x8000_0000, 0x8000_0000]]).is_none());
+
     // COMMON (access == 0) with narrowed COMPUTE_SHADER uses stage-agnostic
-    // MEMORY_WRITE / MEMORY_READ|MEMORY_WRITE (never COLOR_ATTACHMENT_WRITE).
+    // MEMORY_WRITE / MEMORY_READ|MEMORY_WRITE (+ DRAW_INDIRECT guard).
     let Some(Barrier::MemoryScoped {
         src_stage,
         dst_stage,
         src_access,
         dst_access,
-    }) = enhanced_memory_barrier(&[[0x80, 0x80, 0, 0]])
+    }) = enhanced_memory_barrier(&[[SYNC_COMPUTE, SYNC_COMPUTE, 0, 0]])
     else {
         panic!("expected MemoryScoped for compute->compute COMMON barrier");
     };
-    assert_eq!(src_stage, dst_stage);
-    assert_eq!(src_access.as_raw(), 0x10000); // VK_ACCESS_2_MEMORY_WRITE_BIT
-    assert_eq!(dst_access.as_raw(), 0x8000 | 0x10000); // MEMORY_READ | MEMORY_WRITE
+    assert_eq!(src_stage.as_raw(), VK_STAGE_COMPUTE_SHADER);
+    assert_eq!(dst_stage.as_raw(), VK_STAGE_COMPUTE_SHADER | VK_STAGE_DRAW_INDIRECT);
+    assert_eq!(src_access.as_raw(), VK_ACC_MEMORY_WRITE);
+    assert_eq!(
+        dst_access.as_raw(),
+        VK_ACC_MEMORY_READ | VK_ACC_MEMORY_WRITE | VK_ACC_INDIRECT_READ
+    );
 }
 
     /// Only the oldest idle lists, those past the age, are stale (memory

@@ -95,17 +95,37 @@ impl Barrier {
 }
 
 /// Translates a D3D12 `D3D12_BARRIER_SYNC` mask into Vulkan `PipelineStageFlags2`.
-/// Returns `ALL_COMMANDS` for `D3D12_BARRIER_SYNC_ALL` (`0x1`) or any unknown bit.
+/// Returns `ALL_COMMANDS` for `D3D12_BARRIER_SYNC_ALL` (`0x1`), raytracing/split
+/// bits, or any unknown bit.
 pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
     use vk::PipelineStageFlags2 as S;
     if sync == 0 {
         return S::NONE;
     }
-    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400
-        | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x80_0000 | 0x200_0000;
-    // `0x1` (ALL), `0x100` (RAYTRACING — avoid emitting `RAY_TRACING_SHADER_KHR`
-    // when RT isn't enabled), or any unknown bit falls back to `ALL_COMMANDS`.
-    if sync & (0x1 | 0x100) != 0 || sync & !KNOWN != 0 {
+    // Exact `D3D12_BARRIER_SYNC` bits from `d3d12.h`:
+    //   0x1 ALL, 0x2 DRAW, 0x4 INDEX_INPUT, 0x8 VERTEX_SHADING,
+    //   0x10 PIXEL_SHADING, 0x20 DEPTH_STENCIL, 0x40 RENDER_TARGET,
+    //   0x80 COMPUTE_SHADING, 0x100 RAYTRACING, 0x200 COPY, 0x400 RESOLVE,
+    //   0x800 EXECUTE_INDIRECT/PREDICATION, 0x1000 ALL_SHADING,
+    //   0x2000 NON_PIXEL_SHADING, 0x4000 EMIT_RT_POSTBUILD,
+    //   0x8000 CLEAR_UNORDERED_ACCESS_VIEW.
+    const KNOWN: u32 = 0x1
+        | 0x2
+        | 0x4
+        | 0x8
+        | 0x10
+        | 0x20
+        | 0x40
+        | 0x80
+        | 0x200
+        | 0x400
+        | 0x800
+        | 0x1000
+        | 0x2000
+        | 0x8000;
+    // `0x1` (ALL), raytracing (`0x100`/`0x4000`/`0x80_0000`/`0x100_0000`),
+    // `SPLIT` (`0x8000_0000`), or any unknown bit falls back to `ALL_COMMANDS`.
+    if sync & 0x1 != 0 || sync & !KNOWN != 0 {
         return S::ALL_COMMANDS;
     }
     let mut out = S::NONE;
@@ -133,13 +153,13 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
     if sync & 0x80 != 0 {
         out |= S::COMPUTE_SHADER;
     }
-    if sync & (0x200 | 0x400 | 0x80_0000 | 0x200_0000) != 0 {
+    if sync & (0x200 | 0x400 | 0x8000) != 0 {
         out |= S::ALL_TRANSFER | S::COMPUTE_SHADER;
     }
-    if sync & (0x800 | 0x1000) != 0 {
+    if sync & 0x800 != 0 {
         out |= S::DRAW_INDIRECT;
     }
-    if sync & 0x2000 != 0 {
+    if sync & 0x1000 != 0 {
         out |= S::VERTEX_ATTRIBUTE_INPUT
             | S::VERTEX_SHADER
             | S::MESH_SHADER_EXT
@@ -147,7 +167,7 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
             | S::FRAGMENT_SHADER
             | S::COMPUTE_SHADER;
     }
-    if sync & 0x4000 != 0 {
+    if sync & 0x2000 != 0 {
         out |= S::VERTEX_ATTRIBUTE_INPUT
             | S::VERTEX_SHADER
             | S::MESH_SHADER_EXT
@@ -158,6 +178,14 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
 }
 
 /// Translates a D3D12 `D3D12_BARRIER_ACCESS` mask into Vulkan `AccessFlags2`.
+///
+/// Exact `D3D12_BARRIER_ACCESS` bits from `d3d12.h`:
+///   0x0 COMMON, 0x1 VERTEX_BUFFER, 0x2 CONSTANT_BUFFER, 0x4 INDEX_BUFFER,
+///   0x8 RENDER_TARGET, 0x10 UNORDERED_ACCESS, 0x20 DEPTH_STENCIL_WRITE,
+///   0x40 DEPTH_STENCIL_READ, 0x80 SHADER_RESOURCE, 0x100 STREAM_OUTPUT,
+///   0x200 INDIRECT_ARGUMENT/PREDICATION, 0x400 COPY_DEST, 0x800 COPY_SOURCE,
+///   0x1000 RESOLVE_DEST, 0x2000 RESOLVE_SOURCE, 0x4000 RT_AS_READ,
+///   0x8000 RT_AS_WRITE, 0x10000 SHADING_RATE_SOURCE, 0x8000_0000 NO_ACCESS.
 ///
 /// Uses stage-agnostic `MEMORY_WRITE` / `MEMORY_READ | MEMORY_WRITE` for
 /// `COMMON` (`0`) or unmapped bits so narrowed stage masks never violate
@@ -178,40 +206,46 @@ pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
     }
     let mut out = A::NONE;
     if access & 0x1 != 0 {
-        out |= A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ;
+        out |= A::VERTEX_ATTRIBUTE_READ;
     }
     if access & 0x2 != 0 {
-        out |= A::INDEX_READ;
+        out |= A::UNIFORM_READ;
     }
     if access & 0x4 != 0 {
-        out |= A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
+        out |= A::INDEX_READ;
     }
     if access & 0x8 != 0 {
-        out |= A::SHADER_READ | A::SHADER_WRITE;
+        out |= A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
     }
     if access & 0x10 != 0 {
-        out |= A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ;
+        out |= A::SHADER_READ | A::SHADER_WRITE;
     }
     if access & 0x20 != 0 {
-        out |= A::DEPTH_STENCIL_ATTACHMENT_READ;
+        out |= A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ;
     }
     if access & 0x40 != 0 {
+        out |= A::DEPTH_STENCIL_ATTACHMENT_READ;
+    }
+    if access & 0x80 != 0 {
         out |= A::SHADER_READ;
     }
     if access & 0x100 != 0 {
-        out |= A::INDIRECT_COMMAND_READ;
+        out |= generic;
     }
     if access & 0x200 != 0 {
+        out |= A::INDIRECT_COMMAND_READ;
+    }
+    if access & (0x400 | 0x1000) != 0 {
         out |= A::TRANSFER_WRITE;
     }
-    if access & 0x400 != 0 {
+    if access & (0x800 | 0x2000) != 0 {
         out |= A::TRANSFER_READ;
     }
-    if access & (0x800 | 0x1000) != 0 {
-        out |= A::TRANSFER_READ | A::TRANSFER_WRITE;
+    if access & (0x4000 | 0x10000) != 0 {
+        out |= A::MEMORY_READ;
     }
-    if access & (0x2000 | 0x4000) != 0 {
-        out |= A::SHADER_READ | A::SHADER_WRITE;
+    if access & 0x8000 != 0 {
+        out |= A::MEMORY_WRITE;
     }
     if out.is_empty() {
         return generic;
@@ -253,6 +287,17 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
             src_access: ALL_WRITES,
             dst_access: ALL_READS | ALL_WRITES,
         });
+    }
+    // Always guard `DRAW_INDIRECT` (`vkCmdDispatchIndirect` /
+    // `vkCmdDrawMeshTasksIndirectEXT`) when compute or graphics shader stages
+    // participate, so indirect argument writes from compute never race with
+    // the indirect draw/dispatch consumer.
+    if dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
+        || src_stage.intersects(S::COMPUTE_SHADER)
+        || dst_access.contains(A::INDIRECT_COMMAND_READ)
+    {
+        dst_stage |= S::DRAW_INDIRECT;
+        dst_access |= A::INDIRECT_COMMAND_READ;
     }
     Some(Barrier::MemoryScoped {
         src_stage,

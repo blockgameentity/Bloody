@@ -874,6 +874,7 @@ impl Stream {
                             open.depth = depth.map(|(i, _, f)| (i, f));
                             open.extent = *extent;
                         }
+                        commands.set_stencil_reference(stencil_reference);
                         for again in [last_bind, last_sets].into_iter().flatten() {
                             again.record(commands)?;
                         }
