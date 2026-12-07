@@ -64,13 +64,14 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
             if !slot.started.swap(true, Ordering::AcqRel) {
+                let container_bytes = shader.container().len();
                 let shaders = shaders.to_vec();
-                let lane = if shader.container().len() > 8192 {
-                    super::async_make::Lane::BigCompute
-                } else {
-                    super::async_make::Lane::Compute
-                };
-                super::async_make::submit_to(lane, Box::new(move || build(slot, shaders, false)));
+                let lane = lane_for_container(container_bytes);
+                super::async_make::submit_prioritized(
+                    lane,
+                    container_bytes,
+                    Box::new(move || build(slot, shaders, false)),
+                );
             }
             return None;
         }
@@ -81,6 +82,19 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         Built::Giant => None,
     });
     made.as_ref().map(|pipeline| pipeline.bind_command())
+}
+
+/// Containers up to 16 KiB stay on `Lane::Compute` (2 workers) so core
+/// world lighting/culling/sky passes (8–14 KiB) do not starve behind 65 KiB RT
+/// shaders on the single `Lane::BigCompute` worker.
+const BIG_COMPUTE_CONTAINER: usize = 16 * 1024;
+
+fn lane_for_container(bytes: usize) -> super::async_make::Lane {
+    if bytes > BIG_COMPUTE_CONTAINER {
+        super::async_make::Lane::BigCompute
+    } else {
+        super::async_make::Lane::Compute
+    }
 }
 
 /// The worker half of an asynchronous compile: fills `slot`, or hands a giant
@@ -205,5 +219,20 @@ pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
     for shader in shaders {
         let path = dir.join(format!("{}-{}.dxbc", shader.stage, shader.hash()));
         let _ = std::fs::write(path, shader.container());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::async_make::Lane;
+
+    #[test]
+    fn mid_sized_core_compute_shaders_avoid_big_compute_starvation() {
+        assert_eq!(lane_for_container(8_540), Lane::Compute);
+        assert_eq!(lane_for_container(13_180), Lane::Compute);
+        assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER), Lane::Compute);
+        assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER + 1), Lane::BigCompute);
+        assert_eq!(lane_for_container(65_000), Lane::BigCompute);
     }
 }

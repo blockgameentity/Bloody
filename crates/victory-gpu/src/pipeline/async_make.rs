@@ -16,7 +16,8 @@
 //! for over 10 s, and every world pass drew nothing: `draws=4864 drawn=0`,
 //! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
@@ -24,8 +25,68 @@ use parking_lot::{Condvar, Mutex};
 
 type Job = Box<dyn FnOnce() + Send>;
 
+struct QueuedJob {
+    priority: usize,
+    seq: u64,
+    job: Job,
+}
+
+impl PartialEq for QueuedJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+
+impl Eq for QueuedJob {}
+
+impl Ord for QueuedJob {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Max-heap by `BinaryHeap`: invert `(priority, seq)` so smaller
+        // priority runs first and equal priorities preserve FIFO order.
+        other
+            .priority
+            .cmp(&self.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for QueuedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    front: VecDeque<Job>,
+    jobs: BinaryHeap<QueuedJob>,
+    next_seq: u64,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.front.len() + self.jobs.len()
+    }
+
+    fn push_front(&mut self, job: Job) {
+        self.front.push_front(job);
+    }
+
+    fn push(&mut self, priority: usize, job: Job) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.jobs.push(QueuedJob { priority, seq, job });
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        self.front
+            .pop_front()
+            .or_else(|| self.jobs.pop().map(|entry| entry.job))
+    }
+}
+
 struct Pool {
-    queue: Mutex<VecDeque<Job>>,
+    queue: Mutex<Queue>,
     ready: Condvar,
 }
 
@@ -132,8 +193,14 @@ pub(crate) fn pending(lane: Lane) -> u64 {
 
 /// Runs `job` on a worker of `lane`, in the order that lane's jobs arrive.
 pub(crate) fn submit_to(lane: Lane, job: Job) {
+    submit_prioritized(lane, usize::MAX, job);
+}
+
+/// Runs `job` on a worker of `lane`, scheduling smaller `priority` values first
+/// (with FIFO tie-breaking) so short compiles are not starved behind giant ones.
+pub(crate) fn submit_prioritized(lane: Lane, priority: usize, job: Job) {
     let pool = POOLS[lane.index()].get_or_init(|| start(lane));
-    pool.queue.lock().push_back(job);
+    pool.queue.lock().push(priority, job);
     pool.ready.notify_one();
 }
 
@@ -156,7 +223,10 @@ fn maybe_pace_compile() {
 }
 
 fn start(lane: Lane) -> &'static Pool {
-    let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
+    let pool: &'static Pool = Box::leak(Box::new(Pool {
+        queue: Mutex::new(Queue::default()),
+        ready: Condvar::new(),
+    }));
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_background_worker();
@@ -164,7 +234,7 @@ fn start(lane: Lane) -> &'static Pool {
                 let job = {
                     let mut queue = pool.queue.lock();
                     loop {
-                        if let Some(job) = queue.pop_front() {
+                        if let Some(job) = queue.pop() {
                             break job;
                         }
                         pool.ready.wait(&mut queue);
@@ -218,5 +288,31 @@ mod tests {
             let _ = release.send(());
         }
         ran.expect("a graphics job ran while compute was full");
+    }
+
+    #[test]
+    fn queue_runs_smaller_priority_first_and_preserves_fifo_ties() {
+        let mut q = Queue::default();
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let push = |q: &mut Queue, priority: usize, tag: &'static str| {
+            let order = std::sync::Arc::clone(&order);
+            q.push(priority, Box::new(move || order.lock().push(tag)));
+        };
+        push(&mut q, 65_000, "big-1");
+        push(&mut q, 17_000, "med-1");
+        push(&mut q, 65_000, "big-2");
+        push(&mut q, 17_000, "med-2");
+        push(&mut q, 9_000, "small");
+        q.push_front(Box::new({
+            let order = std::sync::Arc::clone(&order);
+            move || order.lock().push("front")
+        }));
+        while let Some(job) = q.pop() {
+            job();
+        }
+        assert_eq!(
+            *order.lock(),
+            vec!["front", "small", "med-1", "med-2", "big-1", "big-2"]
+        );
     }
 }
