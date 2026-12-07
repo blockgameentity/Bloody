@@ -152,39 +152,32 @@ impl<'a> Emitter<'a> {
                 b.group_shuffle(i32_, group, value, index)
             }
             // `v_cvt_pk_u8_f32`: one f32 clamped to `0.0..=1.0`, scaled to
-            // 0..=255 and placed in byte `i` of the destination, which keeps
-            // the other bytes. One instruction, four steps.
+            // 0..=255 and placed in byte `(S1 & 3)` of the destination, keeping
+            // the other bytes.
             "v_cvt_pk_u8_f32" => {
                 let f32_ = self.types.f32_;
                 let u32_ = self.types.u32_;
-                let bool_ = self.types.bool_;
                 let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let byte = self.src_bits(b, inst, &v, 1);
                 let previous = self.src_bits(b, inst, &v, 2);
                 let zero = b.constant_f32(0.0);
                 let one = b.constant_f32(1.0);
-                let below = b.ford_less_than(bool_, value, zero);
-                let above = b.ford_greater_than(bool_, value, one);
-                let clamped = b.select(f32_, below, zero, value);
-                let clamped = b.select(f32_, above, one, clamped);
+                // Clamp with IEEE minNum/maxNum so NaN safely becomes 0.0 before FToU.
+                let clamped = self.glsl(b, f32_, Glsl::NMax, &[value, zero]);
+                let clamped = self.glsl(b, f32_, Glsl::NMin, &[clamped, one]);
                 let scale = b.constant_f32(255.0);
                 let scaled = b.fmul(f32_, clamped, scale);
-                // Round to nearest before the convert, as the conversion
-                // instruction says it does.
                 let rounded = self.glsl(b, f32_, Glsl::RoundEven, &[scaled]);
                 let number = b.convert_f_to_u(u32_, rounded);
                 let mask = b.constant_u32(0xFF);
                 let bits = b.bitwise_and(u32_, number, mask);
-                // The byte index is scaled to a bit position in its own
-                // dword, and masked to the low five bits of the operand.
-                let seven = b.constant_u32(7);
-                let byte_bits = b.bitcast(u32_, byte);
-                let at = b.bitwise_and(u32_, byte_bits, seven);
+                // Byte index `S1[1:0]` scales by 8 bits (`at << 3`), not 3.
                 let three = b.constant_u32(3);
-                let by = b.imul(u32_, at, three);
+                let byte_bits = b.bitcast(u32_, byte);
+                let at = b.bitwise_and(u32_, byte_bits, three);
+                let by = b.shift_left(u32_, at, three);
                 let placed = b.shift_left(u32_, bits, by);
-                let full = b.constant_u32(0xFF);
-                let clear = b.shift_left(u32_, full, by);
+                let clear = b.shift_left(u32_, mask, by);
                 let keep = b.bitwise_not(u32_, clear);
                 let previous_bits = b.bitcast(u32_, previous);
                 let old = b.bitwise_and(u32_, previous_bits, keep);
@@ -440,19 +433,23 @@ impl<'a> Emitter<'a> {
                 let first = b.iadd(i32_, a, c);
                 b.iadd(i32_, first, d)
             }
-            // `v_mad_legacy_f32`: `a * b + c` as the console rounds it, which
-            // for every finite input is the fused form.
+            // `v_mad_legacy_f32`: DX9 legacy MAD where `0.0 * anything = +0.0`
+            // (so `0.0 * Inf/NaN + d == 0.0 + d`), plus VOP3 output modifiers.
             "v_mad_legacy_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = match v.src.get(2).copied() {
                     Some(third) => self.float_of(b, inst, third, Some(&v), 2)?,
-                    None => {
-                        let zero = b.constant_f32(0.0);
-                        zero
-                    }
+                    None => b.constant_f32(0.0),
                 };
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                let zero = b.constant_f32(0.0);
+                let a_zero = b.ford_equal(bool_, a, zero);
+                let c_zero = b.ford_equal(bool_, c, zero);
+                let zero_prod = b.logical_or(bool_, a_zero, c_zero);
+                let mad = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
+                let zero_sum = b.fadd(f32_, zero, d);
+                let out = b.select(f32_, zero_prod, zero_sum, mad);
+                self.output_modifier(b, out, &v)?
             }
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {

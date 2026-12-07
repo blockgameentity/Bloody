@@ -42,7 +42,9 @@ impl<'a> Emitter<'a> {
     pub(crate) fn lshl_or(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let value = self.bits_of(b, inst, v.src[0]);
-        let shift = self.bits_of(b, inst, v.src[1]);
+        let raw_shift = self.bits_of(b, inst, v.src[1]);
+        let mask31 = b.constant_i32(31);
+        let shift = b.bitwise_and(i32_, raw_shift, mask31);
         let extra = self.bits_of(b, inst, v.src[2]);
         let shifted = b.shift_left(i32_, value, shift);
         Ok(b.bitwise_or(i32_, shifted, extra))
