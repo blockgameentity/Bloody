@@ -55,18 +55,27 @@ const BUCKET_SHIFT: u32 = 22;
 
 #[derive(Default)]
 struct MadeIndex {
-    by_key: HashMap<usize, (u64, u64, Option<PhysKey>)>,
+    by_key: HashMap<usize, (u64, u64, Option<PhysKey>, bool)>,
     buckets: HashMap<u64, Vec<(usize, u64, u64)>>,
 }
 
 impl MadeIndex {
-    fn insert(&mut self, key: usize, start: u64, end: u64, phys: Option<PhysKey>) {
-        if let Some((old_s, old_e, old_phys)) = self.by_key.insert(key, (start, end, phys)) {
+    fn insert(
+        &mut self,
+        key: usize,
+        start: u64,
+        end: u64,
+        phys: Option<PhysKey>,
+        is_placed: bool,
+    ) {
+        if let Some((old_s, old_e, old_phys, _)) =
+            self.by_key.insert(key, (start, end, phys.clone(), is_placed))
+        {
             self.remove_from_buckets(key, old_s, old_e);
             if let Some(old_pk) = old_phys
-                && Some(old_pk) != phys
+                && Some(&old_pk) != phys.as_ref()
             {
-                phys_cache::detach_va(old_pk, key, false);
+                phys_cache::detach_va(&old_pk, key, false);
             }
         }
         if end <= start {
@@ -80,7 +89,7 @@ impl MadeIndex {
     }
 
     fn remove(&mut self, key: usize) -> Option<PhysKey> {
-        if let Some((s, e, phys)) = self.by_key.remove(&key) {
+        if let Some((s, e, phys, _)) = self.by_key.remove(&key) {
             self.remove_from_buckets(key, s, e);
             return phys;
         }
@@ -114,7 +123,7 @@ impl MadeIndex {
             if let Some(list) = self.buckets.get(&b) {
                 for &(key, s, e) in list {
                     if s < end && start < e {
-                        let phys = self.by_key.get(&key).and_then(|v| v.2);
+                        let phys = self.by_key.get(&key).and_then(|v| v.2.clone());
                         hit.push((key, phys));
                     }
                 }
@@ -131,15 +140,31 @@ impl MadeIndex {
         let start_idx = cursor % len;
         let take = limit.min(len);
         let mut out = Vec::with_capacity(take);
-        for (&key, &(s, e, _)) in self.by_key.iter().skip(start_idx).take(take) {
-            out.push((key, s, e));
-        }
-        if out.len() < take {
-            for (&key, &(s, e, _)) in self.by_key.iter().take(take - out.len()) {
+        for (&key, &(s, e, _, is_placed)) in self.by_key.iter().skip(start_idx).take(take) {
+            if is_placed {
                 out.push((key, s, e));
             }
         }
+        if start_idx + take > len {
+            let wrap = (start_idx + take) - len;
+            for (&key, &(s, e, _, is_placed)) in self.by_key.iter().take(wrap) {
+                if is_placed {
+                    out.push((key, s, e));
+                }
+            }
+        }
         ((start_idx + take) % len, out)
+    }
+
+    fn shrink(&mut self) {
+        if self.by_key.capacity() > self.by_key.len().saturating_mul(4).max(4096) {
+            self.by_key
+                .shrink_to(self.by_key.len().saturating_mul(2).max(2048));
+        }
+        if self.buckets.capacity() > self.buckets.len().saturating_mul(4).max(1024) {
+            self.buckets
+                .shrink_to(self.buckets.len().saturating_mul(2).max(512));
+        }
     }
 }
 
@@ -165,7 +190,7 @@ static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Notes that the image for `key` was just filled from `start..start + len`.
 #[cfg(test)]
 pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
-    uploaded_with_phys(key, start, len, desc, None);
+    uploaded_with_phys(key, start, len, desc, None, true);
 }
 
 /// Notes that the image for `key` was filled from `start..start + len`,
@@ -176,6 +201,7 @@ pub(super) fn uploaded_with_phys(
     len: u64,
     desc: &ResourceDesc,
     phys: Option<PhysKey>,
+    is_placed: bool,
 ) {
     UPLOADED
         .lock()
@@ -189,7 +215,9 @@ pub(super) fn uploaded_with_phys(
     }
     super::mapped::keep_shadow(key, start, len);
     let end = start.saturating_add(len);
-    made_from().write().insert(key, start, end, phys);
+    made_from()
+        .write()
+        .insert(key, start, end, phys, is_placed);
     MADE_MIN.fetch_min(start, Ordering::Release);
     MADE_MAX.fetch_max(end, Ordering::Release);
 }
@@ -217,7 +245,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
         return 0;
     }
     let frame = crate::frame::current();
-    for &(key, phys) in &hit {
+    for &(key, ref phys) in &hit {
         if let Some(pk) = phys {
             phys_cache::detach_va(pk, key, content_changed);
         }
@@ -249,9 +277,9 @@ pub(crate) fn stale(key: usize) -> bool {
     was
 }
 
-/// Returns up to `limit` dirty keys marked on or before `max_dirty_frame`
+/// Returns all dirty keys marked on or before `max_dirty_frame`
 /// (abandoned remapped/overwritten textures).
-pub(super) fn abandoned_dirty(max_dirty_frame: u64, limit: usize) -> Vec<usize> {
+pub(super) fn abandoned_dirty(max_dirty_frame: u64) -> Vec<usize> {
     if !ANY_DIRTY.load(Ordering::Acquire) {
         return Vec::new();
     }
@@ -261,15 +289,19 @@ pub(super) fn abandoned_dirty(max_dirty_frame: u64, limit: usize) -> Vec<usize> 
     };
     map.iter()
         .filter(|&(_, &marked_at)| marked_at <= max_dirty_frame)
-        .take(limit)
         .map(|(&k, _)| k)
         .collect()
 }
 
-/// Samples up to `limit` entries in `MADE_FROM` starting at `cursor` and
-/// returns `(next_cursor, entries)` for unmapped-memory reclamation.
+/// Samples up to `limit` placed entries in `MADE_FROM` starting at `cursor`
+/// and returns `(next_cursor, entries)` for unmapped-memory reclamation.
 pub(super) fn sample_made_window(cursor: usize, limit: usize) -> (usize, Vec<(usize, u64, u64)>) {
     made_from().read().sample_window(cursor, limit)
+}
+
+/// Shrinks `MADE_FROM` backing maps if their capacity far exceeds live entries.
+pub(super) fn shrink() {
+    made_from().write().shrink();
 }
 
 /// Wrapper dropped after GPU retirement margin: clears Set 1 slots back to
@@ -297,7 +329,7 @@ impl Drop for RetiredTarget {
 pub(crate) fn retire(key: usize) {
     UPLOADED.lock().as_mut().map(|set| set.remove(&key));
     if let Some(pk) = made_from().write().remove(key) {
-        phys_cache::detach_va(pk, key, false);
+        phys_cache::detach_va(&pk, key, false);
     }
     if ANY_DIRTY.load(Ordering::Acquire)
         && let Some(dirty) = DIRTY.lock().as_mut()

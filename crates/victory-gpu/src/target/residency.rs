@@ -21,9 +21,10 @@ pub const MAX_SLOTS: u32 = (BITMAP_WORDS * 64) as u32;
 const EVICT_WATERMARK_PCT: u64 = 55;
 const EVICT_HEADROOM_BYTES: u64 = 128 << 20;
 const EVICT_MIN_AGE_FRAMES: u64 = 16;
-const DEAD_SWEEP_INTERVAL_FRAMES: u64 = 32;
+const DEAD_SWEEP_INTERVAL_FRAMES: u64 = 16;
+const DEAD_SWEEP_INTERVAL_MS: u64 = 250;
 const DEAD_DIRTY_AGE_FRAMES: u64 = 16;
-const DEAD_WINDOW_SIZE: usize = 512;
+const DEAD_WINDOW_SIZE: usize = 2048;
 
 static RESIDENT: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
 static WANTED: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
@@ -31,7 +32,13 @@ static EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static RECLAIMED_DEAD_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_EVICT_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_DEAD_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_DEAD_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static DEAD_SWEEP_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// Whether heap slot `slot` currently has a resident GPU texture.
 pub fn is_resident(slot: u32) -> bool {
@@ -107,26 +114,45 @@ pub(crate) fn maintain(current_frame: u64) {
 }
 
 /// Reclaims read-only textures that are provably dead:
-/// 1) Marked dirty by remap/overwrite at least `DEAD_DIRTY_AGE_FRAMES` ago
-///    and never re-bound since;
-/// 2) Rolling window of `MADE_FROM` whose first page is no longer readable.
+/// 1) All entries marked dirty by remap/overwrite at least
+///    `DEAD_DIRTY_AGE_FRAMES` ago and never re-bound since;
+/// 2) Rolling window of placed `MADE_FROM` entries whose VA span is no longer
+///    readable.
+///
+/// Triggered every `DEAD_SWEEP_INTERVAL_FRAMES` frames OR `DEAD_SWEEP_INTERVAL_MS`
+/// wall-clock ms so slow GPU frames do not delay reclamation.
 pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
     if current_frame == 0 {
         return 0;
     }
-    let prev = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed);
-    if current_frame < prev.saturating_add(DEAD_SWEEP_INTERVAL_FRAMES) {
+    let prev_frame = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed);
+    let now = now_ms();
+    let prev_ms = LAST_DEAD_SWEEP_MS.load(Ordering::Relaxed);
+    let frame_due = current_frame >= prev_frame.saturating_add(DEAD_SWEEP_INTERVAL_FRAMES);
+    let time_due = now.saturating_sub(prev_ms) >= DEAD_SWEEP_INTERVAL_MS;
+    if !frame_due && !time_due {
         return 0;
     }
-    if LAST_DEAD_SWEEP_FRAME
-        .compare_exchange(prev, current_frame, Ordering::AcqRel, Ordering::Relaxed)
+    if frame_due {
+        if LAST_DEAD_SWEEP_FRAME
+            .compare_exchange(prev_frame, current_frame, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        LAST_DEAD_SWEEP_MS.store(now, Ordering::Relaxed);
+    } else if LAST_DEAD_SWEEP_MS
+        .compare_exchange(prev_ms, now, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
         return 0;
+    } else {
+        LAST_DEAD_SWEEP_FRAME.store(current_frame, Ordering::Relaxed);
     }
+
     let mut retired = 0u64;
     let max_dirty_frame = current_frame.saturating_sub(DEAD_DIRTY_AGE_FRAMES);
-    for key in super::made::abandoned_dirty(max_dirty_frame, DEAD_WINDOW_SIZE) {
+    for key in super::made::abandoned_dirty(max_dirty_frame) {
         super::made::retire(key);
         retired += 1;
     }
@@ -134,8 +160,7 @@ pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
     let (next_cursor, sample) = super::made::sample_made_window(cursor, DEAD_WINDOW_SIZE);
     DEAD_SWEEP_CURSOR.store(next_cursor, Ordering::Relaxed);
     for (key, start, end) in sample {
-        let probe = start.saturating_add(end.saturating_sub(start).min(4096));
-        let mapped = crate::resource::readable_end(start).is_some_and(|r| probe <= r);
+        let mapped = crate::resource::readable_end(start).is_some_and(|r| end <= r);
         if !mapped {
             super::made::retire(key);
             retired += 1;
@@ -172,6 +197,8 @@ fn shrink_maps() {
     {
         descs.shrink_to(descs.len().saturating_mul(2).max(2048));
     }
+    super::made::shrink();
+    super::phys_cache::prune_dead();
 }
 
 /// P6: Checks `VK_EXT_memory_budget` at most once per frame and evicts
@@ -307,7 +334,7 @@ mod tests {
 
         // Before reaching DEAD_SWEEP_INTERVAL_FRAMES / DEAD_DIRTY_AGE_FRAMES, nothing reclaims.
         assert_eq!(reclaim_dead_targets(marked_frame + 1), 0);
-        assert!(super::super::made::abandoned_dirty(marked_frame, 64).contains(&key));
+        assert!(super::super::made::abandoned_dirty(marked_frame).contains(&key));
 
         let before = reclaimed_dead_total();
         let retired = reclaim_dead_targets(marked_frame + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);

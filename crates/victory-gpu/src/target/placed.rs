@@ -145,12 +145,11 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     };
     let phys_key = crate::phys::backing_of(addr, span)
         .filter(|_| !desc.gpu_writable())
-        .map(|(backing, offset)| PhysKey {
+        .map(|backing| PhysKey {
             backing,
-            offset,
             desc: *desc,
         });
-    if let Some(pk) = phys_key
+    if let Some(ref pk) = phys_key
         && let Some((tracked, cached_from, cached_shift)) = phys_cache::lookup(pk, base, key)
         && let Some(raw) = insert_aliased_target(
             device,
@@ -163,7 +162,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
             frame,
         )
     {
-        uploaded_with_phys(key, addr, span, desc, Some(pk));
+        uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
         return Some((raw, true));
     }
     let alloc_desc = desc.mip_shifted(mip_shift);
@@ -208,8 +207,8 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         target.mip_shift = mip_shift;
         view_from(device, target, base)?
     };
-    if let Some(pk) = phys_key {
-        phys_cache::record(pk, &tracked, base, mip_shift, key);
+    if let Some(ref pk) = phys_key {
+        phys_cache::record(pk.clone(), &tracked, base, mip_shift, key);
     }
     crate::counters::memory::texture_made(addr, span);
     super::warm_list::record(super::warm_list::WarmEntry {
@@ -220,7 +219,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         mips: img_desc.mips as u16,
         layers: img_desc.layers as u16,
     });
-    uploaded_with_phys(key, addr, span, desc, phys_key);
+    uploaded_with_phys(key, addr, span, desc, phys_key, true);
     Some((raw, true))
 }
 

@@ -67,10 +67,9 @@ pub(crate) fn estimate_vram_bytes(image: &Image, mip0_bytes: u64) -> u64 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct PhysKey {
-    pub(crate) backing: u64,
-    pub(crate) offset: u64,
+    pub(crate) backing: crate::phys::PhysBacking,
     pub(crate) desc: ResourceDesc,
 }
 
@@ -96,11 +95,11 @@ impl<T> Default for PhysCache<T> {
 impl<T> PhysCache<T> {
     pub(crate) fn lookup(
         &mut self,
-        key: PhysKey,
+        key: &PhysKey,
         base: u32,
         va_key: usize,
     ) -> Option<(Arc<T>, u32, u32)> {
-        let entry = self.entries.get_mut(&key)?;
+        let entry = self.entries.get_mut(key)?;
         if entry.from > base {
             return None;
         }
@@ -108,7 +107,7 @@ impl<T> PhysCache<T> {
             entry.vas.insert(va_key);
             return Some((item, entry.from, entry.mip_shift));
         }
-        self.entries.remove(&key);
+        self.entries.remove(key);
         None
     }
 
@@ -139,12 +138,12 @@ impl<T> PhysCache<T> {
         );
     }
 
-    pub(crate) fn detach_va(&mut self, key: PhysKey, va_key: usize, content_changed: bool) {
+    pub(crate) fn detach_va(&mut self, key: &PhysKey, va_key: usize, content_changed: bool) {
         if content_changed {
-            self.entries.remove(&key);
+            self.entries.remove(key);
             return;
         }
-        let remove = match self.entries.get_mut(&key) {
+        let remove = match self.entries.get_mut(key) {
             Some(entry) => {
                 entry.vas.remove(&va_key);
                 entry.vas.is_empty() || entry.item.strong_count() == 0
@@ -152,7 +151,16 @@ impl<T> PhysCache<T> {
             None => false,
         };
         if remove {
-            self.entries.remove(&key);
+            self.entries.remove(key);
+        }
+    }
+
+    pub(crate) fn prune_dead(&mut self) {
+        self.entries
+            .retain(|_, entry| entry.item.strong_count() > 0 && !entry.vas.is_empty());
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(1024) {
+            self.entries
+                .shrink_to(self.entries.len().saturating_mul(2).max(512));
         }
     }
 
@@ -166,7 +174,7 @@ static PHYS_IMAGES: Mutex<Option<PhysCache<TrackedImage>>> = Mutex::new(None);
 static HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn lookup(
-    key: PhysKey,
+    key: &PhysKey,
     base: u32,
     va_key: usize,
 ) -> Option<(Arc<TrackedImage>, u32, u32)> {
@@ -199,9 +207,15 @@ pub(crate) fn record(
         .record(key, tracked, from, mip_shift, va_key);
 }
 
-pub(crate) fn detach_va(key: PhysKey, va_key: usize, content_changed: bool) {
+pub(crate) fn detach_va(key: &PhysKey, va_key: usize, content_changed: bool) {
     if let Some(cache) = PHYS_IMAGES.lock().as_mut() {
         cache.detach_va(key, va_key, content_changed);
+    }
+}
+
+pub(super) fn prune_dead() {
+    if let Some(cache) = PHYS_IMAGES.lock().as_mut() {
+        cache.prune_dead();
     }
 }
 
@@ -211,8 +225,7 @@ mod tests {
 
     fn key(offset: u64) -> PhysKey {
         PhysKey {
-            backing: 1,
-            offset,
+            backing: crate::phys::PhysBacking::Contiguous { backing: 1, offset },
             desc: ResourceDesc::sampled(28, 256, 256),
         }
     }
@@ -222,30 +235,31 @@ mod tests {
         let mut cache = PhysCache::default();
         let img = Arc::new(42u32);
         let k = key(0x1000);
-        cache.record(k, &img, 1, 1, 0xA000);
+        cache.record(k.clone(), &img, 1, 1, 0xA000);
 
         // Alias with same or higher base hits.
-        let (got, from, shift) = cache.lookup(k, 2, 0xB000).expect("alias hit");
+        let (got, from, shift) = cache.lookup(&k, 2, 0xB000).expect("alias hit");
         assert_eq!((*got, from, shift), (42, 1, 1));
         assert!(Arc::ptr_eq(&got, &img));
         drop(got);
 
         // Higher-detail request (`base = 0 < from = 1`) misses.
-        assert!(cache.lookup(k, 0, 0xC000).is_none());
+        assert!(cache.lookup(&k, 0, 0xC000).is_none());
 
         // Unmapping one VA (`content_changed = false`) preserves entry for remaining VA.
-        cache.detach_va(k, 0xA000, false);
-        assert!(cache.lookup(k, 1, 0xD000).is_some());
+        cache.detach_va(&k, 0xA000, false);
+        assert!(cache.lookup(&k, 1, 0xD000).is_some());
 
         // Content overwrite (`content_changed = true`) evicts immediately even with live VAs.
-        cache.detach_va(k, 0xB000, true);
+        cache.detach_va(&k, 0xB000, true);
         assert_eq!(cache.len(), 0);
-        assert!(cache.lookup(k, 1, 0xE000).is_none());
+        assert!(cache.lookup(&k, 1, 0xE000).is_none());
 
-        // Weak expiration cleans up automatically once strong refs drop.
-        cache.record(k, &img, 0, 0, 0xA000);
+        // Weak expiration cleans up on prune_dead once strong refs drop.
+        cache.record(k.clone(), &img, 0, 0, 0xA000);
         drop(img);
-        assert!(cache.lookup(k, 0, 0xB000).is_none());
+        cache.prune_dead();
         assert_eq!(cache.len(), 0);
+        assert!(cache.lookup(&k, 0, 0xB000).is_none());
     }
 }

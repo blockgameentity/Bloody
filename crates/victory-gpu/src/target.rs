@@ -162,7 +162,9 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
             return None;
         }
     };
-    if gpu_detile::enabled() && victory_vulkan::image::block_view_format(description.format).is_some()
+    if !desc.gpu_writable()
+        && gpu_detile::enabled()
+        && victory_vulkan::image::block_view_format(description.format).is_some()
     {
         description.block_view_compatible = true;
     }
@@ -326,7 +328,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         }
     }
     crate::counters::memory::texture_made(ptr as u64, span(&desc, needed));
-    uploaded_with_phys(key, ptr as u64, span(&desc, needed), &desc, None);
+    uploaded_with_phys(key, ptr as u64, span(&desc, needed), &desc, None, false);
     Some((raw, true))
 }
 

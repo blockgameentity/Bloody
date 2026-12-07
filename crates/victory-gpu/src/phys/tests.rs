@@ -219,3 +219,39 @@ fn a_view_of_a_real_memfd_reads_the_bytes_the_title_address_does() {
         assert!(device_place(window).is_none());
         assert!(device_place(plain).is_some());
     }
+
+    #[test]
+    fn scattered_aliases_resolve_to_equal_phys_backing() {
+        fn mock_lookup(addr: u64) -> Option<PhysRun> {
+            let runs = [
+                // VA1: two non-contiguous backing pages (page 5 of b=1, page 2 of b=1)
+                run(0x1000_0000, 1, 5 * PAGE, 1, 16),
+                run(0x1000_0000 + PAGE, 1, 2 * PAGE, 1, 16),
+                // VA2: same two physical pages at a different virtual address
+                run(0x2000_0000, 1, 5 * PAGE, 1, 16),
+                run(0x2000_0000 + PAGE, 1, 2 * PAGE, 1, 16),
+                // VA3: contiguous 2-page run
+                run(0x3000_0000, 2, 3 * PAGE, 2, 16),
+            ];
+            runs.into_iter()
+                .find(|r| addr >= r.va && addr < r.va + r.len)
+        }
+
+        let b1 = backing::backing_of_with(mock_lookup, 0x1000_0000 + 512, 2 * PAGE - 512).unwrap();
+        let b2 = backing::backing_of_with(mock_lookup, 0x2000_0000 + 512, 2 * PAGE - 512).unwrap();
+        assert_eq!(b1, b2);
+        assert!(matches!(b1, PhysBacking::Scatter { first_offset: 512, .. }));
+
+        // A gap beyond mapped pages must fail cleanly.
+        assert!(backing::backing_of_with(mock_lookup, 0x1000_0000, 3 * PAGE).is_none());
+
+        // Single contiguous run uses the zero-alloc Contiguous variant.
+        let c = backing::backing_of_with(mock_lookup, 0x3000_0000 + 64, 2 * PAGE - 64).unwrap();
+        assert_eq!(
+            c,
+            PhysBacking::Contiguous {
+                backing: 2,
+                offset: 3 * PAGE + 64
+            }
+        );
+    }
