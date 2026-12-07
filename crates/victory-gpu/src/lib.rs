@@ -95,8 +95,8 @@ mod host;
 #[cfg(not(windows))]
 #[path = "host/absent.rs"]
 mod host;
-/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
-/// (read by the input module).
+/// Whether the portable overlay settings menu is open: the title gets no
+/// keyboard or gamepad input while shown (read by `victory-hle`).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.

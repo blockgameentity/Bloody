@@ -14,16 +14,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
+use super::audio_mix::{self, Layout};
 use super::combase::{
     self, Com, E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid, HRESULT, S_OK, Vtbl, guid,
 };
-use super::w32_synch::SetEvent;
 use crate::com_vtbl;
 
 pub const IID_SPATIAL_CLIENT: Guid = guid(
@@ -60,7 +59,6 @@ const IID_OBJECT_BASE: Guid = guid(
 const RATE: u32 = 48_000;
 /// Frames per update: 10 ms.
 const FRAMES: u32 = 480;
-const PERIOD: Duration = Duration::from_millis(10);
 /// Front L/R/C, LFE, side L/R, back L/R and four top channels: a 7.1.4 bed.
 const STATIC_MASK: u32 = 0xFFF;
 /// Dynamic objects the "renderer" offers.
@@ -100,24 +98,46 @@ impl Com for Formats {
     }
 }
 object!(Stream<11>, shared: Arc<Shared>; IID_STREAM, IID_STREAM_BASE);
-object!(Object<9>, shared: Arc<Shared>, kind: i32, buffer: Mutex<Vec<f32>>; IID_OBJECT, IID_OBJECT_BASE);
+object!(Object<9>, shared: Arc<Shared>, obj: Arc<ObjectState>; IID_OBJECT, IID_OBJECT_BASE);
+
+struct ObjectState {
+    kind: i32,
+    position: Mutex<[f32; 3]>,
+    volume: AtomicU32,
+    frames: AtomicU32,
+    buffer: Mutex<Vec<f32>>,
+    touched: AtomicBool,
+    active: AtomicBool,
+}
+
+impl ObjectState {
+    fn new(kind: i32) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            position: Mutex::new([0.0, 0.0, -1.0]),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            frames: AtomicU32::new(FRAMES),
+            buffer: Mutex::new(vec![0.0; FRAMES as usize]),
+            touched: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+        })
+    }
+}
 
 /// What the stream's clock and its objects share.
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    objects: Mutex<Vec<Weak<ObjectState>>>,
     quit: AtomicBool,
 }
 
-#[derive(Default)]
 struct State {
-    event: usize,
-    running: bool,
-    ticking: bool,
     /// Between `BeginUpdatingAudioObjects` and `EndUpdatingAudioObjects`.
     updating: bool,
     dynamic_left: u32,
     updates: u64,
+    producer: super::audio_out::ProducerHandle,
+    mix_scratch: Vec<f32>,
 }
 
 /// `IMMDevice::Activate` for `ISpatialAudioClient`.
@@ -240,12 +260,19 @@ extern "win64" fn activate_stream(
         max,
         "a spatial audio stream was opened"
     );
-    let shared = Arc::new(Shared::default());
-    {
-        let mut state = shared.state.lock();
-        state.event = event;
-        state.dynamic_left = max.min(MAX_DYNAMIC);
-    }
+    let producer = super::audio_out::open_producer("WASAPI-Spatial", RATE, FRAMES as usize, 3840);
+    producer.set_event(event);
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            updating: false,
+            dynamic_left: max.min(MAX_DYNAMIC),
+            updates: 0,
+            producer,
+            mix_scratch: Vec::new(),
+        }),
+        objects: Mutex::new(Vec::new()),
+        quit: AtomicBool::new(false),
+    });
     let object = combase::new(Stream {
         vtbl: &STREAM,
         refs: 0.into(),
@@ -310,31 +337,17 @@ extern "win64" fn get_service(_: *mut Stream, _iid: *const Guid, out: *mut *mut 
 }
 
 extern "win64" fn start(this: *mut Stream) -> HRESULT {
-    let shared = shared(this);
-    let mut state = shared.state.lock();
-    state.running = true;
-    if !std::mem::replace(&mut state.ticking, true) {
-        let shared = Arc::clone(shared);
-        super::wasapi::spawn_clock("spatial-clock", PERIOD, move || {
-            if shared.quit.load(Ordering::Acquire) {
-                return false;
-            }
-            let state = shared.state.lock();
-            if state.running && state.event != 0 {
-                SetEvent(state.event);
-            }
-            true
-        });
-    }
+    shared(this).state.lock().producer.set_running(true);
     S_OK
 }
 
 extern "win64" fn stop(this: *mut Stream) -> HRESULT {
-    shared(this).state.lock().running = false;
+    shared(this).state.lock().producer.set_running(false);
     S_OK
 }
 
-extern "win64" fn reset(_: *mut Stream) -> HRESULT {
+extern "win64" fn reset(this: *mut Stream) -> HRESULT {
+    shared(this).state.lock().producer.clear();
     S_OK
 }
 
@@ -349,8 +362,54 @@ extern "win64" fn begin_update(this: *mut Stream, dynamic: *mut u32, frames: *mu
     S_OK
 }
 
+fn mix_spatial_period(objects: &[Arc<ObjectState>], layout: Layout, out: &mut Vec<f32>) {
+    let ch = layout.channels();
+    let frames = FRAMES as usize;
+    out.clear();
+    out.resize(frames * ch, 0.0);
+    for obj in objects {
+        if !obj.touched.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let vol = f32::from_bits(obj.volume.load(Ordering::Acquire)).max(0.0);
+        let gains = if obj.kind != 0 {
+            let mut g = audio_mix::bed_gains(obj.kind as u32, layout);
+            for slot in &mut g[..ch] {
+                *slot *= vol;
+            }
+            g
+        } else {
+            let pos = *obj.position.lock();
+            audio_mix::pan_gains(pos, vol, layout)
+        };
+        let n_frames = (obj.frames.swap(FRAMES, Ordering::AcqRel) as usize).min(frames);
+        let mut buf = obj.buffer.lock();
+        let copy = n_frames.min(buf.len());
+        for f in 0..copy {
+            let s = buf[f];
+            let base = f * ch;
+            for c in 0..ch {
+                out[base + c] += s * gains[c];
+            }
+        }
+        buf.fill(0.0);
+    }
+}
+
 extern "win64" fn end_update(this: *mut Stream) -> HRESULT {
-    shared(this).state.lock().updating = false;
+    let shared = shared(this);
+    let live: Vec<Arc<ObjectState>> = {
+        let mut objs = shared.objects.lock();
+        objs.retain(|w| w.strong_count() > 0);
+        objs.iter().filter_map(Weak::upgrade).collect()
+    };
+    let layout = super::audio_out::host_layout();
+    let mut state = shared.state.lock();
+    state.updating = false;
+    let mut mix = std::mem::take(&mut state.mix_scratch);
+    mix_spatial_period(&live, layout, &mut mix);
+    state.producer.push_host_frames(&mix);
+    state.mix_scratch = mix;
     S_OK
 }
 
@@ -368,12 +427,13 @@ extern "win64" fn activate_object(this: *mut Stream, kind: i32, out: *mut *mut c
         }
         state.dynamic_left -= 1;
     }
+    let obj = ObjectState::new(kind);
+    shared.objects.lock().push(Arc::downgrade(&obj));
     let object = combase::new(Object {
         vtbl: &OBJECT,
         refs: 0.into(),
         shared: Arc::clone(shared),
-        kind,
-        buffer: Mutex::new(vec![0.0; FRAMES as usize * 4]),
+        obj,
     });
     combase::hand_out(object, std::ptr::null(), out)
 }
@@ -390,29 +450,66 @@ extern "win64" fn get_buffer(this: *mut Object, buffer: *mut *mut f32, bytes: *m
         // SPTLAUDCLNT_E_OUT_OF_ORDER.
         return 0x8889_0702_u32 as i32;
     }
-    combase::put(buffer, object.buffer.lock().as_mut_ptr());
+    object.obj.touched.store(true, Ordering::Release);
+    combase::put(buffer, object.obj.buffer.lock().as_mut_ptr());
     combase::put(bytes, FRAMES * 4);
     S_OK
 }
 
-extern "win64" fn end_of_stream(_: *mut Object, _frames: u32) -> HRESULT {
+extern "win64" fn end_of_stream(this: *mut Object, frames: u32) -> HRESULT {
+    let object = combase::this(this);
+    object.obj.frames.store(frames.min(FRAMES), Ordering::Release);
+    if object.obj.active.swap(false, Ordering::AcqRel) && object.obj.kind == 0 {
+        object.shared.state.lock().dynamic_left += 1;
+    }
     S_OK
 }
 
-extern "win64" fn is_active(_: *mut Object, out: *mut i32) -> HRESULT {
-    combase::put(out, 1);
+extern "win64" fn is_active(this: *mut Object, out: *mut i32) -> HRESULT {
+    let active = i32::from(combase::this(this).obj.active.load(Ordering::Acquire));
+    combase::put(out, active);
     S_OK
 }
 
 extern "win64" fn object_type(this: *mut Object, out: *mut i32) -> HRESULT {
-    combase::put(out, combase::this(this).kind);
+    combase::put(out, combase::this(this).obj.kind);
     S_OK
 }
 
-extern "win64" fn set_position(_: *mut Object, _x: f32, _y: f32, _z: f32) -> HRESULT {
+extern "win64" fn set_position(this: *mut Object, x: f32, y: f32, z: f32) -> HRESULT {
+    *combase::this(this).obj.position.lock() = [x, y, z];
     S_OK
 }
 
-extern "win64" fn set_volume(_: *mut Object, _volume: f32) -> HRESULT {
+extern "win64" fn set_volume(this: *mut Object, volume: f32) -> HRESULT {
+    combase::this(this)
+        .obj
+        .volume
+        .store(volume.max(0.0).to_bits(), Ordering::Release);
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_period_mixes_714_height_bed_and_dynamic_object() {
+        let tfl = ObjectState::new(0x100); // TopFrontLeft -> FL at -3 dB
+        tfl.touched.store(true, Ordering::Release);
+        tfl.buffer.lock().fill(1.0);
+
+        let dyn_obj = ObjectState::new(0); // dynamic panned hard right (+x)
+        *dyn_obj.position.lock() = [1.0, 0.0, 0.0];
+        dyn_obj.volume.store(0.5f32.to_bits(), Ordering::Release);
+        dyn_obj.touched.store(true, Ordering::Release);
+        dyn_obj.buffer.lock().fill(1.0);
+
+        let mut out = Vec::new();
+        mix_spatial_period(&[tfl, dyn_obj], Layout::Stereo, &mut out);
+        assert_eq!(out.len(), FRAMES as usize * 2);
+        // FL gets TopFrontLeft at FRAC_1_SQRT_2; FR gets hard-right dynamic object at 0.5.
+        assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+    }
 }

@@ -4468,9 +4468,6 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
-mod font;
-mod menu;
-mod panel;
 pub(crate) mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -10255,13 +10252,6 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    /// The numbers panel (F3), in every build.
-    panel: panel::Panel,
-    /// What the card does for frame generation, for the first seconds.
-    notice: panel::Notice,
-    advisor: panel::Advisor,
-    /// The F1 settings menu.
-    menu: menu::Menu,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -10298,12 +10288,6 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
-
-/// The frame rate, shown in the window's caption every second and logged
-/// every few seconds.
-/// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
-/// line at the top of the picture (`menu.rs`).
-pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Logs how even the frames since the last line were: the median, the 95th
 /// and 99th percentile and the longest interval between presents, and how
@@ -10389,7 +10373,6 @@ impl Meter {
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
@@ -11123,10 +11106,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, (width, height), format);
-            p.notice.draw(self, copy, &back, (width, height), format);
-            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
-            p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11211,9 +11190,6 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
-            p.advisor.frame();
-            p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -11306,10 +11282,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                panel: panel::Panel::new(),
-                notice: panel::Notice::new(),
-                advisor: panel::Advisor::new(),
-                menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

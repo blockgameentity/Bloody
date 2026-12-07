@@ -86,7 +86,7 @@ pub struct Asked {
     pub fsr_framegen: bool,
     pub fidelityfx_dir: PathBuf,
     /// The Series S profile (the caller sets it; from the environment,
-    /// `VICTORY_MENU_CONSOLE=series-s`). Without DLSS the title's own
+    /// `VICTORY_CONSOLE=series-s`). Without DLSS the title's own
     /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
     /// generation, which needs that upscaling, runs on Series X with DLSS only.
     pub series_s: bool,
@@ -126,7 +126,7 @@ impl Asked {
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
-            series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
+            series_s: var("VICTORY_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
         })
     }
 

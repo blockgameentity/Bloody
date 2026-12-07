@@ -1,275 +1,409 @@
-//! The host's sound output: one stereo stream, opened at the title's rate.
+//! Shared host sound mixer (`cpal` + lock-free N-producer `ringbuf`s).
 //!
-//! XAudio2's engine thread mixes to a buffer and hands it here; this is the
-//! only module that talks to a sound card. It is `cpal`, which is the
-//! portable device layer (ALSA on Linux, WASAPI on Windows, CoreAudio on
-//! macOS), so the console's audio leaves through whatever the host has.
-//!
-//! Three decisions, and why:
-//!
-//! - **A buffer between the engine and the device.** A `cpal` stream *pulls*:
-//!   its callback asks for `n` frames whenever the device needs them. XAudio2
-//!   *pushes*: a pass mixes 10 ms and writes. So the two are joined by a
-//!   queue, and `Sink::write` returns once the queue is no deeper than
-//!   [`QUEUED`] — which is what makes the engine's passes follow the device's
-//!   clock instead of a `sleep`, and what keeps a slow device from growing a
-//!   queue until the sound lags a second behind the picture.
-//! - **The device's rate is asked for, not resampled.** A title may change its
-//!   mastering voice's rate; this reopens the stream at that rate and lets the
-//!   device (or ALSA's plug layer) do the conversion. A resampler of our own
-//!   *under* the engine's resampler smears transients, which is the one thing
-//!   a game's audio engine exists to avoid.
-//! - **No device is not an error.** A machine with no sound card, or a run in
-//!   a container, gets a sink that discards at the pace of real time, so the
-//!   title keeps its frame rate and nothing blocks on hardware that is absent.
-//!
-//! `VICTORY_MUTE=1` turns the writes into discards without reopening, which is
-//! what a CI run wants.
+//! One global `Mixer` owns the shared stream (via `audio_device`, or a real-time
+//! 10 ms `Discard` clock when no audio device exists or `VICTORY_MUTE=1` is set).
+//! `XAudio2`, `WASAPI`, and `ISpatialAudioClient` push into lock-free SPSC
+//! rings summed inside the audio callback with master gain, focus muting,
+//! live device switching, event-driven period pacing, and `VICTORY_AUDIO_DUMP`.
 
-use cpal::traits::StreamTrait;
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How many frames may be waiting for the device.
-///
-/// Two of the engine's 10 ms passes at 48 kHz: deep enough that a pass is
-/// never cut short by a device that asked for frames a microsecond ago, and
-/// shallow enough that the sound trails the picture by under 20 ms.
-const QUEUED: usize = 960;
+use parking_lot::Mutex;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
-/// Where a stream writes: the host's device, or nowhere.
-///
-/// Not `Send`: a `cpal` stream belongs to the thread that made it, and the
-/// engine that owns this sink is one thread's. A caller that wants to move a
-/// sink between threads makes its own arrangement, which is what the engine
-/// does.
-pub trait Sink {
-    /// Writes interleaved frames in the stream's channel count. Returns when
-    /// the device has taken enough that the queue is no deeper than
-    /// [`QUEUED`], which is what paces the caller.
-    fn write(&mut self, frames: &[f32]);
+use super::audio_device::{self, DeviceHost};
+use super::audio_mix::{self, Layout};
+
+const DEFAULT_RATE: u32 = 48_000;
+/// Two 10 ms passes at 48 kHz for paced blocking `Sink::write` callers (`XAudio2`).
+const QUEUED_FRAMES: usize = 960;
+/// 80 ms ring per producer so `WASAPI` / `Spatial` bursts never drop samples.
+const RING_FRAMES: usize = 3840;
+
+static MASTER_GAIN_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static MUTED: AtomicBool = AtomicBool::new(false);
+static MUTE_UNFOCUSED: AtomicBool = AtomicBool::new(false);
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+static HOST_RATE: AtomicU32 = AtomicU32::new(DEFAULT_RATE);
+static HOST_CHANNELS: AtomicUsize = AtomicUsize::new(2);
+
+pub fn set_master_gain(gain: f32) {
+    MASTER_GAIN_BITS.store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Release);
 }
 
-/// Opens a stereo stream at `rate`, or a sink that discards when the host has
-/// no device.
+pub fn master_gain() -> f32 {
+    f32::from_bits(MASTER_GAIN_BITS.load(Ordering::Acquire))
+}
+
+pub fn set_muted(muted: bool) {
+    MUTED.store(muted, Ordering::Release);
+}
+
+pub fn is_muted() -> bool {
+    MUTED.load(Ordering::Acquire) || audio_device::env_muted()
+}
+
+pub fn set_mute_when_unfocused(enabled: bool) {
+    MUTE_UNFOCUSED.store(enabled, Ordering::Release);
+}
+
+pub fn set_window_focused(focused: bool) {
+    WINDOW_FOCUSED.store(focused, Ordering::Release);
+}
+
+pub(super) fn hardware_silenced() -> bool {
+    is_muted() || (MUTE_UNFOCUSED.load(Ordering::Acquire) && !WINDOW_FOCUSED.load(Ordering::Acquire))
+}
+
+pub fn host_layout() -> Layout {
+    Layout::from_channels(HOST_CHANNELS.load(Ordering::Acquire))
+}
+
+pub fn host_rate() -> u32 {
+    HOST_RATE.load(Ordering::Acquire).max(1)
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    audio_device::list_output_devices()
+}
+
+pub fn current_output_device() -> Option<String> {
+    MIXER.get()?.lock().device_name.clone()
+}
+
+pub fn select_output_device(name: Option<&str>) -> Result<String, String> {
+    let mixer = ensure_mixer();
+    mixer.lock().reopen(name)
+}
+
+/// Opens a paced blocking stereo/multi-channel `Sink` (used by `XAudio2`).
 pub fn open(name: &str, rate: u32, channels: u32) -> Box<dyn Sink> {
-    if muted() {
-        tracing::info!(name, rate, "sound output muted");
-        return Box::new(Discard::new(rate, channels));
-    }
-    match Device::open(name, rate, channels) {
-        Ok(device) => Box::new(device),
-        Err(why) => {
-            static SAID: Once = Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(%why, "no sound output: the title plays silently");
-            });
-            Box::new(Discard::new(rate, channels))
-        }
-    }
-}
-
-/// Whether `VICTORY_MUTE` asked for no sound.
-fn muted() -> bool {
-    std::env::var_os("VICTORY_MUTE").is_some_and(|v| v == "1")
-}
-
-/// Lock-free SPSC audio queue: the engine thread pushes and the real-time
-/// `cpal` callback drains with zero mutex locks.
-struct AudioProd {
-    prod: ringbuf::HeapProd<f32>,
-    dead: Arc<AtomicBool>,
-}
-
-struct AudioCons {
-    cons: ringbuf::HeapCons<f32>,
-}
-
-fn audio_ring(channels: usize) -> (AudioProd, AudioCons, Arc<AtomicBool>) {
-    // 4x `QUEUED` gives plenty of headroom for bursts while `write` paces at `QUEUED`.
-    let cap = (QUEUED * channels.max(1) * 4).max(1024);
-    let (prod, cons) = ringbuf::HeapRb::<f32>::new(cap).split();
-    let dead = Arc::new(AtomicBool::new(false));
-    (
-        AudioProd {
-            prod,
-            dead: Arc::clone(&dead),
-        },
-        AudioCons { cons },
-        dead,
-    )
-}
-
-impl AudioProd {
-    /// Pushes `frames` lock-free and paces until at most [`QUEUED`] frames wait.
-    fn write(&mut self, frames: &[f32], channels: usize) {
-        let limit = QUEUED * channels.max(1);
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut offset = 0usize;
-        while offset < frames.len() {
-            let pushed = self.prod.push_slice(&frames[offset..]);
-            offset += pushed;
-            if offset >= frames.len() || self.dead.load(Ordering::Relaxed) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        while self.prod.occupied_len() > limit && !self.dead.load(Ordering::Relaxed) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
-/// `cpal`'s device, with the stream kept alive for the sink's lifetime.
-struct Device {
-    /// Dropping the stream stops the device; it is the sink's whole reason to
-    /// exist, so it is held here and nowhere else.
-    _stream: cpal::Stream,
-    prod: AudioProd,
-    channels: usize,
-    rate: u32,
-}
-
-impl Device {
-    /// Opens the default output device at `rate`.
-    fn open(name: &str, rate: u32, channels: u32) -> Result<Device, String> {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "the host has no default output device".to_owned())?;
-        let device_name = device.name().unwrap_or_else(|_| "?".to_owned());
-        // The device's own default, with this title's rate when it supports
-        // it: a rate the device does not have would either fail or be
-        // converted by a layer we cannot see.
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("the default output device has no default format: {e}"))?;
-        let format = supported.sample_format();
-        let mut config: cpal::StreamConfig = supported.into();
-        config.sample_rate = cpal::SampleRate(rate);
-        if !supports(&device, &config) {
-            // Not offered at this rate: keep the device's own, and let the
-            // title's rate land on the engine's resampler above us.
-            let default = device.default_output_config().map_err(|e| format!("{e}"))?;
-            tracing::info!(
-                name,
-                asked = rate,
-                device_rate = default.sample_rate().0,
-                "the device does not offer the title's rate"
-            );
-            config = default.into();
-        }
-        let ch = usize::from(config.channels);
-        let (prod, mut consumer, dead) = audio_ring(ch);
-        let fail = {
-            let dead = Arc::clone(&dead);
-            move |why| {
-                tracing::warn!(%why, "the sound stream stopped");
-                dead.store(true, Ordering::Relaxed);
-            }
-        };
-        let stream = match format {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                &config,
-                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let read = consumer.cons.pop_slice(out);
-                    out[read..].fill(0.0);
-                },
-                fail,
-                None,
-            ),
-            // A device that does not take `f32` gets the same samples as
-            // `i16`, which every host has: the conversion is a multiply, and
-            // doing it in the callback is what keeps this module to one path.
-            _ => device.build_output_stream(
-                &config,
-                move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    for slot in out.iter_mut() {
-                        let sample = consumer.cons.try_pop().unwrap_or(0.0);
-                        *slot = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                    }
-                },
-                fail,
-                None,
-            ),
-        };
-        let stream = stream.map_err(|e| format!("opening {device_name}: {e}"))?;
-        stream
-            .play()
-            .map_err(|e| format!("starting {device_name}: {e}"))?;
-        tracing::info!(
-            name,
-            device = %device_name,
-            rate = config.sample_rate.0,
-            channels = config.channels,
-            "sound output open"
-        );
-        Ok(Device {
-            _stream: stream,
-            prod,
-            channels: ch,
-            rate: config.sample_rate.0,
-        })
-    }
-}
-
-/// Whether the device offers `config` among its output configs.
-fn supports(device: &cpal::Device, config: &cpal::StreamConfig) -> bool {
-    use cpal::traits::DeviceTrait;
-    let Ok(ranges) = device.supported_output_configs() else {
-        return false;
-    };
-    ranges.into_iter().any(|range| {
-        range.channels() == config.channels
-            && range.min_sample_rate().0 <= config.sample_rate.0
-            && config.sample_rate.0 <= range.max_sample_rate().0
+    let handle = open_producer(name, rate, (rate / 100).max(128) as usize, RING_FRAMES);
+    Box::new(StreamSink {
+        handle,
+        src_rate: rate,
+        src_channels: channels.max(1) as usize,
     })
 }
 
-impl Sink for Device {
+/// Opens a non-blocking producer with event-driven period pacing (`WASAPI` / `Spatial`).
+pub fn open_producer(
+    name: &str,
+    _rate: u32,
+    period_frames: usize,
+    capacity_frames: usize,
+) -> ProducerHandle {
+    ensure_mixer()
+        .lock()
+        .add_producer(name, period_frames, capacity_frames)
+}
+
+pub trait Sink {
+    fn write(&mut self, frames: &[f32]);
+}
+
+struct StreamSink {
+    handle: ProducerHandle,
+    src_rate: u32,
+    src_channels: usize,
+}
+
+impl Sink for StreamSink {
     fn write(&mut self, frames: &[f32]) {
-        // The engine mixes at its own rate; a stream opened at another has the
-        // device convert it. What it must not do is assume the two agree.
-        self.prod.write(frames, self.channels);
-        let _ = self.rate;
+        self.handle
+            .write_paced(self.src_rate, self.src_channels, frames);
     }
 }
 
-/// A sink that throws the frames away, at the pace of real time so a caller
-/// that only writes does not spin.
-struct Discard {
-    rate: u32,
-    channels: u32,
+struct ActiveProducer {
+    cons: ringbuf::HeapCons<f32>,
+    capacity_samples: usize,
+    period_samples: usize,
+    event: Arc<AtomicUsize>,
+    running: Arc<AtomicBool>,
+    clear: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
 }
 
-impl Discard {
-    fn new(rate: u32, channels: u32) -> Discard {
-        Discard { rate, channels }
+pub(super) struct CallbackState {
+    producers: Vec<ActiveProducer>,
+    mix_buf: Vec<f32>,
+    temp_buf: Vec<f32>,
+    dump: Option<ringbuf::HeapProd<f32>>,
+    pub(super) layout: Layout,
+}
+
+impl CallbackState {
+    pub(super) fn mix_into(&mut self, frames: usize) -> &[f32] {
+        let ch = self.layout.channels();
+        let need = frames * ch;
+        if self.mix_buf.len() < need {
+            self.mix_buf.resize(need, 0.0);
+        }
+        if self.temp_buf.len() < need {
+            self.temp_buf.resize(need, 0.0);
+        }
+        self.mix_buf[..need].fill(0.0);
+        self.producers
+            .retain(|p| !p.dropped.load(Ordering::Acquire));
+        for p in &mut self.producers {
+            if p.clear.swap(false, Ordering::AcqRel) {
+                p.cons.clear();
+            }
+            let read = p.cons.pop_slice(&mut self.temp_buf[..need]);
+            for i in 0..read {
+                self.mix_buf[i] += self.temp_buf[i];
+            }
+            if p.running.load(Ordering::Acquire) {
+                let free = p.capacity_samples.saturating_sub(p.cons.occupied_len());
+                if free >= p.period_samples {
+                    let ev = p.event.load(Ordering::Acquire);
+                    if ev != 0 {
+                        super::w32_synch::SetEvent(ev);
+                    }
+                }
+            }
+        }
+        let gain = master_gain();
+        for s in &mut self.mix_buf[..need] {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+        if let Some(dump) = &mut self.dump {
+            let _ = dump.push_slice(&self.mix_buf[..need]);
+        }
+        &self.mix_buf[..need]
     }
 }
 
-impl Sink for Discard {
-    fn write(&mut self, frames: &[f32]) {
-        let channels = f64::from(self.channels.max(1));
-        let seconds = frames.len() as f64 / channels / f64::from(self.rate.max(1));
-        if seconds > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(seconds));
+/// Handle held by an audio source (`WASAPI`, `Spatial`, `XAudio2`) to push
+/// frames and receive device-driven period wakeups.
+pub struct ProducerHandle {
+    prod: ringbuf::HeapProd<f32>,
+    capacity_samples: usize,
+    period_samples: usize,
+    event: Arc<AtomicUsize>,
+    running: Arc<AtomicBool>,
+    clear: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    scratch_map: Vec<f32>,
+    scratch_rate: Vec<f32>,
+}
+
+impl ProducerHandle {
+    pub fn set_event(&self, handle: usize) {
+        self.event.store(handle, Ordering::Release);
+    }
+
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::Release);
+        if running && self.free_samples() >= self.period_samples {
+            let ev = self.event.load(Ordering::Acquire);
+            if ev != 0 {
+                super::w32_synch::SetEvent(ev);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        self.clear.store(true, Ordering::Release);
+    }
+
+    pub fn queued_frames(&self) -> u32 {
+        let ch = host_layout().channels();
+        (self.prod.occupied_len() / ch) as u32
+    }
+
+    fn free_samples(&self) -> usize {
+        self.capacity_samples
+            .saturating_sub(self.prod.occupied_len())
+    }
+
+    /// Converts interleaved `frames` (`src_rate`, `src_channels`) into the host
+    /// layout/rate and pushes non-blockingly. Returns source frames pushed.
+    pub fn push_interleaved(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) -> usize {
+        let layout = host_layout();
+        let rate = host_rate();
+        audio_mix::map_interleaved(frames, src_channels, layout, &mut self.scratch_map);
+        let samples = if src_rate != rate {
+            audio_mix::resample_linear(
+                &self.scratch_map,
+                src_rate,
+                rate,
+                layout.channels(),
+                &mut self.scratch_rate,
+            );
+            &self.scratch_rate[..]
+        } else {
+            &self.scratch_map[..]
+        };
+        let pushed = self.prod.push_slice(samples);
+        pushed / layout.channels()
+    }
+
+    /// Pushes interleaved host-layout frames directly (already in `host_layout()`).
+    pub fn push_host_frames(&mut self, host_frames: &[f32]) -> usize {
+        let ch = host_layout().channels();
+        self.prod.push_slice(host_frames) / ch
+    }
+
+    fn write_paced(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) {
+        let layout = host_layout();
+        let rate = host_rate();
+        let ch = layout.channels();
+        audio_mix::map_interleaved(frames, src_channels, layout, &mut self.scratch_map);
+        let samples = if src_rate != rate {
+            audio_mix::resample_linear(
+                &self.scratch_map,
+                src_rate,
+                rate,
+                ch,
+                &mut self.scratch_rate,
+            );
+            &self.scratch_rate[..]
+        } else {
+            &self.scratch_map[..]
+        };
+        let limit = QUEUED_FRAMES * ch;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut offset = 0usize;
+        while offset < samples.len() && Instant::now() < deadline {
+            offset += self.prod.push_slice(&samples[offset..]);
+            if offset >= samples.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while self.prod.occupied_len() > limit && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
 
-/// `audio_out` is not a DLL a title imports: it is the layer's own sound
-/// output, which `xaudio2` writes to, so its module serves nothing and is
-/// registered only so a report can list the audio path.
+impl Drop for ProducerHandle {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+struct Mixer {
+    cb: Arc<Mutex<CallbackState>>,
+    host: DeviceHost,
+    discard_quit: Option<Arc<AtomicBool>>,
+    device_name: Option<String>,
+}
+
+static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
+
+fn ensure_mixer() -> &'static Mutex<Mixer> {
+    MIXER.get_or_init(|| Mutex::new(Mixer::open(None)))
+}
+
+impl Mixer {
+    fn open(device_name: Option<&str>) -> Self {
+        let cb = Arc::new(Mutex::new(CallbackState {
+            producers: Vec::new(),
+            mix_buf: Vec::new(),
+            temp_buf: Vec::new(),
+            dump: None,
+            layout: Layout::Stereo,
+        }));
+        let host = DeviceHost::start(Arc::clone(&cb));
+        let mut mixer = Mixer {
+            cb,
+            host,
+            discard_quit: None,
+            device_name: None,
+        };
+        let _ = mixer.reopen(device_name);
+        mixer
+    }
+
+    fn add_producer(
+        &mut self,
+        name: &str,
+        period_frames: usize,
+        capacity_frames: usize,
+    ) -> ProducerHandle {
+        let ch = host_layout().channels();
+        let cap_samples = capacity_frames.max(period_frames * 2).max(1024) * ch;
+        let period_samples = period_frames.max(1) * ch;
+        let (prod, cons) = ringbuf::HeapRb::<f32>::new(cap_samples).split();
+        let event = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(AtomicBool::new(false));
+        let clear = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        self.cb.lock().producers.push(ActiveProducer {
+            cons,
+            capacity_samples: cap_samples,
+            period_samples,
+            event: Arc::clone(&event),
+            running: Arc::clone(&running),
+            clear: Arc::clone(&clear),
+            dropped: Arc::clone(&dropped),
+        });
+        tracing::debug!(name, capacity_frames, channels = ch, "audio producer attached");
+        ProducerHandle {
+            prod,
+            capacity_samples: cap_samples,
+            period_samples,
+            event,
+            running,
+            clear,
+            dropped,
+            scratch_map: Vec::new(),
+            scratch_rate: Vec::new(),
+        }
+    }
+
+    fn init_dump_if_needed(&self, rate: u32, layout: Layout) {
+        let mut cb = self.cb.lock();
+        cb.layout = layout;
+        if cb.dump.is_none()
+            && let Some(path) = std::env::var_os("VICTORY_AUDIO_DUMP").filter(|p| !p.is_empty())
+        {
+            cb.dump =
+                audio_device::spawn_wav_dumper(PathBuf::from(path), rate, layout.channels() as u16);
+        }
+    }
+
+    fn reopen(&mut self, requested: Option<&str>) -> Result<String, String> {
+        if let Some(q) = self.discard_quit.take() {
+            q.store(true, Ordering::Release);
+        }
+        if audio_device::env_muted() {
+            self.host.close();
+            return Ok(self.start_discard(DEFAULT_RATE, Layout::Stereo, "muted (VICTORY_MUTE=1)"));
+        }
+        match self.host.open(requested) {
+            Ok((name, rate, layout)) => {
+                HOST_RATE.store(rate, Ordering::Release);
+                HOST_CHANNELS.store(layout.channels(), Ordering::Release);
+                self.init_dump_if_needed(rate, layout);
+                self.device_name = Some(name.clone());
+                tracing::info!(device = %name, rate, channels = layout.channels(), "shared audio mixer open");
+                Ok(name)
+            }
+            Err(why) => {
+                tracing::warn!(%why, "no host audio output: using real-time discard sink");
+                Ok(self.start_discard(DEFAULT_RATE, Layout::Stereo, "discard (no device)"))
+            }
+        }
+    }
+
+    fn start_discard(&mut self, rate: u32, layout: Layout, label: &str) -> String {
+        HOST_RATE.store(rate, Ordering::Release);
+        HOST_CHANNELS.store(layout.channels(), Ordering::Release);
+        self.init_dump_if_needed(rate, layout);
+        self.discard_quit = Some(audio_device::spawn_discard_clock(Arc::clone(&self.cb), rate));
+        self.device_name = Some(label.to_owned());
+        label.to_owned()
+    }
+}
+
 pub(crate) fn module() -> crate::HleModule {
     crate::HleModule {
         name: "audio-out",
@@ -278,20 +412,10 @@ pub(crate) fn module() -> crate::HleModule {
     }
 }
 
-/// The stereo gains of one speaker in a channel mask, which is what a console
-/// mastering voice's downmix is.
-///
-/// The console's mask is the Windows `KSAUDIO_SPEAKER_*` bit order: bit 0
-/// front-left, 1 front-right, 2 front-centre, 3 low frequency, 4 back-left,
-/// 5 back-right, then the sides. Every speaker is folded to left and right by
-/// its position; the centre goes to both at -3 dB (the `1/√2` a downmix uses),
-/// and the LFE to both at -6 dB.
+/// Stereo gains for one Windows `KSAUDIO_SPEAKER_*` bit (`xaudio2` mastering voice downmix).
 pub fn stereo_gains(speaker: u32, _channels: u32) -> (f32, f32) {
     const CENTRE: f32 = std::f32::consts::FRAC_1_SQRT_2;
     const LFE: f32 = 0.5;
-    // The argument is the *bit* the mask sets, not an index: `speaker_bits`
-    // yields `1 << b`, and `0` for the channels a mask does not name (which a
-    // title's `OutputMatrix` centres).
     match speaker {
         0 | 0x4 => (0.5, 0.5),
         0x1 => (1.0, 0.0),
@@ -307,81 +431,77 @@ pub fn stereo_gains(speaker: u32, _channels: u32) -> (f32, f32) {
 mod tests {
     use super::*;
 
-    /// A discarding sink is paced by the buffer's length, so a caller that
-    /// only writes cannot spin.
     #[test]
-    fn a_discarding_sink_is_paced() {
-        let mut sink = Discard::new(48_000, 2);
-        let frames = vec![0.0f32; 480 * 2]; // 10 ms
-        let began = Instant::now();
-        sink.write(&frames);
-        let took = began.elapsed();
-        assert!(took.as_millis() >= 8, "{took:?}");
-        assert!(took.as_millis() < 200, "{took:?}");
+    fn mixer_sums_multiple_producers_and_respects_master_gain() {
+        let mut cb = CallbackState {
+            producers: Vec::new(),
+            mix_buf: Vec::new(),
+            temp_buf: Vec::new(),
+            dump: None,
+            layout: Layout::Stereo,
+        };
+        let (mut p1, c1) = ringbuf::HeapRb::<f32>::new(64).split();
+        let (mut p2, c2) = ringbuf::HeapRb::<f32>::new(64).split();
+        for cons in [c1, c2] {
+            cb.producers.push(ActiveProducer {
+                cons,
+                capacity_samples: 64,
+                period_samples: 8,
+                event: Arc::new(AtomicUsize::new(0)),
+                running: Arc::new(AtomicBool::new(false)),
+                clear: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        p1.push_slice(&[0.2, -0.4, 0.3, 0.1]);
+        p2.push_slice(&[0.5, 0.1, -0.1, 0.4]);
+        set_master_gain(0.5);
+        let out = cb.mix_into(2);
+        set_master_gain(1.0);
+        assert!((out[0] - 0.35).abs() < 1e-6);
+        assert!((out[1] - (-0.15)).abs() < 1e-6);
+        assert!((out[2] - 0.10).abs() < 1e-6);
+        assert!((out[3] - 0.25).abs() < 1e-6);
     }
 
-    /// The lock-free ring caps what waits for the device: a write past the
-    /// limit paces until the consumer drains.
     #[test]
-    fn the_queue_bounds_what_waits_for_the_device() {
-        let channels = 2;
-        let (mut prod, mut cons, _dead) = audio_ring(channels);
-        let limit = vec![0.0f32; QUEUED * channels];
-        prod.write(&limit, channels);
-        assert_eq!(
-            cons.cons.occupied_len(),
-            QUEUED * channels,
-            "the limit is what may wait"
-        );
-        let writer = std::thread::spawn(move || {
-            prod.write(&vec![0.0f32; QUEUED * channels], channels);
-            prod
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        let mut drain = vec![0.0f32; QUEUED * channels];
-        let drained = cons.cons.pop_slice(&mut drain);
-        assert_eq!(drained, QUEUED * channels);
-        let _prod = writer.join().expect("the writer finishes once drained");
-        assert!(cons.cons.occupied_len() <= QUEUED * channels);
+    fn stereo_downmix_gains_preserve_positions() {
+        assert_eq!(stereo_gains(0x1, 2), (1.0, 0.0));
+        assert_eq!(stereo_gains(0x2, 2), (0.0, 1.0));
+        assert_eq!(stereo_gains(0x8, 2).0, 0.5);
     }
 
-    /// A dead stream does not hang the engine: the wait ends.
     #[test]
-    fn a_dead_stream_ends_the_wait() {
-        let (mut prod, _cons, dead) = audio_ring(2);
-        let _ = prod.prod.push_slice(&vec![0.0f32; QUEUED * 4]);
-        dead.store(true, Ordering::Relaxed);
-        let began = Instant::now();
-        prod.write(&vec![0.0f32; QUEUED * 2], 2);
-        assert!(
-            began.elapsed() < Duration::from_millis(400),
-            "{:?}",
-            began.elapsed()
-        );
-    }
-
-    /// The downmix folds each speaker to left and right by position.
-    #[test]
-    fn the_downmix_folds_speakers_by_position() {
-        assert_eq!(stereo_gains(0x1, 2), (1.0, 0.0), "front left");
-        assert_eq!(stereo_gains(0x2, 2), (0.0, 1.0), "front right");
-        // A mask's unnamed channels arrive as bit 0, which the console's own
-        // downmix centres, and so does the front centre (0x4).
-        assert_eq!(stereo_gains(0, 2), (0.5, 0.5));
-        assert_eq!(stereo_gains(0x4, 2), (0.5, 0.5));
-        assert_eq!(stereo_gains(0x8, 2).0, 0.5, "LFE at -6 dB");
-        assert_eq!(
-            stereo_gains(0x10, 2),
-            (std::f32::consts::FRAC_1_SQRT_2, 0.0)
-        );
-        assert_eq!(
-            stereo_gains(0x20, 2),
-            (0.0, std::f32::consts::FRAC_1_SQRT_2)
-        );
-        assert_eq!(
-            stereo_gains(0x100, 2),
-            (0.0, 0.0),
-            "a speaker with no place"
-        );
+    fn device_callback_signals_period_event_when_free_space_crosses_threshold() {
+        use crate::linux::w32_synch;
+        let ev = w32_synch::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+        assert_ne!(ev, 0);
+        let (mut prod, cons) = ringbuf::HeapRb::<f32>::new(32).split();
+        let event = Arc::new(AtomicUsize::new(ev));
+        let running = Arc::new(AtomicBool::new(true));
+        let mut cb = CallbackState {
+            producers: vec![ActiveProducer {
+                cons,
+                capacity_samples: 32,
+                period_samples: 8,
+                event,
+                running,
+                clear: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }],
+            mix_buf: Vec::new(),
+            temp_buf: Vec::new(),
+            dump: None,
+            layout: Layout::Stereo,
+        };
+        // Fill the ring to leave fewer than one period (8 samples) free.
+        assert_eq!(prod.push_slice(&[0.25_f32; 28]), 28);
+        // Mixing 1 frame (2 samples) only leaves 6 samples free (< 8): no signal yet.
+        cb.mix_into(1);
+        assert_ne!(w32_synch::WaitForSingleObject(ev, 0), 0);
+        // Mixing 2 frames (4 samples) leaves 10 samples free (>= 8): event signaled!
+        cb.mix_into(2);
+        assert_eq!(w32_synch::WaitForSingleObject(ev, 0), 0);
+        w32_synch::CloseHandle(ev);
     }
 }

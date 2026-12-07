@@ -19,6 +19,8 @@
 //! (`victory_loader::linux::teb`), and the title's own path model
 //! ([`crate::volumes`]) for anything that names a file.
 
+mod audio_device;
+pub mod audio_mix;
 pub mod audio_out;
 pub mod combase;
 pub mod media_foundation;
@@ -47,6 +49,7 @@ pub mod w32_sysinfo;
 pub mod w32_thread;
 pub mod w32_threadpool;
 pub mod wasapi;
+mod wasapi_device;
 pub mod wasapi_spatial;
 pub mod winhttp;
 mod winhttp_fake;
