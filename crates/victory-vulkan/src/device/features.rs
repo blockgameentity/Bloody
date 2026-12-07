@@ -243,6 +243,10 @@ pub(super) struct Offered {
     pub(super) vertex_stores: bool,
     /// `geometryShader`: the stage that completes a console rectangle list.
     pub(super) geometry_shader: bool,
+    /// `dualSrcBlend`: `VK_BLEND_FACTOR_SRC1_*` in `vkCmdSetColorBlendEquationEXT`.
+    pub(super) dual_src_blend: bool,
+    /// `independentBlend`: distinct blend state per MRT attachment.
+    pub(super) independent_blend: bool,
     pub(super) vulkan_1_4: bool,
     pub(super) push_descriptor: bool,
     pub(super) host_image_copy: bool,
@@ -308,6 +312,12 @@ impl Offered {
         // geometry stage (`victory_spirv_emit::rect_gs`).
         if self.geometry_shader {
             core = core.geometry_shader(true);
+        }
+        if self.dual_src_blend {
+            core = core.dual_src_blend(true);
+        }
+        if self.independent_blend {
+            core = core.independent_blend(true);
         }
         if self.shader_float64 {
             core = core.shader_float64(true);
@@ -459,6 +469,8 @@ pub(super) fn available_features(
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,
+        dual_src_blend: core.dual_src_blend == vk::TRUE,
+        independent_blend: core.independent_blend == vk::TRUE,
         descriptor_indexing,
         vulkan_1_4: api_1_4,
         push_descriptor: api_1_4 && fourteen.push_descriptor == vk::TRUE,
