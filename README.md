@@ -60,39 +60,53 @@ Internal crates stay platform-independent; host-specific glue lives in `victory-
 
 ## Quick Start
 
-### 1. Dev Shell & GPU Serialization
-
-Run all builds, tests, and GPU runs inside the Nix dev shell so the Vulkan loader, NVIDIA ICD, `spirv-tools`, and native runtime libraries are on `LD_LIBRARY_PATH`:
-
-- `scripts/shell <cmd>` — cached `nix print-dev-env --impure` (~0.05 s per call; `SHELL_REFRESH=1 scripts/shell true` refreshes). Use for all CPU builds and tests.
-- `scripts/gpu <cmd>` — acquires the cross-worktree GPU `flock` and delegates to `scripts/shell`. Use for every GPU run (one GPU run at a time).
-
-### 2. Build
+Enter the Nix dev shell (provides the Vulkan loader, NVIDIA ICD, `spirv-tools`, and native runtime libraries), build the release binary, and launch directly into an interactive desktop window:
 
 ```sh
-scripts/shell cargo build --release -p victory -p victory-harness
+nix develop --impure
+cargo build --release -p victory
+./target/release/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
-### 3. Tests & Differential Fuzzer
+### Options & Controls
 
-Always run tests with `cargo nextest run` (never bare `cargo test`):
+- **Presentation**: windowed mode defaults to uncapped (`IMMEDIATE → MAILBOX → FIFO`). Set `VICTORY_VSYNC=1` to enable V-Sync.
+- **Saves & config**: set `VICTORY_DATA_DIR=/path/to/data` to choose where profile saves and settings are stored.
+- **Gamepads**: standard USB/Bluetooth controllers work plug-and-play via `gilrs` as soon as the window has focus.
+- **Default keyboard controls** (active while the window is focused):
+  - **Left stick**: `W` `A` `S` `D` · **Right stick**: `I` `J` `K` `L`
+  - **Triggers (LT / RT)**: `Z` / `C` · **Bumpers (LB / RB)**: `Q` / `E`
+  - **Face buttons**: `Enter` (A), `Backspace` (B), `X`, `Y`
+  - **D-Pad**: Arrow keys · **Menu / View**: `Esc` / `Tab`
+
+---
+
+## Development & Testing
+
+For development, profiling, and automated regression runs:
+
+- `scripts/shell <cmd>` — cached Nix dev-shell wrapper (~0.05 s/call; `SHELL_REFRESH=1 scripts/shell true` refreshes) for CPU builds and tests.
+- `scripts/gpu <cmd>` — acquires the cross-worktree GPU `flock` before running any GPU workload (one GPU run at a time).
 
 ```sh
+# Build runner + soak harness
+scripts/shell cargo build --release -p victory -p victory-harness
+
 # 100%-coverage RDNA2-vs-SPIR-V differential fuzzer (CPU-only)
 scripts/shell cargo nextest run -p victory-spirv -p victory-spirv-emit -p victory-isa-ref
 
-# CPU-only Vulkan & GPU unit tests (no GPU touched)
+# CPU-only Vulkan & GPU unit tests
 VK_ICD_FILENAMES=/dev/null scripts/shell cargo nextest run -p victory-vulkan -p victory-gpu
 
-# Full workspace suite & gates
+# Full test suite & gates (always use cargo nextest run, never bare cargo test)
 scripts/shell cargo nextest run
 scripts/shell cargo xtask shaders --strict
 bash scripts/gate.sh
 ```
 
-### 4. Running Titles via `victory-soak`
+### Bounded Soak & Validation (`victory-soak`)
 
-Always run titles through `victory-soak` — never bare `victory run`. `victory-soak` enforces wall-clock, PSS, VRAM, and GPU timeline-freeze limits, captures HLE call traces (`calls-*.txt`), auto-disassembles crashes/stalls, inspects screenshots, and writes structured `report.txt` and `report.json` files.
+Automated runs use `victory-soak` to enforce wall-clock, PSS, VRAM, and GPU timeline-freeze limits, capture HLE call traces (`calls-*.txt`), auto-disassemble crashes/stalls, and emit structured `report.txt` / `report.json` reports:
 
 ```sh
 VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/victory-soak \
@@ -102,26 +116,9 @@ VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/vic
     -- ./target/release/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
-#### Key `victory-soak` Flags & Diagnostics
+Key flags: `--warm-from <path|latest>`, `--seed-data <dir>`, `--validate` (Khronos validation + deduplicated VUID summary), `--vs <dir|latest>` (3-line delta scoreboard), `--max-pss MiB`, `--window`, `--screenshot last`, `--frame-dump`, `--golden <ref.png>`, `--bisect-blank`, `--bisect-hidden`, `VICTORY_PASS_TARGETS=1` (`passes.md`), `VICTORY_GPU_TIMESTAMPS=1` (Top-10 slowest-shader triage), and `VICTORY_SKIP_SHADERS` / `VICTORY_STOP_AFTER_PASS`.
 
-| Flag / Env | Purpose |
-|---|---|
-| `--warm-from <path\|latest>` | Pre-warm the shader cache across all CPU cores from a previous run's `hot-shaders.txt` |
-| `--seed-data <dir>` | Copy a saved profile into a clean temp `VICTORY_DATA_DIR` (keeps the seed untouched) |
-| `--validate` | Enable `VK_LAYER_KHRONOS_validation` + `--fail-on-vuid` with deduplicated VUID summary |
-| `--vs <dir\|latest>` | Print a compact 3-line progress scoreboard (verdict, VUIDs, PSS peak, VRAM peak, Top-1 shader) |
-| `--max-pss MiB`, `--vram MiB` | Hard host PSS and GPU VRAM ceilings |
-| `--for S`, `--stall S`, `--frozen-after S` | Wall-clock limit, log-silence stall timer, and GPU timeline-freeze watchdog |
-| `--window` | Interactive run with a real desktop window/swapchain, frame-time stats, and live input |
-| `--screenshot N\|first-drawn\|last\|all` | Capture `current.png` + display-composited `shown.png` and compute full RGBA pixel stats |
-| `--frame-dump`, `--golden <ref.png>` | Dump presented-frame passes/draws/dispatches + `.spv` shaders; pixel-diff against a golden PNG |
-| `--bisect-blank`, `--bisect-hidden` | Automated 4-stage visual bisection ladders for blank or missing draws |
-| `--break RVA`, `--watch-write ADDR`, `--patch` | Zero-rebuild live `int3` probes, hardware write watchpoints, and guest code patches |
-| `VICTORY_PASS_TARGETS=1` | Dump offscreen render-pass targets and generate `<out>/passes.md` (non-zero %, NaN/Inf/neg, min/max luma) |
-| `VICTORY_GPU_TIMESTAMPS=1` | Populate `report.txt`/`report.json` Top-10 slowest-shader GPU triage |
-| `VICTORY_SKIP_SHADERS`, `VICTORY_STOP_AFTER_PASS` | Zero-rebuild draw/dispatch isolation switches |
-
-### 5. Static Reverse-Engineering
+Static inspection:
 
 ```sh
 ./target/release/victory inspect /path/to/game_scarlett_master.exe --disasm 0x2215c35:0x80
@@ -133,12 +130,7 @@ VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/vic
 
 ## Contributing & Ground Rules
 
-See [`AGENTS.md`](AGENTS.md) for the full working contract:
-
-- Run builds/tests via `scripts/shell` and every GPU run via `scripts/gpu`; always launch titles through `victory-soak` and test with `cargo nextest run`.
-- Search with `rg`/`fd`, disassemble with `victory inspect`, and use `parking_lot` rather than `std::sync::Mutex`.
-- Respect line caps (prefer ≤ 400 lines, max 500–600 lines for `.rs`; max 400 for `.luau`).
-- Memory optimizations must reclaim host/driver overhead or dead allocations and never shrink live title streaming/asset pools.
+See [`AGENTS.md`](AGENTS.md) for the full working contract (line caps, `parking_lot` over `std::sync::Mutex`, `rg`/`fd`, `victory inspect`, and memory-optimization discipline).
 
 ---
 
