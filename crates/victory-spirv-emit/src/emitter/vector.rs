@@ -336,17 +336,15 @@ impl<'a> Emitter<'a> {
                     _ => b.isub(i32_, c, a),
                 }
             }
-            // `v_writelane_b32`: one lane's register, written into another
-            // lane's. A per-lane write is what the state machine's register
-            // file already is, so with no cross-lane exchange this stores the
-            // source in every lane's copy of the destination.
+            // `v_writelane_b32 vdst, src0, lane`: writes `src0` only into the
+            // target lane of `vdst`, keeping all other lanes' previous values.
             "v_writelane_b32" => {
                 // The lane is the second source; one at or past the host's
                 // wave belongs to the other half (PLAN §24 R7).
                 if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
                     return Err(past);
                 }
-                self.src_bits(b, inst, &v, 0)
+                self.write_lane(b, inst, &v, dst)?
             }
             // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from
             // `b` or `c` -- `copysign(1.0, x)` is `v_bfi_b32 0x7fffffff, 1.0, x`.

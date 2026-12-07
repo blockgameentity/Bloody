@@ -77,15 +77,15 @@ fn a_replay_lands_the_hand_computed_lane_values() {
     assert_eq!(wave.vcc, 1 << 8);
 
     // V3 before the cndmask is (lane << 1) + 4 * lane = 6 * lane.
-    // Lane 8 is the only one VCC keeps, and it keeps its 48.
-    assert_eq!(wave.vgpr[3][8], 48, "VCC set keeps src0");
-    assert_eq!(wave.vgpr[3][0], 0x100, "VCC clear takes src1");
-    assert_eq!(wave.vgpr[3][1], 0x100);
-    assert_eq!(wave.vgpr[3][31], 0x100);
+    // `v_cndmask_b32 v3, v3, 0x100, vcc`: VCC set picks src1 (0x100), clear keeps src0 (6 * lane).
+    assert_eq!(wave.vgpr[3][8], 0x100, "VCC set picks src1");
+    assert_eq!(wave.vgpr[3][0], 0, "VCC clear keeps src0");
+    assert_eq!(wave.vgpr[3][1], 6);
+    assert_eq!(wave.vgpr[3][31], 186);
 
-    // V4 = min(V3, 0x40): 48 and 0x100 min to 48 and 64.
-    assert_eq!(wave.vgpr[4][8], 48);
-    assert_eq!(wave.vgpr[4][0], 0x40);
+    // V4 = min(V3, 0x40): 0x100 and 186 min to 64, 0 stays 0.
+    assert_eq!(wave.vgpr[4][8], 0x40);
+    assert_eq!(wave.vgpr[4][0], 0);
     assert_eq!(wave.vgpr[4][31], 0x40);
 
     // SCC was set, so s_cselect took its second source.

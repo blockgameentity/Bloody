@@ -379,12 +379,12 @@ fn cmpx_narrows_exec_and_cndmask_reads_vcc() {
         Op::VCndmaskB32,
         &Operands::with(&sources).lane(2).vcc(1 << 2),
     );
-    assert_eq!(out.vector[2], 0xaa, "VCC set picks src0");
+    assert_eq!(out.vector[2], 0xbb, "VCC set picks src1");
     let out = run_one(
         Op::VCndmaskB32,
         &Operands::with(&sources).lane(2).vcc(1 << 1),
     );
-    assert_eq!(out.vector[2], 0xbb, "VCC clear picks src1");
+    assert_eq!(out.vector[2], 0xaa, "VCC clear picks src0");
 }
 
 // --- the API the fuzz harness will use ------------------------------------

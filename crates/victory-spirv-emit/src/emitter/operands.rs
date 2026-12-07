@@ -190,6 +190,37 @@ impl<'a> Emitter<'a> {
         Ok(b.group_shuffle(i32_, group, value, index))
     }
 
+    /// `v_writelane_b32 vdst, src0, lane`: writes `src0` ONLY into the lane
+    /// named by `src1` (`SubgroupLocalInvocationId == (lane & mask)`), leaving
+    /// every other lane's copy of `vdst` intact (required for SGPR-to-VGPR
+    /// lane spilling such as `v48`/`v49` in `CS_ScreenProbes_Inject`).
+    pub(crate) fn write_lane(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+    ) -> Result<Id, Error> {
+        let i32_ = self.types.i32_;
+        let u32_ = self.types.u32_;
+        let lane = self.lane_index(b)?;
+        let lane_u = b.bitcast(u32_, lane);
+        let raw_target = self.bits_of(b, inst, v.src[1]);
+        let target_u = b.bitcast(u32_, raw_target);
+        let width = if self.ir.wave64 {
+            self.host_lanes.saturating_sub(1).min(63)
+        } else {
+            31
+        };
+        let mask = b.constant_u32(width);
+        let target = b.bitwise_and(u32_, target_u, mask);
+        let is_lane = b.iequal(self.types.bool_, lane_u, target);
+        let new_val = self.bits_of(b, inst, v.src[0]);
+        let old_var = self.var_of(b, dst);
+        let old_val = b.load(i32_, old_var);
+        Ok(b.select(i32_, is_lane, new_val, old_val))
+    }
+
     /// Applies a VOP3 output modifier and clamp to a float result.
     pub(crate) fn output_modifier(
         &mut self,

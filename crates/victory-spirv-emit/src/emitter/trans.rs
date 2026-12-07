@@ -133,15 +133,16 @@ impl<'a> Emitter<'a> {
             Some(operand) => register_of(operand),
             None => return Err(unsupported(inst)),
         };
-        // `v_cndmask_b32` is a select on SCC, which is the one form here
-        // that reads a boolean rather than a dword.
+        // `v_cndmask_b32 vdst, src0, src1, mask`: AMD RDNA2 ISA specifies
+        // `D.u = mask[i] ? S1.u : S0.u` (`src1` when mask bit is set, `src0`
+        // when clear). `OpSelect` takes `(cond, true_val, false_val)`.
         if name == "v_cndmask_b32" {
             let bits = self.src_bits(b, inst, &v, 2);
             let zero = b.constant_i32(0);
             let condition = b.inotequal(self.types.bool_, bits, zero);
             let a = self.src_bits(b, inst, &v, 0);
             let c = self.src_bits(b, inst, &v, 1);
-            let picked = b.select(i32_, condition, a, c);
+            let picked = b.select(i32_, condition, c, a);
             self.store_i32(b, dst, picked);
             return Ok(());
         }

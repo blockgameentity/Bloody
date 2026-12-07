@@ -274,3 +274,49 @@ fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
         .collect();
     assert!(locs.contains(&11) && locs.contains(&12), "expected Locations 11 and 12, got {locs:?}");
 }
+
+/// `v_cndmask_b32 vdst, src0, src1, mask` must pick `src1` when `mask != 0`
+/// and `src0` when `mask == 0` (AMD RDNA2 ISA: `D.u = mask[i] ? S1.u : S0.u`).
+#[test]
+fn v_cndmask_selects_src1_when_mask_nonzero_and_src0_when_zero() {
+    let mut words = Vec::new();
+    // `v_cndmask_b32 v2, 0, -1, vcc_lo` (VOP3 0x101, vdst=2, src0=inline 0 (128), src1=inline -1 (193), src2=vcc_lo (106)).
+    words.extend(vop3(0x101, 2, [128, 193, 106]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 4);
+    let parsed = victory_spirv::parse::parse(&module).expect("valid SPIR-V");
+    // Find constants 0 and -1 (0xffff_ffff) and verify OpSelect has (cond, -1, 0).
+    let id_0 = parsed
+        .iter()
+        .find(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&0))
+        .map(|i| i.operands[1]);
+    let id_n1 = parsed
+        .iter()
+        .find(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&u32::MAX))
+        .map(|i| i.operands[1]);
+    let select = parsed
+        .iter()
+        .find(|i| {
+            i.op == Op::Select as u32
+                && i.operands.get(3).copied() == id_n1
+                && i.operands.get(4).copied() == id_0
+        });
+    assert!(
+        select.is_some(),
+        "expected OpSelect(cond, -1 /*src1*/, 0 /*src0*/), got id_n1={id_n1:?} id_0={id_0:?}"
+    );
+}
+
+/// `v_writelane_b32 v8, s3, 5` must only overwrite lane 5 of `v8`, selecting
+/// the previous value of `v8` for all other lanes so SGPR-to-VGPR spills do
+/// not clobber earlier lanes.
+#[test]
+fn v_writelane_selects_only_target_lane() {
+    let mut words = smov(3, 42);
+    // `v_writelane_b32 v8, s3, 5` (VOP3 0x361, vdst=8, src0=s3, src1=inline 5 (128+5)).
+    words.extend(vop3(0x361, 8, [3, 128 + 5, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 10);
+    assert_eq!(count(&module, Op::IEqual), 1, "must compare SubgroupLocalInvocationId == target_lane");
+    assert_eq!(count(&module, Op::Select), 1, "must select new_val vs old_val");
+}
