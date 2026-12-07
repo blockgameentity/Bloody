@@ -878,7 +878,9 @@ impl Stream {
                         for again in [last_bind, last_sets].into_iter().flatten() {
                             again.record(commands)?;
                         }
-                        commands.bind_graphics(last_bind.is_some());
+                        if last_bind.is_none() {
+                            commands.bind_graphics(false);
+                        }
                     }
                 } else {
                     crate::target_layout::record_clear(commands, *image, *format, *value, &open);
@@ -941,7 +943,9 @@ impl Stream {
                 for again in [last_bind, last_sets].into_iter().flatten() {
                     again.record(commands)?;
                 }
-                commands.bind_graphics(last_bind.is_some());
+                if last_bind.is_none() {
+                    commands.bind_graphics(false);
+                }
                 continue;
             }
             if let Command::BeginTarget {
@@ -959,8 +963,14 @@ impl Stream {
             match command {
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::GRAPHICS,
+                    pipeline,
                     ..
-                } => last_bind = Some(command),
+                } => {
+                    // A null pipeline is an explicit unbind: never remember it
+                    // as `last_bind`, or a pass reopen would re-enable draws
+                    // with no Vulkan pipeline bound (Xid 32).
+                    last_bind = (*pipeline != vk::Pipeline::null()).then_some(command);
+                }
                 Command::BindDescriptorSets {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..

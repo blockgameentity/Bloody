@@ -77,6 +77,8 @@ mod transfer;
 
 pub use indirect::{MultiDraw, MultiDrawIndexed};
 pub use owned::Ring;
+#[cfg(test)]
+pub(crate) use record::next_bind_state;
 pub use record::{Barrier, CommandBuffer, Pool, enhanced_memory_barrier, whole};
 pub use render::{attachment, render_area};
 pub use transfer::{buffer_image_copy, whole_image};

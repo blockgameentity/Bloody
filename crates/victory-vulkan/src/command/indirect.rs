@@ -323,6 +323,11 @@ impl CommandBuffer<'_> {
         if draws.is_empty() {
             return Ok(());
         }
+        let ok = self.can_draw();
+        crate::command::issued::note(ok, false);
+        if !ok {
+            return Ok(());
+        }
         let device = self.backend();
         if !device.extensions.multi_draw {
             return Err("VK_EXT_multi_draw is not enabled on this device".to_owned());
@@ -355,6 +360,11 @@ impl CommandBuffer<'_> {
         vertex_offset: i32,
     ) -> Result<(), String> {
         if draws.is_empty() {
+            return Ok(());
+        }
+        let ok = self.can_draw() && self.ensure_index_buffer();
+        crate::command::issued::note(ok, false);
+        if !ok {
             return Ok(());
         }
         let device = self.backend();

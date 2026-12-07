@@ -207,3 +207,46 @@ fn a_pool_allocates_buffers_or_skips_cleanly() {
     assert_eq!(pair.len(), 2);
     assert_ne!(pair[0].raw(), pair[1].raw());
 }
+
+#[test]
+fn null_pipeline_bind_suppresses_draws_and_dispatches_even_after_prior_bind() {
+    use crate::command::next_bind_state;
+
+    // Fresh command buffer: neither graphics nor compute is bound.
+    let (mut g, mut m, mut c) = (false, false, false);
+    assert!(!g && !m && !c);
+
+    // Non-null graphics bind inside an open pass enables draws; compute stays false.
+    let gfx = vk::Pipeline::from_raw(0x1111);
+    (g, m, c) = next_bind_state(true, vk::PipelineBindPoint::GRAPHICS, gfx, false, g, m, c);
+    assert_eq!((g, m, c), (true, false, false));
+
+    // Non-null compute bind enables dispatches; graphics stays true.
+    let cmp = vk::Pipeline::from_raw(0x2222);
+    (g, m, c) = next_bind_state(true, vk::PipelineBindPoint::COMPUTE, cmp, false, g, m, c);
+    assert_eq!((g, m, c), (true, false, true));
+
+    // Subsequent null graphics bind clears graphics (and mesh) without touching compute.
+    (g, m, c) = next_bind_state(
+        true,
+        vk::PipelineBindPoint::GRAPHICS,
+        vk::Pipeline::null(),
+        false,
+        g,
+        m,
+        c,
+    );
+    assert_eq!((g, m, c), (false, false, true));
+
+    // Subsequent null compute bind clears compute.
+    (g, m, c) = next_bind_state(
+        true,
+        vk::PipelineBindPoint::COMPUTE,
+        vk::Pipeline::null(),
+        false,
+        g,
+        m,
+        c,
+    );
+    assert_eq!((g, m, c), (false, false, false));
+}

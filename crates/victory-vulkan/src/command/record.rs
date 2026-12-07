@@ -566,6 +566,10 @@ impl<'a> CommandBuffer<'a> {
         }
         .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
         self.recording = true;
+        self.pass_open.set(false);
+        self.graphics_pipeline.set(false);
+        self.mesh_pipeline.set(false);
+        self.compute_pipeline.set(false);
         self.index_buffer.set(false);
         Ok(())
     }
@@ -665,30 +669,27 @@ impl CommandBuffer<'_> {
         // fault). A caller whose pipeline could not be made -- the device's
         // unimplemented creation slot answers `E_NOTIMPL` -- records the bind
         // anyway, so this is where that has to stop.
+        let is_mesh = bind_point == vk::PipelineBindPoint::GRAPHICS
+            && pipeline != vk::Pipeline::null()
+            && crate::pipeline::is_mesh_pipeline(pipeline);
+        let (g, m, c) = next_bind_state(
+            self.pass_is_open(),
+            bind_point,
+            pipeline,
+            is_mesh,
+            self.graphics_pipeline.get(),
+            self.mesh_pipeline.get(),
+            self.compute_pipeline.get(),
+        );
+        self.bind_graphics(g);
+        self.mesh_pipeline.set(m);
+        self.compute_pipeline.set(c);
         if pipeline == vk::Pipeline::null() {
             tracing::warn!(
                 ?bind_point,
                 "a null host pipeline was bound: the bind is dropped"
             );
-            if bind_point == vk::PipelineBindPoint::GRAPHICS {
-                self.bind_graphics(false);
-                self.mesh_pipeline.set(false);
-            } else {
-                self.compute_pipeline.set(false);
-            }
             return;
-        }
-        if bind_point == vk::PipelineBindPoint::GRAPHICS {
-            // Only a bind *inside* a rendering pass takes. Outside one the
-            // driver drops it, and setting the flag anyway made every draw in
-            // the pass that followed read `pipeline_bound=false` while the
-            // frame line counted the bind (`vkCmdDraw-None-08600`).
-            let open = self.pass_is_open();
-            self.bind_graphics(open);
-            self.mesh_pipeline
-                .set(open && crate::pipeline::is_mesh_pipeline(pipeline));
-        } else {
-            self.compute_pipeline.set(true);
         }
         // `vkCmdBindPipeline` does not take the layout, but every later
         // push constant and descriptor bind does; a null one here is a
@@ -709,6 +710,35 @@ impl CommandBuffer<'_> {
     pub fn bind_graphics_pipeline(&self, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
         self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline, layout);
     }
+}
+
+/// Pure bind-state transition used by [`CommandBuffer::bind_pipeline`]:
+/// a null pipeline clears that bind point's flag even if a non-null pipeline
+/// was previously bound on the same command buffer, suppressing subsequent
+/// draws/dispatches for the uncompiled pipeline (preventing PBDMA Xid 32).
+pub(crate) fn next_bind_state(
+    pass_open: bool,
+    bind_point: vk::PipelineBindPoint,
+    pipeline: vk::Pipeline,
+    is_mesh: bool,
+    graphics: bool,
+    mesh: bool,
+    compute: bool,
+) -> (bool, bool, bool) {
+    if pipeline == vk::Pipeline::null() {
+        if bind_point == vk::PipelineBindPoint::GRAPHICS {
+            (false, false, compute)
+        } else {
+            (graphics, mesh, false)
+        }
+    } else if bind_point == vk::PipelineBindPoint::GRAPHICS {
+        (pass_open, pass_open && is_mesh, compute)
+    } else {
+        (graphics, mesh, true)
+    }
+}
+
+impl<'a> CommandBuffer<'a> {
 
     /// Binds a compute pipeline: `bind_pipeline` with the point fixed.
     pub fn bind_compute_pipeline(&self, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
