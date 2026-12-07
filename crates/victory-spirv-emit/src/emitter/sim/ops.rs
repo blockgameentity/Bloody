@@ -248,13 +248,17 @@ pub(super) fn exec(
             bool_(if unordered { is_unord } else { ordered_result })
         }
         194 => out(match v(2) {
-            Val::Long(l) => Val::Long(l >> (v(3).u() & 63)),
-            a => int(a.u() >> shift(3)),
+            Val::Long(l) => Val::Long(if v(3).u() >= 64 { 0 } else { l >> v(3).u() }),
+            a => int(if v(3).u() >= 32 { 0 } else { a.u() >> v(3).u() }),
         }),
-        195 => out(int((signed(2) >> shift(3)) as u32)),
+        195 => out(int(if v(3).u() >= 32 {
+            (signed(2) >> 31) as u32
+        } else {
+            (signed(2) >> v(3).u()) as u32
+        })),
         196 => out(match v(2) {
-            Val::Long(l) => Val::Long(l << (v(3).u() & 63)),
-            a => int(a.u() << shift(3)),
+            Val::Long(l) => Val::Long(if v(3).u() >= 64 { 0 } else { l << v(3).u() }),
+            a => int(if v(3).u() >= 32 { 0 } else { a.u() << v(3).u() }),
         }),
         197 => out(match (v(2), v(3)) {
             (Val::Long(a), Val::Long(b)) => Val::Long(a | b),

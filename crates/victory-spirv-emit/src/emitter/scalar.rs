@@ -125,18 +125,25 @@ impl<'a> Emitter<'a> {
                 b.select(i32_, less, a, c)
             }
             "s_movk_i32" => b.constant_i32(i32::from(imm.unwrap_or(0) as i16)),
-            // `s_lshl_b32`: the value shifts left by the second operand's
-            // low bits.
+            // `s_lshl_b32` / `s_lshr_b32` / `s_ashr_i32`: RDNA2 masks the
+            // shift amount to 5 bits (`& 31`), whereas SPIR-V leaves shifts
+            // >= 32 undefined (NVIDIA SASS returns 0).
             "s_lshl_b32" | "s_lshl_b64" => {
-                let shift = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_left(i32_, a, shift)
             }
             "s_lshr_b32" | "s_lshr_b64" => {
-                let shift = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_right_logical(i32_, a, shift)
             }
             "s_ashr_i32" | "s_ashr_i64" => {
-                let shift = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let raw = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 b.shift_right_arithmetic(i32_, a, shift)
             }
             // `s_bfe_u32`: `(value >> offset) & mask`, where the offset is
@@ -334,6 +341,17 @@ impl<'a> Emitter<'a> {
                 let high = self.glsl(b, i32_, super::trans::Glsl::FindUMsb, &[a]);
                 let thirty_one = b.constant_i32(31);
                 b.isub(i32_, thirty_one, high)
+            }
+            // `s_flbit_i32`: count leading bits matching the sign bit, or -1
+            // when the operand is 0 or -1 (`FindSMsb` returns -1 there).
+            "s_flbit_i32" => {
+                let bool_ = self.types.bool_;
+                let msb = self.glsl(b, i32_, super::trans::Glsl::FindSMsb, &[a]);
+                let minus_one = b.constant_i32(-1);
+                let none = b.iequal(bool_, msb, minus_one);
+                let thirty_one = b.constant_i32(31);
+                let count = b.isub(i32_, thirty_one, msb);
+                b.select(i32_, none, minus_one, count)
             }
             // `s_andn2_wrexec_b32/b64`: `a & ~b`, narrowed by EXEC -- which the
             // guard already is, so the value is the and-not and EXEC is

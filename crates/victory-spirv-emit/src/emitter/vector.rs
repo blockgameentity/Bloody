@@ -219,17 +219,23 @@ impl<'a> Emitter<'a> {
                 b.bit_count(i32_, a)
             }
             "v_lshlrev_b32" => {
-                let shift = self.src_bits(b, inst, &v, 0);
+                let raw = self.src_bits(b, inst, &v, 0);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 let value = self.src_bits(b, inst, &v, 1);
                 b.shift_left(i32_, value, shift)
             }
             "v_lshrrev_b32" => {
-                let shift = self.src_bits(b, inst, &v, 0);
+                let raw = self.src_bits(b, inst, &v, 0);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_logical(i32_, value, shift)
             }
             "v_ashrrev_i32" => {
-                let shift = self.src_bits(b, inst, &v, 0);
+                let raw = self.src_bits(b, inst, &v, 0);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 let value = self.src_bits(b, inst, &v, 1);
                 b.shift_right_arithmetic(i32_, value, shift)
             }

@@ -94,6 +94,8 @@ mod tests_compute;
 #[cfg(test)]
 mod tests_diff;
 #[cfg(test)]
+mod tests_diff2;
+#[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
