@@ -28,6 +28,9 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[path = "heap_scan.rs"]
+mod heap_scan;
+
 use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 
@@ -52,7 +55,7 @@ const DIRTY_MOST: usize = 1 << 15;
 
 /// What a descriptor's last look left.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-enum State {
+pub(super) enum State {
     /// Never stamped, or nothing stampable in it (tried again each window).
     #[default]
     Open,
@@ -247,25 +250,18 @@ impl Heap {
             self.seen = vec![([0; 3], State::Open); count];
         }
         self.reopen(std::mem::take(&mut *RETRY.lock()));
-        let mut jobs = Vec::new();
-        let mut high = 0usize;
-        let looked;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
-            for i in 0..readable {
-                self.check(i, &mut jobs, &mut high);
-            }
-            looked = readable;
+            ranges.push((0, readable));
         } else {
-            let mut n = 0usize;
             for (at, len) in std::mem::take(&mut self.dirty) {
-                let first = (at - self.start) / self.step;
-                for i in first..(first + u64::from(len)).min(readable as u64) {
-                    self.check(i as usize, &mut jobs, &mut high);
-                    n += 1;
+                let first = (at.saturating_sub(self.start) / self.step.max(1)) as usize;
+                let end = first.saturating_add(len as usize).min(readable);
+                if first < end {
+                    ranges.push((first, end));
                 }
             }
-            let mut swept = 0usize;
             if fast_scan() {
                 let now = std::time::Instant::now();
                 let due = self
@@ -274,31 +270,23 @@ impl Heap {
                 if due {
                     self.last_sweep = Some(now);
                     let span = (self.high_written + FAST_MARGIN).min(readable).max(1);
-                    let from = self.cursor % span;
-                    let win = FAST_WINDOW.min(span);
-                    for k in 0..win {
-                        self.check((from + k) % span, &mut jobs, &mut high);
-                    }
-                    self.cursor = (from + win) % span;
-                    swept = win;
+                    push_wrapped_window(&mut ranges, &mut self.cursor, span, FAST_WINDOW);
                 }
             } else {
-                let from = self.cursor % readable;
-                let win = WINDOW.min(readable);
-                for k in 0..win {
-                    self.check((from + k) % readable, &mut jobs, &mut high);
-                }
-                self.cursor = (from + win) % readable;
-                swept = win;
+                push_wrapped_window(&mut ranges, &mut self.cursor, readable, WINDOW);
             }
-            looked = n + swept;
         }
+        let ranges = heap_scan::merge_ranges(ranges);
+        let (jobs, high, looked) = heap_scan::scan_ranges(
+            &self.seen,
+            self.start,
+            self.step,
+            &ranges,
+            |i, words| Job { i, words },
+        );
         self.high_written = self.high_written.max(high);
         crate::counters::heap_nonzero(high as u64);
         crate::counters::memory::read_many(crate::counters::memory::Reader::HeapScan, self.start, looked as u64, 12);
-        // A dirty range and the window can name the same descriptor.
-        jobs.sort_unstable_by_key(|j| j.i);
-        jobs.dedup_by_key(|j| j.i);
         (jobs, looked)
     }
 
@@ -313,22 +301,26 @@ impl Heap {
         }
     }
 
-    /// Queues descriptor `i` if its record changed or has no address yet.
-    fn check(&self, i: usize, jobs: &mut Vec<Job>, high: &mut usize) {
-        let words = self.read(i);
-        if words != [0; 3] {
-            *high = (*high).max(i + 1);
-        }
-        let (then, state) = self.seen[i];
-        if then != words || state == State::Open {
-            jobs.push(Job { i, words });
-        }
-    }
-
     fn read(&self, i: usize) -> [u32; 3] {
-        // SAFETY: a descriptor slot of the title's heap, 12 bytes are read.
-        unsafe { ((self.start + i as u64 * self.step) as *const [u32; 3]).read_unaligned() }
+        heap_scan::read_descriptor(self.start, self.step, i)
     }
+}
+
+fn push_wrapped_window(
+    ranges: &mut Vec<(usize, usize)>,
+    cursor: &mut usize,
+    span: usize,
+    window: usize,
+) {
+    let from = *cursor % span;
+    let win = window.min(span);
+    let tail = (from + win).min(span);
+    ranges.push((from, tail));
+    let wrapped = (from + win).saturating_sub(span);
+    if wrapped > 0 {
+        ranges.push((0, wrapped));
+    }
+    *cursor = (from + win) % span;
 }
 
 /// The block word for the resource heap, after stamping the descriptors the
@@ -359,28 +351,23 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let gather_us = began.elapsed().as_micros() as u64;
     // `HEAP` is free from here: `SetDescriptorHeaps` and `wrote` go on, while
     // `PUBLISH` keeps a second publish thread from racing on the same slots.
-    let mut results = Vec::with_capacity(jobs.len());
-    let mut owed = 0usize;
-    for job in &jobs {
+    let results = heap_scan::map_jobs(&jobs, |job| {
         // P1 (`VICTORY_DESC_HEAP=1`): a heap descriptor goes into *our* heap at
         // the title's own index, and the title's bytes are left alone. That is
         // the whole point of the mirror -- a shader indexes the heap directly,
         // so nothing has to be stamped into the title's memory for it. Falls
         // through to the stamp when the mirror is not open (the default).
         if mirror_index(start, job.i as u64 * step, step, &job.words) {
-            results.push((job.i, job.words, State::Done));
-            continue;
+            return (job.i, job.words, State::Done);
         }
         let state = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
             Stamp::Nothing => State::Open,
             Stamp::Done => State::Done,
-            Stamp::Owed => {
-                owed += 1;
-                State::Deferred
-            }
+            Stamp::Owed => State::Deferred,
         };
-        results.push((job.i, job.words, state));
-    }
+        (job.i, job.words, state)
+    });
+    let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
     let stamped = results.iter().filter(|r| r.2 != State::Open).count();
     if !results.is_empty() {
         let mut heap = HEAP.lock();

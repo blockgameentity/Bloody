@@ -239,10 +239,15 @@ fn note_stamped(slot_addr: u64, dev_addr: u64) {
         return;
     }
     use rustc_hash::FxHashSet as HashSet;
-    use std::sync::OnceLock;
-    static SAID: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-    let seen = SAID.get_or_init(|| Mutex::new(HashSet::default()));
-    if !seen.lock().insert((slot_addr, dev_addr)) {
+    const SHARDS: usize = 64;
+    static SAID: [Mutex<Option<HashSet<(u64, u64)>>>; SHARDS] =
+        [const { Mutex::new(None) }; SHARDS];
+    let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
+    if !shard
+        .lock()
+        .get_or_insert_with(HashSet::default)
+        .insert((slot_addr, dev_addr))
+    {
         return;
     }
     // SAFETY: the slot is the 32-byte descriptor slot just written, in title

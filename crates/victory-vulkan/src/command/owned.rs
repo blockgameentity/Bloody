@@ -17,53 +17,122 @@
 //! is the shape a console command allocator has: a frame takes the allocator
 //! it used three frames ago, resets it, records, submits.
 
+use std::sync::OnceLock;
+
 use ash::vk;
+use rayon::prelude::*;
 
 use super::record::CommandBuffer;
 use crate::device::Device;
 use crate::sync::Timeline;
 
-/// A device, its command pool, and `count` buffers recorded round-robin.
-pub struct Ring {
-    device: std::sync::Arc<Device>,
-    pool: vk::CommandPool,
-    buffers: Vec<vk::CommandBuffer>,
+/// Dedicated pool for parallel `ExecuteCommandLists` stream recording so
+/// multi-list submissions do not contend with shader compilation or DStorage.
+fn recording_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("vk-record-{i}"))
+            .build()
+            .inspect_err(|e| tracing::warn!(%e, "vk-record pool unavailable; recording serially"))
+            .ok()
+    })
+    .as_ref()
 }
 
-impl Ring {
-    /// `count` primary buffers on `device`'s one queue family, taking
-    /// ownership of the device.
-    pub fn new(device: impl Into<std::sync::Arc<Device>>, count: u32) -> Result<Ring, String> {
-        let device: std::sync::Arc<Device> = device.into();
-        if count == 0 {
-            return Err("a command ring needs at least one buffer".to_owned());
-        }
+/// One ring slot owns its own `VkCommandPool` and `VkCommandBuffer`, allowing
+/// independent slots to record concurrently on separate threads without
+/// violating Vulkan's external-synchronization contract on `VkCommandPool`.
+struct Slot {
+    pool: vk::CommandPool,
+    buffer: vk::CommandBuffer,
+}
+
+impl Slot {
+    fn allocate(device: &Device) -> Result<Slot, String> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(device.queue_family());
         // SAFETY: the family index came from this device's own adapter, and
-        // the pool is created before any buffer is allocated from it.
+        // each slot exclusively owns its pool and buffer until `Ring::drop`.
         let pool = unsafe { device.device().create_command_pool(&info, None) }
             .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(count);
-        // SAFETY: the pool was just created on this device and the ring
-        // holds the only reference to it.
+            .command_buffer_count(1);
+        // SAFETY: `pool` was just created on this device and owns nothing else.
         let buffers = match unsafe { device.device().allocate_command_buffers(&allocate) } {
             Ok(buffers) => buffers,
             Err(e) => {
-                // SAFETY: the pool was created above and owns nothing else.
+                // SAFETY: `pool` was just created and owns no allocated buffers.
                 unsafe { device.device().destroy_command_pool(pool, None) };
                 return Err(format!("vkAllocateCommandBuffers: {e}"));
             }
         };
-        Ok(Ring {
+        let Some(buffer) = buffers.into_iter().next() else {
+            // SAFETY: `pool` owns nothing else.
+            unsafe { device.device().destroy_command_pool(pool, None) };
+            return Err("vkAllocateCommandBuffers returned nothing".to_owned());
+        };
+        Ok(Slot { pool, buffer })
+    }
+
+    fn record(
+        &mut self,
+        device: &Device,
+        record: impl FnOnce(&mut CommandBuffer<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // SAFETY: this slot owns its pool exclusively, no other thread accesses
+        // `self.pool` or `self.buffer`, and the caller waited on the last
+        // timeline value that used this slot.
+        unsafe {
+            device
+                .device()
+                .reset_command_buffer(self.buffer, vk::CommandBufferResetFlags::empty())
+        }
+        .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
+        let mut buffer = CommandBuffer::adopt(device, self.buffer);
+        buffer.begin()?;
+        record(&mut buffer)?;
+        // A recording never ends inside a rendering pass.
+        //
+        // The title opens a pass and its list ends after the pass's last
+        // draw: `list/state.rs` closes a pass only when the title sets its
+        // targets again, so the last pass of a list is still open here. That
+        // is `VUID-vkEndCommandBuffer-commandBuffer-00060`, and on a driver
+        // without validation it is a command buffer submitted mid-pass.
+        // `end_rendering` is idempotent -- it does nothing when no pass is
+        // open -- so this costs a check per recording.
+        buffer.end_rendering();
+        buffer.end()
+    }
+}
+
+/// A device and `count` per-slot `(VkCommandPool, VkCommandBuffer)` pairs.
+pub struct Ring {
+    device: std::sync::Arc<Device>,
+    slots: Vec<Slot>,
+}
+
+impl Ring {
+    /// `count` primary buffers (each with its own pool) on `device`'s queue
+    /// family, taking ownership of the device.
+    pub fn new(device: impl Into<std::sync::Arc<Device>>, count: u32) -> Result<Ring, String> {
+        let device: std::sync::Arc<Device> = device.into();
+        if count == 0 {
+            return Err("a command ring needs at least one buffer".to_owned());
+        }
+        let mut ring = Ring {
             device,
-            pool,
-            buffers,
-        })
+            slots: Vec::with_capacity(count as usize),
+        };
+        ring.ensure(count as usize)?;
+        Ok(ring)
     }
 
     /// The device the ring records on.
@@ -79,76 +148,84 @@ impl Ring {
 
     /// How many buffers the ring holds.
     pub fn len(&self) -> usize {
-        self.buffers.len()
+        self.slots.len()
     }
 
     /// Whether the ring holds nothing, which [`Ring::new`] never makes.
     pub fn is_empty(&self) -> bool {
-        self.buffers.is_empty()
+        self.slots.is_empty()
     }
 
-    /// Grows the ring to hold at least `needed` command buffers, allocating
-    /// extra primary buffers from the existing pool when a submission has more
-    /// lists than the initial count.
+    /// Grows the ring to hold at least `needed` command buffer slots.
     pub fn ensure(&mut self, needed: usize) -> Result<(), String> {
-        if needed <= self.buffers.len() {
+        if needed <= self.slots.len() {
             return Ok(());
         }
-        let extra = u32::try_from(needed - self.buffers.len())
-            .map_err(|_| format!("too many command buffers requested: {needed}"))?;
-        let allocate = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(extra);
-        // SAFETY: `self.pool` belongs exclusively to this `Ring` and outlives
-        // all allocated command buffers (freed together in `Drop`).
-        let more = unsafe { self.device.device().allocate_command_buffers(&allocate) }
-            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
-        self.buffers.extend(more);
+        let extra = needed - self.slots.len();
+        self.slots.reserve(extra);
+        for _ in 0..extra {
+            self.slots.push(Slot::allocate(&self.device)?);
+        }
         Ok(())
     }
 
     /// Resets `slot`, records into it with `record`, and ends it, so the
     /// buffer is submittable when this returns.
-    ///
-    /// A slot past the ring is refused here rather than panicking: a title
-    /// that names a frame's buffer by index is one whose index came from its
-    /// own arithmetic, and a refusal names the number.
     pub fn record(
         &mut self,
         slot: usize,
         record: impl FnOnce(&mut CommandBuffer<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let Some(&handle) = self.buffers.get(slot) else {
+        let len = self.slots.len();
+        let Some(entry) = self.slots.get_mut(slot) else {
             return Err(format!(
-                "no command buffer at slot {slot}: the ring holds {}",
-                self.buffers.len()
+                "no command buffer at slot {slot}: the ring holds {len}"
             ));
         };
-        // SAFETY: the pool allows individual resets, this ring holds the only
-        // reference to the buffer, and the caller of a previous submission in
-        // this slot has waited for it (the fence a submission handed back is
-        // what proves it finished).
-        unsafe {
-            self.device
-                .device()
-                .reset_command_buffer(handle, vk::CommandBufferResetFlags::empty())
+        entry.record(&self.device, record)
+    }
+
+    /// Records `tasks` concurrently into slots `0..tasks.len()`, each on its
+    /// own exclusive `VkCommandPool` + `VkCommandBuffer`.
+    pub fn record_zipped<T, F>(&mut self, tasks: &mut [T], f: F) -> Result<(), String>
+    where
+        T: Send,
+        F: Fn(usize, &mut T, &mut CommandBuffer<'_>) -> Result<(), String> + Sync,
+    {
+        if tasks.is_empty() {
+            return Ok(());
         }
-        .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
-        let mut buffer = CommandBuffer::adopt(&self.device, handle);
-        buffer.begin()?;
-        record(&mut buffer)?;
-        // A recording never ends inside a rendering pass.
-        //
-        // The title opens a pass and its list ends after the pass's last
-        // draw: `list/state.rs` closes a pass only when the title sets its
-        // targets again, so the last pass of a list is still open here. That
-        // is `VUID-vkEndCommandBuffer-commandBuffer-00060`, and on a driver
-        // without validation it is a command buffer submitted mid-pass.
-        // `end_rendering` is idempotent -- it does nothing when no pass is
-        // open -- so this costs a check per recording.
-        buffer.end_rendering();
-        buffer.end()
+        if tasks.len() > self.slots.len() {
+            return Err(format!(
+                "no command buffer at slot {}: the ring holds {}",
+                self.slots.len(),
+                self.slots.len()
+            ));
+        }
+        let device = &self.device;
+        let slot_slice = &mut self.slots[..tasks.len()];
+        let results: Vec<Result<(), String>> = match recording_pool() {
+            Some(pool) if tasks.len() > 1 => pool.install(|| {
+                slot_slice
+                    .par_iter_mut()
+                    .zip(tasks.par_iter_mut())
+                    .enumerate()
+                    .map(|(idx, (slot, task))| {
+                        slot.record(device, |commands| f(idx, task, commands))
+                    })
+                    .collect()
+            }),
+            _ => slot_slice
+                .iter_mut()
+                .zip(tasks.iter_mut())
+                .enumerate()
+                .map(|(idx, (slot, task))| slot.record(device, |commands| f(idx, task, commands)))
+                .collect(),
+        };
+        for res in results {
+            res?;
+        }
+        Ok(())
     }
 
     /// Submits `slots` in the order given, waiting on and signalling
@@ -169,12 +246,12 @@ impl Ring {
         }
         let mut handles = Vec::with_capacity(slots.len());
         for slot in slots {
-            match self.buffers.get(*slot) {
-                Some(&handle) => handles.push(handle),
+            match self.slots.get(*slot) {
+                Some(entry) => handles.push(entry.buffer),
                 None => {
                     return Err(format!(
                         "no command buffer at slot {slot}: the ring holds {}",
-                        self.buffers.len()
+                        self.slots.len()
                     ));
                 }
             }
@@ -186,12 +263,12 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // SAFETY: every buffer in the ring came from this pool, and the ring
-        // holds the only reference to either; destroying the pool frees the
-        // buffers with it. The device is dropped after this field, so the
-        // pool is destroyed while its device is still alive.
+        // SAFETY: every buffer in a slot came from that slot's pool, and `Ring`
+        // holds the only reference to each pool; `device` drops after `slots`.
         unsafe {
-            self.device.device().destroy_command_pool(self.pool, None);
+            for slot in self.slots.drain(..) {
+                self.device.device().destroy_command_pool(slot.pool, None);
+            }
         }
     }
 }

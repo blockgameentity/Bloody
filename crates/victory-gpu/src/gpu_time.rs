@@ -57,6 +57,41 @@ impl Slots {
         self.pending[slot] = true;
         self.pools[slot].as_mut()
     }
+
+    /// Prepares `count` timestamp pools sequentially (resolving any pending
+    /// marks from prior uses) so parallel stream recording can write into
+    /// disjoint slots without locking.
+    pub(crate) fn prepare_many(
+        &mut self,
+        device: &victory_vulkan::device::Device,
+        count: usize,
+    ) -> Option<&mut [Option<TimestampPool>]> {
+        if !timestamps::enabled() {
+            return None;
+        }
+        if self.pools.len() < count {
+            self.pools.resize_with(count, || None);
+            self.pending.resize(count, false);
+        }
+        for slot in 0..count {
+            if std::mem::take(&mut self.pending[slot])
+                && let Some(pool) = &self.pools[slot]
+            {
+                charge(pool);
+            }
+            if self.pools[slot].is_none() {
+                match TimestampPool::new(device) {
+                    Ok(pool) => self.pools[slot] = Some(pool),
+                    Err(why) => {
+                        tracing::warn!(%why, "GPU timestamps: no query pool");
+                        return None;
+                    }
+                }
+            }
+            self.pending[slot] = true;
+        }
+        Some(&mut self.pools[..count])
+    }
 }
 
 struct Window {

@@ -13,6 +13,7 @@
 //! Recorded when commands are recorded, which is in submission order for the
 //! lists of one queue.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -23,18 +24,132 @@ use parking_lot::Mutex;
 static LAYOUTS: LazyLock<Mutex<HashMap<u64, vk::ImageLayout>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Per-stream image layout table keyed by raw `VkImage` handle.
+pub type LayoutMap = HashMap<u64, vk::ImageLayout>;
+
+thread_local! {
+    /// Per-worker layout map active during parallel `Stream::record_with`,
+    /// eliminating lock contention and cross-stream races on `LAYOUTS`.
+    static LOCAL_LAYOUTS: RefCell<Option<HashMap<u64, vk::ImageLayout>>> =
+        const { RefCell::new(None) };
+}
+
 /// The layout `image` was left in, or `UNDEFINED` for one never written.
 pub fn get(image: vk::Image) -> vk::ImageLayout {
+    let raw = image.as_raw();
+    let local = LOCAL_LAYOUTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|map| map.get(&raw).copied().unwrap_or(vk::ImageLayout::UNDEFINED))
+    });
+    if let Some(layout) = local {
+        return layout;
+    }
     LAYOUTS
         .lock()
-        .get(&image.as_raw())
+        .get(&raw)
         .copied()
         .unwrap_or(vk::ImageLayout::UNDEFINED)
 }
 
 /// `image` is now in `layout`.
 pub fn set(image: vk::Image, layout: vk::ImageLayout) {
-    LAYOUTS.lock().insert(image.as_raw(), layout);
+    let raw = image.as_raw();
+    let updated_local = LOCAL_LAYOUTS.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert(raw, layout);
+            true
+        } else {
+            false
+        }
+    });
+    if !updated_local {
+        LAYOUTS.lock().insert(raw, layout);
+    }
+}
+
+/// Runs `f` with a thread-local layout map seeded with `initial`, returning
+/// `(result, final_layouts)` without touching the global `LAYOUTS` mutex.
+pub fn with_local_layouts<R>(
+    initial: HashMap<u64, vk::ImageLayout>,
+    f: impl FnOnce() -> R,
+) -> (R, HashMap<u64, vk::ImageLayout>) {
+    struct Restore(Option<HashMap<u64, vk::ImageLayout>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            LOCAL_LAYOUTS.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+    let prev = LOCAL_LAYOUTS.with(|cell| cell.borrow_mut().replace(initial));
+    let _restore = Restore(prev);
+    let result = f();
+    let final_map = LOCAL_LAYOUTS
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    (result, final_map)
+}
+
+/// Read-mostly overlay over global `LAYOUTS` used by the sequential pre-pass
+/// that computes per-stream entry layouts before parallel recording.
+pub struct LayoutSnapshot<'a> {
+    base: &'a HashMap<u64, vk::ImageLayout>,
+    overrides: HashMap<u64, vk::ImageLayout>,
+}
+
+impl LayoutSnapshot<'_> {
+    /// Returns the layout of `image` visible at the current point in the plan.
+    pub fn get(&self, image: vk::Image) -> vk::ImageLayout {
+        let raw = image.as_raw();
+        self.overrides
+            .get(&raw)
+            .or_else(|| self.base.get(&raw))
+            .copied()
+            .unwrap_or(vk::ImageLayout::UNDEFINED)
+    }
+
+    /// Advances the planned layout of `image` while optionally capturing its
+    /// entry layout on the first touch in `seed`.
+    pub fn touch(
+        &mut self,
+        seed: &mut HashMap<u64, vk::ImageLayout>,
+        image: vk::Image,
+        next_layout: vk::ImageLayout,
+    ) {
+        let raw = image.as_raw();
+        let prev = self.get(image);
+        seed.entry(raw).or_insert(prev);
+        self.overrides.insert(raw, next_layout);
+    }
+
+    /// Captures the entry layout of `image` in `seed` without modifying it.
+    pub fn peek(&self, seed: &mut HashMap<u64, vk::ImageLayout>, image: vk::Image) {
+        let raw = image.as_raw();
+        seed.entry(raw).or_insert_with(|| self.get(image));
+    }
+}
+
+/// Runs `f` against an immutable borrow of global `LAYOUTS` without cloning it.
+pub fn plan_with<R>(f: impl FnOnce(&mut LayoutSnapshot<'_>) -> R) -> R {
+    let guard = LAYOUTS.lock();
+    let mut snapshot = LayoutSnapshot {
+        base: &guard,
+        overrides: HashMap::new(),
+    };
+    f(&mut snapshot)
+}
+
+/// Commits per-stream final local layouts into global `LAYOUTS` in stream order.
+pub fn commit_layouts(maps: &[HashMap<u64, vk::ImageLayout>]) {
+    if maps.iter().all(HashMap::is_empty) {
+        return;
+    }
+    let mut guard = LAYOUTS.lock();
+    for map in maps {
+        for (&raw, &layout) in map {
+            guard.insert(raw, layout);
+        }
+    }
 }
 
 /// `image` is gone: a new image may get its handle, and starts undefined.
@@ -222,5 +337,37 @@ mod tests {
         assert_eq!(load_op(get(image)), vk::AttachmentLoadOp::LOAD);
         forget(image);
         assert_eq!(get(image), vk::ImageLayout::UNDEFINED);
+    }
+
+    #[test]
+    fn local_layouts_isolate_parallel_streams_and_commit_in_order() {
+        let img = vk::Image::from_raw(0x5151_0002);
+        forget(img);
+        let mut seed_a = HashMap::new();
+        let mut seed_b = HashMap::new();
+        plan_with(|snap| {
+            snap.touch(&mut seed_a, img, vk::ImageLayout::GENERAL);
+            snap.touch(
+                &mut seed_b,
+                img,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
+        });
+        assert_eq!(seed_a.get(&img.as_raw()), Some(&vk::ImageLayout::UNDEFINED));
+        assert_eq!(seed_b.get(&img.as_raw()), Some(&vk::ImageLayout::GENERAL));
+        // Global LAYOUTS is untouched until `commit_layouts` succeeds.
+        assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
+
+        let ((), final_a) = with_local_layouts(seed_a, || {
+            assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
+            set(img, vk::ImageLayout::GENERAL);
+        });
+        let ((), final_b) = with_local_layouts(seed_b, || {
+            assert_eq!(get(img), vk::ImageLayout::GENERAL);
+            set(img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        });
+        commit_layouts(&[final_a, final_b]);
+        assert_eq!(get(img), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        forget(img);
     }
 }

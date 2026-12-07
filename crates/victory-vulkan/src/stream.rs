@@ -913,7 +913,7 @@ impl Stream {
                         | Command::DispatchIndirect { .. }
                         | Command::CopyImageRegion(_)
                         | Command::CopyImageToBuffer(_)
-                ) && std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0"));
+                ) && dispatch_reopen_enabled());
             if needs_reopen
                 && commands.pass_is_open()
                 && let Some(begin) = last_begin
@@ -1045,6 +1045,152 @@ impl Stream {
         }
         Ok(())
     }
+
+    /// Computes each stream's initial `target_layout` snapshot in submission
+    /// order so multiple streams can call [`Self::record_with`] in parallel
+    /// without racing on global target layout state.
+    pub fn plan_layouts(
+        streams: &[Stream],
+    ) -> Vec<std::collections::HashMap<u64, vk::ImageLayout>> {
+        crate::target_layout::plan_with(|snapshot| {
+            streams
+                .iter()
+                .map(|stream| stream.trace_layouts(snapshot))
+                .collect()
+        })
+    }
+
+    fn trace_layouts(
+        &self,
+        snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
+    ) -> std::collections::HashMap<u64, vk::ImageLayout> {
+        let mut seed = std::collections::HashMap::new();
+        let mut pass_open = false;
+        let mut open = crate::target_layout::OpenPass::default();
+        let mut last_begin: Option<&Command> = None;
+        let reopen_dispatch = dispatch_reopen_enabled();
+
+        let close_pass =
+            |open: &mut crate::target_layout::OpenPass,
+             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
+             snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
+                for (image, _) in open.color.drain(..) {
+                    snapshot.touch(seed, image, vk::ImageLayout::GENERAL);
+                }
+                open.depth = None;
+            };
+        let open_begin =
+            |cmd: &Command,
+             open: &mut crate::target_layout::OpenPass,
+             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
+             snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
+                if let Command::BeginTarget {
+                    color,
+                    depth,
+                    extent,
+                    ..
+                } = cmd
+                {
+                    open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
+                    open.depth = depth.map(|(i, _, f)| (i, f));
+                    open.extent = *extent;
+                    for (image, _, _) in color {
+                        snapshot.touch(seed, *image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                    }
+                    if let Some((image, _, _)) = depth {
+                        snapshot.touch(
+                            seed,
+                            *image,
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        );
+                    }
+                }
+            };
+        let touch_outside_cmd =
+            |cmd: &Command,
+             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
+             snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
+                match cmd {
+                    Command::CopyImageRegion(r) => {
+                        snapshot.peek(seed, r.from);
+                        snapshot.touch(seed, r.to, vk::ImageLayout::GENERAL);
+                    }
+                    Command::CopyImageToBuffer(r) => {
+                        snapshot.touch(seed, r.image, vk::ImageLayout::GENERAL);
+                    }
+                    _ => {}
+                }
+            };
+
+        for (command_index, command) in self.commands.iter().enumerate() {
+            if !crate::bisect::enabled(command, command_index) {
+                continue;
+            }
+            if let Command::ClearTarget { image, value, .. } = command {
+                if pass_open && !open.holds(*image, *value) {
+                    pass_open = false;
+                    close_pass(&mut open, &mut seed, snapshot);
+                    snapshot.touch(&mut seed, *image, vk::ImageLayout::GENERAL);
+                    if let Some(begin) = last_begin {
+                        open_begin(begin, &mut open, &mut seed, snapshot);
+                        pass_open = true;
+                    }
+                } else if !pass_open {
+                    snapshot.touch(&mut seed, *image, vk::ImageLayout::GENERAL);
+                }
+                continue;
+            }
+            if matches!(command, Command::CopyMemory(_)) {
+                continue;
+            }
+            let is_non_empty_barrier =
+                matches!(command, Command::Barrier(barriers) if !barriers.is_empty());
+            let needs_reopen = is_non_empty_barrier
+                || (matches!(
+                    command,
+                    Command::Dispatch { .. }
+                        | Command::DispatchIndirect { .. }
+                        | Command::CopyImageRegion(_)
+                        | Command::CopyImageToBuffer(_)
+                ) && reopen_dispatch);
+            if needs_reopen && pass_open && let Some(begin) = last_begin {
+                pass_open = false;
+                close_pass(&mut open, &mut seed, snapshot);
+                touch_outside_cmd(command, &mut seed, snapshot);
+                open_begin(begin, &mut open, &mut seed, snapshot);
+                pass_open = true;
+                continue;
+            }
+            match command {
+                Command::BeginTarget { .. } => {
+                    open_begin(command, &mut open, &mut seed, snapshot);
+                    last_begin = Some(command);
+                    pass_open = true;
+                }
+                Command::BeginRendering { .. } => {
+                    pass_open = true;
+                }
+                Command::EndRendering => {
+                    pass_open = false;
+                    close_pass(&mut open, &mut seed, snapshot);
+                    last_begin = None;
+                }
+                _ => {
+                    if !pass_open {
+                        touch_outside_cmd(command, &mut seed, snapshot);
+                    }
+                }
+            }
+        }
+        if !open.color.is_empty() {
+            close_pass(&mut open, &mut seed, snapshot);
+        }
+        seed
+    }
+}
+
+fn dispatch_reopen_enabled() -> bool {
+    std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
 }
 
 /// Returns the first `DynamicState::DepthCompare` set inside the pass starting
@@ -1863,6 +2009,54 @@ mod tests {
             default_depth_clear(pass_depth_compare(stream.commands(), pass3_idx)),
             1.0,
             "forward-Z pass with LESS_OR_EQUAL inside itself clears to 1.0"
+        );
+    }
+
+    #[test]
+    fn plan_layouts_computes_exact_cross_stream_entry_states() {
+        let target = vk::Image::from_raw(0x7001_0001);
+        let view = vk::ImageView::from_raw(0x7002_0001);
+        crate::target_layout::forget(target);
+
+        let mut s0 = Stream::new();
+        s0.push(Command::BeginTarget {
+            color: vec![(target, view, vk::Format::R8G8B8A8_UNORM)],
+            depth: None,
+            extent: vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            clear: [0.0; 4],
+        });
+        s0.push(Command::EndRendering);
+
+        let mut s1 = Stream::new();
+        s1.push(Command::BeginTarget {
+            color: vec![(target, view, vk::Format::R8G8B8A8_UNORM)],
+            depth: None,
+            extent: vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            clear: [0.0; 4],
+        });
+        s1.push(Command::EndRendering);
+
+        let seeds = Stream::plan_layouts(&[s0, s1]);
+        assert_eq!(
+            seeds[0].get(&target.as_raw()),
+            Some(&vk::ImageLayout::UNDEFINED),
+            "first stream sees fresh UNDEFINED layout"
+        );
+        assert_eq!(
+            seeds[1].get(&target.as_raw()),
+            Some(&vk::ImageLayout::GENERAL),
+            "second stream sees GENERAL left by first stream's EndRendering"
+        );
+        assert_eq!(
+            crate::target_layout::get(target),
+            vk::ImageLayout::UNDEFINED,
+            "planning alone does not mutate global layout state"
         );
     }
 }

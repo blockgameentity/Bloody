@@ -375,17 +375,69 @@ impl Recorder {
             streams
         };
         let value = self.next + 1;
-        for (slot, stream) in active_streams.iter().enumerate() {
-            // The buffer is not recorded into again until the submission that
-            // last used it has been reached: without this the ring resets a
-            // buffer the GPU still has, and the driver loses the device.
-            if let Some(&used) = self.slot_values.get(slot)
-                && used != 0
-            {
-                self.wait(used)?;
+        let max_used = self
+            .slot_values
+            .iter()
+            .take(active_streams.len())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        // A buffer is not recorded into again until the submission that last
+        // used it has finished: waiting on the max timeline value once frees all
+        // slots in `0..active_streams.len()` together for parallel recording.
+        if max_used != 0 {
+            self.wait(max_used)?;
+        }
+        if should_parallel_record(active_streams) {
+            struct RecordTask<'a> {
+                stream: &'a victory_vulkan::stream::Stream,
+                timing: Option<&'a mut victory_vulkan::timestamps::TimestampPool>,
+                seed: victory_vulkan::target_layout::LayoutMap,
+                final_layouts: victory_vulkan::target_layout::LayoutMap,
             }
-            let timing = self.timing.take(self.ring.device(), slot);
-            self.ring.record(slot, |commands| stream.record_with(commands, timing))?;
+            let seeds = victory_vulkan::stream::Stream::plan_layouts(active_streams);
+            let mut timing_slots = self
+                .timing
+                .prepare_many(self.ring.device(), active_streams.len());
+            let mut tasks: Vec<RecordTask<'_>> = match timing_slots.as_deref_mut() {
+                Some(slice) => active_streams
+                    .iter()
+                    .zip(slice.iter_mut())
+                    .zip(seeds)
+                    .map(|((stream, timing), seed)| RecordTask {
+                        stream,
+                        timing: timing.as_mut(),
+                        seed,
+                        final_layouts: Default::default(),
+                    })
+                    .collect(),
+                None => active_streams
+                    .iter()
+                    .zip(seeds)
+                    .map(|(stream, seed)| RecordTask {
+                        stream,
+                        timing: None,
+                        seed,
+                        final_layouts: Default::default(),
+                    })
+                    .collect(),
+            };
+            self.ring.record_zipped(&mut tasks, |_slot, task, commands| {
+                let (res, final_layouts) = victory_vulkan::target_layout::with_local_layouts(
+                    std::mem::take(&mut task.seed),
+                    || task.stream.record_with(commands, task.timing.take()),
+                );
+                task.final_layouts = final_layouts;
+                res
+            })?;
+            let finals: Vec<_> = tasks.into_iter().map(|t| t.final_layouts).collect();
+            victory_vulkan::target_layout::commit_layouts(&finals);
+        } else {
+            for (slot, stream) in active_streams.iter().enumerate() {
+                let timing = self.timing.take(self.ring.device(), slot);
+                self.ring
+                    .record(slot, |commands| stream.record_with(commands, timing))?;
+            }
         }
         let slots: Vec<usize> = (0..active_streams.len()).collect();
         if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
@@ -425,6 +477,21 @@ impl Recorder {
         }
         Ok(())
     }
+}
+
+/// Minimum total commands across 2+ non-empty streams to justify worker wakeups.
+const PARALLEL_RECORD_MIN_CMDS: usize = 64;
+
+fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
+    let mut non_empty = 0usize;
+    let mut total_cmds = 0usize;
+    for stream in streams {
+        if !stream.is_empty() {
+            non_empty += 1;
+            total_cmds += stream.len();
+        }
+    }
+    non_empty >= 2 && total_cmds >= PARALLEL_RECORD_MIN_CMDS
 }
 
 /// The words for the last commands of a list, a draw's size and a dispatch's
@@ -759,5 +826,24 @@ mod tests {
         assert_eq!(recorder.execute(&mut lists).unwrap(), 2);
         assert_eq!(recorder.slots(), 5);
         recorder.finish(2, &mut lists).unwrap();
+    }
+
+    #[test]
+    fn parallel_record_gate_checks_non_empty_streams_and_command_threshold() {
+        use victory_vulkan::stream::{Command, Stream};
+        let mut big = Stream::new();
+        for _ in 0..40 {
+            big.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        }
+        assert!(!should_parallel_record(&[]));
+        assert!(!should_parallel_record(std::slice::from_ref(&big)));
+        assert!(!should_parallel_record(&[big.clone(), Stream::new()]));
+
+        let mut small = Stream::new();
+        for _ in 0..10 {
+            small.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        }
+        assert!(!should_parallel_record(&[small.clone(), small.clone()]));
+        assert!(should_parallel_record(&[big.clone(), big]));
     }
 }
