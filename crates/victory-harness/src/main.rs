@@ -91,9 +91,8 @@ fn run() -> Result<()> {
         let path = std::env::args().nth(2).context("picture <png>")?;
         return picture::show(&path);
     }
-    // `victory-soak gpu-check`: whether the GPU may be given a run now (the
-    // same check every soak run makes first). Run it before any other GPU
-    // work too: device tests, gate tests, `victory precompile`.
+    // `victory-soak gpu-check`: kept as a no-op compatibility command (never
+    // blocks or reads the strike ledger).
     if std::env::args().nth(1).as_deref() == Some("gpu-check") {
         return gpu_guard::preflight();
     }

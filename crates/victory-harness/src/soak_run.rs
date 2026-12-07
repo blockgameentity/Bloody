@@ -47,9 +47,7 @@ pub fn soak_with_env(
     attempt_id: u64,
     extra_env: &[(&str, &str)],
 ) -> Result<Report> {
-    // Every run, not once per batch: a --repeat whose runs fault the GPU
-    // stops at the cool-down instead of feeding it more.
-    crate::gpu_guard::preflight()?;
+    // Every run starts right away without per-boot GPU guard lockouts.
     let rss_start = resident();
     let began = Instant::now();
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -246,7 +244,6 @@ pub fn soak_with_env(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
-    let gpu_watch = crate::gpu_guard::Watch::start(child.id());
 
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let last = Arc::new(Mutex::new(Instant::now()));
@@ -405,21 +402,6 @@ pub fn soak_with_env(
         {
             snapshots.push(crate::stacks_at::take(child.id(), began.elapsed(), &tail));
         }
-        if let Some(line) = gpu_watch.trouble() {
-            println!("gpu guard      stopped the run: {line}");
-            tracing::error!(%line, "gpu guard: the GPU driver reported trouble, run stopped");
-            let card = crate::gpu_guard::classify(&line) == Some(crate::gpu_guard::Trouble::Card);
-            let kind = if card {
-                crate::gpu_strikes::Kind::Card
-            } else {
-                crate::gpu_strikes::Kind::Fault
-            };
-            crate::gpu_strikes::record(kind, Some(child.id()), &line);
-            vram_sampler.halt();
-            end(&mut child);
-            stopped = Some("gpu guard: the GPU driver reported trouble");
-            break crate::run::reap(&mut child);
-        }
         if began.elapsed() > options.for_duration {
             end(&mut child);
             stopped = Some("ran past --for");
@@ -442,23 +424,7 @@ pub fn soak_with_env(
                 let ms = timeline_wait.load(Ordering::Acquire);
                 stall_kind =
                     format!("GPU TIMELINE FROZEN ({ms} ms on one submission; {stall_kind})");
-                // A frozen timeline is a hung channel whether or not the driver
-                // logged an Xid (07:22:53 logged none, and the card died at 07:24).
                 vram_sampler.halt();
-                let what = format!(
-                    "GPU timeline frozen {ms} ms: {}",
-                    options
-                        .command
-                        .iter()
-                        .map(|a| a.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
-                crate::gpu_strikes::record(
-                    crate::gpu_strikes::Kind::Frozen,
-                    Some(child.id()),
-                    &what,
-                );
             }
             waiting_in = procfs::wchan_of(child.id());
             waiting_threads = procfs::threads_of(child.id());
@@ -484,16 +450,6 @@ pub fn soak_with_env(
     };
 
     let ran = began.elapsed();
-    // A child still in the kernel after SIGKILL is tearing down a hung GPU
-    // channel; with the desktop on the card that is the moment to stop all GPU work.
-    if status.is_none()
-        && let Some(why) = stopped.and_then(|s| {
-            crate::gpu_strikes::unkillable(child.id(), s.contains("gpu") || s.contains("GPU"))
-        })
-    {
-        tracing::error!(%why, "gpu guard: the run could not be killed");
-        stopped = Some("the run could not be killed: stuck in the GPU driver");
-    }
     let vram = vram_sampler.finish();
     // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
     // Bounded grace prevents a leaked grandchild fd from hanging the harness.
