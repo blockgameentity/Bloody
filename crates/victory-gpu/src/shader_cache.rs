@@ -111,6 +111,8 @@ const KEYED: [&str; 38] = [
     // the guard silently absent, and `pointer_refused` a zero that means
     // nothing.
     "VICTORY_PTR_CHECK",
+    // Whether a refused access bumps the table's counter (an atomic per refusal).
+    "VICTORY_PTR_COUNT",
     // The bound on the state machine's dispatches (`VICTORY_MACHINE_BUDGET`):
     // a module that returns early is a different module.
     "VICTORY_MACHINE_BUDGET",

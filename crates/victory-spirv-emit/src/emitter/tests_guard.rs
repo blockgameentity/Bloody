@@ -125,6 +125,12 @@ fn a_guarded_d16_load_counts_its_refusal() {
     assert_eq!(count(&off, Op::AtomicIAdd), 0);
     assert_eq!(count(&on, Op::AtomicIAdd), 1);
     assert_eq!(refusal_calls(&on), 2);
+    // The default: guarded, not counted. A count is an atomic on one word per
+    // refused access, which serialized whole compute passes (`world-rel-69`).
+    let uncounted = super::tests_ptr::with_guard(true, false, emit);
+    assert_ne!(uncounted, off, "still guarded");
+    assert_eq!(count(&uncounted, Op::AtomicIAdd), 0);
+    assert_eq!(refusal_calls(&uncounted), 0);
 }
 
 /// Multiple guarded memory accesses share one `ptr_check_admits` loop helper

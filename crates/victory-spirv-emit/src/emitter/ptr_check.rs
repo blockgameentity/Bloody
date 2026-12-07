@@ -93,6 +93,18 @@ pub(crate) fn enabled() -> bool {
     !std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
 }
 
+/// Whether a refused access is counted (`VICTORY_PTR_COUNT=1`, off by default).
+///
+/// The count is one atomic add on one word of the table for every refused
+/// access, from every invocation on the card: a world load refuses 2-3.6
+/// billion accesses, all serialized on that word, and with it on every compute
+/// pass ran 100-1000x slow (`VICTORY_GPU_TIMESTAMPS=1`, `world-rel-69`:
+/// `CS_TAA2_Resolve` ~70 ms, `CS_Prop_BatchNoCull` ~200 ms a dispatch). The
+/// refusal itself (the console's zero) does not need it.
+pub(crate) fn count_enabled() -> bool {
+    std::env::var_os("VICTORY_PTR_COUNT").is_some_and(|v| v == "1")
+}
+
 impl<'a> Emitter<'a> {
     /// Declares the guard into `module` when the switch is set, and leaves
     /// the emitter without one when it is not.
@@ -287,8 +299,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// Adds one to the table's refused-access counter via the per-module
-    /// `ptr_check_refused` helper function.
+    /// `ptr_check_refused` helper function, when [`count_enabled`].
     pub(crate) fn ptr_check_refused(&mut self, b: &mut Builder, _check: PtrCheck, live: Id) {
+        if !count_enabled() {
+            return;
+        }
         let fn_id = *self.helpers.refused.get_or_insert_with(|| b.id());
         let void_ty = b.void();
         b.call(void_ty, fn_id, &[live]);

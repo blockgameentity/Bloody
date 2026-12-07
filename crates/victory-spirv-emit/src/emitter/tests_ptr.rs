@@ -89,21 +89,34 @@ pub(crate) fn guarded_store_program() -> Vec<u8> {
         .spirv
 }
 
-/// Emits with `VICTORY_PTR_CHECK` set to `1` or `0`, then puts the
+/// Emits with `VICTORY_PTR_CHECK` set to `1` or `0` (and `VICTORY_PTR_COUNT`
+/// with it: these tests check the refusal count too), then puts the
 /// environment back however the emission ends.
 ///
 /// The emission validates its module on the way out, so a guard the validator
 /// refuses fails here rather than in a frame.
 pub(crate) fn with_ptr_check<T>(on: bool, body: impl FnOnce() -> T) -> T {
-    let before = std::env::var_os("VICTORY_PTR_CHECK");
-    // SAFETY: the emitter only reads the variable, and the tests that set it
-    // emit through here.
-    unsafe { std::env::set_var("VICTORY_PTR_CHECK", if on { "1" } else { "0" }) };
-    let out = body();
+    with_guard(on, on, body)
+}
+
+/// Emits with the guard set to `check` and the refusal count to `count`.
+pub(crate) fn with_guard<T>(check: bool, count: bool, body: impl FnOnce() -> T) -> T {
+    let vars = ["VICTORY_PTR_CHECK", "VICTORY_PTR_COUNT"];
+    let before = vars.map(std::env::var_os);
+    // SAFETY: the emitter only reads the variables, and the tests that set
+    // them emit through here.
     unsafe {
-        match before {
-            Some(value) => std::env::set_var("VICTORY_PTR_CHECK", value),
-            None => std::env::remove_var("VICTORY_PTR_CHECK"),
+        std::env::set_var(vars[0], if check { "1" } else { "0" });
+        std::env::set_var(vars[1], if count { "1" } else { "0" });
+    }
+    let out = body();
+    for (var, value) in vars.into_iter().zip(before) {
+        // SAFETY: as above.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
         }
     }
     out

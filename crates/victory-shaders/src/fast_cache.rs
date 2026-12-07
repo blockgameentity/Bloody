@@ -29,7 +29,11 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VERTEX_TEST",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
+    // The name the emitter reads (`victory_shader::emit::loop_limit`); the one
+    // above is read by nothing, so a limit was served the cached 65,535 bound.
+    "VICTORY_LOOP_LIMIT",
     "VICTORY_PTR_CHECK",
+    "VICTORY_PTR_COUNT",
     "VICTORY_DESC_HEAP",
 ];
 
