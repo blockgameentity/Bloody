@@ -24,6 +24,9 @@ use crate::{headless_setting, sample};
 
 /// How often a run's CPU and I/O counters are read while it is alive.
 const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
+/// How often `/proc/<pid>/smaps_rollup` is sampled for the child's
+/// proportional set size (PSS) ceiling check and report.
+const PSS_CLOCK: Duration = Duration::from_secs(1);
 /// How long a child may sit at zero resident memory before the harness takes
 /// it for gone and stops watching. Long enough that a genuinely empty page set
 /// (a process that has just forked) is not mistaken for one, short enough that
@@ -285,6 +288,13 @@ pub fn soak_with_env(
     let mut cost_sampled = Instant::now();
     let mut mem_reader = MemReader::new(child.id());
     let mut rss_peak = rss_start.max(cost_start.rss);
+    let pss_start = {
+        let p = procfs::pss_of(child.id());
+        if p > 0 { p } else { rss_peak }
+    };
+    let mut current_pss = pss_start;
+    let mut pss_peak = pss_start;
+    let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut stalled = false;
     let mut stall_kind = String::new();
@@ -338,6 +348,12 @@ pub fn soak_with_env(
             procfs::resident_of(child.id())
         };
         rss_peak = rss_peak.max(current_rss).max(peak.load(Ordering::Relaxed));
+        if pss_sampled.elapsed() >= PSS_CLOCK {
+            let p = procfs::pss_of(child.id());
+            current_pss = if p > 0 { p } else { current_rss };
+            pss_peak = pss_peak.max(current_pss);
+            pss_sampled = Instant::now();
+        }
 
         if !options.watches.is_empty() {
             let base = {
@@ -354,10 +370,15 @@ pub fn soak_with_env(
             }
         }
 
-        if max_rss > 0 && current_rss > max_rss {
-            tracing::warn!(ceiling = max_rss, "killed a run past its RSS ceiling");
+        if max_rss > 0 && current_pss > max_rss {
+            tracing::warn!(
+                pss_mib = current_pss >> 20,
+                rss_mib = current_rss >> 20,
+                ceiling_mib = max_rss >> 20,
+                "killed a run past its PSS ceiling"
+            );
             end(&mut child);
-            stopped = Some("past its RSS ceiling");
+            stopped = Some("past its PSS ceiling");
             break crate::run::reap(&mut child);
         }
         // RSS at zero is a child with no resident pages, and in practice that
@@ -488,6 +509,8 @@ pub fn soak_with_env(
         .max(peak.load(Ordering::Relaxed))
         .max(cost_last.rss);
     let rss_end = if rss_peak > 0 { rss_peak } else { rss_start };
+    let pss_peak = pss_peak.max(pss_start);
+    let pss_end = if current_pss > 0 { current_pss } else { pss_peak };
     let cost = cost_last.since(&cost_start);
     let frames = timeline_path
         .as_deref()
@@ -608,6 +631,9 @@ pub fn soak_with_env(
         rss_start,
         rss_end,
         rss_peak,
+        pss_start,
+        pss_end,
+        pss_peak,
         vram,
         cost,
         frames,

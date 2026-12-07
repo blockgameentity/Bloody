@@ -138,6 +138,10 @@ impl Cache {
         // round.
         let cache = unsafe { device.device().create_pipeline_cache(&creating, None) }
             .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
+        drop(data);
+        if loaded > 0 {
+            victory_core::arena::trim();
+        }
         if let Err(e) = fs::create_dir_all(directory) {
             tracing::warn!(?directory, %e, "the pipeline cache directory could not be made");
         }

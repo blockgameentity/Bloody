@@ -53,13 +53,31 @@ pub(crate) fn resident_of(pid: u32) -> u64 {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
         return 0;
     };
-    status
-        .lines()
-        .find(|l| l.starts_with("VmRSS:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|kib| kib.parse::<u64>().ok())
+    parse_status_kb(&status, "VmRSS:")
         .map(|kib| kib * 1024)
         .unwrap_or(0)
+}
+
+/// Proportional set size of `pid`, in bytes, from `/proc/<pid>/smaps_rollup`.
+///
+/// Counts private pages in full and splits shared pages (such as `MAP_SHARED`
+/// `victory-xmem` mappings) by the number of processes mapping them, falling
+/// back to [`resident_of`] when `smaps_rollup` is unreadable or returns 0.
+pub(crate) fn pss_of(pid: u32) -> u64 {
+    let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
+        return resident_of(pid);
+    };
+    let pss = parse_status_kb(&rollup, "Pss:")
+        .map(|kib| kib * 1024)
+        .unwrap_or(0);
+    if pss > 0 { pss } else { resident_of(pid) }
+}
+
+fn parse_status_kb(text: &str, field: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with(field))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|kib| kib.parse::<u64>().ok())
 }
 
 /// Where `pid`'s main thread is waiting, as `/proc/<pid>/wchan` names it.
@@ -307,4 +325,22 @@ unsafe fn wait_stopped(tid: i32, status: &mut libc::c_int, timeout: Duration) ->
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn ptrace_fallback_stacks(_pid: u32) -> Vec<String> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_status_kb;
+
+    #[test]
+    fn parse_status_kb_reads_pss_and_vmrss() {
+        let rollup = "\
+7f000000-7f001000 ---p 00000000 00:00 0                                  [rollup]
+Rss:            22288384 kB
+Pss:            12711936 kB
+Pss_Anon:        3100000 kB
+";
+        assert_eq!(parse_status_kb(rollup, "Pss:"), Some(12_711_936));
+        assert_eq!(parse_status_kb("VmRSS:\t  524288 kB\n", "VmRSS:"), Some(524_288));
+        assert_eq!(parse_status_kb("Rss:\t100 kB\n", "Pss:"), None);
+    }
 }

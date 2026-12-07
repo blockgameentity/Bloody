@@ -96,8 +96,8 @@ pub fn limit_arenas() -> Option<i32> {
         // remaining pinned inside 64 MiB glibc arenas.
         let applied = unsafe {
             let ok = libc::mallopt(M_ARENA_MAX, arenas);
-            libc::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-            libc::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+            libc::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+            libc::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
             ok
         };
         if applied == 0 {
@@ -128,11 +128,19 @@ fn trim_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0"))
 }
 
-/// Returns free glibc heap pages to the OS (`malloc_trim(0)`).
+static HEAP_PURGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers an optional allocator purge callback (such as `mi_collect(true)`)
+/// invoked by [`trim`] alongside `malloc_trim(0)`.
+pub fn register_heap_purge(purge: fn()) {
+    let _ = HEAP_PURGE.set(purge);
+}
+
+/// Returns free glibc heap pages (`malloc_trim(0)`) and any registered
+/// allocator's unused segments (e.g. mimalloc) to the OS.
 ///
-/// Called after large shader compiles so temporary `libnvidia-glcore` compiler
-/// IR allocations do not stay resident in glibc arenas. Disabled when
-/// `VICTORY_MALLOC_TRIM=0`.
+/// Called after large shader compiles and cache loads so temporary host buffers
+/// do not stay resident. Disabled when `VICTORY_MALLOC_TRIM=0`.
 pub fn trim() {
     if !trim_enabled() {
         return;
@@ -143,6 +151,9 @@ pub fn trim() {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
         let _ = malloc_trim(0);
+    }
+    if let Some(purge) = HEAP_PURGE.get() {
+        purge();
     }
 }
 
@@ -280,5 +291,18 @@ mod tests {
         assert_eq!(ucrt_live_bytes(), before + 3072);
         record_ucrt_free(3072);
         assert_eq!(ucrt_live_bytes(), before);
+    }
+
+    #[test]
+    fn register_heap_purge_runs_on_trim() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_purge() {
+            PURGE_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        register_heap_purge(count_purge);
+        let before = PURGE_CALLS.load(Ordering::Relaxed);
+        trim();
+        assert!(PURGE_CALLS.load(Ordering::Relaxed) > before);
     }
 }

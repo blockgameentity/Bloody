@@ -109,6 +109,9 @@ pub struct Report {
     pub rss_start: u64,
     pub rss_end: u64,
     pub rss_peak: u64,
+    pub pss_start: u64,
+    pub pss_end: u64,
+    pub pss_peak: u64,
     /// The run's own VRAM, sampled from `nvidia-smi` (`None`: not measured).
     pub vram: Option<crate::vram_proc::ProcessVram>,
     pub cost: sample::Sample,
@@ -175,6 +178,9 @@ impl Report {
             rss_start: 0,
             rss_end: 0,
             rss_peak: 0,
+            pss_start: 0,
+            pss_end: 0,
+            pss_peak: 0,
             vram: None,
             cost: crate::sample::Sample::default(),
             frames: crate::sample::Frames::default(),
@@ -260,6 +266,12 @@ impl Report {
                 self.rss_start >> 20,
                 self.rss_end >> 20,
                 self.rss_peak >> 20
+            ),
+            format!(
+                "pss           {} MiB at start, {} MiB at end, {} MiB peak",
+                self.pss_start >> 20,
+                self.pss_end >> 20,
+                self.pss_peak >> 20
             ),
             crate::vram_proc::ProcessVram::line(self.vram.as_ref()),
         ];
@@ -485,7 +497,7 @@ impl Report {
             "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"probes\":{},\"disasm\":{},\"calls_tail\":{},\"stall_kind\":{},\"stall_stacks\":{},\
              \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
              \"revision\":{{\"commit\":{},\"dirty\":{}}},\"kernel_xid\":{},\"stuck_submission\":{},\"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
-             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"cpu_s\":{:.3},{}}}",
+             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"pss_start\":{},\"pss_end\":{},\"pss_peak\":{},\"cpu_s\":{:.3},{}}}",
             json_quoted(self.stop_reason()),
             json_quoted(self.stopped.unwrap_or("")),
             self.passed_early,
@@ -528,6 +540,9 @@ impl Report {
             self.rss_start,
             self.rss_end,
             self.rss_peak,
+            self.pss_start,
+            self.pss_end,
+            self.pss_peak,
             self.cost.cpu_ticks as f64 / 100.0,
             self.extra_json(),
         )
@@ -1201,5 +1216,38 @@ mod tests {
             .push_back("Validation Error: [ VUID-vkCmdDraw-None-08114 ]".into());
         assert_eq!(report.first_validation_error(), "yes");
         assert_eq!(report.validation_errors(), 1);
+    }
+
+    #[test]
+    fn pss_and_rss_both_appear_in_lines_and_json() {
+        let mut report = Report::empty_for_tests();
+        report.rss_start = 100 << 20;
+        report.rss_end = 200 << 20;
+        report.rss_peak = 300 << 20;
+        report.pss_start = 50 << 20;
+        report.pss_end = 120 << 20;
+        report.pss_peak = 150 << 20;
+        let lines = report.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "rss           100 MiB at start, 200 MiB at end, 300 MiB peak"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "pss           50 MiB at start, 120 MiB at end, 150 MiB peak"),
+            "{lines:?}"
+        );
+        let json = report.json(&lines, &[], &[]);
+        assert!(
+            json.contains("\"rss_start\":104857600,\"rss_end\":209715200,\"rss_peak\":314572800,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"pss_start\":52428800,\"pss_end\":125829120,\"pss_peak\":157286400,"),
+            "{json}"
+        );
     }
 }

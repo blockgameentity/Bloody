@@ -305,7 +305,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--slots" => options.slots = value("--slots")?.parse()?,
             "--ram" => options.ram = value("--ram")?.parse()?,
             "--reserve-ram" => options.reserve_ram = value("--reserve-ram")?.parse()?,
-            "--max-rss" => options.max_rss = value("--max-rss")?.parse()?,
+            "--max-rss" | "--max-pss" => options.max_rss = value("--max-rss")?.parse()?,
             "--vram" => options.vram = Some(value("--vram")?.parse()?),
             "--no-vram" => options.vram = None,
             "--cpu" => options.cpu = true,
@@ -405,7 +405,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--baseline PATH] [--watch ADDR|+RVA[,...]] [--watch-write [*]ADDR|+RVA[+OFF][:LEN[:N]],...] [--cpu | --no-cpu] [--heap] \
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
-                     [--ram MiB] [--reserve-ram MiB] [--max-rss MiB] [--frozen-after SECONDS] [--period MS] \
+                     [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
                      -- COMMAND [ARGS...]"

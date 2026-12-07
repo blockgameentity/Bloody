@@ -456,6 +456,17 @@ fn main() -> Result<()> {
     // be before the title's threads exist. Unset: nothing changes.
 
     victory_core::limit_arenas();
+    victory_core::arena::register_heap_purge(|| {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: `mimalloc` (`MiMalloc`) is this binary's global allocator and
+        // statically links `mi_collect`. `force = true` purges unused segments
+        // back to the OS immediately after large shader/cache bursts.
+        unsafe {
+            mi_collect(true);
+        }
+    });
 
     #[cfg(windows)]
     match_d3d12_core();
