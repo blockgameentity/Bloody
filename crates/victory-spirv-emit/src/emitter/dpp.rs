@@ -14,6 +14,7 @@
 //! control, and is refused until a title needs it: its selector picks a lane
 //! *byte* and there are two encodings in the wild.
 
+use victory_shader::gfx10::Valu;
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
@@ -61,8 +62,12 @@ impl Emitter<'_> {
             let mask = b.constant_u32(0xF);
             b.bitwise_and(u32_, lane, mask)
         };
-        let quad_base = {
+        let quad_within = {
             let mask = b.constant_u32(0x3);
+            b.bitwise_and(u32_, lane, mask)
+        };
+        let quad_start = {
+            let mask = b.constant_u32(!0x3u32);
             b.bitwise_and(u32_, lane, mask)
         };
         Some(match ctrl {
@@ -74,13 +79,13 @@ impl Emitter<'_> {
                 // quad: the variable shift is what makes one index per lane.
                 let by = {
                     let two = b.constant_u32(2);
-                    b.imul(u32_, quad_base, two)
+                    b.imul(u32_, quad_within, two)
                 };
                 let byte = b.constant_u32(sel);
                 let shifted = b.shift_right_logical(u32_, byte, by);
                 let three = b.constant_u32(3);
                 let picked = b.bitwise_and(u32_, shifted, three);
-                b.bitwise_or(u32_, picked, quad_base)
+                b.bitwise_or(u32_, quad_start, picked)
             }
             // `row_shl`: read from `step` lanes further along the row. A lane
             // whose source would leave the row is the one the caller's write
@@ -146,10 +151,11 @@ impl Emitter<'_> {
                     let mask = b.constant_u32(8);
                     b.bitwise_and(u32_, lane, mask)
                 };
+                let row_half = b.bitwise_or(u32_, row_base, half);
                 let seven = b.constant_u32(7);
                 let low = b.bitwise_and(u32_, lane, seven);
                 let reversed = b.isub(u32_, seven, low);
-                b.bitwise_or(u32_, half, reversed)
+                b.bitwise_or(u32_, row_half, reversed)
             }
             // `row_share`: every lane reads the same lane of its row.
             0x150..=0x15F => {
@@ -243,20 +249,14 @@ impl Emitter<'_> {
         let bool_ = self.types.bool_;
         let lane = self.lane_index(b)?;
         let mut writes = self.dpp_writes(b, row_mask, bank_mask, lane);
-        let mut value = result;
-        if let Some(bounded) = self.dpp_bounded(b, ctrl, lane) {
-            if bound_ctrl {
-                let zero = b.constant_i32(0);
-                value = b.select(i32_, bounded, zero, result);
-            } else {
-                let written = b.logical_not(bool_, bounded);
-                writes = b.logical_and(bool_, writes, written);
-            }
+        if !bound_ctrl && let Some(bounded) = self.dpp_bounded(b, ctrl, lane) {
+            let written = b.logical_not(bool_, bounded);
+            writes = b.logical_and(bool_, writes, written);
         }
         let Some(old) = inst.read(dst).and_then(|value| self.load_i32(b, value)) else {
-            return Ok(value);
+            return Ok(result);
         };
-        Ok(b.select(i32_, writes, value, old))
+        Ok(b.select(i32_, writes, result, old))
     }
 
     /// Whether `lane` is one the control's masks let a DPP write.
@@ -291,5 +291,45 @@ impl Emitter<'_> {
         let bank_bit = b.bitwise_and(u32_, bank_bit, one);
         let bank_write = b.inotequal(bool_, bank_bit, zero);
         b.logical_and(bool_, row_write, bank_write)
+    }
+
+    /// `v_permlanex16_b32`: permute `src0` from the opposite 16-lane half of
+    /// each 32-lane pair using 4-bit lane selectors from `src1` (lanes 0..7)
+    /// and `src2` (lanes 8..15).
+    pub(crate) fn permlanex16(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+    ) -> Result<Id, Error> {
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let bool_ = self.types.bool_;
+        let value = self.src_bits(b, inst, v, 0);
+        let src1_raw = self.src_bits(b, inst, v, 1);
+        let src2_raw = self.src_bits(b, inst, v, 2);
+        let lane_raw = self.lane_index(b)?;
+        let src1 = b.bitcast(u32_, src1_raw);
+        let src2 = b.bitcast(u32_, src2_raw);
+        let lane = b.bitcast(u32_, lane_raw);
+        let zero = b.constant_u32(0);
+        let four = b.constant_u32(4);
+        let seven = b.constant_u32(7);
+        let eight = b.constant_u32(8);
+        let fifteen = b.constant_u32(15);
+        let sixteen = b.constant_u32(16);
+        let hi_mask = b.constant_u32(!0xFu32);
+        let half_tag = b.bitwise_and(u32_, lane, eight);
+        let low_half = b.iequal(bool_, half_tag, zero);
+        let word = b.select(u32_, low_half, src1, src2);
+        let within_8 = b.bitwise_and(u32_, lane, seven);
+        let shift = b.imul(u32_, within_8, four);
+        let shifted = b.shift_right_logical(u32_, word, shift);
+        let nibble = b.bitwise_and(u32_, shifted, fifteen);
+        let flipped = b.bitwise_xor(u32_, lane, sixteen);
+        let opp_base = b.bitwise_and(u32_, flipped, hi_mask);
+        let index = b.bitwise_or(u32_, opp_base, nibble);
+        let group = b.constant_u32(SUBGROUP);
+        Ok(b.group_shuffle(i32_, group, value, index))
     }
 }

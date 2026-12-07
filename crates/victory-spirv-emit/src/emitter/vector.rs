@@ -137,20 +137,9 @@ impl<'a> Emitter<'a> {
                 let a = self.src_bits(b, inst, &v, 0);
                 b.bitwise_not(i32_, a)
             }
-            // `v_permlanex16_b32`: the same permutation as `v_permlane_b32`,
-            // but reaching across the whole wave. The console's `perm` operand
-            // names a lane the same way a DPP selector does, and the low five
-            // bits give the index the shuffle takes.
-            "v_permlanex16_b32" => {
-                let value = self.src_bits(b, inst, &v, 1);
-                let control = self.src_bits(b, inst, &v, 2);
-                let u32_ = self.types.u32_;
-                let thirty_one = b.constant_u32(31);
-                let control_bits = b.bitcast(u32_, control);
-                let index = b.bitwise_and(u32_, control_bits, thirty_one);
-                let group = b.constant_u32(super::dpp::SUBGROUP);
-                b.group_shuffle(i32_, group, value, index)
-            }
+            // `v_permlanex16_b32`: cross-16-lane nibble permutation of `src0`
+            // using 4-bit selectors from `src1` (lanes 0..7) and `src2` (8..15).
+            "v_permlanex16_b32" => self.permlanex16(b, inst, &v)?,
             // `v_cvt_pk_u8_f32`: one f32 clamped to `0.0..=1.0`, scaled to
             // 0..=255 and placed in byte `(S1 & 3)` of the destination, keeping
             // the other bytes.

@@ -160,12 +160,10 @@ impl<'a> Emitter<'a> {
     /// `v_cmp_class_f32`: whether the first source's value is in any of the
     /// classes the second source names.
     ///
-    /// The mask's ten bits are the console's own order — negative infinity,
-    /// negative normal, negative subnormal, negative zero, positive zero,
-    /// positive subnormal, positive normal, positive infinity, negative NaN,
-    /// positive NaN — so it is built from the value's sign, exponent and
-    /// mantissa rather than from a chain of float comparisons, which cannot
-    /// tell a zero from a subnormal or one NaN from another.
+    /// RDNA2's ten bits are: sNaN (0), qNaN (1), -Inf (2), -Normal (3),
+    /// -Subnormal (4), -0 (5), +0 (6), +Subnormal (7), +Normal (8), +Inf (9).
+    /// Built from sign, exponent and mantissa rather than float compares,
+    /// which cannot distinguish zeros, subnormals, or quiet vs signaling NaN.
     pub(crate) fn compare_class(
         &mut self,
         b: &mut Builder,
@@ -201,18 +199,23 @@ impl<'a> Emitter<'a> {
         let has_exponent = b.logical_not(bool_, exponent_zero);
         let finite = b.logical_not(bool_, exponent_full);
         let is_normal = b.logical_and(bool_, has_exponent, finite);
-        // (bit, class, sign) in the mask's order.
+        let twenty_two = b.constant_u32(22);
+        let quiet_bit = b.shift_right_logical(u32_, bits, twenty_two);
+        let quiet_bit = b.bitwise_and(u32_, quiet_bit, one);
+        let is_qnan = b.iequal(bool_, quiet_bit, one);
+        let is_snan = b.logical_not(bool_, is_qnan);
+        // (bit, class, extra_condition) in RDNA2 V_CMP_CLASS_F32 mask order.
         let classes = [
-            (0u32, is_infinity, negative),
-            (1, is_normal, negative),
-            (2, is_subnormal, negative),
-            (3, is_zero, negative),
-            (4, is_zero, positive),
-            (5, is_subnormal, positive),
-            (6, is_normal, positive),
-            (7, is_infinity, positive),
-            (8, is_nan, negative),
-            (9, is_nan, positive),
+            (0u32, is_nan, is_snan),
+            (1, is_nan, is_qnan),
+            (2, is_infinity, negative),
+            (3, is_normal, negative),
+            (4, is_subnormal, negative),
+            (5, is_zero, negative),
+            (6, is_zero, positive),
+            (7, is_subnormal, positive),
+            (8, is_normal, positive),
+            (9, is_infinity, positive),
         ];
         let mut hit = b.constant_bool(false);
         for (bit, class, side) in classes {

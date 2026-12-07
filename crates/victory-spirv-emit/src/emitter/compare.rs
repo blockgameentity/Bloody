@@ -80,12 +80,12 @@ impl<'a> Emitter<'a> {
                 "v_cmp_f_f32" => b.constant_bool(false),
                 "v_cmp_tru_f32" | "v_cmp_t_f32" => b.constant_bool(true),
                 "v_cmp_class_f32" => return self.compare_class(b, inst, &v),
-                other => return Err(unsupported(inst)),
+                _other => return Err(unsupported(inst)),
             };
             return Ok(condition);
         }
-        if name.ends_with("_u64") {
-            return self.compare_u64(b, inst, &v, name);
+        if name.ends_with("_u64") || name.ends_with("_i64") {
+            return self.compare_64(b, inst, &v, name);
         }
         let (a, c) = if short {
             let signed = name.ends_with("_i32");
@@ -99,7 +99,9 @@ impl<'a> Emitter<'a> {
         };
         let condition = match name {
             "v_cmp_eq_i32" | "v_cmp_eq_u32" => b.iequal(bool_, a, c),
-            "v_cmp_ne_i32" | "v_cmp_ne_u32" => b.inotequal(bool_, a, c),
+            "v_cmp_ne_i32" | "v_cmp_ne_u32" | "v_cmp_lg_i32" | "v_cmp_lg_u32" => {
+                b.inotequal(bool_, a, c)
+            }
             "v_cmp_lt_i32" => b.slt(bool_, a, c),
             "v_cmp_gt_i32" => b.sgt(bool_, a, c),
             "v_cmp_le_i32" => b.sle(bool_, a, c),
@@ -108,7 +110,11 @@ impl<'a> Emitter<'a> {
             "v_cmp_gt_u32" => b.ugt(bool_, a, c),
             "v_cmp_le_u32" => b.ule(bool_, a, c),
             "v_cmp_ge_u32" => b.uge(bool_, a, c),
-            other => return Err(unsupported(inst)),
+            "v_cmp_f_i32" | "v_cmp_f_u32" => b.constant_bool(false),
+            "v_cmp_t_i32" | "v_cmp_t_u32" | "v_cmp_tru_i32" | "v_cmp_tru_u32" => {
+                b.constant_bool(true)
+            }
+            _other => return Err(unsupported(inst)),
         };
         Ok(condition)
     }
@@ -121,7 +127,7 @@ impl<'a> Emitter<'a> {
     /// are equal — because that is what a 64-bit unsigned compare is. `f` and
     /// `t` are the always-false and always-true forms, and `ne` / `lg` the
     /// negation of `eq`.
-    fn compare_u64(
+    fn compare_64(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
@@ -130,23 +136,30 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
-        if name.contains("_f_u64") {
+        if name.contains("_f_") {
             return Ok(b.constant_bool(false));
         }
-        if name.contains("_t_u64") || name.contains("_tru_u64") {
+        if name.contains("_t_") || name.contains("_tru_") {
             return Ok(b.constant_bool(true));
         }
+        let signed = name.ends_with("_i64");
         let low_a = self.src_bits(b, inst, v, 0);
         let low_c = self.src_bits(b, inst, v, 1);
-        let high_a = self.high_dword(b, inst, v.src[0]);
-        let high_c = self.high_dword(b, inst, v.src[1]);
+        let high_a_i = self.high_dword(b, inst, v.src[0]);
+        let high_c_i = self.high_dword(b, inst, v.src[1]);
         let low_a = b.bitcast(u32_, low_a);
         let low_c = b.bitcast(u32_, low_c);
-        let high_a = b.bitcast(u32_, high_a);
-        let high_c = b.bitcast(u32_, high_c);
+        let high_a = b.bitcast(u32_, high_a_i);
+        let high_c = b.bitcast(u32_, high_c_i);
         let same_high = b.iequal(bool_, high_a, high_c);
-        let above = b.ugt(bool_, high_a, high_c);
-        let below = b.ult(bool_, high_a, high_c);
+        let (above, below) = if signed {
+            (
+                b.sgt(bool_, high_a_i, high_c_i),
+                b.slt(bool_, high_a_i, high_c_i),
+            )
+        } else {
+            (b.ugt(bool_, high_a, high_c), b.ult(bool_, high_a, high_c))
+        };
         let low_above = b.ugt(bool_, low_a, low_c);
         let low_below = b.ult(bool_, low_a, low_c);
         let low_same = b.iequal(bool_, low_a, low_c);

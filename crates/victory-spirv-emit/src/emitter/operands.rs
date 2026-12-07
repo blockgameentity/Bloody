@@ -313,7 +313,18 @@ impl<'a> Emitter<'a> {
             };
             if let Some(index) = index {
                 let group = b.constant_u32(super::dpp::SUBGROUP);
-                return b.group_shuffle(self.types.i32_, group, raw, index);
+                let shuffled = b.group_shuffle(self.types.i32_, group, raw, index);
+                if let Some(victory_shader::gfx10::Dpp::Row {
+                    ctrl,
+                    bound_ctrl: true,
+                    ..
+                }) = v.dpp
+                    && let Some(bounded) = self.dpp_bounded(b, ctrl, lane)
+                {
+                    let zero = b.constant_i32(0);
+                    return b.select(self.types.i32_, bounded, zero, shuffled);
+                }
+                return shuffled;
             }
         }
         let Some(sdwa) = v.sdwa else {
@@ -373,16 +384,14 @@ impl<'a> Emitter<'a> {
         let mut out = b.bitcast(f32_, bits);
         // An image instruction has no VALU modifiers, so a caller with none
         // passes `None` and every modifier is zero.
+        // RDNA2 applies `abs` before `neg` so `abs + neg` produces `-|x|`.
         let negate = v.is_some_and(|m| m.neg >> at & 1 != 0);
         let absolute = v.is_some_and(|m| m.abs >> at & 1 != 0);
+        if absolute {
+            out = self.glsl(b, f32_, super::trans::Glsl::FAbs, &[out]);
+        }
         if negate {
             out = b.fnegate(f32_, out);
-        }
-        if absolute {
-            // `|x|` is `max(x, -x)`, which is a select on the comparison.
-            let negated = b.fnegate(f32_, out);
-            let condition = b.ford_greater_than(self.types.bool_, out, negated);
-            out = b.select(f32_, condition, out, negated);
         }
         Ok(out)
     }

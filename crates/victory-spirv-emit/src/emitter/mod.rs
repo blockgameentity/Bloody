@@ -108,6 +108,10 @@ mod tests_diff7;
 #[cfg(test)]
 mod tests_diff7_pk;
 #[cfg(test)]
+mod tests_diff8;
+#[cfg(test)]
+mod tests_diff8_lane;
+#[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
