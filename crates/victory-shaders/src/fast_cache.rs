@@ -71,8 +71,9 @@ where
         + Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let raw = zstd::decode_all(compressed).map_err(|e| format!("zstd decode: {e}"))?;
-    let mut aligned = rkyv::util::AlignedVec::<16>::new();
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
     aligned.extend_from_slice(&raw);
+    drop(raw);
     rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
         .map_err(|e| format!("rkyv deserialize: {e}"))
 }

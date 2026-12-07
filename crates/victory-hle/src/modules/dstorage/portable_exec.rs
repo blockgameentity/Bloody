@@ -88,7 +88,8 @@ pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
         let pre = prefetched.get(idx).and_then(|p| p.as_ref());
         execute_read(req, pre)
     };
-    match pool() {
+    let has_prefetched = !prefetched.is_empty();
+    let results = match pool() {
         Some(pool) if reads.len() > 1 => pool.install(|| {
             reads
                 .par_iter()
@@ -98,7 +99,12 @@ pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
                 .collect()
         }),
         _ => reads.iter().enumerate().map(run_one).collect(),
+    };
+    drop(prefetched);
+    if has_prefetched {
+        victory_core::arena::trim_thread_soon();
     }
+    results
 }
 
 struct Prefetched {
@@ -216,6 +222,9 @@ fn execute_read(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i3
             u64::from(req.destination_size),
         );
     }
+    // Each `dstorage-0..15` worker holds a thread-local mimalloc heap; purge it
+    // every 2 s per worker so temporary source/decode Vecs return to the OS.
+    victory_core::arena::trim_thread_soon();
     done
 }
 

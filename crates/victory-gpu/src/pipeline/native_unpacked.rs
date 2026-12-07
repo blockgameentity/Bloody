@@ -114,6 +114,7 @@ fn writer(store: &'static Store) {
             ),
             Err(error) => tracing::warn!(%error, path = %store.path.display(), "shader containers not kept"),
         }
+        victory_core::arena::trim();
     }
 }
 

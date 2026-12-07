@@ -111,7 +111,7 @@ fn wait_limit() -> std::time::Duration {
 /// was linked from libraries and relinks are on.
 pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Option<Arc<Pipeline>> {
     let (pipeline, linked) = made?;
-    if let Some(linked) = linked.filter(|_| super::super::linked::relinks()) {
+    if let Some(mut linked) = linked.filter(|_| super::super::linked::relinks()) {
         let slot = Arc::clone(slot);
         super::super::async_make::submit_to(super::super::async_make::Lane::Background, Box::new(move || {
             let Some(queue) = crate::record::shared() else { return };
@@ -123,7 +123,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
                         victory_vulkan::stream::handles::pipeline_raw(better.handle()),
                         topology,
                         "state=dynamic link=optimized".to_owned(),
-                        linked.stages.clone(),
+                        std::mem::take(&mut linked.stages),
                     );
                     let _ = slot.better.set(Arc::new(better));
                     super::super::vk_cache::save_soon();

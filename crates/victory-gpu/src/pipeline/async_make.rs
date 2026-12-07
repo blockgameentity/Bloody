@@ -146,15 +146,17 @@ impl Lane {
     }
 }
 
-/// Serializes giant compute shader compiles (> 512 KiB SPIR-V) so
-/// `libnvidia-glcore` only holds one giant compute IR graph at a time.
+/// Serializes giant compute shader compiles (> 224 KiB SPIR-V) and background
+/// LTO relinks so `libnvidia-glcore` does not hold multiple 200-400 MiB IR
+/// graphs in `other.anon` simultaneously.
 pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
     static BIG_COMPILE: Mutex<()> = Mutex::new(());
     BIG_COMPILE.lock()
 }
 
-/// Serializes giant graphics/mesh shader compiles and LTO relinks separately
-/// from [`big_compile_lock`] so a slow compute compile cannot stall graphics.
+/// Serializes foreground giant graphics/mesh shader compiles separately from
+/// [`big_compile_lock`] so a slow compute compile or background LTO relink
+/// cannot stall interactive graphics.
 pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
     static BIG_GRAPHICS_COMPILE: Mutex<()> = Mutex::new(());
     BIG_GRAPHICS_COMPILE.lock()

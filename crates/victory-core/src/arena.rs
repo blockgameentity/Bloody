@@ -136,6 +136,26 @@ pub fn register_heap_purge(purge: fn()) {
     let _ = HEAP_PURGE.set(purge);
 }
 
+/// Returns free glibc heap pages (`malloc_trim(0)`) to the OS without purging
+/// thread-local allocators.
+fn trim_glibc() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+/// Purges only the calling thread's registered allocator heap (for example
+/// mimalloc's `mi_collect(true)`).
+fn purge_thread_heap() {
+    if let Some(purge) = HEAP_PURGE.get() {
+        purge();
+    }
+}
+
 /// Returns free glibc heap pages (`malloc_trim(0)`) and any registered
 /// allocator's unused segments (e.g. mimalloc) to the OS.
 ///
@@ -145,37 +165,73 @@ pub fn trim() {
     if !trim_enabled() {
         return;
     }
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        let _ = malloc_trim(0);
-    }
-    if let Some(purge) = HEAP_PURGE.get() {
-        purge();
-    }
+    trim_glibc();
+    purge_thread_heap();
 }
 
-/// Minimum gap between rate-limited [`trim_soon`] calls.
+/// Minimum gap between rate-limited [`trim_soon`] and [`trim_thread_soon`] calls.
 const TRIM_INTERVAL_MS: u64 = 2_000;
 
-/// Rate-limited [`trim`] (at most once every 2 s) for frequent callers like
-/// `XMemVirtualFree`, `ucrt_heap::free`, small pipeline compiles, and cache saves.
-pub fn trim_soon() {
+fn elapsed_ms() -> u64 {
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Rate-limited [`trim`] (at most once every 2 s globally for `malloc_trim(0)`,
+/// and once every 2 s *per thread* for the registered heap purge) for frequent
+/// callers like `XMemVirtualFree`, `ucrt_heap::free`, small pipeline compiles,
+/// and cache saves.
+pub fn trim_soon() {
+    use std::sync::atomic::AtomicU64;
 
     if !trim_enabled() {
         return;
     }
-    static START: OnceLock<Instant> = OnceLock::new();
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let now_ms = elapsed_ms();
     if should_trim_at(now_ms, &LAST_MS, TRIM_INTERVAL_MS) {
-        trim();
+        trim_glibc();
     }
+    // `mi_collect(true)` only purges the calling thread's mimalloc heap, so a
+    // process-wide throttle would leave worker pools (`dstorage-*`, `pipeline-*`)
+    // retaining freed segments indefinitely.
+    trim_thread_soon();
+}
+
+/// Rate-limited per-thread heap purge (at most once every 2 s *per thread*).
+///
+/// Call from worker pools after temporary allocations are dropped so idle
+/// threads return unused mimalloc segments to the OS without contending on a
+/// process-wide `malloc_trim(0)`.
+pub fn trim_thread_soon() {
+    use std::cell::Cell;
+
+    if !trim_enabled() {
+        return;
+    }
+    thread_local! {
+        static LAST_MS: Cell<u64> = const { Cell::new(0) };
+    }
+    let now_ms = elapsed_ms();
+    let should_purge = LAST_MS.with(|cell| {
+        let prev = cell.get();
+        if should_trim_thread_at(prev, now_ms, TRIM_INTERVAL_MS) {
+            cell.set(now_ms.max(1));
+            true
+        } else {
+            false
+        }
+    });
+    if should_purge {
+        purge_thread_heap();
+    }
+}
+
+fn should_trim_thread_at(prev_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
+    prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= interval_ms
 }
 
 fn should_trim_at(now_ms: u64, last_ms: &std::sync::atomic::AtomicU64, interval_ms: u64) -> bool {
@@ -280,6 +336,33 @@ mod tests {
         assert!(!should_trim_at(1_999, &last, 2_000));
         assert!(should_trim_at(2_001, &last, 2_000));
         assert!(!should_trim_at(2_500, &last, 2_000));
+    }
+
+    #[test]
+    fn per_thread_trim_schedule_respects_interval_and_first_call() {
+        assert!(should_trim_thread_at(0, 0, 2_000));
+        assert!(!should_trim_thread_at(1, 500, 2_000));
+        assert!(!should_trim_thread_at(1, 2_000, 2_000));
+        assert!(should_trim_thread_at(1, 2_001, 2_000));
+    }
+
+    #[test]
+    fn trim_thread_soon_runs_independently_per_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_purge() {
+            PURGE_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        register_heap_purge(count_purge);
+        let before = PURGE_CALLS.load(Ordering::Relaxed);
+        std::thread::spawn(|| {
+            trim_thread_soon();
+            // Second immediate call on the same thread is rate-limited.
+            trim_thread_soon();
+        })
+        .join()
+        .expect("join thread");
+        assert!(PURGE_CALLS.load(Ordering::Relaxed) >= before + 1);
     }
 
     #[test]

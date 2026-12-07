@@ -74,7 +74,10 @@ impl Linked {
     /// pipeline the driver would have compiled whole.
     pub(super) fn optimized(&self, device: &Device, layout: &Layout) -> Result<Pipeline, String> {
         let parts: Vec<&Pipeline> = self.parts.iter().map(|part| &part.pipeline).collect();
-        let _big_guard = self.big.then(super::async_make::big_graphics_compile_lock);
+        // Background LTO relinks run off `Lane::Background` with zero waiting
+        // draws; share `big_compile_lock()` so they never stack 300 MiB driver
+        // IR graphs on top of an active `GiantCompute` compile.
+        let _big_guard = self.big.then(super::async_make::big_compile_lock);
         let result = library::link(
             device,
             layout,
