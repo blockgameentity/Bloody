@@ -26,6 +26,12 @@ Notes for anyone — human or agent — working in this repository.
   test anywhere. Graphics is Vulkan everywhere: `victory-shaders` → SPIR-V,
   `victory-vulkan` draws it.
 
+## Project Goal
+
+Accelerate progression as fast as possible — optimizations and performance
+improvements, bug fixes, crash fixes, no black screen, and no GPU freezes,
+stalls, or faults.
+
 ## The GPU is the user's desktop: never take it down
 
 The RTX 4090 that runs the title also runs the user's Wayfire session (all four
@@ -47,24 +53,18 @@ monitors are on it; the i7-14700K's Intel iGPU drives none). It was lost
   an `nvidia-smi` stuck in the driver and never wrote a report.
 
 So a driver that has had card-level trouble or MMU faults is **suspect until a
-reboot**. The guard counts per boot, but **the boot-wide lock is removed**
-(user decision, 2026-12-05: it made GPU work hostage to any earlier mistake in
-the boot). `victory-soak gpu-check` now reports this boot's history and exits 0.
+reboot**. Per-boot lockouts (`gpu.STOP` / `gpu-check` blocks) were **removed**
+by user decision so earlier mistakes do not block subsequent work; `scripts/gpu`
+now does **`flock`-only serialization** across worktrees (recording `gpu.holder`
+and delegating to `scripts/shell`), while `report.txt` still logs any
+`kernel Xid` lines that occurred during the run's time window.
 Rules:
 
-- **`victory-soak gpu-check` before any GPU work that is not a soak** (device
-  tests, gate tests, `victory precompile`, `vulkaninfo` probes). Every soak run
-  makes the same check itself. It reads this boot's kernel log and the strike
-  ledger `~/.cache/victory/gpu.strikes` (`gpu_strikes.rs`) and prints what it
-  finds — card-level lines, and faulting/frozen runs — but never refuses. Read
-  the note before starting a run: a boot with card-level trouble is still a
-  reason to stop and tell the user.
 - During a run the soak stops the child at the first card-level kernel line or
-  a fault of its own process, records a strike for a frozen timeline, stops
-  asking `nvidia-smi` once the run is in GPU trouble (every `nvidia-smi` call
-  has a 10 s deadline; one that does not answer is card-level), and a child
-  still alive 5 s after SIGKILL (stuck tearing down a hung channel) is
-  card-level.
+  a fault of its own process, stops asking `nvidia-smi` once the run is in GPU
+  trouble (every `nvidia-smi` call has a 10 s deadline; one that does not
+  answer is card-level), and a child still alive 5 s after SIGKILL (stuck
+  tearing down a hung channel) is card-level.
 - **Card-level signs end all GPU work until a reboot** and get reported to the
   user at once: `vkCreateDevice` failing, Xid 8/62/79/119/120/154/175, `GPU is
   probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB
@@ -77,12 +77,8 @@ Rules:
   switch is not a fix: `ab-off2` was the "safe" side of an A/B and took the card.
 - **One GPU run at a time unless measured otherwise**; no `--parallel` above 2,
   never two agents with GPU runs at once. **Agents run every GPU command
-  through `scripts/gpu <cmd>`** (in place of `scripts/shell`): an flock shared
-  by all worktrees, `gpu-check` from the **main checkout's** `victory-soak`
-  first, and afterwards a card-level kernel line writes
-  `~/.cache/victory/gpu.STOP` (stamped with the boot id; a reboot sets it
-  aside). Exit 97/98/99 = stop GPU work and report. A worktree branched before
-  the per-boot guard merges `main` before its next GPU run.
+  through `scripts/gpu <cmd>`** (in place of `scripts/shell`) to hold the
+  shared `flock` across all worktrees.
 - **Gate tests are opt-in** (`VICTORY_GATES=G1,G2`); G3 (dma-buf alias of ReBAR)
   is `#[ignore]`d: it faulted the card. **Host image copy runs BAR1 out after
   ~26k textures** (every game load past ~40 s, and one at ~23 s: `rd-on1`, 2026-12-04 03:46 -- no game loads until BAR1 growth is fixed); the guard stops the run at the
@@ -175,6 +171,18 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--cpu` | profile the *harness* with `hotpath` (off by default) |
 | `--diff <report.json>` | before/after of verdict, device lost, picture colours, etc. — use it for commit messages. With captures on both sides it also prints `diff picture  N px moved ... bbox` (RGB as shown, alpha ignored) and writes `picture-diff.png` (moves in magenta) |
 | `--bisect-hidden default\|VAR=v;VAR=v` | the ladder for content that is drawn but missing: baseline, a second baseline (the run's own noise), one run per switch (default `DEPTH_TEST=off`, `SCISSOR_TEST=full`, `BARRIER_TEST=skip`, `HEAP_SYNC=0`), `--parallel` at a time; each diffed against the baseline; verdict in `bisect-hidden.txt`. `INCONCLUSIVE` = two plain runs already differ: measure the flake with `--repeat` first |
+| `--max-pss MiB` | alias for `--max-rss MiB`: enforces the child memory ceiling in MiB |
+| `--seed-data <dir>` | copies a saved data/profile directory into a fresh temp `VICTORY_DATA_DIR` outside the repo (keeps the seed clean and bypasses first-run setup) |
+| `--warm-from <path>` | pre-warms the shader cache across all CPU cores (`victory translate --warm`) from a `hot-shaders.txt` file, `run-*.log`, or previous `--out` directory; every soak writes `<out>/hot-shaders.txt` |
+| `--golden <ref.png>` | compares captured `shown.png` against `<ref.png>`, reports `golden diff` pixel delta + bbox in `report.txt`/`report.json`, and writes `golden-diff.png` |
+| `VICTORY_PASS_TARGETS=1` / `passes.md` | dumps offscreen render-pass targets on frame captures and writes `<out>/passes.md` with per-target `non-zero %`, `NaN`/`Inf`/`neg` pixel counts, and min/max channel + luma stats (`VICTORY_SCREENSHOT_KEEP=1` keeps `frame-*.png`) |
+| `VICTORY_SKIP_SHADERS=<hash,...>` / `VICTORY_STOP_AFTER_PASS=<N>` | zero-rebuild draw/dispatch isolator: skips draws/dispatches matching bound shader hashes or occurring after pass `#N` |
+| `VICTORY_DUMP_BUFFER=<0xADDR:count[:f32\|u32],...>` | inspects guest buffer words during `--frame-dump` |
+
+- **Progression & triage telemetry:**
+  - **`report.txt` / `report.json` Top-10 GPU triage (`triage`):** summarizes the 10 slowest shaders (with `VICTORY_GPU_TIMESTAMPS=1`) plus null/uncompiled pipelines.
+  - **`indirect_stats`:** logs `execute_indirect` total vs non-zero call counts every 10 s and in `counters-*.json` (`VICTORY_INDIRECT_STATS=0` disables).
+  - **100%-coverage RDNA2-vs-SPIR-V differential fuzzer:** `crates/victory-spirv-emit/src/emitter/tests_diff*.rs` fuzzes scalar, vector, bitfield, 16-bit/packed, double, compare, SDWA, and DPP/cross-lane instructions against `victory-isa-ref` / ISA semantics (`scripts/shell cargo nextest run -p victory-spirv -p victory-spirv-emit -p victory-isa-ref`).
 
 - **Stalls** are classified `DEADLOCK (0% CPU)` / `SPIN-LOOP` / `BUSY` from a
   150 ms CPU/disk sample; thread stacks (`.pdata`-resolved, host frames via
