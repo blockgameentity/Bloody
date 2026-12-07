@@ -45,6 +45,7 @@ mod ahead;
 mod alias_rt;
 #[cfg(windows)]
 mod ambient;
+mod gpu_time;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

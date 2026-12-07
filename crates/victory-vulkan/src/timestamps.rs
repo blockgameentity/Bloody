@@ -1,8 +1,13 @@
-//! O0.1: Per-submission GPU timestamp query pool (`VICTORY_GPU_TIMESTAMPS=1`).
+//! GPU time per pipeline (`VICTORY_GPU_TIMESTAMPS=1`).
 //!
-//! Allocates a 2048-slot `VK_QUERY_TYPE_TIMESTAMP` pool for recording GPU
-//! pass/dispatch/detile start+end ticks via `vkCmdWriteTimestamp2` and
-//! resolving elapsed milliseconds using `limits.timestamp_period`.
+//! One `VK_QUERY_TYPE_TIMESTAMP` pool per command buffer. [`Stream::record_with`]
+//! (crate::stream::Stream::record_with) writes a mark at the start of the
+//! buffer, before every pipeline bind and at the end; the time between two
+//! marks is when the GPU finished the commands in between (`ALL_COMMANDS`),
+//! and it is charged to the pipeline bound at the first of them. That covers
+//! every draw, dispatch, barrier and pass load/store without pass bookkeeping
+//! and fits in [`POOL_SLOTS`] marks per buffer (the rest are counted, not
+//! timed). The owner reads the pool back once the submission has completed.
 
 use std::sync::OnceLock;
 
@@ -10,10 +15,13 @@ use ash::vk;
 
 use crate::device::Device;
 
-/// Number of timestamp slots per pool (1024 paired start/end spans).
+/// Number of timestamp slots per pool: marks per command buffer.
 pub const POOL_SLOTS: u32 = 2048;
 
-/// Whether O0.1 GPU timestamps are enabled (`VICTORY_GPU_TIMESTAMPS=1`).
+/// The label of the interval before the buffer's first bind.
+pub const START: u64 = u64::MAX - 1;
+
+/// Whether GPU timestamps are enabled (`VICTORY_GPU_TIMESTAMPS=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMESTAMPS").is_some_and(|v| v == "1"))
@@ -26,13 +34,25 @@ pub fn ticks_to_ms(start: u64, end: u64, period_ns: f32) -> f64 {
     (delta * f64::from(period_ns)) * 1e-6
 }
 
-/// Owned `VkQueryPool` for GPU timestamps.
+/// The intervals between consecutive marks, each charged to the label of the
+/// mark that opened it: `(label, ms)`.
+pub fn intervals(labels: &[u64], ticks: &[u64], period_ns: f32) -> Vec<(u64, f64)> {
+    labels
+        .iter()
+        .zip(ticks.windows(2))
+        .map(|(&label, pair)| (label, ticks_to_ms(pair[0], pair[1], period_ns)))
+        .collect()
+}
+
+/// Owned `VkQueryPool` of marks for one command buffer.
 pub struct TimestampPool {
     device: ash::Device,
     pool: vk::QueryPool,
     period_ns: f32,
-    next: u32,
-    spans: Vec<(&'static str, u32, u32)>,
+    /// What each written mark opens: a pipeline handle, or [`START`].
+    labels: Vec<u64>,
+    /// Marks that did not fit in this buffer's pool.
+    overflow: u64,
 }
 
 impl TimestampPool {
@@ -45,83 +65,64 @@ impl TimestampPool {
         let pool = unsafe { device.device().create_query_pool(&info, None) }
             .map_err(|e| format!("vkCreateQueryPool (timestamps): {e}"))?;
         // SAFETY: `physical()` belongs to `instance()`.
-        let props = unsafe {
-            device
-                .instance()
-                .get_physical_device_properties(device.physical())
-        };
+        let props = unsafe { device.instance().get_physical_device_properties(device.physical()) };
         Ok(Self {
             device: device.device().clone(),
             pool,
             period_ns: props.limits.timestamp_period,
-            next: 0,
-            spans: Vec::new(),
+            labels: Vec::new(),
+            overflow: 0,
         })
     }
 
-    /// Resets the pool at the start of a command buffer.
+    /// Resets the pool at the start of a command buffer and writes the first
+    /// mark.
     pub fn reset(&mut self, cb: vk::CommandBuffer) {
-        self.next = 0;
-        self.spans.clear();
+        self.labels.clear();
+        self.overflow = 0;
         // SAFETY: `cb` is recording and outside a render pass.
         unsafe { self.device.cmd_reset_query_pool(cb, self.pool, 0, POOL_SLOTS) };
+        self.mark(cb, START);
     }
 
-    /// Writes a `TOP_OF_PIPE` start timestamp and returns its query index.
-    pub fn begin_span(&mut self, cb: vk::CommandBuffer) -> Option<u32> {
-        if self.next + 2 > POOL_SLOTS {
-            return None;
+    /// Writes a mark: the commands recorded after it, up to the next mark, are
+    /// charged to `label`. Allowed inside a rendering pass.
+    pub fn mark(&mut self, cb: vk::CommandBuffer, label: u64) {
+        let q = self.labels.len() as u32;
+        if q >= POOL_SLOTS {
+            self.overflow += 1;
+            return;
         }
-        let q = self.next;
-        self.next += 1;
         // SAFETY: `cb` is recording and `q < POOL_SLOTS`.
         unsafe {
             self.device
-                .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::TOP_OF_PIPE, self.pool, q);
+                .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, q);
         }
-        Some(q)
+        self.labels.push(label);
     }
 
-    /// Writes a `BOTTOM_OF_PIPE` end timestamp paired with `start_q`.
-    pub fn end_span(&mut self, cb: vk::CommandBuffer, label: &'static str, start_q: u32) {
-        if self.next >= POOL_SLOTS {
-            return;
-        }
-        let end_q = self.next;
-        self.next += 1;
-        // SAFETY: `cb` is recording and `end_q < POOL_SLOTS`.
-        unsafe {
-            self.device.cmd_write_timestamp2(
-                cb,
-                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                self.pool,
-                end_q,
-            );
-        }
-        self.spans.push((label, start_q, end_q));
+    /// Closes the last interval: the buffer's final mark.
+    pub fn finish(&mut self, cb: vk::CommandBuffer) {
+        self.mark(cb, START);
     }
 
-    /// Resolves all recorded spans after the submission has completed on GPU.
-    pub fn resolve(&self) -> Result<Vec<(&'static str, f64)>, String> {
-        if self.next == 0 {
-            return Ok(Vec::new());
+    /// Marks that did not fit.
+    pub fn overflow(&self) -> u64 {
+        self.overflow
+    }
+
+    /// Reads the marks back once the submission has completed: `(label, ms)`
+    /// per interval, or `None` while any is not available (a buffer whose
+    /// recording failed part way, or one not yet run). Never waits.
+    pub fn resolve(&self) -> Option<Vec<(u64, f64)>> {
+        let n = self.labels.len();
+        if n < 2 {
+            return Some(Vec::new());
         }
-        let mut raw = vec![0u64; self.next as usize];
-        // SAFETY: `raw` holds `self.next` u64s and `self.next <= POOL_SLOTS`.
-        unsafe {
-            self.device.get_query_pool_results(
-                self.pool,
-                0,
-                &mut raw,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        }
-        .map_err(|e| format!("vkGetQueryPoolResults (timestamps): {e}"))?;
-        Ok(self
-            .spans
-            .iter()
-            .map(|&(label, s, e)| (label, ticks_to_ms(raw[s as usize], raw[e as usize], self.period_ns)))
-            .collect())
+        let mut raw = vec![0u64; n];
+        // SAFETY: `raw` holds `n` u64s and `n <= POOL_SLOTS`.
+        unsafe { self.device.get_query_pool_results(self.pool, 0, &mut raw, vk::QueryResultFlags::TYPE_64) }.ok()?;
+        Some(intervals(&self.labels[..n - 1], &raw, self.period_ns))
     }
 }
 
@@ -141,5 +142,12 @@ mod tests {
         // 1 ns/tick, 1_500_000 ticks = 1.5 ms
         assert!((ticks_to_ms(100, 1_500_100, 1.0) - 1.5).abs() < 1e-6);
         assert_eq!(ticks_to_ms(500, 100, 1.0), 0.0);
+    }
+
+    #[test]
+    fn each_interval_is_charged_to_the_mark_that_opened_it() {
+        // start, bind A, bind B, end: three intervals.
+        let got = intervals(&[START, 0xA, 0xB], &[0, 1_000_000, 4_000_000, 4_500_000], 1.0);
+        assert_eq!(got, vec![(START, 1.0), (0xA, 3.0), (0xB, 0.5)]);
     }
 }

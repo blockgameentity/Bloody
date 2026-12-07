@@ -116,6 +116,9 @@ pub struct Recorder {
     /// and the ring owns the `Device`. A timeline dropped after it would
     /// destroy its semaphore on a dead device.
     timeline: std::sync::Arc<Timeline>,
+    /// GPU time marks per ring slot (`VICTORY_GPU_TIMESTAMPS=1`, [`crate::gpu_time`]):
+    /// before `ring` too, its query pools are destroyed on the live device.
+    timing: crate::gpu_time::Slots,
     ring: Ring,
     /// The value the queue will signal next, so a caller does not track it.
     next: u64,
@@ -206,6 +209,7 @@ impl Recorder {
             next: 0,
             slots: slots as usize,
             slot_values: vec![0; slots as usize],
+            timing: crate::gpu_time::Slots::default(),
             last_submit: None,
             lost: false,
         })
@@ -359,7 +363,8 @@ impl Recorder {
             {
                 self.wait(used)?;
             }
-            self.ring.record(slot, |commands| stream.record(commands))?;
+            let timing = self.timing.take(self.ring.device(), slot);
+            self.ring.record(slot, |commands| stream.record_with(commands, timing))?;
         }
         let slots: Vec<usize> = (0..streams.len()).collect();
         if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {

@@ -740,6 +740,20 @@ impl Stream {
     /// error a replay can raise is an extension the device does not have, and
     /// it names the command that needed it.
     pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        self.record_with(commands, None)
+    }
+
+    /// [`record`](Self::record), with GPU time marks in `timing` (see
+    /// [`crate::timestamps`]): one at the start, one before each pipeline
+    /// bind, one at the end.
+    pub fn record_with(
+        &self,
+        commands: &CommandBuffer<'_>,
+        mut timing: Option<&mut crate::timestamps::TimestampPool>,
+    ) -> Result<(), String> {
+        if let Some(t) = timing.as_deref_mut() {
+            t.reset(commands.raw());
+        }
         // A graphics bind is issued *after* the pass opens, not before it.
         //
         // The console records `SetPipelineState` and `OMSetRenderTargets` in
@@ -772,6 +786,9 @@ impl Stream {
         for (command_index, command) in self.commands.iter().enumerate() {
             if !crate::bisect::enabled(command, command_index) {
                 continue;
+            }
+            if let (Some(t), Command::BindPipeline { pipeline, .. }) = (timing.as_deref_mut(), command) {
+                t.mark(commands.raw(), vk::Handle::as_raw(*pipeline));
             }
             let opens = matches!(
                 command,
@@ -980,6 +997,9 @@ impl Stream {
                 commands.end_rendering();
             }
             crate::copy_memory::record_run(commands, &run);
+        }
+        if let Some(t) = timing {
+            t.finish(commands.raw());
         }
         Ok(())
     }

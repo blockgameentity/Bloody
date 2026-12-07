@@ -1,0 +1,118 @@
+//! GPU time by pipeline (`VICTORY_GPU_TIMESTAMPS=1`): which shaders the card
+//! spends its time in.
+//!
+//! The recorder gives each ring slot a [`TimestampPool`]
+//! (`victory_vulkan::timestamps`), records its streams with marks at every
+//! pipeline bind, and reads the slot's marks back when the slot is reused --
+//! after the submission that used it has been waited for, so reading back
+//! never stalls. Every [`WINDOW`] the busiest pipelines of the window are
+//! logged (`GPU time by pipeline`), named by their shaders
+//! (`frame_dump::write_label`).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use victory_vulkan::timestamps::{self, TimestampPool};
+
+/// How often the busiest pipelines are logged.
+const WINDOW: Duration = Duration::from_secs(5);
+
+/// How many pipelines a log line names.
+const TOP: usize = 12;
+
+/// One pool per ring slot, and whether its marks are still to be read.
+#[derive(Default)]
+pub(crate) struct Slots {
+    pools: Vec<Option<TimestampPool>>,
+    pending: Vec<bool>,
+}
+
+impl Slots {
+    /// The pool to record `slot` with, after charging what it measured last
+    /// time. `None` when timestamps are off or no pool can be made. The
+    /// caller has waited for the submission that last used `slot`.
+    pub(crate) fn take(&mut self, device: &victory_vulkan::device::Device, slot: usize) -> Option<&mut TimestampPool> {
+        if !timestamps::enabled() {
+            return None;
+        }
+        if self.pools.len() <= slot {
+            self.pools.resize_with(slot + 1, || None);
+            self.pending.resize(slot + 1, false);
+        }
+        if std::mem::take(&mut self.pending[slot])
+            && let Some(pool) = &self.pools[slot]
+        {
+            charge(pool);
+        }
+        if self.pools[slot].is_none() {
+            match TimestampPool::new(device) {
+                Ok(pool) => self.pools[slot] = Some(pool),
+                Err(why) => {
+                    tracing::warn!(%why, "GPU timestamps: no query pool");
+                    return None;
+                }
+            }
+        }
+        self.pending[slot] = true;
+        self.pools[slot].as_mut()
+    }
+}
+
+struct Window {
+    began: Instant,
+    by_pipeline: HashMap<u64, (f64, u64)>,
+    overflow: u64,
+}
+
+static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
+
+/// Adds a completed buffer's intervals to the window, and logs the window
+/// once it is [`WINDOW`] old.
+fn charge(pool: &TimestampPool) {
+    let Some(intervals) = pool.resolve() else {
+        return;
+    };
+    let mut guard = WINDOW_NOW.lock();
+    let window = guard.get_or_insert_with(|| Window {
+        began: Instant::now(),
+        by_pipeline: HashMap::new(),
+        overflow: 0,
+    });
+    for (label, ms) in intervals {
+        let entry = window.by_pipeline.entry(label).or_default();
+        entry.0 += ms;
+        entry.1 += 1;
+    }
+    window.overflow += pool.overflow();
+    if window.began.elapsed() < WINDOW {
+        return;
+    }
+    let done = guard.take().expect("the window was just filled");
+    drop(guard);
+    log(&done);
+}
+
+fn log(window: &Window) {
+    let secs = window.began.elapsed().as_secs_f64();
+    let total: f64 = window.by_pipeline.values().map(|(ms, _)| ms).sum();
+    let mut busiest: Vec<_> = window.by_pipeline.iter().collect();
+    busiest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let mut top = String::new();
+    for (&label, &(ms, n)) in busiest.into_iter().take(TOP) {
+        use std::fmt::Write;
+        let _ = write!(top, "\n    {ms:9.1} ms {:5.1}% x{n:<6} ", 100.0 * ms / total.max(1e-9));
+        match label {
+            timestamps::START => top.push_str("(before the first bind / after the last)"),
+            0 => top.push_str("(no pipeline bound)"),
+            _ => crate::frame_dump::write_label(&mut top, label),
+        }
+    }
+    tracing::info!(
+        window_s = format_args!("{secs:.1}"),
+        gpu_ms = format_args!("{total:.0}"),
+        busy = format_args!("{:.0}%", 100.0 * total / (secs * 1e3)),
+        unmarked_binds = window.overflow,
+        "GPU time by pipeline:{top}"
+    );
+}
