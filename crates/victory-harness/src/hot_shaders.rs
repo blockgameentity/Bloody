@@ -189,6 +189,9 @@ pub fn warm_from(options: &Options) -> Result<()> {
     if std::env::var_os("VICTORY_HOST_MAX_WAVE").is_none() {
         cmd.env("VICTORY_HOST_MAX_WAVE", "32");
     }
+    if std::env::var_os("VICTORY_HOST_WAVE").is_none() {
+        cmd.env("VICTORY_HOST_WAVE", "32");
+    }
     println!(
         "warm-from     {} ({jobs} threads via {})",
         hot_file.display(),

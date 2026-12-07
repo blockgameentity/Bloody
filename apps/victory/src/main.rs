@@ -529,8 +529,10 @@ fn main() -> Result<()> {
             {
                 victory_shader::emit::set_view_heap_limit(n);
             }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
+            // `VICTORY_HOST_MAX_WAVE=32` (or legacy `VICTORY_HOST_WAVE=32`):
+            // translate as for a GPU whose waves are at most 32 lanes.
+            if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE")
+                .or_else(|_| std::env::var("VICTORY_HOST_WAVE"))
                 .ok()
                 .and_then(|v| v.parse().ok())
             {

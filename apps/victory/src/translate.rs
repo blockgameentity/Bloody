@@ -186,6 +186,14 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         .and_then(|v| v.trim().parse::<u64>().ok());
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if victory_shader::emit::host_max_wave() == 0
+        && let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE")
+            .or_else(|_| std::env::var("VICTORY_HOST_WAVE"))
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        victory_shader::emit::set_host_max_wave(n);
+    }
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
@@ -238,7 +246,18 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                     began.elapsed().as_secs_f64()
                                 );
                             }
-                            let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
+                            let warmed = {
+                                #[cfg(windows)]
+                                {
+                                    victory_hle::modules::d3d12x::warm_shader(&bytes)
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    victory_shaders::fast_cache::precompile_container(&bytes)
+                                        .map(|was_there| !was_there)
+                                }
+                            };
+                            let which = match warmed {
                                 Ok(true) => 0,
                                 Ok(false) => 1,
                                 Err(_) => 2,
@@ -455,6 +474,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     }
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if victory_shader::emit::host_max_wave() == 0
+        && let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE")
+            .or_else(|_| std::env::var("VICTORY_HOST_WAVE"))
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        victory_shader::emit::set_host_max_wave(n);
+    }
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
