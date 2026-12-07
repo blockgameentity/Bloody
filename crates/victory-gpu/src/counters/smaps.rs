@@ -85,7 +85,7 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
             e.1 += v.pss * b / total;
         }
     }
-    if out.get("other.anon").is_some_and(|&(_, pss)| pss > (2 << 20)) {
+    if out.get("other.anon").is_some_and(|&(_, pss)| pss > (1 << 20)) {
         let mut big: Vec<(u64, u64, u64)> = vmas
             .iter()
             .filter(|v| backing(&v.path) == "anon" && v.pss > 4096 && overlap(v.start, v.end)[3] > 0)
@@ -99,6 +99,7 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
             .collect();
         tracing::info!(
             other_anon_mib = out["other.anon"].1 >> 10,
+            ucrt_heap_mib = victory_core::arena::ucrt_live_bytes() >> 20,
             vma_count = big.len(),
             top = %top.join(", "),
             "smaps: top other.anon VMAs"

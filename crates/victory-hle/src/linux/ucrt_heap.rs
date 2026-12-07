@@ -105,6 +105,8 @@ fn remember(block: *mut u8) {
     if block.is_null() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    victory_core::arena::record_ucrt_alloc(victory_core::arena::malloc_usable_size(block.cast()));
     let mut granted = GRANTED.lock();
     granted
         .get_or_insert_with(std::collections::HashSet::new)
@@ -120,6 +122,11 @@ fn forget(block: *mut u8) -> bool {
     let removed = set.remove(&(block as usize));
     if removed && set.capacity() > 4096 && set.len() * 4 < set.capacity() {
         set.shrink_to_fit();
+    }
+    drop(granted);
+    #[cfg(target_os = "linux")]
+    if removed {
+        victory_core::arena::record_ucrt_free(victory_core::arena::malloc_usable_size(block.cast()));
     }
     removed
 }

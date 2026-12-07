@@ -16,10 +16,10 @@
 //! for over 10 s, and every world pass drew nothing: `draws=4864 drawn=0`,
 //! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
-use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -28,38 +28,25 @@ type Job = Box<dyn FnOnce() + Send>;
 struct QueuedJob {
     priority: usize,
     seq: u64,
+    binds: Option<Arc<AtomicU64>>,
     job: Job,
 }
 
-impl PartialEq for QueuedJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.seq == other.seq
-    }
-}
-
-impl Eq for QueuedJob {}
-
-impl Ord for QueuedJob {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        // Max-heap by `BinaryHeap`: invert `(priority, seq)` so smaller
-        // priority runs first and equal priorities preserve FIFO order.
-        other
-            .priority
-            .cmp(&self.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-impl PartialOrd for QueuedJob {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
+impl QueuedJob {
+    fn effective_priority(&self) -> (usize, u64) {
+        let boost = self
+            .binds
+            .as_ref()
+            .map_or(0, |b| b.load(Ordering::Relaxed).min(64) as usize);
+        let rank = self.priority / boost.max(1);
+        (rank, self.seq)
     }
 }
 
 #[derive(Default)]
 struct Queue {
     front: VecDeque<Job>,
-    jobs: BinaryHeap<QueuedJob>,
+    jobs: Vec<QueuedJob>,
     next_seq: u64,
 }
 
@@ -72,16 +59,28 @@ impl Queue {
         self.front.push_front(job);
     }
 
-    fn push(&mut self, priority: usize, job: Job) {
+    fn push(&mut self, priority: usize, binds: Option<Arc<AtomicU64>>, job: Job) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.jobs.push(QueuedJob { priority, seq, job });
+        self.jobs.push(QueuedJob {
+            priority,
+            seq,
+            binds,
+            job,
+        });
     }
 
     fn pop(&mut self) -> Option<Job> {
-        self.front
-            .pop_front()
-            .or_else(|| self.jobs.pop().map(|entry| entry.job))
+        if let Some(job) = self.front.pop_front() {
+            return Some(job);
+        }
+        let best = self
+            .jobs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.effective_priority())
+            .map(|(idx, _)| idx)?;
+        Some(self.jobs.swap_remove(best).job)
     }
 }
 
@@ -139,7 +138,7 @@ impl Lane {
             // Cap concurrent pipeline compilers strictly so `libnvidia-glcore`
             // does not multiply transient multi-GiB compiler IR across threads.
             Lane::Graphics => 2,
-            Lane::Compute => 2,
+            Lane::Compute => 3,
             Lane::BigCompute => 1,
             Lane::GiantCompute => 1,
             Lane::Background => 1,
@@ -200,7 +199,15 @@ pub(crate) fn submit_to(lane: Lane, job: Job) {
 /// (with FIFO tie-breaking) so short compiles are not starved behind giant ones.
 pub(crate) fn submit_prioritized(lane: Lane, priority: usize, job: Job) {
     let pool = POOLS[lane.index()].get_or_init(|| start(lane));
-    pool.queue.lock().push(priority, job);
+    pool.queue.lock().push(priority, None, job);
+    pool.ready.notify_one();
+}
+
+/// Runs `job` on a worker of `lane`, dynamically boosting jobs whose shader
+/// continues to be bound every frame while waiting in the queue.
+pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU64>, job: Job) {
+    let pool = POOLS[lane.index()].get_or_init(|| start(lane));
+    pool.queue.lock().push(priority, Some(binds), job);
     pool.ready.notify_one();
 }
 
@@ -294,15 +301,19 @@ mod tests {
     fn queue_runs_smaller_priority_first_and_preserves_fifo_ties() {
         let mut q = Queue::default();
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let push = |q: &mut Queue, priority: usize, tag: &'static str| {
+        let push = |q: &mut Queue, priority: usize, binds: Option<Arc<AtomicU64>>, tag: &'static str| {
             let order = std::sync::Arc::clone(&order);
-            q.push(priority, Box::new(move || order.lock().push(tag)));
+            q.push(priority, binds, Box::new(move || order.lock().push(tag)));
         };
-        push(&mut q, 65_000, "big-1");
-        push(&mut q, 17_000, "med-1");
-        push(&mut q, 65_000, "big-2");
-        push(&mut q, 17_000, "med-2");
-        push(&mut q, 9_000, "small");
+        let hot = Arc::new(AtomicU64::new(1));
+        push(&mut q, 65_000, None, "big-1");
+        push(&mut q, 17_000, None, "med-1");
+        push(&mut q, 65_000, None, "big-2");
+        push(&mut q, 17_000, None, "med-2");
+        push(&mut q, 24_000, Some(Arc::clone(&hot)), "hot");
+        push(&mut q, 9_000, None, "small");
+        // Simulate hot shader being re-bound on subsequent frames while queued.
+        hot.store(4, Ordering::Relaxed);
         q.push_front(Box::new({
             let order = std::sync::Arc::clone(&order);
             move || order.lock().push("front")
@@ -312,7 +323,7 @@ mod tests {
         }
         assert_eq!(
             *order.lock(),
-            vec!["front", "small", "med-1", "med-2", "big-1", "big-2"]
+            vec!["front", "hot", "small", "med-1", "med-2", "big-1", "big-2"]
         );
     }
 }

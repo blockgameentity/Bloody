@@ -177,6 +177,50 @@ fn should_trim_at(now_ms: u64, last_ms: &std::sync::atomic::AtomicU64, interval_
             .is_ok()
 }
 
+static UCRT_LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Usable glibc allocation size for `ptr`, or `0` on non-GNU targets.
+pub fn malloc_usable_size(ptr: *const std::ffi::c_void) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_usable_size(ptr: *const std::ffi::c_void) -> usize;
+        }
+        // SAFETY: `ptr` is a live glibc `malloc` allocation.
+        unsafe { malloc_usable_size(ptr) }
+    }
+    #[cfg(not(target_env = "gnu"))]
+    {
+        0
+    }
+}
+
+pub fn record_ucrt_alloc(bytes: usize) {
+    if bytes > 0 {
+        UCRT_LIVE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn record_ucrt_free(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let delta = bytes as u64;
+    let mut cur = UCRT_LIVE_BYTES.load(Relaxed);
+    while let Err(next) = UCRT_LIVE_BYTES.compare_exchange_weak(cur, cur.saturating_sub(delta), Relaxed, Relaxed) {
+        cur = next;
+    }
+}
+
+/// Live bytes currently attributed to the guest UCRT `malloc` heap.
+pub fn ucrt_live_bytes() -> u64 {
+    UCRT_LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +269,16 @@ mod tests {
         assert!(!should_trim_at(1_999, &last, 2_000));
         assert!(should_trim_at(2_001, &last, 2_000));
         assert!(!should_trim_at(2_500, &last, 2_000));
+    }
+
+    #[test]
+    fn ucrt_live_bytes_tracks_alloc_and_free_saturating() {
+        let before = ucrt_live_bytes();
+        record_ucrt_alloc(4096);
+        assert_eq!(ucrt_live_bytes(), before + 4096);
+        record_ucrt_free(1024);
+        assert_eq!(ucrt_live_bytes(), before + 3072);
+        record_ucrt_free(3072);
+        assert_eq!(ucrt_live_bytes(), before);
     }
 }

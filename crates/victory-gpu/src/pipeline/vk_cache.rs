@@ -113,7 +113,7 @@ fn schedule_save(
             let began = Instant::now();
             let result = cache.save();
             drop(_save_guard);
-            victory_core::arena::trim_soon();
+            victory_core::arena::trim();
             if matches!(result, Ok(true)) {
                 *last_save.lock() = Some((Instant::now(), began.elapsed()));
                 if count_saves {
@@ -136,7 +136,7 @@ pub(crate) fn save_soon() {
         cache,
         &SCHEDULED,
         &LAST_SAVE,
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         "pipeline-cache-save",
         true,
     );
@@ -184,7 +184,7 @@ pub(crate) fn save_compute_soon() {
         cache,
         &COMPUTE_SCHEDULED,
         &LAST_COMPUTE_SAVE,
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         "compute-cache-save",
         false,
     );

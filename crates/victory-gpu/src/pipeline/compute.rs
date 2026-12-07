@@ -11,7 +11,7 @@
 //! every graphics pipeline, so its root arguments come out of the same ring.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -34,6 +34,8 @@ struct Slot {
     cell: OnceLock<Option<Arc<Pipeline>>>,
     /// A worker has been started for it (`super::async_make`).
     started: AtomicBool,
+    /// How many times a draw/dispatch asked for this pipeline while uncompiled.
+    binds: Arc<AtomicU64>,
 }
 
 /// Whether `shaders` is a compute pipeline.
@@ -63,31 +65,41 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // for graphics, the first bind starts the compile on a worker and every
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
+            slot.binds.fetch_add(1, Ordering::Relaxed);
             if !slot.started.swap(true, Ordering::AcqRel) {
                 let container_bytes = shader.container().len();
                 let shaders = shaders.to_vec();
                 let lane = lane_for_container(container_bytes);
-                super::async_make::submit_prioritized(
+                let binds = Arc::clone(&slot.binds);
+                super::async_make::submit_with_binds(
                     lane,
                     container_bytes,
-                    Box::new(move || build(slot, shaders, false)),
+                    binds,
+                    Box::new(move || build(slot, shaders, Some(lane))),
                 );
             }
             return None;
         }
         return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
     }
-    let made = slot.cell.get_or_init(|| match make(shaders, shader, true) {
+    let made = slot.cell.get_or_init(|| match make(shaders, shader, None) {
         Built::Done(made) => made,
-        Built::Giant => None,
+        Built::Requeue(..) => None,
     });
     made.as_ref().map(|pipeline| pipeline.bind_command())
 }
 
-/// Containers up to 16 KiB stay on `Lane::Compute` (2 workers) so core
+/// Containers up to 16 KiB start on `Lane::Compute` (3 workers) so core
 /// world lighting/culling/sky passes (8–14 KiB) do not starve behind 65 KiB RT
-/// shaders on the single `Lane::BigCompute` worker.
+/// shaders on `Lane::BigCompute`.
 const BIG_COMPUTE_CONTAINER: usize = 16 * 1024;
+/// Translated SPIR-V above this moves off `Lane::Compute` to `Lane::BigCompute`
+/// so multi-second 100–224 KiB compiles never block fast 30–100 ms passes.
+const BIG_SPIRV: usize = 96 * 1024;
+/// Translated SPIR-V above this moves to `Lane::GiantCompute` (1 worker) and
+/// acquires `big_compile_lock()`, keeping `libnvidia-glcore` from holding
+/// multiple multi-hundred-MiB IR graphs in `other.anon` simultaneously.
+const GIANT_SPIRV: usize = 224 * 1024;
 
 fn lane_for_container(bytes: usize) -> super::async_make::Lane {
     if bytes > BIG_COMPUTE_CONTAINER {
@@ -97,22 +109,40 @@ fn lane_for_container(bytes: usize) -> super::async_make::Lane {
     }
 }
 
-/// The worker half of an asynchronous compile: fills `slot`, or hands a giant
-/// translation to the giant lane so this lane's worker is free again (a
-/// giant waiting for `BIG_COMPILE` on a worker held every pipeline queued
-/// behind it, the culling kernels' small neighbours among them).
-fn build(slot: Made, shaders: Vec<Arc<Shader>>, giant_here: bool) {
+fn next_tier(
+    current: super::async_make::Lane,
+    spirv_bytes: usize,
+) -> Option<super::async_make::Lane> {
+    use super::async_make::Lane;
+    if current != Lane::GiantCompute && spirv_bytes > GIANT_SPIRV {
+        Some(Lane::GiantCompute)
+    } else if current == Lane::Compute && spirv_bytes > BIG_SPIRV {
+        Some(Lane::BigCompute)
+    } else {
+        None
+    }
+}
+
+/// The worker half of an asynchronous compile: fills `slot`, or hands a large/giant
+/// translation to `Lane::BigCompute`/`Lane::GiantCompute` so `Lane::Compute`
+/// stays unblocked for fast shaders.
+fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::Lane>) {
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return;
     };
-    match make(&shaders, shader, giant_here) {
+    match make(&shaders, shader, lane) {
         Built::Done(made) => {
             let _ = slot.cell.set(made);
         }
-        Built::Giant => super::async_make::submit_to(
-            super::async_make::Lane::GiantCompute,
-            Box::new(move || build(slot, shaders, true)),
-        ),
+        Built::Requeue(next, spirv_bytes) => {
+            let binds = Arc::clone(&slot.binds);
+            super::async_make::submit_with_binds(
+                next,
+                spirv_bytes,
+                binds,
+                Box::new(move || build(slot, shaders, Some(next))),
+            );
+        }
     }
 }
 
@@ -122,19 +152,20 @@ pub(crate) fn sets_command(offset: u32) -> Option<Command> {
     super::vulkan::sets_command_for(offset, victory_vulkan::stream::handles::compute())
 }
 
-/// SPIR-V above this is compiled on [`super::async_make::Lane::GiantCompute`].
-const GIANT_SPIRV: usize = 400 * 1024;
-
-/// What [`make`] did: built (or refused) the pipeline, or found it giant and
-/// left the compile to the giant lane.
+/// What [`make`] did: built (or refused) the pipeline, or deferred a heavy
+/// translation to a dedicated lane.
 enum Built {
     Done(Option<Arc<Pipeline>>),
-    Giant,
+    Requeue(super::async_make::Lane, usize),
 }
 
-/// Makes the pipeline; with `giant_here` false a giant translation is not
-/// compiled but answered [`Built::Giant`], before any module is created.
-fn make(shaders: &[Arc<Shader>], shader: &Shader, giant_here: bool) -> Built {
+/// Makes the pipeline; when `lane` is `Some`, heavy SPIR-V translations are
+/// moved off fast lanes before calling `vkCreateComputePipelines`.
+fn make(
+    shaders: &[Arc<Shader>],
+    shader: &Shader,
+    lane: Option<super::async_make::Lane>,
+) -> Built {
     let Some(queue) = crate::record::shared() else {
         return Built::Done(None);
     };
@@ -154,8 +185,8 @@ fn make(shaders: &[Arc<Shader>], shader: &Shader, giant_here: bool) -> Built {
                 return Built::Done(None);
             }
         };
-    if !giant_here && translation.spirv.len() > GIANT_SPIRV {
-        return Built::Giant;
+    if let Some(next) = lane.and_then(|cur| next_tier(cur, translation.spirv.len())) {
+        return Built::Requeue(next, translation.spirv.len());
     }
     if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
         let dir = std::path::PathBuf::from(dir);
@@ -234,5 +265,12 @@ mod tests {
         assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER), Lane::Compute);
         assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER + 1), Lane::BigCompute);
         assert_eq!(lane_for_container(65_000), Lane::BigCompute);
+
+        assert_eq!(next_tier(Lane::Compute, 64 * 1024), None);
+        assert_eq!(next_tier(Lane::Compute, BIG_SPIRV + 1), Some(Lane::BigCompute));
+        assert_eq!(next_tier(Lane::Compute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
+        assert_eq!(next_tier(Lane::BigCompute, BIG_SPIRV + 1), None);
+        assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
+        assert_eq!(next_tier(Lane::GiantCompute, GIANT_SPIRV + 1), None);
     }
 }
