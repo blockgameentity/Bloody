@@ -46,6 +46,7 @@ pub mod instance;
 pub mod loader;
 pub mod local_read;
 pub mod mirror;
+pub mod overlay;
 pub mod pipeline;
 pub mod pipeline_binary;
 pub mod pipeline_library;

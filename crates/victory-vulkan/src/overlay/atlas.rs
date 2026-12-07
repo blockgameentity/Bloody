@@ -1,0 +1,288 @@
+//! Glyph atlas packing and binary disk cache for the 2D overlay.
+//!
+//! Packs printable ASCII (`0x20..=0x7E`) plus a padded solid white texel block
+//! (for untextured solid rectangles) into a single `R8_UNORM` atlas. When a
+//! cache directory is provided, the rasterized atlas is persisted to
+//! `overlay-atlas-v1.bin` so subsequent launches skip rasterization.
+
+use std::path::{Path, PathBuf};
+
+use super::glyphs;
+
+/// First and last ASCII codepoints packed into the atlas (`0x20..=0x7E`).
+pub const FIRST_CHAR: u8 = 0x20;
+pub const LAST_CHAR: u8 = 0x7E;
+pub const GLYPH_COUNT: usize = (LAST_CHAR - FIRST_CHAR + 1) as usize;
+
+/// Default rasterization height in pixels (crisp at 1080p and 4K).
+pub const DEFAULT_PIXEL_HEIGHT: u32 = 28;
+
+const ATLAS_WIDTH: u32 = 512;
+const ATLAS_HEIGHT: u32 = 512;
+const CACHE_MAGIC: &[u8; 8] = b"VOVLATL1";
+
+/// Metrics and normalized atlas UVs for one ASCII glyph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlyphMetrics {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub width: f32,
+    pub height: f32,
+    pub bearing_x: f32,
+    pub bearing_y: f32,
+    pub advance: f32,
+}
+
+/// Which typeface populated a [`GlyphAtlas`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontSource {
+    BuiltInSans,
+}
+
+/// CPU-side R8 glyph atlas ready to upload once to Vulkan on first overlay draw.
+#[derive(Clone, Debug)]
+pub struct GlyphAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_height: u32,
+    pub line_height: f32,
+    pub white_uv: (f32, f32),
+    pub glyphs: [GlyphMetrics; GLYPH_COUNT],
+    pub pixels: Vec<u8>,
+    pub source: FontSource,
+}
+
+impl GlyphAtlas {
+    /// Builds the default built-in atlas at [`DEFAULT_PIXEL_HEIGHT`].
+    pub fn build_default() -> Self {
+        Self::build(DEFAULT_PIXEL_HEIGHT)
+    }
+
+    /// Loads the cached atlas from `cache_dir/overlay-atlas-v1.bin` if valid,
+    /// otherwise builds it and writes the cache file best-effort.
+    pub fn load_or_build(cache_dir: Option<&Path>, pixel_height: u32) -> Self {
+        if let Some(dir) = cache_dir {
+            let path = cache_file(dir);
+            if let Some(loaded) = Self::load_cache(&path, pixel_height) {
+                return loaded;
+            }
+            let built = Self::build(pixel_height);
+            let _ = built.save_cache(&path);
+            return built;
+        }
+        Self::build(pixel_height)
+    }
+
+    /// Rasterizes all 95 printable ASCII glyphs into a `512x512` R8 atlas.
+    pub fn build(pixel_height: u32) -> Self {
+        let width = ATLAS_WIDTH;
+        let height = ATLAS_HEIGHT;
+        let mut pixels = vec![0u8; (width * height) as usize];
+
+        // 4x4 solid white block at (1, 1)..(5, 5) with 1px transparent border
+        // so linear filtering at `white_uv` always reads 1.0.
+        for y in 1..5 {
+            for x in 1..5 {
+                pixels[(y * width + x) as usize] = 255;
+            }
+        }
+        let white_uv = (3.0 / width as f32, 3.0 / height as f32);
+
+        let mut glyphs = [GlyphMetrics::default(); GLYPH_COUNT];
+        let mut cur_x = 8u32;
+        let mut cur_y = 2u32;
+        let mut row_h = 0u32;
+        let pad = 2u32;
+
+        for idx in 0..GLYPH_COUNT {
+            let ch = (FIRST_CHAR + idx as u8) as char;
+            let g = glyphs::rasterize_builtin(ch, pixel_height);
+            if g.width > 0 && g.height > 0 {
+                if cur_x + g.width + pad > width {
+                    cur_x = 2;
+                    cur_y += row_h + pad;
+                    row_h = 0;
+                }
+                if cur_y + g.height + pad <= height {
+                    for gy in 0..g.height {
+                        let dst_row = ((cur_y + gy) * width + cur_x) as usize;
+                        let src_row = (gy * g.width) as usize;
+                        pixels[dst_row..dst_row + g.width as usize]
+                            .copy_from_slice(&g.pixels[src_row..src_row + g.width as usize]);
+                    }
+                    glyphs[idx] = GlyphMetrics {
+                        u0: cur_x as f32 / width as f32,
+                        v0: cur_y as f32 / height as f32,
+                        u1: (cur_x + g.width) as f32 / width as f32,
+                        v1: (cur_y + g.height) as f32 / height as f32,
+                        width: g.width as f32,
+                        height: g.height as f32,
+                        bearing_x: g.bearing_x,
+                        bearing_y: g.bearing_y,
+                        advance: g.advance,
+                    };
+                    cur_x += g.width + pad;
+                    row_h = row_h.max(g.height);
+                } else {
+                    glyphs[idx].advance = g.advance;
+                }
+            } else {
+                glyphs[idx].advance = g.advance;
+            }
+        }
+
+        Self {
+            width,
+            height,
+            pixel_height,
+            line_height: (pixel_height as f32 * 1.25).round(),
+            white_uv,
+            glyphs,
+            pixels,
+            source: FontSource::BuiltInSans,
+        }
+    }
+
+    /// Looks up metrics for `ch`, falling back to `'?'` for non-ASCII characters.
+    pub fn glyph(&self, ch: char) -> GlyphMetrics {
+        let code = ch as u32;
+        if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
+            self.glyphs[(code - u32::from(FIRST_CHAR)) as usize]
+        } else {
+            self.glyphs[(b'?' - FIRST_CHAR) as usize]
+        }
+    }
+
+    /// Measures the pixel width of `text` at `scale`.
+    pub fn measure_width(&self, text: &str, scale: f32) -> f32 {
+        text.chars().map(|ch| self.glyph(ch).advance * scale).sum()
+    }
+
+    /// Saves the rasterized atlas to `path` atomically (best-effort).
+    pub fn save_cache(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::with_capacity(32 + GLYPH_COUNT * 36 + self.pixels.len());
+        buf.extend_from_slice(CACHE_MAGIC);
+        buf.extend_from_slice(&self.width.to_le_bytes());
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.pixel_height.to_le_bytes());
+        buf.extend_from_slice(&self.line_height.to_le_bytes());
+        buf.extend_from_slice(&self.white_uv.0.to_le_bytes());
+        buf.extend_from_slice(&self.white_uv.1.to_le_bytes());
+        for g in &self.glyphs {
+            for f in [
+                g.u0,
+                g.v0,
+                g.u1,
+                g.v1,
+                g.width,
+                g.height,
+                g.bearing_x,
+                g.bearing_y,
+                g.advance,
+            ] {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&self.pixels);
+        let tmp = path.with_extension("bin.tmp");
+        std::fs::write(&tmp, &buf)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Loads a cached atlas from `path` if the header and `pixel_height` match.
+    pub fn load_cache(path: &Path, expected_pixel_height: u32) -> Option<Self> {
+        let data = std::fs::read(path).ok()?;
+        let header_len = 8 + 6 * 4 + GLYPH_COUNT * 9 * 4;
+        if data.len() < header_len || &data[..8] != CACHE_MAGIC {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap_or([0; 4]));
+        let f32_at = |o: usize| f32::from_le_bytes(data[o..o + 4].try_into().unwrap_or([0; 4]));
+        let width = u32_at(8);
+        let height = u32_at(12);
+        let pixel_height = u32_at(16);
+        if pixel_height != expected_pixel_height {
+            return None;
+        }
+        let expected_pixels = (width as usize).checked_mul(height as usize)?;
+        if data.len() != header_len + expected_pixels {
+            return None;
+        }
+        let line_height = f32_at(20);
+        let white_uv = (f32_at(24), f32_at(28));
+        let mut glyphs = [GlyphMetrics::default(); GLYPH_COUNT];
+        let mut off = 32;
+        for g in &mut glyphs {
+            *g = GlyphMetrics {
+                u0: f32_at(off),
+                v0: f32_at(off + 4),
+                u1: f32_at(off + 8),
+                v1: f32_at(off + 12),
+                width: f32_at(off + 16),
+                height: f32_at(off + 20),
+                bearing_x: f32_at(off + 24),
+                bearing_y: f32_at(off + 28),
+                advance: f32_at(off + 32),
+            };
+            off += 36;
+        }
+        let pixels = data[header_len..].to_vec();
+        Some(Self {
+            width,
+            height,
+            pixel_height,
+            line_height,
+            white_uv,
+            glyphs,
+            pixels,
+            source: FontSource::BuiltInSans,
+        })
+    }
+}
+
+fn cache_file(dir: &Path) -> PathBuf {
+    dir.join("overlay-atlas-v1.bin")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_covers_all_printable_ascii_and_roundtrips_cache() {
+        let atlas = GlyphAtlas::build_default();
+        assert_eq!(atlas.pixels.len(), (atlas.width * atlas.height) as usize);
+        // Solid white texel at (3, 3) is 255.
+        assert_eq!(atlas.pixels[(3 * atlas.width + 3) as usize], 255);
+        for code in FIRST_CHAR..=LAST_CHAR {
+            let ch = code as char;
+            let m = atlas.glyph(ch);
+            assert!(m.advance > 0.0, "advance must be positive for {ch:?}");
+            if ch != ' ' {
+                assert!(m.width > 0.0 && m.height > 0.0, "non-empty box for {ch:?}");
+                assert!(m.u0 >= 0.0 && m.u1 <= 1.0 && m.u0 < m.u1);
+                assert!(m.v0 >= 0.0 && m.v1 <= 1.0 && m.v0 < m.v1);
+            }
+        }
+        assert!(atlas.measure_width("Hello 120 FPS", 1.0) > 60.0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let loaded = GlyphAtlas::load_or_build(Some(dir.path()), DEFAULT_PIXEL_HEIGHT);
+        let cached = GlyphAtlas::load_or_build(Some(dir.path()), DEFAULT_PIXEL_HEIGHT);
+        assert_eq!(loaded.glyphs, cached.glyphs);
+        assert_eq!(loaded.pixels, cached.pixels);
+    }
+
+    #[test]
+    fn contour_rasterizer_fills_interior_and_leaves_exterior_zero() {
+        let square = vec![vec![(2.0, 2.0), (14.0, 2.0), (14.0, 14.0), (2.0, 14.0)]];
+        let bmp = glyphs::rasterize_contours(&square, 16, 16);
+        assert_eq!(bmp[0], 0);
+        assert_eq!(bmp[8 * 16 + 8], 255);
+    }
+}

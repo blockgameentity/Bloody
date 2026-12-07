@@ -31,6 +31,8 @@ pub struct WindowSink {
     /// the first presented frame (the hand a soak has).
     switches: Mutex<Vec<(std::time::Duration, victory_vulkan::PresentMode)>>,
     first: Mutex<Option<std::time::Instant>>,
+    /// Lazily-built glyph atlas for the 2D overlay (Rule 2: `None` while hidden).
+    atlas: Mutex<Option<victory_vulkan::overlay::GlyphAtlas>>,
 }
 
 impl WindowSink {
@@ -40,6 +42,7 @@ impl WindowSink {
             failures: 0.into(),
             switches: Mutex::new(switch_script()),
             first: Mutex::new(None),
+            atlas: Mutex::new(None),
         }
     }
 
@@ -101,7 +104,26 @@ impl Sink for WindowSink {
                 }
             }
         }
-        match presenter.present_image(source, title::shared().size()) {
+        let win_size = title::shared().size();
+        let test_spike = overlay_test_enabled();
+        let presented = if test_spike {
+            let mut atlas_slot = self.atlas.lock();
+            let atlas = atlas_slot.get_or_insert_with(load_overlay_atlas);
+            let list = victory_vulkan::overlay::OverlayDrawList::test_spike(atlas, win_size);
+            presenter.present_image_with_overlay(source, win_size, Some(&list), Some(atlas))
+        } else if victory_vulkan::overlay::has_provider() {
+            let mut atlas_slot = self.atlas.lock();
+            let atlas = atlas_slot.get_or_insert_with(load_overlay_atlas);
+            if let Some(list) = victory_vulkan::overlay::build_from_provider(atlas, win_size) {
+                presenter.present_image_with_overlay(source, win_size, Some(&list), Some(atlas))
+            } else {
+                presenter.present_image_with_overlay(source, win_size, None, None)
+            }
+        } else {
+            // Rule 2: zero allocations, zero atlas init, zero GPU work when hidden.
+            presenter.present_image_with_overlay(source, win_size, None, None)
+        };
+        match presented {
             Ok(_) => self.failures.store(0, Relaxed),
             Err(why) => {
                 let failed = self.failures.fetch_add(1, Relaxed) + 1;
@@ -189,6 +211,23 @@ pub fn host(main: Main) -> Hosted {
             }
         },
     }
+}
+
+/// `VICTORY_OVERLAY_TEST=1`: draws the Step 1 spike overlay on windowed frames.
+fn overlay_test_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_OVERLAY_TEST").as_deref() == Ok("1"))
+}
+
+fn load_overlay_atlas() -> victory_vulkan::overlay::GlyphAtlas {
+    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .map(|base| base.join("victory").join("overlay"));
+    victory_vulkan::overlay::GlyphAtlas::load_or_build(
+        cache_dir.as_deref(),
+        victory_vulkan::overlay::DEFAULT_PIXEL_HEIGHT,
+    )
 }
 
 /// `VICTORY_PRESENT_SWITCH`: `<seconds>:<fifo|mailbox|immediate|latest>,...`.

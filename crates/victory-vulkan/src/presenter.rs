@@ -21,6 +21,8 @@ use crate::swapchain::{Options, Status, Surface, Swapchain};
 
 mod blit;
 mod capture;
+mod overlay;
+mod overlay_spv;
 mod retire;
 pub mod stats;
 mod stream;
@@ -69,6 +71,8 @@ pub struct Presenter {
     acquire_fence: vk::Fence,
     /// An image acquired whose fence has not signalled yet, kept for the next frame.
     pending_acquire: Option<(usize, Status)>,
+    /// Lazily-initialized 2D overlay renderer (Rule 2: `None` until first non-empty draw).
+    overlay: Option<overlay::OverlayRenderer>,
     /// The surface, when this presenter made it (a window's): destroyed
     /// after the swapchain and before the device, which is the order its
     /// declaration gives. A struct drops its fields top to bottom, so the
@@ -179,6 +183,7 @@ impl Presenter {
             mode_wanted: None,
             acquire_fence: vk::Fence::null(),
             pending_acquire: None,
+            overlay: None,
             owned,
         };
         presenter.stats.mode = format!("{:?}", presenter.swapchain.present_mode());

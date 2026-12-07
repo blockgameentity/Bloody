@@ -87,6 +87,19 @@ impl Presenter {
     /// presents nothing and answers `Ok`). The title's thread blocks in the
     /// acquire, which with `FIFO` is the display's pacing.
     pub fn present_image(&mut self, source: Source, window: (u32, u32)) -> Result<Status, String> {
+        self.present_image_with_overlay(source, window, None, None)
+    }
+
+    /// Shows `source` in the window, optionally compositing a 2D overlay pass
+    /// after the blit when `overlay` is non-empty (Rule 2: zero overhead when
+    /// `None` or empty).
+    pub fn present_image_with_overlay(
+        &mut self,
+        source: Source,
+        window: (u32, u32),
+        overlay: Option<&crate::overlay::OverlayDrawList>,
+        atlas: Option<&crate::overlay::GlyphAtlas>,
+    ) -> Result<Status, String> {
         if source.layout == vk::ImageLayout::UNDEFINED {
             return Err("the frame was never written (its image is UNDEFINED)".to_owned());
         }
@@ -128,7 +141,7 @@ impl Presenter {
         if let Some(capture) = self.capture.as_mut() {
             capture.write();
         }
-        self.record_blit(buffer, index, source, filter)?;
+        self.record_blit(buffer, index, source, filter, overlay, atlas)?;
 
         let queue = self.device.queue_access();
         submit2::submit(
@@ -210,13 +223,16 @@ impl Presenter {
         Err("the swapchain stayed out of date through three rebuilds".to_owned())
     }
 
-    /// Records the copy of `source` into swapchain image `index`.
+    /// Records the copy of `source` into swapchain image `index`, plus an
+    /// optional 2D overlay pass when `overlay` is non-empty.
     fn record_blit(
         &mut self,
         buffer: vk::CommandBuffer,
         index: usize,
         source: Source,
         filter: vk::Filter,
+        overlay: Option<&crate::overlay::OverlayDrawList>,
+        atlas: Option<&crate::overlay::GlyphAtlas>,
     ) -> Result<(), String> {
         let shared = std::sync::Arc::clone(&self.device);
         let device = self.device.device().clone();
@@ -363,16 +379,51 @@ impl Presenter {
                 vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
             )],
         );
-        // The window's own image, copied out once a second when asked.
+        // The window's own image, with optional 2D overlay composited before capture/present.
         let mut dst_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         let mut dst_access = vk::AccessFlags::TRANSFER_WRITE;
+        let mut dst_stage = vk::PipelineStageFlags::TRANSFER;
+        if let (Some(list), Some(atlas)) = (overlay.filter(|l| !l.is_empty()), atlas) {
+            let format = self.swapchain.format().format;
+            if self.overlay.is_none() {
+                self.overlay = Some(super::overlay::OverlayRenderer::new(
+                    std::sync::Arc::clone(&shared),
+                    format,
+                    atlas,
+                )?);
+            }
+            if let Some(renderer) = self.overlay.as_mut() {
+                pipe(
+                    dst_stage,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    &[barrier(
+                        dst,
+                        dst_layout,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        dst_access,
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )],
+                );
+                renderer.record(
+                    buffer,
+                    self.swapchain.views()[index],
+                    format,
+                    self.swapchain.extent(),
+                    list,
+                )?;
+                dst_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                dst_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+                dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            }
+        }
         let bgra = matches!(
             self.swapchain.format().format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
         );
         if let Some(capture) = self.capture.as_mut().filter(|c| c.due()) {
             pipe(
-                vk::PipelineStageFlags::TRANSFER,
+                dst_stage,
                 vk::PipelineStageFlags::TRANSFER,
                 &[barrier(
                     dst,
@@ -384,12 +435,13 @@ impl Presenter {
             );
             dst_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             dst_access = vk::AccessFlags::TRANSFER_READ;
+            dst_stage = vk::PipelineStageFlags::TRANSFER;
             if let Err(why) = capture.record(&shared, buffer, dst, self.swapchain.extent(), bgra) {
                 tracing::warn!(%why, "the window's image cannot be copied");
             }
         }
         pipe(
-            vk::PipelineStageFlags::TRANSFER,
+            dst_stage,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
             &[barrier(
                 dst,
