@@ -1,0 +1,20 @@
+//! Portable settings registry, lock-free snapshot (`ArcSwap`), `victory.toml`
+//! persistence (`toml_edit`), crash-revert (`pending`), live file watching, and
+//! overlay menu controller (`PLAN_UX.md` Step 3).
+
+mod menu;
+mod persistence;
+mod registry;
+mod store;
+mod watch;
+
+pub use menu::{MenuAction, MenuController, MenuKey, MenuRowView, RowKind};
+pub use persistence::{
+    DEFAULT_FILE_NAME, default_settings_path, open_folder, read_settings_file,
+};
+pub use registry::{Apply, Capabilities, Choice, REGISTRY, ResolvedSetting, SettingMeta, Settings};
+pub use store::{START_REVERTED_TOAST, SettingsStore};
+pub use watch::FileWatcher;
+
+#[cfg(test)]
+mod tests;

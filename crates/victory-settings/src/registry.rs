@@ -1,0 +1,273 @@
+//! Declarative settings registry and immutable per-frame snapshot types.
+
+use std::collections::BTreeMap;
+
+/// When a setting change takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// Applied immediately without restarting the title.
+    Live,
+    /// Requires restarting the title (`pending` crash-revert guarded).
+    Restart,
+}
+
+/// One selectable value for a setting row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    pub value: &'static str,
+    pub label: &'static str,
+}
+
+/// Metadata for a single setting row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingMeta {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub values: &'static [Choice],
+    pub default: &'static str,
+    pub apply: Apply,
+}
+
+/// Host capabilities used to attach honest `disabled_reason` explanations
+/// to optional features (DLSS, Frame Generation, HDR) without hiding them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    pub dlss_reason: Option<String>,
+    pub frame_gen_reason: Option<String>,
+    pub hdr_reason: Option<String>,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            dlss_reason: None,
+            frame_gen_reason: None,
+            hdr_reason: None,
+        }
+    }
+}
+
+impl Capabilities {
+    pub(crate) fn disabled_reason(&self, key: &str) -> Option<&str> {
+        match key {
+            "VICTORY_DLSS" => self.dlss_reason.as_deref(),
+            "VICTORY_FRAMEGEN" => self.frame_gen_reason.as_deref(),
+            "VICTORY_HDR" => self.hdr_reason.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Resolved state of one setting (`env > file > default`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSetting {
+    pub meta: &'static SettingMeta,
+    pub value: String,
+    pub file_value: Option<String>,
+    pub env_override: Option<String>,
+    pub disabled_reason: Option<String>,
+}
+
+impl ResolvedSetting {
+    /// Display label for the effective value (or raw string if unknown).
+    pub fn value_label(&self) -> &str {
+        self.meta
+            .values
+            .iter()
+            .find(|c| c.value == self.value)
+            .map_or(self.value.as_str(), |c| c.label)
+    }
+
+    /// True if an environment variable locks this row from interactive edits.
+    pub fn is_locked_by_env(&self) -> bool {
+        self.env_override.is_some()
+    }
+
+    /// True if either locked by env or disabled due to host capability.
+    pub fn is_read_only(&self) -> bool {
+        self.env_override.is_some() || self.disabled_reason.is_some()
+    }
+}
+
+/// Immutable resolved snapshot published through `ArcSwap<Settings>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub rows: Vec<ResolvedSetting>,
+    pub pending_key: Option<String>,
+    pub startup_toast: Option<String>,
+}
+
+impl Settings {
+    /// Looks up the resolved setting row for `key` (`VICTORY_*`).
+    pub fn get(&self, key: &str) -> Option<&ResolvedSetting> {
+        self.rows.iter().find(|r| r.meta.key == key)
+    }
+
+    /// Returns the effective string value for `key`.
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.get(key).map(|r| r.value.as_str())
+    }
+
+    /// Returns `true` when `key`'s effective value equals `"1"` or `"on"`.
+    pub fn is_on(&self, key: &str) -> bool {
+        matches!(self.value(key), Some("1" | "on" | "all"))
+    }
+}
+
+/// Master registry of user-facing settings.
+pub static REGISTRY: &[SettingMeta] = &[
+    SettingMeta {
+        key: "VICTORY_VSYNC",
+        label: "V-Sync",
+        help: "Uncapped presents immediately; FIFO locks to display refresh.",
+        values: &[
+            Choice { value: "off", label: "Uncapped (Off)" },
+            Choice { value: "on", label: "V-Sync (FIFO)" },
+        ],
+        default: "off",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_WINDOW_MODE",
+        label: "Window Mode",
+        help: "Switch between resizable window and borderless fullscreen.",
+        values: &[
+            Choice { value: "windowed", label: "Windowed" },
+            Choice { value: "borderless", label: "Borderless" },
+        ],
+        default: "windowed",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_OUTPUT_SIZE",
+        label: "Output Resolution",
+        help: "Render/output target resolution preset on next start.",
+        values: &[
+            Choice { value: "native", label: "Native" },
+            Choice { value: "1080p", label: "1920x1080" },
+            Choice { value: "1440p", label: "2560x1440" },
+            Choice { value: "4k", label: "3840x2160" },
+        ],
+        default: "native",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_CONSOLE",
+        label: "Console Profile",
+        help: "Xbox Series X (higher fidelity) or Series S (lighter GPU load).",
+        values: &[
+            Choice { value: "series-x", label: "Series X" },
+            Choice { value: "series-s", label: "Series S" },
+        ],
+        default: "series-x",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_SKIP_MOVIE",
+        label: "Intro Movies",
+        help: "Skip startup Bink2 movies to reach gameplay faster.",
+        values: &[
+            Choice { value: "all", label: "Skip All" },
+            Choice { value: "1", label: "Play Once" },
+            Choice { value: "off", label: "Keep All" },
+        ],
+        default: "all",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_ENDPOINT",
+        label: "Audio Output",
+        help: "Enable or mute the host XAudio2/WASAPI audio endpoint.",
+        values: &[
+            Choice { value: "on", label: "Enabled" },
+            Choice { value: "0", label: "Muted" },
+        ],
+        default: "on",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_BOOT_WARM",
+        label: "Boot Shader Warm-Up",
+        help: "Translate known hot shaders on CPU during loading screens.",
+        values: &[
+            Choice { value: "1", label: "Enabled" },
+            Choice { value: "0", label: "Disabled" },
+        ],
+        default: "1",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_DLSS",
+        label: "DLSS Super Resolution",
+        help: "Use NVIDIA Streamline DLSS upscaling on supported RTX GPUs.",
+        values: &[
+            Choice { value: "0", label: "Off" },
+            Choice { value: "1", label: "On" },
+        ],
+        default: "0",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_FRAMEGEN",
+        label: "Frame Generation",
+        help: "Enable DLSS Frame Generation on RTX 40+ GPUs.",
+        values: &[
+            Choice { value: "0", label: "Off" },
+            Choice { value: "1", label: "On" },
+        ],
+        default: "0",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_HDR",
+        label: "HDR Output",
+        help: "Output HDR10 scRGB/PQ when supported by display and swapchain.",
+        values: &[
+            Choice { value: "off", label: "SDR (Off)" },
+            Choice { value: "on", label: "HDR10" },
+        ],
+        default: "off",
+        apply: Apply::Restart,
+    },
+];
+
+/// Looks up metadata for `key`.
+pub fn meta_for(key: &str) -> Option<&'static SettingMeta> {
+    REGISTRY.iter().find(|m| m.key == key)
+}
+
+pub(crate) fn resolve_all(
+    file_values: &BTreeMap<String, String>,
+    env: impl Fn(&str) -> Option<String>,
+    caps: &Capabilities,
+    pending_key: Option<String>,
+    startup_toast: Option<String>,
+) -> Settings {
+    let rows = REGISTRY
+        .iter()
+        .map(|meta| {
+            let env_override = env(meta.key).filter(|v| !v.trim().is_empty());
+            let file_value = file_values
+                .get(meta.key)
+                .filter(|v| meta.values.iter().any(|c| c.value == v.as_str()))
+                .cloned();
+            let value = env_override
+                .clone()
+                .or_else(|| file_value.clone())
+                .unwrap_or_else(|| meta.default.to_owned());
+            ResolvedSetting {
+                meta,
+                value,
+                file_value,
+                env_override,
+                disabled_reason: caps.disabled_reason(meta.key).map(str::to_owned),
+            }
+        })
+        .collect();
+    Settings {
+        rows,
+        pending_key,
+        startup_toast,
+    }
+}

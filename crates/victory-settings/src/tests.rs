@@ -1,0 +1,232 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use tempfile::tempdir;
+
+use crate::{
+    Apply, Capabilities, FileWatcher, MenuAction, MenuController, MenuKey, RowKind,
+    START_REVERTED_TOAST, SettingsStore, read_settings_file,
+};
+
+fn env_from(pairs: &[(&str, &str)]) -> Box<dyn Fn(&str) -> Option<String> + Send + Sync> {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    Box::new(move |k| map.get(k).cloned())
+}
+
+#[test]
+fn precedence_prefers_env_over_file_over_default_and_ignores_empty_env() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    std::fs::write(
+        &path,
+        r#"
+[settings]
+VICTORY_VSYNC = "on"
+VICTORY_CONSOLE = "series-s"
+"#,
+    )
+    .unwrap();
+
+    let store = SettingsStore::open_with_env(
+        path,
+        Capabilities::default(),
+        env_from(&[
+            ("VICTORY_CONSOLE", "series-x"),
+            ("VICTORY_VSYNC", ""),
+        ]),
+    )
+    .unwrap();
+
+    let snap = store.snapshot();
+    let vsync = snap.get("VICTORY_VSYNC").unwrap();
+    assert_eq!(vsync.value, "on", "empty env var must fall back to file");
+    assert_eq!(vsync.env_override, None);
+
+    let console = snap.get("VICTORY_CONSOLE").unwrap();
+    assert_eq!(console.value, "series-x", "env must beat file");
+    assert_eq!(console.file_value.as_deref(), Some("series-s"));
+    assert_eq!(console.env_override.as_deref(), Some("series-x"));
+
+    let skip = snap.get("VICTORY_SKIP_MOVIE").unwrap();
+    assert_eq!(skip.value, "all", "absent key must use registry default");
+}
+
+#[test]
+fn toml_edit_preserves_comments_other_sections_unknown_keys_and_writes_backup() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    let original = "\
+# User header comment
+[paths]
+game_dir = \"/games/title\"
+
+[settings]
+# Keep this comment above vsync
+VICTORY_VSYNC = \"off\"
+future_build_flag = \"ultra\"
+";
+    std::fs::write(&path, original).unwrap();
+
+    let store = SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
+        .unwrap();
+    let apply = store.set_value("VICTORY_VSYNC", "on", false).unwrap();
+    assert_eq!(apply, Apply::Live);
+
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# User header comment"));
+    assert!(updated.contains("# Keep this comment above vsync"));
+    assert!(updated.contains("game_dir = \"/games/title\""));
+    assert!(updated.contains("future_build_flag = \"ultra\""));
+    assert!(updated.contains("VICTORY_VSYNC = \"on\""));
+
+    let bak = dir.path().join("victory.toml.bak");
+    assert_eq!(std::fs::read_to_string(bak).unwrap(), original);
+}
+
+#[test]
+fn pending_restart_setting_reverts_on_simulated_crash_and_clears_after_first_frame() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    std::fs::write(
+        &path,
+        "[settings]\nVICTORY_CONSOLE = \"series-x\"\n",
+    )
+    .unwrap();
+
+    // Session 1 stages a Restart setting change and "crashes" before `clear_pending`.
+    {
+        let store =
+            SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
+                .unwrap();
+        let apply = store.set_value("VICTORY_CONSOLE", "series-s", true).unwrap();
+        assert_eq!(apply, Apply::Restart);
+        assert_eq!(store.snapshot().value("VICTORY_CONSOLE"), Some("series-s"));
+        let raw = read_settings_file(&path).unwrap();
+        assert_eq!(raw.pending.as_deref(), Some("VICTORY_CONSOLE"));
+    }
+
+    // Session 2 boots and detects `pending`, reverts to `series-x`, and records toast.
+    let store2 =
+        SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
+            .unwrap();
+    let snap2 = store2.snapshot();
+    assert_eq!(snap2.value("VICTORY_CONSOLE"), Some("series-x"));
+    assert!(
+        snap2
+            .startup_toast
+            .as_deref()
+            .is_some_and(|t| t.contains(START_REVERTED_TOAST))
+    );
+    assert_eq!(read_settings_file(&path).unwrap().pending, None);
+
+    // Session 2 now stages another change and calls `clear_pending()` after first frame.
+    store2.set_value("VICTORY_CONSOLE", "series-s", true).unwrap();
+    store2.clear_pending().unwrap();
+    assert_eq!(read_settings_file(&path).unwrap().pending, None);
+
+    // Session 3 boots cleanly without reverting `series-s`.
+    let store3 =
+        SettingsStore::open_with_env(path, Capabilities::default(), env_from(&[])).unwrap();
+    assert_eq!(store3.snapshot().value("VICTORY_CONSOLE"), Some("series-s"));
+    assert_eq!(store3.snapshot().startup_toast, None);
+}
+
+#[test]
+fn watcher_ignores_self_saves_and_reloads_external_edits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    std::fs::write(&path, "[settings]\nVICTORY_VSYNC = \"off\"\n").unwrap();
+
+    let store =
+        SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[]))
+            .unwrap();
+    let mut watcher = FileWatcher::new(&store, Duration::ZERO);
+    let t0 = Instant::now();
+
+    // Self-save bumps file contents/mtime, which watcher must ignore.
+    store.set_value("VICTORY_VSYNC", "on", false).unwrap();
+    assert!(!watcher.poll(&store, t0 + Duration::from_secs(1)).unwrap());
+
+    // External modification with different content triggers reload.
+    std::thread::sleep(Duration::from_millis(15));
+    std::fs::write(&path, "[settings]\nVICTORY_VSYNC = \"off\"\n").unwrap();
+    assert!(watcher.poll(&store, t0 + Duration::from_secs(2)).unwrap());
+    assert_eq!(store.snapshot().value("VICTORY_VSYNC"), Some("off"));
+}
+
+#[test]
+fn menu_controller_handles_chord_navigation_env_lock_disabled_reason_and_actions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    let caps = Capabilities {
+        dlss_reason: Some("Requires NVIDIA RTX GPU".to_owned()),
+        ..Default::default()
+    };
+    let store = SettingsStore::open_with_env(
+        path,
+        caps,
+        env_from(&[("VICTORY_WINDOW_MODE", "borderless")]),
+    )
+    .unwrap();
+    let mut menu = MenuController::new(store.snapshot().startup_toast.clone());
+    assert!(!menu.is_open());
+
+    // Holding View+Menu < 1s does not toggle; >= 1s toggles once per hold.
+    let t0 = Instant::now();
+    assert!(!menu.update_gamepad_chord(true, true, t0));
+    assert!(!menu.update_gamepad_chord(true, true, t0 + Duration::from_millis(900)));
+    assert!(menu.update_gamepad_chord(true, true, t0 + Duration::from_millis(1000)));
+    assert!(menu.is_open());
+    assert!(!menu.update_gamepad_chord(true, true, t0 + Duration::from_millis(1500)));
+    assert!(!menu.update_gamepad_chord(false, true, t0 + Duration::from_millis(1600)));
+
+    // Row 0 is VICTORY_VSYNC (Live).
+    assert_eq!(
+        menu.handle_key(MenuKey::Right, &store),
+        MenuAction::AppliedLive {
+            key: "VICTORY_VSYNC",
+            value: "on".to_owned(),
+        }
+    );
+    assert!(!menu.restart_required());
+
+    // Row 1 is VICTORY_WINDOW_MODE (locked by env -> blocked, surfaces note).
+    assert_eq!(menu.handle_key(MenuKey::Down, &store), MenuAction::Redraw);
+    assert_eq!(menu.handle_key(MenuKey::Right, &store), MenuAction::Redraw);
+    let rows = menu.rows(&store.snapshot());
+    assert!(rows[1].read_only);
+    assert_eq!(rows[1].note.as_deref(), Some("set by VICTORY_WINDOW_MODE"));
+
+    // Row 2 is VICTORY_OUTPUT_SIZE (Restart).
+    assert_eq!(menu.handle_key(MenuKey::Down, &store), MenuAction::Redraw);
+    assert_eq!(
+        menu.handle_key(MenuKey::Right, &store),
+        MenuAction::StagedRestart {
+            key: "VICTORY_OUTPUT_SIZE",
+            value: "1080p".to_owned(),
+        }
+    );
+    assert!(menu.restart_required());
+
+    // DLSS row shows honest disabled_reason and stays read-only.
+    let dlss_row = rows
+        .iter()
+        .find(|r| r.kind == RowKind::Setting { key: "VICTORY_DLSS", apply: Apply::Restart })
+        .unwrap();
+    assert!(dlss_row.read_only);
+    assert_eq!(dlss_row.note.as_deref(), Some("Requires NVIDIA RTX GPU"));
+
+    // Navigate up past row 0 wraps to Close Menu action and closes on Confirm.
+    menu.handle_key(MenuKey::ToggleF1, &store);
+    assert!(!menu.is_open());
+    assert_eq!(menu.handle_key(MenuKey::ToggleF1, &store), MenuAction::Opened);
+    while menu.selected_index() != 0 {
+        menu.handle_key(MenuKey::Up, &store);
+    }
+    assert_eq!(menu.handle_key(MenuKey::Up, &store), MenuAction::Redraw);
+    assert_eq!(menu.handle_key(MenuKey::Confirm, &store), MenuAction::Closed);
+    assert!(!menu.is_open());
+}
