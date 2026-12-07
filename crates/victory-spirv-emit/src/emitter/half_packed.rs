@@ -81,6 +81,7 @@ impl<'a> Emitter<'a> {
         let mut parts = [None; 2];
         for (n, slot) in parts.iter_mut().enumerate() {
             let mut operands = Vec::with_capacity(3);
+            let is_shift = matches!(op, "lshlrev" | "lshrrev" | "ashrrev");
             for at in 0..v.src.len().min(3) {
                 let from_high = if n == 1 {
                     v.opsel_hi >> at & 1
@@ -88,9 +89,20 @@ impl<'a> Emitter<'a> {
                     v.opsel >> at & 1
                 } != 0;
                 let field = self.half_field(b, inst, v, at, from_high);
-                operands.push(self.widen16(b, field, signed));
+                operands.push(self.widen16(b, field, signed && !(is_shift && at == 0)));
             }
-            *slot = Some(self.int16(b, inst, op, signed, &operands)?);
+            let mut res = self.int16(b, inst, op, signed, &operands)?;
+            if is_shift {
+                let in_range = b.ult(self.types.bool_, operands[0], sixteen);
+                let fill = if op == "ashrrev" {
+                    let thirty_one = b.constant_u32(31);
+                    b.shift_right_arithmetic(u32_, operands[1], thirty_one)
+                } else {
+                    b.constant_u32(0)
+                };
+                res = b.select(u32_, in_range, res, fill);
+            }
+            *slot = Some(res);
         }
         let [Some(low), Some(high)] = parts else {
             return Err(unsupported(inst));
@@ -192,7 +204,8 @@ impl<'a> Emitter<'a> {
         let both = self.glsl(b, f32_, Glsl::Fma, &[a, c, low]);
         let accumulator = if v.src.len() > 2 {
             let bits = self.src_bits(b, inst, v, 2);
-            b.bitcast(f32_, bits)
+            let raw = b.bitcast(f32_, bits);
+            self.apply_modifiers(b, raw, v.neg >> 2 & 1 != 0, false)
         } else {
             match inst.read(dst).and_then(|value| self.load_f32(b, value)) {
                 Some(old) => old,

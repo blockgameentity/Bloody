@@ -231,7 +231,10 @@ pub(super) fn exec(
             let wide = (i64::from(signed(2)) * i64::from(signed(3))) as u64;
             out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
         }
-        156 => bool_(v(2).f().is_nan()),
+        156 => bool_(match v(2) {
+            Val::Double(d) => d.is_nan(),
+            other => other.f().is_nan(),
+        }),
         164 => bool_(v(2).b() == v(3).b()),
         165 => bool_(v(2).b() != v(3).b()),
         166 => bool_(v(2).b() || v(3).b()),
@@ -248,19 +251,33 @@ pub(super) fn exec(
         177 => bool_(signed(2) < signed(3)),
         178 => bool_(v(2).u() <= v(3).u()),
         179 => bool_(signed(2) <= signed(3)),
-        180..=191 => {
-            let (a, b) = (v(2).f(), v(3).f());
-            let unordered = a.is_nan() || b.is_nan();
-            let (ordered_result, is_unord) = match op {
-                180 | 181 => (a == b, op == 181),
-                182 | 183 => (a != b, op == 183),
-                184 | 185 => (a < b, op == 185),
-                186 | 187 => (a > b, op == 187),
-                188 | 189 => (a <= b, op == 189),
-                _ => (a >= b, op == 191),
-            };
-            bool_(if unordered { is_unord } else { ordered_result })
-        }
+        180..=191 => match (v(2), v(3)) {
+            (Val::Double(a), Val::Double(b)) => {
+                let unordered = a.is_nan() || b.is_nan();
+                let (ordered_result, is_unord) = match op {
+                    180 | 181 => (a == b, op == 181),
+                    182 | 183 => (a != b, op == 183),
+                    184 | 185 => (a < b, op == 185),
+                    186 | 187 => (a > b, op == 187),
+                    188 | 189 => (a <= b, op == 189),
+                    _ => (a >= b, op == 191),
+                };
+                bool_(if unordered { is_unord } else { ordered_result })
+            }
+            (va, vb) => {
+                let (a, b) = (va.f(), vb.f());
+                let unordered = a.is_nan() || b.is_nan();
+                let (ordered_result, is_unord) = match op {
+                    180 | 181 => (a == b, op == 181),
+                    182 | 183 => (a != b, op == 183),
+                    184 | 185 => (a < b, op == 185),
+                    186 | 187 => (a > b, op == 187),
+                    188 | 189 => (a <= b, op == 189),
+                    _ => (a >= b, op == 191),
+                };
+                bool_(if unordered { is_unord } else { ordered_result })
+            }
+        },
         194 => out(match v(2) {
             Val::Long(l) => Val::Long(if v(3).u() >= 64 { 0 } else { l >> v(3).u() }),
             a => int(if v(3).u() >= 32 { 0 } else { a.u() >> v(3).u() }),

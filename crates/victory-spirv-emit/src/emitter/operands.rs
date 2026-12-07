@@ -12,6 +12,7 @@ use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
+use super::trans::Glsl;
 use super::Emitter;
 use crate::Error;
 
@@ -261,10 +262,9 @@ impl<'a> Emitter<'a> {
         if v.clamp {
             let zero = b.constant_f32(0.0);
             let one = b.constant_f32(1.0);
-            let below = b.ford_less_than(self.types.bool_, out, zero);
-            let above = b.ford_greater_than(self.types.bool_, out, one);
-            out = b.select(f32_, below, zero, out);
-            out = b.select(f32_, above, one, out);
+            // IEEE minNum/maxNum order maps NaN and -0.0 cleanly to +0.0.
+            out = self.glsl(b, f32_, Glsl::NMax, &[out, zero]);
+            out = self.glsl(b, f32_, Glsl::NMin, &[out, one]);
         }
         Ok(out)
     }

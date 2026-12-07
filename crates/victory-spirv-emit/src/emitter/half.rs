@@ -99,10 +99,20 @@ impl<'a> Emitter<'a> {
                 return self.finish_half_float(b, inst, v, dst, a);
             }
             // Two singles rounded to halves into one dword, low half first.
-            "cvt_pkrtz_f16_f32" | "cvt_pk_f16_f32" => {
+            "cvt_pk_f16_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
                 let both = self.pack_halves(b, a, c);
+                return Ok(b.bitcast(self.types.i32_, both));
+            }
+            "cvt_pkrtz_f16_f32" => {
+                let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
+                let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
+                let low = self.half_rtz_of_f32(b, a);
+                let high = self.half_rtz_of_f32(b, c);
+                let shift = b.constant_u32(16);
+                let high = b.shift_left(u32_, high, shift);
+                let both = b.bitwise_or(u32_, low, high);
                 return Ok(b.bitcast(self.types.i32_, both));
             }
             // Two halves moved into one dword: no conversion at all.
@@ -127,10 +137,20 @@ impl<'a> Emitter<'a> {
             }
             "cvt_u16_f16" | "cvt_i16_f16" => {
                 let a = self.half_f32(b, inst, v, 0)?;
+                let zero = b.constant_f32(0.0);
                 let number = if stem.starts_with("cvt_u16") {
-                    b.convert_f_to_u(u32_, a)
+                    let max_v = b.constant_f32(65535.0);
+                    let lo = self.glsl(b, f32_, Glsl::NMax, &[a, zero]);
+                    let clamped = self.glsl(b, f32_, Glsl::NMin, &[lo, max_v]);
+                    b.convert_f_to_u(u32_, clamped)
                 } else {
-                    let signed = b.convert_f_to_s(self.types.i32_, a);
+                    let is_num = b.ford_equal(self.types.bool_, a, a);
+                    let safe = b.select(f32_, is_num, a, zero);
+                    let min_v = b.constant_f32(-32768.0);
+                    let max_v = b.constant_f32(32767.0);
+                    let lo = self.glsl(b, f32_, Glsl::NMax, &[safe, min_v]);
+                    let clamped = self.glsl(b, f32_, Glsl::NMin, &[lo, max_v]);
+                    let signed = b.convert_f_to_s(self.types.i32_, clamped);
                     b.bitcast(u32_, signed)
                 };
                 return self.finish_half_field(b, inst, v, dst, number);
@@ -228,6 +248,19 @@ impl<'a> Emitter<'a> {
     pub(super) fn half_of_f32(&mut self, b: &mut Builder, value: Id) -> Id {
         let zero = b.constant_f32(0.0);
         self.pack_halves(b, value, zero)
+    }
+
+    /// A single rounded toward zero to a half in the low 16 bits of a `u32`.
+    fn half_rtz_of_f32(&mut self, b: &mut Builder, value: Id) -> Id {
+        let (f32_, u32_, bool_) = (self.types.f32_, self.types.u32_, self.types.bool_);
+        let h = self.half_of_f32(b, value);
+        let back = self.unpack_half(b, h);
+        let abs_back = self.glsl(b, f32_, Glsl::FAbs, &[back]);
+        let abs_val = self.glsl(b, f32_, Glsl::FAbs, &[value]);
+        let overshot = b.ford_greater_than(bool_, abs_back, abs_val);
+        let one = b.constant_u32(1);
+        let stepped = b.isub(u32_, h, one);
+        b.select(u32_, overshot, stepped, h)
     }
 
     /// A float result: the output modifier and clamp, rounded to a half and

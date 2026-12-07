@@ -104,6 +104,10 @@ mod tests_diff5;
 #[cfg(test)]
 mod tests_diff6;
 #[cfg(test)]
+mod tests_diff7;
+#[cfg(test)]
+mod tests_diff7_pk;
+#[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]

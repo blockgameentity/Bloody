@@ -177,11 +177,22 @@ impl<'a> Emitter<'a> {
             }
             "cvt_i32_f64" => {
                 let a = self.double_of(b, inst, v, 0)?;
-                return Ok(b.convert_f_to_s(self.types.i32_, a));
+                let zero = b.constant_f64(0.0);
+                let is_num = b.ford_equal(bool_, a, a);
+                let safe = b.select(f64_, is_num, a, zero);
+                let min_v = b.constant_f64(-2_147_483_648.0);
+                let max_v = b.constant_f64(2_147_483_647.0);
+                let lo = self.glsl(b, f64_, Glsl::NMax, &[safe, min_v]);
+                let clamped = self.glsl(b, f64_, Glsl::NMin, &[lo, max_v]);
+                return Ok(b.convert_f_to_s(self.types.i32_, clamped));
             }
             "cvt_u32_f64" => {
                 let a = self.double_of(b, inst, v, 0)?;
-                let number = b.convert_f_to_u(self.types.u32_, a);
+                let zero = b.constant_f64(0.0);
+                let max_v = b.constant_f64(4_294_967_295.0);
+                let lo = self.glsl(b, f64_, Glsl::NMax, &[a, zero]);
+                let clamped = self.glsl(b, f64_, Glsl::NMin, &[lo, max_v]);
+                let number = b.convert_f_to_u(self.types.u32_, clamped);
                 return Ok(b.bitcast(self.types.i32_, number));
             }
             // Into a double.

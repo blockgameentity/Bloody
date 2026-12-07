@@ -202,9 +202,9 @@ impl ConstantCache {
 pub(super) fn hash_of(key: &ConstantKey) -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = rustc_hash::FxBuildHasher.build_hasher();
-    hasher.write(&key.words[0].to_le_bytes());
-    hasher.write(&key.words[1].to_le_bytes());
-    hasher.write(&key.words[2].to_le_bytes());
+    for word in key.words {
+        hasher.write(&word.to_le_bytes());
+    }
     match &key.extra {
         Some(extra) => {
             for word in extra.iter() {
@@ -220,13 +220,14 @@ pub(super) fn hash_of(key: &ConstantKey) -> u32 {
 ///
 /// Inline, not a `Vec<u32>`: every scalar constant is one word after its type,
 /// and a `Vec` key makes each lookup allocate and each entry allocate again.
-/// A 64-bit literal needs two words, and the third word records how many, so a
-/// one-word key and a two-word key that share a prefix are not equal. Anything
-/// longer than the inline words spills, so the key stays exact rather than
-/// truncated. (`OpConstantComposite` is not cached.)
+/// Slot 0 holds `ty`, slots 1..=2 hold up to two inline literal words (so a
+/// 64-bit constant stays inline), and slot 3 records `words.len()`, so keys
+/// sharing a prefix of different lengths are never equal. Anything longer than
+/// the inline words spills, so the key stays exact rather than truncated.
+/// (`OpConstantComposite` is not cached.)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ConstantKey {
-    words: [u32; 3],
+    words: [u32; 4],
     extra: Option<Box<[u32]>>,
 }
 
@@ -234,14 +235,11 @@ impl ConstantKey {
     /// The key of `ty` with the literal `words`.
     pub(super) fn new(ty: Id, words: &[u32]) -> ConstantKey {
         let mut key = ConstantKey {
-            words: [ty.0, 0, 0],
+            words: [ty.0, 0, 0, words.len() as u32],
             extra: None,
         };
         let inline = words.len().min(2);
         key.words[1..1 + inline].copy_from_slice(&words[..inline]);
-        // The third word records how many literals there are, so a one-word
-        // key and a two-word key that share a prefix are not equal.
-        key.words[2] = inline as u32;
         if words.len() > inline {
             key.extra = Some(words[inline..].into());
         }
