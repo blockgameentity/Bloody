@@ -32,6 +32,11 @@ Accelerate progression as fast as possible — optimizations and performance
 improvements, bug fixes, crash fixes, no black screen, and no GPU freezes,
 stalls, or faults.
 
+- **Memory optimization rule:** memory optimizations must **never defect or
+  degrade where it is actually useful and good to keep data in memory** —
+  optimize host/driver overhead and reclaim truly freed/dead allocations, never
+  shrink or cripple the title's live streaming/asset pools.
+
 ## The GPU is the user's desktop: never take it down
 
 The RTX 4090 that runs the title also runs the user's Wayfire session (all four
@@ -173,7 +178,9 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--bisect-hidden default\|VAR=v;VAR=v` | the ladder for content that is drawn but missing: baseline, a second baseline (the run's own noise), one run per switch (default `DEPTH_TEST=off`, `SCISSOR_TEST=full`, `BARRIER_TEST=skip`, `HEAP_SYNC=0`), `--parallel` at a time; each diffed against the baseline; verdict in `bisect-hidden.txt`. `INCONCLUSIVE` = two plain runs already differ: measure the flake with `--repeat` first |
 | `--max-pss MiB` | alias for `--max-rss MiB`: enforces the child memory ceiling in MiB |
 | `--seed-data <dir>` | copies a saved data/profile directory into a fresh temp `VICTORY_DATA_DIR` outside the repo (keeps the seed clean and bypasses first-run setup) |
-| `--warm-from <path>` | pre-warms the shader cache across all CPU cores (`victory translate --warm`) from a `hot-shaders.txt` file, `run-*.log`, or previous `--out` directory; every soak writes `<out>/hot-shaders.txt` |
+| `--warm-from <path\|latest>` | pre-warms the shader cache across all CPU cores (`victory translate --warm`) from a `hot-shaders.txt` file, `run-*.log`, previous `--out` directory, or `latest` (newest sibling dir under `--out`'s parent with shader hashes); every soak writes `<out>/hot-shaders.txt` |
+| `--validate` | enables `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` + `--fail-on-vuid`, and writes a deduplicated `vuids` table/summary (`[ VUID-... ]` names + counts) in `report.txt`/`report.json` |
+| `--vs <dir\|latest>` | prints a compact 3-line `delta vs <prev>` progress scoreboard (verdict, VUIDs, PSS peak, VRAM peak, Top-1 slowest shader `ms/dispatch`) at the top of `report.txt` against `<dir>/report.json` or the newest previous sibling dir (`latest`) |
 | `--golden <ref.png>` | compares captured `shown.png` against `<ref.png>`, reports `golden diff` pixel delta + bbox in `report.txt`/`report.json`, and writes `golden-diff.png` |
 | `VICTORY_PASS_TARGETS=1` / `passes.md` | dumps offscreen render-pass targets on frame captures and writes `<out>/passes.md` with per-target `non-zero %`, `NaN`/`Inf`/`neg` pixel counts, and min/max channel + luma stats (`VICTORY_SCREENSHOT_KEEP=1` keeps `frame-*.png`) |
 | `VICTORY_SKIP_SHADERS=<hash,...>` / `VICTORY_STOP_AFTER_PASS=<N>` | zero-rebuild draw/dispatch isolator: skips draws/dispatches matching bound shader hashes or occurring after pass `#N` |
