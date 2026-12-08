@@ -116,6 +116,8 @@ const KEYED: [&str; 38] = [
     // The bound on the state machine's dispatches (`VICTORY_MACHINE_BUDGET`):
     // a module that returns early is a different module.
     "VICTORY_MACHINE_BUDGET",
+    // `0` puts every multi-block compute barrier back on the state machine.
+    "VICTORY_BARRIER_STRUCTURED",
 ];
 
 /// What identifies a translation beside its container: the translator

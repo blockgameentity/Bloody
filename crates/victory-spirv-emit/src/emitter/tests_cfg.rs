@@ -381,13 +381,13 @@ fn mesh_shader_with_gs_alloc_req_is_structured_with_one_set_mesh_outputs() {
 
 #[test]
 fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
-    // A reducible multi-block Stage::Compute shader with an early branch and
+    // A reducible multi-block Stage::Compute shader with a lane-dependent early exit and
     // `s_barrier` MUST keep `use_machine = true` (`OpSwitch == 1`) so
     // `compute_sync_step` executes the workgroup barrier uniformly at the loop
     // top even when some lanes hit early `s_endpgm`.
     let code = [
-        0xBF06_8080, // s_cmp_eq_u32 0, 0
-        0xBF85_0001, // s_cbranch_scc1 +1 (skip early s_endpgm)
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0 (lane-dependent)
+        0xBF87_0001, // s_cbranch_vccnz +1 (skip early s_endpgm)
         S_ENDPGM,    // early exit
         0xBF8A_0000, // s_barrier
         S_ENDPGM,
@@ -400,7 +400,7 @@ fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
         used: vec![],
         io: StageIo::Cs(victory_shader::native::ComputeIo {
             threads: [128, 1, 1],
-            rsrc2: 0,
+            rsrc2: 1 << 11,
         }),
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
