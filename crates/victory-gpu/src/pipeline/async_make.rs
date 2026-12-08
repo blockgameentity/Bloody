@@ -201,7 +201,7 @@ pub(crate) fn graphics_lane_for_spirv(
     if combined_spirv_bytes < FAST_GRAPHICS_SPIRV {
         return Lane::FastGraphics;
     }
-    if class == GraphicsClass::Lighting {
+    if class.is_lighting() {
         return Lane::Lighting;
     }
     let giant = if is_mesh { GIANT_GRAPHICS_SPIRV } else { GIANT_NON_MESH_GRAPHICS_SPIRV };
@@ -215,28 +215,38 @@ pub(crate) fn graphics_lane_for_spirv(
 /// Priority class for a graphics pipeline on `FastGraphics`/`Lighting`/`Graphics`/`GiantGraphics`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum GraphicsClass {
-    /// Tiled lighting, sky, TAA2, local lights, and SSS resolve (Tier 0).
-    Lighting,
+    /// Sub-tiered lighting/sky/TAA2 (`0`: primary sunlit/sky/TAA2/local lights,
+    /// `1`: other directional `tl_ps_pbr_*`, `2`: `tl_ps_nodir_*` / `vs_tiledlighting`).
+    Lighting(u8),
     /// Primary GBuffer geometry (`MS_VS_TransformD`, `PS_DeferredTextured`; Tier 1/2).
     GBuffer,
     /// Particles, decals, shadows, weathering, and other secondary passes (Tier 3).
     Secondary,
 }
 
+impl GraphicsClass {
+    pub(crate) const fn is_lighting(self) -> bool {
+        matches!(self, Self::Lighting(_))
+    }
+}
+
 /// Classifies a shader name into its graphics priority tier.
 pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
     let n = name.to_ascii_lowercase();
-    if n.contains("vs_tiledlighting")
-        || n.contains("tl_ps_")
+    if n.contains("tl_ps_pbr_material_standard")
         || n.contains("ps_taa2_")
         || n.contains("ps_sky_")
+        || n.contains("ps_sssresolve")
         || n.contains("pspointlight")
         || n.contains("psspotlight")
         || n.contains("pscapsulelight")
         || n.contains("psquadlight")
-        || n.contains("ps_sssresolve")
     {
-        GraphicsClass::Lighting
+        GraphicsClass::Lighting(0)
+    } else if n.contains("tl_ps_pbr_") && !n.contains("_nodir_") {
+        GraphicsClass::Lighting(1)
+    } else if n.contains("tl_ps_") || n.contains("vs_tiledlighting") {
+        GraphicsClass::Lighting(2)
     } else if n.contains("ps_deferredtextured") || n.contains("ms_vs_transformd") {
         GraphicsClass::GBuffer
     } else {
@@ -261,18 +271,27 @@ pub(crate) fn is_critical_world_graphics(name: &str) -> bool {
 /// taking 95s) drop to Tier 2 so they never starve `< 768 KiB` GBuffer or
 /// `TL_PS_PBR_*` lighting shaders.
 const MONSTER_GBUFFER_SPIRV: usize = 768 * 1024;
-const TIER1_GBUFFER_OFFSET: usize = 2_000_000;
+const TIER0_DIR_LIGHTING_OFFSET: usize = 500_000;
+const TIER0_NODIR_LIGHTING_OFFSET: usize = 1_000_000;
+const TIER1_GBUFFER_OFFSET: usize = 3_000_000;
 const TIER2_MONSTER_OFFSET: usize = 10_000_000;
 const TIER3_SECONDARY_OFFSET: usize = 20_000_000;
 
 /// Size-ordered tiered queue priority for graphics pipelines:
-/// - Tier 0 (`Lighting`: lighting/sky/TAA2): `spirv_bytes` (smallest first)
-/// - Tier 1 (`GBuffer` `< 768 KiB`): `2_000_000 + spirv_bytes`
+/// - Tier 0 (`Lighting(0..=2)`): primary sunlit/sky/TAA2 (`0 + bytes`), other directional
+///   `tl_ps_pbr_*` (`500_000 + bytes`), `tl_ps_nodir_*`/`vs_tiledlighting` (`1_000_000 + bytes`)
+/// - Tier 1 (`GBuffer` `< 768 KiB`): `3_000_000 + spirv_bytes`
 /// - Tier 2 (`GBuffer` `>= 768 KiB` monsters): `10_000_000 + spirv_bytes`
 /// - Tier 3 (`Secondary`: particles/shadows/decals): `20_000_000 + spirv_bytes`
 pub(crate) fn graphics_priority(class: GraphicsClass, spirv_bytes: usize) -> usize {
     match class {
-        GraphicsClass::Lighting => spirv_bytes.min(TIER1_GBUFFER_OFFSET - 1),
+        GraphicsClass::Lighting(0) => spirv_bytes.min(TIER1_GBUFFER_OFFSET - 1),
+        GraphicsClass::Lighting(1) => {
+            TIER0_DIR_LIGHTING_OFFSET.saturating_add(spirv_bytes).min(TIER1_GBUFFER_OFFSET - 1)
+        }
+        GraphicsClass::Lighting(_) => {
+            TIER0_NODIR_LIGHTING_OFFSET.saturating_add(spirv_bytes).min(TIER1_GBUFFER_OFFSET - 1)
+        }
         GraphicsClass::GBuffer if spirv_bytes < MONSTER_GBUFFER_SPIRV => {
             TIER1_GBUFFER_OFFSET.saturating_add(spirv_bytes)
         }
@@ -328,7 +347,7 @@ pub(crate) fn graphics_compile_lock(
     spirv_bytes: usize,
 ) -> Option<parking_lot::MutexGuard<'static, ()>> {
     match class {
-        GraphicsClass::Lighting => {
+        GraphicsClass::Lighting(_) => {
             (spirv_bytes > BIG_LIGHTING_LOCK_SPIRV).then(big_lighting_compile_lock)
         }
         GraphicsClass::GBuffer | GraphicsClass::Secondary => {

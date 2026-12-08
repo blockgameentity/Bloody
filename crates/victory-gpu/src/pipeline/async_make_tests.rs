@@ -189,6 +189,7 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
     for lighting in [
         "VS_TiledLighting",
         "TL_PS_PBR_MATERIAL_STANDARD",
+        "TL_PS_PBR_MATERIAL_HAIR",
         "TL_PS_NoDir_PBR_MATERIAL_TERRAIN",
         "TL_PS_Deferred_Custom",
         "PS_TAA2_Resolve",
@@ -199,10 +200,23 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
         "PSQuadLight",
         "PS_SSSResolve",
     ] {
+        let class = classify_world_graphics(lighting);
         assert!(is_critical_world_graphics(lighting), "{lighting}");
-        assert_eq!(classify_world_graphics(lighting), GraphicsClass::Lighting, "{lighting}");
-        assert!(graphics_priority(GraphicsClass::Lighting, 600 * 1024) < TIER1_GBUFFER_OFFSET);
+        assert!(class.is_lighting(), "{lighting}");
+        assert!(graphics_priority(class, 600 * 1024) < TIER1_GBUFFER_OFFSET);
     }
+    // Sub-tier ordering inside Lighting: sunlit standard/sky/TAA2 (0) < other dir PBR (1) < NoDir (2).
+    assert_eq!(classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD"), GraphicsClass::Lighting(0));
+    assert_eq!(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), GraphicsClass::Lighting(1));
+    assert_eq!(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"), GraphicsClass::Lighting(2));
+    assert!(
+        graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD"), 650 * 1024)
+            < graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), 650 * 1024)
+    );
+    assert!(
+        graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), 650 * 1024)
+            < graphics_priority(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"), 600 * 1024)
+    );
     for gbuffer in ["PS_DeferredTextured", "MS_VS_TransformD"] {
         assert!(is_critical_world_graphics(gbuffer), "{gbuffer}");
         assert_eq!(classify_world_graphics(gbuffer), GraphicsClass::GBuffer, "{gbuffer}");
@@ -220,7 +234,7 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
         assert_eq!(classify_world_graphics(secondary), GraphicsClass::Secondary, "{secondary}");
         assert!(graphics_priority(GraphicsClass::Secondary, 64 * 1024) >= TIER3_SECONDARY_OFFSET);
     }
-    // Tier 0 (lighting) < Tier 1 (<768 KiB GBuffer) < Tier 2 (>=768 KiB monster) < Tier 3 (secondary).
+    // Tier 0 (lighting sub-tiers) < Tier 1 (<768 KiB GBuffer) < Tier 2 (>=768 KiB monster) < Tier 3 (secondary).
     let mut q = Queue::default();
     let order = std::sync::Arc::new(Mutex::new(Vec::new()));
     let push = |q: &mut Queue, class: GraphicsClass, bytes: usize, tag: &'static str| {
@@ -230,14 +244,22 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
     push(&mut q, GraphicsClass::Secondary, 64 * 1024, "particle");
     push(&mut q, GraphicsClass::GBuffer, 1_100 * 1024, "monster-gbuffer");
     push(&mut q, GraphicsClass::GBuffer, 300 * 1024, "fast-gbuffer");
-    push(&mut q, GraphicsClass::Lighting, 1_060 * 1024, "big-lighting");
-    push(&mut q, GraphicsClass::Lighting, 600 * 1024, "small-lighting");
+    push(&mut q, GraphicsClass::Lighting(2), 600 * 1024, "nodir-lighting");
+    push(&mut q, GraphicsClass::Lighting(1), 650 * 1024, "dir-other-lighting");
+    push(&mut q, GraphicsClass::Lighting(0), 650 * 1024, "sunlit-standard");
     while let Some(job) = q.pop() {
         job();
     }
     assert_eq!(
         *order.lock(),
-        vec!["small-lighting", "big-lighting", "fast-gbuffer", "monster-gbuffer", "particle"]
+        vec![
+            "sunlit-standard",
+            "dir-other-lighting",
+            "nodir-lighting",
+            "fast-gbuffer",
+            "monster-gbuffer",
+            "particle",
+        ]
     );
 }
 
@@ -304,7 +326,7 @@ fn giant_compute_pending_reflects_live_queue_depth() {
 #[test]
 fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
     let tl_class = classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD");
-    assert_eq!(tl_class, GraphicsClass::Lighting);
+    assert_eq!(tl_class, GraphicsClass::Lighting(0));
     let tl_bytes = 650 * 1024;
     assert_eq!(graphics_lane_for_spirv(tl_bytes, false, tl_class), Lane::Lighting);
     assert_ne!(graphics_lane_for_spirv(tl_bytes, false, tl_class), Lane::GiantGraphics);
@@ -315,7 +337,7 @@ fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
     assert_eq!(graphics_next_tier(Lane::Lighting, tl_bytes, false, tl_class), None);
 
     let monster_class = classify_world_graphics("MSNC_VS_TransformSkinD");
-    assert_ne!(monster_class, GraphicsClass::Lighting);
+    assert!(!monster_class.is_lighting());
     let monster_bytes = 1_270 * 1024;
     assert_eq!(graphics_lane_for_spirv(monster_bytes, true, monster_class), Lane::GiantGraphics);
 

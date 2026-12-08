@@ -274,8 +274,7 @@ pub(super) fn make(
             optimized,
         )
     });
-    let is_lighting = super::vulkan::graphics_class_for_shaders(shaders)
-        == super::async_make::GraphicsClass::Lighting;
+    let is_lighting = super::vulkan::graphics_class_for_shaders(shaders).is_lighting();
     let _big_guard = (optimized && big).then(|| {
         if is_lighting {
             super::async_make::big_lighting_compile_lock()
