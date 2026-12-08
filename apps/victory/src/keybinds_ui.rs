@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use victory_remap::{Bindings, Button, Key, SwapOffer};
 use victory_vulkan::overlay::{
-    Color, ControlId, ControllerDiagramState, ControllerStyle, DiagramRect, GlyphAtlas,
-    OverlayDrawList, detect_controller_style, ui_scale,
+    ButtonGlyph, Color, ControlId, ControllerDiagramState, ControllerStyle, DiagramRect,
+    GlyphAtlas, OverlayDrawList, detect_controller_style, ui_scale,
 };
 
-use crate::ux_polish::ToastQueue;
+use crate::ux_polish::{ActiveInputDevice, ToastQueue, active_input_device};
 
 const VK_BACK: u8 = 0x08;
 const VK_TAB: u8 = 0x09;
@@ -129,6 +129,17 @@ pub fn vk_to_key(vk: u8) -> Option<Key> {
     })
 }
 
+/// Dynamic Swap prompt glyph matching the active input device & controller style.
+pub fn swap_prompt_glyph(device: ActiveInputDevice, style: ControllerStyle) -> ButtonGlyph {
+    match device {
+        ActiveInputDevice::Keyboard => ButtonGlyph::Key("Tab"),
+        ActiveInputDevice::Gamepad => match style {
+            ControllerStyle::Xbox => ButtonGlyph::X,
+            ControllerStyle::PlayStation => ButtonGlyph::PsSquare,
+        },
+    }
+}
+
 pub struct KeybindsUi {
     pub open: bool,
     pub style_mode: ControllerStyleMode,
@@ -220,7 +231,7 @@ impl KeybindsUi {
                 if let Some(offer) = self.bindings.conflict_for(btn, key) {
                     self.pending_conflict = Some(offer);
                     toasts.push(
-                        format!("{} already uses {} — [Tab] Swap", offer.existing, key.name()),
+                        format!("{} already uses {} — conflict (Swap or Cancel)", offer.existing, key.name()),
                         now,
                     );
                 } else {
@@ -234,7 +245,7 @@ impl KeybindsUi {
         }
 
         if let Some(offer) = self.pending_conflict
-            && has_vk(VK_TAB)
+            && (has_vk(VK_TAB) || pad_new & ControlId::X.bit() != 0)
         {
             self.bindings.bind_with_swap(offer.target, offer.key);
             self.pending_conflict = None;
@@ -274,6 +285,17 @@ impl KeybindsUi {
         pressed_mask: u32,
         list: &mut OverlayDrawList,
     ) {
+        self.render_with_device(atlas, viewport, pressed_mask, active_input_device(), list);
+    }
+
+    pub fn render_with_device(
+        &self,
+        atlas: &GlyphAtlas,
+        viewport: (u32, u32),
+        pressed_mask: u32,
+        device: ActiveInputDevice,
+        list: &mut OverlayDrawList,
+    ) {
         if viewport.0 == 0 || viewport.1 == 0 {
             return;
         }
@@ -297,13 +319,17 @@ impl KeybindsUi {
         list.push_text(atlas, sx + 12.0 * scale, sy + 4.0 * scale, scale * 0.78, Color::TEXT, &style_txt);
 
         if self.pending_conflict.is_some() {
+            let glyph = swap_prompt_glyph(device, self.effective_style());
+            let px = x + 18.0 * scale;
+            let py = y + h - 32.0 * scale;
+            let bw = list.push_button(atlas, px, py, scale * 0.80, glyph);
             list.push_text(
                 atlas,
-                x + 18.0 * scale,
-                y + h - 28.0 * scale,
-                scale * 0.72,
+                px + bw + 8.0 * scale,
+                py + 2.0 * scale,
+                scale * 0.78,
                 Color::ACCENT,
-                "[Tab] Swap",
+                "Swap",
             );
         }
     }
@@ -347,5 +373,58 @@ mod tests {
         let reloaded = Bindings::load(&dir.path().join("input.toml"));
         assert_eq!(reloaded.key(Button::LeftTrigger), Key::Q);
         assert_eq!(reloaded.key(Button::LeftBumper), Key::H);
+    }
+
+    #[test]
+    fn conflict_swap_prompt_switches_dynamically_across_keyboard_xbox_and_playstation() {
+        assert_eq!(
+            swap_prompt_glyph(ActiveInputDevice::Keyboard, ControllerStyle::Xbox),
+            ButtonGlyph::Key("Tab")
+        );
+        assert_eq!(
+            swap_prompt_glyph(ActiveInputDevice::Keyboard, ControllerStyle::PlayStation),
+            ButtonGlyph::Key("Tab")
+        );
+        assert_eq!(
+            swap_prompt_glyph(ActiveInputDevice::Gamepad, ControllerStyle::Xbox),
+            ButtonGlyph::X
+        );
+        assert_eq!(
+            swap_prompt_glyph(ActiveInputDevice::Gamepad, ControllerStyle::PlayStation),
+            ButtonGlyph::PsSquare
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = KeybindsUi::open(dir.path());
+        ui.open = true;
+        ui.selected_idx = 1;
+        let mut toasts = ToastQueue::default();
+        let now = Instant::now();
+        ui.handle_inputs(&[VK_RETURN], 0, &mut toasts, now);
+        ui.handle_inputs(&[b'Q'], 0, &mut toasts, now);
+        assert!(ui.pending_conflict.is_some());
+
+        let atlas = GlyphAtlas::build_default();
+        let render_mode = |dev: ActiveInputDevice, style: ControllerStyleMode| {
+            let mut copy_list = OverlayDrawList::new();
+            let mut state_ui = KeybindsUi::open(dir.path());
+            state_ui.style_mode = style;
+            state_ui.pending_conflict = ui.pending_conflict;
+            state_ui.render_with_device(&atlas, (1920, 1080), 0, dev, &mut copy_list);
+            copy_list
+        };
+        let kb_list = render_mode(ActiveInputDevice::Keyboard, ControllerStyleMode::Xbox);
+        let xb_list = render_mode(ActiveInputDevice::Gamepad, ControllerStyleMode::Xbox);
+        let ps_list = render_mode(ActiveInputDevice::Gamepad, ControllerStyleMode::PlayStation);
+
+        assert!(xb_list.quads.iter().any(|q| q.color == ButtonGlyph::X.tint()));
+        assert!(!xb_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
+        assert!(ps_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
+        assert!(!kb_list.quads.iter().any(|q| q.color == ButtonGlyph::X.tint()));
+        assert!(!kb_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
+
+        // Gamepad X/Square (0x4000) triggers swap when conflict is pending.
+        ui.handle_inputs(&[], ControlId::X.bit(), &mut toasts, now);
+        assert_eq!(ui.pending_conflict, None);
     }
 }

@@ -71,6 +71,10 @@ pub enum ButtonGlyph {
     B,
     X,
     Y,
+    PsCross,
+    PsCircle,
+    PsSquare,
+    PsTriangle,
     Menu,
     View,
     DpadUp,
@@ -88,6 +92,10 @@ impl ButtonGlyph {
             Self::B => "B",
             Self::X => "X",
             Self::Y => "Y",
+            Self::PsCross => "X",
+            Self::PsCircle => "O",
+            Self::PsSquare => "[]",
+            Self::PsTriangle => "^",
             Self::Menu => "MENU",
             Self::View => "VIEW",
             Self::DpadUp => "UP",
@@ -98,13 +106,17 @@ impl ButtonGlyph {
         }
     }
 
-    /// Accent colour for Xbox face buttons, neutral badge for others.
+    /// Accent colour for Xbox / PlayStation face buttons, neutral badge for others.
     pub fn tint(self) -> Color {
         match self {
             Self::A => Color::rgba(0.24, 0.78, 0.36, 0.92),
             Self::B => Color::rgba(0.86, 0.26, 0.28, 0.92),
             Self::X => Color::rgba(0.24, 0.56, 0.92, 0.92),
             Self::Y => Color::rgba(0.94, 0.76, 0.20, 0.92),
+            Self::PsCross => Color::rgba(0.28, 0.58, 0.96, 0.95),
+            Self::PsCircle => Color::rgba(0.92, 0.30, 0.34, 0.95),
+            Self::PsSquare => Color::rgba(0.92, 0.44, 0.72, 0.95),
+            Self::PsTriangle => Color::rgba(0.22, 0.80, 0.54, 0.95),
             _ => Color::BADGE_BG,
         }
     }

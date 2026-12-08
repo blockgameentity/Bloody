@@ -301,7 +301,7 @@ impl OverlayDrawList {
             let text = if is_selected && state.listening_for_rebind {
                 format!("{}: Press a key...", id.label(state.style))
             } else if is_conflict {
-                format!("{}: [{}] [Tab] Swap", id.label(state.style), state.binding_for(id))
+                format!("{}: [{}] (Conflict)", id.label(state.style), state.binding_for(id))
             } else {
                 format!("{}: [{}]", id.label(state.style), state.binding_for(id))
             };
