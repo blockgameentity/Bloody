@@ -447,17 +447,21 @@ fn a_structured_loop_is_bounded() {
     // budget is spent instead of going round forever.
     let merges = count(&module, Op::LoopMerge);
     assert_eq!(merges, 1, "the loop is still one structured loop");
+    assert_eq!(
+        count(&module, Op::Switch),
+        0,
+        "bounded loop must stay structured without OpSwitch"
+    );
     assert!(
         count(&module, Op::UGreaterThan) >= 1,
         "the trip counter is compared against the budget"
     );
-    // `OpSelect` is not the bound; the counter is an `OpIAdd` + a store, and
-    // the over-budget arm is an `OpLogicalOr` of "over budget" and "the loop
-    // would exit anyway". Both must be present, or the loop is unbounded.
+    // The dedicated continue latch bumps the trip counter (`OpIAdd` + `OpStore`)
+    // and exits to the loop merge when `OpUGreaterThan` triggers.
     let text = crate::disasm::disassemble_spv(&module).unwrap_or_default();
     assert!(
-        text.contains("OpLogicalOr"),
-        "the back edge tests the budget before going round again:\n{text}"
+        text.contains("OpUGreaterThan") && text.contains("OpBranchConditional"),
+        "the continue latch tests the budget before going round again:\n{text}"
     );
 }
 

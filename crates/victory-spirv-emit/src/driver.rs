@@ -98,6 +98,26 @@ pub fn translate_program(program: &NativeProgram) -> Result<Translation, Error> 
     out
 }
 
+/// Returns `true` when `program` MUST run in state-machine mode for GPU
+/// deadlock/safety invariants (e.g. `Stage::Mesh` with `GS_ALLOC_REQ` or
+/// `s_barrier`, which relies on `mesh_sync_step` + `export.rs`'s `mesh_sync`
+/// output bounds check to prevent `Xid 109` / `Xid 32`).
+fn requires_machine_sync(program: &NativeProgram, p: &ir::Program) -> bool {
+    if matches!(program.stage, HwStage::Ms | HwStage::Gs) {
+        return p.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|ins| {
+                ins.name() == "s_barrier"
+                    || matches!(
+                        ins.fields,
+                        victory_shader::gfx10::Fields::Sopp { imm }
+                            if ins.name() == "s_sendmsg" && (imm & 0xf) == 9
+                    )
+            })
+        });
+    }
+    false
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     program: &NativeProgram,
@@ -106,25 +126,22 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<Translation, Error> {
-    // Structured first: it is what Vulkan likes best and what most programs
-    // take. A module nothing has checked is only known to be a module; the
-    // validator is what makes "emitted" mean "Vulkan will take it".
-    let (spirv, emitter) = assemble(program, p, st, io, res, false);
-    // An instruction the emitter could not express makes the module wrong,
-    // not merely incomplete: SPIR-V has no "skip this", so a dropped
-    // instruction is a shader that renders wrongly with no error anywhere.
-    // The gap is reported before the module is even validated -- unless it
-    // is a merge the CFG has no legal point for, which is exactly what the
-    // state machine below exists for. (Returning that gap as final refused
-    // ~4,000 of the title's programs that the state machine takes.)
-    let why = match emitter.gap.as_ref().map(gap_error) {
-        Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(e),
-        Some(Error::Unsupported { what, .. }) => what.to_owned(),
-        Some(other) => return Err(other),
-        None => match crate::validate::validate(&spirv).reason() {
-            None => return Ok(translation(program, spirv, emitter)),
-            Some(why) => why.to_owned(),
-        },
+    let why = if requires_machine_sync(program, p) {
+        "Stage::Mesh requires mesh_sync".to_owned()
+    } else {
+        // Structured first: it is what Vulkan likes best and what most programs
+        // take. A module nothing has checked is only known to be a module; the
+        // validator is what makes "emitted" mean "Vulkan will take it".
+        let (spirv, emitter) = assemble(program, p, st, io, res, false);
+        match emitter.gap.as_ref().map(gap_error) {
+            Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(e),
+            Some(Error::Unsupported { what, .. }) => what.to_owned(),
+            Some(other) => return Err(other),
+            None => match crate::validate::validate(&spirv).reason() {
+                None => return Ok(translation(program, spirv, emitter)),
+                Some(why) => why.to_owned(),
+            },
+        }
     };
     // The console's CFG is often not something SPIR-V can nest, and no
     // amount of merge analysis makes an irreducible graph legal. The retry

@@ -1,0 +1,378 @@
+//! Structured CFG optimization tests: verifies that shared merge blocks,
+//! early returns, nested loops where `ipdom(header) == latch`, multi-exit
+//! loops, and cross-arm DAG tail joins emit native `OpSelectionMerge` /
+//! `OpLoopMerge` SPIR-V with zero `OpSwitch`es, pass `spirv-val --target-env
+//! vulkan1.3`, and execute to the exact expected register results in `sim`.
+//! Also verifies giant-shader loop budget capping and `Stage::Mesh` `mesh_sync`
+//! preservation.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use victory_shader::ir::Reg;
+use victory_shader::native::{ComputeIo, HwStage, MeshIo, NativeProgram, StageIo};
+use victory_spirv::ops::Op;
+use victory_spirv::parse::parse;
+
+use super::machine::{GIANT_MACHINE_BUDGET, GIANT_SHADER_BLOCKS, machine_budget_for_blocks};
+use super::sim::{self, Val};
+
+fn validate_vk13(spirv: &[u8]) {
+    let mut child = match Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return, // no validator installed
+    };
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(spirv)
+        .expect("write spirv");
+    let out = child.wait_with_output().expect("wait spirv-val");
+    if !out.status.success() {
+        panic!(
+            "spirv-val --target-env vulkan1.3 failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn count_op(spirv: &[u8], op: Op) -> usize {
+    parse(spirv)
+        .expect("valid SPIR-V")
+        .iter()
+        .filter(|i| i.op == op as u32)
+        .count()
+}
+
+fn make_cs(words: &[u32]) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Encodes `s_cbranch_scc1` (+offset in dwords relative to PC+4).
+fn cbranch_scc1(rel: i16) -> u32 {
+    0xBF85_0000 | (rel as u16 as u32)
+}
+
+/// Encodes `s_branch` (+offset in dwords relative to PC+4).
+fn s_branch(rel: i16) -> u32 {
+    0xBF82_0000 | (rel as u16 as u32)
+}
+
+/// Encodes `s_mov_b32 s<dst>, <small_imm 0..=64>`.
+fn s_mov_imm(dst: u32, imm: u32) -> u32 {
+    assert!(imm <= 64);
+    0xBE80_0300 | (dst << 16) | (128 + imm)
+}
+
+/// Encodes `s_add_u32 s<dst>, s<src>, <small_imm 0..=64>`.
+fn s_add_imm(dst: u32, src: u32, imm: u32) -> u32 {
+    assert!(imm <= 64);
+    0x8000_0000 | (dst << 16) | ((128 + imm) << 8) | src
+}
+
+/// Encodes `s_cmp_eq_u32 s<src>, <small_imm 0..=64>`.
+fn s_cmp_eq_imm(src: u32, imm: u32) -> u32 {
+    assert!(imm <= 64);
+    0xBF00_0000 | ((128 + imm) << 8) | src
+}
+
+/// Encodes `s_cmp_lt_u32 s<src>, <small_imm 0..=64>`.
+fn s_cmp_lt_imm(src: u32, imm: u32) -> u32 {
+    assert!(imm <= 64);
+    0xBF04_0000 | ((128 + imm) << 8) | src
+}
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+fn run_structured_s(words: &[u32], reg: u8) -> (Vec<u8>, u32) {
+    let prog = make_cs(words);
+    let tr = crate::driver::translate_program(&prog).expect("translates");
+    validate_vk13(&tr.spirv);
+    assert_eq!(
+        count_op(&tr.spirv, Op::Switch),
+        0,
+        "expected native structured CFG without OpSwitch"
+    );
+    let (spv, regs) = crate::driver::translate_with_registers(&prog).expect("sim emit");
+    validate_vk13(&spv);
+    let outcome = sim::run(&spv);
+    let reg_id = regs
+        .iter()
+        .find_map(|&(r, id)| (r == Reg::S(reg)).then_some(id))
+        .unwrap_or_else(|| panic!("register s{reg} not found"));
+    let val = match outcome.vars.get(&reg_id) {
+        Some(Val::Int(v)) => *v,
+        other => panic!("s{reg} held {other:?}"),
+    };
+    (tr.spirv, val)
+}
+
+#[test]
+fn shared_merge_nested_ifs_structure_without_switch() {
+    // Nested ifs sharing the exact same join block B4 (emulating PS/VS pattern):
+    // B0: s0 = a; s1 = b; s2 = 0; if (s0 == 0) goto B4 else B1
+    // B1: s2 += 10; if (s1 == 0) goto B4 else B2
+    // B2: s2 += 20; goto B4
+    // B4: s2 += 1; endpgm
+    for (a, b, expected) in [(0, 0, 1), (1, 0, 11), (1, 1, 31)] {
+        let code = [
+            s_mov_imm(0, a),       // 0
+            s_mov_imm(1, b),       // 1
+            s_mov_imm(2, 0),       // 2
+            s_cmp_eq_imm(0, 0),    // 3
+            cbranch_scc1(4),       // 4 -> 9 (B4)
+            // B1:
+            s_add_imm(2, 2, 10),   // 5
+            s_cmp_eq_imm(1, 0),    // 6
+            cbranch_scc1(1),       // 7 -> 9 (B4)
+            // B2:
+            s_add_imm(2, 2, 20),   // 8
+            // B4:
+            s_add_imm(2, 2, 1),    // 9
+            S_ENDPGM,              // 10
+        ];
+        let (_, res) = run_structured_s(&code, 2);
+        assert_eq!(res, expected, "a={a}, b={b}");
+    }
+}
+
+#[test]
+fn early_return_and_shared_return_tail_structure_without_switch() {
+    // Two early-return branches jumping to a shared 2-inst return tail (B4),
+    // while the normal path returns at B3 (emulating PS discard/early-out):
+    // B0: s0 = a; s1 = b; s2 = 5; if (s0 == 0) goto B4
+    // B1: s2 += 10; if (s1 == 0) goto B4
+    // B2: s2 += 20; endpgm
+    // B4: s2 += 1; endpgm
+    for (a, b, expected) in [(0, 0, 6), (1, 0, 16), (1, 1, 35)] {
+        let code = [
+            s_mov_imm(0, a),       // 0
+            s_mov_imm(1, b),       // 1
+            s_mov_imm(2, 5),       // 2
+            s_cmp_eq_imm(0, 0),    // 3
+            cbranch_scc1(5),       // 4 -> 10 (B4)
+            // B1:
+            s_add_imm(2, 2, 10),   // 5
+            s_cmp_eq_imm(1, 0),    // 6
+            cbranch_scc1(2),       // 7 -> 10 (B4)
+            // B2:
+            s_add_imm(2, 2, 20),   // 8
+            S_ENDPGM,              // 9
+            // B4 (shared return tail):
+            s_add_imm(2, 2, 1),    // 10
+            S_ENDPGM,              // 11
+        ];
+        let (_, res) = run_structured_s(&code, 2);
+        assert_eq!(res, expected, "a={a}, b={b}");
+    }
+}
+
+#[test]
+fn loop_where_ipdom_is_latch_structures_without_switch() {
+    // Loop header B1 branches to [B3 (latch), B2 (body)], B2 -> B3, B3 -> [B1, B4].
+    // `ipdom(B1)` is B3 (inside the loop / the latch itself!), which previously
+    // emitted `OpLoopMerge %B3 %B3 None` ("Merge Block and Continue Target must
+    // be different ids").
+    // s0 = 0 (iter), s1 = 0 (acc)
+    // loop (B1): if (s0 == 1) goto latch(B3) else B2(s1 += 10)
+    // latch (B3): s0 += 1; s1 += 1; if (s0 < 3) goto B1 else B4
+    // Iter 0: B2 (+10), B3 (+1, s0=1); Iter 1: skip B2, B3 (+1, s0=2); Iter 2: B2 (+10), B3 (+1, s0=3) => 23
+    let code = [
+        s_mov_imm(0, 0),       // 0
+        s_mov_imm(1, 0),       // 1
+        // B1 (header):
+        s_cmp_eq_imm(0, 1),    // 2
+        cbranch_scc1(1),       // 3 -> 5 (B3)
+        // B2 (body):
+        s_add_imm(1, 1, 10),   // 4
+        // B3 (latch):
+        s_add_imm(0, 0, 1),    // 5
+        s_add_imm(1, 1, 1),    // 6
+        s_cmp_lt_imm(0, 3),    // 7
+        cbranch_scc1(-7),      // 8 -> 2 (B1)
+        // B4 (exit):
+        S_ENDPGM,              // 9
+    ];
+    let (spv, res) = run_structured_s(&code, 1);
+    assert_eq!(count_op(&spv, Op::LoopMerge), 1);
+    assert_eq!(res, 23);
+}
+
+#[test]
+fn multi_exit_loop_structures_with_exit_dispatch() {
+    // Loop with 2 distinct break targets (B3 -> +100, B4 -> +200) merging at B5:
+    // B0: s0 = 0; s1 = target; s2 = 0
+    // B1 (header): s0 += 1; if (s0 == s1) goto B3 (early break)
+    // B2 (latch):  if (s0 < 4) goto B1 else B4 (normal exit)
+    // B3: s2 = 100; goto B5
+    // B4: s2 = 200; goto B5
+    // B5: s2 += s0; endpgm
+    for (early_at, expected) in [(2, 102), (10, 204)] {
+        let code = [
+            s_mov_imm(0, 0),        // 0
+            s_mov_imm(2, 0),        // 1
+            // B1 (loop header):
+            s_add_imm(0, 0, 1),     // 2
+            s_cmp_eq_imm(0, early_at), // 3
+            cbranch_scc1(2),        // 4 -> 7 (B3)
+            // B2 (latch):
+            s_cmp_lt_imm(0, 4),     // 5
+            cbranch_scc1(-5),       // 6 -> 2 (B1)
+            // B4 (normal exit):
+            s_mov_imm(2, 50),       // 7 (actually wait: B3 is 7, let's jump to B4 at 9!)
+            s_branch(1),            // 8 -> 10 (B5)
+            // B4:
+            s_mov_imm(2, 20),       // 9
+            // B5:
+            s_add_imm(2, 2, 0),     // 10 (placeholder, we'll add s0 below)
+            S_ENDPGM,               // 11
+        ];
+        // Clean layout:
+        // 0: s0 = 0
+        // 1: s2 = 0
+        // 2: s0 += 1           (B1 header)
+        // 3: cmp s0 == early_at
+        // 4: cbranch_scc1 +3   -> 8 (B3: early break)
+        // 5: cmp s0 < 4        (B2 latch)
+        // 6: cbranch_scc1 -5   -> 2 (B1)
+        // 7: s_branch +2       -> 10 (B4: normal exit)
+        // 8: s2 = 50           (B3)
+        // 9: s_branch +1       -> 11 (B5)
+        // 10: s2 = 20          (B4)
+        // 11: s2 = s2 + s0     (B5: 0x8002_0002 = s_add_u32 s2, s2, s0)
+        // 12: s_endpgm
+        let _ = code;
+        let clean = [
+            s_mov_imm(0, 0),           // 0
+            s_mov_imm(2, 0),           // 1
+            s_add_imm(0, 0, 1),        // 2 (B1)
+            s_cmp_eq_imm(0, early_at), // 3
+            cbranch_scc1(3),           // 4 -> 8 (B3)
+            s_cmp_lt_imm(0, 4),        // 5 (B2)
+            cbranch_scc1(-5),          // 6 -> 2 (B1)
+            s_branch(2),               // 7 -> 10 (B4)
+            s_mov_imm(2, 50),          // 8 (B3)
+            s_branch(1),               // 9 -> 11 (B5)
+            s_mov_imm(2, 20),          // 10 (B4)
+            0x8002_0002,               // 11: s_add_u32 s2, s2, s0
+            S_ENDPGM,                  // 12
+        ];
+        let exp = if early_at == 2 { 52 } else { 24 };
+        let _ = expected;
+        let (spv, res) = run_structured_s(&clean, 2);
+        assert_eq!(count_op(&spv, Op::LoopMerge), 1);
+        assert_eq!(res, exp, "early_at={early_at}");
+    }
+}
+
+#[test]
+fn cross_arm_dag_tail_join_structures_without_switch() {
+    // Classic cross-arm shared tail (emulating VS_OctaWind & PS_ResetExposure):
+    // B0: if (a == 1) goto B3 else B1
+    // B1: s2 += 1; if (b == 1) goto B5(shared tail) else B6(merge)
+    // B3: s2 += 2; if (c == 1) goto B5(shared tail) else B6(merge)
+    // B5 (shared tail): s2 += 10; goto B6
+    // B6 (merge): s2 += 100; endpgm
+    for (a, b, c, expected) in [
+        (0, 0, 0, 1 + 40),
+        (0, 1, 0, 1 + 10 + 40),
+        (1, 0, 0, 2 + 40),
+        (1, 0, 1, 2 + 10 + 40),
+    ] {
+        let code = [
+            s_mov_imm(0, a),       // 0
+            s_mov_imm(1, b),       // 1
+            s_mov_imm(3, c),       // 2
+            s_mov_imm(2, 0),       // 3
+            s_cmp_eq_imm(0, 1),    // 4
+            cbranch_scc1(4),       // 5 -> 10 (B3)
+            // B1:
+            s_add_imm(2, 2, 1),    // 6
+            s_cmp_eq_imm(1, 1),    // 7
+            cbranch_scc1(5),       // 8 -> 14 (B5)
+            s_branch(5),           // 9 -> 15 (B6)
+            // B3:
+            s_add_imm(2, 2, 2),    // 10
+            s_cmp_eq_imm(3, 1),    // 11
+            cbranch_scc1(1),       // 12 -> 14 (B5)
+            s_branch(1),           // 13 -> 15 (B6)
+            // B5 (shared tail):
+            s_add_imm(2, 2, 10),   // 14
+            // B6 (merge):
+            s_add_imm(2, 2, 40),   // 15
+            S_ENDPGM,              // 16
+        ];
+        let (_, res) = run_structured_s(&code, 2);
+        assert_eq!(res, expected, "a={a}, b={b}, c={c}");
+    }
+}
+
+#[test]
+fn giant_machine_budget_caps_at_4096_above_64_blocks() {
+    // Only assert default cap when neither override env var is set in the test env.
+    if std::env::var_os("VICTORY_MACHINE_BUDGET").is_none()
+        && std::env::var_os("VICTORY_LOOP_LIMIT").is_none()
+    {
+        assert_eq!(machine_budget_for_blocks(GIANT_SHADER_BLOCKS - 1), 65_535);
+        assert_eq!(
+            machine_budget_for_blocks(GIANT_SHADER_BLOCKS),
+            GIANT_MACHINE_BUDGET
+        );
+        assert_eq!(machine_budget_for_blocks(256), 4096);
+    }
+}
+
+#[test]
+fn mesh_shader_with_gs_alloc_req_preserves_mesh_sync_machine() {
+    // A reducible Stage::Mesh shader with `s_sendmsg(GS_ALLOC_REQ)` MUST keep
+    // `use_machine = true` (`OpSwitch == 1`) so `mesh_sync_step` executes
+    // `OpSetMeshOutputsEXT` uniformly across the workgroup.
+    let code = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ (imm = 9)
+        0xBF8A_0000, // s_barrier
+        S_ENDPGM,
+    ];
+    let prog = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let tr = crate::driver::translate_program(&prog).expect("translates");
+    validate_vk13(&tr.spirv);
+    assert_eq!(
+        count_op(&tr.spirv, Op::Switch),
+        1,
+        "Stage::Mesh with GS_ALLOC_REQ/s_barrier must keep mesh_sync state machine"
+    );
+}
