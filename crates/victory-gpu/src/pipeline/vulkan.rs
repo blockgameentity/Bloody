@@ -331,7 +331,10 @@ fn build_async(
     complete: made::Complete,
 ) {
     let spirv_bytes = combined_spirv_len(&shaders);
-    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes) {
+    let is_mesh = shaders
+        .iter()
+        .any(|s| s.stage == "mesh" || s.stage == "amplification");
+    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh) {
         super::async_make::submit_prioritized(
             next_lane,
             spirv_bytes,

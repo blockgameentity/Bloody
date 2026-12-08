@@ -2269,7 +2269,7 @@ extern "win64" fn execute_indirect(
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
-        if std::env::var_os("VICTORY_FRAME_DUMP").is_some() && crate::frame::current() >= 12_000 {
+        if std::env::var_os("VICTORY_FRAME_DUMP").is_some() && crate::frame::current() >= 6_000 {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 24
                 && (*kind == 10 || *kind == 1 || *kind == 0)

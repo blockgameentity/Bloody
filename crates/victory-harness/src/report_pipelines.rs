@@ -51,7 +51,7 @@ impl PipelineStats {
     pub fn lines(&self) -> Vec<String> {
         let g = |n| self.get(n);
         let mut out = vec![format!(
-            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds (queued: G={} C={} BigC={})",
+            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds (queued: G={} GiantG={} C={} BigC={})",
             g("keys"),
             g("made"),
             g("refused"),
@@ -60,6 +60,7 @@ impl PipelineStats {
             self.null_binds
                 .map_or_else(|| "?".to_owned(), |n| n.to_string()),
             g("queue_graphics"),
+            g("queue_giant_graphics"),
             g("queue_compute"),
             g("queue_big_compute"),
         )];
