@@ -5,7 +5,9 @@
 //! tested with no driver. [`buffer`] owns the `VkBuffer` and the device
 //! address that layout describes.
 
+pub mod bound;
 pub mod buffer;
+pub mod plan;
 mod table;
 
 pub use buffer::{Buffer, GpuHeap, Sizes, Target, descriptor_type, loader, sizes, supported};

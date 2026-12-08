@@ -40,19 +40,29 @@ pub fn relink_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL_RELINK").is_some_and(|v| v == "0"))
 }
 
-fn part_flags_for(optimized: bool, relink: bool) -> vk::PipelineCreateFlags {
-    if optimized || relink {
+fn part_flags_for(
+    optimized: bool,
+    relink: bool,
+    descriptor_buffer: bool,
+) -> vk::PipelineCreateFlags {
+    let mut flags = if optimized || relink {
         LIBRARY | RETAIN_LTO_INFO
     } else {
         LIBRARY
+    };
+    if descriptor_buffer {
+        flags |= vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
     }
+    flags
 }
 
 /// Flags of a part: a library that keeps its link-time-optimisation info only
 /// when `VICTORY_GPL_LTO=1` or background relinking is enabled (`VICTORY_GPL_RELINK!=0`),
 /// avoiding multi-gigabyte driver compiler IR retention when relinking is off.
-fn part_flags() -> vk::PipelineCreateFlags {
-    part_flags_for(optimized(), relink_enabled())
+/// Includes `DESCRIPTOR_BUFFER_EXT` when `descriptor_buffer` is active so all
+/// four linked parts agree (`VUID-VkGraphicsPipelineCreateInfo-pLibraries-08096`).
+fn part_flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
+    part_flags_for(optimized(), relink_enabled(), descriptor_buffer)
 }
 
 /// What a `vkCreateGraphicsPipelines` made, for the counters.
@@ -285,7 +295,7 @@ pub fn vertex_input(
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
     let mut info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(part_flags())
+        .flags(part_flags(crate::pipeline::descriptor_buffer_active(device)))
         .vertex_input_state(&vertex_input)
         .input_assembly_state(&assembly)
         .dynamic_state(&dynamic_state);
@@ -350,7 +360,7 @@ pub fn pre_raster(
     // `p_next` by hand, as everywhere here: the fork's `ash` has no `push_next`.
     rendering.p_next = std::ptr::from_mut(&mut kind).cast();
     let mut info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(part_flags())
+        .flags(part_flags(layout.uses_descriptor_buffer()))
         .stages(&infos)
         .viewport_state(&viewport)
         .rasterization_state(&raster)
@@ -390,7 +400,7 @@ pub fn fragment_shader(
     let mut rendering = vk::PipelineRenderingCreateInfo::default();
     rendering.p_next = std::ptr::from_mut(&mut kind).cast();
     let mut info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(part_flags())
+        .flags(part_flags(layout.uses_descriptor_buffer()))
         .stages(&infos)
         .depth_stencil_state(&depth_stencil)
         .multisample_state(&multisample)
@@ -432,7 +442,7 @@ pub fn fragment_output(
         );
     rendering.p_next = std::ptr::from_mut(&mut kind).cast();
     let mut info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(part_flags())
+        .flags(part_flags(crate::pipeline::descriptor_buffer_active(device)))
         .multisample_state(&multisample)
         .color_blend_state(&blend)
         .dynamic_state(&dynamic_state)
@@ -461,11 +471,12 @@ pub fn link(
 ) -> Result<Pipeline, String> {
     let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
     let libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-    let flags = if optimized {
+    let mut flags = if optimized {
         LINK_TIME_OPTIMIZATION
     } else {
         vk::PipelineCreateFlags::empty()
     };
+    flags |= layout.pipeline_create_flags();
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags)
         .layout(layout.handle());
@@ -497,9 +508,17 @@ mod tests {
 
     #[test]
     fn part_flags_only_retain_lto_info_when_needed() {
-        assert_eq!(part_flags_for(false, false), LIBRARY);
-        assert_eq!(part_flags_for(false, true), LIBRARY | RETAIN_LTO_INFO);
-        assert_eq!(part_flags_for(true, false), LIBRARY | RETAIN_LTO_INFO);
-        assert_eq!(part_flags_for(true, true), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(part_flags_for(false, false, false), LIBRARY);
+        assert_eq!(part_flags_for(false, true, false), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(part_flags_for(true, false, false), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(part_flags_for(true, true, false), LIBRARY | RETAIN_LTO_INFO);
+        assert_eq!(
+            part_flags_for(false, false, true),
+            LIBRARY | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+        );
+        assert_eq!(
+            part_flags_for(true, true, true),
+            LIBRARY | RETAIN_LTO_INFO | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+        );
     }
 }

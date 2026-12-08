@@ -90,6 +90,133 @@ pub fn bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
     ]
 }
 
+/// Descriptor type for Set 0 (`PARAMETERS_SET`): `STORAGE_BUFFER` under
+/// `VK_EXT_descriptor_buffer` (`VUID-VkDescriptorSetLayoutCreateInfo-flags-08005`
+/// forbids `_DYNAMIC` types) or `pushDescriptor` (`VUID-...-00280`), else
+/// `STORAGE_BUFFER_DYNAMIC`.
+pub fn set0_descriptor_type(descriptor_buffer: bool, push_parameters: bool) -> vk::DescriptorType {
+    if descriptor_buffer || push_parameters {
+        vk::DescriptorType::STORAGE_BUFFER
+    } else {
+        vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+    }
+}
+
+/// `VkDescriptorSetLayoutCreateFlags` for `set_index` (`0`, `1`, or `2`).
+///
+/// Under `VK_EXT_descriptor_buffer`, every set carries `DESCRIPTOR_BUFFER_EXT`
+/// (`VUID-VkPipelineLayoutCreateInfo-pSetLayouts-08008`) and omits
+/// `UPDATE_AFTER_BIND_POOL` (`-08002`) and `PUSH_DESCRIPTOR` (`-08001`).
+pub fn set_layout_create_flags(
+    set_index: u32,
+    descriptor_buffer: bool,
+    push_parameters: bool,
+    descriptor_indexing: bool,
+) -> vk::DescriptorSetLayoutCreateFlags {
+    if descriptor_buffer {
+        return vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    }
+    if set_index == PARAMETERS_SET && push_parameters {
+        return vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR;
+    }
+    if (set_index == SAMPLED_SET || set_index == STORAGE_SET) && descriptor_indexing {
+        return vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL;
+    }
+    vk::DescriptorSetLayoutCreateFlags::empty()
+}
+
+/// `VkDescriptorBindingFlags` for `set_index` when `descriptor_indexing` is on.
+///
+/// Under `VK_EXT_descriptor_buffer`, `UPDATE_AFTER_BIND` is forbidden
+/// (`VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-flags-08003`); only
+/// `PARTIALLY_BOUND` is attached to Set 1 and Set 2.
+pub fn set_binding_flags(
+    set_index: u32,
+    descriptor_buffer: bool,
+    descriptor_indexing: bool,
+) -> Option<vk::DescriptorBindingFlags> {
+    if !descriptor_indexing || (set_index != SAMPLED_SET && set_index != STORAGE_SET) {
+        return None;
+    }
+    if descriptor_buffer {
+        Some(vk::DescriptorBindingFlags::PARTIALLY_BOUND)
+    } else {
+        Some(
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        )
+    }
+}
+
+static DESCRIPTOR_BUFFER_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `device` should create title layouts & pipelines with
+/// `VK_EXT_descriptor_buffer` (`VICTORY_DESCRIPTOR_BUFFER != 0` and driver
+/// properties satisfy Set 0 / Set 1 / Set 2 limits).
+pub fn descriptor_buffer_active(device: &Device) -> bool {
+    !DESCRIPTOR_BUFFER_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::descriptor::bound::enabled_on_device(device)
+        && crate::descriptor::bound::Properties::query(device)
+            .ok()
+            .is_some_and(|p| p.can_host_title_sets(PARAMETERS_SLICES, SAMPLED_COUNT))
+}
+
+fn create_title_set_layouts(
+    device: &Device,
+    use_descriptor_buffer: bool,
+    push_parameters: bool,
+) -> Result<Vec<vk::DescriptorSetLayout>, String> {
+    let wanted = bindings();
+    let mut sets = Vec::with_capacity(wanted.len());
+    for (set_index, binding) in wanted.iter().enumerate() {
+        let mut b = *binding;
+        if set_index == PARAMETERS_SET as usize {
+            b.descriptor_type = set0_descriptor_type(use_descriptor_buffer, push_parameters);
+        }
+        let one = [b];
+        let create_flags = set_layout_create_flags(
+            set_index as u32,
+            use_descriptor_buffer,
+            push_parameters,
+            device.extensions.descriptor_indexing,
+        );
+        let mut set_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&one)
+            .flags(create_flags);
+        let binding_flag = set_binding_flags(
+            set_index as u32,
+            use_descriptor_buffer,
+            device.extensions.descriptor_indexing,
+        );
+        let flags_arr = [binding_flag.unwrap_or_else(vk::DescriptorBindingFlags::empty)];
+        let mut partial =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags_arr);
+        if binding_flag.is_some() {
+            partial.p_next = set_info.p_next;
+            set_info.p_next = std::ptr::from_mut(&mut partial).cast();
+        }
+        // SAFETY: the create info borrows `one` and `flags_arr`, which live
+        // for the call, and the device outlives every set made here.
+        let set = match unsafe {
+            device
+                .device()
+                .create_descriptor_set_layout(&set_info, None)
+        } {
+            Ok(set) => set,
+            Err(e) => {
+                for set in sets {
+                    // SAFETY: created above and owned here.
+                    unsafe { device.device().destroy_descriptor_set_layout(set, None) };
+                }
+                return Err(format!("vkCreateDescriptorSetLayout: {e}"));
+            }
+        };
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
 /// A pipeline layout: the descriptor sets and push constants a pipeline
 /// binds.
 pub struct Layout {
@@ -97,6 +224,7 @@ pub struct Layout {
     layout: vk::PipelineLayout,
     sets: Vec<vk::DescriptorSetLayout>,
     push_parameters: bool,
+    descriptor_buffer: bool,
     signature_key: Vec<u8>,
     descriptor_indexing: bool,
     push_descriptor: bool,
@@ -105,65 +233,47 @@ pub struct Layout {
 impl Layout {
     /// The layout every emitted module matches.
     ///
-    /// On Vulkan 1.4 (`pushDescriptor`), set 0 (the root-parameter block) uses
-    /// `DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` with a plain
-    /// `STORAGE_BUFFER` binding so each draw pushes its slice directly via
-    /// `vkCmdPushDescriptorSet` without a pooled descriptor set.
+    /// Uses `VK_EXT_descriptor_buffer` on all three sets (Set 0/1/2) by default
+    /// when supported and `VICTORY_DESCRIPTOR_BUFFER != 0`. Otherwise falls back
+    /// cleanly to Vulkan 1.4 `pushDescriptor` (or pooled `STORAGE_BUFFER_DYNAMIC`)
+    /// + `VkDescriptorSet`s for Set 1 and Set 2.
     pub fn new(device: &Device) -> Result<Layout, String> {
+        let mut use_descriptor_buffer = descriptor_buffer_active(device);
         // `VICTORY_PUSH_DESCRIPTORS=0`: use pooled descriptor sets for the
-        // parameter block instead of Vulkan 1.4's push descriptors. The push is
-        // the only thing that binds set 0 when it is on, so a shader that reads
-        // zero through a push and a real address through a pooled set says which
-        // of the two paths is broken.
-        let push_parameters = device.extensions.push_descriptor
+        // parameter block instead of Vulkan 1.4's push descriptors (fallback path).
+        let want_push = device.extensions.push_descriptor
             && std::env::var_os("VICTORY_PUSH_DESCRIPTORS").is_none_or(|v| v != "0");
-        let wanted = bindings();
-        let mut sets = Vec::with_capacity(wanted.len());
-        for (set_index, binding) in wanted.iter().enumerate() {
-            let mut b = *binding;
-            if set_index == PARAMETERS_SET as usize && push_parameters {
-                // `VUID-VkDescriptorSetLayoutCreateInfo-flags-00280`: push
-                // descriptor sets cannot use `_DYNAMIC` buffer types.
-                b.descriptor_type = vk::DescriptorType::STORAGE_BUFFER;
-            }
-            let one = [b];
-            let mut set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&one);
-            if set_index == PARAMETERS_SET as usize && push_parameters {
-                set_info = set_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR);
-            }
-            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
-            let mut partial =
-                vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-            if (b.binding == SAMPLED_BINDING || b.binding == STORAGE_BINDING)
-                && b.descriptor_count == SAMPLED_COUNT
-                && device.extensions.descriptor_indexing
-            {
-                set_info =
-                    set_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
-                partial.p_next = set_info.p_next;
-                set_info.p_next = std::ptr::from_mut(&mut partial).cast();
-            }
-            // SAFETY: the create info borrows `one` and `flags`, which live
-            // for the call, and the device outlives every set made here.
-            let set = match unsafe {
-                device
-                    .device()
-                    .create_descriptor_set_layout(&set_info, None)
-            } {
-                Ok(set) => set,
-                Err(e) => {
-                    for set in sets {
-                        // SAFETY: created above and owned here.
-                        unsafe { device.device().destroy_descriptor_set_layout(set, None) };
-                    }
-                    return Err(format!("vkCreateDescriptorSetLayout: {e}"));
+        let mut push_parameters = !use_descriptor_buffer && want_push;
+        let mut sets = create_title_set_layouts(device, use_descriptor_buffer, push_parameters)?;
+        if use_descriptor_buffer {
+            let plan_ok = crate::descriptor::bound::Properties::query(device).and_then(|props| {
+                crate::descriptor::bound::SetBufferPlan::from_layouts(
+                    device,
+                    props,
+                    sets[0],
+                    sets[1],
+                    sets[2],
+                    PARAMETERS_SLICES,
+                    SAMPLED_COUNT,
+                )
+            });
+            if let Err(why) = plan_ok {
+                tracing::warn!(
+                    %why,
+                    "VK_EXT_descriptor_buffer layout exceeds driver limits; falling back to VkDescriptorSet"
+                );
+                DESCRIPTOR_BUFFER_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                for set in sets {
+                    // SAFETY: created above and owned here.
+                    unsafe { device.device().destroy_descriptor_set_layout(set, None) };
                 }
-            };
-            sets.push(set);
+                use_descriptor_buffer = false;
+                push_parameters = want_push;
+                sets = create_title_set_layouts(device, false, push_parameters)?;
+            }
         }
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        // SAFETY: both set layouts were created just above and live until
+        // SAFETY: all set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
         let mut signature_key = Vec::new();
         for binding in bindings() {
@@ -187,6 +297,7 @@ impl Layout {
             layout,
             sets,
             push_parameters,
+            descriptor_buffer: use_descriptor_buffer,
             signature_key,
             descriptor_indexing: device.extensions.descriptor_indexing,
             push_descriptor: device.extensions.push_descriptor,
@@ -273,6 +384,7 @@ impl Layout {
             layout,
             sets,
             push_parameters: false,
+            descriptor_buffer: matches!(lowered.shape, crate::signature::Shape::Heap { .. }),
             signature_key,
             descriptor_indexing: device.extensions.descriptor_indexing,
             push_descriptor: device.extensions.push_descriptor,
@@ -294,14 +406,29 @@ impl Layout {
         self.push_parameters
     }
 
+    /// Whether all sets in this layout use `VK_EXT_descriptor_buffer`.
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.descriptor_buffer
+    }
+
+    /// Pipeline creation flags required when building pipelines against `self`.
+    pub(crate) fn pipeline_create_flags(&self) -> vk::PipelineCreateFlags {
+        if self.descriptor_buffer {
+            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+        } else {
+            vk::PipelineCreateFlags::empty()
+        }
+    }
+
     /// The fixed layout state, not runtime descriptor-set handles. Serialized
     /// bindings distinguish translated root signatures as well as the default
-    /// two-set layout; feature flags distinguish push/indexed variants.
+    /// two-set layout; feature flags distinguish push/indexed/descriptor-buffer variants.
     pub(crate) fn binary_key(&self) -> Vec<u8> {
         let mut out = b"pipeline-layout-v1\0".to_vec();
         out.extend_from_slice(&u32::from(self.push_parameters).to_le_bytes());
         out.extend_from_slice(&u32::from(self.descriptor_indexing).to_le_bytes());
         out.extend_from_slice(&u32::from(self.push_descriptor).to_le_bytes());
+        out.extend_from_slice(&u32::from(self.descriptor_buffer).to_le_bytes());
         out.extend_from_slice(&u32::from(crate::command::pointer_check_enabled()).to_le_bytes());
         out.extend_from_slice(&(self.sets.len() as u32).to_le_bytes());
         // A lowered root signature's bindings are serialized at construction;
@@ -597,16 +724,19 @@ impl StandIn {
 /// the block from the title's root arguments is the next change, and it writes
 /// into this same buffer.
 pub struct Bound {
-    /// Taken in `Drop` before the memory the sets name goes away.
+    /// Persistently-mapped Set 0 / Set 1 / Set 2 descriptor buffers when
+    /// `VK_EXT_descriptor_buffer` is active (dropped before `buffer` / `_stand_in`).
+    desc_buffers: Option<crate::descriptor::bound::BoundDescriptorBuffers>,
+    /// Taken in `Drop` before the memory the sets name goes away (fallback path).
     sets: Option<Sets>,
     device: ash::Device,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    /// Set 1's only written descriptor names this, so it outlives the sets.
+    /// Set 1's stand-in texture & sampler, outliving `desc_buffers` and `sets`.
     _stand_in: StandIn,
     /// Whether set 0 uses Vulkan 1.4 `pushDescriptor` (not allocated in `sets`).
     push_parameters: bool,
-    /// Serializes `vkUpdateDescriptorSets` on Set 1 across worker/submission threads.
+    /// Serializes `vkUpdateDescriptorSets` on Set 1/2 in the fallback path only.
     update_lock: parking_lot::Mutex<()>,
 }
 
@@ -845,14 +975,15 @@ impl Bound {
     /// at all.
     pub fn new(device: &Device, layout: &Layout) -> Result<Bound, String> {
         let raw = device.device();
+        let use_descriptor_buffer = layout.uses_descriptor_buffer();
+        let buf_usage = if use_descriptor_buffer {
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::STORAGE_BUFFER
+        };
         let info = vk::BufferCreateInfo::default()
             .size(PARAMETERS_BYTES)
-            // No `SHADER_DEVICE_ADDRESS`: a storage-buffer descriptor names
-            // this buffer, and a buffer created with the address usage needs
-            // memory allocated with `DEVICE_ADDRESS` -- which this block does
-            // not do, and which is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`
-            // followed by `VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324`.
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .usage(buf_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: `info` describes one buffer on this device and outlives the
         // call; nothing else owns either handle yet.
@@ -889,11 +1020,17 @@ impl Bound {
             unsafe { raw.destroy_buffer(buffer, None) };
             return Err("no host-visible memory type for the parameters buffer".to_owned());
         };
+        let mut addr_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut hint = crate::budget::Hint::new(crate::budget::level::CRITICAL);
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(index);
-        allocate.p_next = hint.link(std::ptr::null());
+        allocate.p_next = if use_descriptor_buffer {
+            hint.link(std::ptr::from_mut(&mut addr_flags).cast())
+        } else {
+            hint.link(std::ptr::null())
+        };
         // SAFETY: the type index is one of this adapter's and the size is the
         // driver's own requirement.
         let memory = match unsafe { raw.allocate_memory(&allocate, None) } {
@@ -934,9 +1071,53 @@ impl Bound {
                 return Err(format!("vkMapMemory(parameters): {e}"));
             }
         }
-        // One set per descriptor group `layout` declares, which is what
-        // `Sets::new` hands out: set 0 is the parameters, set 1 the sampled
-        // images, and the pipeline layout has both.
+        if use_descriptor_buffer {
+            let stand_in = match StandIn::new(device) {
+                Ok(stand_in) => stand_in,
+                Err(e) => {
+                    unsafe {
+                        raw.destroy_buffer(buffer, None);
+                        raw.free_memory(memory, None);
+                    }
+                    return Err(e);
+                }
+            };
+            let addr_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+            // SAFETY: `buffer` was created with `SHADER_DEVICE_ADDRESS` and
+            // bound to `DEVICE_ADDRESS` memory just above.
+            let params_address = unsafe { raw.get_buffer_device_address(&addr_info) };
+            let desc_buffers = match crate::descriptor::bound::BoundDescriptorBuffers::new(
+                device,
+                layout.handle(),
+                layout.sets(),
+                params_address,
+                stand_in.view(),
+                stand_in.sampler(),
+                StandIn::layout(),
+                stand_in.storage_view(),
+            ) {
+                Ok(db) => db,
+                Err(e) => {
+                    drop(stand_in);
+                    unsafe {
+                        raw.destroy_buffer(buffer, None);
+                        raw.free_memory(memory, None);
+                    }
+                    return Err(e);
+                }
+            };
+            return Ok(Bound {
+                desc_buffers: Some(desc_buffers),
+                sets: None,
+                device: raw.clone(),
+                buffer,
+                memory,
+                _stand_in: stand_in,
+                push_parameters: false,
+                update_lock: parking_lot::Mutex::new(()),
+            });
+        }
+        // Fallback path: pooled `VkDescriptorSet`s (plus optional `pushDescriptor` for Set 0).
         let sets = match Sets::new(device, layout, 1) {
             Ok(sets) => sets,
             Err(e) => {
@@ -991,6 +1172,7 @@ impl Bound {
             return Err(e);
         }
         Ok(Bound {
+            desc_buffers: None,
             sets: Some(sets),
             device: raw.clone(),
             buffer,
@@ -1014,6 +1196,11 @@ impl Bound {
     /// Whether set 0 uses Vulkan 1.4 `pushDescriptor`.
     pub fn uses_push_descriptor(&self) -> bool {
         self.push_parameters
+    }
+
+    /// Whether Set 0 / Set 1 / Set 2 are backed by `VK_EXT_descriptor_buffer`.
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.desc_buffers.is_some()
     }
 
     /// The parameters ring `VkBuffer` handle (for `vkCmdPushDescriptorSet`).
@@ -1048,12 +1235,16 @@ impl Bound {
 
     /// Writes a real title texture into slot `slot` (`0..SAMPLED_COUNT`) of Set 1.
     pub fn update_sampled(&self, slot: u32, image: vk::ImageView, layout: vk::ImageLayout) {
-        let Some(set) = self.sampled_set() else {
-            return;
-        };
         if slot >= SAMPLED_COUNT {
             return;
         }
+        if let Some(ref db) = self.desc_buffers {
+            db.write_sampled(slot, image, self._stand_in.sampler(), layout);
+            return;
+        }
+        let Some(set) = self.sampled_set() else {
+            return;
+        };
         let info = [vk::DescriptorImageInfo::default()
             .image_view(image)
             .sampler(self._stand_in.sampler())
@@ -1076,6 +1267,10 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT {
             return;
         }
+        if let Some(ref db) = self.desc_buffers {
+            db.clear_sampled(slot);
+            return;
+        }
         self.update_sampled(slot, self._stand_in.view(), StandIn::layout());
     }
 
@@ -1084,10 +1279,14 @@ impl Bound {
     /// guarded in SPIR-V.
     pub fn update_storage_raw(&self, slot: u32, view_raw: u64) {
         use ash::vk::Handle as _;
-        let Some(set) = self.storage_set() else { return };
         if slot == 0 || slot >= SAMPLED_COUNT || view_raw == 0 {
             return;
         }
+        if let Some(ref db) = self.desc_buffers {
+            db.write_storage(slot, vk::ImageView::from_raw(view_raw));
+            return;
+        }
+        let Some(set) = self.storage_set() else { return };
         let info = [vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::from_raw(view_raw))
             .image_layout(vk::ImageLayout::GENERAL)];
@@ -1109,6 +1308,10 @@ impl Bound {
     pub fn clear_storage(&self, slot: u32) {
         use ash::vk::Handle as _;
         if slot == 0 || slot >= SAMPLED_COUNT {
+            return;
+        }
+        if let Some(ref db) = self.desc_buffers {
+            db.clear_storage(slot);
             return;
         }
         self.update_storage_raw(slot, self._stand_in.storage_view().as_raw());
@@ -1139,8 +1342,9 @@ impl Bound {
 
 impl Drop for Bound {
     fn drop(&mut self) {
-        // The sets go first: a descriptor set naming a destroyed buffer is the
-        // use-after-free validation reports.
+        // Descriptor buffers and sets go first: a descriptor naming a destroyed
+        // buffer is the use-after-free validation reports.
+        drop(self.desc_buffers.take());
         drop(self.sets.take());
         // SAFETY: this object created both on this device, and holds the clone
         // that keeps it alive until after this call.
@@ -1473,6 +1677,7 @@ impl Pipeline {
                     .unwrap_or(vk::Format::UNDEFINED),
             );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .flags(layout.pipeline_create_flags())
             .stages(&infos)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
@@ -1561,6 +1766,7 @@ impl Pipeline {
             stage_info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
         }
         let mut info = vk::ComputePipelineCreateInfo::default()
+            .flags(layout.pipeline_create_flags())
             .stage(stage_info)
             .layout(layout.handle());
         // Vulkan 1.4 `pipelineRobustness`: a title compute pass is the one

@@ -292,13 +292,23 @@ pub struct Buffer {
     buffer: vk::Buffer,
     address: u64,
     size: u64,
+    /// The descriptor-buffer usage bits (`RESOURCE_DESCRIPTOR_BUFFER_EXT` and/or
+    /// `SAMPLER_DESCRIPTOR_BUFFER_EXT`), without `SHADER_DEVICE_ADDRESS`, for
+    /// `VkDescriptorBufferBindingInfoEXT::usage` (`VUID-VkDescriptorBufferBindingInfoEXT-usage-08122/08123`).
+    usage: vk::BufferUsageFlags,
     /// The bytes, when the allocation is host-visible. Held so the CPU side
     /// of the heap writes into the same memory the shader reads.
     mapped: *mut u8,
 }
 
+// SAFETY: `Buffer` owns its `VkBuffer`/`VkDeviceMemory` and its persistent
+// host-coherent mapping; concurrent lock-free writes target disjoint descriptor
+// slots (or atomic 32/64-bit stores) and `Buffer` is only dropped once unused.
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
 impl Buffer {
-    /// Allocates a descriptor buffer of `bytes`.
+    /// Allocates a resource descriptor buffer of `bytes`.
     ///
     /// Requires `VK_EXT_descriptor_buffer` on the device; the caller checks
     /// for it before calling, because only it knows whether it has a
@@ -309,12 +319,30 @@ impl Buffer {
         memory_type: u32,
         host_visible: bool,
     ) -> Result<Buffer, String> {
+        Self::new_with_usage(
+            device,
+            bytes,
+            memory_type,
+            host_visible,
+            vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
+        )
+    }
+
+    /// Allocates a descriptor buffer of `bytes` with explicit descriptor-buffer
+    /// `desc_usage` (`RESOURCE_DESCRIPTOR_BUFFER_EXT` and/or
+    /// `SAMPLER_DESCRIPTOR_BUFFER_EXT`); `SHADER_DEVICE_ADDRESS` is added
+    /// automatically at `vkCreateBuffer` and omitted from
+    /// `VkDescriptorBufferBindingInfoEXT::usage`.
+    pub fn new_with_usage(
+        device: &ash::Device,
+        bytes: u64,
+        memory_type: u32,
+        host_visible: bool,
+        desc_usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer, String> {
         let create = vk::BufferCreateInfo::default()
             .size(bytes)
-            .usage(
-                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            )
+            .usage(desc_usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a plain buffer creation on a valid device.
         let buffer = unsafe { device.create_buffer(&create, None) }
@@ -322,6 +350,67 @@ impl Buffer {
 
         // SAFETY: the buffer was just created.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        Self::finish_alloc(device, buffer, requirements, bytes, memory_type, host_visible, desc_usage)
+    }
+
+    /// Allocates a persistently-mapped, host-coherent descriptor buffer on
+    /// `device`, selecting a memory type that satisfies the buffer's own
+    /// `memory_type_bits` (`VUID-vkBindBufferMemory-memory-01035`). Prefers
+    /// `Class::Upload` (ReBAR `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`),
+    /// falling back to `HOST_VISIBLE | HOST_COHERENT`.
+    pub fn allocate_host_visible(
+        device: &Device,
+        bytes: u64,
+        desc_usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer, String> {
+        let raw = device.device();
+        let create = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(desc_usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            // Note: on merge with async-compute, switch to `compute_sharing_families()`
+            // (`SHARING_MODE_CONCURRENT` across `[graphics, compute]`) when present.
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a plain buffer creation on a valid device.
+        let buffer = unsafe { raw.create_buffer(&create, None) }
+            .map_err(|e| format!("vkCreateBuffer(descriptor): {e}"))?;
+        // SAFETY: the buffer was just created.
+        let requirements = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        // SAFETY: the adapter belongs to `device`'s instance.
+        let mem_props = unsafe {
+            device
+                .instance()
+                .get_physical_device_memory_properties(device.physical())
+        };
+        let fallback =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let Some(index) = memory_type(
+            requirements.memory_type_bits,
+            &mem_props.memory_types,
+            Class::Upload.properties(),
+        )
+        .or_else(|| {
+            memory_type(
+                requirements.memory_type_bits,
+                &mem_props.memory_types,
+                fallback,
+            )
+        }) else {
+            // SAFETY: created above, unbound, owned here.
+            unsafe { raw.destroy_buffer(buffer, None) };
+            return Err("no host-visible coherent memory type for descriptor buffer".to_owned());
+        };
+        Self::finish_alloc(raw, buffer, requirements, bytes, index, true, desc_usage)
+    }
+
+    fn finish_alloc(
+        device: &ash::Device,
+        buffer: vk::Buffer,
+        requirements: vk::MemoryRequirements,
+        bytes: u64,
+        memory_type: u32,
+        host_visible: bool,
+        desc_usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer, String> {
         // The buffer carries `SHADER_DEVICE_ADDRESS`, so its memory must be
         // allocated with `DEVICE_ADDRESS` (`VUID-vkBindBufferMemory-
         // bufferDeviceAddress-03339`). `p_next` by hand: this fork's `ash` has
@@ -381,6 +470,7 @@ impl Buffer {
             buffer,
             address,
             size: bytes,
+            usage: desc_usage,
             mapped,
         })
     }
@@ -393,6 +483,12 @@ impl Buffer {
     /// The heap's size in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The descriptor-buffer usage flags (`RESOURCE_DESCRIPTOR_BUFFER_EXT`
+    /// and/or `SAMPLER_DESCRIPTOR_BUFFER_EXT`).
+    pub fn usage(&self) -> vk::BufferUsageFlags {
+        self.usage
     }
 
     /// The heap's bytes, when the allocation is host-visible.
@@ -410,10 +506,7 @@ impl Buffer {
     pub fn binding(&self) -> vk::DescriptorBufferBindingInfoEXT<'_> {
         vk::DescriptorBufferBindingInfoEXT::default()
             .address(self.address)
-            .usage(
-                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            )
+            .usage(self.usage)
     }
 }
 
@@ -423,10 +516,10 @@ impl Drop for Buffer {
             // SAFETY: mapped by this object, over this memory.
             unsafe { self.device.unmap_memory(self.memory) };
         }
-        // SAFETY: both were created by this object, in this order.
+        // SAFETY: both were created by this object; destroy buffer before freeing its memory.
         unsafe {
-            self.device.free_memory(self.memory, None);
             self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
         }
     }
 }
