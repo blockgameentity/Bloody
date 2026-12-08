@@ -12,9 +12,14 @@
 //! register or interface variable lives in, and the interface itself.
 
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::{BuiltIn, Decoration, StorageClass};
+use victory_spirv::enums::{BuiltIn, Decoration, Dim, StorageClass};
 use victory_spirv::module::Id;
-use victory_spirv::ops::{AddressingModel, Capability, ExecutionModel, MemoryModel};
+use victory_spirv::ops::{AddressingModel, Capability, ExecutionModel, MemoryModel, Op};
+
+/// SPIR-V `OpCapability Sampled1D` (required for `OpTypeImage(..., 1D, ..., Sampled=1)`).
+const CAP_SAMPLED_1D: u32 = 43;
+/// SPIR-V `OpCapability Image1D` (required for `OpTypeImage(..., 1D, ..., Sampled=2)`).
+const CAP_IMAGE_1D: u32 = 44;
 
 /// Which stage a module is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,10 +92,25 @@ pub struct Module {
     sampled: Option<Variable>,
     /// The unsigned-integer sampled-image array aliased on Set 1, Binding 0.
     sampled_uint: Option<Variable>,
+    /// Lazily declared 3D sampled-image arrays aliased on Set 1, Binding 0.
+    sampled_3d: Option<Variable>,
+    sampled_3d_uint: Option<Variable>,
+    /// Lazily declared 1D sampled-image arrays aliased on Set 1, Binding 0.
+    sampled_1d: Option<Variable>,
+    sampled_1d_uint: Option<Variable>,
     /// The float storage-image array on Set 2, Binding 0.
     storage: Option<Variable>,
     /// The unsigned-integer storage-image array aliased on Set 2, Binding 0.
     storage_uint: Option<Variable>,
+    /// Lazily declared 3D storage-image arrays aliased on Set 2, Binding 0.
+    storage_3d: Option<Variable>,
+    storage_3d_uint: Option<Variable>,
+    /// Lazily declared 1D storage-image arrays aliased on Set 2, Binding 0.
+    storage_1d: Option<Variable>,
+    storage_1d_uint: Option<Variable>,
+    /// Whether `Sampled1D` / `Image1D` capabilities have been emitted.
+    sampled_1d_cap: bool,
+    image_1d_cap: bool,
     /// The `VICTORY_PTR_CHECK` push constant, made once (see
     /// [`Module::pointer_check`]).
     pointer_check: Option<Variable>,
@@ -178,8 +198,18 @@ impl Module {
             subgroup: false,
             sampled: None,
             sampled_uint: None,
+            sampled_3d: None,
+            sampled_3d_uint: None,
+            sampled_1d: None,
+            sampled_1d_uint: None,
             storage: None,
             storage_uint: None,
+            storage_3d: None,
+            storage_3d_uint: None,
+            storage_1d: None,
+            storage_1d_uint: None,
+            sampled_1d_cap: false,
+            image_1d_cap: false,
             pointer_check: None,
             mesh_limits: (256, 256),
             interface: Vec::new(),
@@ -355,28 +385,16 @@ impl Module {
         Variable { id, ty, space }
     }
 
-    /// The sampled images a shader can sample: `set = 1`, `binding = 0`, an
-    /// array of `texture2D`.
-    ///
-    /// The console's texture path is not an address. Its descriptor holds a
-    /// view, and `image_sample` reads it through a sampler, so textures get
-    /// their own set rather than being smuggled through the one the buffers
-    /// use.
-    ///
-    /// The dimension and sampled type are fixed here: `texture2D`, float,
-    /// sampled. A shader that samples a cube or an array needs its own image
-    /// type, and a first version that guesses one shape and is wrong about
-    /// another is worse than the refusal it replaces.
-    pub fn sampled_images(&mut self, count: u32) -> Variable {
-        if let Some(existing) = self.sampled {
-            return existing;
+    fn declare_sampled_array(&mut self, dim: Dim, sampled_ty: Id, count: u32) -> Variable {
+        if dim == Dim::OneD && !self.sampled_1d_cap {
+            self.sampled_1d_cap = true;
+            self.builder
+                .module
+                .op(Op::Capability, None, None, &[CAP_SAMPLED_1D]);
         }
-        // Every id is taken before the builder is borrowed mutably: `f32_ty`
-        // is a field of this same module.
-        let f32_ = self.f32_ty;
         let image = self.builder.image(victory_spirv::builder::ImageType {
-            sampled: f32_,
-            dim: victory_spirv::enums::Dim::TwoD,
+            sampled: sampled_ty,
+            dim,
             depth: 0,
             arrayed: false,
             multisampled: false,
@@ -385,31 +403,51 @@ impl Module {
         });
         let combined = self.builder.sampled_image_type(image);
         let array = self.builder.array(combined, count);
-        // `Builder::variable` takes the *pointee* and makes the pointer: the
-        // parameter block passes its struct type for the same reason. Handing
-        // it a pointer made `%_ptr_UniformConstant__ptr_UniformConstant__arr_`
-        // -- a pointer to a pointer -- which `spirv-val` refused for every
-        // module with "In Logical addressing, variables can only allocate a
-        // pointer to the StorageBuffer or Workgroup storage classes". That was
-        // the whole of the earlier failure, and nothing about it was
-        // architectural.
-        let space = victory_spirv::enums::StorageClass::UniformConstant;
+        let space = StorageClass::UniformConstant;
         let id = self.builder.variable(array, space, None);
-        self.builder.decorate(
-            id,
-            victory_spirv::enums::Decoration::DescriptorSet,
-            &[SAMPLED_SET],
-        );
         self.builder
-            .decorate(id, victory_spirv::enums::Decoration::Binding, &[0]);
-        let variable = Variable {
-            id,
-            ty: array,
-            space,
-        };
-        self.sampled = Some(variable);
+            .decorate(id, Decoration::DescriptorSet, &[SAMPLED_SET]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
         self.interface.push(id);
-        variable
+        Variable { id, ty: array, space }
+    }
+
+    fn declare_storage_array(&mut self, dim: Dim, sampled_ty: Id, count: u32) -> Variable {
+        if dim == Dim::OneD && !self.image_1d_cap {
+            self.image_1d_cap = true;
+            self.builder
+                .module
+                .op(Op::Capability, None, None, &[CAP_IMAGE_1D]);
+        }
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: sampled_ty,
+            dim,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 2,
+            format: 0,
+        });
+        let array = self.builder.array(image, count);
+        let space = StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.builder
+            .capability(Capability::StorageImageWriteWithoutFormat);
+        self.interface.push(id);
+        Variable { id, ty: array, space }
+    }
+
+    /// The sampled images a shader can sample: `set = 1`, `binding = 0`, an
+    /// array of `texture2D`.
+    pub fn sampled_images(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled {
+            return existing;
+        }
+        let v = self.declare_sampled_array(Dim::TwoD, self.f32_ty, count);
+        self.sampled = Some(v);
+        v
     }
 
     /// Set 1, Binding 0 aliased as unsigned-integer 2D sampled images
@@ -418,27 +456,51 @@ impl Module {
         if let Some(existing) = self.sampled_uint {
             return existing;
         }
-        let u32_ = self.u32_ty;
-        let image = self.builder.image(victory_spirv::builder::ImageType {
-            sampled: u32_,
-            dim: victory_spirv::enums::Dim::TwoD,
-            depth: 0,
-            arrayed: false,
-            multisampled: false,
-            sampled_kind: 1,
-            format: 0,
-        });
-        let combined = self.builder.sampled_image_type(image);
-        let array = self.builder.array(combined, count);
-        let space = victory_spirv::enums::StorageClass::UniformConstant;
-        let id = self.builder.variable(array, space, None);
-        self.builder.decorate(id, Decoration::DescriptorSet, &[SAMPLED_SET]);
-        self.builder.decorate(id, Decoration::Binding, &[0]);
-        let variable = Variable { id, ty: array, space };
-        self.sampled_uint = Some(variable);
-        self.interface.push(id);
-        variable
+        let v = self.declare_sampled_array(Dim::TwoD, self.u32_ty, count);
+        self.sampled_uint = Some(v);
+        v
     }
+
+    /// Set 1, Binding 0 aliased as 3D float sampled images (`texture3D` + sampler).
+    pub fn sampled_images_3d(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled_3d {
+            return existing;
+        }
+        let v = self.declare_sampled_array(Dim::ThreeD, self.f32_ty, count);
+        self.sampled_3d = Some(v);
+        v
+    }
+
+    /// Set 1, Binding 0 aliased as 3D unsigned-integer sampled images (`utexture3D` + sampler).
+    pub fn sampled_images_3d_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled_3d_uint {
+            return existing;
+        }
+        let v = self.declare_sampled_array(Dim::ThreeD, self.u32_ty, count);
+        self.sampled_3d_uint = Some(v);
+        v
+    }
+
+    /// Set 1, Binding 0 aliased as 1D float sampled images (`texture1D` + sampler).
+    pub fn sampled_images_1d(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled_1d {
+            return existing;
+        }
+        let v = self.declare_sampled_array(Dim::OneD, self.f32_ty, count);
+        self.sampled_1d = Some(v);
+        v
+    }
+
+    /// Set 1, Binding 0 aliased as 1D unsigned-integer sampled images (`utexture1D` + sampler).
+    pub fn sampled_images_1d_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled_1d_uint {
+            return existing;
+        }
+        let v = self.declare_sampled_array(Dim::OneD, self.u32_ty, count);
+        self.sampled_1d_uint = Some(v);
+        v
+    }
+
     /// Set 2: floating-point / UNORM 2D storage images (`image2D`). Format zero
     /// means the view's format; `StorageImageWriteWithoutFormat` permits the
     /// write.
@@ -446,28 +508,9 @@ impl Module {
         if let Some(existing) = self.storage {
             return existing;
         }
-        let f32_ = self.f32_ty;
-        let image = self.builder.image(victory_spirv::builder::ImageType {
-            sampled: f32_,
-            dim: victory_spirv::enums::Dim::TwoD,
-            depth: 0,
-            arrayed: false,
-            multisampled: false,
-            sampled_kind: 2,
-            format: 0,
-        });
-        let array = self.builder.array(image, count);
-        let space = victory_spirv::enums::StorageClass::UniformConstant;
-        let id = self.builder.variable(array, space, None);
-        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
-        self.builder.decorate(id, Decoration::Binding, &[0]);
-        self.builder.capability(Capability::StorageImageWriteWithoutFormat);
-        let variable = Variable { id, ty: array, space };
-        self.storage = Some(variable);
-        // SPIR-V 1.4 and later list every global referenced by the entry
-        // point, not only Input/Output variables.
-        self.interface.push(id);
-        variable
+        let v = self.declare_storage_array(Dim::TwoD, self.f32_ty, count);
+        self.storage = Some(v);
+        v
     }
 
     /// Set 2, Binding 0 aliased as unsigned-integer 2D storage images
@@ -476,26 +519,49 @@ impl Module {
         if let Some(existing) = self.storage_uint {
             return existing;
         }
-        let u32_ = self.u32_ty;
-        let image = self.builder.image(victory_spirv::builder::ImageType {
-            sampled: u32_,
-            dim: victory_spirv::enums::Dim::TwoD,
-            depth: 0,
-            arrayed: false,
-            multisampled: false,
-            sampled_kind: 2,
-            format: 0,
-        });
-        let array = self.builder.array(image, count);
-        let space = victory_spirv::enums::StorageClass::UniformConstant;
-        let id = self.builder.variable(array, space, None);
-        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
-        self.builder.decorate(id, Decoration::Binding, &[0]);
-        self.builder.capability(Capability::StorageImageWriteWithoutFormat);
-        let variable = Variable { id, ty: array, space };
-        self.storage_uint = Some(variable);
-        self.interface.push(id);
-        variable
+        let v = self.declare_storage_array(Dim::TwoD, self.u32_ty, count);
+        self.storage_uint = Some(v);
+        v
+    }
+
+    /// Set 2, Binding 0 aliased as 3D float storage images (`image3D`).
+    pub fn storage_images_3d(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage_3d {
+            return existing;
+        }
+        let v = self.declare_storage_array(Dim::ThreeD, self.f32_ty, count);
+        self.storage_3d = Some(v);
+        v
+    }
+
+    /// Set 2, Binding 0 aliased as 3D unsigned-integer storage images (`uimage3D`).
+    pub fn storage_images_3d_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage_3d_uint {
+            return existing;
+        }
+        let v = self.declare_storage_array(Dim::ThreeD, self.u32_ty, count);
+        self.storage_3d_uint = Some(v);
+        v
+    }
+
+    /// Set 2, Binding 0 aliased as 1D float storage images (`image1D`).
+    pub fn storage_images_1d(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage_1d {
+            return existing;
+        }
+        let v = self.declare_storage_array(Dim::OneD, self.f32_ty, count);
+        self.storage_1d = Some(v);
+        v
+    }
+
+    /// Set 2, Binding 0 aliased as 1D unsigned-integer storage images (`uimage1D`).
+    pub fn storage_images_1d_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage_1d_uint {
+            return existing;
+        }
+        let v = self.declare_storage_array(Dim::OneD, self.u32_ty, count);
+        self.storage_1d_uint = Some(v);
+        v
     }
 
     /// The parameter block: a storage buffer of dwords, one per root

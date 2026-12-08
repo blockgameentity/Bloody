@@ -10,14 +10,13 @@ use super::tests::validate;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-/// Encodes a contiguous-address 2D GFX10 MIMG `image_sample*` instruction.
-/// `srsrc = s[8:15]`, `ssamp = s[16:19]`.
-fn mimg_2d(op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u32; 2] {
-    let dim = 1u32; // SQ_RSRC_IMG_2D
+/// Encodes a contiguous-address GFX10 MIMG `image_sample*` instruction for `dim`
+/// (`0 = 1D`, `1 = 2D`, `2 = 3D`). `srsrc = s[8:15]`, `ssamp = s[16:19]`.
+fn mimg_dim(dim: u8, op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u32; 2] {
     let w0 = 0xF000_0000
         | (u32::from(op & 0x7F) << 18)
         | (u32::from(dmask & 0xF) << 8)
-        | (dim << 3);
+        | (u32::from(dim & 7) << 3);
     let w1 = u32::from(vaddr)
         | (u32::from(vdata) << 8)
         | (2u32 << 16) // s[8:15]
@@ -25,6 +24,10 @@ fn mimg_2d(op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u3
         | (u32::from(a16) << 30)
         | (u32::from(d16) << 31);
     [w0, w1]
+}
+
+fn mimg_2d(op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u32; 2] {
+    mimg_dim(1, op, vdata, vaddr, dmask, a16, d16)
 }
 
 /// Preamble loading a descriptor table slot into `s[8:15]` and seeding
@@ -308,4 +311,139 @@ fn compute_stage_never_emits_implicit_lod() {
             "compute stage op {op:#x} must emit OpImageSampleExplicitLod"
         );
     }
+}
+
+/// Extracts the three component SSA ids of an `OpCompositeConstruct` vec3.
+fn vec3_components(insts: &[Instruction<'_>], id: u32) -> (u32, u32, u32) {
+    let inst = insts
+        .iter()
+        .find(|i| i.op == Op::CompositeConstruct as u32 && i.operands.get(1) == Some(&id))
+        .expect("expected OpCompositeConstruct for vec3");
+    assert_eq!(inst.operands.len(), 5, "expected 3 components in vec3");
+    (inst.operands[2], inst.operands[3], inst.operands[4])
+}
+
+/// 3D `image_sample_lz` (`dim:SQ_RSRC_IMG_3D`) declares a `Dim::ThreeD`
+/// sampled image array on Set 1, Binding 0, reads `(u, v, w)` as `vec3`, and
+/// passes `spirv-val`.
+#[test]
+fn image_sample_3d_lz_and_a16_emit_dim3d_vec3_coords() {
+    let body = mimg_dim(2, 0x27, 10, 0, 0xF, false, false);
+    let (module, regs) = translate_stage(HwStage::Ps, &body);
+    let insts = parse(&module).expect("valid module");
+    // OpTypeImage operands: [res_id, sampled_ty, dim, depth, arrayed, ms, sampled, format]
+    assert!(
+        insts
+            .iter()
+            .any(|i| i.op == Op::TypeImage as u32 && i.operands.get(2) == Some(&2)),
+        "expected Dim::ThreeD (2) OpTypeImage"
+    );
+    let sample = insts
+        .iter()
+        .find(|i| i.op == Op::ImageSampleExplicitLod as u32)
+        .expect("expected OpImageSampleExplicitLod");
+    let (u, v, w) = vec3_components(&insts, sample.operands[3]);
+    assert_eq!(trace_loaded_var(&insts, &regs, u), Some(reg_id(&regs, Reg::V(0))));
+    assert_eq!(trace_loaded_var(&insts, &regs, v), Some(reg_id(&regs, Reg::V(1))));
+    assert_eq!(trace_loaded_var(&insts, &regs, w), Some(reg_id(&regs, Reg::V(2))));
+
+    // `a16` packs (u, v) in v0 and w in v1 -> 2 UnpackHalf2x16 ops + vec3 coord.
+    let body_a16 = mimg_dim(2, 0x27, 10, 0, 0x7, true, false);
+    let (module_a16, _) = translate_stage(HwStage::Ps, &body_a16);
+    let insts_a16 = parse(&module_a16).expect("valid module");
+    let unpacks = insts_a16
+        .iter()
+        .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&62))
+        .count();
+    assert_eq!(unpacks, 2, "a16 3D coords should unpack via 2 UnpackHalf2x16");
+}
+
+/// 3D `image_sample_d` emits `Grad(vec3, vec3)` and reads `(u, v, w)` after
+/// the 6 gradient dwords (`ddx.xyz`, `ddy.xyz`).
+#[test]
+fn image_sample_3d_d_emits_vec3_grads_and_coords() {
+    let mut body = vec![
+        0x7E0C_0286, // v_mov_b32 v6, 6
+        0x7E0E_0287, // v_mov_b32 v7, 7
+        0x7E10_0288, // v_mov_b32 v8, 8
+    ];
+    body.extend_from_slice(&mimg_dim(2, 0x22, 10, 0, 0xF, false, false));
+    let (module, regs) = translate_stage(HwStage::Ps, &body);
+    let insts = parse(&module).expect("valid module");
+    let sample = insts
+        .iter()
+        .find(|i| i.op == Op::ImageSampleExplicitLod as u32)
+        .expect("expected OpImageSampleExplicitLod");
+    assert_eq!(sample.operands[4], 0x4, "expected ImageOperands::Grad");
+    let (dx, dy, dz) = vec3_components(&insts, sample.operands[5]);
+    let (ex, ey, ez) = vec3_components(&insts, sample.operands[6]);
+    let (u, v, w) = vec3_components(&insts, sample.operands[3]);
+    assert_eq!(trace_loaded_var(&insts, &regs, dx), Some(reg_id(&regs, Reg::V(0))));
+    assert_eq!(trace_loaded_var(&insts, &regs, dy), Some(reg_id(&regs, Reg::V(1))));
+    assert_eq!(trace_loaded_var(&insts, &regs, dz), Some(reg_id(&regs, Reg::V(2))));
+    assert_eq!(trace_loaded_var(&insts, &regs, ex), Some(reg_id(&regs, Reg::V(3))));
+    assert_eq!(trace_loaded_var(&insts, &regs, ey), Some(reg_id(&regs, Reg::V(4))));
+    assert_eq!(trace_loaded_var(&insts, &regs, ez), Some(reg_id(&regs, Reg::V(5))));
+    assert_eq!(trace_loaded_var(&insts, &regs, u), Some(reg_id(&regs, Reg::V(6))));
+    assert_eq!(trace_loaded_var(&insts, &regs, v), Some(reg_id(&regs, Reg::V(7))));
+    assert_eq!(trace_loaded_var(&insts, &regs, w), Some(reg_id(&regs, Reg::V(8))));
+}
+
+/// 1D `image_sample_lz` and `image_sample_d` (`dim:SQ_RSRC_IMG_1D`) emit
+/// `OpCapability Sampled1D`, `Dim::OneD`, and scalar `f32` coord/gradients;
+/// 2D-only shaders emit none of `Dim::OneD`, `Dim::ThreeD`, or `Sampled1D`.
+#[test]
+fn image_sample_1d_emits_dim1d_scalar_coord_and_2d_has_no_extra_dims() {
+    let body_1d = mimg_dim(0, 0x22, 10, 0, 0xF, false, false); // image_sample_d 1D
+    let (module_1d, regs_1d) = translate_stage(HwStage::Ps, &body_1d);
+    let insts_1d = parse(&module_1d).expect("valid module");
+    assert!(
+        insts_1d
+            .iter()
+            .any(|i| i.op == Op::Capability as u32 && i.operands.first() == Some(&43)),
+        "expected OpCapability Sampled1D (43)"
+    );
+    assert!(
+        insts_1d
+            .iter()
+            .any(|i| i.op == Op::TypeImage as u32 && i.operands.get(2) == Some(&0)),
+        "expected Dim::OneD (0) OpTypeImage"
+    );
+    let sample = insts_1d
+        .iter()
+        .find(|i| i.op == Op::ImageSampleExplicitLod as u32)
+        .expect("expected OpImageSampleExplicitLod");
+    assert_eq!(sample.operands[4], 0x4, "expected Grad");
+    assert_eq!(
+        trace_loaded_var(&insts_1d, &regs_1d, sample.operands[5]),
+        Some(reg_id(&regs_1d, Reg::V(0))),
+        "1D ddx from v0"
+    );
+    assert_eq!(
+        trace_loaded_var(&insts_1d, &regs_1d, sample.operands[6]),
+        Some(reg_id(&regs_1d, Reg::V(1))),
+        "1D ddy from v1"
+    );
+    assert_eq!(
+        trace_loaded_var(&insts_1d, &regs_1d, sample.operands[3]),
+        Some(reg_id(&regs_1d, Reg::V(2))),
+        "1D coord u from v2"
+    );
+
+    // 2D-only shader must NOT declare Dim::OneD, Dim::ThreeD, or Sampled1D/Image1D.
+    let body_2d = mimg_2d(0x27, 10, 0, 0xF, false, false);
+    let (module_2d, _) = translate_stage(HwStage::Ps, &body_2d);
+    let insts_2d = parse(&module_2d).expect("valid module");
+    assert!(
+        !insts_2d
+            .iter()
+            .any(|i| i.op == Op::TypeImage as u32 && matches!(i.operands.get(2), Some(0 | 2))),
+        "2D-only shader must not declare 1D or 3D OpTypeImage"
+    );
+    assert!(
+        !insts_2d
+            .iter()
+            .any(|i| i.op == Op::Capability as u32 && matches!(i.operands.first(), Some(43 | 44))),
+        "2D-only shader must not declare Sampled1D or Image1D"
+    );
 }

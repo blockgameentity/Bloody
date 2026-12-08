@@ -26,7 +26,7 @@ use victory_spirv::enums::StorageClass;
 use super::body::unsupported;
 use super::memory_guard::VIEW_TAG;
 use super::trans::Glsl;
-use super::{Emitter, SAMPLED_COUNT};
+use super::{Emitter, ImageDim, SAMPLED_COUNT};
 use crate::Error;
 
 /// `(coords, grads)` per GFX10 `dim & 7`:
@@ -115,19 +115,20 @@ impl<'a> Emitter<'a> {
         };
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
+        let img_dim = ImageDim::from_gfx10(*dim);
 
         let index = self.image_sample_slot(b, inst, *rsrc);
-        let combined = self.types.sampled;
-        let ptr = b.pointer(StorageClass::UniformConstant, combined);
-        let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
-        let sampled = b.load(combined, at);
+        let binding = self.types.sampled_binding(img_dim, false);
+        let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
+        let at = b.access_chain(ptr, binding.block, &[index]);
+        let sampled = b.load(binding.sampled, at);
 
         // Walk RDNA2 MIMG address dwords in hardware order:
         // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].
         let mut cursor: usize = 0;
 
         // 1. `_o`: 1 dword packed signed 6-bit offsets (never `a16`-packed).
-        //    Advance past it so `(u, v)` are read from the right VGPRs.
+        //    Advance past it so `(u, v[, w])` are read from the right VGPRs.
         if mods.offset {
             cursor += 1;
         }
@@ -142,7 +143,7 @@ impl<'a> Emitter<'a> {
         };
 
         // 3. `_c`: 1 float `z_compare` (never `a16`-packed).
-        //    Advance past `z_compare` so `(u, v)` are read from the right VGPRs.
+        //    Advance past `z_compare` so `(u, v[, w])` are read from the right VGPRs.
         //    Set 1's `VkSampler`s are created with `compare_enable = false`
         //    (`victory-vulkan/src/image/view.rs`), so emitting
         //    `OpImageSampleDref*` would violate `VUID-vkCmdDraw-None-06479`.
@@ -150,23 +151,24 @@ impl<'a> Emitter<'a> {
             cursor += 1;
         }
 
-        // 4. `_d` / `_cd`: explicit derivatives `(ddx, ddy)`.
+        // 4. `_d` / `_cd`: explicit derivatives `(ddx, ddy)` matching `img_dim`
+        //    (scalar `f32` for 1D, `vec2` for 2D, `vec3` for 3D).
         let grad = if mods.derivs {
             let grad_f16 = *a16 || mods.grad16;
             let per_dir_dwords = if grad_f16 { grads.div_ceil(2) } else { grads };
             let ddx_base = cursor;
             let ddy_base = cursor + per_dir_dwords;
             cursor += 2 * per_dir_dwords;
-            let ddx = self.image_addr_vec2(b, inst, addr, ddx_base, grads, grad_f16);
-            let ddy = self.image_addr_vec2(b, inst, addr, ddy_base, grads, grad_f16);
+            let ddx = self.image_addr_for_dim(b, inst, addr, ddx_base, grads, img_dim, grad_f16);
+            let ddy = self.image_addr_for_dim(b, inst, addr, ddy_base, grads, img_dim, grad_f16);
             Some((ddx, ddy))
         } else {
             None
         };
 
-        // 5. Coordinates `(u, v)` (handling `a16` packed `f16` pairs).
+        // 5. Coordinates matching `img_dim`: `u` (1D), `(u, v)` (2D), `(u, v, w)` (3D).
         let coord_base = cursor;
-        let coordinate = self.image_addr_vec2(b, inst, addr, coord_base, coords, *a16);
+        let coordinate = self.image_addr_for_dim(b, inst, addr, coord_base, coords, img_dim, *a16);
 
         // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
         //    `_cl` (min_lod) is trailing after coords; `shaderResourceMinLod`
@@ -349,6 +351,25 @@ impl<'a> Emitter<'a> {
         b.composite_extract(self.types.f32_, pair, (elem % 2) as u32)
     }
 
+    /// Reads coordinates or derivatives shaped for `img_dim`: scalar `f32` (1D),
+    /// `vec2<f32>` (2D), or `vec3<f32>` (3D).
+    fn image_addr_for_dim(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        base_dword: usize,
+        count: usize,
+        img_dim: ImageDim,
+        packed_f16: bool,
+    ) -> Id {
+        match img_dim {
+            ImageDim::OneD => self.image_addr_float(b, inst, addr, base_dword, 0, packed_f16),
+            ImageDim::TwoD => self.image_addr_vec2(b, inst, addr, base_dword, count, packed_f16),
+            ImageDim::ThreeD => self.image_addr_vec3(b, inst, addr, base_dword, packed_f16),
+        }
+    }
+
     /// Reads a 2D `f32_2` pair `(x, y)` starting at `base_dword`, using a
     /// single `UnpackHalf2x16` when `packed_f16 && count >= 2`.
     fn image_addr_vec2(
@@ -379,5 +400,40 @@ impl<'a> Emitter<'a> {
             b.constant_f32(0.0)
         };
         b.composite_construct(self.types.f32_2, &[x, y])
+    }
+
+    /// Reads a 3D `f32_3` triple `(x, y, z)` starting at `base_dword`, unpacking
+    /// `(x, y)` from `base_dword` and `z` from `base_dword + 1` when `packed_f16`.
+    fn image_addr_vec3(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        base_dword: usize,
+        packed_f16: bool,
+    ) -> Id {
+        let (x, y) = if packed_f16 {
+            match self.image_addr_word(b, inst, addr, base_dword) {
+                Some(word) => {
+                    let uword = b.bitcast(self.types.u32_, word);
+                    let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[uword]);
+                    (
+                        b.composite_extract(self.types.f32_, pair, 0),
+                        b.composite_extract(self.types.f32_, pair, 1),
+                    )
+                }
+                None => {
+                    let zero = b.constant_f32(0.0);
+                    (zero, zero)
+                }
+            }
+        } else {
+            (
+                self.image_addr_f32(b, inst, addr, base_dword),
+                self.image_addr_f32(b, inst, addr, base_dword + 1),
+            )
+        };
+        let z = self.image_addr_float(b, inst, addr, base_dword, 2, packed_f16);
+        b.composite_construct(self.types.f32_3, &[x, y, z])
     }
 }

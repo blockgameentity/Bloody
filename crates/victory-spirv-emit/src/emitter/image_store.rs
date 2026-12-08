@@ -1,4 +1,4 @@
-//! A 2D `image_store` through the UAV slot stamped in its descriptor.
+//! 1D, 2D, and 3D `image_store` through the UAV slot stamped in its descriptor.
 //!
 //! Branches on [`super::UINT_IMAGE_BIT`] in `s[rsrc + 6]` to write either a
 //! `uvec4` to Set 2's aliased `OpTypeImage(%uint)` array (`VK_FORMAT_*_UINT`)
@@ -11,7 +11,7 @@ use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 
-use super::{Emitter, unsupported};
+use super::{Emitter, ImageDim, unsupported};
 use crate::Error;
 
 impl<'a> Emitter<'a> {
@@ -42,9 +42,11 @@ impl<'a> Emitter<'a> {
         if *dmask == 0 || data_words == 0 || addr.is_empty() {
             return Err(unsupported(inst));
         }
+        let img_dim = ImageDim::from_gfx10(*dim);
         let (index, is_uint) = self.image_slot_and_uint(b, inst, *rsrc);
         let zero = b.constant_i32(0);
         let bound = b.inotequal(self.types.bool_, index, zero);
+        self.flush_and_clear_ssa(b);
         let write = b.reserve_label().label;
         let merge = b.reserve_label().label;
         let (write_at, merge_at) = (b.at(write), b.at(merge));
@@ -53,14 +55,7 @@ impl<'a> Emitter<'a> {
 
         b.label(write);
         self.block = write;
-        let x = self.image_addr_i32(b, inst, addr, 0, *a16);
-        let y = if (*dim & 7) == 0 {
-            zero
-        } else {
-            self.image_addr_i32(b, inst, addr, 1, *a16)
-        };
-        let coordinate_ty = b.vector(self.types.i32_, 2);
-        let coordinate = b.composite_construct(coordinate_ty, &[x, y]);
+        let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
         let mut raw_data = Vec::with_capacity(usize::from(data_words));
         for k in 0..data_words {
             raw_data.push(self.bits_of(
@@ -87,9 +82,10 @@ impl<'a> Emitter<'a> {
         // Unsigned integer UAV (`VK_FORMAT_*_UINT`): write `uvec4` via `OpTypeImage(%uint)`.
         b.label(uint_lbl);
         self.block = uint_lbl;
-        let ptr_u = b.pointer(StorageClass::UniformConstant, self.types.storage_uint);
-        let at_u = b.access_chain(ptr_u, self.types.storage_uint_block, &[index]);
-        let image_u = b.load(self.types.storage_uint, at_u);
+        let uint_b = self.types.storage_binding(img_dim, true);
+        let ptr_u = b.pointer(StorageClass::UniformConstant, uint_b.image);
+        let at_u = b.access_chain(ptr_u, uint_b.block, &[index]);
+        let image_u = b.load(uint_b.image, at_u);
         let u32_ = self.types.u32_;
         let zero_u = b.constant_u32(0);
         let mask16 = b.constant_u32(0xFFFF);
@@ -122,9 +118,10 @@ impl<'a> Emitter<'a> {
         // Floating-point / normalized UAV (`UNORM`, `SFLOAT`): write `vec4` via `OpTypeImage(%float)`.
         b.label(float_lbl);
         self.block = float_lbl;
-        let ptr_f = b.pointer(StorageClass::UniformConstant, self.types.storage);
-        let at_f = b.access_chain(ptr_f, self.types.storage_block, &[index]);
-        let image_f = b.load(self.types.storage, at_f);
+        let float_b = self.types.storage_binding(img_dim, false);
+        let ptr_f = b.pointer(StorageClass::UniformConstant, float_b.image);
+        let at_f = b.access_chain(ptr_f, float_b.block, &[index]);
+        let image_f = b.load(float_b.image, at_f);
         let f32_ = self.types.f32_;
         let zero_f = b.constant_f32(0.0);
         let mut f_words = [zero_f; 4];
@@ -156,6 +153,7 @@ impl<'a> Emitter<'a> {
 
         b.label(inner_merge);
         self.block = inner_merge;
+        self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 
         b.label(merge);
