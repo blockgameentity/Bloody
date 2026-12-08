@@ -248,9 +248,13 @@ fn image_or_reuse(
             return None;
         }
     };
-    let mip0_bytes =
-        victory_vulkan::upload::byte_size(description.format, description.width, description.height)
-            .unwrap_or(0);
+    let mip0_bytes = victory_vulkan::upload::byte_size_3d(
+        description.format,
+        description.width,
+        description.height,
+        description.depth,
+    )
+    .unwrap_or(0);
     let frame = crate::frame::current();
     let phys_info = resolve_phys_key(resource, desc, mip0_bytes);
     if let Some((ptr, span_bytes, ref pk)) = phys_info
@@ -266,6 +270,7 @@ fn image_or_reuse(
         return Some((true, sro, phys_info));
     }
     if !desc.gpu_writable()
+        && description.is_2d()
         && gpu_detile::enabled()
         && victory_vulkan::image::detile_view_format(description.format).is_some()
     {
@@ -400,8 +405,9 @@ pub(crate) fn sampled_view(
             std::sync::Arc::clone(&target._tracked),
         )
     };
-    let needed =
-        victory_vulkan::upload::byte_size(img_desc.format, img_desc.width, img_desc.height)?;
+    let needed = victory_vulkan::upload::byte_size_3d(
+        img_desc.format, img_desc.width, img_desc.height, img_desc.depth,
+    )?;
     if reused {
         if !desc.gpu_writable() {
             let span_bytes = span(&desc, needed);

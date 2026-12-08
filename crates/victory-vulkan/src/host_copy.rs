@@ -6,7 +6,7 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::image::Image;
-use crate::upload::level_bytes;
+use crate::upload::level_bytes_3d;
 
 /// Whether `image` can be written by host image copy on `device`.
 pub(crate) fn usable(device: &Device, image: &Image) -> bool {
@@ -46,7 +46,7 @@ pub(crate) fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Resul
         .image_extent(vk::Extent3D {
             width: description.width,
             height: description.height,
-            depth: 1,
+            depth: description.depth,
         })];
     let info = vk::CopyMemoryToImageInfo::default()
         .dst_image(image.handle())
@@ -140,17 +140,17 @@ pub(crate) fn host_refresh_level(
     rows: &[u8],
 ) -> Result<(), String> {
     let description = image.description();
-    if mip >= description.mips || layer >= description.layers {
+    if mip >= description.mips || layer >= description.array_layers() {
         return Err(format!("mip {mip} layer {layer} is outside the image"));
     }
-    let (width, height) = (
-        (description.width >> mip).max(1),
-        (description.height >> mip).max(1),
-    );
-    let needed = level_bytes(
+    let width = (description.width >> mip.min(31)).max(1);
+    let height = (description.height >> mip.min(31)).max(1);
+    let depth = description.mip_depth(mip);
+    let needed = level_bytes_3d(
         description.format,
         description.width,
         description.height,
+        description.depth,
         mip,
     )
     .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
@@ -168,14 +168,14 @@ pub(crate) fn host_refresh_level(
             vk::ImageSubresourceLayers::default()
                 .aspect_mask(crate::format::aspect(description.format))
                 .mip_level(mip)
-                .base_array_layer(layer)
+                .base_array_layer(if description.is_3d() { 0 } else { layer })
                 .layer_count(1),
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
         .image_extent(vk::Extent3D {
             width,
             height,
-            depth: 1,
+            depth,
         })];
     let info = vk::CopyMemoryToImageInfo::default()
         .dst_image(image.handle())
@@ -206,15 +206,17 @@ pub(crate) fn host_upload_levels(
     let mut regions = Vec::with_capacity(levels.len());
     let mut total_bytes = 0u64;
     for &((mip, layer), rows) in levels {
-        if mip >= description.mips || layer >= description.layers {
+        if mip >= description.mips || layer >= description.array_layers() {
             return Err(format!("mip {mip} layer {layer} is outside the image"));
         }
-        let width = (description.width >> mip).max(1);
-        let height = (description.height >> mip).max(1);
-        let needed = level_bytes(
+        let width = (description.width >> mip.min(31)).max(1);
+        let height = (description.height >> mip.min(31)).max(1);
+        let depth = description.mip_depth(mip);
+        let needed = level_bytes_3d(
             description.format,
             description.width,
             description.height,
+            description.depth,
             mip,
         )
         .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
@@ -234,14 +236,14 @@ pub(crate) fn host_upload_levels(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(aspect)
                         .mip_level(mip)
-                        .base_array_layer(layer)
+                        .base_array_layer(if description.is_3d() { 0 } else { layer })
                         .layer_count(1),
                 )
                 .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                 .image_extent(vk::Extent3D {
                     width,
                     height,
-                    depth: 1,
+                    depth,
                 }),
         );
     }

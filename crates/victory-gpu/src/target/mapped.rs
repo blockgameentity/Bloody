@@ -164,6 +164,9 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
             return;
         };
         let d = image.description();
+        if !d.is_2d() {
+            return;
+        }
         let (Some(row), Some(whole)) = (
             victory_vulkan::upload::byte_size(d.format, d.width, 1),
             victory_vulkan::upload::byte_size(d.format, d.width, d.height),

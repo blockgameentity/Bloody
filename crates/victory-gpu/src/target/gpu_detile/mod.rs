@@ -154,7 +154,7 @@ pub(crate) fn try_detile_gpu(
         return false;
     }
     let d = image.description();
-    if !d.block_view_compatible {
+    if !d.is_2d() || !d.block_view_compatible {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
         return false;
     }

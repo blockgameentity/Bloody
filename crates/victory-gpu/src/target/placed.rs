@@ -143,7 +143,12 @@ pub(crate) fn sampled_placed_view(
     }
     let vk_desc = desc.vulkan_image().ok()?;
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
-    let needed = victory_vulkan::upload::byte_size(vk_desc.format, vk_desc.width, vk_desc.height)?;
+    let needed = victory_vulkan::upload::byte_size_3d(
+        vk_desc.format,
+        vk_desc.width,
+        vk_desc.height,
+        vk_desc.depth,
+    )?;
     let reads = match &texture {
         Some(t) if base > 0 => t.planes[0].layout.bytes_from(base),
         _ => needed,

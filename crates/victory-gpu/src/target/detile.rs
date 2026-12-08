@@ -110,9 +110,14 @@ pub(super) fn detile_placed_cpu(
     };
     let layout = &texture.planes[0].layout;
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
+    let needs_detile_mip0 = !is_linear
+        || layout
+            .mips
+            .first()
+            .is_some_and(|m| m.pitch != m.width || m.rows != m.height || m.depth > 1);
 
-    // Fast path: single-mip, single-layer linear texture needs no detiling.
-    if base == 0 && !has_rest && is_linear {
+    // Fast path: single-mip, single-layer tightly packed linear 1D/2D texture needs no detiling.
+    if base == 0 && !has_rest && !needs_detile_mip0 {
         return CpuDetiledLevels {
             mip0: Some(None),
             raw_mip0: pull_raw_mip0(),
@@ -145,15 +150,15 @@ pub(super) fn detile_placed_cpu(
 
     let element = layout.desc.element_bytes as usize;
     let want_detile_mip0 = base == 0
-        && !is_linear
-        && layout
-            .mips
-            .first()
-            .is_some_and(|m| (m.width as usize * element * m.height as usize) as u64 == needed);
+        && needs_detile_mip0
+        && layout.mips.first().is_some_and(|m| {
+            (m.width as usize * element * m.height as usize * m.depth as usize) as u64 == needed
+        });
 
-    let mut specs = Vec::with_capacity((d.mips * d.layers) as usize);
+    let layers = d.array_layers();
+    let mut specs = Vec::with_capacity((d.mips * layers) as usize);
     let mut total_bytes = 0usize;
-    for layer in 0..d.layers {
+    for layer in 0..layers {
         for mip in base..orig_mips {
             if (mip, layer) == (0, 0) && !want_detile_mip0 {
                 continue;
@@ -168,16 +173,17 @@ pub(super) fn detile_placed_cpu(
                 };
             };
             let row = m.width as usize * element;
-            let len = row * m.height as usize;
+            let depth_pitch = row * m.height as usize;
+            let len = depth_pitch * m.depth as usize;
             total_bytes = total_bytes.saturating_add(len);
-            specs.push((mip, layer, row, len));
+            specs.push((mip, layer, row, depth_pitch, len));
         }
     }
 
-    let detile_one = |(mip, layer, row, len): (u32, u32, usize, usize)| {
+    let detile_one = |(mip, layer, row, depth_pitch, len): (u32, u32, usize, usize, usize)| {
         let mut rows = vec![0u8; len];
         layout
-            .detile(tiled_slice, mip, layer, &mut rows, row, len)
+            .detile(tiled_slice, mip, layer, &mut rows, row, depth_pitch)
             .map(|()| ((mip, layer), rows))
     };
 
@@ -314,5 +320,40 @@ mod tests {
             assert_eq!(got, want, "mip {mip}");
         }
         crate::counters::memory::released(addr);
+    }
+
+    #[test]
+    fn three_d_lut_detiles_all_depth_slices_tightly_for_tiled_and_linear() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::LINEAR] {
+            let desc = Desc {
+                dimension: Dimension::Tex3d,
+                width: 33,
+                height: 33,
+                depth: 33,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle,
+            };
+            let layout = Layout::new(&desc).expect("33x33x33 layout");
+            let m = &layout.mips[0];
+            let row = m.width as usize * 4;
+            let depth_pitch = row * m.height as usize;
+            let total = depth_pitch * m.depth as usize;
+            assert_eq!(total, 33 * 33 * 33 * 4);
+            let expected: Vec<u8> = (0..total)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+                .collect();
+            let mut tiled = vec![0u8; layout.size as usize];
+            layout
+                .tile(&mut tiled, 0, 0, &expected, row, depth_pitch)
+                .expect("tile 33x33x33");
+            let mut got = vec![0u8; total];
+            layout
+                .detile(&tiled, 0, 0, &mut got, row, depth_pitch)
+                .expect("detile 33x33x33");
+            assert_eq!(got, expected, "swizzle={swizzle:?}");
+        }
     }
 }

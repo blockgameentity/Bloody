@@ -7,15 +7,19 @@ use ash::vk;
 /// What to create: the fields a committed resource carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Description {
+    /// Image dimensionality (`TYPE_1D`, `TYPE_2D`, or `TYPE_3D`).
+    pub image_type: vk::ImageType,
     /// The format of the texels.
     pub format: vk::Format,
     /// Width in texels.
     pub width: u32,
-    /// Height in texels.
+    /// Height in texels (`1` for `TYPE_1D`).
     pub height: u32,
+    /// Depth in texels (`1` for `TYPE_1D` and `TYPE_2D`; `>= 1` for `TYPE_3D`).
+    pub depth: u32,
     /// Mip levels, at least one. A title's textures are usually mipmapped.
     pub mips: u32,
-    /// Array layers, at least one.
+    /// Array layers, at least one (forced to `1` for `TYPE_3D`).
     pub layers: u32,
     /// What the image is for. The default is what a sampled texture needs.
     pub usage: vk::ImageUsageFlags,
@@ -42,15 +46,76 @@ impl Description {
     /// because that is how its bytes arrive.
     pub fn sampled_2d(format: vk::Format, width: u32, height: u32) -> Description {
         Description {
+            image_type: vk::ImageType::TYPE_2D,
             format,
             width,
             height,
+            depth: 1,
             mips: 1,
             layers: 1,
             usage: default_usage(),
             prefers_dedicated: false,
             block_view_compatible: false,
             mutable_format: false,
+        }
+    }
+
+    /// A sampled, one-dimensional texture with one mip and one layer.
+    pub fn sampled_1d(format: vk::Format, width: u32) -> Description {
+        Description {
+            image_type: vk::ImageType::TYPE_1D,
+            height: 1,
+            depth: 1,
+            ..Self::sampled_2d(format, width, 1)
+        }
+    }
+
+    /// A sampled, three-dimensional texture (e.g. color-grading or volumetric
+    /// LUT) with one mip and one layer.
+    pub fn sampled_3d(format: vk::Format, width: u32, height: u32, depth: u32) -> Description {
+        Description {
+            image_type: vk::ImageType::TYPE_3D,
+            depth,
+            ..Self::sampled_2d(format, width, height)
+        }
+    }
+
+    /// Whether this description is a 1D image.
+    pub fn is_1d(&self) -> bool {
+        self.image_type == vk::ImageType::TYPE_1D
+    }
+
+    /// Whether this description is a 2D image.
+    pub fn is_2d(&self) -> bool {
+        self.image_type == vk::ImageType::TYPE_2D
+    }
+
+    /// Whether this description is a 3D image.
+    pub fn is_3d(&self) -> bool {
+        self.image_type == vk::ImageType::TYPE_3D
+    }
+
+    /// The `VkImageViewType` matching this image's dimensionality.
+    ///
+    /// Returns non-arrayed `TYPE_1D` / `TYPE_2D` / `TYPE_3D` to match the
+    /// non-arrayed `OpTypeImage` declarations emitted by `victory-spirv-emit`
+    /// (`Dim::OneD`, `Dim::TwoD`, `Dim::ThreeD`) and keep existing 2D views
+    /// unchanged.
+    pub fn view_type(&self) -> vk::ImageViewType {
+        match self.image_type {
+            vk::ImageType::TYPE_1D => vk::ImageViewType::TYPE_1D,
+            vk::ImageType::TYPE_3D => vk::ImageViewType::TYPE_3D,
+            _ => vk::ImageViewType::TYPE_2D,
+        }
+    }
+
+    /// Depth of mip level `mip` in slices: `(depth >> mip).max(1)` for 3D
+    /// images, `1` for 1D and 2D images.
+    pub fn mip_depth(&self, mip: u32) -> u32 {
+        if self.is_3d() {
+            (self.depth >> mip.min(31)).max(1)
+        } else {
+            1
         }
     }
 
@@ -75,9 +140,20 @@ impl Description {
         self.mips.max(1)
     }
 
-    /// The array layers, likewise.
+    /// Mip levels clamped to the maximum chain length permitted by
+    /// `width.max(height).max(depth)`.
+    pub fn clamped_mips(&self) -> u32 {
+        clamp_mips(self.mip_levels(), self.width.max(self.height).max(self.depth))
+    }
+
+    /// The array layers, likewise — forced to `1` for `TYPE_3D` because Vulkan
+    /// forbids `arrayLayers > 1` on 3D images (`VUID-VkImageCreateInfo-imageType-00961`).
     pub fn array_layers(&self) -> u32 {
-        self.layers.max(1)
+        if self.is_3d() {
+            1
+        } else {
+            self.layers.max(1)
+        }
     }
 
     /// Whether this description can be created at all.
@@ -86,10 +162,22 @@ impl Description {
     /// error at the call site rather than `vkCreateImage` refusing
     /// `extent` with a validation message.
     pub fn validate(&self) -> Result<(), String> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.depth == 0 {
             return Err(format!(
-                "a {}x{} image has no texels",
-                self.width, self.height
+                "a {}x{}x{} image has no texels",
+                self.width, self.height, self.depth
+            ));
+        }
+        if self.is_1d() && (self.height != 1 || self.depth != 1) {
+            return Err(format!(
+                "a 1D image must have height=1 and depth=1, got {}x{}x{}",
+                self.width, self.height, self.depth
+            ));
+        }
+        if self.is_2d() && self.depth != 1 {
+            return Err(format!(
+                "a 2D image must have depth=1, got {}x{}x{}",
+                self.width, self.height, self.depth
             ));
         }
         if self.format == vk::Format::UNDEFINED {
@@ -119,17 +207,17 @@ impl Description {
         };
         vk::ImageCreateInfo::default()
             .flags(flags)
-            .image_type(vk::ImageType::TYPE_2D)
+            .image_type(self.image_type)
             .format(self.format)
             .extent(vk::Extent3D {
                 width: self.width,
                 height: self.height,
-                depth: 1,
+                depth: self.depth,
             })
             // A mip chain cannot be longer than the extent allows: level N is
             // at most one texel wide, so a 4096x64 image has 13 levels and
             // asking for 14 is `VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251`.
-            .mip_levels(clamp_mips(self.mip_levels(), self.width.max(self.height)))
+            .mip_levels(self.clamped_mips())
             .array_layers(self.array_layers())
             .samples(vk::SampleCountFlags::TYPE_1)
             // `OPTIMAL` is the only tiling a sampled texture may use; a
@@ -330,4 +418,81 @@ pub(crate) fn image_sharing_families(
     }
     let transfer_concurrent = dedicated_transfer.is_none() || share_transfer;
     (families, count, transfer_concurrent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_3d_and_1d_validate_create_info_and_view_type() {
+        let lut = Description {
+            mips: 10,
+            layers: 8,
+            ..Description::sampled_3d(vk::Format::R8G8B8A8_UNORM, 33, 33, 33)
+        };
+        assert_eq!(lut.validate(), Ok(()));
+        assert!(lut.is_3d() && !lut.is_2d() && !lut.is_1d());
+        assert_eq!(lut.view_type(), vk::ImageViewType::TYPE_3D);
+        assert_eq!(lut.array_layers(), 1, "3D images must force arrayLayers=1");
+        assert_eq!(lut.clamped_mips(), 6, "33->16->8->4->2->1");
+        assert_eq!(
+            (0..=6).map(|m| lut.mip_depth(m)).collect::<Vec<_>>(),
+            [33, 16, 8, 4, 2, 1, 1]
+        );
+        let info = lut.create_info();
+        assert_eq!(info.image_type, vk::ImageType::TYPE_3D);
+        assert_eq!(
+            info.extent,
+            vk::Extent3D {
+                width: 33,
+                height: 33,
+                depth: 33,
+            }
+        );
+        assert_eq!(info.mip_levels, 6);
+        assert_eq!(info.array_layers, 1);
+
+        // Deep thin 3D image clamps mips against depth too (1x1x32 -> 6 levels).
+        let deep = Description {
+            mips: 12,
+            ..Description::sampled_3d(vk::Format::R16G16B16A16_SFLOAT, 1, 1, 32)
+        };
+        assert_eq!(deep.create_info().mip_levels, 6);
+
+        // 1D image uses TYPE_1D and view_type TYPE_1D.
+        let ramp = Description {
+            layers: 4,
+            ..Description::sampled_1d(vk::Format::R32G32B32A32_SFLOAT, 256)
+        };
+        assert_eq!(ramp.validate(), Ok(()));
+        assert!(ramp.is_1d());
+        assert_eq!(ramp.view_type(), vk::ImageViewType::TYPE_1D);
+        let ramp_info = ramp.create_info();
+        assert_eq!(ramp_info.image_type, vk::ImageType::TYPE_1D);
+        assert_eq!(
+            ramp_info.extent,
+            vk::Extent3D {
+                width: 256,
+                height: 1,
+                depth: 1,
+            }
+        );
+        assert_eq!(ramp_info.array_layers, 4);
+        assert_eq!(ramp.mip_depth(0), 1);
+
+        // 2D keeps TYPE_2D view_type even for arrayed images.
+        let tex2d = Description {
+            layers: 6,
+            ..Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 128, 128)
+        };
+        assert_eq!(tex2d.view_type(), vk::ImageViewType::TYPE_2D);
+        assert_eq!(tex2d.mip_depth(0), 1);
+
+        // Validation catches zero depth and mismatched extents.
+        assert!(Description { depth: 0, ..lut }.validate().is_err());
+        assert!(Description { height: 2, ..ramp }.validate().is_err());
+        assert!(Description { depth: 2, ..ramp }.validate().is_err());
+        assert!(Description { depth: 2, ..tex2d }.validate().is_err());
+    }
 }
