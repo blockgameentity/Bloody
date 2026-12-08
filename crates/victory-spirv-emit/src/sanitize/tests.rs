@@ -441,9 +441,13 @@ fn the_switch_on_declares_the_table_and_counts_the_misses() {
                 || i.op == victory_spirv::ops::Op::UGreaterThanEqual as u32
         })
         .count();
-    // Two compares in the loop body (range start/end) plus one for
+    // Two compares in the entry-0 fast path (`addr >= base0`, `end <= ceil0`),
+    // one in the binary-search loop body (`end <= ceil`), plus one for
     // `base_u64 >= MIN_DEVICE_ADDRESS` in the guarded-load helper.
-    assert_eq!(compared, 3, "one entry's two compares + MIN_DEVICE_ADDRESS guard");
+    assert_eq!(
+        compared, 4,
+        "entry-0 fast path (2) + loop body (1) + MIN_DEVICE_ADDRESS guard (1)"
+    );
     let off = with_ptr_check(false, guarded_load_program);
     assert!(
         on.len() < off.len() + 4096,
