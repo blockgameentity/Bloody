@@ -35,7 +35,7 @@ pub(crate) use preview::{capture_draw_inputs, record_draw_inputs};
 mod quads;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 

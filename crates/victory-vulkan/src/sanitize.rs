@@ -564,6 +564,18 @@ fn write_table(table: &mut TableBuffer, built: &ImportTable) {
     // counter is zeroed by the rewrite below.
     let since = refused_now(table);
     REFUSED_TOTAL.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
+    // Every published table's ranges, so a GPU MMU fault's address (Xid 31:
+    // the low dword is the page) can be checked against what the guard
+    // admitted at that moment: inside a range is a stale or unbacked import,
+    // outside every range is the guard admitting what it should refuse.
+    if std::env::var_os("VICTORY_PTR_TABLE_LOG").is_some() {
+        let list: Vec<String> = built
+            .ranges()
+            .iter()
+            .map(|r| format!("{:#x}..{:#x}", r.base(), r.end()))
+            .collect();
+        tracing::info!(n = list.len(), dropped = built.dropped(), ranges = %list.join(" "), "VICTORY_PTR_CHECK table");
+    }
     let at = table.mapped as *mut u8;
     let words = built.words();
     // SAFETY: `Class::Upload` is host-visible and coherent, so the mapping is

@@ -258,6 +258,14 @@ pub fn translate_or_cached(
         root_cbvs: t.root_cbvs,
         root_srvs: t.root_srvs,
     };
+    // `VICTORY_TRANSLATION_DUMP=<dir>`: every fresh translation as
+    // `<hash>.spv`, from any caller (a run, `victory translate --warm`), so a
+    // shader that faults the GPU can be read with `spirv-dis` without a run.
+    if let Some(dir) = std::env::var_os("VICTORY_TRANSLATION_DUMP") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{hash}.spv")), &entry.spirv);
+    }
     save_spirv(hash, &entry);
     Ok((entry, false))
 }
