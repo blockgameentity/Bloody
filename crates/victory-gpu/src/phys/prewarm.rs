@@ -122,6 +122,7 @@ pub(crate) fn ensure_chunk(
         _view: view,
         keep: Arc::downgrade(keep),
         len,
+        memory,
         buffer: import.buffer,
         device: import.device_address,
     });

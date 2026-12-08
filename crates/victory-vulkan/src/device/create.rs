@@ -281,7 +281,15 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         None
     };
     let queue_plan = queue::QueueCreatePlan::new(chosen.family, transfer_plan, compute_plan);
-    let queue_info = queue_plan.infos();
+    let mut queue_info = queue_plan.infos();
+    // `VICTORY_SPARSE_WINDOW`: one more queue of the graphics family for sparse
+    // binds, when the adapter can (`sparse_window::offered`).
+    let (sparse_index, family) = (queue_plan.gfx_len, &families[chosen.family as usize]);
+    let sparse = crate::sparse_window::offered(instance, chosen.physical, family, sparse_index);
+    let sparse_priorities = [queue::PRIORITY; 4];
+    if sparse {
+        queue_info[0] = queue::create_info(chosen.family, &sparse_priorities[..sparse_index + 1]);
+    }
 
     // The backend asks for two extensions, and *asks for them here*: a
     // function ash only resolves when the extension is enabled is a hard
@@ -426,7 +434,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
             .descriptor_binding_variable_descriptor_count(true)
             .descriptor_binding_sampled_image_update_after_bind(true);
     }
-    let core = offered.core_features(want_robust);
+    let mut core = offered.core_features(want_robust);
+    if sparse {
+        core = core.sparse_binding(true).sparse_residency_buffer(true);
+    }
     let mut vk14 = offered.vulkan_1_4_features();
     // P1: the heap extension's feature bit, in a chain node of its own. Asked
     // for exactly when the extension's name was enabled; `extensions.descriptor_heap`
@@ -577,6 +588,12 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // SAFETY: the queues belong to the device just created and match the
     // `VkDeviceQueueCreateInfo` slice passed to `vkCreateDevice`.
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };
+    if sparse {
+        // SAFETY: index `sparse_index` was asked for by the same create info.
+        crate::sparse_window::set_queue(unsafe {
+            device.get_device_queue(chosen.family, sparse_index as u32)
+        });
+    }
     let (transfer, compute) =
         queue::fetch_async_queues(&device, &families, transfer_plan, compute_plan);
     Ok((device, queue, transfer, compute, extensions, ngx_offered))

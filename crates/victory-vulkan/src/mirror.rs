@@ -565,6 +565,9 @@ impl Drop for Held {
         // held it would admit exactly the access `VICTORY_PTR_CHECK` exists to
         // refuse, so the entry goes before the memory does.
         crate::sanitize::retired_at(self.base);
+        // Unbind whatever of the sparse window this memory held before it is
+        // freed (a no-op without `VICTORY_SPARSE_WINDOW`).
+        crate::sparse_window::release_memory(self.memory);
         // SAFETY: made by `import` on this device; the owner drops it only
         // once no submitted command can name the buffer.
         unsafe {

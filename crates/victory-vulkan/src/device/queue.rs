@@ -161,7 +161,7 @@ pub fn create_info(queue_family: u32, priority: &[f32]) -> vk::DeviceQueueCreate
 pub(super) struct QueueCreatePlan {
     graphics_family: u32,
     gfx_prios: [f32; 3],
-    gfx_len: usize,
+    pub(super) gfx_len: usize,
     dedicated_transfer: Option<u32>,
     dedicated_compute: Option<u32>,
     transfer_prio: [f32; 1],

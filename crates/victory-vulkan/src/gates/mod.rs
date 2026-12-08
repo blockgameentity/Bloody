@@ -22,6 +22,8 @@ mod g5_blocks;
 mod g5_cpu;
 mod g5_view;
 mod g6_import;
+mod g7_sparse;
+mod g7_window;
 mod host;
 mod p4_bar1;
 mod p4_blocks;
@@ -204,6 +206,9 @@ impl Gate {
                 offered.shader_storage_image_read_without_format == vk::TRUE,
             );
         core.vertex_pipeline_stores_and_atomics = vk::FALSE;
+        // G7: sparse buffers (NVIDIA's graphics family can bind them).
+        core.sparse_binding = offered.sparse_binding;
+        core.sparse_residency_buffer = offered.sparse_residency_buffer;
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(v12.buffer_device_address == vk::TRUE)
             .runtime_descriptor_array(v12.runtime_descriptor_array == vk::TRUE)
