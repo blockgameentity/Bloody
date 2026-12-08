@@ -24,10 +24,12 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use ahash::AHashSet;
+use parking_lot::{Condvar, Mutex, RwLock};
 use victory_loader::linux::teb;
 
 use crate::{HleModule, hle_export};
@@ -276,24 +278,45 @@ impl Waitable {
     }
 }
 
-/// Counts a signal and remembers who sent it.
-///
-/// Recorded on **every** signal, not only the first few and the powers of two:
-/// the blocked-wait line reads `signalled 47x (last by ...)`, and with the old
-/// guard that member was the sender of signal 32, not of signal 47. A wait
-/// parked after 47 signals is exactly the case where the last sender is the
-/// question, so a stale name there is worse than none. One `String` clone per
-/// signal, against the `futex` the signal itself costs.
-fn note_signal(state: &mut State) {
-    state.signals = state.signals.saturating_add(1);
-    state.last_by.clear();
-    state
-        .last_by
-        .push_str(std::thread::current().name().unwrap_or("unnamed"));
+/// Cached wait-diagnostics switch (`VICTORY_HLE_TRACE` or `VICTORY_WAIT_TRACE`).
+#[inline]
+fn wait_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HLE_TRACE").is_some()
+            || std::env::var_os("VICTORY_WAIT_TRACE").is_some()
+    })
 }
 
-/// Every object this process made, by index.
-static TABLE: Mutex<Vec<Option<&'static Waitable>>> = Mutex::new(Vec::new());
+/// Counts a signal and, when wait tracing is active, remembers who sent it.
+#[inline]
+fn note_signal(state: &mut State) {
+    state.signals = state.signals.saturating_add(1);
+    if wait_trace_enabled() {
+        state.last_by.clear();
+        state
+            .last_by
+            .push_str(std::thread::current().name().unwrap_or("unnamed"));
+    }
+}
+
+/// Lock-free fast-path handle slab: every `WaitForSingleObject`, `SetEvent`,
+/// `ResetEvent`, `ReleaseSemaphore`, and `ReleaseMutex` resolves handles in
+/// a single atomic load without contending on a global mutex.
+const FAST_SLOTS: usize = 16_384;
+static FAST_TABLE: [AtomicPtr<Waitable>; FAST_SLOTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; FAST_SLOTS];
+static OVERFLOW_TABLE: RwLock<Vec<Option<&'static Waitable>>> = RwLock::new(Vec::new());
+
+struct TableAlloc {
+    free: Vec<usize>,
+    next: usize,
+}
+
+static TABLE_ALLOC: Mutex<TableAlloc> = Mutex::new(TableAlloc {
+    free: Vec::new(),
+    next: 0,
+});
 
 /// The thread ids a mutex records: ours, unique per thread, never 0 (which
 /// means "nobody owns it").
@@ -305,47 +328,63 @@ fn thread_id() -> u32 {
     ID.with(|id| *id)
 }
 
-fn make(object: Waitable) -> usize {
-    // Where the title made it, kept on the object itself.
-    //
-    // The `made at` a blocked wait used to print was `victory+0x...` -- our
-    // own code -- because `caller()` reads *its* caller's return address, and
-    // by then the frame between it and the title is ours. The stack scan names
-    // the title's own routine, which is what the question is about: a wait
-    // that never returns names a subsystem, and the routine that made the
-    // object is the subsystem's name.
-    let made_in = title_frame();
-    let object = match object {
-        Waitable { mut state, changed } => {
-            state.get_mut().made_in = made_in;
-            Waitable { state, changed }
-        }
-    };
+fn make(mut object: Waitable) -> usize {
+    if wait_trace_enabled() {
+        // Stack scan (`/proc/self/maps` + 2048x `seh::locate`) is only needed
+        // when wait diagnostics are enabled.
+        object.state.get_mut().made_in = title_frame();
+    }
     let leaked: &'static Waitable = Box::leak(Box::new(object));
-    let mut table = TABLE.lock();
-    let index = match table.iter().position(Option::is_none) {
-        Some(index) => index,
-        None => {
-            table.push(None);
-            table.len() - 1
+    let index = {
+        let mut alloc = TABLE_ALLOC.lock();
+        let index = match alloc.free.pop() {
+            Some(index) => index,
+            None => {
+                let index = alloc.next;
+                alloc.next += 1;
+                index
+            }
+        };
+        if index < FAST_SLOTS {
+            FAST_TABLE[index].store((leaked as *const Waitable).cast_mut(), Ordering::Release);
+        } else {
+            let overflow_idx = index - FAST_SLOTS;
+            let mut overflow = OVERFLOW_TABLE.write();
+            if overflow.len() <= overflow_idx {
+                overflow.resize(overflow_idx + 1, None);
+            }
+            overflow[overflow_idx] = Some(leaked);
         }
+        index
     };
-    table[index] = Some(leaked);
-    let handle = FIRST_HANDLE + index * HANDLE_STRIDE;
-    drop(table);
-
-    handle
+    FIRST_HANDLE + index * HANDLE_STRIDE
 }
 
+#[inline]
 fn object(handle: usize) -> Option<&'static Waitable> {
     if handle < FIRST_HANDLE {
         return None;
     }
-    let index = (handle - FIRST_HANDLE) / HANDLE_STRIDE;
-    if (handle - FIRST_HANDLE) % HANDLE_STRIDE != 0 {
+    let delta = handle - FIRST_HANDLE;
+    if delta & (HANDLE_STRIDE - 1) != 0 {
         return None;
     }
-    TABLE.lock().get(index).copied().flatten()
+    let index = delta / HANDLE_STRIDE;
+    if index < FAST_SLOTS {
+        let ptr = FAST_TABLE[index].load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: every non-null entry points to a `'static` leaked `Waitable`.
+            Some(unsafe { &*ptr })
+        }
+    } else {
+        OVERFLOW_TABLE
+            .read()
+            .get(index - FAST_SLOTS)
+            .copied()
+            .flatten()
+    }
 }
 
 /// The return address of the title's call into this module: what `locate` turns
@@ -366,49 +405,38 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
-    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     let mut state = object.state.lock();
-    let began = Instant::now();
+    // Fast path: already signalled — zero `Instant::now()` / deadline syscalls.
+    if Waitable::ready(&state) {
+        if Waitable::toggles(&state) {
+            Waitable::take(&mut state);
+        }
+        return WAIT_OBJECT_0;
+    }
+    // Zero-timeout poll on an unsignalled object: immediate `WAIT_TIMEOUT`.
+    if milliseconds == 0 {
+        return WAIT_TIMEOUT;
+    }
+    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
+    let trace = wait_trace_enabled();
+    let began = trace.then(Instant::now);
     let mut said = false;
     loop {
-        if Waitable::ready(&state) {
-            if Waitable::toggles(&state) {
-                Waitable::take(&mut state);
-            }
-            return WAIT_OBJECT_0;
-        }
-        if !said && began.elapsed() > Duration::from_secs(3) {
+        if let Some(began) = began
+            && !said
+            && began.elapsed() > Duration::from_secs(3)
+        {
             said = true;
-            if std::env::var_os("VICTORY_HLE_TRACE").is_some()
-                || std::env::var_os("VICTORY_WAIT_TRACE").is_some()
-            {
-                // The thread matters and a return address here does not: the
-                // line used to print `caller 0x0`, because `[rsp]` inside this
-                // frame is not the title's return address at all. A title that
-                // blocks 33 threads blocks them on 33 different handles, and
-                // the question is always *which* thread -- the stall report
-                // names the title frames, and this names the wait that belongs
-                // to them.
-                let thread = std::thread::current();
-                let thread = thread.name().unwrap_or("unnamed");
-                // `tracing`, not `eprintln!`: the soak's `run-*.log` keeps the
-                // former and no wait line ever reached it.
-                tracing::info!(
-                    "{thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}, in {}",
-                    Waitable::describe(&state),
-                    began.elapsed(),
-                    title_frame()
-                );
-            }
+            let thread = std::thread::current();
+            let thread = thread.name().unwrap_or("unnamed");
+            tracing::info!(
+                "{thread} has waited {milliseconds} ms on handle {handle:#x} ({}) for {:?}, in {}",
+                Waitable::describe(&state),
+                began.elapsed(),
+                title_frame()
+            );
         }
         match deadline {
-            // An infinite wait is waited for in slices, not once: a `Condvar`
-            // wait with no deadline never returns for the thread that entered
-            // it, so the "blocked for" line below could never run -- the one
-            // place that says *which* handle a title is stuck on was silent
-            // exactly when it was needed. A slice also lets a signaller that
-            // did not notify (a `SetEvent` racing a `ResetEvent`, say) be
-            // noticed by the next pass.
             None => {
                 object.changed.wait_for(&mut state, WAIT_SLICE);
             }
@@ -418,6 +446,12 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
                 };
                 object.changed.wait_for(&mut state, left.min(WAIT_SLICE));
             }
+        }
+        if Waitable::ready(&state) {
+            if Waitable::toggles(&state) {
+                Waitable::take(&mut state);
+            }
+            return WAIT_OBJECT_0;
         }
     }
 }
@@ -473,7 +507,11 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         let mut state = object.state.lock();
         state.count = 1;
         note_signal(&mut state);
-        object.changed.notify_all();
+        if state.manual {
+            object.changed.notify_all();
+        } else {
+            object.changed.notify_one();
+        }
     }
     1
 }
@@ -591,7 +629,11 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
         }
         state.count = had;
         note_signal(&mut state);
-        object.changed.notify_all();
+        if release == 1 {
+            object.changed.notify_one();
+        } else if release > 1 {
+            object.changed.notify_all();
+        }
         return 1;
     }
     0
@@ -630,18 +672,69 @@ pub extern "win64" fn WaitForMultipleObjects(
     }
     // SAFETY: the title passes an array of `count` handles.
     let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
-    let mut objects = Vec::with_capacity(list.len());
-    for handle in list {
-        let Some(found) = object(*handle) else {
-            teb::set_last_error(ERROR_INVALID_HANDLE);
-            return WAIT_FAILED;
-        };
-        objects.push(found);
-    }
-    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
+    // Stack fast-path for up to MAXIMUM_WAIT_OBJECTS (64) handles: zero heap allocation.
+    const INLINE_MAX: usize = 64;
+    let mut inline_buf = [std::ptr::null::<Waitable>(); INLINE_MAX];
+    let mut heap_buf: Vec<&'static Waitable> = Vec::new();
+    let objects: &[&'static Waitable] = if list.len() <= INLINE_MAX {
+        for (slot, handle) in inline_buf.iter_mut().zip(list) {
+            let Some(found) = object(*handle) else {
+                teb::set_last_error(ERROR_INVALID_HANDLE);
+                return WAIT_FAILED;
+            };
+            *slot = found as *const Waitable;
+        }
+        // SAFETY: the first `list.len()` slots were just initialized with `&'static Waitable`s.
+        unsafe { std::slice::from_raw_parts(inline_buf.as_ptr().cast(), list.len()) }
+    } else {
+        heap_buf.reserve(list.len());
+        for handle in list {
+            let Some(found) = object(*handle) else {
+                teb::set_last_error(ERROR_INVALID_HANDLE);
+                return WAIT_FAILED;
+            };
+            heap_buf.push(found);
+        }
+        &heap_buf
+    };
     if wait_all == 0 {
-        // The first ready object, taking turns, is what an any-wait answers.
+        for (index, found) in objects.iter().enumerate() {
+            let mut state = found.state.lock();
+            if Waitable::ready(&state) {
+                if Waitable::toggles(&state) {
+                    Waitable::take(&mut state);
+                }
+                return WAIT_OBJECT_0 + index as u32;
+            }
+        }
+        if milliseconds == 0 {
+            return WAIT_TIMEOUT;
+        }
+        let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
         loop {
+            let Some(ref deadline) = deadline else {
+                for found in objects {
+                    let mut state = found.state.lock();
+                    if Waitable::ready(&state) {
+                        break;
+                    }
+                    found.changed.wait_for(&mut state, Duration::from_millis(1));
+                }
+                for (index, found) in objects.iter().enumerate() {
+                    let mut state = found.state.lock();
+                    if Waitable::ready(&state) {
+                        if Waitable::toggles(&state) {
+                            Waitable::take(&mut state);
+                        }
+                        return WAIT_OBJECT_0 + index as u32;
+                    }
+                }
+                continue;
+            };
+            let Some(left) = deadline.left() else {
+                return WAIT_TIMEOUT;
+            };
+            std::thread::sleep(Duration::from_millis(1).min(left));
             for (index, found) in objects.iter().enumerate() {
                 let mut state = found.state.lock();
                 if Waitable::ready(&state) {
@@ -651,35 +744,26 @@ pub extern "win64" fn WaitForMultipleObjects(
                     return WAIT_OBJECT_0 + index as u32;
                 }
             }
-            let Some(ref deadline) = deadline else {
-                // No deadline: wait on the first object's change, which every
-                // set of another object also wakes through the same condvar
-                // only if it is that object — so wait on each in turn briefly.
-                for found in &objects {
-                    let mut state = found.state.lock();
-                    found.changed.wait_for(&mut state, Duration::from_millis(1));
-                }
-                continue;
-            };
-            let Some(left) = deadline.left() else {
-                return WAIT_TIMEOUT;
-            };
-            std::thread::sleep(Duration::from_millis(1).min(left));
         }
     }
+    let deadline =
+        (milliseconds != 0 && milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     loop {
         let ready = objects.iter().all(|found| {
             let state = found.state.lock();
             Waitable::ready(&state)
         });
         if ready {
-            for found in &objects {
+            for found in objects {
                 let mut state = found.state.lock();
                 if Waitable::toggles(&state) {
                     Waitable::take(&mut state);
                 }
             }
             return WAIT_OBJECT_0;
+        }
+        if milliseconds == 0 {
+            return WAIT_TIMEOUT;
         }
         match deadline {
             None => std::thread::sleep(Duration::from_millis(1)),
@@ -717,23 +801,24 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
     parameter: *mut c_void,
     context: *mut c_void,
 ) -> i32 {
-    static DONE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static DONE: OnceLock<RwLock<AHashSet<usize>>> = OnceLock::new();
     static RUNNING: Mutex<()> = Mutex::new(());
     if init_once.is_null() {
         return 1;
     }
     let key = init_once as usize;
-    if DONE.lock().contains(&key) {
+    let done = DONE.get_or_init(|| RwLock::new(AHashSet::new()));
+    if done.read().contains(&key) {
         return 1;
     }
     let _running = RUNNING.lock();
-    if DONE.lock().contains(&key) {
+    if done.read().contains(&key) {
         return 1;
     }
     // SAFETY: the title's own initialiser, called exactly as it documented.
     let ran = unsafe { init(init_once, parameter, context.cast()) };
     if ran != 0 {
-        DONE.lock().push(key);
+        done.write().insert(key);
     }
     ran
 }
@@ -774,9 +859,20 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
         return 0;
     }
     let index = (handle - FIRST_HANDLE) / HANDLE_STRIDE;
-    let mut table = TABLE.lock();
-    if let Some(slot) = table.get_mut(index) {
-        *slot = None;
+    let mut alloc = TABLE_ALLOC.lock();
+    let removed = if index < FAST_SLOTS {
+        !FAST_TABLE[index]
+            .swap(std::ptr::null_mut(), Ordering::AcqRel)
+            .is_null()
+    } else {
+        OVERFLOW_TABLE
+            .write()
+            .get_mut(index - FAST_SLOTS)
+            .and_then(Option::take)
+            .is_some()
+    };
+    if removed {
+        alloc.free.push(index);
     }
     let _ = ERROR_ALREADY_EXISTS;
     1
@@ -962,5 +1058,66 @@ mod tests {
             deadline.left().is_none(),
             "5 real ms end it, so it is the host's"
         );
+    }
+
+    #[test]
+    fn zero_timeout_poll_and_lockfree_handle_lifecycle_work() {
+        let ev = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+        assert_ne!(ev, 0);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+        assert_eq!(SetEvent(ev), 1);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+        assert_eq!(CloseHandle(ev), 1);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_FAILED);
+    }
+
+    #[test]
+    fn wait_for_multiple_objects_stack_fastpath_handles_any_and_all() {
+        let e0 = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+        let e1 = CreateEventW(std::ptr::null_mut(), 1, 1, std::ptr::null());
+        let handles = [e0, e1];
+        assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 0, 0), WAIT_OBJECT_0 + 1);
+        assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 1, 0), WAIT_TIMEOUT);
+        assert_eq!(SetEvent(e0), 1);
+        assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 1, 0), WAIT_OBJECT_0);
+        assert_eq!(CloseHandle(e0), 1);
+        assert_eq!(CloseHandle(e1), 1);
+    }
+
+    #[test]
+    fn init_once_execute_once_runs_initializer_exactly_once_under_contention() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn init_cb(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        let mut token = 0usize;
+        let ptr = (&raw mut token).cast::<c_void>() as usize;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(move || {
+                    for _ in 0..64 {
+                        // SAFETY: valid token address and callback.
+                        assert_eq!(
+                            unsafe {
+                                InitOnceExecuteOnce(
+                                    ptr as *mut c_void,
+                                    init_cb,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                )
+                            },
+                            1
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
 }

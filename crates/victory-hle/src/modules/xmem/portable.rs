@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::LazyLock;
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::{HleModule, hle_export};
 
@@ -92,11 +92,16 @@ struct Mapping {
 
 /// What this module has mapped, by base address.
 ///
-/// A `BTreeMap` and not a `HashMap`: a query is "the mapping containing this
-/// address", and the ordered form answers it with one range lookup instead of
-/// a scan.
-static MAPPINGS: LazyLock<Mutex<BTreeMap<usize, Mapping>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// A `BTreeMap` behind `RwLock` so concurrent `readable::probe` (1.16M+ calls/run)
+/// and `XMemVirtualQuery` lookups never serialize on a global mutex.
+static MAPPINGS: LazyLock<RwLock<BTreeMap<usize, Mapping>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+
+#[inline]
+pub(super) fn hle_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HLE_TRACE").is_some())
+}
 
 /// The biggest single allocation accepted, which is the console's own memory.
 pub const MOST: usize = 16 << 30;
@@ -197,7 +202,7 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
     // container's memory comes from: `XMemVirtualAlloc`'s seven calls are
     // arenas, not objects, so a pointer in a fault report that is in none of
     // them came from here.
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         tracing::warn!(
             result = format_args!("{user:p}"),
             block = format_args!("{block:p}"),
@@ -253,7 +258,7 @@ pub unsafe extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u
     // (it is the one `Header::layout` produced there, from the same size and
     // alignment), and the title is done with it.
     unsafe { std::alloc::dealloc(block, layout) };
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         tracing::warn!(
             address = format_args!("{address:p}"),
             size = header.size,

@@ -476,3 +476,41 @@ fn lstcmpw_compares_wide_strings() {
     // SAFETY: as above.
     assert_eq!(unsafe { lstrcmpW(a.as_ptr(), a.as_ptr()) }, 0);
 }
+
+#[test]
+fn critical_section_recursion_and_condvar_rwlock_lookup_work() {
+    // SAFETY: zeroed CriticalSection initialized before use.
+    let mut cs: CriticalSection = unsafe { std::mem::zeroed() };
+    unsafe {
+        InitializeCriticalSection(&mut cs);
+        EnterCriticalSection(&mut cs);
+        assert_eq!(TryEnterCriticalSection(&mut cs), 1);
+        assert_eq!(cs.recursion_count, 2);
+        LeaveCriticalSection(&mut cs);
+        assert_eq!(cs.recursion_count, 1);
+        LeaveCriticalSection(&mut cs);
+        assert_eq!(cs.recursion_count, 0);
+    }
+
+    let mut cv: ConditionVariable = std::ptr::null();
+    let cv_addr = (&raw mut cv) as usize;
+    let cs_addr = (&raw mut cs) as usize;
+    let waiter_thread = std::thread::spawn(move || unsafe {
+        EnterCriticalSection(cs_addr as *mut CriticalSection);
+        let ok = SleepConditionVariableCS(
+            cv_addr as *mut ConditionVariable,
+            cs_addr as *mut CriticalSection,
+            2000,
+        );
+        LeaveCriticalSection(cs_addr as *mut CriticalSection);
+        ok
+    });
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    // SAFETY: valid CV address initialized on first use.
+    unsafe { WakeConditionVariable(&mut cv) };
+    assert_eq!(waiter_thread.join().expect("join"), 1);
+
+    let t0 = std::time::Instant::now();
+    Sleep(0);
+    assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+}

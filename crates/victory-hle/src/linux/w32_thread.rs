@@ -68,7 +68,12 @@ struct GuestThread {
 }
 
 /// The handles of the threads this module made, and their state.
-static THREADS: parking_lot::Mutex<Vec<&'static GuestThread>> = parking_lot::Mutex::new(Vec::new());
+static THREADS: parking_lot::RwLock<Vec<&'static GuestThread>> = parking_lot::RwLock::new(Vec::new());
+
+fn hle_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HLE_TRACE").is_some())
+}
 
 /// The priority every thread of the process runs at, as `SetProcessPriorityBoost`
 /// and the ideal-processor calls would change.
@@ -128,7 +133,7 @@ pub unsafe extern "win64" fn CreateThread(
     }
     let suspended = u32::from(flags & 0x4 != 0);
     let (started, handle, record) = {
-        let mut threads = THREADS.lock();
+        let mut threads = THREADS.write();
         let started = threads.len();
         let handle = 0x1_0000 + started * 4;
         let record: &'static GuestThread = Box::leak(Box::new(GuestThread {
@@ -173,14 +178,14 @@ pub unsafe extern "win64" fn CreateThread(
                         start = %victory_loader::linux::seh::locate(start as usize),
                         "a title thread runs"
                     );
-                    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+                    if hle_trace_enabled() {
                         eprintln!(
                             "VIctory: guest thread {handle:#x} running start={}",
                             victory_loader::linux::seh::locate(start as usize)
                         );
                     }
                     let code = start(argument as *mut c_void);
-                    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+                    if hle_trace_enabled() {
                         eprintln!("VIctory: guest thread {handle:#x} answered {code}");
                     }
                     code
@@ -193,14 +198,14 @@ pub unsafe extern "win64" fn CreateThread(
         Ok(_) => handle,
         Err(error) => {
             tracing::error!(%error, "CreateThread: the host refused a thread");
-            THREADS.lock().pop();
+            THREADS.write().pop();
             0
         }
     }
 }
 
 fn thread(handle: usize) -> Option<&'static GuestThread> {
-    THREADS.lock().iter().copied().find(|t| t.handle == handle)
+    THREADS.read().iter().copied().find(|t| t.handle == handle)
 }
 
 /// `ResumeThread`: decrements the suspend count and returns the previous count
@@ -328,27 +333,35 @@ pub extern "win64" fn SetThreadGroupAffinity(
 
 /// `GetCurrentThreadStackLimits`: the address range this thread's stack spans.
 pub unsafe extern "win64" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
-    let mut attribute = 0u8;
-    let mut address = 0usize;
-    // SAFETY: a `pthread_getattr_np` on this thread, with a local attribute.
-    let started = unsafe {
-        let this = libc::pthread_self();
-        let mut attribute: libc::pthread_attr_t = std::mem::zeroed();
-        let _ = &mut attribute;
-        libc::pthread_getattr_np(this, &mut attribute)
-    };
-    let _ = (started, attribute, &mut address);
-    // The range is only ever used to bound a scan, so a conservative answer is
-    // the honest one: the page this frame is on, and the top of our own
-    // mapping.
-    let here = &raw const attribute as usize;
+    thread_local! {
+        static BOUNDS: (usize, usize) = {
+            // SAFETY: queries this thread's own pthread stack attributes and frees `attr`.
+            unsafe {
+                let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+                if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+                    let mut addr: *mut c_void = std::ptr::null_mut();
+                    let mut size: usize = 0;
+                    let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+                    libc::pthread_attr_destroy(&mut attr);
+                    if ok && !addr.is_null() && size > 0 {
+                        let lo = addr as usize;
+                        return (lo, lo.saturating_add(size));
+                    }
+                }
+            }
+            let local = 0u8;
+            let here = &raw const local as usize;
+            (here & !0xFFF, here | 0xFFF)
+        };
+    }
+    let (lo, hi) = BOUNDS.with(|&b| b);
     if !low.is_null() {
         // SAFETY: the caller's own out-parameters.
-        unsafe { low.write_unaligned(here & !0xFFF) };
+        unsafe { low.write_unaligned(lo) };
     }
     if !high.is_null() {
         // SAFETY: as above.
-        unsafe { high.write_unaligned(here | 0xFFF) };
+        unsafe { high.write_unaligned(hi) };
     }
 }
 
@@ -505,5 +518,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(code, 7, "the entry point's own answer");
+    }
+
+    #[test]
+    fn stack_limits_contain_local_and_are_cached() {
+        let (mut lo1, mut hi1) = (0usize, 0usize);
+        let (mut lo2, mut hi2) = (0usize, 0usize);
+        // SAFETY: valid local out pointers.
+        unsafe {
+            GetCurrentThreadStackLimits(&mut lo1, &mut hi1);
+            GetCurrentThreadStackLimits(&mut lo2, &mut hi2);
+        }
+        let local = &raw const lo1 as usize;
+        assert!(lo1 > 0 && hi1 > lo1);
+        assert!(local >= lo1 && local < hi1, "local {local:#x} in {lo1:#x}..{hi1:#x}");
+        assert_eq!((lo1, hi1), (lo2, hi2));
     }
 }

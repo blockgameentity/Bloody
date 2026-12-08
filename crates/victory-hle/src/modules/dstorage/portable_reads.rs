@@ -5,23 +5,34 @@
 //! write into title memory are timed separately, with the bytes on each side,
 //! so a slow load says which of the three it is waiting on.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
-static DONE: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Cache-line padded atomic counter so the 16 DirectStorage workers do not
+/// false-share unrelated phase/byte/submission counters across cores.
+#[repr(align(64))]
+struct AlignedU64(AtomicU64);
+
+impl AlignedU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+
+static DONE: AlignedU64 = AlignedU64::new(0);
+static FAILED: AlignedU64 = AlignedU64::new(0);
 
 /// Nanoseconds spent in each phase, summed over every worker.
-static READ_NS: AtomicU64 = AtomicU64::new(0);
-static DECODE_NS: AtomicU64 = AtomicU64::new(0);
-static WRITE_NS: AtomicU64 = AtomicU64::new(0);
-static BYTES_IN: AtomicU64 = AtomicU64::new(0);
-static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
+static READ_NS: AlignedU64 = AlignedU64::new(0);
+static DECODE_NS: AlignedU64 = AlignedU64::new(0);
+static WRITE_NS: AlignedU64 = AlignedU64::new(0);
+static BYTES_IN: AlignedU64 = AlignedU64::new(0);
+static BYTES_OUT: AlignedU64 = AlignedU64::new(0);
 /// Wall time the title spent inside `Submit`, and how many it made.
-static SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
-static SUBMITS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_NS: AlignedU64 = AlignedU64::new(0);
+static SUBMITS: AlignedU64 = AlignedU64::new(0);
 /// The longest one `Submit` kept the title waiting.
-static LONGEST_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_SUBMIT_NS: AlignedU64 = AlignedU64::new(0);
 
 /// One of a read's three phases.
 #[derive(Clone, Copy)]
@@ -36,9 +47,9 @@ pub(super) fn lap(phase: Phase, start: Instant) -> Instant {
     let now = Instant::now();
     let ns = now.duration_since(start).as_nanos() as u64;
     let counter = match phase {
-        Phase::Read => &READ_NS,
-        Phase::Decode => &DECODE_NS,
-        Phase::Write => &WRITE_NS,
+        Phase::Read => &READ_NS.0,
+        Phase::Decode => &DECODE_NS.0,
+        Phase::Write => &WRITE_NS.0,
     };
     counter.fetch_add(ns, Ordering::Relaxed);
     now
@@ -46,24 +57,24 @@ pub(super) fn lap(phase: Phase, start: Instant) -> Instant {
 
 /// Counts the bytes a read took from its source and gave its destination.
 pub(super) fn bytes(source: usize, destination: usize) {
-    BYTES_IN.fetch_add(source as u64, Ordering::Relaxed);
-    BYTES_OUT.fetch_add(destination as u64, Ordering::Relaxed);
+    BYTES_IN.0.fetch_add(source as u64, Ordering::Relaxed);
+    BYTES_OUT.0.fetch_add(destination as u64, Ordering::Relaxed);
 }
 
 /// Adds one `Submit`'s wall time, as the title's thread saw it.
 pub(super) fn submitted(start: Instant) {
     let ns = start.elapsed().as_nanos() as u64;
-    SUBMIT_NS.fetch_add(ns, Ordering::Relaxed);
-    LONGEST_SUBMIT_NS.fetch_max(ns, Ordering::Relaxed);
-    SUBMITS.fetch_add(1, Ordering::Relaxed);
+    SUBMIT_NS.0.fetch_add(ns, Ordering::Relaxed);
+    LONGEST_SUBMIT_NS.0.fetch_max(ns, Ordering::Relaxed);
+    SUBMITS.0.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Counts one read; a failed one is said (bounded), and the running totals at
 /// powers of two and every 4096 reads.
 pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result<(), i32>) {
-    let total = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = DONE.0.fetch_add(1, Ordering::Relaxed) + 1;
     if let Err(hr) = res {
-        let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        let failed = FAILED.0.fetch_add(1, Ordering::Relaxed) + 1;
         if failed <= 16 || failed.is_power_of_two() {
             let (hr, options) = (format!("{:#010x}", hr as u32), format!("{options:#x}"));
             tracing::warn!(
@@ -77,9 +88,9 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
         }
     }
     if total.is_power_of_two() || total.is_multiple_of(4096) {
-        let failed = FAILED.load(Ordering::Relaxed);
-        let ms = |c: &AtomicU64| c.load(Ordering::Relaxed) / 1_000_000;
-        let mib = |c: &AtomicU64| c.load(Ordering::Relaxed) >> 20;
+        let failed = FAILED.0.load(Ordering::Relaxed);
+        let ms = |c: &AlignedU64| c.0.load(Ordering::Relaxed) / 1_000_000;
+        let mib = |c: &AlignedU64| c.0.load(Ordering::Relaxed) >> 20;
         tracing::info!(
             reads = total,
             failed,
@@ -88,7 +99,7 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
             write_ms = ms(&WRITE_NS),
             submit_ms = ms(&SUBMIT_NS),
             longest_submit_ms = ms(&LONGEST_SUBMIT_NS),
-            submits = SUBMITS.load(Ordering::Relaxed),
+            submits = SUBMITS.0.load(Ordering::Relaxed),
             in_mib = mib(&BYTES_IN),
             out_mib = mib(&BYTES_OUT),
             "dstorage(portable): reads so far"
@@ -97,9 +108,9 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
 }
 
 /// Commands enqueued on any queue and not yet taken by a `Submit`.
-static UNSUBMITTED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static UNSUBMITTED: AtomicI64 = AtomicI64::new(0);
 /// Status polls that answered "still pending".
-static PENDING_POLLS: AtomicU64 = AtomicU64::new(0);
+static PENDING_POLLS: AlignedU64 = AlignedU64::new(0);
 
 /// `n` commands were enqueued (positive) or taken by a `Submit` (negative).
 pub(super) fn unsubmitted(n: i64) {
@@ -110,14 +121,14 @@ pub(super) fn unsubmitted(n: i64) {
 /// how much is enqueued and never submitted: a title that waits for work it
 /// has not submitted looks exactly like a slow load.
 pub(super) fn polled_pending(array: usize, index: u32) {
-    let polls = PENDING_POLLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let polls = PENDING_POLLS.0.fetch_add(1, Ordering::Relaxed) + 1;
     if polls.is_power_of_two() && polls >= 64 {
         tracing::info!(
             polls,
             array = format_args!("{array:#x}"),
             index,
             unsubmitted = UNSUBMITTED.load(Ordering::Relaxed),
-            reads = DONE.load(Ordering::Relaxed),
+            reads = DONE.0.load(Ordering::Relaxed),
             "dstorage(portable): a status is polled while still pending"
         );
     }

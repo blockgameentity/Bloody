@@ -93,8 +93,25 @@ pub extern "win64" fn malloc(n: usize) -> *mut u8 {
 /// So `malloc` records each block it grants, and `free` releases only a
 /// recorded one. A pointer that is not ours is *ignored*, which is what a
 /// title's own static storage deserves: it is not ours to release.
-static GRANTED: parking_lot::Mutex<Option<std::collections::HashSet<usize>>> =
-    parking_lot::Mutex::new(None);
+const GRANTED_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct GrantedShard(parking_lot::Mutex<Option<ahash::AHashSet<usize>>>);
+
+impl GrantedShard {
+    const fn new() -> Self {
+        Self(parking_lot::Mutex::new(None))
+    }
+}
+
+static GRANTED: [GrantedShard; GRANTED_SHARDS] = [const { GrantedShard::new() }; GRANTED_SHARDS];
+
+#[inline]
+fn granted_shard(addr: usize) -> &'static GrantedShard {
+    // Heap pointers are >= 16-byte aligned; mix bits above 4 so threads don't contend.
+    let h = (addr >> 4) ^ (addr >> 12);
+    &GRANTED[h & (GRANTED_SHARDS - 1)]
+}
 
 #[cfg(not(target_os = "linux"))]
 static SIZES: parking_lot::Mutex<Option<std::collections::HashMap<usize, usize>>> =
@@ -107,20 +124,22 @@ fn remember(block: *mut u8) {
     }
     #[cfg(target_os = "linux")]
     victory_core::arena::record_ucrt_alloc(victory_core::arena::malloc_usable_size(block.cast()));
-    let mut granted = GRANTED.lock();
+    let addr = block as usize;
+    let mut granted = granted_shard(addr).0.lock();
     granted
-        .get_or_insert_with(std::collections::HashSet::new)
-        .insert(block as usize);
+        .get_or_insert_with(ahash::AHashSet::new)
+        .insert(addr);
 }
 
 /// Forgets a block, answering whether it was ours.
 fn forget(block: *mut u8) -> bool {
-    let mut granted = GRANTED.lock();
+    let addr = block as usize;
+    let mut granted = granted_shard(addr).0.lock();
     let Some(set) = granted.as_mut() else {
         return false;
     };
-    let removed = set.remove(&(block as usize));
-    if removed && set.capacity() > 4096 && set.len() * 4 < set.capacity() {
+    let removed = set.remove(&addr);
+    if removed && set.capacity() > 1024 && set.len() * 4 < set.capacity() {
         set.shrink_to_fit();
     }
     drop(granted);
@@ -176,15 +195,36 @@ pub extern "win64" fn calloc(n: usize, size: usize) -> *mut u8 {
             return std::ptr::null_mut();
         }
     };
-    let p = malloc(total);
-    if p.is_null() {
-        tracing::warn!(n, size, total, "calloc refused");
+    if total > MOST {
+        tracing::error!(n, size, total, "calloc for more than a console has");
+        super::ucrt_runtime::errno_set(ENOMEM);
+        return std::ptr::null_mut();
     }
-    if !p.is_null() {
-        // SAFETY: `p` is a fresh allocation of at least `total` bytes.
-        unsafe { std::ptr::write_bytes(p, 0, total) };
+    #[cfg(target_os = "linux")]
+    {
+        // Native `calloc` avoids zero-filling fresh OS-zeroed mmap pages.
+        // SAFETY: `total <= MOST`, non-zero size passed to libc `calloc`.
+        let p = unsafe { libc::calloc(1, total.max(1)) }.cast::<u8>();
+        if p.is_null() {
+            tracing::warn!(n, size, total, "calloc refused");
+            super::ucrt_runtime::errno_set(ENOMEM);
+        } else {
+            remember(p);
+        }
+        p
     }
-    p
+    #[cfg(not(target_os = "linux"))]
+    {
+        let p = malloc(total);
+        if p.is_null() {
+            tracing::warn!(n, size, total, "calloc refused");
+        }
+        if !p.is_null() {
+            // SAFETY: `p` is a fresh allocation of at least `total` bytes.
+            unsafe { std::ptr::write_bytes(p, 0, total) };
+        }
+        p
+    }
 }
 
 /// `realloc(p, n)`: the same block moved, or null with the old one intact.
@@ -412,5 +452,26 @@ mod tests {
             super::super::ucrt_runtime::errno(),
             super::super::ucrt_runtime::ENOMEM
         );
+    }
+
+    #[test]
+    fn concurrent_sharded_malloc_calloc_and_free_succeed() {
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                s.spawn(move || {
+                    for i in 1..=64usize {
+                        let p = calloc(i, 16);
+                        assert!(!p.is_null());
+                        // SAFETY: `p` is `i * 16` zeroed bytes from `calloc`.
+                        unsafe {
+                            assert_eq!(*p, 0);
+                            assert_eq!(*p.add(i * 16 - 1), 0);
+                            *p = (t ^ i) as u8;
+                            free(p);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

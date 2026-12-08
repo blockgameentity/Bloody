@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 
-use super::exec::{MEMORY_SOURCE, execute_all};
+use super::exec::{MEMORY_SOURCE, PAGE_DESTINATION, execute_all};
 use super::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_PENDING, E_POINTER, S_OK};
 
 /// Generic ref-counted COM instance with vtable first.
@@ -220,7 +220,7 @@ impl QueueState {
             capacity,
             priority,
             name,
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(Vec::with_capacity(usize::from(capacity).min(256))),
             errors: AtomicU32::new(0),
             first_error: AtomicI32::new(S_OK),
         }
@@ -305,61 +305,131 @@ extern "win64" fn submit(this: QueueRef) {
     let cmds = std::mem::take(&mut *q.pending.lock());
     super::portable_reads::unsubmitted(-(cmds.len() as i64));
     let mut batch_err = S_OK;
-    let mut reads: Vec<Request> = Vec::new();
-    for cmd in cmds {
-        match cmd {
-            Command::Read(req) => reads.push(req),
-            Command::Status { array, index } => {
-                batch_err = run_reads(q, &mut reads, batch_err);
-                let ptr = array as StatusRef;
-                let entries = &unsafe { &*ptr }.state.entries;
-                if let Some(slot) = entries.get(index as usize) {
-                    slot.store(batch_err, Ordering::Release);
-                }
-                release_instance(ptr);
-                batch_err = S_OK;
-            }
-            Command::Signal { fence, value } => {
-                batch_err = run_reads(q, &mut reads, batch_err);
-                // ID3D12Fence::Signal is at vtable offset 0x50 (slot 10).
-                let _ = unsafe {
-                    com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value)
-                };
-                let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
-            }
+    let mut i = 0usize;
+    while i < cmds.len() {
+        let seg_end = cmds[i..]
+            .iter()
+            .position(|c| matches!(c, Command::Signal { .. }))
+            .map_or(cmds.len(), |p| i + p);
+        if seg_end > i {
+            batch_err = run_segment(q, &cmds[i..seg_end], batch_err);
         }
+        if let Some(&Command::Signal { fence, value }) = cmds.get(seg_end) {
+            let _ = unsafe { com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value) };
+            let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
+        }
+        i = seg_end + 1;
     }
-    run_reads(q, &mut reads, batch_err);
     super::portable_reads::submitted(started);
 }
 
+/// True when multiple read spans separated by `Status` entries are file-sourced
+/// plain-memory reads with pairwise disjoint destinations, allowing one fused
+/// parallel + coalesced `execute_all` call while updating statuses in order.
+fn can_fuse_across_status(cmds: &[Command]) -> bool {
+    let (mut spans, mut in_span) = (0usize, false);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for cmd in cmds {
+        match cmd {
+            Command::Read(r) => {
+                if !in_span {
+                    spans += 1;
+                    in_span = true;
+                }
+                if r.options & (MEMORY_SOURCE | PAGE_DESTINATION) != 0 || r.destination.is_null() {
+                    return false;
+                }
+                let start = r.destination as usize;
+                let Some(end) = start.checked_add(r.destination_size as usize) else {
+                    return false;
+                };
+                ranges.push((start, end));
+            }
+            Command::Status { .. } => in_span = false,
+            Command::Signal { .. } => return false,
+        }
+    }
+    if spans < 2 || ranges.len() < 2 {
+        return false;
+    }
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+fn finish_read(q: &QueueState, req: &Request, res: Result<(), i32>, mut batch_err: i32) -> i32 {
+    super::portable_reads::note_read(req.options, u64::from(req.source_size), u64::from(req.destination_size), res);
+    if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
+        release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
+    }
+    if let Err(hr) = res {
+        if batch_err == S_OK {
+            batch_err = hr;
+        }
+        if q.errors.fetch_add(1, Ordering::Relaxed) == 0 {
+            q.first_error.store(hr, Ordering::Release);
+        }
+    }
+    batch_err
+}
+
+fn store_status(array: usize, index: u32, batch_err: i32) {
+    let ptr = array as StatusRef;
+    if let Some(slot) = unsafe { &*ptr }.state.entries.get(index as usize) {
+        slot.store(batch_err, Ordering::Release);
+    }
+    release_instance(ptr);
+}
+
+fn run_segment(q: &QueueState, seg: &[Command], mut batch_err: i32) -> i32 {
+    if can_fuse_across_status(seg) {
+        let reads: Vec<Request> = seg
+            .iter()
+            .filter_map(|c| match *c {
+                Command::Read(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let mut results = execute_all(&reads).into_iter();
+        for cmd in seg {
+            match *cmd {
+                Command::Read(req) => {
+                    if let Some(res) = results.next() {
+                        batch_err = finish_read(q, &req, res, batch_err);
+                    }
+                }
+                Command::Status { array, index } => {
+                    store_status(array, index, batch_err);
+                    batch_err = S_OK;
+                }
+                Command::Signal { .. } => {}
+            }
+        }
+        return batch_err;
+    }
+    let mut reads: Vec<Request> = Vec::new();
+    for cmd in seg {
+        match *cmd {
+            Command::Read(req) => reads.push(req),
+            Command::Status { array, index } => {
+                batch_err = run_reads(q, &mut reads, batch_err);
+                store_status(array, index, batch_err);
+                batch_err = S_OK;
+            }
+            Command::Signal { .. } => {}
+        }
+    }
+    run_reads(q, &mut reads, batch_err)
+}
+
 /// Runs the reads gathered since the last status or signal -- together, on the
-/// read pool -- and returns the span's first failure in queue order (or
-/// `batch_err`, if one came before them). Each read's file reference is let go
-/// once it is done; a failure also goes to the queue's error record.
+/// read pool -- and returns the span's first failure in queue order.
 fn run_reads(q: &QueueState, reads: &mut Vec<Request>, mut batch_err: i32) -> i32 {
     if reads.is_empty() {
         return batch_err;
     }
     let results = execute_all(reads);
     for (req, res) in reads.drain(..).zip(results) {
-        super::portable_reads::note_read(
-            req.options,
-            u64::from(req.source_size),
-            u64::from(req.destination_size),
-            res,
-        );
-        if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
-            release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
-        }
-        if let Err(hr) = res {
-            if batch_err == S_OK {
-                batch_err = hr;
-            }
-            if q.errors.fetch_add(1, Ordering::Relaxed) == 0 {
-                q.first_error.store(hr, Ordering::Release);
-            }
-        }
+        batch_err = finish_read(q, &req, res, batch_err);
     }
     batch_err
 }
@@ -467,61 +537,5 @@ unsafe fn com<F: Copy>(object: usize, slot: usize) -> F {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The queue's slots, in the order this title calls them.
-    ///
-    /// A slot that is off is not a load failure -- it hands the call to a
-    /// neighbour that takes arguments of the same shape and does the wrong
-    /// thing with them, which corrupts guest memory or silently drops the work.
-    /// Every assertion below is one this title's calls were watched confirming:
-    /// 0x18 receives `{kind, buffer, 0, size, file, offset, length}`, 0x20
-    /// receives a status array this module handed out, and 0x30 is called with
-    /// nothing after the queue on every frame, i.e. `Submit`.
-    #[test]
-    fn the_queue_slots_are_the_titles() {
-        let slots = queue_vtable();
-        assert_eq!(slots[0], query_instance::<QueueState> as usize, "0x00");
-        assert_eq!(slots[3], enqueue_request as usize, "0x18 EnqueueRequest");
-        assert_eq!(slots[4], enqueue_status as usize, "0x20 EnqueueStatus");
-        assert_eq!(slots[6], submit as usize, "0x30 Submit");
-        assert_eq!(slots[8], queue_close as usize, "0x40 Close");
-    }
-
-    /// A pointer that cannot be an object is not one, and is not dereferenced.
-    #[test]
-    fn an_impossible_object_is_recognised() {
-        assert!(!plausible_object(std::ptr::null()));
-        assert!(!plausible_object(1 as *const c_void), "odd address");
-        assert!(plausible_object(0x1000 as *const c_void));
-    }
-
-    /// `file_vtable` binds `DStorageFile`'s own COM methods (`Release` drops
-    /// `DStorageFile`, not `QueueState`, and `Close` is `file_close`).
-    #[test]
-    fn file_vtable_drops_dstorage_file_cleanly() {
-        let slots = file_vtable();
-        assert_eq!(slots[0], query_instance::<DStorageFile> as usize, "0x00");
-        assert_eq!(slots[1], add_ref_instance::<DStorageFile> as usize, "0x08");
-        assert_eq!(slots[2], release_instance::<DStorageFile> as usize, "0x10");
-        assert_eq!(slots[3], file_close as usize, "0x18 Close");
-        assert_eq!(slots[4], file_stub as usize, "0x20");
-
-        let file = std::fs::File::open("/dev/null").expect("/dev/null");
-        let obj = Instance::create(
-            slots,
-            DStorageFile {
-                file,
-                path: "test-file-path-longer-than-sso".to_owned(),
-            },
-        );
-        let obj_addr = obj as usize;
-        unsafe {
-            com::<extern "win64" fn(usize)>(obj_addr, 0x18)(obj_addr);
-            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x08)(obj_addr), 2);
-            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x10)(obj_addr), 1);
-            assert_eq!(com::<extern "win64" fn(usize) -> u32>(obj_addr, 0x10)(obj_addr), 0);
-        }
-    }
-}
+#[path = "portable_queue_tests.rs"]
+mod tests;

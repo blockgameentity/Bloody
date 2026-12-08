@@ -107,7 +107,8 @@ pub extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
     // becomes a different digest on every run and an assert a long way away.
     // Traced because this is the one block whose size a title reads before it
     // does anything else.
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    static HLE_TRACE: OnceLock<bool> = OnceLock::new();
+    if *HLE_TRACE.get_or_init(|| std::env::var_os("VICTORY_HLE_TRACE").is_some()) {
         let digest = table
             .iter()
             .map(|entry| entry.len())
@@ -306,8 +307,8 @@ pub unsafe extern "win64" fn SetEnvironmentVariableA(name: *const u8, value: *co
 /// It is the same list `__p___argv` reports: the program and then its
 /// arguments, each quoted the way a Windows command line quotes them.
 pub extern "win64" fn GetCommandLineW() -> *mut u16 {
-    static LINE: OnceLock<parking_lot::Mutex<Vec<u16>>> = OnceLock::new();
-    let line = LINE.get_or_init(|| {
+    static LINE: OnceLock<usize> = OnceLock::new();
+    *LINE.get_or_init(|| {
         let argv = crate::modules::kernel::title_argv_strings();
         let mut text = String::new();
         for (index, part) in argv.iter().enumerate() {
@@ -322,15 +323,16 @@ pub extern "win64" fn GetCommandLineW() -> *mut u16 {
                 text.push_str(part);
             }
         }
-        parking_lot::Mutex::new(text.encode_utf16().chain([0]).collect())
-    });
-    line.lock().as_mut_ptr()
+        let leaked: &'static mut [u16] =
+            Box::leak(text.encode_utf16().chain([0]).collect::<Box<[u16]>>());
+        leaked.as_mut_ptr() as usize
+    }) as *mut u16
 }
 
 /// `GetCommandLineA`: the same, narrowed.
 pub extern "win64" fn GetCommandLineA() -> *mut u8 {
-    static LINE: OnceLock<parking_lot::Mutex<Vec<u8>>> = OnceLock::new();
-    let line = LINE.get_or_init(|| {
+    static LINE: OnceLock<usize> = OnceLock::new();
+    *LINE.get_or_init(|| {
         let argv = crate::modules::kernel::title_argv_strings();
         let mut text = String::new();
         for (index, part) in argv.iter().enumerate() {
@@ -345,9 +347,10 @@ pub extern "win64" fn GetCommandLineA() -> *mut u8 {
                 text.push_str(part);
             }
         }
-        parking_lot::Mutex::new(text.bytes().chain([0]).collect())
-    });
-    line.lock().as_mut_ptr()
+        let leaked: &'static mut [u8] =
+            Box::leak(text.bytes().chain([0]).collect::<Box<[u8]>>());
+        leaked.as_mut_ptr() as usize
+    }) as *mut u8
 }
 
 /// `CommandLineToArgvW`: the line split back into arguments.

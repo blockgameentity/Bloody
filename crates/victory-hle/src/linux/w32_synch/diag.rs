@@ -11,53 +11,74 @@ use parking_lot::Mutex;
 /// DWARF and stops at the title's. So the stack between here and the title's
 /// frame is scanned for a word that names the title's image -- the same shape
 /// as the `_exit` capture stub's scan, narrowed to words `locate` can name.
-#[inline(never)]
+enum WatchMode {
+    Off,
+    All,
+    Handles(Box<[usize]>),
+}
+
 /// `VICTORY_WATCH_HANDLE=<hex>[,<hex>...]`: a signal on one of these handles
 /// is logged with the thread and the title frame that sent it (who is meant
 /// to wake a thread that waits forever).
+#[inline]
 pub(super) fn watched(handle: usize, what: &str) {
-    static LIST: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    // `VICTORY_WATCH_HANDLE=all`: the first few signals on *every* handle
-    // (who signals what, without knowing the handle first).
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
-    let list = LIST.get_or_init(|| {
-        std::env::var("VICTORY_WATCH_HANDLE")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|p| {
-                        usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    static MODE: std::sync::OnceLock<WatchMode> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| {
+        let Ok(v) = std::env::var("VICTORY_WATCH_HANDLE") else {
+            return WatchMode::Off;
+        };
+        let trimmed = v.trim();
+        if trimmed == "all" {
+            return WatchMode::All;
+        }
+        let handles: Box<[usize]> = trimmed
+            .split(',')
+            .filter_map(|p| usize::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        if handles.is_empty() {
+            WatchMode::Off
+        } else {
+            WatchMode::Handles(handles)
+        }
     });
-    let all =
-        *ALL.get_or_init(|| std::env::var("VICTORY_WATCH_HANDLE").is_ok_and(|v| v.trim() == "all"));
-    let wanted = if all {
-        let mut seen = SEEN.lock();
-        match seen.iter_mut().find(|(h, _)| *h == handle) {
-            Some((_, n)) if *n >= 3 => false,
-            Some((_, n)) => {
-                *n += 1;
-                true
-            }
-            None => {
-                seen.push((handle, 1));
-                true
+    match mode {
+        WatchMode::Off => {}
+        WatchMode::Handles(list) => {
+            if list.contains(&handle) {
+                log_watched(handle, what);
             }
         }
-    } else {
-        list.contains(&handle)
-    };
-    if wanted {
-        let thread = std::thread::current();
-        tracing::info!(
-            "{what}({handle:#x}) by {} in {}",
-            thread.name().unwrap_or("unnamed"),
-            title_frame()
-        );
+        WatchMode::All => {
+            static SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+            let wanted = {
+                let mut seen = SEEN.lock();
+                match seen.iter_mut().find(|(h, _)| *h == handle) {
+                    Some((_, n)) if *n >= 3 => false,
+                    Some((_, n)) => {
+                        *n += 1;
+                        true
+                    }
+                    None => {
+                        seen.push((handle, 1));
+                        true
+                    }
+                }
+            };
+            if wanted {
+                log_watched(handle, what);
+            }
+        }
     }
+}
+
+#[cold]
+fn log_watched(handle: usize, what: &str) {
+    let thread = std::thread::current();
+    tracing::info!(
+        "{what}({handle:#x}) by {} in {}",
+        thread.name().unwrap_or("unnamed"),
+        title_frame()
+    );
 }
 
 pub(super) fn title_frame() -> String {

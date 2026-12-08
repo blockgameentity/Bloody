@@ -57,7 +57,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     attributes: u64,
     protection: u32,
 ) -> *mut c_void {
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 6 {
@@ -173,7 +173,9 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     // untouched page free, and `XMemVirtualQuery` still answers from the
     // protection the title asked for. `VICTORY_RESERVE_NONE=1` restores the
     // old mapping for comparison.
-    let reserve_rw = !commits && std::env::var_os("VICTORY_RESERVE_NONE").is_none();
+    static RESERVE_NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reserve_rw = !commits
+        && !*RESERVE_NONE.get_or_init(|| std::env::var_os("VICTORY_RESERVE_NONE").is_some());
     let protection_bits = if writable || reserve_rw {
         libc::PROT_READ | libc::PROT_WRITE
     } else if commits {
@@ -241,13 +243,17 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         return std::ptr::null_mut();
     }
     #[cfg(target_os = "linux")]
-    if commits
-        && size >= (2 << 20)
-        && !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0")
     {
-        // O5: advise THP on >= 2 MiB committed anonymous mappings.
-        unsafe {
-            libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
+        static HUGEPAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if commits
+            && size >= (2 << 20)
+            && *HUGEPAGES
+                .get_or_init(|| !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0"))
+        {
+            // O5: advise THP on >= 2 MiB committed anonymous mappings.
+            unsafe {
+                libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
+            }
         }
     }
     if !commits && size >= (1 << 30) {
@@ -289,13 +295,13 @@ fn record(
     let _ = host_none;
     victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
     MAPPINGS
-        .lock()
+        .write()
         .insert(mapped as usize, Mapping { size, protection });
     // The *result* is what a crash needs: a title that dereferences a null
     // answers "why was it null" with the call that returned one. The request is
     // already traced above; the answer is not, and the answer is the field an
     // assert on a pointer is asserting about.
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         tracing::warn!(
             result = format_args!("{mapped:p}"),
             size,
@@ -332,7 +338,7 @@ pub unsafe extern "win64" fn XMemVirtualFree(
         victory_core::arena::trim_soon();
         return 1;
     }
-    let removed = MAPPINGS.lock().remove(&addr);
+    let removed = MAPPINGS.write().remove(&addr);
     #[cfg(target_os = "linux")]
     if let Some(mapping) = &removed {
         super::readable::backed(addr, mapping.size);
@@ -385,7 +391,7 @@ pub unsafe extern "win64" fn XMemVirtualQuery(
     if information.is_null() || length < std::mem::size_of::<MemoryBasicInformation>() {
         return 0;
     }
-    let mappings = MAPPINGS.lock();
+    let mappings = MAPPINGS.read();
     // The mapping containing the address, which is one ordered lookup.
     let found = mappings
         .range(..=address as usize)

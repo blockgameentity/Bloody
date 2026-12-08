@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use victory_gpu::ReadableProbe as Probe;
 
 /// The host's page: holes are whole pages.
@@ -92,13 +92,13 @@ fn round(start: usize, len: usize) -> (usize, usize) {
     )
 }
 
-static HOLES: Mutex<Holes> = Mutex::new(Holes(BTreeMap::new()));
+static HOLES: RwLock<Holes> = RwLock::new(Holes(BTreeMap::new()));
 /// Holes now: a read of memory with none skips the lock.
 static HOLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// `[start, start + len)` is about to be (or has been made) unreadable.
 pub(super) fn none(start: usize, len: usize) {
-    let mut holes = HOLES.lock();
+    let mut holes = HOLES.write();
     holes.add(start, len);
     HOLE_COUNT.store(holes.0.len(), Ordering::Release);
 }
@@ -108,7 +108,7 @@ pub(super) fn backed(start: usize, len: usize) {
     if HOLE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut holes = HOLES.lock();
+    let mut holes = HOLES.write();
     holes.cut(start, len);
     HOLE_COUNT.store(holes.0.len(), Ordering::Release);
 }
@@ -136,7 +136,7 @@ pub(crate) fn protected(
 pub(super) fn probe(address: u64) -> Probe {
     let at = address as usize;
     let mut end = {
-        let maps = super::MAPPINGS.lock();
+        let maps = super::MAPPINGS.read();
         let Some((&base, mapping)) = maps.range(..=at).next_back() else {
             return Probe::Unknown;
         };
@@ -152,7 +152,7 @@ pub(super) fn probe(address: u64) -> Probe {
         end
     };
     if HOLE_COUNT.load(Ordering::Acquire) != 0 {
-        match HOLES.lock().from(at) {
+        match HOLES.read().from(at) {
             Some((start, _)) if start <= at => return Probe::Unreadable,
             Some((start, _)) => end = end.min(start),
             None => {}
