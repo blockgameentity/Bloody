@@ -283,4 +283,5 @@ fn pc_graphics_settings_replace_console_profile() {
     }
     let refl = meta_for("VICTORY_REFLECTIONS").unwrap();
     assert_eq!(refl.values[2].label, "RT");
+    assert_eq!(meta_for("VICTORY_VIGNETTE").unwrap().apply, Apply::Live);
 }

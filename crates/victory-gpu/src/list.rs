@@ -1478,6 +1478,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // "pipelines bound" is a number that moves. The pipeline is made
         // before the list is locked: making one takes the queue's lock.
         let shaders = crate::pipeline::shaders_of(pipeline);
+        let shaders = crate::pipeline::pc_graphics::effective_shaders(&shaders);
         // A compute pipeline binds at the compute point, with its own root
         // arguments' sets, and leaves the graphics bind in force alone.
         // `VICTORY_SKIP_PIPELINES`: a skipped pipeline binds as one that could

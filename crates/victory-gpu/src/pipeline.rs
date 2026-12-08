@@ -194,6 +194,27 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Registers a stub shader with an explicit 16-hex hash for unit tests.
+#[cfg(test)]
+pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Shader> {
+    let hash = OnceLock::new();
+    let _ = hash.set(hex16.to_owned());
+    Arc::new(Shader {
+        stage,
+        hash,
+        inputs: OnceLock::new(),
+        container: std::borrow::Cow::Borrowed(b""),
+        #[cfg(windows)]
+        ambient: None,
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+        #[cfg(windows)]
+        masked: false,
+        #[cfg(windows)]
+        masked_twin: OnceLock::new(),
+    })
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
@@ -575,6 +596,7 @@ pub(crate) fn bound(this: This) {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for shader in p.shaders.iter() {
         let h = shader.hash();
+        pc_graphics::note_shader(shader);
         hasher.update(shader.stage.as_bytes());
         hasher.update(h.as_bytes());
         #[cfg(not(windows))]
@@ -727,6 +749,12 @@ fn skipped_shader(p: &Pipeline) -> Option<String> {
 /// stride change, injection into a submitted list) asks this, so a skipped
 /// pipeline cannot come back through one that kept only its shaders.
 pub(crate) fn skipped_among(shaders: &[Arc<Shader>]) -> Option<String> {
+    if pc_graphics::is_rt_shader_skipped(shaders) {
+        return shaders
+            .iter()
+            .find(|s| s.stage == "compute")
+            .map(|s| s.hash().to_string());
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -1261,6 +1289,10 @@ mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]
 pub(crate) mod compute;
+pub mod pc_graphics;
+pub use pc_graphics::{
+    raytracing_enabled, set_raytracing_enabled, set_vignette_enabled, vignette_enabled,
+};
 /// Bare GFX10 code back to the container it came from, by its program header;
 /// the precompiler writes the index a run reads.
 pub mod native_index;

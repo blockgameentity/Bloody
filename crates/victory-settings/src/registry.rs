@@ -222,7 +222,7 @@ pub static REGISTRY: &[SettingMeta] = &[
             Choice { value: "off", label: "Off" },
         ],
         default: "on",
-        apply: Apply::Restart,
+        apply: Apply::Live,
     },
     SettingMeta {
         key: "VICTORY_SKIP_MOVIE",

@@ -8,6 +8,8 @@ use crate::{Console, Unimplemented};
 mod boot_patch_run;
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "pc_graphics.rs"]
+mod pc_graphics;
 
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -210,6 +212,7 @@ pub fn run(
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
     apply_title_patches(&mut prepared, build, upscaler.is_none())?;
+    pc_graphics::apply(&mut prepared);
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.

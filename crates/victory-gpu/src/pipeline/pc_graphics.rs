@@ -1,0 +1,220 @@
+//! Live PC graphics shader toggles (Vignette twin substitution & RT compute gate).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+
+use super::Shader;
+
+static VIGNETTE_ENABLED: AtomicBool = AtomicBool::new(true);
+static RAYTRACING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// The 6 stock `*WithVignette` pixel shaders and their exact non-vignette
+/// twins shipped in `shaders.rpf` (`#260`).
+pub const VIGNETTE_TWINS: [(&str, &str); 6] = [
+    // PS_GaussianAberrativePrePassWithVignette -> PS_GaussianAberrativePrePass
+    ("f3ac2a75307788f5", "ac651a91843f839d"),
+    // PS_GaussianPyramidSynthesisWithVignette -> PS_GaussianPyramidSynthesis
+    ("570d9e402cd6dd8b", "842b4ecc8cab10fe"),
+    // PS_GaussianPyramidFastSynthesisWithVignette -> PS_GaussianPyramidFastSynthesis
+    ("20369f0b3794d5a1", "85c25a1ca72edeee"),
+    // PS_UpsampleCopyVignette -> PS_UpsampleCopy
+    ("49d2533e81b95fb7", "1b07e6f985ebcd76"),
+    // PS_GaussianSeparableHorizontalWithVignette -> PS_GaussianSeparableHorizontal
+    ("31613a677ff4692d", "352ef42bdd03cb04"),
+    // PS_GaussianSeparableVerticalWithVignette -> PS_GaussianSeparableVertical
+    ("b9c5d11e41e3d11b", "69e4a36f22cd1dd8"),
+];
+
+static TWINS: Mutex<Option<HashMap<String, Arc<Shader>>>> = Mutex::new(None);
+
+/// Enables or disables live `*WithVignette` pixel shader substitution.
+pub fn set_vignette_enabled(enabled: bool) {
+    let prev = VIGNETTE_ENABLED.swap(enabled, Ordering::Relaxed);
+    if prev != enabled {
+        tracing::info!(enabled, "live Vignette setting updated");
+    }
+}
+
+/// Whether vignette post-process shaders are currently enabled.
+pub fn vignette_enabled() -> bool {
+    VIGNETTE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enables or disables ray-tracing compute shader dispatch gating.
+pub fn set_raytracing_enabled(enabled: bool) {
+    let prev = RAYTRACING_ENABLED.swap(enabled, Ordering::Relaxed);
+    if prev != enabled {
+        tracing::info!(enabled, "Ray Tracing shader gate updated");
+    }
+}
+
+/// Whether ray-tracing compute shaders are currently enabled.
+pub fn raytracing_enabled() -> bool {
+    RAYTRACING_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Returns the non-vignette twin hash for any of the 6 `*WithVignette` shaders.
+pub fn vignette_twin_hash(hash: &str) -> Option<&'static str> {
+    VIGNETTE_TWINS
+        .iter()
+        .find_map(|&(vig, clean)| (vig == hash).then_some(clean))
+}
+
+/// Whether `name` (from `shaders.names`) is a ray-tracing resolve or shadow-trace shader.
+pub fn is_raytracing_shader_name(name: &str) -> bool {
+    name.contains("CS_RaytracingResolve_") || name.contains("CS_RTShadowTrace")
+}
+
+/// Caches `shader` if its 16-hex hash matches one of the 6 non-vignette twin targets.
+pub(crate) fn note_shader(shader: &Arc<Shader>) {
+    let h = shader.hash();
+    if VIGNETTE_TWINS.iter().any(|&(_, clean)| clean == h) {
+        TWINS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .entry(h.to_owned())
+            .or_insert_with(|| Arc::clone(shader));
+    }
+}
+
+/// Registers a twin shader directly by its 16-hex key (used in unit tests).
+#[cfg(test)]
+fn register_twin_for_test(hash: &str, shader: Arc<Shader>) {
+    TWINS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(hash.to_owned(), shader);
+}
+
+fn find_or_unpack_twin(twin_hash: &str) -> Option<Arc<Shader>> {
+    if let Some(cached) = TWINS.lock().as_ref().and_then(|m| m.get(twin_hash)).cloned() {
+        return Some(cached);
+    }
+    #[cfg(not(windows))]
+    if let Some(bytes) = super::native_index::unpack_matching_hash(twin_hash) {
+        let shader = super::archived_shader("pixel", bytes);
+        TWINS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(twin_hash.to_owned(), Arc::clone(&shader));
+        return Some(shader);
+    }
+    None
+}
+
+/// Returns `Some(replaced)` if Vignette is Off and at least one `*WithVignette`
+/// stage swapped to its clean twin.
+pub(crate) fn effective_shaders_opt(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
+    effective_shaders_slice(shaders, vignette_enabled(), find_or_unpack_twin)
+}
+
+/// Returns the effective shader list for a graphics pipeline bind, swapping any
+/// `*WithVignette` pixel shader for its stock non-vignette twin when Vignette is Off.
+pub(crate) fn effective_shaders(shaders: &super::draw_state::Shaders) -> super::draw_state::Shaders {
+    effective_shaders_opt(shaders)
+        .map(Arc::from)
+        .unwrap_or_else(|| Arc::clone(shaders))
+}
+
+/// Returns `Some(replaced)` only when at least one `*WithVignette` stage swapped cleanly.
+fn effective_shaders_slice(
+    shaders: &[Arc<Shader>],
+    vignette_on: bool,
+    mut lookup_twin: impl FnMut(&str) -> Option<Arc<Shader>>,
+) -> Option<Vec<Arc<Shader>>> {
+    if vignette_on {
+        return None;
+    }
+    let mut swapped_any = false;
+    let out: Vec<Arc<Shader>> = shaders
+        .iter()
+        .map(|s| {
+            if s.stage == "pixel"
+                && let Some(twin_hash) = vignette_twin_hash(s.hash())
+                && let Some(twin) = lookup_twin(twin_hash)
+            {
+                swapped_any = true;
+                twin
+            } else {
+                Arc::clone(s)
+            }
+        })
+        .collect();
+    swapped_any.then_some(out)
+}
+
+/// Returns `true` if Ray Tracing is disabled and `shaders` contains an RT compute shader.
+pub(crate) fn is_rt_shader_skipped(shaders: &[Arc<Shader>]) -> bool {
+    if raytracing_enabled() {
+        return false;
+    }
+    shaders.iter().any(|s| {
+        s.stage == "compute"
+            && victory_shaders::names::name_of(s.hash())
+                .is_some_and(|name| is_raytracing_shader_name(&name))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vignette_twin_table_maps_all_six_shaders() {
+        for &(vig, clean) in &VIGNETTE_TWINS {
+            assert_eq!(vignette_twin_hash(vig), Some(clean));
+            assert_eq!(vignette_twin_hash(clean), None);
+        }
+        assert_eq!(vignette_twin_hash("0000000000000000"), None);
+    }
+
+    #[test]
+    fn effective_shaders_substitutes_twins_only_when_vignette_disabled() {
+        let vs = super::super::test_shader_with_hash("vertex", "0123456789abcdef");
+
+        for &(vig, clean) in &VIGNETTE_TWINS {
+            let vig_ps = super::super::test_shader_with_hash("pixel", vig);
+            let clean_ps = super::super::test_shader_with_hash("pixel", clean);
+            register_twin_for_test(clean, Arc::clone(&clean_ps));
+
+            let list = [Arc::clone(&vs), Arc::clone(&vig_ps)];
+            assert!(
+                effective_shaders_slice(&list, true, |_| None).is_none(),
+                "vignette=on must keep original shader"
+            );
+
+            let swapped = effective_shaders_slice(&list, false, |h| {
+                (h == clean).then(|| Arc::clone(&clean_ps))
+            })
+            .expect("twin substitution should fire when vignette is off");
+            assert_eq!(swapped[0].hash(), vs.hash());
+            assert_eq!(swapped[1].hash(), clean);
+        }
+
+        // Non-vignette pixel shader passes through untouched when vignette is off.
+        let regular_ps = super::super::test_shader_with_hash("pixel", "aaaaaaaaaaaaaaaa");
+        assert!(
+            effective_shaders_slice(&[vs, regular_ps], false, |_| None).is_none()
+        );
+
+        set_vignette_enabled(false);
+        assert!(!vignette_enabled());
+        set_vignette_enabled(true);
+        assert!(vignette_enabled());
+    }
+
+    #[test]
+    fn raytracing_toggle_and_shader_name_matching() {
+        assert!(is_raytracing_shader_name("CS_RaytracingResolve_Specular"));
+        assert!(is_raytracing_shader_name("rtdirectionalshadows:CS_RTShadowTrace0"));
+        assert!(!is_raytracing_shader_name("CS_Lighting_Tiled"));
+
+        set_raytracing_enabled(false);
+        assert!(!raytracing_enabled());
+        set_raytracing_enabled(true);
+        assert!(raytracing_enabled());
+    }
+}

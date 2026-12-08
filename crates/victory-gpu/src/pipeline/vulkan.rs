@@ -219,6 +219,8 @@ pub(crate) fn bind_for(
     depth: Option<i32>,
     topology: u32,
 ) -> Option<Command> {
+    let swapped = super::pc_graphics::effective_shaders_opt(shaders);
+    let shaders = swapped.as_deref().unwrap_or(shaders);
     if shaders.is_empty() || super::skipped_among(shaders).is_some() {
         return None;
     }

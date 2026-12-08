@@ -71,6 +71,7 @@ pub fn init() {
     };
     let store = Arc::new(store);
     let snap = store.snapshot();
+    victory_gpu::pipeline::set_vignette_enabled(snap.value("VICTORY_VIGNETTE") != Some("off"));
     let now = Instant::now();
     let mut toasts = ToastQueue::default();
     if let Some(msg) = snap.startup_toast.as_deref() {
@@ -143,6 +144,10 @@ pub fn on_frame(
     if now.saturating_duration_since(s.last_watch_poll) >= Duration::from_millis(500) {
         s.last_watch_poll = now;
         if let Ok(true) = s.watcher.poll(&store, now) {
+            let reloaded = store.snapshot();
+            victory_gpu::pipeline::set_vignette_enabled(
+                reloaded.value("VICTORY_VIGNETTE") != Some("off"),
+            );
             s.toasts.push("Reloaded victory.toml", now);
         }
     }
@@ -255,6 +260,11 @@ fn apply_menu_action(
             "VICTORY_WINDOW_MODE" => {
                 s.measure.begin("Window Mode", now);
                 s.toasts.push(format!("Window mode: {value}"), now);
+            }
+            "VICTORY_VIGNETTE" => {
+                victory_gpu::pipeline::set_vignette_enabled(value != "off");
+                s.measure.begin("Vignette", now);
+                s.toasts.push(format!("Vignette: {value}"), now);
             }
             _ => {
                 s.measure.begin(key, now);

@@ -191,6 +191,52 @@ pub(crate) fn container_for(code: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
+/// Unpacks and returns a container from `shaders.rpf` matching the 16-hex content `hash16`.
+pub(crate) fn unpack_matching_hash(hash16: &str) -> Option<&'static [u8]> {
+    let index = index()?;
+    let mut seen_offsets = rustc_hash::FxHashSet::default();
+    for place in index.by_header.values() {
+        let bytes = match *place {
+            Place::Raw { offset, size } => {
+                index.map.get(offset as usize..offset as usize + size as usize)
+            }
+            Place::Packed { offset } => {
+                if !seen_offsets.insert(offset) {
+                    continue;
+                }
+                if let Some(b) = super::native_unpacked::get(offset) {
+                    Some(b)
+                } else if let Some(b) = UNPACKED
+                    .lock()
+                    .get_or_insert_with(Default::default)
+                    .get(&offset)
+                    .copied()
+                {
+                    Some(b)
+                } else if let Some(record) = victory_game::sgd5::record_at(&index.map, offset as usize)
+                    && let Some(unpacked) = record.unpack()
+                {
+                    let leaked: &'static [u8] = Box::leak(unpacked.into_boxed_slice());
+                    UNPACKED
+                        .lock()
+                        .get_or_insert_with(Default::default)
+                        .insert(offset, leaked);
+                    super::native_unpacked::note(offset, leaked);
+                    Some(leaked)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(b) = bytes
+            && victory_core::hash::hash(b).to_hex()[..16] == *hash16
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// The archive's size and modification time: what a saved index is checked
 /// against.
 pub fn stamp(archive: &Path) -> Option<(u64, u64)> {
