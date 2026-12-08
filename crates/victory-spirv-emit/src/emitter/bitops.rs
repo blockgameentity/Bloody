@@ -110,33 +110,62 @@ impl<'a> Emitter<'a> {
         Ok(b.bitcast(self.types.i32_, out))
     }
 
-    /// `v_perm_b32`: four output bytes, each one selector byte's choice.
+    /// `v_perm_b32`: four output bytes, each one selector byte's choice from
+    /// `{S0, S1}` (`S1` = low bytes `0..3`, `S0` = high bytes `4..7`).
     ///
-    /// Bits 0-2 of the selector name the byte (0-3 from `src0`, 4-7 from
-    /// `src1`) and bit 3 asks for that byte's sign bit spread over the whole
-    /// output byte. Both sources are shifted by the same amount and the choice
-    /// is a select, so no shift is ever by 32 or more, which SPIR-V leaves
-    /// undefined.
+    /// Per AMD RDNA2 ISA:
+    /// - `0x00..=0x03`: byte `sel` of `S1`
+    /// - `0x04..=0x07`: byte `sel - 4` of `S0`
+    /// - `0x08`: `(S1 >> 15) & 1 != 0 ? 0xff : 0x00`
+    /// - `0x09`: `(S1 >> 31) & 1 != 0 ? 0xff : 0x00`
+    /// - `0x0A`: `(S0 >> 15) & 1 != 0 ? 0xff : 0x00`
+    /// - `0x0B`: `(S0 >> 31) & 1 != 0 ? 0xff : 0x00`
+    /// - `0x0C`: `0x00`
+    /// - `>= 0x0D`: `0xFF`
     pub(crate) fn permute(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
-        let low = self.bits_of(b, inst, v.src[0]);
-        let high = self.bits_of(b, inst, v.src[1]);
-        let selector = self.bits_of(b, inst, v.src[2]);
-        let low = b.bitcast(u32_, low);
-        let high = b.bitcast(u32_, high);
-        let selector = b.bitcast(u32_, selector);
+        let high = self.unsigned_bits(b, inst, v.src[0]);
+        let low = self.unsigned_bits(b, inst, v.src[1]);
+        let selector = self.unsigned_bits(b, inst, v.src[2]);
         let mask = b.constant_u32(0xff);
+        let one = b.constant_u32(1);
+        let two = b.constant_u32(2);
         let three = b.constant_u32(3);
         let four = b.constant_u32(4);
         let eight = b.constant_u32(8);
+        let twelve = b.constant_u32(12);
+        let fifteen = b.constant_u32(15);
+        let thirty_one = b.constant_u32(31);
         let zero_byte = b.constant_u32(0);
         let full_byte = b.constant_u32(0xff);
+
+        // Precompute the four sign-extension bytes (selectors 0x08..=0x0B).
+        let lo15 = b.shift_right_logical(u32_, low, fifteen);
+        let lo15 = b.bitwise_and(u32_, lo15, one);
+        let lo15_neg = b.inotequal(bool_, lo15, zero_byte);
+        let sign_08 = b.select(u32_, lo15_neg, full_byte, zero_byte);
+
+        let lo31 = b.shift_right_logical(u32_, low, thirty_one);
+        let lo31_neg = b.inotequal(bool_, lo31, zero_byte);
+        let sign_09 = b.select(u32_, lo31_neg, full_byte, zero_byte);
+
+        let hi15 = b.shift_right_logical(u32_, high, fifteen);
+        let hi15 = b.bitwise_and(u32_, hi15, one);
+        let hi15_neg = b.inotequal(bool_, hi15, zero_byte);
+        let sign_0a = b.select(u32_, hi15_neg, full_byte, zero_byte);
+
+        let hi31 = b.shift_right_logical(u32_, high, thirty_one);
+        let hi31_neg = b.inotequal(bool_, hi31, zero_byte);
+        let sign_0b = b.select(u32_, hi31_neg, full_byte, zero_byte);
+
         let mut out = zero_byte;
         for i in 0u32..4 {
             let at = b.constant_u32(i * 8);
             let sel = b.shift_right_logical(u32_, selector, at);
             let sel = b.bitwise_and(u32_, sel, mask);
+
+            // Data byte for 0x00..=0x07 (`S1` for 0..3, `S0` for 4..7).
             let which = b.bitwise_and(u32_, sel, three);
             let high_bit = b.bitwise_and(u32_, sel, four);
             let is_high = b.inotequal(bool_, high_bit, zero_byte);
@@ -144,13 +173,25 @@ impl<'a> Emitter<'a> {
             let from_low = b.shift_right_logical(u32_, low, shift);
             let from_high = b.shift_right_logical(u32_, high, shift);
             let source = b.select(u32_, is_high, from_high, from_low);
-            let byte = b.bitwise_and(u32_, source, mask);
-            // Bit 3 of the selector selects a constant byte: 0xff when bit 2 is
-            // set too, 0x00 otherwise.
-            let asked = b.bitwise_and(u32_, sel, eight);
-            let is_const = b.inotequal(bool_, asked, zero_byte);
-            let spread = b.select(u32_, is_high, full_byte, zero_byte);
-            let picked = b.select(u32_, is_const, spread, byte);
+            let data_byte = b.bitwise_and(u32_, source, mask);
+
+            // Sign-extension byte for 0x08..=0x0B.
+            let bit0 = b.bitwise_and(u32_, sel, one);
+            let is_b3 = b.inotequal(bool_, bit0, zero_byte);
+            let bit1 = b.bitwise_and(u32_, sel, two);
+            let is_s0 = b.inotequal(bool_, bit1, zero_byte);
+            let sign_s1 = b.select(u32_, is_b3, sign_09, sign_08);
+            let sign_s0 = b.select(u32_, is_b3, sign_0b, sign_0a);
+            let sign_byte = b.select(u32_, is_s0, sign_s0, sign_s1);
+
+            // Constant byte: 0x0C -> 0x00, >= 0x0D -> 0xFF.
+            let is_data = b.ult(bool_, sel, eight);
+            let is_sign = b.ult(bool_, sel, twelve);
+            let is_zero_sel = b.iequal(bool_, sel, twelve);
+            let const_byte = b.select(u32_, is_zero_sel, zero_byte, full_byte);
+            let upper_byte = b.select(u32_, is_sign, sign_byte, const_byte);
+            let picked = b.select(u32_, is_data, data_byte, upper_byte);
+
             let placed = b.shift_left(u32_, picked, at);
             out = b.bitwise_or(u32_, out, placed);
         }
@@ -287,12 +328,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// `v_alignbit_b32` / `v_alignbyte_b32`: the low dword of the 64-bit
-    /// `{src1:src0}` shifted right by the third source's low bits (6 bits for
-    /// the bit form, which is why the amount can be 32 or more).
+    /// `{S0, S1}` (`src0` high, `src1` low) shifted right by `S2 & 31` (bit
+    /// form) or `(S2 & 3) * 8` (byte form).
     ///
-    /// Both are shifted by the *same* amount and the choice is a compare, so
-    /// no shift is by 32 or more, which SPIR-V leaves undefined. The byte form
-    /// counts in bytes on the console, so its amount is scaled by eight.
+    /// When `shift == 0`, `32 - shift` would be 32 (UB in SPIR-V
+    /// `OpShiftLeftLogical`), so `safe_inv` is clamped to 0 and the `shift == 0`
+    /// case selects `low` directly.
     pub(crate) fn align(
         &mut self,
         b: &mut Builder,
@@ -303,34 +344,27 @@ impl<'a> Emitter<'a> {
         let u32_ = self.types.u32_;
         let i32_ = self.types.i32_;
         let bool_ = self.types.bool_;
-        let low = self.unsigned_bits(b, inst, v.src[0]);
-        let high = self.unsigned_bits(b, inst, v.src[1]);
+        let high = self.unsigned_bits(b, inst, v.src[0]);
+        let low = self.unsigned_bits(b, inst, v.src[1]);
         let amount = self.unsigned_bits(b, inst, v.src[2]);
-        let mask = if name == "v_alignbyte_b32" {
+        let shift = if name == "v_alignbyte_b32" {
             let three = b.constant_u32(3);
             let eight = b.constant_u32(8);
             let masked = b.bitwise_and(u32_, amount, three);
             b.imul(u32_, masked, eight)
         } else {
-            let sixty_three = b.constant_u32(63);
-            b.bitwise_and(u32_, amount, sixty_three)
+            let thirty_one = b.constant_u32(31);
+            b.bitwise_and(u32_, amount, thirty_one)
         };
         let zero = b.constant_u32(0);
         let thirty_two = b.constant_u32(32);
-        let is_zero = b.iequal(bool_, mask, zero);
-        let under = b.ult(bool_, mask, thirty_two);
-        let safe_under = b.select(u32_, under, mask, zero);
-        let inv = b.isub(u32_, thirty_two, safe_under);
-        let inv_nonzero = b.select(u32_, is_zero, zero, inv);
-        let safe_inv = b.select(u32_, under, inv_nonzero, zero);
-        let lo_part = b.shift_right_logical(u32_, low, safe_under);
+        let is_zero = b.iequal(bool_, shift, zero);
+        let inv = b.isub(u32_, thirty_two, shift);
+        let safe_inv = b.select(u32_, is_zero, zero, inv);
+        let lo_part = b.shift_right_logical(u32_, low, shift);
         let hi_part = b.shift_left(u32_, high, safe_inv);
-        let hi_masked = b.select(u32_, is_zero, zero, hi_part);
-        let mid = b.bitwise_or(u32_, lo_part, hi_masked);
-        let over = b.isub(u32_, mask, thirty_two);
-        let safe_over = b.select(u32_, under, zero, over);
-        let hi_only = b.shift_right_logical(u32_, high, safe_over);
-        let res = b.select(u32_, under, mid, hi_only);
+        let combined = b.bitwise_or(u32_, lo_part, hi_part);
+        let res = b.select(u32_, is_zero, low, combined);
         Ok(b.bitcast(i32_, res))
     }
 

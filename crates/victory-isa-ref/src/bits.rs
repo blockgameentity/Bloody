@@ -58,18 +58,31 @@ pub(crate) fn absdiff_i32(a: i32, b: i32) -> u32 {
     (i64::from(a) - i64::from(b)).unsigned_abs() as u32
 }
 
-/// The manual's `v_perm_b32` selector: byte `n` of the result is byte
-/// `sel[8n+2 : 8n]` of `{b, a}`, or `0xff`/`0x00` when bit 3 of the selector
-/// is set and bit 2 says which.
+/// AMD RDNA2 `v_perm_b32(S0=a, S1=b, S2=sel)`: concatenates `{a, b}` (`b` =
+/// low bytes `0..3`, `a` = high bytes `4..7`). For each output byte `n`:
+/// - `0x00..=0x03`: byte `s` of `b` (`S1`)
+/// - `0x04..=0x07`: byte `s - 4` of `a` (`S0`)
+/// - `0x08`: `(b >> 15) & 1 != 0 ? 0xff : 0x00`
+/// - `0x09`: `(b >> 31) & 1 != 0 ? 0xff : 0x00`
+/// - `0x0A`: `(a >> 15) & 1 != 0 ? 0xff : 0x00`
+/// - `0x0B`: `(a >> 31) & 1 != 0 ? 0xff : 0x00`
+/// - `0x0C`: `0x00`
+/// - `>= 0x0D`: `0xFF`
 pub(crate) fn perm_b32(a: u32, b: u32, sel: u32) -> u32 {
-    let bytes = [a.to_le_bytes(), b.to_le_bytes()].concat();
+    let low = b.to_le_bytes();
+    let high = a.to_le_bytes();
     let mut out = [0u8; 4];
     for (n, slot) in out.iter_mut().enumerate() {
-        let s = ((sel >> (8 * n)) & 0xff) as usize;
-        *slot = if s & 0x8 != 0 {
-            if s & 0x4 != 0 { 0xff } else { 0x00 }
-        } else {
-            bytes[s & 0x7]
+        let s = (sel >> (8 * n)) & 0xff;
+        *slot = match s {
+            0x00..=0x03 => low[s as usize],
+            0x04..=0x07 => high[(s - 4) as usize],
+            0x08 => if (b >> 15) & 1 != 0 { 0xff } else { 0x00 },
+            0x09 => if (b >> 31) & 1 != 0 { 0xff } else { 0x00 },
+            0x0a => if (a >> 15) & 1 != 0 { 0xff } else { 0x00 },
+            0x0b => if (a >> 31) & 1 != 0 { 0xff } else { 0x00 },
+            0x0c => 0x00,
+            _ => 0xff,
         };
     }
     u32::from_le_bytes(out)
@@ -90,15 +103,15 @@ pub(crate) fn sign_extend(value: u32, bits: u32) -> u32 {
     (((value << shift) as i32) >> shift) as u32
 }
 
-/// `v_alignbit_b32`: the 64-bit pair `{b, a}` shifted right by `shift`, taking
-/// the low 32 bits. A shift of 32 is exactly `a`.
+/// `v_alignbit_b32(S0=a, S1=b, S2=shift)`: the 64-bit pair `{a, b}` shifted
+/// right by `shift & 31`, taking the low 32 bits.
 pub(crate) fn alignbit_b32(a: u32, b: u32, shift: u32) -> u32 {
-    let pair = ((b as u64) << 32) | a as u64;
-    (pair >> (shift & 63)) as u32
+    let pair = ((a as u64) << 32) | b as u64;
+    (pair >> (shift & 31)) as u32
 }
 
-/// `v_alignbyte_b32`: byte 3 of the result is byte `shift` of the pair and the
-/// other three come from the next bytes, which is `alignbit` with `shift * 8`.
+/// `v_alignbyte_b32(S0=a, S1=b, S2=shift)`: the 64-bit pair `{a, b}` shifted
+/// right by `(shift & 3) * 8` bits, taking the low 32 bits.
 pub(crate) fn alignbyte_b32(a: u32, b: u32, shift: u32) -> u32 {
     alignbit_b32(a, b, (shift & 3) * 8)
 }

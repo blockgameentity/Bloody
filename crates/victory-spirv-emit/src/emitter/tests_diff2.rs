@@ -384,3 +384,47 @@ fn differential_float_cvt_round_and_mad_lit() {
         mismatches.join("\n")
     );
 }
+
+/// Explicit RDNA2 ISA regression tests for `v_perm_b32`, `v_alignbit_b32`, and
+/// `v_alignbyte_b32` against hardcoded hardware-spec results (independent of
+/// the oracle so a shared bug cannot pass silently).
+#[test]
+fn rdna2_perm_and_align_spec() {
+    let run3 = |opcode: u32, s0: u32, s1: u32, s2: u32| -> u32 {
+        run_emitted(&[mov(0, s0), mov(1, s1), mov(2, s2), vop3(opcode, DST, [V0, V1, V2])]).0
+    };
+
+    // 1. Mesh vertex unpack: v_perm_b32(hi << 8, lo, 0x0C06_0500)
+    let (lo, hi) = (0x3322_11AAu32, 0x7766_5544u32);
+    assert_eq!(run3(0x344, hi << 8, lo, 0x0C06_0500), 0x0055_44AA);
+
+    // 2. All selectors 0x00..=0x0F plus 0xFF
+    let (s0, s1) = (0x8122_8344u32, 0x8566_8788u32);
+    // 0x00..=0x03 from S1, 0x04..=0x07 from S0
+    assert_eq!(run3(0x344, s0, s1, 0x0302_0100), s1);
+    assert_eq!(run3(0x344, s0, s1, 0x0706_0504), s0);
+    // 0x08..=0x0B sign-extension: S1[15]=1, S1[31]=1, S0[15]=1, S0[31]=1
+    assert_eq!(run3(0x344, s0, s1, 0x0B0A_0908), 0xffff_ffff);
+    // Mixed signs: S0[31]=1, S0[15]=0, S1[31]=0, S1[15]=1
+    assert_eq!(run3(0x344, 0x8000_7fff, 0x7fff_8000, 0x0B0A_0908), 0xff00_00ff);
+    // Opposite mixed signs: S0[31]=0, S0[15]=1, S1[31]=1, S1[15]=0
+    assert_eq!(run3(0x344, 0x7fff_8000, 0x8000_7fff, 0x0B0A_0908), 0x00ff_ff00);
+    // 0x0C -> 0x00, 0x0D..=0x0F and 0xFF -> 0xFF
+    assert_eq!(run3(0x344, s0, s1, 0x0F0E_0D0C), 0xffff_ff00);
+    assert_eq!(run3(0x344, s0, s1, 0xFF10_0D0C), 0xffff_ff00);
+
+    // 3. v_alignbit_b32(S0, S1, S2): ({S0, S1} >> (S2 & 31)) as u32
+    let (a, b) = (0x1122_3344u32, 0x5566_7788u32);
+    assert_eq!(run3(0x14e, a, b, 0), b);
+    assert_eq!(run3(0x14e, a, b, 32), b);
+    assert_eq!(run3(0x14e, a, b, 8), 0x4455_6677);
+    assert_eq!(run3(0x14e, a, b, 40), 0x4455_6677);
+    assert_eq!(run3(0x14e, a, b, 31), (b >> 31) | (a << 1));
+
+    // 4. v_alignbyte_b32(S0, S1, S2): ({S0, S1} >> ((S2 & 3) * 8)) as u32
+    assert_eq!(run3(0x14f, a, b, 0), b);
+    assert_eq!(run3(0x14f, a, b, 1), 0x4455_6677);
+    assert_eq!(run3(0x14f, a, b, 2), 0x3344_5566);
+    assert_eq!(run3(0x14f, a, b, 3), 0x2233_4455);
+    assert_eq!(run3(0x14f, a, b, 4), b);
+}

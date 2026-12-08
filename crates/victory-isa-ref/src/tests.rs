@@ -208,20 +208,45 @@ fn bitfield_extract_insert_and_field_mask() {
 
 #[test]
 fn permute_and_align() {
+    // RDNA2 `{S0, S1}`: `a` = S0 (high bytes 4..7), `b` = S1 (low bytes 0..3).
     let (a, b) = (0x1122_3344u32, 0x5566_7788u32);
-    // Result byte n is byte sel[8n] of {b, a}.
-    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0001_0203], 0), 0x4433_2211);
-    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0405_0607], 0), 0x8877_6655);
-    // A selector byte with bit 3 set is a constant: 0xff when bit 2 is set too.
-    assert_eq!(lane(Op::VPermB32, &[a, b, 0xff00_0000], 0), 0xff44_4444);
-    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0000_0c00], 0), 0x4444_ff44);
-    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0000_0800], 0), 0x4444_0044);
-    // v_alignbit_b32(a, b, shift) is {b, a} >> shift, low 32 bits.
-    assert_eq!(lane(Op::VAlignbitB32, &[a, b, 0], 0), a);
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0302_0100], 0), b);
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0706_0504], 0), a);
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0001_0203], 0), 0x8877_6655);
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0405_0607], 0), 0x4433_2211);
+    // Mesh vertex unpack pattern: `v_perm_b32(hi << 8, lo, 0x0C06_0500)`.
+    let (lo, hi) = (0x3322_1100u32, 0x7766_5544u32);
+    assert_eq!(
+        lane(Op::VPermB32, &[hi << 8, lo, 0x0C06_0500], 0),
+        0x0055_4400
+    );
+    // Selectors 0x08..=0x0B: sign-extension of S1[15], S1[31], S0[15], S0[31].
+    assert_eq!(
+        lane(Op::VPermB32, &[0x8000_0000, 0x0000_8000, 0x0B0A_0908], 0),
+        0xff00_00ff
+    );
+    assert_eq!(
+        lane(Op::VPermB32, &[0x0000_8000, 0x8000_0000, 0x0B0A_0908], 0),
+        0x00ff_ff00
+    );
+    // Selector 0x0C -> 0x00; >= 0x0D (0x0D..=0xFF) -> 0xFF.
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0x0F0E_0D0C], 0), 0xffff_ff00);
+    assert_eq!(lane(Op::VPermB32, &[a, b, 0xFF80_0D0C], 0), 0xffff_ff00);
+    // v_alignbit_b32(S0=a, S1=b, shift) is ({a, b} >> (shift & 31)) as u32.
+    assert_eq!(lane(Op::VAlignbitB32, &[a, b, 0], 0), b);
     assert_eq!(lane(Op::VAlignbitB32, &[a, b, 32], 0), b);
-    assert_eq!(lane(Op::VAlignbitB32, &[a, b, 8], 0), 0x8811_2233);
-    // v_alignbyte_b32 shifts by whole bytes.
-    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 1], 0), (a >> 8) | (b << 24));
+    assert_eq!(lane(Op::VAlignbitB32, &[a, b, 8], 0), 0x4455_6677);
+    assert_eq!(lane(Op::VAlignbitB32, &[a, b, 40], 0), 0x4455_6677);
+    assert_eq!(
+        lane(Op::VAlignbitB32, &[a, b, 4], 0),
+        (b >> 4) | (a << 28)
+    );
+    // v_alignbyte_b32(S0=a, S1=b, shift) is ({a, b} >> ((shift & 3) * 8)) as u32.
+    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 0], 0), b);
+    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 1], 0), (b >> 8) | (a << 24));
+    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 2], 0), (b >> 16) | (a << 16));
+    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 3], 0), (b >> 24) | (a << 8));
+    assert_eq!(lane(Op::VAlignbyteB32, &[a, b, 4], 0), b);
 }
 
 #[test]

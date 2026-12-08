@@ -363,11 +363,9 @@ impl<'a> Emitter<'a> {
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" => {
                 self.add_co(b, inst, &v, name)?
             }
-            // `v_alignbit_b32` / `v_alignbyte_b32`: the 64-bit `{src1:src0}`
-            // shifted right by the third source's low bits, keeping the low
-            // dword. A shift of 32 or more is the other dword, so the two
-            // candidates are shifted and chosen rather than one shift of an
-            // amount SPIR-V leaves undefined.
+            // `v_alignbit_b32` / `v_alignbyte_b32`: the 64-bit `{src0:src1}`
+            // shifted right by `src2 & 31` (bit) or `(src2 & 3) * 8` (byte),
+            // keeping the low dword.
             "v_alignbit_b32" | "v_alignbyte_b32" => self.align(b, inst, &v, name)?,
             // The three-input forms: `a | b | c`, and `a + b + c`. Both are
             // two of the instruction the name says.
@@ -483,7 +481,7 @@ impl<'a> Emitter<'a> {
             "v_mad_u32_u24" => self.mad_u24(b, inst, &v)?,
             // `v_bfe_u32`: the `width`-bit field at `offset`.
             "v_bfe_u32" | "v_bfe_i32" => self.bfe(b, inst, &v, name == "v_bfe_i32")?,
-            // `v_perm_b32`: four bytes picked out of `{src1:src0}`.
+            // `v_perm_b32`: four bytes picked out of `{src0:src1}`.
             "v_perm_b32" => self.permute(b, inst, &v)?,
             // The lane's index within its wave: the console's
             // `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`: lane-ID idiom when
