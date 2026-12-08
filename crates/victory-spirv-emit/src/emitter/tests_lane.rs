@@ -402,3 +402,149 @@ fn v_readlane_of_lane_36_returns_zero_on_wave32_host() {
         "lane 36 on wave32 host must return 0 without emitting UB shuffle"
     );
 }
+
+/// Instanced vertex shaders (`VSPointLight`, `VSSpotLight`, `VSCapsuleLight`,
+/// etc.) read RDNA2 hardware `InstanceID` from `v3`. `Stage::Vertex` must
+/// declare `BuiltIn::InstanceIndex` on `OpEntryPoint`, seed `Reg::V(3)` in the
+/// prologue, and let any explicit fetched attribute mapped to `V(3)` overwrite
+/// that seed afterward.
+#[test]
+fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
+    use victory_shader::native::{HwStage, NativeProgram, StageIo, Usage, VsInput};
+    use victory_spirv::enums::{BuiltIn, Decoration};
+
+    let words: Vec<u32> = vec![
+        0xF800_00CF, 0x0302_0100, // exp pos0, v0, v1, v2, v3 (target=12, en=0xf)
+        0xBF81_0000,              // s_endpgm
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    // Case 1: no fetched attributes — `v3` keeps the `BuiltIn::InstanceIndex` seed.
+    let instanced = NativeProgram {
+        stage: HwStage::Vs,
+        wave64: true,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Vs {
+            inputs: vec![],
+            outputs: vec![],
+        },
+        code: code.clone(),
+    };
+    let tr = crate::driver::translate_program(&instanced).expect("instanced vs translates");
+    if let Some(err) = super::tests::validate(&tr.spirv) {
+        panic!("invalid instanced VS SPIR-V: {err}");
+    }
+    let parsed = victory_spirv::parse::parse(&tr.spirv).expect("valid SPIR-V");
+    let find_builtin = |b: BuiltIn| {
+        parsed
+            .iter()
+            .find(|i| {
+                i.op == Op::Decorate as u32
+                    && i.operands.get(1) == Some(&(Decoration::BuiltIn as u32))
+                    && i.operands.get(2) == Some(&(b as u32))
+            })
+            .map(|i| i.operands[0])
+    };
+    let vtx_id = find_builtin(BuiltIn::VertexIndex).expect("BuiltIn::VertexIndex declared");
+    let inst_id = find_builtin(BuiltIn::InstanceIndex).expect("BuiltIn::InstanceIndex declared");
+    let entry = parsed
+        .iter()
+        .find(|i| i.op == Op::EntryPoint as u32)
+        .expect("OpEntryPoint present");
+    assert!(
+        entry.operands.contains(&inst_id),
+        "OpEntryPoint must list BuiltIn::InstanceIndex (%{inst_id})"
+    );
+    // Find the load -> bitcast -> store of `InstanceIndex` and `VertexIndex`.
+    let seed_var = |builtin_var: u32| -> (usize, u32) {
+        let load = parsed
+            .iter()
+            .find(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&builtin_var))
+            .expect("OpLoad of builtin");
+        let loaded = load.operands[1];
+        let cast = parsed
+            .iter()
+            .find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&loaded))
+            .expect("OpBitcast of builtin to i32");
+        let bits = cast.operands[1];
+        let (idx, store) = parsed
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == Op::Store as u32 && i.operands.get(1) == Some(&bits))
+            .expect("OpStore of seeded register");
+        (idx, store.operands[0])
+    };
+    let (_, v0_var) = seed_var(vtx_id);
+    let (v3_seed_idx, v3_var) = seed_var(inst_id);
+    assert_ne!(v0_var, v3_var, "VertexIndex (v0) and InstanceIndex (v3) must seed distinct vars");
+    let first_v3_load = parsed
+        .iter()
+        .enumerate()
+        .find(|(_, i)| i.op == Op::Load as u32 && i.operands.get(2) == Some(&v3_var))
+        .map(|(idx, _)| idx)
+        .expect("v3 is read by exp pos0");
+    assert!(
+        v3_seed_idx < first_v3_load,
+        "v3 must be seeded from InstanceIndex before body reads it"
+    );
+
+    // Case 2: explicit 4-channel vertex attribute in v0..v3 — attribute store must follow seed.
+    let with_attr = NativeProgram {
+        stage: HwStage::Vs,
+        wave64: true,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Vs {
+            inputs: vec![VsInput {
+                usage: Usage::Generic,
+                row: 0,
+                mask: 0xf,
+                vgpr: 0,
+            }],
+            outputs: vec![],
+        },
+        code,
+    };
+    let tr_attr = crate::driver::translate_program(&with_attr).expect("attr vs translates");
+    if let Some(err) = super::tests::validate(&tr_attr.spirv) {
+        panic!("invalid attr VS SPIR-V: {err}");
+    }
+    let parsed_attr = victory_spirv::parse::parse(&tr_attr.spirv).expect("valid SPIR-V");
+    let inst_id_attr = parsed_attr
+        .iter()
+        .find(|i| {
+            i.op == Op::Decorate as u32
+                && i.operands.get(1) == Some(&(Decoration::BuiltIn as u32))
+                && i.operands.get(2) == Some(&(BuiltIn::InstanceIndex as u32))
+        })
+        .map(|i| i.operands[0])
+        .expect("BuiltIn::InstanceIndex declared");
+    let inst_load = parsed_attr
+        .iter()
+        .find(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&inst_id_attr))
+        .expect("OpLoad of InstanceIndex")
+        .operands[1];
+    let inst_bits = parsed_attr
+        .iter()
+        .find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&inst_load))
+        .expect("OpBitcast of InstanceIndex")
+        .operands[1];
+    let (seed_pos, v3_var_attr) = parsed_attr
+        .iter()
+        .enumerate()
+        .find(|(_, i)| i.op == Op::Store as u32 && i.operands.get(1) == Some(&inst_bits))
+        .map(|(idx, i)| (idx, i.operands[0]))
+        .expect("OpStore of InstanceIndex into v3");
+    let attr_overwrite = parsed_attr
+        .iter()
+        .enumerate()
+        .skip(seed_pos + 1)
+        .any(|(_, i)| i.op == Op::Store as u32 && i.operands.first() == Some(&v3_var_attr));
+    assert!(
+        attr_overwrite,
+        "explicit vertex attribute mapped to v3 must overwrite the InstanceIndex seed"
+    );
+}

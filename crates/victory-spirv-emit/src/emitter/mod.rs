@@ -660,23 +660,21 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
-        // `v0` is the vertex index on the console, and no instruction in the
-        // program writes it: the shader reads it as a free input, computes
-        // `stride * v0 + base`, and fetches its vertex with that address.
-        //
-        // The emitted module declared `gl_VertexIndex` and never loaded it, so
-        // every vertex of a draw computed the *same* address, read the same
-        // dword, and the three vertices of a triangle were one point: a pass
-        // that paints nothing, with every other number in the report right.
-        if self.stage() == Stage::Vertex
-            && let Some(row) = self
-                .interface
-                .builtin(victory_spirv::enums::BuiltIn::VertexIndex)
-                .copied()
-        {
-            let index = b.load(self.types.u32_, row.variable.id);
-            let bits = b.bitcast(self.types.i32_, index);
-            self.store_i32(b, Reg::V(0), bits);
+        // `v0` is the vertex index and `v3` is the hardware instance ID on RDNA2
+        // (`SPI_SHADER_PGM_RSRC1_VS.VGPR_COMP_CNT = 3`). Both are seeded before
+        // fetched vertex attributes below so any explicit attribute mapped to
+        // `v0..v3` safely overwrites the system-value seed.
+        if self.stage() == Stage::Vertex {
+            for (builtin, reg) in [
+                (victory_spirv::enums::BuiltIn::VertexIndex, Reg::V(0)),
+                (victory_spirv::enums::BuiltIn::InstanceIndex, Reg::V(3)),
+            ] {
+                if let Some(row) = self.interface.builtin(builtin).copied() {
+                    let index = b.load(self.types.u32_, row.variable.id);
+                    let bits = b.bitcast(self.types.i32_, index);
+                    self.store_i32(b, reg, bits);
+                }
+            }
         }
         for (value, input) in inputs {
             let victory_shader::io::Input::Attribute { row, channel } = input else {
