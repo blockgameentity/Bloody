@@ -56,7 +56,20 @@ pub(super) fn texture_to_texture(
     let (from, _, from_format, ..) = crate::target::handles(src.resource).ok_or("the source has no image")?;
     let (to, _, to_format, ..) = crate::target::handles(dst.resource).ok_or("the destination has no image")?;
     if !victory_vulkan::format::copy_image_formats_compatible(from_format, to_format) {
-        return Err("a cross-format depth copy needs a staging pass");
+        let Some(copy) = crate::target::cross_format_depth_copy(
+            src.resource,
+            dst.resource,
+            (s_mip, s_layer),
+            (d_mip, d_layer),
+            (left, top),
+            (x, y),
+            (right - left, bottom - top),
+        ) else {
+            return Err("a cross-format depth copy needs a staging pass");
+        };
+        let mut recorded = super::vulkan(list).ok_or("no list")?;
+        recorded.stream_mut().push(Command::CopyDepthFromImage(copy));
+        return Ok("depth to depth (pass)");
     }
     let region = ImageRegion {
         from: handles::image(from),

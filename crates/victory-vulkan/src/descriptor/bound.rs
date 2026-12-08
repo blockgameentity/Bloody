@@ -147,6 +147,12 @@ impl CommandBindState {
         self.compute_set0 = None;
     }
 
+    /// Resets all cached descriptor-buffer bindings (e.g. after an internal
+    /// pass that uses `vkCmdPushDescriptorSet` on a non-descriptor-buffer layout).
+    pub fn invalidate_all(&mut self) {
+        *self = Self::default();
+    }
+
     /// Attempts to record a `Command::BindDescriptorSets` through
     /// `VK_EXT_descriptor_buffer`. Returns `true` if handled, `false` to fall
     /// through to `vkCmdBindDescriptorSets`.

@@ -277,6 +277,47 @@ impl Image {
         self.description.usage.contains(vk::ImageUsageFlags::STORAGE)
     }
 
+    /// Whether this image has a depth aspect (`D16_UNORM`, `D24_UNORM_S8_UINT`,
+    /// `D32_SFLOAT`, `D32_SFLOAT_S8_UINT`, etc.).
+    pub fn is_depth(&self) -> bool {
+        self.aspects().contains(vk::ImageAspectFlags::DEPTH)
+    }
+
+    /// Description and depth-copy conversion mode for a companion colour
+    /// storage-image twin mirroring this 2D depth image's depth plane.
+    pub fn depth_twin_spec(&self) -> Option<(Description, crate::depth_copy::DepthCopyMode)> {
+        if !self.is_depth() || !self.description.is_2d() {
+            return None;
+        }
+        let (format, mode) = match self.description.format {
+            vk::Format::D16_UNORM
+            | vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT => {
+                (vk::Format::R16_UNORM, crate::depth_copy::DepthCopyMode::Steps16)
+            }
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => {
+                (vk::Format::R32_SFLOAT, crate::depth_copy::DepthCopyMode::Float)
+            }
+            _ => return None,
+        };
+        let desc = Description {
+            image_type: vk::ImageType::TYPE_2D,
+            format,
+            width: self.description.width,
+            height: self.description.height,
+            depth: 1,
+            mips: 1,
+            layers: 1,
+            usage: vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            prefers_dedicated: false,
+            block_view_compatible: false,
+            mutable_format: true,
+        };
+        Some((desc, mode))
+    }
+
     /// Whether this image's tracked layout is currently `VK_IMAGE_LAYOUT_GENERAL`.
     pub fn is_general(&self) -> bool {
         crate::target_layout::get(self.image) == vk::ImageLayout::GENERAL

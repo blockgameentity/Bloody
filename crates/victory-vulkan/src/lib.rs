@@ -27,6 +27,8 @@ pub mod command;
 pub mod copy_memory;
 pub mod copy_region;
 pub mod defrag;
+pub mod depth_copy;
+mod depth_copy_spv;
 pub mod depth_stencil;
 pub mod desc_heap;
 pub mod descriptor;

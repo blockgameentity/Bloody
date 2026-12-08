@@ -346,6 +346,9 @@ pub enum Command {
     /// they are in; the replay closes an open pass around it
     /// ([`crate::copy_region`]).
     CopyImageRegion(crate::copy_region::ImageRegion),
+    /// Copies a sampled float/uint image (or depth-plane view) into a depth
+    /// attachment via a fullscreen dynamic-rendering pass ([`crate::depth_copy`]).
+    CopyDepthFromImage(crate::depth_copy::DepthCopy),
     /// Bytes of one range of title memory into another ([`crate::copy_memory`]).
     CopyMemory(crate::copy_memory::MemoryCopy),
     /// A rectangle of an image subresource into a title buffer: a read back.
@@ -918,6 +921,7 @@ impl Stream {
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
                     | Command::CopyImageRegion(_)
+                    | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)
             );
             if is_outside_work && reopen_dispatch {
@@ -929,6 +933,9 @@ impl Stream {
                 }
                 pending.flush(commands);
                 command.record_with_desc_state(commands, &mut desc_state)?;
+                if matches!(command, Command::CopyDepthFromImage(_)) {
+                    desc_state.invalidate_all();
+                }
                 if matches!(
                     command,
                     Command::Dispatch { .. } | Command::DispatchIndirect { .. }
@@ -1208,6 +1215,15 @@ impl Stream {
                     snapshot.peek(seed, r.from);
                     snapshot.touch_writer(seed, r.to, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
                 }
+                Command::CopyDepthFromImage(r) => {
+                    snapshot.peek(seed, r.src_image);
+                    snapshot.touch_writer(
+                        seed,
+                        r.dst_image,
+                        vk::ImageLayout::GENERAL,
+                        TargetWriter::DEPTH_STENCIL,
+                    );
+                }
                 Command::CopyImageToBuffer(r) => {
                     snapshot.touch_writer(
                         seed,
@@ -1272,6 +1288,7 @@ impl Stream {
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
                     | Command::CopyImageRegion(_)
+                    | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)
             );
             if is_outside_work && reopen_dispatch {
@@ -1802,6 +1819,7 @@ impl Command {
             }
             Command::CopyImage { from, to, extent } => commands.copy_image(*from, *to, *extent),
             Command::CopyImageRegion(region) => crate::copy_region::record(commands, region),
+            Command::CopyDepthFromImage(copy) => crate::depth_copy::record(commands, copy),
             // Alone, with a barrier on each side; `Stream::record` gathers runs.
             Command::CopyMemory(copy) => crate::copy_memory::record_run(commands, &[copy]),
             Command::CopyImageToBuffer(copy) => {
@@ -1861,6 +1879,7 @@ impl Command {
                 | Command::CopyBufferToImage { .. }
                 | Command::CopyImage { .. }
                 | Command::CopyImageRegion(_)
+                | Command::CopyDepthFromImage(_)
                 | Command::CopyMemory(_)
                 | Command::CopyImageToBuffer(_)
                 | Command::ClearColorImage { .. }
@@ -1905,6 +1924,7 @@ fn name_of(command: &Command) -> &'static str {
         Command::CopyBufferToImage { .. } => "copy_buffer_to_image",
         Command::CopyImage { .. } => "copy_image",
         Command::CopyImageRegion(_) => "copy_image_region",
+        Command::CopyDepthFromImage(_) => "copy_depth_from_image",
         Command::CopyMemory(_) => "copy_memory",
         Command::CopyImageToBuffer(_) => "copy_image_to_buffer",
         Command::ClearColorImage { .. } => "clear_color_image",

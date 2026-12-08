@@ -1,0 +1,256 @@
+//! Depth-plane UAV twins and cross-format depth copies on Vulkan.
+//!
+//! Xbox Scarlett allows compute shaders (notably GTA6's `CS_GenerateMaterialMasks`)
+//! to write a depth-stencil texture (`DXGI 118` `D16_UNORM_S8_UINT`, mapped to
+//! `D24_UNORM_S8_UINT`) through an unordered-access view (`STORAGE_IMAGE`),
+//! then test `depth_cmp = EQUAL` against it in `VS_TiledLighting` / `TL_PS_*`.
+//! Vulkan forbids `VK_IMAGE_USAGE_STORAGE_BIT` on depth formats, so each depth
+//! resource bound as a UAV lazily gets a companion colour storage twin
+//! (`R16_UNORM`/`R16_UINT` or `R32_SFLOAT`/`R32_UINT`), synced into the depth
+//! plane before rendering via [`victory_vulkan::depth_copy::DepthCopy`].
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::RwLock;
+use victory_vulkan::depth_copy::{DepthCopy, DepthCopyMode};
+use victory_vulkan::device::Device;
+use victory_vulkan::image::{Image, ImageView};
+use victory_vulkan::stream::handles;
+
+use super::{TARGETS, This};
+
+/// Fast lock-free/RwLock registry of `Target` keys that currently own a
+/// [`DepthUavTwin`], so barrier recording avoids locking `TARGETS` unless a
+/// transitioning resource actually has a depth twin.
+static TWIN_KEYS: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
+static TWIN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn has_any_depth_uav_twin() -> bool {
+    TWIN_COUNT.load(Ordering::Acquire) > 0
+}
+
+pub(crate) fn has_depth_uav_twin(resource: This) -> bool {
+    if resource.is_null() || !has_any_depth_uav_twin() {
+        return false;
+    }
+    TWIN_KEYS
+        .read()
+        .as_ref()
+        .is_some_and(|set| set.contains(&(resource as usize)))
+}
+
+fn register_depth_uav_twin(key: usize) {
+    let mut guard = TWIN_KEYS.write();
+    let set = guard.get_or_insert_with(HashSet::new);
+    set.insert(key);
+    TWIN_COUNT.store(set.len() as u64, Ordering::Release);
+}
+
+pub(super) fn unregister_depth_uav_twin(key: usize) {
+    if !has_any_depth_uav_twin() {
+        return;
+    }
+    let mut guard = TWIN_KEYS.write();
+    if let Some(set) = guard.as_mut() {
+        if set.remove(&key) {
+            TWIN_COUNT.store(set.len() as u64, Ordering::Release);
+        }
+    }
+}
+
+/// Companion colour storage image mirroring a depth target's depth plane.
+pub(crate) struct DepthUavTwin {
+    pub(crate) image: std::sync::Arc<Image>,
+    pub(crate) read_view: ImageView,
+    pub(crate) storage_float_view: ImageView,
+    pub(crate) storage_uint_view: ImageView,
+    pub(crate) mode: DepthCopyMode,
+}
+
+/// Whether `view_dxgi` targets a stencil plane rather than a depth plane.
+fn is_stencil_uav(view_dxgi: u32) -> bool {
+    matches!(view_dxgi, 22 | 47 | 62 | 120)
+}
+
+/// Whether `view_dxgi` requests an unsigned-integer UAV view (`R16_UINT` / `R32_UINT`).
+fn is_uint_uav(view_dxgi: u32) -> bool {
+    matches!(view_dxgi, 42 | 57)
+}
+
+fn select_storage_view(twin: &DepthUavTwin, view_dxgi: u32) -> u64 {
+    if is_uint_uav(view_dxgi) {
+        twin.storage_uint_view.raw()
+    } else {
+        twin.storage_float_view.raw()
+    }
+}
+
+/// Lazily creates (if absent) and returns a `STORAGE_IMAGE` `VkImageView` raw
+/// handle on the companion depth-plane twin of `key`, or `None` if `img` is not
+/// a supported 2D depth image or `view_dxgi` targets stencil.
+pub(super) fn storage_view_for_depth(
+    device: &Device,
+    key: usize,
+    img: &Image,
+    view_dxgi: u32,
+) -> Option<u64> {
+    if !img.is_depth() {
+        return None;
+    }
+    if is_stencil_uav(view_dxgi) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                key = format_args!("{key:#x}"),
+                view_dxgi,
+                "stencil-plane UAV on depth texture not routed to depth twin"
+            );
+        }
+        return None;
+    }
+    {
+        let targets = TARGETS.lock();
+        if let Some(twin) = targets
+            .as_ref()
+            .and_then(|t| t.get(&key))
+            .and_then(|target| target.depth_uav_twin.as_ref())
+        {
+            return Some(select_storage_view(twin, view_dxgi));
+        }
+    }
+    let (twin_desc, mode) = img.depth_twin_spec()?;
+    let twin_img = match Image::new(device, twin_desc) {
+        Ok(i) => std::sync::Arc::new(i),
+        Err(why) => {
+            tracing::warn!(
+                key = format_args!("{key:#x}"),
+                %why,
+                "failed to create depth-plane UAV twin image"
+            );
+            return None;
+        }
+    };
+    if !twin_img.supports_storage() {
+        tracing::warn!(
+            key = format_args!("{key:#x}"),
+            format = ?twin_desc.format,
+            "depth-plane UAV twin format lacks STORAGE_IMAGE support"
+        );
+        return None;
+    }
+    if let Err(why) = victory_vulkan::upload::transition_to_general(device, &twin_img) {
+        tracing::warn!(
+            key = format_args!("{key:#x}"),
+            %why,
+            "transition_to_general failed for depth-plane UAV twin"
+        );
+        return None;
+    }
+    let (read_view, storage_float_view, storage_uint_view) =
+        match ImageView::depth_twin_views(device, &twin_img, mode) {
+            Ok(views) => views,
+            Err(why) => {
+                tracing::warn!(
+                    key = format_args!("{key:#x}"),
+                    %why,
+                    "failed to create depth-plane UAV twin views"
+                );
+                return None;
+            }
+        };
+    let candidate = DepthUavTwin {
+        image: twin_img,
+        read_view,
+        storage_float_view,
+        storage_uint_view,
+        mode,
+    };
+    let mut targets = TARGETS.lock();
+    let target = targets.as_mut()?.get_mut(&key)?;
+    let installed = target.depth_uav_twin.is_none();
+    let twin = target.depth_uav_twin.get_or_insert(candidate);
+    let raw = select_storage_view(twin, view_dxgi);
+    drop(targets);
+    if installed {
+        register_depth_uav_twin(key);
+        tracing::info!(
+            key = format_args!("{key:#x}"),
+            width = twin_desc.width,
+            height = twin_desc.height,
+            depth_format = ?img.description().format,
+            twin_format = ?twin_desc.format,
+            ?mode,
+            view_dxgi,
+            "created depth-plane UAV twin for storage writes"
+        );
+    }
+    Some(raw)
+}
+
+/// If `resource` has a depth-plane UAV twin, builds the [`DepthCopy`] command
+/// that synchronizes the twin into `resource`'s depth plane.
+pub(crate) fn depth_uav_twin_copy(resource: This) -> Option<DepthCopy> {
+    if !has_depth_uav_twin(resource) {
+        return None;
+    }
+    let targets = TARGETS.lock();
+    let target = targets.as_ref()?.get(&(resource as usize))?;
+    let twin = target.depth_uav_twin.as_ref()?;
+    let d = target.image.description();
+    if d.mip_levels() != 1 || d.array_layers() != 1 {
+        return None;
+    }
+    Some(DepthCopy {
+        src_image: handles::image(twin.image.raw()),
+        src_view: handles::image_view(twin.read_view.raw()),
+        src_format: handles::format(twin.image.format_bits()),
+        dst_image: handles::image(target.image.raw()),
+        dst_view: handles::image_view(target.view.raw()),
+        dst_format: handles::format(target.image.format_bits()),
+        src_offset: (0, 0),
+        dst_offset: (0, 0),
+        extent: (d.width, d.height),
+        mode: twin.mode,
+    })
+}
+
+/// Builds a [`DepthCopy`] for a cross-format depth-to-depth copy (e.g.
+/// `D32_SFLOAT_S8_UINT` -> `D32_SFLOAT`, DXGI 19 -> 39) at mip 0 / layer 0.
+pub(crate) fn cross_format_depth_copy(
+    src: This,
+    dst: This,
+    src_sub: (u32, u32),
+    dst_sub: (u32, u32),
+    src_offset: (u32, u32),
+    dst_offset: (u32, u32),
+    extent: (u32, u32),
+) -> Option<DepthCopy> {
+    if src_sub != (0, 0) || dst_sub != (0, 0) {
+        return None;
+    }
+    let targets = TARGETS.lock();
+    let map = targets.as_ref()?;
+    let from = map.get(&(src as usize))?;
+    let to = map.get(&(dst as usize))?;
+    if !from.image.is_depth() || !to.image.is_depth() {
+        return None;
+    }
+    let to_desc = to.image.description();
+    if to_desc.mip_levels() != 1 || to_desc.array_layers() != 1 {
+        return None;
+    }
+    let src_view = from.depth_view.as_ref().unwrap_or(&from.view).raw();
+    Some(DepthCopy {
+        src_image: handles::image(from.image.raw()),
+        src_view: handles::image_view(src_view),
+        src_format: handles::format(from.image.format_bits()),
+        dst_image: handles::image(to.image.raw()),
+        dst_view: handles::image_view(to.view.raw()),
+        dst_format: handles::format(to.image.format_bits()),
+        src_offset,
+        dst_offset,
+        extent,
+        mode: DepthCopyMode::Float,
+    })
+}

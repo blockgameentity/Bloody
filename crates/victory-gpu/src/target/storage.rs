@@ -74,7 +74,7 @@ pub(crate) fn storage_view(device: &Device, resource: This, view_dxgi: u32) -> O
         std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
     };
     if !img.supports_storage() {
-        return None;
+        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
         tracing::warn!(
@@ -122,7 +122,7 @@ pub(crate) fn storage_placed_view(
         std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
     };
     if !img.supports_storage() {
-        return None;
+        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
         tracing::warn!(

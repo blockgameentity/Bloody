@@ -65,6 +65,8 @@ pub(crate) struct Target {
     pub(crate) bound_slots: Vec<u32>,
     /// Set 2 (`STORAGE_IMAGE`) descriptor slots that point to views of this target.
     pub(crate) bound_storage_slots: Vec<u32>,
+    /// Lazily created companion colour storage twin when a depth target is bound as a UAV.
+    pub(crate) depth_uav_twin: Option<depth_twin::DepthUavTwin>,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -86,6 +88,10 @@ static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mut
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+mod depth_twin;
+pub(crate) use depth_twin::{
+    cross_format_depth_copy, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
+};
 mod keep;
 #[cfg(not(windows))]
 mod level;
@@ -107,8 +113,8 @@ pub(crate) mod warm_list;
 pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
-    memory_changed, memory_changed_kind, note_bound_slot, note_bound_storage_slot, retire,
-    retire_resource, stale, touch,
+    memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
+    note_bound_storage_slot, retire, retire_resource, stale, touch,
 };
 pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
 pub(crate) use mapped::{note_mapped, refresh_mapped};
@@ -177,6 +183,7 @@ fn insert_reused_target(
         vram_bytes: tracked.vram_bytes,
         bound_slots: Vec::new(),
         bound_storage_slots: Vec::new(),
+        depth_uav_twin: None,
     };
     if let Some(loser) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
@@ -335,6 +342,7 @@ fn image_or_reuse(
             vram_bytes,
             bound_slots: Vec::new(),
             bound_storage_slots: Vec::new(),
+            depth_uav_twin: None,
         },
     ) {
         drop(target);
@@ -524,37 +532,6 @@ pub(crate) fn has(resource: This) -> bool {
 pub(crate) fn counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed))
-}
-
-/// A target handle that named no resource: a target set whose view we never
-/// saw created, or one the title made before this runtime recorded it.
-static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Counts one, and the first few say what the handle held instead: a
-/// handle that names no record is either a view made before this runtime
-/// started recording (there is nowhere it could be) or a slot whose record
-/// this target never writes, and the two want different fixes.
-pub(crate) fn missed(handle: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let seen = MISSED.fetch_add(1, Relaxed) + 1;
-    if seen <= 4 {
-        let mut words = [0u32; 8];
-        // SAFETY: the handle is a descriptor slot the title passed back, and
-        // a slot is at least 128 bytes; the read is its first 32.
-        if handle != 0 {
-            unsafe { std::ptr::copy_nonoverlapping(handle as *const u32, words.as_mut_ptr(), 8) };
-        }
-        tracing::warn!(
-            handle = format_args!("{handle:x}"),
-            words = format_args!("{words:x?}"),
-            "a target handle names no view record"
-        );
-    }
-}
-
-/// How many target handles resolved to no view record at all.
-pub(crate) fn missed_count() -> u64 {
-    MISSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// After a copy wrote texels `(x, y, width, height)` of mip 0 into a

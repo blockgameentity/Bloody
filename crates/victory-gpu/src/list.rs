@@ -1127,6 +1127,29 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
         return;
     }
     record_memory_barrier(this);
+    if !crate::target::has_any_depth_uav_twin() {
+        return;
+    }
+    const BEGIN_ONLY: u32 = 1;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let mut syncs: smallvec::SmallVec<[This; 4]> = smallvec::SmallVec::new();
+    for b in barriers {
+        if b.kind != 0 || b.first.is_null() || (b.flags & BEGIN_ONLY) != 0 {
+            continue;
+        }
+        let before = (b.second >> 32) as u32;
+        let after = b.last as u32;
+        if (before & UNORDERED_ACCESS) != 0
+            && (after & UNORDERED_ACCESS) == 0
+            && crate::target::has_depth_uav_twin(b.first)
+            && !syncs.contains(&b.first)
+        {
+            syncs.push(b.first);
+        }
+    }
+    if !syncs.is_empty() {
+        sync_depth_uav_twins(this, &syncs, "barrier");
+    }
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
@@ -2689,6 +2712,80 @@ fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
     }
 }
 
+/// Scans enhanced `D3D12_BARRIER_GROUP` texture barriers (`kind == 1`, 64 B)
+/// for depth resources with a Vulkan UAV twin transitioning out of
+/// `UNORDERED_ACCESS`, appending their `This` handles to `out`.
+///
+/// # Safety
+/// `groups` must point to `count` valid title `Group` headers whose texture
+/// barrier arrays are readable for this call.
+pub(super) unsafe fn collect_depth_twin_uav_ends(
+    groups: *const u8,
+    count: u32,
+    out: &mut Vec<This>,
+) {
+    const TEXTURE_KIND: u32 = 1;
+    const TEXTURE_SIZE: usize = 64;
+    const ACC_UAV: u32 = 0x10;
+    const LAYOUT_UAV: u32 = 7;
+    if groups.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees `groups` holds `count` `Group` entries.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for g in groups {
+        if g.kind != TEXTURE_KIND || g.count == 0 || g.barriers.is_null() {
+            continue;
+        }
+        for i in 0..g.count as usize {
+            // SAFETY: each `D3D12_TEXTURE_BARRIER` is 64 bytes:
+            // [SyncBefore, SyncAfter, AccessBefore, AccessAfter, LayoutBefore, LayoutAfter, pResource(u64), ...]
+            let base = unsafe { g.barriers.add(i * TEXTURE_SIZE) };
+            let header = unsafe { base.cast::<[u32; 6]>().read_unaligned() };
+            let access_before = header[2];
+            let access_after = header[3];
+            let layout_before = header[4];
+            let layout_after = header[5];
+            let ended_uav = ((access_before & ACC_UAV) != 0 || layout_before == LAYOUT_UAV)
+                && (access_after & ACC_UAV) == 0
+                && layout_after != LAYOUT_UAV;
+            if !ended_uav {
+                continue;
+            }
+            let resource = unsafe { base.add(24).cast::<This>().read_unaligned() };
+            if crate::target::has_depth_uav_twin(resource) && !out.contains(&resource) {
+                out.push(resource);
+            }
+        }
+    }
+}
+
+/// Emits `Command::CopyDepthFromImage` for each depth-UAV-twin resource whose
+/// UAV writes just ended at a barrier.
+pub(super) fn sync_depth_uav_twins(this: This, resources: &[This], via: &'static str) {
+    for &resource in resources {
+        let Some(copy) = crate::target::depth_uav_twin_copy(resource) else {
+            continue;
+        };
+        {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    via,
+                    resource = format_args!("{:#x}", resource as usize),
+                    mode = ?copy.mode,
+                    dst_format = ?copy.dst_format,
+                    extent = ?copy.extent,
+                    "syncing depth-plane UAV twin into depth plane on UAV barrier exit"
+                );
+            }
+        }
+        record(this, victory_vulkan::stream::Command::CopyDepthFromImage(copy));
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2697,6 +2794,14 @@ fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
 extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         record_enhanced_barrier(this, count, groups);
+        if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
+            let mut syncs = Vec::new();
+            // SAFETY: title passed `count` barrier groups for this call.
+            unsafe { collect_depth_twin_uav_ends(groups, count, &mut syncs) };
+            if !syncs.is_empty() {
+                sync_depth_uav_twins(this, &syncs, "barrier_groups");
+            }
+        }
     }
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as

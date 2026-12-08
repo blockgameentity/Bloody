@@ -741,8 +741,21 @@ extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u
     }
     0
 }
-extern "win64" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let mut syncs = Vec::new();
+    if count > 0 && !groups.is_null() && crate::target::has_any_depth_uav_twin() {
+        // SAFETY: title passed `count` barrier groups for this call.
+        unsafe { super::collect_depth_twin_uav_ends(groups, count, &mut syncs) };
+    }
+    if syncs.is_empty() {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
+    } else {
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(count), syncs.len() as u64],
+            &[bytes_of(syncs.as_ptr(), syncs.len())],
+        );
+    }
 }
 extern "win64" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -922,7 +935,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                super::barrier_groups(list, n as u32, std::ptr::null());
+                let sync_count = w[1] as usize;
+                if sync_count > 0 {
+                    // SAFETY: `sync_count` `This` pointers were recorded at `w[2..]`.
+                    let resources =
+                        unsafe { std::slice::from_raw_parts(at_or::<This>(w, 2), sync_count) };
+                    super::sync_depth_uav_twins(list, resources, "barrier_groups");
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

@@ -366,6 +366,31 @@ pub(super) fn shrink() {
     made_from().write().shrink();
 }
 
+static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a target handle that named no view record and logs the first few.
+pub(crate) fn missed(handle: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = MISSED.fetch_add(1, Relaxed) + 1;
+    if seen <= 4 {
+        let mut words = [0u32; 8];
+        // SAFETY: the handle is a descriptor slot the title passed back (>= 128 bytes).
+        if handle != 0 {
+            unsafe { std::ptr::copy_nonoverlapping(handle as *const u32, words.as_mut_ptr(), 8) };
+        }
+        tracing::warn!(
+            handle = format_args!("{handle:x}"),
+            words = format_args!("{words:x?}"),
+            "a target handle names no view record"
+        );
+    }
+}
+
+/// How many target handles resolved to no view record at all.
+pub(crate) fn missed_count() -> u64 {
+    MISSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Wrapper dropped after GPU retirement margin: clears Set 1 slots back to
 /// the stand-in texture immediately before destroying `Target`'s `ImageView`s.
 struct RetiredTarget(super::Target);
@@ -402,6 +427,10 @@ impl Drop for RetiredTarget {
                     crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
                 }
             }
+            if let Some(ref twin) = self.0.depth_uav_twin {
+                crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_float_view.raw());
+                crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_uint_view.raw());
+            }
         }
     }
 }
@@ -410,6 +439,7 @@ impl Drop for RetiredTarget {
 /// memory as it is now. The old image may still be named by a list in flight,
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
 pub(crate) fn retire(key: usize) {
+    super::depth_twin::unregister_depth_uav_twin(key);
     UPLOADED.lock().as_mut().map(|set| set.remove(&key));
     if let Some(pk) = made_from().write().remove(key) {
         phys_cache::detach_va(&pk, key, false);

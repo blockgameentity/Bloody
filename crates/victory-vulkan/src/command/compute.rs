@@ -107,6 +107,7 @@ fn command_is_compute_eligible(command: &Command) -> bool {
         | Command::EndRendering
         | Command::BeginTarget { .. }
         | Command::ClearTarget { .. }
+        | Command::CopyDepthFromImage(_)
         | Command::SetViewport(_)
         | Command::SetScissor(_)
         | Command::SetStencilReference(_)

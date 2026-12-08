@@ -127,6 +127,32 @@ impl ImageView {
         )
     }
 
+    /// Creates `(read_view, storage_float_view, storage_uint_view)` for a
+    /// companion colour storage twin created from [`Image::depth_twin_spec`].
+    pub fn depth_twin_views(
+        device: &Device,
+        twin: &Image,
+        mode: crate::depth_copy::DepthCopyMode,
+    ) -> Result<(ImageView, ImageView, ImageView), String> {
+        let (read_fmt, float_fmt, uint_fmt) = match mode {
+            crate::depth_copy::DepthCopyMode::Steps16 => (
+                vk::Format::R16_UINT,
+                vk::Format::R16_UNORM,
+                vk::Format::R16_UINT,
+            ),
+            crate::depth_copy::DepthCopyMode::Float => (
+                vk::Format::R32_SFLOAT,
+                vk::Format::R32_SFLOAT,
+                vk::Format::R32_UINT,
+            ),
+        };
+        let range = twin.whole();
+        let read_view = Self::with_range(device, twin, range, read_fmt)?;
+        let storage_float = Self::with_range(device, twin, range, float_fmt)?;
+        let storage_uint = Self::with_range(device, twin, range, uint_fmt)?;
+        Ok((read_view, storage_float, storage_uint))
+    }
+
     /// Stencil-only sampled view (`VK_IMAGE_ASPECT_STENCIL_BIT`) with
     /// `r: R, g: R, b: ZERO, a: ONE` swizzle so D3D12 `X32_TYPELESS_G8X24_UINT`
     /// / `X24_TYPELESS_G8_UINT` `.g`/`.y` and `.r`/`.x` reads both get stencil.

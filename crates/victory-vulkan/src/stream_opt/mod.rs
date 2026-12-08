@@ -167,7 +167,8 @@ pub fn command_work_stages(command: &Command) -> WorkStages {
         | Command::MultiDraw { .. }
         | Command::MultiDrawIndexed { .. }
         | Command::BeginTarget { .. }
-        | Command::BeginRendering { .. } => WorkStages::GRAPHICS,
+        | Command::BeginRendering { .. }
+        | Command::CopyDepthFromImage(_) => WorkStages::GRAPHICS,
         Command::DrawIndirect { .. }
         | Command::DrawIndexedIndirect { .. }
         | Command::DrawIndirectCount { .. }
