@@ -1,0 +1,366 @@
+//! Linear-time post-emit SPIR-V optimization pass.
+//!
+//! Invoked by [`crate::builder::Builder::finish`] right before final module
+//! assembly. Operates directly on the raw word sections of [`Module`] without
+//! per-instruction heap allocations:
+//!
+//! 1. **Pass 1 (Forwarding & Algebraic Simplification)**:
+//!    - Intra-block store-to-load & redundant-load forwarding for non-escaped
+//!      `Function`-storage variables, plus dead overwritten-store elimination.
+//!    - `OpBitcast` identity, roundtrip (`Bitcast(T, Bitcast(U, x)) -> x`),
+//!      chained bitcast shortening, and intra-block `OpBitcast` CSE.
+//!    - `OpSelect` folding (`OpSelect %T %c %x %x -> %x`, constant-bool
+//!      conditions) and `OpCopyObject` forwarding.
+//!    - Full operand rewrite pass (including `OpPhi` back-edges).
+//! 2. **Pass 2 (O(N) Worklist Dead-Code Elimination)**:
+//!    - Deletes pure instructions with 0 remaining uses, including dead
+//!      non-volatile `OpLoad` from `Function` or `Input` storage (such as dead
+//!      `OpLoad %gl_SubgroupLocalInvocationId`), arithmetic, bitwise,
+//!      conversions, `OpBitcast`, `OpSelect`, composites, `OpAccessChain`,
+//!      `OpPhi`, and pure `GLSL.std.450` `OpExtInst` calls.
+//! 3. **Pass 3 (Dead `Function` `OpVariable` Pruning)**:
+//!    - Prunes non-escaped `Function` `OpVariable`s with 0 remaining loads (and
+//!      their dead stores, cascading into DCE) plus any 0-use `Function`
+//!      `OpVariable`s.
+//! 4. **Cleanup**:
+//!    - Compacts `Section::Function` and strips `OpName` / `OpDecorate` /
+//!      `OpDecorateId` annotations targeting deleted IDs so `spirv-val` stays
+//!      100% happy.
+
+mod info;
+mod passes;
+#[cfg(test)]
+mod tests;
+
+use crate::enums::{Decoration, StorageClass, memory_access};
+use crate::module::{Module, Section};
+use crate::ops::Op;
+use crate::parse::read_string;
+
+use info::{Inst, OpInfo, for_each_id_pos, op_info, visit_memory_access_ids};
+use passes::{compute_fn_external_effects, pass_dce_and_prune, pass_forward_and_fold};
+
+/// Module-level metadata extracted before optimizing `Section::Function`.
+struct Meta {
+    bound: usize,
+    res_type: Vec<u32>,
+    ptr_storage: Vec<u32>,
+    int_width: Vec<u16>,
+    bool_const: Vec<u8>,
+    decorated: Vec<bool>,
+    volatile_or_aliased: Vec<bool>,
+    glsl_sets: Vec<u32>,
+}
+
+impl Meta {
+    fn collect(module: &Module) -> Self {
+        let bound = (module.bound().max(1) as usize) + 1;
+        let mut meta = Meta {
+            bound,
+            res_type: vec![0; bound],
+            ptr_storage: vec![u32::MAX; bound],
+            int_width: vec![0; bound],
+            bool_const: vec![0; bound],
+            decorated: vec![false; bound],
+            volatile_or_aliased: vec![false; bound],
+            glsl_sets: Vec::new(),
+        };
+        for (op, ops) in walk_section(module.section(Section::ExtInstImport)) {
+            if op == Op::ExtInstImport as u32
+                && ops.len() >= 2
+                && read_string(&ops[1..]).as_deref() == Some("GLSL.std.450")
+            {
+                meta.glsl_sets.push(ops[0]);
+            }
+        }
+        for (op, ops) in walk_section(module.section(Section::Annotation)) {
+            if (op == Op::Decorate as u32 || op == Op::DecorateId as u32) && ops.len() >= 2 {
+                let target = ops[0] as usize;
+                if target < bound {
+                    meta.decorated[target] = true;
+                    if op == Op::Decorate as u32
+                        && (ops[1] == Decoration::Volatile as u32
+                            || ops[1] == Decoration::Aliased as u32
+                            || ops[1] == Decoration::Coherent as u32)
+                    {
+                        meta.volatile_or_aliased[target] = true;
+                    }
+                }
+            }
+        }
+        for (op, ops) in walk_section(module.section(Section::Type)) {
+            match op {
+                x if x == Op::TypePointer as u32 && ops.len() >= 3 => {
+                    if (ops[0] as usize) < bound {
+                        meta.ptr_storage[ops[0] as usize] = ops[1];
+                    }
+                }
+                x if x == Op::TypeUntypedPointerKHR as u32 && ops.len() >= 2 => {
+                    if (ops[0] as usize) < bound {
+                        meta.ptr_storage[ops[0] as usize] = ops[1];
+                    }
+                }
+                x if x == Op::TypeInt as u32 && ops.len() >= 3 => {
+                    if (ops[0] as usize) < bound {
+                        meta.int_width[ops[0] as usize] = ops[1] as u16;
+                    }
+                }
+                x if x == Op::ConstantFalse as u32 && ops.len() >= 2 => {
+                    if (ops[1] as usize) < bound {
+                        meta.res_type[ops[1] as usize] = ops[0];
+                        meta.bool_const[ops[1] as usize] = 1;
+                    }
+                }
+                x if x == Op::ConstantTrue as u32 && ops.len() >= 2 => {
+                    if (ops[1] as usize) < bound {
+                        meta.res_type[ops[1] as usize] = ops[0];
+                        meta.bool_const[ops[1] as usize] = 2;
+                    }
+                }
+                x if (x == Op::Constant as u32
+                    || x == Op::ConstantComposite as u32
+                    || x == Op::ConstantSampler as u32
+                    || x == Op::ConstantNull as u32
+                    || x == Op::SpecConstantTrue as u32
+                    || x == Op::SpecConstantFalse as u32
+                    || x == Op::SpecConstant as u32
+                    || x == Op::SpecConstantComposite as u32
+                    || x == Op::Undef as u32
+                    || x == Op::Variable as u32
+                    || x == Op::UntypedVariableKHR as u32)
+                    && ops.len() >= 2 =>
+                {
+                    if (ops[1] as usize) < bound {
+                        meta.res_type[ops[1] as usize] = ops[0];
+                    }
+                }
+                _ => {}
+            }
+        }
+        meta
+    }
+
+    #[inline]
+    fn is_pure_inst(&self, inst: Inst, info: OpInfo, buf: &[u32]) -> bool {
+        if info.pure {
+            return true;
+        }
+        let ops = inst.ops(buf);
+        if u32::from(inst.op) == Op::Load as u32 && ops.len() >= 3 {
+            let volatile = ops.get(3).is_some_and(|&m| m & memory_access::VOLATILE != 0);
+            if volatile {
+                return false;
+            }
+            let ptr = ops[2] as usize;
+            let ptr_ty = self.res_type.get(ptr).copied().unwrap_or(0) as usize;
+            let sc = self.ptr_storage.get(ptr_ty).copied().unwrap_or(u32::MAX);
+            return sc == StorageClass::Function as u32 || sc == StorageClass::Input as u32;
+        }
+        if u32::from(inst.op) == Op::ExtInst as u32 && ops.len() >= 4 {
+            // GLSL.std.450 Modf (35) and Frexp (51) write through a pointer operand.
+            return self.glsl_sets.contains(&ops[2]) && ops[3] != 35 && ops[3] != 51;
+        }
+        false
+    }
+}
+
+/// Walks `(opcode, operand_slice)` over a raw section word buffer.
+fn walk_section(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let &head = words.get(at)?;
+        let len = (head >> 16) as usize;
+        if len == 0 || at + len > words.len() {
+            return None;
+        }
+        let op = head & 0xFFFF;
+        let ops = &words[at + 1..at + len];
+        at += len;
+        Some((op, ops))
+    })
+}
+
+/// Optimizes `module` in place (copy/algebraic forwarding, local Function-var
+/// forwarding, O(N) backward DCE, dead Function `OpVariable` pruning, and
+/// annotation cleanup).
+pub fn optimize(module: &mut Module) {
+    if module.section(Section::Function).is_empty() {
+        return;
+    }
+    let mut meta = Meta::collect(module);
+    let Some((insts, infos)) = index_function_section(module.section(Section::Function)) else {
+        return;
+    };
+    let (is_fn_var, simple_var) =
+        classify_fn_vars(&mut meta, &insts, &infos, module.section(Section::Function));
+    let fn_external =
+        compute_fn_external_effects(&meta, &insts, module.section(Section::Function), &is_fn_var);
+
+    let func_buf = module.section_mut(Section::Function);
+    let mut dead = vec![false; insts.len()];
+
+    pass_forward_and_fold(
+        &meta,
+        &insts,
+        &infos,
+        &simple_var,
+        &fn_external,
+        func_buf,
+        &mut dead,
+    );
+    pass_dce_and_prune(
+        &meta,
+        &insts,
+        &infos,
+        &is_fn_var,
+        &simple_var,
+        &fn_external,
+        func_buf,
+        &mut dead,
+    );
+
+    let mut deleted_id = vec![false; meta.bound];
+    let mut any_dead = false;
+    let mut kept_words = 0usize;
+    for (i, (&inst, &info)) in insts.iter().zip(&infos).enumerate() {
+        if dead[i] {
+            any_dead = true;
+            let ops = inst.ops(func_buf);
+            if info.has_res_ty_and_id && ops.len() >= 2 && (ops[1] as usize) < meta.bound {
+                deleted_id[ops[1] as usize] = true;
+            }
+        } else {
+            kept_words += inst.words as usize;
+        }
+    }
+    if !any_dead {
+        return;
+    }
+
+    let mut compacted = Vec::with_capacity(kept_words);
+    for (i, &inst) in insts.iter().enumerate() {
+        if !dead[i] {
+            let start = inst.offset as usize;
+            compacted.extend_from_slice(&func_buf[start..start + inst.words as usize]);
+        }
+    }
+    *func_buf = compacted;
+
+    filter_section(module.section_mut(Section::Debug), |op, ops| {
+        !(op == Op::Name as u32
+            && !ops.is_empty()
+            && deleted_id.get(ops[0] as usize).copied().unwrap_or(false))
+    });
+    filter_section(module.section_mut(Section::Annotation), |op, ops| {
+        !((op == Op::Decorate as u32 || op == Op::DecorateId as u32)
+            && !ops.is_empty()
+            && deleted_id.get(ops[0] as usize).copied().unwrap_or(false))
+    });
+}
+
+fn index_function_section(func_words: &[u32]) -> Option<(Vec<Inst>, Vec<OpInfo>)> {
+    let mut insts = Vec::with_capacity(func_words.len() / 4);
+    let mut infos = Vec::with_capacity(func_words.len() / 4);
+    let mut at = 0usize;
+    while at < func_words.len() {
+        let head = func_words[at];
+        let words = (head >> 16) as usize;
+        if words == 0 || at + words > func_words.len() {
+            return None;
+        }
+        let op = (head & 0xFFFF) as u16;
+        let info = op_info(op)?;
+        insts.push(Inst {
+            offset: at as u32,
+            words: words as u16,
+            op,
+        });
+        infos.push(info);
+        at += words;
+    }
+    Some((insts, infos))
+}
+
+fn classify_fn_vars(
+    meta: &mut Meta,
+    insts: &[Inst],
+    infos: &[OpInfo],
+    func_words: &[u32],
+) -> (Vec<bool>, Vec<bool>) {
+    let mut is_fn_var = vec![false; meta.bound];
+    for (&inst, &info) in insts.iter().zip(infos) {
+        let ops = inst.ops(func_words);
+        if info.has_res_ty_and_id && ops.len() >= 2 && (ops[1] as usize) < meta.bound {
+            meta.res_type[ops[1] as usize] = ops[0];
+            if u32::from(inst.op) == Op::Variable as u32
+                && ops.get(2) == Some(&(StorageClass::Function as u32))
+            {
+                is_fn_var[ops[1] as usize] = true;
+            }
+        }
+    }
+    let mut simple_var = is_fn_var.clone();
+    for (id, simple) in simple_var.iter_mut().enumerate() {
+        if *simple && meta.volatile_or_aliased[id] {
+            *simple = false;
+        }
+    }
+    for (&inst, &info) in insts.iter().zip(infos) {
+        let ops = inst.ops(func_words);
+        let op = u32::from(inst.op);
+        if op == Op::Load as u32 && ops.len() >= 3 {
+            let volatile = ops.get(3).is_some_and(|&m| m & memory_access::VOLATILE != 0);
+            if volatile && (ops[2] as usize) < meta.bound {
+                simple_var[ops[2] as usize] = false;
+            }
+            visit_memory_access_ids(ops, 3, &mut |idx| {
+                if (ops[idx] as usize) < meta.bound {
+                    simple_var[ops[idx] as usize] = false;
+                }
+            });
+        } else if op == Op::Store as u32 && ops.len() >= 2 {
+            let volatile = ops.get(2).is_some_and(|&m| m & memory_access::VOLATILE != 0);
+            if volatile && (ops[0] as usize) < meta.bound {
+                simple_var[ops[0] as usize] = false;
+            }
+            if (ops[1] as usize) < meta.bound {
+                simple_var[ops[1] as usize] = false;
+            }
+            visit_memory_access_ids(ops, 2, &mut |idx| {
+                if (ops[idx] as usize) < meta.bound {
+                    simple_var[ops[idx] as usize] = false;
+                }
+            });
+        } else {
+            for_each_id_pos(info, ops, &meta.res_type, &meta.int_width, |idx| {
+                if (ops[idx] as usize) < meta.bound {
+                    simple_var[ops[idx] as usize] = false;
+                }
+            });
+        }
+    }
+    (is_fn_var, simple_var)
+}
+
+fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
+    if section.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(section.len());
+    let mut at = 0usize;
+    while at < section.len() {
+        let head = section[at];
+        let len = (head >> 16) as usize;
+        if len == 0 || at + len > section.len() {
+            return;
+        }
+        let op = head & 0xFFFF;
+        if keep(op, &section[at + 1..at + len]) {
+            out.extend_from_slice(&section[at..at + len]);
+        }
+        at += len;
+    }
+    if out.len() != section.len() {
+        *section = out;
+    }
+}
