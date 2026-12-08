@@ -239,3 +239,22 @@ fn sha256_mismatch_deletes_part_and_recovers_on_retry() {
         payload
     );
 }
+
+#[test]
+fn pinned_dlss_manifests_have_real_sha256_and_nonzero_sizes() {
+    for m in crate::download::ALL_DLSS_MANIFESTS {
+        assert_eq!(m.version, "310.9.16", "manifest {} must pin 310.9.16", m.name);
+        assert!(m.size_bytes > 1_000_000, "manifest {} must have real byte size", m.name);
+        assert_eq!(m.sha256.len(), 64, "manifest {} sha256 must be 64 hex chars", m.name);
+        assert!(
+            m.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "manifest {} sha256 must be hex",
+            m.name
+        );
+        assert!(
+            !m.sha256.bytes().all(|b| b == b'0'),
+            "manifest {} must never ship a zero placeholder sha256",
+            m.name
+        );
+    }
+}
