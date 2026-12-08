@@ -35,6 +35,7 @@ pub struct SettingMeta {
 pub struct Capabilities {
     pub dlss_reason: Option<String>,
     pub frame_gen_reason: Option<String>,
+    pub ray_reconstruction_reason: Option<String>,
     pub hdr_reason: Option<String>,
 }
 
@@ -43,6 +44,7 @@ impl Default for Capabilities {
         Self {
             dlss_reason: None,
             frame_gen_reason: None,
+            ray_reconstruction_reason: None,
             hdr_reason: None,
         }
     }
@@ -53,6 +55,7 @@ impl Capabilities {
         match key {
             "VICTORY_DLSS" => self.dlss_reason.as_deref(),
             "VICTORY_FRAMEGEN" => self.frame_gen_reason.as_deref(),
+            "VICTORY_RAY_RECONSTRUCTION" => self.ray_reconstruction_reason.as_deref(),
             "VICTORY_HDR" => self.hdr_reason.as_deref(),
             _ => None,
         }
@@ -261,7 +264,7 @@ pub static REGISTRY: &[SettingMeta] = &[
     SettingMeta {
         key: "VICTORY_DLSS",
         label: "DLSS Super Resolution",
-        help: "Use NVIDIA Streamline DLSS upscaling on supported RTX GPUs.",
+        help: "Use NVIDIA DLSS upscaling on supported RTX GPUs.",
         values: &[
             Choice { value: "0", label: "Off" },
             Choice { value: "1", label: "On" },
@@ -270,15 +273,73 @@ pub static REGISTRY: &[SettingMeta] = &[
         apply: Apply::Restart,
     },
     SettingMeta {
+        key: "VICTORY_DLSS_QUALITY",
+        label: "DLSS Quality",
+        help: "Render scale preset for DLSS Super Resolution on next start.",
+        values: &[
+            Choice { value: "dlaa", label: "DLAA" },
+            Choice { value: "quality", label: "Quality" },
+            Choice { value: "balanced", label: "Balanced" },
+            Choice { value: "performance", label: "Performance" },
+            Choice { value: "ultraperformance", label: "Ultra Performance" },
+        ],
+        default: "quality",
+        apply: Apply::Restart,
+    },
+    SettingMeta {
+        key: "VICTORY_DLSS_PRESET",
+        label: "DLSS Preset",
+        help: "Select the DLSS Super Resolution & Ray Reconstruction neural model.",
+        values: &[
+            Choice { value: "auto", label: "Auto" },
+            Choice { value: "default", label: "Default" },
+            Choice { value: "e", label: "E" },
+            Choice { value: "f", label: "F" },
+            Choice { value: "j", label: "J" },
+            Choice { value: "k", label: "K" },
+            Choice { value: "l", label: "L" },
+            Choice { value: "m", label: "M" },
+        ],
+        default: "auto",
+        apply: Apply::Live,
+    },
+    SettingMeta {
         key: "VICTORY_FRAMEGEN",
         label: "Frame Generation",
-        help: "Enable DLSS Frame Generation on RTX 40+ GPUs.",
+        help: "Native Multi-Frame Generation (2x/3x/4x or Dynamic target FPS) on NVIDIA RTX.",
+        values: &[
+            Choice { value: "0", label: "Off" },
+            Choice { value: "2x", label: "2x" },
+            Choice { value: "3x", label: "3x" },
+            Choice { value: "4x", label: "4x" },
+            Choice { value: "dynamic", label: "Dynamic" },
+        ],
+        default: "0",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_FRAMEGEN_TARGET",
+        label: "Dynamic FG Target",
+        help: "Target frame rate used when Frame Generation is set to Dynamic.",
+        values: &[
+            Choice { value: "120", label: "120 FPS" },
+            Choice { value: "144", label: "144 FPS" },
+            Choice { value: "165", label: "165 FPS" },
+            Choice { value: "240", label: "240 FPS" },
+        ],
+        default: "144",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_RAY_RECONSTRUCTION",
+        label: "Ray Reconstruction",
+        help: "Replace traditional ray-tracing denoisers with NVIDIA DLSS Ray Reconstruction.",
         values: &[
             Choice { value: "0", label: "Off" },
             Choice { value: "1", label: "On" },
         ],
         default: "0",
-        apply: Apply::Restart,
+        apply: Apply::Live,
     },
     SettingMeta {
         key: "VICTORY_HDR",
@@ -305,7 +366,7 @@ pub(crate) fn resolve_all(
     pending_key: Option<String>,
     startup_toast: Option<String>,
 ) -> Settings {
-    let rows = REGISTRY
+    let mut rows: Vec<ResolvedSetting> = REGISTRY
         .iter()
         .map(|meta| {
             let env_override = env(meta.key).filter(|v| !v.trim().is_empty());
@@ -326,6 +387,17 @@ pub(crate) fn resolve_all(
             }
         })
         .collect();
+    let rt_off = rows
+        .iter()
+        .find(|r| r.meta.key == "VICTORY_RAYTRACING")
+        .is_some_and(|r| r.value == "off");
+    if rt_off
+        && let Some(rr) = rows
+            .iter_mut()
+            .find(|r| r.meta.key == "VICTORY_RAY_RECONSTRUCTION")
+    {
+        rr.disabled_reason = Some("needs Ray Tracing On".to_owned());
+    }
     Settings {
         rows,
         pending_key,

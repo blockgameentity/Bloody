@@ -285,3 +285,65 @@ fn pc_graphics_settings_replace_console_profile() {
     assert_eq!(refl.values[2].label, "RT");
     assert_eq!(meta_for("VICTORY_VIGNETTE").unwrap().apply, Apply::Live);
 }
+
+#[test]
+fn dlss_mfg_and_ray_reconstruction_registry_and_rt_gating() {
+    use crate::registry::meta_for;
+
+    let fg = meta_for("VICTORY_FRAMEGEN").unwrap();
+    assert_eq!(fg.apply, Apply::Live);
+    let fg_vals: Vec<&str> = fg.values.iter().map(|c| c.value).collect();
+    assert_eq!(fg_vals, ["0", "2x", "3x", "4x", "dynamic"]);
+
+    let target = meta_for("VICTORY_FRAMEGEN_TARGET").unwrap();
+    assert_eq!(target.apply, Apply::Live);
+    let t_vals: Vec<&str> = target.values.iter().map(|c| c.value).collect();
+    assert_eq!(t_vals, ["120", "144", "165", "240"]);
+
+    let qual = meta_for("VICTORY_DLSS_QUALITY").unwrap();
+    assert_eq!(qual.apply, Apply::Restart);
+    let q_vals: Vec<&str> = qual.values.iter().map(|c| c.value).collect();
+    assert_eq!(q_vals, ["dlaa", "quality", "balanced", "performance", "ultraperformance"]);
+
+    let preset = meta_for("VICTORY_DLSS_PRESET").unwrap();
+    assert_eq!(preset.apply, Apply::Live);
+    let p_vals: Vec<&str> = preset.values.iter().map(|c| c.value).collect();
+    assert_eq!(p_vals, ["auto", "default", "e", "f", "j", "k", "l", "m"]);
+
+    let rr = meta_for("VICTORY_RAY_RECONSTRUCTION").unwrap();
+    assert_eq!(rr.apply, Apply::Live);
+
+    // When VICTORY_RAYTRACING=off, VICTORY_RAY_RECONSTRUCTION automatically gets disabled reason.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    let store_rt_off = SettingsStore::open_with_env(
+        path.clone(),
+        Capabilities::default(),
+        env_from(&[("VICTORY_RAYTRACING", "off")]),
+    )
+    .unwrap();
+    assert_eq!(
+        store_rt_off
+            .snapshot()
+            .get("VICTORY_RAY_RECONSTRUCTION")
+            .unwrap()
+            .disabled_reason
+            .as_deref(),
+        Some("needs Ray Tracing On")
+    );
+
+    let store_rt_on = SettingsStore::open_with_env(
+        path,
+        Capabilities::default(),
+        env_from(&[("VICTORY_RAYTRACING", "on")]),
+    )
+    .unwrap();
+    assert_eq!(
+        store_rt_on
+            .snapshot()
+            .get("VICTORY_RAY_RECONSTRUCTION")
+            .unwrap()
+            .disabled_reason,
+        None
+    );
+}

@@ -81,7 +81,7 @@ pub fn init() {
     };
     let store = Arc::new(store);
     let snap = store.snapshot();
-    victory_gpu::pipeline::set_vignette_enabled(snap.value("VICTORY_VIGNETTE") != Some("off"));
+    apply_snapshot_live_settings(&snap);
     let now = Instant::now();
     let mut toasts = ToastQueue::default();
     if let Some(msg) = snap.startup_toast.as_deref() {
@@ -171,9 +171,7 @@ pub fn on_frame(
         s.last_watch_poll = now;
         if let Ok(true) = s.watcher.poll(&store, now) {
             let reloaded = store.snapshot();
-            victory_gpu::pipeline::set_vignette_enabled(
-                reloaded.value("VICTORY_VIGNETTE") != Some("off"),
-            );
+            apply_snapshot_live_settings(&reloaded);
             s.toasts.push("Reloaded victory.toml", now);
         }
     }
@@ -315,6 +313,31 @@ fn apply_menu_action(
                 s.measure.begin("Vignette", now);
                 s.toasts.push(format!("Vignette: {value}"), now);
             }
+            "VICTORY_DLSS" => {
+                victory_gpu::ngx::set_dlss_enabled(value == "1" || value == "on");
+                s.measure.begin("DLSS", now);
+                s.toasts.push(format!("DLSS: {value}"), now);
+            }
+            "VICTORY_DLSS_PRESET" => {
+                victory_gpu::ngx::set_dlss_preset_name(&value);
+                s.measure.begin("DLSS Preset", now);
+                s.toasts.push(format!("DLSS Preset: {value}"), now);
+            }
+            "VICTORY_FRAMEGEN" => {
+                victory_gpu::ngx::set_framegen_mode_name(&value);
+                s.measure.begin("Frame Generation", now);
+                s.toasts.push(format!("Frame Generation: {value}"), now);
+            }
+            "VICTORY_FRAMEGEN_TARGET" => {
+                victory_gpu::ngx::set_dynamic_fg_target_name(&value);
+                s.measure.begin("Dynamic FG Target", now);
+                s.toasts.push(format!("Dynamic FG Target: {value} FPS"), now);
+            }
+            "VICTORY_RAY_RECONSTRUCTION" => {
+                victory_gpu::ngx::set_ray_reconstruction_enabled(value == "1" || value == "on");
+                s.measure.begin("Ray Reconstruction", now);
+                s.toasts.push(format!("Ray Reconstruction: {value}"), now);
+            }
             _ => {
                 s.measure.begin(key, now);
                 s.toasts.push(format!("{key} = {value}"), now);
@@ -342,6 +365,22 @@ fn apply_menu_action(
         }
         MenuAction::Opened | MenuAction::Closed | MenuAction::Redraw | MenuAction::None => {}
     }
+}
+
+fn apply_snapshot_live_settings(snap: &victory_settings::Settings) {
+    victory_gpu::pipeline::set_vignette_enabled(snap.value("VICTORY_VIGNETTE") != Some("off"));
+    victory_gpu::ngx::set_ray_tracing_enabled(snap.value("VICTORY_RAYTRACING") != Some("off"));
+    victory_gpu::ngx::set_dlss_enabled(snap.is_on("VICTORY_DLSS"));
+    if let Some(preset) = snap.value("VICTORY_DLSS_PRESET") {
+        victory_gpu::ngx::set_dlss_preset_name(preset);
+    }
+    if let Some(fg) = snap.value("VICTORY_FRAMEGEN") {
+        victory_gpu::ngx::set_framegen_mode_name(fg);
+    }
+    if let Some(target) = snap.value("VICTORY_FRAMEGEN_TARGET") {
+        victory_gpu::ngx::set_dynamic_fg_target_name(target);
+    }
+    victory_gpu::ngx::set_ray_reconstruction_enabled(snap.is_on("VICTORY_RAY_RECONSTRUCTION"));
 }
 
 #[cfg(target_os = "linux")]
@@ -488,6 +527,12 @@ mod tests {
             "Reflections",
             "Volumetrics",
             "Vignette",
+            "DLSS Super Resolution",
+            "DLSS Quality",
+            "DLSS Preset",
+            "Frame Generation",
+            "Dynamic FG Target",
+            "Ray Reconstruction",
         ] {
             assert!(labels.contains(&wanted), "missing row {wanted} in {labels:?}");
         }

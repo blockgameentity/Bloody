@@ -7,6 +7,7 @@
 //! On/Off + preset switches.
 
 pub mod dlss_fg;
+pub mod dlss_rr;
 pub mod dlss_sr;
 pub mod loader;
 #[cfg(test)]
@@ -22,7 +23,8 @@ use crate::streamline::plan::{
     COLOUR, DEPTH, EXPOSURE, MOTION, Mode, OUTPUT, Taken, UpscaleDispatch,
 };
 
-use dlss_fg::{DlssFgContext, ReflexController};
+use dlss_fg::{DlssFgContext, DynamicFgTarget, FrameGenMode, ReflexController};
+use dlss_rr::{DlssRrConfig, DlssRrContext, RrPreset};
 use dlss_sr::{DlssPreset, DlssSrConfig, DlssSrContext, SrEvalInputs, VK_IMAGE_USAGE_STORAGE_BIT};
 use loader::{LoadError, NgxLibrary};
 
@@ -49,11 +51,12 @@ impl Capability {
     }
 }
 
-/// Combined Super Resolution + Frame Generation capability summary.
+/// Combined Super Resolution + Frame Generation + Ray Reconstruction capability summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NgxCapabilities {
     pub sr: Capability,
     pub fg: Capability,
+    pub rr: Capability,
 }
 
 /// Vulkan image + view descriptor validated before NGX dispatch.
@@ -77,10 +80,14 @@ impl ImageInputDesc {
 pub struct NgxStatus {
     pub dlss_enabled: bool,
     pub framegen_enabled: bool,
+    pub fg_mode: FrameGenMode,
+    pub rr_enabled: bool,
     pub sr_ready: bool,
     pub fg_ready: bool,
+    pub rr_ready: bool,
     pub sr_dispatches: u64,
     pub sr_recreations: u64,
+    pub rr_dispatches: u64,
     pub fg_frames: u64,
     pub forwarded_to_title: u64,
 }
@@ -133,6 +140,8 @@ impl NgxEnvConfig {
 struct NgxRuntime {
     sr_cfg: Mutex<DlssSrConfig>,
     sr_ctx: Mutex<DlssSrContext>,
+    rr_cfg: Mutex<DlssRrConfig>,
+    rr_ctx: Mutex<DlssRrContext>,
     fg_ctx: Mutex<DlssFgContext>,
     reflex: Mutex<ReflexController>,
     lib: Mutex<Option<Arc<NgxLibrary>>>,
@@ -145,6 +154,8 @@ impl Default for NgxRuntime {
         Self {
             sr_cfg: Mutex::new(DlssSrConfig::default()),
             sr_ctx: Mutex::new(DlssSrContext::default()),
+            rr_cfg: Mutex::new(DlssRrConfig::default()),
+            rr_ctx: Mutex::new(DlssRrContext::default()),
             fg_ctx: Mutex::new(DlssFgContext::default()),
             reflex: Mutex::new(ReflexController::default()),
             lib: Mutex::new(None),
@@ -158,6 +169,8 @@ static RUNTIME: OnceLock<NgxRuntime> = OnceLock::new();
 static SERVING: AtomicBool = AtomicBool::new(false);
 static DLSS_ENABLED: AtomicBool = AtomicBool::new(false);
 static FRAMEGEN_ENABLED: AtomicBool = AtomicBool::new(false);
+static RR_ENABLED: AtomicBool = AtomicBool::new(false);
+static RAY_TRACING_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -221,6 +234,7 @@ pub fn probe_capabilities(
     present_id_wait_enabled: bool,
     ngx_load_error: Option<&LoadError>,
 ) -> NgxCapabilities {
+    let rt_on = RAY_TRACING_ENABLED.load(Acquire);
     NgxCapabilities {
         sr: dlss_sr::probe_capability(vendor_id, ngx_extensions_enabled, ngx_load_error),
         fg: dlss_fg::probe_fg_capability(
@@ -231,6 +245,13 @@ pub fn probe_capabilities(
             present_id_wait_enabled,
             ngx_load_error,
         ),
+        rr: dlss_rr::probe_rr_capability(
+            rt_on,
+            vendor_id,
+            ngx_extensions_enabled,
+            ngx_load_error,
+            dlss_rr::dlssd_library_present(),
+        ),
     }
 }
 
@@ -240,6 +261,7 @@ pub fn current_capabilities() -> NgxCapabilities {
     }
     let err = runtime().load_error.lock().clone();
     let err_ref = err.as_ref();
+    let rt_on = RAY_TRACING_ENABLED.load(Acquire);
     NgxCapabilities {
         sr: Capability::Disabled(
             err_ref
@@ -249,16 +271,30 @@ pub fn current_capabilities() -> NgxCapabilities {
         fg: Capability::Disabled(
             err_ref
                 .map(LoadError::disabled_reason)
-                .unwrap_or("needs an RTX 40 or newer"),
+                .unwrap_or("needs an NVIDIA RTX card"),
         ),
+        rr: Capability::Disabled(if !rt_on {
+            "needs Ray Tracing On"
+        } else {
+            err_ref
+                .map(LoadError::disabled_reason)
+                .unwrap_or("needs an NVIDIA RTX card")
+        }),
     }
+}
+
+fn update_serving() {
+    SERVING.store(
+        DLSS_ENABLED.load(Acquire) || FRAMEGEN_ENABLED.load(Acquire) || RR_ENABLED.load(Acquire),
+        Release,
+    );
 }
 
 /// Live DLSS Super Resolution toggle.
 pub fn set_dlss_enabled(enabled: bool) {
     DLSS_ENABLED.store(enabled, Release);
     runtime().sr_cfg.lock().enabled = enabled;
-    SERVING.store(enabled || FRAMEGEN_ENABLED.load(Acquire), Release);
+    update_serving();
 }
 
 /// Live DLSS preset selector.
@@ -266,11 +302,57 @@ pub fn set_dlss_preset(preset: DlssPreset) {
     runtime().sr_cfg.lock().preset = preset;
 }
 
-/// Live DLSS-G 2x Frame Generation toggle.
+/// Live DLSS preset selector by setting name (`auto`, `default`, `e`..`m`).
+pub fn set_dlss_preset_name(name: &str) {
+    if let Some(p) = DlssPreset::from_name(name) {
+        set_dlss_preset(p);
+    }
+    if let Some(rr_p) = RrPreset::from_name(name) {
+        runtime().rr_cfg.lock().preset = rr_p;
+    }
+}
+
+/// Live MFG toggle (`Off` vs `X2`).
 pub fn set_framegen_enabled(enabled: bool) {
-    FRAMEGEN_ENABLED.store(enabled, Release);
-    runtime().fg_ctx.lock().set_enabled(enabled);
-    SERVING.store(enabled || DLSS_ENABLED.load(Acquire), Release);
+    set_framegen_mode(if enabled {
+        FrameGenMode::X2
+    } else {
+        FrameGenMode::Off
+    });
+}
+
+/// Live MFG mode selector (`Off | 2x | 3x | 4x | Dynamic`).
+pub fn set_framegen_mode(mode: FrameGenMode) {
+    FRAMEGEN_ENABLED.store(mode.is_enabled(), Release);
+    runtime().fg_ctx.lock().set_mode(mode);
+    update_serving();
+}
+
+/// Live MFG mode selector by setting value (`0`, `2x`, `3x`, `4x`, `dynamic`).
+pub fn set_framegen_mode_name(name: &str) {
+    if let Some(mode) = FrameGenMode::from_name(name) {
+        set_framegen_mode(mode);
+    }
+}
+
+/// Live Dynamic MFG target FPS selector (`120`, `144`, `165`, `240`).
+pub fn set_dynamic_fg_target_name(name: &str) {
+    if let Some(target) = DynamicFgTarget::from_name(name) {
+        runtime().fg_ctx.lock().set_dynamic_target(target);
+    }
+}
+
+/// Updates whether hardware Ray Tracing is active (required by DLSS-RR).
+pub fn set_ray_tracing_enabled(enabled: bool) {
+    RAY_TRACING_ENABLED.store(enabled, Release);
+    runtime().rr_cfg.lock().ray_tracing_enabled = enabled;
+}
+
+/// Live DLSS Ray Reconstruction toggle.
+pub fn set_ray_reconstruction_enabled(enabled: bool) {
+    RR_ENABLED.store(enabled, Release);
+    runtime().rr_cfg.lock().enabled = enabled;
+    update_serving();
 }
 
 pub fn serving() -> bool {
@@ -408,15 +490,20 @@ pub fn status_snapshot() -> NgxStatus {
     let rt = runtime();
     let caps = current_capabilities();
     let (sr_dispatches, sr_recreations) = rt.sr_ctx.lock().stats();
-    let fg_frames = rt.fg_ctx.lock().interpolated_count();
+    let (rr_dispatches, _) = rt.rr_ctx.lock().stats();
+    let fg = rt.fg_ctx.lock();
     NgxStatus {
         dlss_enabled: DLSS_ENABLED.load(Acquire),
         framegen_enabled: FRAMEGEN_ENABLED.load(Acquire),
+        fg_mode: fg.mode(),
+        rr_enabled: RR_ENABLED.load(Acquire),
         sr_ready: caps.sr.is_ready(),
         fg_ready: caps.fg.is_ready(),
+        rr_ready: caps.rr.is_ready(),
         sr_dispatches,
         sr_recreations,
-        fg_frames,
+        rr_dispatches,
+        fg_frames: fg.interpolated_count(),
         forwarded_to_title: FORWARDED.load(Relaxed),
     }
 }

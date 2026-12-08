@@ -28,7 +28,11 @@ pub enum DlssPreset {
 
 impl DlssPreset {
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match plan::preset(name)? {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "auto" {
+            return Some(Self::Default);
+        }
+        Some(match plan::preset(&lower)? {
             0 => Self::Default,
             5 => Self::E,
             6 => Self::F,

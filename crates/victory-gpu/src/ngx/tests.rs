@@ -9,7 +9,12 @@ use crate::streamline::plan::{
 };
 
 use super::dlss_fg::{
-    DlssFgContext, FgValidationError, is_rtx_40_or_newer_name, probe_fg_capability,
+    DlssFgContext, DynamicFgController, DynamicFgTarget, FgValidationError, FrameGenMode,
+    is_rtx_card_name, probe_fg_capability, subframe_present_intervals,
+};
+use super::dlss_rr::{
+    DlssRrConfig, DlssRrContext, NGX_FEATURE_RAY_RECONSTRUCTION, RrEvalInputs, RrPreset,
+    RrValidationError, probe_rr_capability, validate_and_build_rr_params,
 };
 use super::dlss_sr::{
     DlssPreset, DlssSrConfig, DlssSrContext, FeatureSpec, SrEvalInputs, VK_IMAGE_USAGE_STORAGE_BIT,
@@ -101,32 +106,131 @@ fn honest_capability_reasons_for_sr_and_fg() {
         Capability::Disabled("reinstall")
     );
 
-    // Older RTX 30/20 card -> FG says needs an RTX 40 or newer, SR is ready!
+    // Native MFG Unlocker: RTX 20 / 30 / 40 / 50 all unlock cleanly; GTX / non-NVIDIA fall back honestly!
     assert_eq!(probe_capability(NVIDIA_VENDOR_ID, true, None), Capability::Ready);
+    for rtx_card in [
+        "NVIDIA GeForce RTX 2070 SUPER",
+        "NVIDIA GeForce RTX 3080",
+        "NVIDIA GeForce RTX 4090",
+        "NVIDIA GeForce RTX 5090",
+    ] {
+        assert_eq!(
+            probe_fg_capability(NVIDIA_VENDOR_ID, rtx_card, true, true, true, None),
+            Capability::Ready,
+            "expected MFG unlocked on {rtx_card}"
+        );
+    }
     assert_eq!(
         probe_fg_capability(
             NVIDIA_VENDOR_ID,
-            "NVIDIA GeForce RTX 3080",
+            "NVIDIA GeForce GTX 1660 Ti",
             true,
             true,
             true,
             None,
         ),
-        Capability::Disabled("needs an RTX 40 or newer")
+        Capability::Disabled("needs an NVIDIA RTX card")
+    );
+    assert!(is_rtx_card_name("NVIDIA GeForce RTX 2080 Ti"));
+    assert!(!is_rtx_card_name("NVIDIA GeForce GTX 1080"));
+}
+
+#[test]
+fn mfg_multi_frame_counts_dynamic_hysteresis_and_subframe_pacing() {
+    assert_eq!(FrameGenMode::multi_frame_count(2), 1);
+    assert_eq!(FrameGenMode::multi_frame_count(3), 2);
+    assert_eq!(FrameGenMode::multi_frame_count(4), 3);
+    assert_eq!(FrameGenMode::from_name("3x"), Some(FrameGenMode::X3));
+    assert_eq!(FrameGenMode::from_name("4x"), Some(FrameGenMode::X4));
+    assert_eq!(FrameGenMode::from_name("dynamic"), Some(FrameGenMode::Dynamic));
+
+    // Evenly spaced sub-frame intervals across 1..=4x
+    let intervals_4x = subframe_present_intervals(16.0, 4);
+    assert_eq!(intervals_4x.len(), 4);
+    assert!((intervals_4x[0] - 0.0).abs() < 1e-4);
+    assert!((intervals_4x[1] - 4.0).abs() < 1e-4);
+    assert!((intervals_4x[2] - 8.0).abs() < 1e-4);
+    assert!((intervals_4x[3] - 12.0).abs() < 1e-4);
+
+    // Dynamic MFG with 144 FPS target (~6.94 ms display budget):
+    let mut dyn_ctrl = DynamicFgController::default();
+    dyn_ctrl.target = DynamicFgTarget::Fps144;
+    // 25 ms render time misses 6.94 ms even at 2x (12.5 ms) -> escalates to 3x, then 4x after cooldown!
+    assert_eq!(dyn_ctrl.update(25.0), 2);
+    for _ in 0..12 {
+        assert_eq!(dyn_ctrl.update(25.0), 2, "hysteresis must hold during cooldown");
+    }
+    assert_eq!(dyn_ctrl.update(25.0), 3);
+
+    // Once render drops to 4.5 ms (< 0.85 * 6.94 ms even at 1x/2x), steps back down after cooldown.
+    for _ in 0..30 {
+        dyn_ctrl.update(4.5);
+    }
+    assert_eq!(dyn_ctrl.generated_count(), 1);
+}
+
+#[test]
+fn dlss_ray_reconstruction_validates_inputs_and_requires_ray_tracing() {
+    let missing = LoadError::MissingLibrary("missing".to_owned());
+    assert_eq!(
+        probe_rr_capability(false, NVIDIA_VENDOR_ID, true, None, true),
+        Capability::Disabled("needs Ray Tracing On")
     );
     assert_eq!(
-        probe_fg_capability(
-            NVIDIA_VENDOR_ID,
-            "NVIDIA GeForce RTX 4090",
-            true,
-            true,
-            true,
-            None,
-        ),
+        probe_rr_capability(true, 0x1002, false, None, true),
+        Capability::Disabled("needs an NVIDIA RTX card")
+    );
+    assert_eq!(
+        probe_rr_capability(true, NVIDIA_VENDOR_ID, true, Some(&missing), false),
+        Capability::Disabled("not installed — Get")
+    );
+    assert_eq!(
+        probe_rr_capability(true, NVIDIA_VENDOR_ID, true, None, true),
         Capability::Ready
     );
-    assert!(is_rtx_40_or_newer_name("NVIDIA GeForce RTX 5090"));
-    assert!(!is_rtx_40_or_newer_name("NVIDIA GeForce RTX 2070 SUPER"));
+
+    let r = [1706, 960];
+    let o = [2560, 1440];
+    let inputs = RrEvalInputs {
+        colour: img(0x10, VK_FMT_R16G16B16A16_SFLOAT, r, 0),
+        depth: img(0x20, VK_FMT_D32_SFLOAT, r, 0),
+        motion_vectors: img(0x30, VK_FMT_R16G16_SFLOAT, r, 0),
+        exposure: None,
+        diffuse_albedo: img(0x40, VK_FMT_R16G16B16A16_SFLOAT, r, 0),
+        specular_albedo: img(0x50, VK_FMT_R16G16B16A16_SFLOAT, r, 0),
+        normals: img(0x60, VK_FMT_R16G16B16A16_SFLOAT, r, 0),
+        roughness: img(0x70, VK_FMT_R16G16B16A16_SFLOAT, r, 0),
+        output: img(0x80, VK_FMT_R16G16B16A16_SFLOAT, o, VK_IMAGE_USAGE_STORAGE_BIT),
+        camera: sample_camera(r, o, FFX_HIGH_DYNAMIC_RANGE | FFX_DEPTH_INVERTED),
+        pre_exposure: 1.0,
+    };
+    let mut cfg = DlssRrConfig {
+        enabled: true,
+        ray_tracing_enabled: false,
+        preset: RrPreset::D,
+        ..DlssRrConfig::default()
+    };
+    assert_eq!(
+        validate_and_build_rr_params(&inputs, &cfg),
+        Err(RrValidationError::RayTracingDisabled)
+    );
+    cfg.ray_tracing_enabled = true;
+    let block = validate_and_build_rr_params(&inputs, &cfg).expect("valid RR inputs");
+    assert_eq!(block.feature_id, NGX_FEATURE_RAY_RECONSTRUCTION);
+    assert_eq!(block.rr_preset, RrPreset::D.raw());
+
+    let mut no_storage = inputs;
+    no_storage.output.usage = 0;
+    assert_eq!(
+        validate_and_build_rr_params(&no_storage, &cfg),
+        Err(RrValidationError::OutputMissingStorageUsage)
+    );
+
+    let mut rr_ctx = DlssRrContext::default();
+    assert_eq!(rr_ctx.prepare_for_block(&block), (true, false));
+    assert_eq!(rr_ctx.prepare_for_block(&block), (false, false));
+    rr_ctx.note_evaluation();
+    assert_eq!(rr_ctx.stats(), (1, 0));
 }
 
 #[test]

@@ -39,6 +39,18 @@ pub static DLSS_SDK: ComponentManifest = ComponentManifest {
     min_driver_version: "550.00",
 };
 
+/// Pinned NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd`) SDK component metadata.
+pub static DLSS_RR_SDK: ComponentManifest = ComponentManifest {
+    name: "dlss-rr",
+    version: "310.2.1",
+    file_name: "dlss-rr-310.2.1.tar.gz",
+    url: "https://github.com/NVIDIA/DLSS/archive/refs/tags/v310.2.1.tar.gz",
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+    size_bytes: 0,
+    licence_url: "https://github.com/NVIDIA/DLSS/blob/v310.2.1/LICENSE.txt",
+    min_driver_version: "550.00",
+};
+
 /// Lifecycle state reported via [`DownloadStatus`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadState {
