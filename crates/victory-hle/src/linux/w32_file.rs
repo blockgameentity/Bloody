@@ -18,6 +18,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use victory_loader::linux::teb;
 
@@ -144,7 +145,16 @@ struct File {
     path: PathBuf,
 }
 
-static FILES: parking_lot::Mutex<Vec<Option<File>>> = parking_lot::Mutex::new(Vec::new());
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: a descriptor this module opened and owned.
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+static FILES: parking_lot::RwLock<Vec<Option<Arc<File>>>> = parking_lot::RwLock::new(Vec::new());
 static SCANS: parking_lot::Mutex<Vec<Option<Scan>>> = parking_lot::Mutex::new(Vec::new());
 
 /// A directory scan: every entry's name, and how far the title has read.
@@ -159,40 +169,47 @@ const FIRST: usize = 0x2_0000;
 const STRIDE: usize = 4;
 
 fn make(file: Option<File>) -> usize {
-    let mut table = FILES.lock();
+    let entry = file.map(Arc::new);
+    let mut table = FILES.write();
     let index = match table.iter().position(Option::is_none) {
         Some(index) => {
-            table[index] = file;
+            table[index] = entry;
             index
         }
         None => {
-            table.push(file);
+            table.push(entry);
             table.len() - 1
         }
     };
     FIRST + index * STRIDE
 }
 
-fn with_file<R>(handle: usize, body: impl FnOnce(&mut File) -> R) -> Option<R> {
+fn with_file<R>(handle: usize, body: impl FnOnce(&File) -> R) -> Option<R> {
     if handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
         return None;
     }
-    let mut table = FILES.lock();
-    let file = table.get_mut((handle - FIRST) / STRIDE)?.as_mut()?;
-    Some(body(file))
+    // Clone the `Arc<File>` under a brief shared read lock and drop the lock
+    // before running blocking `pread`/`read`/`pwrite`/`write`/`fsync` syscalls.
+    let file = FILES
+        .read()
+        .get((handle - FIRST) / STRIDE)?
+        .as_ref()?
+        .clone();
+    Some(body(&file))
 }
 
 fn close(handle: usize) {
     if handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
         return;
     }
-    let mut table = FILES.lock();
-    if let Some(slot) = table.get_mut((handle - FIRST) / STRIDE) {
-        if let Some(file) = slot.take() {
-            // SAFETY: a descriptor this module opened.
-            unsafe { libc::close(file.fd) };
-        }
-    }
+    let removed = {
+        let mut table = FILES.write();
+        table
+            .get_mut((handle - FIRST) / STRIDE)
+            .and_then(Option::take)
+    };
+    // Drop outside the table lock so `libc::close` never blocks other threads.
+    drop(removed);
 }
 
 /// A title path as a host path.
@@ -608,7 +625,15 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: usize, size: *mut i64) -> i32
         return 0;
     }
     let got = with_file(handle, |file| {
-        std::fs::metadata(&file.path).ok().map(|m| m.len())
+        // SAFETY: `file.fd` is a valid open descriptor owned by `Arc<File>`.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(file.fd, &mut st) == 0 {
+                Some(st.st_size as u64)
+            } else {
+                None
+            }
+        }
     });
     match got.flatten() {
         Some(len) => {
@@ -1558,5 +1583,72 @@ mod tests {
         assert!(open_flags(GENERIC_READ, OPEN_EXISTING).is_some_and(|f| f & libc::O_TRUNC == 0));
         assert!(open_flags(GENERIC_WRITE, CREATE_ALWAYS).is_some_and(|f| f & libc::O_CREAT != 0));
         assert!(open_flags(GENERIC_READ, 9).is_none(), "not a disposition");
+    }
+
+    #[test]
+    fn concurrent_overlapped_reads_and_fstat_file_size_work() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let payload: Vec<u8> = (0..8192u32).map(|i| (i * 17) as u8).collect();
+        tmp.write_all(&payload).expect("write");
+        tmp.flush().expect("flush");
+
+        let path_w: Vec<u16> = tmp
+            .path()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: valid NUL-terminated UTF-16 path.
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                GENERIC_READ,
+                0,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        assert_ne!(handle, INVALID);
+
+        let mut size = 0i64;
+        // SAFETY: valid handle and out pointer.
+        assert_eq!(unsafe { GetFileSizeEx(handle, &mut size) }, 1);
+        assert_eq!(size as usize, payload.len());
+
+        let expected = std::sync::Arc::new(payload);
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let expected = expected.clone();
+                s.spawn(move || {
+                    let off = (t * 1024) as u32;
+                    let mut buf = vec![0u8; 1024];
+                    let mut read = 0u32;
+                    let mut ov = Overlapped {
+                        internal: 0,
+                        internal_high: 0,
+                        offset: off,
+                        offset_high: 0,
+                        h_event: 0,
+                    };
+                    // SAFETY: valid handle, buffer, and OVERLAPPED struct.
+                    let ok = unsafe {
+                        ReadFile(
+                            handle,
+                            buf.as_mut_ptr(),
+                            1024,
+                            &mut read,
+                            (&raw mut ov).cast(),
+                        )
+                    };
+                    assert_eq!(ok, 1);
+                    assert_eq!(read, 1024);
+                    assert_eq!(buf, &expected[off as usize..off as usize + 1024]);
+                });
+            }
+        });
+        close(handle);
     }
 }

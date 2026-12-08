@@ -30,7 +30,7 @@ const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
 const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
-const PAGE_DESTINATION: u64 = 1 << 21;
+pub(super) const PAGE_DESTINATION: u64 = 1 << 21;
 pub(super) const MEMORY_SOURCE: u64 = 1 << 22;
 /// The largest single transfer a request may describe. A title's own reads are
 /// tens of KiB; anything near this is a request read through the wrong offsets.
@@ -40,6 +40,16 @@ thread_local! {
     /// Reusable per-worker decode buffer so 100k DirectStorage reads never
     /// allocate/zero-fill or mmap/munmap per chunk.
     static DST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-worker source buffer for un-coalesced reads.
+    static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-worker intermediate buffer for chained zlib -> BCPack reads.
+    static MID_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-worker zlib inflater (~40 KiB window + Huffman tables):
+    /// `reset(true)` avoids allocating/zeroing/freeing it on every 64 KiB read.
+    static INFLATER: std::cell::RefCell<zlib_rs::Inflate> =
+        std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+    /// Per-worker read counter to throttle `trim_thread_soon` clock checks.
+    static READS_SINCE_TRIM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn coalesce_enabled() -> bool {
@@ -175,19 +185,21 @@ fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
         return Vec::new();
     }
 
+    if spans.len() > 2 {
+        for span in &spans {
+            advise_willneed(
+                file_of(span.file as *const c_void),
+                span.start,
+                (span.end - span.start) as usize,
+            );
+        }
+    }
+
     let read_span = |span: &Span| -> Option<std::sync::Arc<Vec<u8>>> {
         let started = Instant::now();
         let file = file_of(span.file as *const c_void);
         let len = (span.end - span.start) as usize;
-        let mut buf = vec![0u8; len];
-        let mut done = 0usize;
-        while done < len {
-            match file.read_at(&mut buf[done..], span.start + done as u64) {
-                Ok(0) => return None,
-                Ok(n) => done += n,
-                Err(_) => return None,
-            }
-        }
+        let buf = read_exact_at_vec(file, span.start, len).ok()?;
         lap(Phase::Read, started);
         Some(std::sync::Arc::new(buf))
     };
@@ -222,10 +234,51 @@ fn execute_read(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i3
             u64::from(req.destination_size),
         );
     }
-    // Each `dstorage-0..15` worker holds a thread-local mimalloc heap; purge it
-    // every 2 s per worker so temporary source/decode Vecs return to the OS.
-    victory_core::arena::trim_thread_soon();
+    // Each `dstorage-0..15` worker holds a thread-local mimalloc heap; check
+    // the 2 s purge timer once every 64 reads per worker instead of calling
+    // `Instant::now()` on every single read.
+    let should_trim = READS_SINCE_TRIM.with(|cell| {
+        let n = cell.get().wrapping_add(1);
+        cell.set(n);
+        (n & 63) == 0
+    });
+    if should_trim {
+        victory_core::arena::trim_thread_soon();
+    }
     done
+}
+
+fn with_source<R>(
+    req: &Request,
+    prefetched: Option<&Prefetched>,
+    src_len: usize,
+    f: impl FnOnce(&[u8]) -> Result<R, i32>,
+) -> Result<R, i32> {
+    if let Some(pre) = prefetched {
+        return f(pre.slice());
+    }
+    if req.options & MEMORY_SOURCE != 0 {
+        if req.source.is_null() {
+            return Err(E_INVALIDARG);
+        }
+        // Zero-copy slice straight from guest memory when `MEMORY_SOURCE` is set.
+        // SAFETY: guest memory source holds `src_len` readable bytes.
+        let slice = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), src_len) };
+        return f(slice);
+    }
+    SRC_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < src_len {
+            buf.resize(src_len, 0);
+        }
+        let read_res = read_source(req, &mut buf[..src_len]);
+        let res = match read_res {
+            Ok(()) => f(&buf[..src_len]),
+            Err(e) => Err(e),
+        };
+        shrink_scratch(&mut buf);
+        res
+    })
 }
 
 fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i32> {
@@ -266,97 +319,101 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
         return Ok(());
     }
 
-    let mut owned_src;
-    let src: &[u8] = if let Some(pre) = prefetched {
-        pre.slice()
-    } else {
-        owned_src = vec![0u8; src_len];
-        read_source(req, &mut owned_src)?;
-        &owned_src
-    };
-    let decoding = if prefetched.is_some() {
-        started
-    } else {
-        lap(Phase::Read, started)
-    };
-
-    if use_zlib || bc_fmt != 0 {
-        // The console's order is zlib then BCPack. Only the compressed input
-        // to that second decoder needs an intermediate allocation.
-        let mid = if use_zlib && bc_fmt != 0 {
-            Some(inflate_to_vec(
-                &src,
-                req.intermediate_size.max(req.destination_size) as usize,
-            )?)
+    with_source(req, prefetched, src_len, |src| {
+        let decoding = if prefetched.is_some() {
+            started
         } else {
-            None
-        };
-        let source = mid.as_deref().unwrap_or(&src);
-        let decode = |out: &mut [u8]| -> Result<usize, i32> {
-            if bc_fmt != 0 {
-                unpack_bcpack(source, bc_fmt, out)?;
-                Ok(out.len())
-            } else {
-                inflate_zlib(source, out)
-            }
+            lap(Phase::Read, started)
         };
 
-        if !pages {
-            // SAFETY: as above; the decoder writes at most `destination_size` bytes.
-            let out =
-                unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len) };
-            let written = decode(out)?;
-            if (req.options & MEMORY_SOURCE) == 0 && !req.source.is_null() {
-                super::provenance::record(
-                    req.destination as u64,
-                    req.source as u64,
-                    req.offset,
-                    written as u32,
-                    bc_fmt,
-                );
+        if use_zlib || bc_fmt != 0 {
+            let run_stage2 = |source: &[u8]| -> Result<(), i32> {
+                let decode = |out: &mut [u8]| -> Result<usize, i32> {
+                    if bc_fmt != 0 {
+                        unpack_bcpack(source, bc_fmt, out)?;
+                        Ok(out.len())
+                    } else {
+                        inflate_zlib(source, out)
+                    }
+                };
+
+                if !pages {
+                    // SAFETY: as above; the decoder writes at most `destination_size` bytes.
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), dst_len)
+                    };
+                    let written = decode(out)?;
+                    if (req.options & MEMORY_SOURCE) == 0 && !req.source.is_null() {
+                        super::provenance::record(
+                            req.destination as u64,
+                            req.source as u64,
+                            req.offset,
+                            written as u32,
+                            bc_fmt,
+                        );
+                    }
+                    lap(Phase::Decode, decoding);
+                    bytes(src_len, written);
+                    return Ok(());
+                }
+
+                // Decode into a thread-local scratch buffer and copy directly into the
+                // physical memfd (no per-read mmap/munmap TLB shootdowns).
+                let mut res = Ok(());
+                DST_SCRATCH.with(|cell| {
+                    let mut out = cell.borrow_mut();
+                    if out.len() < dst_len {
+                        out.resize(dst_len, 0);
+                    }
+                    match decode(&mut out[..dst_len]) {
+                        Ok(written) => {
+                            let writing = lap(Phase::Decode, decoding);
+                            bytes(src_len, written);
+                            res = write_pages(req, &out[..written]);
+                            lap(Phase::Write, writing);
+                        }
+                        Err(e) => res = Err(e),
+                    }
+                    shrink_scratch(&mut out);
+                });
+                res
+            };
+
+            // The console's order is zlib then BCPack. Reuse `MID_SCRATCH` for the
+            // intermediate inflated buffer instead of allocating a fresh Vec per read.
+            if use_zlib && bc_fmt != 0 {
+                let cap = req.intermediate_size.max(req.destination_size) as usize;
+                return MID_SCRATCH.with(|cell| {
+                    let mut mid = cell.borrow_mut();
+                    if mid.len() < cap {
+                        mid.resize(cap, 0);
+                    }
+                    let res = match inflate_zlib(src, &mut mid[..cap]) {
+                        Ok(n) => run_stage2(&mid[..n]),
+                        Err(e) => Err(e),
+                    };
+                    shrink_scratch(&mut mid);
+                    res
+                });
             }
-            lap(Phase::Decode, decoding);
-            bytes(src_len, written);
-            return Ok(());
+            return run_stage2(src);
         }
 
-        // Decode into a thread-local scratch buffer and copy directly into the
-        // physical memfd (no per-read mmap/munmap TLB shootdowns).
-        let mut res = Ok(());
-        DST_SCRATCH.with(|cell| {
-            let mut out = cell.borrow_mut();
-            if out.len() < dst_len {
-                out.resize(dst_len, 0);
-            }
-            match decode(&mut out[..dst_len]) {
-                Ok(written) => {
-                    let writing = lap(Phase::Decode, decoding);
-                    bytes(src_len, written);
-                    res = write_pages(req, &out[..written]);
-                    lap(Phase::Write, writing);
-                }
-                Err(e) => res = Err(e),
-            }
-            shrink_scratch(&mut out);
-        });
-        return res;
-    }
-
-    let payload = src;
-    let writing = lap(Phase::Decode, decoding);
-    let write_len = payload.len().min(dst_len);
-    bytes(src_len, write_len);
-    if pages {
-        let res = write_pages(req, &payload[..write_len]);
+        let writing = lap(Phase::Decode, decoding);
+        let write_len = src.len().min(dst_len);
+        bytes(src_len, write_len);
+        if pages {
+            let res = write_pages(req, &src[..write_len]);
+            lap(Phase::Write, writing);
+            return res;
+        }
+        // SAFETY: guest destination buffer holds at least `destination_size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), req.destination.cast::<u8>(), write_len);
+        }
         lap(Phase::Write, writing);
-        return res;
-    }
-    // SAFETY: guest destination buffer holds at least `destination_size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(payload.as_ptr(), req.destination.cast::<u8>(), write_len);
-    }
-    lap(Phase::Write, writing);
-    Ok(())
+        Ok(())
+    })
 }
 
 fn shrink_scratch(out: &mut Vec<u8>) {
@@ -435,44 +492,106 @@ fn file_of(source: *const c_void) -> &'static DStorageFile {
     &unsafe { &*source.cast::<Instance<DStorageFile>>() }.state
 }
 
-/// Inflates into a new buffer of at most `capacity` bytes, cut to what came out.
-fn inflate_to_vec(source: &[u8], capacity: usize) -> Result<Vec<u8>, i32> {
-    let mut out = vec![0u8; capacity];
-    let n = inflate_zlib(source, &mut out)?;
-    out.truncate(n);
-    Ok(out)
+/// Reads `len` bytes from `file` at `offset` without pre-zeroing the buffer on Linux.
+fn read_exact_at_vec(file: &DStorageFile, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.file.as_raw_fd();
+        let mut buf = Vec::<u8>::with_capacity(len);
+        let mut done = 0usize;
+        while done < len {
+            // SAFETY: `buf` has `len - done` writable spare bytes starting at `done`.
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    buf.as_mut_ptr().add(done).cast(),
+                    len - done,
+                    (offset + done as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            done += n as usize;
+        }
+        // SAFETY: `pread` initialized all `len` bytes.
+        unsafe { buf.set_len(len) };
+        Ok(buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut buf = vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            match file.read_at(&mut buf[done..], offset + done as u64)? {
+                0 => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                n => done += n,
+            }
+        }
+        Ok(buf)
+    }
+}
+
+/// Advises the OS page cache to prefetch `[offset, offset + len)`.
+fn advise_willneed(file: &DStorageFile, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: advisory hint on a live open file descriptor.
+        unsafe {
+            libc::posix_fadvise(
+                file.file.as_raw_fd(),
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
 }
 
 pub(super) fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let out_len = out.len();
-    let mut scratch = [0u8; 1];
-    let dest = if out_len == 0 { &mut scratch[..] } else { out };
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    let status = loop {
-        match state.decompress(
-            &source[in_pos..],
-            &mut dest[out_pos..],
-            zlib_rs::InflateFlush::NoFlush,
-        ) {
-            Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-            Ok(zlib_rs::Status::Ok) => {
-                let next_in = state.total_in() as usize;
-                let next_out = state.total_out() as usize;
-                if next_in == in_pos && next_out == out_pos {
-                    break Ok(zlib_rs::Status::BufError);
+    INFLATER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.reset(true);
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        let status = loop {
+            match state.decompress(
+                &source[in_pos..],
+                &mut dest[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            ) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = state.total_in() as usize;
+                    let next_out = state.total_out() as usize;
+                    if next_in == in_pos && next_out == out_pos {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    in_pos = next_in;
+                    out_pos = next_out;
                 }
-                in_pos = next_in;
-                out_pos = next_out;
+                other => break other,
             }
-            other => break other,
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            _ => Err(INVALID_DATA),
         }
-    };
-    let written = state.total_out() as usize;
-    match status {
-        Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-        _ => Err(INVALID_DATA),
-    }
+    })
 }
 
 fn bcpack_tables() -> Result<&'static Tables, i32> {
@@ -748,5 +867,39 @@ mod tests {
         spike.resize(8 << 20, 1);
         shrink_scratch(&mut spike);
         assert_eq!(spike.capacity(), 256 << 10);
+    }
+
+    #[test]
+    fn reusable_inflater_recovers_after_corrupt_stream_and_reads_varied_sizes() {
+        let small: Vec<u8> = (0..137u32).map(|i| (i * 7) as u8).collect();
+        let big: Vec<u8> = (0..65536u32).map(|i| ((i * 19) >> 2) as u8).collect();
+        let small_z = deflate(&small);
+        let big_z = deflate(&big);
+
+        let mut out = vec![0u8; 65536];
+        assert_eq!(inflate_zlib(&small_z, &mut out[..small.len()]), Ok(small.len()));
+        assert_eq!(&out[..small.len()], &small[..]);
+
+        // Corrupt input must fail cleanly and leave the thread-local inflater usable.
+        assert_eq!(inflate_zlib(&[0xde, 0xad, 0xbe, 0xef], &mut out[..64]), Err(INVALID_DATA));
+
+        assert_eq!(inflate_zlib(&big_z, &mut out), Ok(big.len()));
+        assert_eq!(&out[..], &big[..]);
+    }
+
+    #[test]
+    fn read_exact_at_vec_reads_exact_range_and_detects_eof() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let payload: Vec<u8> = (0..16384u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        tmp.write_all(&payload).expect("write");
+        tmp.flush().expect("flush");
+        let file = DStorageFile {
+            file: tmp.reopen().expect("reopen"),
+            path: "exact.bin".to_owned(),
+        };
+        let got = read_exact_at_vec(&file, 1234, 4096).expect("read exact");
+        assert_eq!(got, &payload[1234..1234 + 4096]);
+        assert!(read_exact_at_vec(&file, 16000, 1024).is_err());
     }
 }

@@ -164,6 +164,16 @@ pub extern "win64" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     LoadLibraryExW(name, std::ptr::null_mut(), 0)
 }
 
+fn trace_calls_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_CALLS").is_some())
+}
+
+fn hle_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HLE_TRACE").is_some())
+}
+
 /// Looks up our implementations behind a pseudo handle; real modules go to
 /// the host.
 pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
@@ -176,7 +186,7 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
         let found =
             host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
-        if std::env::var_os("VICTORY_TRACE_CALLS").is_some() {
+        if trace_calls_enabled() {
             // The host branch used to return before any log, so a lookup that
             // went there — and answered null — was invisible, and the trace
             // showed only that `GetProcAddress` was called.
@@ -221,10 +231,10 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
     // title using the null, and a buffered `tracing` line is not always
     // flushed before the process leaves. This is the one line that names what
     // the title wanted.
-    if std::env::var_os("VICTORY_TRACE_CALLS").is_some() {
+    if trace_calls_enabled() {
         eprintln!("VIctory: GetProcAddress miss {module:?} {name:?}");
     }
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         let asked = registry().iter().map(|m| m.name).collect::<Vec<_>>();
         tracing::warn!(module = m.name, %name, ?asked, "TRACE miss");
     }
@@ -512,7 +522,7 @@ fn argv() -> &'static TitleArgv {
 /// See [`TitleArgv`].
 pub extern "win64" fn __p___argc() -> *mut i32 {
     let at = argv().count.get();
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         // The count *behind* the pointer, not the pointer twice: logging the
         // address as both fields made a wrong argc (the number the title's
         // start-up branches on) invisible.
@@ -526,7 +536,7 @@ pub extern "win64" fn __p___argc() -> *mut i32 {
 /// See [`TitleArgv`].
 pub extern "win64" fn __p___argv() -> *mut *mut *mut c_char {
     let at = argv().list.get();
-    if std::env::var_os("VICTORY_HLE_TRACE").is_some() {
+    if hle_trace_enabled() {
         // SAFETY: the list is a non-empty array of pointers this process owns.
         let first = unsafe { *(at as *const usize) };
         tracing::warn!(

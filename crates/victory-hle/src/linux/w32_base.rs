@@ -35,7 +35,6 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use parking_lot::lock_api::RawMutex as _;
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use victory_loader::linux::teb;
 
@@ -235,33 +234,38 @@ pub extern "win64" fn GetTickCount64() -> u64 {
 ///
 /// The scale is read once: a run does not change it, and a title calling this
 /// every frame should not pay for an environment lookup.
-fn speed() -> f64 {
-    static SPEED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *SPEED.get_or_init(|| {
+fn clock_origin() -> &'static (std::time::Instant, f64) {
+    static ORIGIN: std::sync::OnceLock<(std::time::Instant, f64)> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(|| {
         let asked = std::env::var("VICTORY_SPEED").ok();
         let parsed = asked
             .as_deref()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0);
-        match parsed {
+        let speed = match parsed {
             Some(v) => {
                 tracing::info!(speed = v, "the title's clock runs faster than the host's");
                 v
             }
             None => 1.0,
-        }
+        };
+        (std::time::Instant::now(), speed)
     })
 }
+
+fn speed() -> f64 {
+    clock_origin().1
+}
+
+#[inline]
 fn monotonic() -> std::time::Duration {
     // `VICTORY_FRAME_STEP`: the clock moves one step per present (PLAN §24 R1)
     // and `VICTORY_SPEED` does not apply.
     if let Some(ns) = victory_core::frame_clock::now() {
         return std::time::Duration::from_nanos(ns);
     }
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
+    let &(start, scale) = clock_origin();
     let real = start.elapsed();
-    let scale = speed();
     if scale == 1.0 {
         return real;
     }
@@ -401,7 +405,7 @@ pub extern "win64" fn SwitchToThread() -> c_int {
 /// lets that loop reach its present. The yield is so a loop that sleeps on a
 /// lock still lets its peer run.
 pub extern "win64" fn Sleep(milliseconds: u32) {
-    if locked() {
+    if milliseconds == 0 || locked() {
         std::thread::yield_now();
         return;
     }
@@ -501,12 +505,6 @@ impl CriticalSection {
     fn lock(&self) -> *const Lock {
         self.lock
     }
-
-    /// Whether this thread already holds the section: Windows' sections are
-    /// recursive, so a second `Enter` must count rather than block.
-    fn held_here(&self) -> bool {
-        self.recursion_count > 0 && self.owning_thread == GetCurrentThreadId()
-    }
 }
 
 /// Makes `section` a usable critical section, keeping the title's spin count.
@@ -571,13 +569,14 @@ pub unsafe extern "win64" fn EnterCriticalSection(section: *mut CriticalSection)
     }
     // SAFETY: `lock` is the `Lock` this section was initialised with.
     let lock = unsafe { &*lock };
-    if !section.held_here() {
+    let tid = GetCurrentThreadId();
+    if !(section.recursion_count > 0 && section.owning_thread == tid) {
         // SAFETY: a raw lock is taken without a guard, which is what a
         // Windows section needs: the matching release is `Leave`.
         unsafe { lock.mutex.lock() };
     }
     section.recursion_count += 1;
-    section.owning_thread = GetCurrentThreadId();
+    section.owning_thread = tid;
     section.lock_count = section.recursion_count as i32 - 1;
     lock.held
         .store(section.lock_count, std::sync::atomic::Ordering::Relaxed);
@@ -622,14 +621,15 @@ pub unsafe extern "win64" fn TryEnterCriticalSection(section: *mut CriticalSecti
     }
     // SAFETY: `lock` is the `Lock` this section was initialised with.
     let lock = unsafe { &*lock };
-    if !section.held_here() {
+    let tid = GetCurrentThreadId();
+    if !(section.recursion_count > 0 && section.owning_thread == tid) {
         // SAFETY: as above.
         if !unsafe { lock.mutex.try_lock() } {
             return 0;
         }
     }
     section.recursion_count += 1;
-    section.owning_thread = GetCurrentThreadId();
+    section.owning_thread = tid;
     section.lock_count = section.recursion_count as i32 - 1;
     lock.held
         .store(section.lock_count, std::sync::atomic::Ordering::Relaxed);
@@ -777,10 +777,15 @@ fn waiter(cv: *mut ConditionVariable) -> Option<&'static Waiter> {
     if cv.is_null() {
         return None;
     }
-    static MADE: OnceLock<parking_lot::Mutex<HashMap<usize, &'static Waiter>>> = OnceLock::new();
+    static MADE: OnceLock<parking_lot::RwLock<ahash::AHashMap<usize, &'static Waiter>>> =
+        OnceLock::new();
+    let table = MADE.get_or_init(|| parking_lot::RwLock::new(ahash::AHashMap::new()));
     let key = cv as usize;
-    let mut table = MADE.get_or_init(Default::default).lock();
-    if let Some(w) = table.get(&key) {
+    if let Some(&w) = table.read().get(&key) {
+        return Some(w);
+    }
+    let mut table = table.write();
+    if let Some(&w) = table.get(&key) {
         return Some(w);
     }
     // Leaked for the life of the process, like every other object a title
@@ -817,10 +822,14 @@ unsafe fn cs_leave_all(section: *mut CriticalSection) -> u32 {
 
 /// Records, and complains about, a wait that brings a second mutex to one
 /// condition variable.
+#[inline]
 fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, u64>) {
     use parking_lot::lock_api::MutexGuard as _;
     use std::sync::atomic::Ordering;
     let mutex = parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<u64> as usize;
+    if w.paired.load(Ordering::Relaxed) == mutex {
+        return;
+    }
     let first = w.paired.swap(mutex, Ordering::Relaxed);
     if first != 0 && first != mutex {
         tracing::warn!(

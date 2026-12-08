@@ -105,13 +105,17 @@ fn in_traced_dlls(dll: &str) -> bool {
     parts.is_empty() || parts.iter().any(|p| dll.contains(p.as_str()))
 }
 
-/// Ultra-hot CRT, lock, and TLS imports that fire millions of times during boot
-/// and drown the 4096-entry call trace ring while bouncing the global `NEXT`
-/// counter across all guest cores. Left untraced unless `VICTORY_TRACE_CALLS=all`.
-fn is_hot_noise(symbol: &victory_pe::ImportSymbol) -> bool {
+/// Ultra-hot CRT, math, clock, lock, and TLS imports that fire millions of
+/// times during boot and gameplay, drowning the 4096-entry call trace ring
+/// while bouncing the global `NEXT` counter across all guest cores. Left
+/// untraced unless `VICTORY_TRACE_CALLS=all`.
+fn is_hot_noise(dll: &str, symbol: &victory_pe::ImportSymbol) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ALL.get_or_init(|| std::env::var("VICTORY_TRACE_CALLS").is_ok_and(|v| v == "all")) {
         return false;
+    }
+    if dll.len() >= 20 && dll[..20].eq_ignore_ascii_case("api-ms-win-crt-math-") {
+        return true;
     }
     let victory_pe::ImportSymbol::Name { name, .. } = symbol else {
         return false;
@@ -130,9 +134,20 @@ fn is_hot_noise(symbol: &victory_pe::ImportSymbol) -> bool {
             | "FlsGetValue"
             | "FlsSetValue"
             | "GetCurrentThreadId"
+            | "GetCurrentProcessId"
             | "GetCurrentProcessorNumber"
             | "GetLastError"
             | "SetLastError"
+            | "QueryPerformanceCounter"
+            | "QueryPerformanceFrequency"
+            | "GetTickCount64"
+            | "GetSystemTimeAsFileTime"
+            | "GetSystemTimePreciseAsFileTime"
+            | "SwitchToThread"
+            | "EncodePointer"
+            | "DecodePointer"
+            | "IsDebuggerPresent"
+            | "IsProcessorFeaturePresent"
             | "malloc"
             | "free"
             | "calloc"
@@ -730,7 +745,7 @@ impl LoadedImage {
                             Some(block)
                                 if provenance == Provenance::Hle
                                     && !is_stack_sensitive(&entry.symbol)
-                                    && !is_hot_noise(&entry.symbol)
+                                    && !is_hot_noise(&module.dll, &entry.symbol)
                                     && in_traced_dlls(&module.dll) =>
                             {
                                 let name: &'static str = Box::leak(
@@ -1060,5 +1075,29 @@ impl LoadedImage {
             // SAFETY: `p` is the mapping's start and `size` its length.
             unsafe { rustix::mm::munmap(p.cast().as_ptr(), size) }.ok();
         };
+    }
+}
+
+#[cfg(test)]
+mod hot_noise_tests {
+    use super::*;
+    use victory_pe::ImportSymbol;
+
+    fn sym(name: &str) -> ImportSymbol {
+        ImportSymbol::Name {
+            hint: 0,
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn hot_noise_filters_crt_math_and_clocks_but_keeps_sync_and_io() {
+        assert!(is_hot_noise("api-ms-win-crt-math-l1-1-0.dll", &sym("exp2f")));
+        assert!(is_hot_noise("API-MS-WIN-CRT-MATH-L1-1-0.DLL", &sym("fmodf")));
+        assert!(is_hot_noise("api-ms-win-core-profile-l1-1-0.dll", &sym("QueryPerformanceCounter")));
+        assert!(is_hot_noise("kernel32.dll", &sym("GetTickCount64")));
+        assert!(!is_hot_noise("api-ms-win-core-synch-l1-1-0.dll", &sym("WaitForSingleObject")));
+        assert!(!is_hot_noise("api-ms-win-core-synch-l1-1-0.dll", &sym("SetEvent")));
+        assert!(!is_hot_noise("api-ms-win-core-file-l1-1-0.dll", &sym("ReadFile")));
     }
 }

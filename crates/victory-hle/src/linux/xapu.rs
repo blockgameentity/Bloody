@@ -140,6 +140,8 @@ struct State {
     streams: Vec<Option<OpusDecoder>>,
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
+    /// Reusable PCM decode scratch buffer (avoids a 46 KiB heap alloc + zero-fill per packet).
+    pcm: Vec<f32>,
     commands: u32,
     dequeued: u32,
 }
@@ -204,7 +206,8 @@ pub unsafe extern "win64" fn XApuConnect(
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams.min(64)),
+            pcm: Vec::new(),
             commands: 0,
             dequeued: 0,
         }),
@@ -273,7 +276,10 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State {
+        streams, pcm, ..
+    } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this structure.
@@ -303,7 +309,7 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
             // SAFETY: a process command is this structure.
             let asked = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(active) => process(active, connection.options, &asked, &mut result),
+                Some(active) => process(active, connection.options, &asked, pcm, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -326,7 +332,13 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    pcm: &mut Vec<f32>,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -339,8 +351,11 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet, in its own connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    if pcm.len() < needed {
+        pcm.resize(needed, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
         Ok(frames) => frames,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -367,6 +382,13 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
                 right[index] = frame[1].to_le_bytes();
             }
         } else {
+            #[cfg(target_endian = "little")]
+            unsafe {
+                // SAFETY: `kept` is `frames * channels` little-endian `f32`s (`bytes` bytes),
+                // non-overlapping with guest `output`.
+                std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
             for (at, sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
                 *at = sample.to_le_bytes();
             }
@@ -472,5 +494,72 @@ mod tests {
             unsafe { XApuConnect(&input, &mut output, &mut handle) },
             E_NOTIMPL
         );
+    }
+
+    #[test]
+    fn process_reuses_pcm_scratch_buffer_across_multiple_packets() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 1,
+            commands_per_stream: 4,
+            memory: 4096,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output: ConnectOutput = unsafe { std::mem::zeroed() };
+        let mut handle: *mut Connection = std::ptr::null_mut();
+        assert_eq!(unsafe { XApuConnect(&input, &mut output, &mut handle) }, S_OK);
+
+        let activate = Activate {
+            id: CommandId { kind: ACTIVATE, stream: 0, sequence: 1, options: 0, context: 0 },
+            channels: 2,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { XApuEnqueueCommand(handle, &raw const activate.id, std::ptr::null_mut()) },
+            S_OK
+        );
+        let mut res: ApuResult = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { XApuDequeueResult(handle, &mut res) }, S_OK);
+        let act_err = res.error;
+        assert_eq!(act_err, S_OK);
+
+        // Minimal valid 20ms stereo Opus silence TOC packet (`0xfc 0xff 0xfe`).
+        let packet = [0xfcu8, 0xff, 0xfe];
+        let mut pcm_out = vec![0u8; 960 * 2 * 4];
+        let mut first_pcm_ptr = 0usize;
+        for seq in 2..=5u32 {
+            let cmd = Process {
+                id: CommandId { kind: PROCESS, stream: 0, sequence: seq, options: 0, context: 0 },
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: packet.len() as u32,
+                input: packet.as_ptr(),
+                output_length: pcm_out.len() as u32,
+                output: pcm_out.as_mut_ptr(),
+            };
+            assert_eq!(
+                unsafe { XApuEnqueueCommand(handle, &raw const cmd.id, std::ptr::null_mut()) },
+                S_OK
+            );
+            assert_eq!(unsafe { XApuDequeueResult(handle, &mut res) }, S_OK);
+            let err = res.error;
+            let frames = res.frames;
+            assert_eq!(err, S_OK);
+            assert!(frames > 0);
+            let ptr = lock(unsafe { &*handle }).pcm.as_ptr() as usize;
+            if first_pcm_ptr == 0 {
+                first_pcm_ptr = ptr;
+            } else {
+                assert_eq!(ptr, first_pcm_ptr, "reused pcm scratch buffer without realloc");
+            }
+        }
+        assert_eq!(unsafe { XApuDisconnect(handle) }, S_OK);
     }
 }
