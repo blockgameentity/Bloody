@@ -145,9 +145,10 @@ impl Lane {
             Lane::FastGraphics => 4,
             // Medium graphics/mesh pipelines (48..128 KiB SPIR-V).
             Lane::Graphics => 3,
-            // Giant graphics pipelines (>= 128 KiB SPIR-V): isolated to 1 worker
-            // so multi-second compiles cannot starve normal graphics lanes.
-            Lane::GiantGraphics => 1,
+            // Giant graphics pipelines (>= 128 KiB SPIR-V): 4 concurrent workers
+            // so 216-280 KiB world mesh pipelines compile in parallel while still
+            // isolated from FastGraphics and Graphics lanes.
+            Lane::GiantGraphics => 4,
             Lane::Compute => 3,
             Lane::BigCompute => 2,
             Lane::GiantCompute => 1,
@@ -263,7 +264,7 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
 const P99_BUDGET_US: u64 = 16_600;
 /// Total compile-worker concurrency cap (counted across foreground + warm).
-const COMPILE_WORKER_CAP: usize = 14;
+const COMPILE_WORKER_CAP: usize = 17;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -551,7 +552,7 @@ mod tests {
     fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
         assert_eq!(Lane::FastGraphics.workers(), 4);
         assert_eq!(Lane::Graphics.workers(), 3);
-        assert_eq!(Lane::GiantGraphics.workers(), 1);
+        assert_eq!(Lane::GiantGraphics.workers(), 4);
         assert_eq!(graphics_lane_for_spirv(0), Lane::FastGraphics);
         assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV - 1), Lane::FastGraphics);
         assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV), Lane::Graphics);
@@ -566,22 +567,28 @@ mod tests {
         assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV), Some(Lane::GiantGraphics));
         assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024), None);
 
+        // Verify GiantGraphics runs multiple jobs concurrently and never blocks FastGraphics/Graphics.
         let (release, held) = std::sync::mpsc::channel::<()>();
-        submit_to(
-            Lane::GiantGraphics,
-            Box::new(move || {
-                let _ = held.recv_timeout(std::time::Duration::from_secs(10));
-            }),
-        );
+        let held = std::sync::Arc::new(Mutex::new(held));
+        for _ in 0..Lane::GiantGraphics.workers() - 1 {
+            let held = std::sync::Arc::clone(&held);
+            submit_to(Lane::GiantGraphics, Box::new(move || {
+                let _ = held.lock().recv_timeout(std::time::Duration::from_secs(10));
+            }));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
+        submit_to(Lane::GiantGraphics, Box::new({ let tx = tx.clone(); move || { let _ = tx.send("giant"); } }));
         submit_to(Lane::FastGraphics, Box::new({ let tx = tx.clone(); move || { let _ = tx.send("fast"); } }));
         submit_to(Lane::Graphics, Box::new(move || { let _ = tx.send("med"); }));
         let mut got = [
-            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("fast/med ran"),
-            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("fast/med ran"),
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("worker ran"),
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("worker ran"),
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("worker ran"),
         ];
-        let _ = release.send(());
+        for _ in 0..Lane::GiantGraphics.workers() - 1 {
+            let _ = release.send(());
+        }
         got.sort_unstable();
-        assert_eq!(got, ["fast", "med"]);
+        assert_eq!(got, ["fast", "giant", "med"]);
     }
 }
