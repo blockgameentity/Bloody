@@ -31,15 +31,19 @@ fn fnv(state: &mut u64, bytes: &[u8]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut state = 0xcbf2_9ce4_8422_2325u64;
     for name in ["victory-shader", "victory-spirv", "victory-spirv-emit"] {
-        let src = crates.join(name).join("src");
+        let crate_dir = crates.join(name);
+        let manifest = crate_dir.join("Cargo.toml");
+        let src = crate_dir.join("src");
         println!("cargo:rerun-if-changed={}", src.display());
-        let mut list = Vec::new();
+        let mut list = vec![manifest];
         files(&src, &mut list);
         list.sort();
         for p in &list {
+            println!("cargo:rerun-if-changed={}", p.display());
             let rel = p
                 .strip_prefix(&crates)
                 .unwrap_or(p)

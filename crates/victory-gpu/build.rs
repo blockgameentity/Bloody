@@ -22,13 +22,17 @@ fn main() {
     // The translator, what it is built from, and the form entries are kept in.
     let mut all = vec![
         crates.join("victory-shader/Cargo.toml"),
+        crates.join("victory-spirv/Cargo.toml"),
+        crates.join("victory-spirv-emit/Cargo.toml"),
         here.join("src/shader_cache.rs"),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
     ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
+    for name in ["victory-shader", "victory-spirv", "victory-spirv-emit"] {
+        let source = crates.join(name).join("src");
+        println!("cargo:rerun-if-changed={}", source.display());
+        files(&source, &mut all);
+    }
     all.sort();
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
     for path in &all {
