@@ -547,7 +547,10 @@ impl<'a> Emitter<'a> {
             result
         };
         self.store_i32(b, dst, result);
-        let _ = zero;
+        if is_compare(name) && !name.starts_with("v_cmpx_") {
+            let pred = b.inotequal(self.types.bool_, result, zero);
+            self.record_wave_mask_ballot(b, dst, pred);
+        }
         Ok(())
     }
 }

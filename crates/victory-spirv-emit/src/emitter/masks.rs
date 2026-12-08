@@ -13,12 +13,98 @@
 //! Nothing here runs for a wave32 program: a mask is one dword there
 //! (`self.ir.wave64` is false) and the arms are unchanged.
 
-use victory_shader::gfx10::Operand;
-use victory_shader::ir::{Inst, Reg};
+use std::collections::{HashMap, HashSet};
+
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Program, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::Emitter;
+
+/// Tracks SGPR pairs (`s[code:code+1]`) that flow into `s_bcnt1_i32_b64`.
+///
+/// In this emitter, `EXEC`, `VCC`, and `v_cmp_*` destinations hold a per-lane
+/// `0`/`1` boolean rather than a 64-bit wave bitmask. DXC's `WaveActiveCountBits`
+/// inside `if (WaveIsFirstLane())` emits `s_mov_b64 s[d:d+1], exec`, narrows
+/// `EXEC` to one lane, and runs `s_bcnt1_i32_b64 s_out, s[d:d+1]` inside the
+/// 1-lane branch. Computing `OpGroupNonUniformBallotBitCount(Reduce)` at the
+/// wave-mask write site (while all active lanes are still together) and caching
+/// it in a shadow `(popcnt_var, valid_var)` pair preserves the true wave count
+/// across control-flow narrowing while falling back to `OpBitCount(lo)+OpBitCount(hi)`
+/// for ordinary 64-bit integers.
+#[derive(Default)]
+pub(crate) struct WaveMaskBcnt {
+    tracked: HashSet<u8>,
+    vars: HashMap<u8, (Id, Id)>,
+}
+
+impl WaveMaskBcnt {
+    const MASK_PROP_OPS: &'static [&'static str] = &[
+        "s_mov_b64",
+        "s_wqm_b64",
+        "s_not_b64",
+        "s_and_b64",
+        "s_or_b64",
+        "s_xor_b64",
+        "s_andn2_b64",
+        "s_orn2_b64",
+        "s_nand_b64",
+        "s_nor_b64",
+        "s_xnor_b64",
+        "s_cselect_b64",
+    ];
+
+    pub(crate) fn from_program(ir: &Program) -> Self {
+        let mut tracked = HashSet::new();
+        for block in &ir.blocks {
+            for inst in &block.insts {
+                if inst.name() == "s_bcnt1_i32_b64"
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && let Some(Operand::Scalar { code, .. }) = src.first()
+                    && *code != victory_shader::ir::EXEC
+                {
+                    tracked.insert(*code);
+                }
+            }
+        }
+        if tracked.is_empty() {
+            return Self::default();
+        }
+        // Transitive backwards closure through 64-bit scalar mask moves/ops.
+        loop {
+            let mut added = false;
+            for block in &ir.blocks {
+                for inst in &block.insts {
+                    if !Self::MASK_PROP_OPS.contains(&inst.name()) {
+                        continue;
+                    }
+                    let Fields::Sop { dst, src, .. } = &inst.fields else {
+                        continue;
+                    };
+                    let Some(Operand::Scalar { code: d, .. }) = *dst else {
+                        continue;
+                    };
+                    if !tracked.contains(&d) {
+                        continue;
+                    }
+                    for &op in src {
+                        if let Operand::Scalar { code: s, .. } = op
+                            && s != victory_shader::ir::EXEC
+                            && tracked.insert(s)
+                        {
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        Self { tracked, vars: HashMap::new() }
+    }
+}
 
 /// How a `_b64` instruction combines two source dwords into the high dword.
 #[derive(Clone, Copy)]
@@ -129,6 +215,9 @@ impl<'a> Emitter<'a> {
             b.load(self.types.i32_, var)
         };
         self.store_i32(b, dst, old);
+        let zero = b.constant_i32(0);
+        let pred = b.inotequal(self.types.bool_, old, zero);
+        self.record_wave_mask_ballot(b, dst, pred);
         self.store_i32(b, exec, mask);
         let Some(mask_high) = high else {
             return;
@@ -177,5 +266,152 @@ impl<'a> Emitter<'a> {
             _ => return None,
         };
         Some(self.combine_high(b, inst, first, second, op))
+    }
+
+    /// Declares and zero-initializes shadow `(popcnt, is_wave_mask)` variables
+    /// in the entry block for every SGPR pair flowing into `s_bcnt1_i32_b64`.
+    pub(crate) fn init_wave_mask_bcnt(&mut self, b: &mut Builder) {
+        if self.wave_mask_bcnt.tracked.is_empty() {
+            return;
+        }
+        let mut codes: Vec<u8> = self.wave_mask_bcnt.tracked.iter().copied().collect();
+        codes.sort_unstable();
+        let zero = b.constant_i32(0);
+        let f = b.constant_bool(false);
+        for code in codes {
+            let popcnt_var = self.new_variable(b, self.types.i32_);
+            let valid_var = self.new_variable(b, self.types.bool_);
+            b.store(popcnt_var, zero);
+            b.store(valid_var, f);
+            self.wave_mask_bcnt.vars.insert(code, (popcnt_var, valid_var));
+        }
+    }
+
+    /// Computes `OpGroupNonUniformBallotBitCount(Reduce)` of `pred_bool` and
+    /// stores it as the wave-mask popcount for `dst` (when `dst` is tracked).
+    pub(crate) fn record_wave_mask_ballot(&mut self, b: &mut Builder, dst: Reg, pred_bool: Id) {
+        let Reg::S(code) = dst else {
+            return;
+        };
+        let Some(&(popcnt_var, valid_var)) = self.wave_mask_bcnt.vars.get(&code) else {
+            return;
+        };
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let uvec4 = b.vector(u32_, 4);
+        let ballot = b.group_ballot(uvec4, group, pred_bool);
+        // GroupOperation::Reduce = 0.
+        let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+        let count_i32 = b.bitcast(i32_, count);
+        b.store(popcnt_var, count_i32);
+        let t = b.constant_bool(true);
+        b.store(valid_var, t);
+    }
+
+    /// Marks a tracked SGPR pair as no longer holding a wave mask (called on
+    /// every plain register write; wave-mask producers re-set it right after).
+    pub(crate) fn clear_wave_mask(&mut self, b: &mut Builder, reg: Reg) {
+        let Reg::S(code) = reg else {
+            return;
+        };
+        let Some(&(_, valid_var)) = self.wave_mask_bcnt.vars.get(&code) else {
+            return;
+        };
+        let f = b.constant_bool(false);
+        b.store(valid_var, f);
+    }
+
+    fn operand_wave_mask_valid(&self, b: &mut Builder, op: Operand) -> Option<Id> {
+        let Operand::Scalar { code, .. } = op else {
+            return None;
+        };
+        if code == victory_shader::ir::EXEC || code == victory_shader::ir::VCC {
+            return Some(b.constant_bool(true));
+        }
+        let &(_, valid_var) = self.wave_mask_bcnt.vars.get(&code)?;
+        Some(b.load(self.types.bool_, valid_var))
+    }
+
+    /// Prepares a `(popcnt_i32, valid_bool)` update before `store_i32` clears
+    /// `dst`'s validity flag (so in-place ops like `s_not_b64 s[48:49], s[48:49]`
+    /// still read `dst`'s prior wave-mask status).
+    pub(crate) fn prepare_wave_mask_from_scalar(
+        &self,
+        b: &mut Builder,
+        name: &str,
+        dst: Reg,
+        result_lo: Id,
+        first: Operand,
+        second: Option<Operand>,
+    ) -> Option<(u8, Id, Id)> {
+        let Reg::S(code) = dst else {
+            return None;
+        };
+        if !WaveMaskBcnt::MASK_PROP_OPS.contains(&name)
+            || !self.wave_mask_bcnt.vars.contains_key(&code)
+        {
+            return None;
+        }
+        // Direct copy from another tracked SGPR pair preserves its pre-narrowed
+        // ballot count even if the copy runs inside a narrowed branch.
+        if name == "s_mov_b64"
+            && let Operand::Scalar { code: src_code, .. } = first
+            && src_code != victory_shader::ir::EXEC
+            && src_code != victory_shader::ir::VCC
+            && let Some(&(src_popcnt, src_valid)) = self.wave_mask_bcnt.vars.get(&src_code)
+        {
+            let cnt = b.load(self.types.i32_, src_popcnt);
+            let valid = b.load(self.types.bool_, src_valid);
+            return Some((code, cnt, valid));
+        }
+        let v1 = self.operand_wave_mask_valid(b, first);
+        let v2 = second.and_then(|op| self.operand_wave_mask_valid(b, op));
+        let is_mask = match (v1, v2) {
+            (Some(a), Some(c)) => b.logical_or(self.types.bool_, a, c),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return None,
+        };
+        let zero = b.constant_i32(0);
+        let pred = b.inotequal(self.types.bool_, result_lo, zero);
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let uvec4 = b.vector(u32_, 4);
+        let ballot = b.group_ballot(uvec4, group, pred);
+        let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+        let count_i32 = b.bitcast(i32_, count);
+        Some((code, count_i32, is_mask))
+    }
+
+    /// Commits a wave-mask update prepared by [`Self::prepare_wave_mask_from_scalar`].
+    pub(crate) fn apply_wave_mask_update(&self, b: &mut Builder, update: Option<(u8, Id, Id)>) {
+        let Some((code, count_i32, is_mask)) = update else {
+            return;
+        };
+        if let Some(&(popcnt_var, valid_var)) = self.wave_mask_bcnt.vars.get(&code) {
+            b.store(popcnt_var, count_i32);
+            b.store(valid_var, is_mask);
+        }
+    }
+
+    /// Selects the cached wave-mask popcount when `a_reg` holds a tracked wave
+    /// mask, falling back to `int_cnt` (`OpBitCount(lo) + OpBitCount(hi)`) for
+    /// ordinary 64-bit integers.
+    pub(crate) fn select_wave_mask_bcnt(
+        &self,
+        b: &mut Builder,
+        a_reg: Operand,
+        int_cnt: Id,
+    ) -> Id {
+        let Operand::Scalar { code, .. } = a_reg else {
+            return int_cnt;
+        };
+        let Some(&(popcnt_var, valid_var)) = self.wave_mask_bcnt.vars.get(&code) else {
+            return int_cnt;
+        };
+        let is_mask = b.load(self.types.bool_, valid_var);
+        let mask_cnt = b.load(self.types.i32_, popcnt_var);
+        b.select(self.types.i32_, is_mask, mask_cnt, int_cnt)
     }
 }

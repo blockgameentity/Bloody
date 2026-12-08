@@ -41,6 +41,9 @@ impl<'a> Emitter<'a> {
                 Some(operand) => self.scalar_operand(b, inst, *operand),
                 None => b.constant_i32(0),
             };
+            let mask_update = src
+                .first()
+                .and_then(|&first| self.prepare_wave_mask_from_scalar(b, name, dst, a, first, None));
             self.store_i32(b, dst, a);
             if name == "s_wqm_b64"
                 && let Reg::S(code) = dst
@@ -51,6 +54,7 @@ impl<'a> Emitter<'a> {
                 };
                 self.store_i32(b, Reg::S(code.wrapping_add(1)), hi);
             }
+            self.apply_wave_mask_update(b, mask_update);
             return Ok(());
         }
         // `s_addk_i32` / `s_mulk_i32`: the *destination* is the accumulator and
@@ -528,7 +532,8 @@ impl<'a> Emitter<'a> {
                     let c = self.high_dword(b, inst, a_reg);
                     let low = b.bit_count(i32_, a);
                     let high = b.bit_count(i32_, c);
-                    b.iadd(i32_, low, high)
+                    let int_cnt = b.iadd(i32_, low, high);
+                    self.select_wave_mask_bcnt(b, a_reg, int_cnt)
                 }
             }
             // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
@@ -684,6 +689,8 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, Reg::Scc, result);
             return Ok(());
         }
+        let mask_update =
+            self.prepare_wave_mask_from_scalar(b, name, dst, result, a_reg, src.get(1).copied());
         self.store_i32(b, dst, result);
         // 64-bit scalar moves, bitwise ops, and `s_cselect_b64` write both
         // `dst` and `dst + 1` (whether `dst` is `EXEC` or a regular SGPR pair).
@@ -693,6 +700,7 @@ impl<'a> Emitter<'a> {
         {
             self.store_i32(b, Reg::S(code.wrapping_add(1)), high);
         }
+        self.apply_wave_mask_update(b, mask_update);
         Ok(())
     }
 

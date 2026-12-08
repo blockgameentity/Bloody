@@ -266,6 +266,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_sync: Option<Id>,
     /// P1 `SPV_EXT_descriptor_heap` chain when `VICTORY_DESC_HEAP=1`.
     pub(crate) desc_heap: Option<heap_chain::HeapChain>,
+    /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
+    /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
+    pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
 }
 
 impl<'a> Emitter<'a> {
@@ -363,6 +366,7 @@ impl<'a> Emitter<'a> {
             mesh_limits: (256, 256),
             mesh_sync: None,
             desc_heap: None,
+            wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
         }
     }
 
@@ -521,6 +525,7 @@ impl<'a> Emitter<'a> {
         // run never became pipelines.
         self.decls_at = Some(b.function_len());
         self.init_addr_vars(b);
+        self.init_wave_mask_bcnt(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is
