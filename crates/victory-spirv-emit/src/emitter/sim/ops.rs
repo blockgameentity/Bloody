@@ -33,6 +33,27 @@ fn write(vars: &mut HashMap<u32, Val>, pointer: &Val, value: Val) {
 
 /// `GLSL.std.450` instruction `which` over `a`.
 fn glsl(which: u32, a: &[Val]) -> Val {
+    if which != 58
+        && let Val::Comp(first) = &a[0]
+    {
+        let n = first.len();
+        let elems = (0..n)
+            .map(|lane| {
+                let slice: Vec<Val> = a
+                    .iter()
+                    .map(|arg| match arg {
+                        Val::Comp(parts) => parts[lane].clone(),
+                        other => other.clone(),
+                    })
+                    .collect();
+                glsl(which, &slice)
+            })
+            .collect();
+        return Val::Comp(elems);
+    }
+    if let Val::Half(_) = a[0] {
+        return glsl_half(which, a);
+    }
     if let Val::Double(_) = a[0] {
         return glsl_double(which, a);
     }
@@ -138,6 +159,7 @@ pub(super) fn exec(
     let shift = |k: usize| v(k).u() & 31;
     match op {
         1 => out(match &types[&ty] {
+            Ty::Half => Val::Half(0),
             Ty::Float => Val::Float(0.0),
             _ => int(0),
         }),
@@ -148,6 +170,23 @@ pub(super) fn exec(
             );
             let args: Vec<Val> = o[4..].iter().map(|a| vals[a].clone()).collect();
             out(glsl(o[3], &args))
+        }
+        79 => {
+            let (Val::Comp(a), Val::Comp(b)) = (v(2), v(3)) else {
+                panic!("OpVectorShuffle of non-vectors")
+            };
+            let elems = o[4..]
+                .iter()
+                .map(|&idx| {
+                    let i = idx as usize;
+                    if i < a.len() {
+                        a[i].clone()
+                    } else {
+                        b[i - a.len()].clone()
+                    }
+                })
+                .collect();
+            out(Val::Comp(elems))
         }
         80 => out(Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect())),
         81 => {
@@ -165,6 +204,14 @@ pub(super) fn exec(
             (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
             (Ty::Int(64), Val::Double(d)) => Val::Long(d.to_bits()),
             (Ty::Int(64), Val::Long(l)) => Val::Long(l),
+            (Ty::Vector(e, 2), Val::Int(b)) if matches!(types[e], Ty::Half) => {
+                Val::Comp(vec![Val::Half(b as u16), Val::Half((b >> 16) as u16)])
+            }
+            (Ty::Int(32), Val::Comp(parts))
+                if parts.len() == 2 && matches!(parts[0], Val::Half(_)) =>
+            {
+                int(u32::from(parts[0].h()) | (u32::from(parts[1].h()) << 16))
+            }
             (Ty::Float, Val::Int(b)) => Val::Float(f32::from_bits(b)),
             (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
             (Ty::Int(32), Val::Int(b)) => int(b),
@@ -191,10 +238,7 @@ pub(super) fn exec(
             other => panic!("UConvert of {other:?}"),
         }),
         126 => out(int(signed(2).wrapping_neg() as u32)),
-        127 => out(match v(2) {
-            Val::Double(d) => Val::Double(-d),
-            other => Val::Float(-other.f()),
-        }),
+        127 => out(fnegate_val(v(2))),
         115 => out(match (&types[&ty], v(2)) {
             (Ty::Double, Val::Float(f)) => Val::Double(f64::from(f)),
             (Ty::Float, Val::Double(d)) => Val::Float(d as f32),
@@ -209,20 +253,7 @@ pub(super) fn exec(
         134 => out(int(v(2).u() / v(3).u())),
         135 => out(int((signed(2).wrapping_div(signed(3))) as u32)),
         137 => out(int(v(2).u() % v(3).u())),
-        129 | 131 | 133 | 136 => out(match (v(2), v(3)) {
-            (Val::Double(a), Val::Double(b)) => Val::Double(match op {
-                129 => a + b,
-                131 => a - b,
-                133 => a * b,
-                _ => a / b,
-            }),
-            (a, b) => Val::Float(match op {
-                129 => a.f() + b.f(),
-                131 => a.f() - b.f(),
-                133 => a.f() * b.f(),
-                _ => a.f() / b.f(),
-            }),
-        }),
+        129 | 131 | 133 | 136 => out(fbinop_val(op, v(2), v(3))),
         151 => {
             let wide = u64::from(v(2).u()) * u64::from(v(3).u());
             out(Val::Comp(vec![int(wide as u32), int((wide >> 32) as u32)]))
@@ -376,5 +407,94 @@ fn glsl_double(which: u32, a: &[Val]) -> Val {
         79 => nan_aware(d(0), d(1), f64::min),
         80 => nan_aware(d(0), d(1), f64::max),
         other => panic!("GLSL.std.450 instruction {other} on doubles is not simulated"),
+    })
+}
+
+fn fnegate_val(val: Val) -> Val {
+    match val {
+        Val::Half(h) => Val::Half(h ^ 0x8000),
+        Val::Double(d) => Val::Double(-d),
+        Val::Float(f) => Val::Float(-f),
+        Val::Comp(parts) => Val::Comp(parts.into_iter().map(fnegate_val).collect()),
+        other => panic!("OpFNegate of {other:?}"),
+    }
+}
+
+fn fbinop_val(op: u32, a: Val, b: Val) -> Val {
+    match (a, b) {
+        (Val::Comp(xs), Val::Comp(ys)) => Val::Comp(
+            xs.into_iter()
+                .zip(ys)
+                .map(|(x, y)| fbinop_val(op, x, y))
+                .collect(),
+        ),
+        (Val::Half(a), Val::Half(b)) => {
+            let (fa, fb) = (f16_to_f32(u32::from(a)), f16_to_f32(u32::from(b)));
+            let res = match op {
+                129 => fa + fb,
+                131 => fa - fb,
+                133 => fa * fb,
+                _ => fa / fb,
+            };
+            Val::Half(f32_to_f16(res) as u16)
+        }
+        (Val::Double(a), Val::Double(b)) => Val::Double(match op {
+            129 => a + b,
+            131 => a - b,
+            133 => a * b,
+            _ => a / b,
+        }),
+        (a, b) => Val::Float(match op {
+            129 => a.f() + b.f(),
+            131 => a.f() - b.f(),
+            133 => a.f() * b.f(),
+            _ => a.f() / b.f(),
+        }),
+    }
+}
+
+/// `GLSL.std.450` instruction `which` over halves.
+fn glsl_half(which: u32, a: &[Val]) -> Val {
+    let h = |k: usize| a[k].h();
+    let f = |k: usize| f16_to_f32(u32::from(h(k)));
+    Val::Half(match which {
+        37 | 79 => {
+            let (fa, fb) = (f(0), f(1));
+            if fa.is_nan() {
+                if fb.is_nan() { 0x7E00 } else { h(1) }
+            } else if fb.is_nan() {
+                h(0)
+            } else if fa == 0.0 && fb == 0.0 {
+                if fa.is_sign_negative() || fb.is_sign_negative() {
+                    0x8000
+                } else {
+                    0x0000
+                }
+            } else if fa < fb {
+                h(0)
+            } else {
+                h(1)
+            }
+        }
+        40 | 80 => {
+            let (fa, fb) = (f(0), f(1));
+            if fa.is_nan() {
+                if fb.is_nan() { 0x7E00 } else { h(1) }
+            } else if fb.is_nan() {
+                h(0)
+            } else if fa == 0.0 && fb == 0.0 {
+                if fa.is_sign_positive() || fb.is_sign_positive() {
+                    0x0000
+                } else {
+                    0x8000
+                }
+            } else if fa > fb {
+                h(0)
+            } else {
+                h(1)
+            }
+        }
+        50 => f32_to_f16(f(0).mul_add(f(1), f(2))) as u16,
+        other => panic!("GLSL.std.450 instruction {other} on halves is not simulated"),
     })
 }

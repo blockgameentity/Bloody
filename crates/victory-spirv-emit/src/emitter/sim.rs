@@ -17,6 +17,7 @@ pub enum Val {
     Bool(bool),
     Int(u32),
     Long(u64),
+    Half(u16),
     Float(f32),
     Double(f64),
     Comp(Vec<Val>),
@@ -25,6 +26,12 @@ pub enum Val {
 }
 
 impl Val {
+    fn h(&self) -> u16 {
+        match self {
+            Val::Half(v) => *v,
+            other => panic!("not a half: {other:?}"),
+        }
+    }
     fn u(&self) -> u32 {
         match self {
             Val::Int(v) => *v,
@@ -53,6 +60,7 @@ enum Ty {
     Void,
     Bool,
     Int(u32),
+    Half,
     Float,
     Double,
     Vector(u32, u32),
@@ -135,7 +143,14 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                 types.insert(o[0], Ty::Int(o[1]));
             }
             22 => {
-                types.insert(o[0], if o[1] == 64 { Ty::Double } else { Ty::Float });
+                types.insert(
+                    o[0],
+                    match o[1] {
+                        16 => Ty::Half,
+                        64 => Ty::Double,
+                        _ => Ty::Float,
+                    },
+                );
             }
             23 => {
                 types.insert(o[0], Ty::Vector(o[1], o[2]));
@@ -167,6 +182,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                     Ty::Int(64) => {
                         Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32)
                     }
+                    Ty::Half => Val::Half(o[2] as u16),
                     Ty::Float => Val::Float(f32::from_bits(o[2])),
                     Ty::Double => Val::Double(f64::from_bits(
                         u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32,
@@ -317,6 +333,7 @@ fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
         Ty::Bool => Val::Bool(false),
         Ty::Int(64) => Val::Long(0),
         Ty::Int(_) => Val::Int(0),
+        Ty::Half => Val::Half(0),
         Ty::Float => Val::Float(0.0),
         Ty::Double => Val::Double(0.0),
         Ty::Vector(e, n) => Val::Comp((0..*n).map(|_| zero_of(types, *e)).collect()),

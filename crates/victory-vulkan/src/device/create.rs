@@ -401,17 +401,18 @@ fn open(
     if offered.timeline_semaphore {
         indexing = indexing.timeline_semaphore(true);
     }
-    // `VUID-VkDeviceCreateInfo-pNext-02830`: once a Vulkan12Features is in the
-    // chain the promoted buffer-device-address struct must not be -- the same
-    // bit lives here.
+    if offered.shader_float16 {
+        indexing = indexing.shader_float16(true);
+    }
+    // `VUID-VkDeviceCreateInfo-pNext-02830`: once Vulkan12Features is in the chain
+    // the promoted buffer-device-address struct must not be -- the same bit lives here.
     let want_bda = enabled.contains(&vk::KHR_BUFFER_DEVICE_ADDRESS_NAME);
     if want_bda {
         indexing = indexing.buffer_device_address(true);
     }
-    // The EXT feature and extension are not asked for: with the KHR form
-    // enabled, both together are `VUID-VkDeviceCreateInfo-pNext-04748` and
-    // `-ppEnabledExtensionNames-03328`, and the promoted SPIR-V extension does
-    // not need them.
+    // The EXT feature and extension are not asked for (`VUID-VkDeviceCreateInfo-pNext-04748`
+    // and `-ppEnabledExtensionNames-03328` forbid pairing them with KHR); promoted SPIR-V
+    // does not need them.
     let want_ext_bda = false;
     // `VUID-VkShaderModuleCreateInfo-pCode-08742`: the emitted module declares
     // `SPV_EXT_physical_storage_buffer`, which the KHR bit above does not
