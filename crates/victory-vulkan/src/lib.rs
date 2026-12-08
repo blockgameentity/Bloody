@@ -64,6 +64,7 @@ pub mod resource;
 pub mod robust;
 pub mod rt_alias;
 pub mod sanitize;
+pub mod sanitize_publish;
 pub mod shader_stats;
 pub mod signature;
 pub mod staging;
