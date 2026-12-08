@@ -96,20 +96,25 @@ pub(crate) enum Lane {
     /// TAA2, UI, and other small graphics passes (< 48 KiB combined SPIR-V) so
     /// they never wait behind medium or giant world/mesh shader compiles.
     FastGraphics,
-    /// Medium world geometry / mesh graphics pipelines (48..128 KiB SPIR-V).
+    /// Medium world geometry / mesh graphics pipelines (48..512 KiB SPIR-V):
+    /// never touches `big_graphics_compile_lock()`, so 128..512 KiB GBuffer
+    /// mesh shaders never stall behind >512 KiB compiles.
     Graphics,
-    /// Giant graphics pipelines (>= 128 KiB combined SPIR-V): 1 worker so a
-    /// multi-second compile can never starve `FastGraphics` or `Graphics`.
+    /// Giant graphics pipelines (>= 512 KiB combined SPIR-V): 2 workers on
+    /// their own lane so multi-second compiles serialized on
+    /// `big_graphics_compile_lock()` never starve `FastGraphics` or `Graphics`.
     GiantGraphics,
     /// A normal compute pipeline a bind is waiting for (10–50 ms compiles).
     Compute,
     /// Large compute pipelines (16 KiB+ container / 96..512 KiB SPIR-V):
-    /// 2 workers so one slow ~300 KiB shader cannot stall core world culling
-    /// or lighting compute passes while still bounding peak compiler IR RAM.
+    /// 3 workers so slow 224-512 KiB shaders drain in parallel without
+    /// starving core world culling or lighting compute passes while still
+    /// bounding peak compiler IR RAM.
     BigCompute,
-    /// Compute pipelines whose SPIR-V is giant (> 512 KiB): one at a time so
-    /// `libnvidia-glcore` never holds two multi-hundred-MiB compiler IR graphs,
-    /// and on their own worker so no other lane's worker waits for them.
+    /// Compute pipelines whose SPIR-V is giant (> 512 KiB): 2 workers on their
+    /// own lane so no other lane waits for them; shaders above 1 MiB serialize
+    /// on `big_compile_lock()` so `libnvidia-glcore` never holds two
+    /// multi-hundred-MiB compiler IR graphs simultaneously.
     GiantCompute,
     /// Work no bind waits for (an optimised relink of a pipeline that exists).
     Background,
@@ -143,14 +148,15 @@ impl Lane {
             // Dedicated fast lane for small graphics passes (< 48 KiB SPIR-V:
             // sky, deferred lighting, tonemap, TAA2, UI) — low RAM, fast links.
             Lane::FastGraphics => 4,
-            // Medium graphics/mesh pipelines (48..128 KiB SPIR-V).
-            Lane::Graphics => 3,
-            // Giant graphics pipelines (>= 128 KiB SPIR-V): 4 concurrent workers
-            // so 216-280 KiB world mesh pipelines compile in parallel while still
-            // isolated from FastGraphics and Graphics lanes.
-            Lane::GiantGraphics => 4,
+            // Medium graphics/mesh pipelines (48..512 KiB SPIR-V): 4 concurrent
+            // workers, none of which acquire `big_graphics_compile_lock()`.
+            Lane::Graphics => 4,
+            // Giant graphics pipelines (>= 512 KiB SPIR-V): 2 workers (single
+            // stages >512 KiB serialize on `big_graphics_compile_lock()`, so
+            // extra workers only park on the mutex).
+            Lane::GiantGraphics => 2,
             Lane::Compute => 3,
-            Lane::BigCompute => 2,
+            Lane::BigCompute => 3,
             Lane::GiantCompute => 2,
             Lane::Background => 1,
             Lane::Warm => 1,
@@ -160,17 +166,17 @@ impl Lane {
 
 /// Combined SPIR-V below this routes to [`Lane::FastGraphics`].
 pub(crate) const FAST_GRAPHICS_SPIRV: usize = 48 * 1024;
-/// Combined SPIR-V at or above this routes mesh pipelines to [`Lane::GiantGraphics`].
-pub(crate) const GIANT_GRAPHICS_SPIRV: usize = 128 * 1024;
 /// A single graphics compile above this SPIR-V size takes [`big_graphics_compile_lock`].
 /// Kept at 512 KiB so concurrent driver IR graphs of huge shaders never stack up
 /// in `other.anon` (+3.4 GiB PSS spike at 1 MiB).
 pub(crate) const BIG_GRAPHICS_LOCK_SPIRV: usize = 512 * 1024;
-/// Non-mesh `VS+PS` pipelines stay on `FastGraphics`/`Graphics` up to
-/// [`BIG_GRAPHICS_LOCK_SPIRV`] (512 KiB) so `Lane::Graphics` workers never
-/// serialize on `big_graphics_compile_lock()` and starve fast graphics compiles.
-/// Larger lighting shaders (e.g. 620-653 KiB `TL_PS_PBR_MATERIAL_*`) route to
-/// `Lane::GiantGraphics` at priority `0` ahead of mesh variants and particles.
+/// Combined SPIR-V at or above this routes mesh pipelines to [`Lane::GiantGraphics`].
+/// Aligned with [`BIG_GRAPHICS_LOCK_SPIRV`] (512 KiB) so 128..512 KiB GBuffer
+/// mesh pipelines drain in parallel on `Lane::Graphics` instead of stalling
+/// behind >512 KiB `big_graphics_compile_lock()` compiles on `Lane::GiantGraphics`.
+pub(crate) const GIANT_GRAPHICS_SPIRV: usize = BIG_GRAPHICS_LOCK_SPIRV;
+/// Non-mesh `VS+PS` pipelines also stay on `FastGraphics`/`Graphics` up to
+/// [`BIG_GRAPHICS_LOCK_SPIRV`] (512 KiB).
 pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = BIG_GRAPHICS_LOCK_SPIRV;
 
 /// Target graphics compile lane for a pipeline's combined SPIR-V size and mesh flag.
@@ -185,24 +191,62 @@ pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool
     }
 }
 
-/// Whether a shader name belongs to a critical world lighting, GBuffer, TAA2,
-/// or sky graphics pass that should jump ahead of particles/shadows/secondary
-/// passes on graphics lanes.
-pub(crate) fn is_critical_world_graphics(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("vs_tiledlighting")
-        || n.contains("tl_ps_pbr_")
-        || n.contains("ps_deferredtextured")
-        || n.contains("ms_vs_transformd")
-        || n.contains("ps_taa2_")
-        || n.contains("ps_sky_")
+/// Priority class for a graphics pipeline on `FastGraphics`/`Graphics`/`GiantGraphics`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum GraphicsClass {
+    /// Tiled lighting, sky, and TAA2 (Tier 0).
+    Lighting,
+    /// Primary GBuffer geometry (`MS_VS_TransformD`, `PS_DeferredTextured`; Tier 1/2).
+    GBuffer,
+    /// Particles, decals, shadows, weathering, and other secondary passes (Tier 3).
+    Secondary,
 }
 
-/// Queue priority for a graphics pipeline on `FastGraphics`/`Graphics`/`GiantGraphics`:
-/// critical world lighting/GBuffer/TAA2/sky get priority `0`, while other
-/// pipelines sort by SPIR-V size (`>= 1`).
-pub(crate) fn graphics_priority(critical: bool, spirv_bytes: usize) -> usize {
-    if critical { 0 } else { spirv_bytes.max(1) }
+/// Classifies a shader name into its graphics priority tier.
+pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
+    let n = name.to_ascii_lowercase();
+    if n.contains("vs_tiledlighting")
+        || n.contains("tl_ps_pbr_")
+        || n.contains("tl_ps_nodir_pbr_")
+        || n.contains("ps_taa2_")
+        || n.contains("ps_sky_")
+    {
+        GraphicsClass::Lighting
+    } else if n.contains("ps_deferredtextured") || n.contains("ms_vs_transformd") {
+        GraphicsClass::GBuffer
+    } else {
+        GraphicsClass::Secondary
+    }
+}
+
+/// Whether a shader name belongs to a critical world lighting, GBuffer, TAA2,
+/// or sky graphics pass.
+pub(crate) fn is_critical_world_graphics(name: &str) -> bool {
+    classify_world_graphics(name) != GraphicsClass::Secondary
+}
+
+/// GBuffer shaders at or above this size (e.g. 1.1 MiB `MS_VS_TransformD`
+/// taking 95s) drop to Tier 2 so they never starve `< 768 KiB` GBuffer or
+/// `TL_PS_PBR_*` lighting shaders.
+const MONSTER_GBUFFER_SPIRV: usize = 768 * 1024;
+const TIER1_GBUFFER_OFFSET: usize = 2_000_000;
+const TIER2_MONSTER_OFFSET: usize = 10_000_000;
+const TIER3_SECONDARY_OFFSET: usize = 20_000_000;
+
+/// Size-ordered tiered queue priority for graphics pipelines:
+/// - Tier 0 (`Lighting`: lighting/sky/TAA2): `spirv_bytes` (smallest first)
+/// - Tier 1 (`GBuffer` `< 768 KiB`): `2_000_000 + spirv_bytes`
+/// - Tier 2 (`GBuffer` `>= 768 KiB` monsters): `10_000_000 + spirv_bytes`
+/// - Tier 3 (`Secondary`: particles/shadows/decals): `20_000_000 + spirv_bytes`
+pub(crate) fn graphics_priority(class: GraphicsClass, spirv_bytes: usize) -> usize {
+    match class {
+        GraphicsClass::Lighting => spirv_bytes.min(TIER1_GBUFFER_OFFSET - 1),
+        GraphicsClass::GBuffer if spirv_bytes < MONSTER_GBUFFER_SPIRV => {
+            TIER1_GBUFFER_OFFSET.saturating_add(spirv_bytes)
+        }
+        GraphicsClass::GBuffer => TIER2_MONSTER_OFFSET.saturating_add(spirv_bytes),
+        GraphicsClass::Secondary => TIER3_SECONDARY_OFFSET.saturating_add(spirv_bytes.max(1)),
+    }
 }
 
 /// Returns a heavier lane to re-queue onto when `combined_spirv_bytes` exceeds
@@ -220,7 +264,7 @@ pub(crate) fn graphics_next_tier(
     }
 }
 
-/// Serializes giant compute shader compiles (> 224 KiB SPIR-V) and background
+/// Serializes giant compute shader compiles (> 1 MiB SPIR-V) and background
 /// LTO relinks so `libnvidia-glcore` does not hold multiple 200-400 MiB IR
 /// graphs in `other.anon` simultaneously.
 pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
@@ -386,20 +430,33 @@ fn set_idle_priority() {
 #[cfg(not(target_os = "linux"))]
 fn set_idle_priority() {}
 
-fn maybe_pace_compile(lane: Lane) {
+fn low_latency_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0")) {
-        return;
-    }
-    if lane == Lane::Warm {
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0"))
+}
+
+fn background_should_wait(low_latency: bool) -> bool {
+    foreground_busy() || (low_latency && p99_exceeds_budget())
+}
+
+fn maybe_pace_compile(lane: Lane) {
+    let low_latency = low_latency_enabled();
+    if lane == Lane::Background {
+        // Always defer GPL LTO relinks whenever any foreground graphics or
+        // compute lane has active or queued work so background LTO never
+        // steals CPU, `big_compile_lock()`, or compiler IR RAM from unbuilt
+        // foreground pipelines.
+        while background_should_wait(low_latency) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    } else if lane == Lane::Warm {
         while foreground_busy()
-            || p99_exceeds_budget()
-            || ACTIVE_COMPILERS.load(Ordering::Relaxed) >= COMPILE_WORKER_CAP
+            || (low_latency
+                && (p99_exceeds_budget()
+                    || ACTIVE_COMPILERS.load(Ordering::Relaxed) >= COMPILE_WORKER_CAP))
         {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-    } else if lane == Lane::Background && p99_exceeds_budget() {
-        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -438,7 +495,7 @@ fn start(lane: Lane) -> &'static Pool {
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_background_worker();
-            if lane == Lane::Warm {
+            if matches!(lane, Lane::Warm | Lane::Background) {
                 set_idle_priority();
             }
             loop {

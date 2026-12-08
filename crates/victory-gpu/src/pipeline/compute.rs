@@ -95,17 +95,18 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
 /// shaders on `Lane::BigCompute`.
 const BIG_COMPUTE_CONTAINER: usize = 16 * 1024;
 /// Translated SPIR-V above this moves off `Lane::Compute` to `Lane::BigCompute`
-/// so multi-second 96–224 KiB compiles never block fast 30–100 ms passes.
+/// so multi-second 96–512 KiB compiles never block fast 30–100 ms passes.
 const BIG_SPIRV: usize = 96 * 1024;
-/// Translated SPIR-V above this moves to `Lane::GiantCompute` (1 worker) and
-/// acquires `big_compile_lock()`, keeping `libnvidia-glcore` from holding
-/// multiple multi-hundred-MiB IR graphs in `other.anon` simultaneously.
-const GIANT_SPIRV: usize = 224 * 1024;
+/// Translated SPIR-V above this moves to `Lane::GiantCompute` (2 workers),
+/// matching `Lane::BigCompute`'s 96..512 KiB tier and `BIG_GRAPHICS_LOCK_SPIRV`,
+/// so 224–512 KiB shaders drain across `BigCompute`'s workers instead of
+/// queuing hundreds deep behind >512 KiB shaders on `GiantCompute`.
+const GIANT_SPIRV: usize = 512 * 1024;
 /// Only compiles above this hold `big_compile_lock()`: with 2 `GiantCompute`
-/// workers, a 512-900 KiB shader (e.g. `CS_GenerateMaterialMasks`) compiles
+/// workers, a 512 KiB–1 MiB shader (e.g. `CS_GenerateMaterialMasks`) compiles
 /// beside a 1 MiB+ one instead of waiting behind it, while two multi-MiB IR
 /// graphs are still never resident together.
-const SERIALIZED_SPIRV: usize = 1024 * 1024;
+pub(crate) const SERIALIZED_SPIRV: usize = 1024 * 1024;
 
 fn lane_for_container(bytes: usize) -> super::async_make::Lane {
     if bytes > BIG_COMPUTE_CONTAINER {
@@ -310,7 +311,8 @@ mod tests {
         assert_eq!(next_tier(Lane::Compute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
         assert_eq!(next_tier(Lane::BigCompute, BIG_SPIRV + 1), None);
         assert_eq!(next_tier(Lane::BigCompute, 192 * 1024), None);
-        assert_eq!(next_tier(Lane::BigCompute, 295 * 1024), Some(Lane::GiantCompute));
+        assert_eq!(next_tier(Lane::BigCompute, 295 * 1024), None);
+        assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV), None);
         assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
         assert_eq!(next_tier(Lane::GiantCompute, GIANT_SPIRV + 1), None);
     }

@@ -28,8 +28,10 @@ pub struct Report {
     pub vertex: usize,
     pub rect: usize,
     pub pixel: usize,
+    pub mesh: usize,
+    pub compute: usize,
     pub cached: u64,
-    /// Translations of another stage (compute, geometry), or unreadable.
+    /// Translations of another stage (geometry, tessellation), or unreadable.
     pub other: usize,
     /// Compute driver binaries published to `BinaryStore` (`VICTORY_PIPELINE_BINARIES=1`).
     pub binaries: usize,
@@ -60,9 +62,10 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     let wanted = &hashes[..hashes.len().min(limit.unwrap_or(usize::MAX))];
     let before: u64 = [Kind::PreRaster, Kind::Fragment].iter().map(|&k| library::counts(k).cache_hits).sum();
     let next = AtomicUsize::new(0);
-    let counts = [const { AtomicUsize::new(0) }; 4]; // vertex, rect, pixel, other
+    let counts = [const { AtomicUsize::new(0) }; 6]; // vertex, rect, pixel, other, mesh, compute
     let binary_counts = [const { AtomicUsize::new(0) }; 2]; // published, already cached
     let publish_binaries = victory_vulkan::pipeline_binary::active(device);
+    let compute_cache = crate::pipeline::vk_cache::compute_cache(device);
     let refused = Mutex::new(Vec::new());
     let (done, last) = (AtomicUsize::new(0), Mutex::new(began));
     std::thread::scope(|s| {
@@ -79,19 +82,48 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
                             (1, parts::pre_raster(device, layout, hash, &translation, true)),
                         ],
                         Some(4) => vec![(2, parts::fragment(device, layout, hash, &translation))],
-                        Some(5) if publish_binaries => {
-                            let outcome = device.shader_module(&translation.spirv).and_then(|module| {
-                                victory_vulkan::pipeline_binary::publish_compute(
-                                    device,
-                                    layout,
-                                    &module,
-                                    cache.handle(),
-                                )
-                            });
-                            match outcome {
-                                Ok(true) => _ = binary_counts[0].fetch_add(1, Ordering::Relaxed),
-                                Ok(false) => _ = binary_counts[1].fetch_add(1, Ordering::Relaxed),
-                                Err(why) => refused.lock().push((hash.clone(), why)),
+                        Some(5365) => {
+                            vec![(4, parts::pre_raster_mesh(device, layout, hash, &translation))]
+                        }
+                        Some(5) => {
+                            let spirv_bytes = translation.spirv.len();
+                            let _big_guard = (spirv_bytes > crate::pipeline::compute::SERIALIZED_SPIRV)
+                                .then(crate::pipeline::async_make::big_compile_lock);
+                            if publish_binaries {
+                                let outcome = device.shader_module(&translation.spirv).and_then(|module| {
+                                    victory_vulkan::pipeline_binary::publish_compute(
+                                        device,
+                                        layout,
+                                        &module,
+                                        cache.handle(),
+                                    )
+                                });
+                                match outcome {
+                                    Ok(true) => _ = binary_counts[0].fetch_add(1, Ordering::Relaxed),
+                                    Ok(false) => _ = binary_counts[1].fetch_add(1, Ordering::Relaxed),
+                                    Err(why) => refused.lock().push((hash.clone(), why)),
+                                }
+                            } else if let Some(cc) = compute_cache {
+                                let outcome = device.shader_module(&translation.spirv).and_then(|module| {
+                                    victory_vulkan::pipeline::Pipeline::compute(
+                                        device,
+                                        layout,
+                                        &module,
+                                        cc.handle(),
+                                    )
+                                });
+                                match outcome {
+                                    Ok(_) => _ = counts[5].fetch_add(1, Ordering::Relaxed),
+                                    Err(why) => refused.lock().push((hash.clone(), why)),
+                                }
+                            } else {
+                                counts[3].fetch_add(1, Ordering::Relaxed);
+                            }
+                            drop(_big_guard);
+                            if spirv_bytes > 64 * 1024 {
+                                victory_core::arena::trim();
+                            } else {
+                                victory_core::arena::trim_soon();
                             }
                             checkpoint(&last, began, &done, wanted.len(), cache);
                             continue;
@@ -115,9 +147,12 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     });
     let after: u64 = [Kind::PreRaster, Kind::Fragment].iter().map(|&k| library::counts(k).cache_hits).sum();
     let written = cache.save()?;
+    if let Some(cc) = compute_cache {
+        let _ = cc.save();
+    }
     let mut refused = refused.into_inner();
     refused.sort();
-    let [vertex, rect, pixel, other] = counts.map(AtomicUsize::into_inner);
+    let [vertex, rect, pixel, other, mesh, compute] = counts.map(AtomicUsize::into_inner);
     let [binaries, binaries_cached] = binary_counts.map(AtomicUsize::into_inner);
     Ok(Report {
         translations: hashes.len(),
@@ -125,6 +160,8 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
         vertex,
         rect,
         pixel,
+        mesh,
+        compute,
         cached: after - before,
         other,
         binaries,
@@ -165,9 +202,9 @@ impl Report {
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![
             format!(
-                "libraries      {} vertex (+{} with the rectangle stage), {} pixel parts from {} of {} translations \
+                "libraries      {} vertex (+{} with the rectangle stage), {} mesh, {} pixel, {} compute from {} of {} translations \
                  ({} already in the cache, {} of another stage), {:.1} s",
-                self.vertex, self.rect, self.pixel, self.asked, self.translations, self.cached, self.other, self.seconds
+                self.vertex, self.rect, self.mesh, self.pixel, self.compute, self.asked, self.translations, self.cached, self.other, self.seconds
             ),
             format!(
                 "cache          {} ({})",
