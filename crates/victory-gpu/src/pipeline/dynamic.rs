@@ -61,15 +61,33 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     if stride == 0 || inputs.is_empty() {
         return DynamicState::VertexInput { bindings: Vec::new(), attributes: Vec::new() };
     }
-    let described = super::vertex_layout::described(&inputs, stride, &state.elements);
+    let fallback_elements = if state.elements.is_empty() {
+        shaders
+            .iter()
+            .find(|s| s.stage == "vertex")
+            .and_then(|s| super::known_input_elements(s.hash()))
+    } else {
+        None
+    };
+    let elements = fallback_elements.as_ref().unwrap_or(&state.elements);
+    let described = super::vertex_layout::described(&inputs, stride, elements);
     {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+        static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
+        let vs_hash = shaders
+            .iter()
+            .find(|s| s.stage == "vertex")
+            .map(|s| s.hash().to_string())
+            .unwrap_or_default();
+        let key = (vs_hash, stride, !elements.is_empty());
+        let mut seen = SEEN.get_or_init(Default::default).lock();
+        if seen.len() < 200 && seen.insert(key) {
             tracing::warn!(
                 stages = ?shaders,
                 stride,
-                from_pso = !state.elements.is_empty(),
+                from_pso = !elements.is_empty(),
+                pso_elements = ?elements,
                 described = ?described,
                 "the vertex input a list sets"
             );

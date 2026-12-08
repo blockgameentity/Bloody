@@ -22,6 +22,14 @@ use victory_vulkan::stream::{
 use super::copies::CopyLocation;
 use crate::object::This;
 
+/// Whether `CopyTextureRegion` GPU-image-to-buffer readbacks are enabled
+/// (default ON so exposure/histogram readbacks reach the title's buffers;
+/// set `VICTORY_COPY_READBACK=0` to disable).
+fn readbacks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_COPY_READBACK").is_some_and(|v| v == "0"))
+}
+
 /// Records the read back into `list`'s stream, or says why not.
 pub(super) fn record(
     list: This,
@@ -30,8 +38,8 @@ pub(super) fn record(
     src: &CopyLocation,
     source_box: Option<&[u32; 6]>,
 ) -> Result<(), &'static str> {
-    if !super::copy_vulkan::memory_copies_on() {
-        return Err("off unless VICTORY_COPY_MEMORY=1");
+    if !readbacks_on() {
+        return Err("off via VICTORY_COPY_READBACK=0");
     }
     if (x, y, z) != (0, 0, 0) {
         return Err("a read back to a corner other than the footprint's");

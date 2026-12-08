@@ -47,6 +47,20 @@ pub(crate) fn described(attributes: &[(u32, u8)], stride: u32, elements: &Arc<[(
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
     };
     let use_pso = elements.len() == attributes.len() && !elements.is_empty();
+    // A single 3- or 4-component float attribute packed into an 8-byte vertex
+    // (light volume spheres/cones: `VSPointLight`, `VSSpotLight`, `VSCapsuleLight`,
+    // `VSQuadLight`) cannot fit as 32-bit floats (`R32G32_SFLOAT` drops `.z`/`.w`);
+    // it is `R16G16B16A16_SFLOAT` (VK format 97, 8 bytes).
+    if !use_pso && stride == 8 && attributes.len() == 1 && attributes[0].1 >= 3 {
+        return vec![(
+            attributes[0].0,
+            4,
+            victory_vulkan::stream::handles::format_bits(
+                victory_vulkan::stream::handles::format(97),
+            ),
+            0,
+        )];
+    }
     let mut offset = 0u32;
     attributes
         .iter()
@@ -105,6 +119,15 @@ mod tests {
         let elements: Arc<[(u32, u32, u32)]> = [(6, 0, 0), (16, 12, 0)].into();
         let got = described(&[(0, 4), (1, 4)], 20, &elements);
         assert_eq!(got.iter().map(|a| a.3).collect::<Vec<_>>(), [0, 12]);
+    }
+
+    #[test]
+    fn eight_byte_3d_vertex_uses_r16g16b16a16_sfloat_without_pso() {
+        let got = described(&[(8, 3)], 8, &Arc::default());
+        assert_eq!(got, vec![(8, 4, 97, 0)]);
+        // 2-component 8-byte vertex still stays R32G32_SFLOAT (103).
+        let uv = described(&[(8, 2)], 8, &Arc::default());
+        assert_eq!(uv, vec![(8, 2, 103, 0)]);
     }
 
     #[test]

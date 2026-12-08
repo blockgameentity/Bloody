@@ -1427,6 +1427,27 @@ static IN_FLIGHT_IMPORTS: std::sync::LazyLock<crate::import_dedup::SingleFlight<
 static IMPORT_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static IMPORT_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Partially-mapped multi-VMA buffer spans `(base, capped_want_end)` whose tail
+/// was not yet readable at import time. When `XMemMapPhysicalPages` later maps
+/// pages into `[base..capped_want_end)`, [`retire_imports`] retires the partial
+/// import at `base` so the next descriptor bind imports the grown contiguous span.
+static GROWABLE_SPANS: std::sync::LazyLock<parking_lot::Mutex<Vec<(u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_growable_span(base: u64, want_end: u64) {
+    if want_end <= base {
+        return;
+    }
+    let mut spans = GROWABLE_SPANS.lock();
+    if let Some(entry) = spans.iter_mut().find(|(b, _)| *b == base) {
+        entry.1 = entry.1.max(want_end);
+    } else if spans.len() < 256 {
+        spans.push((base, want_end));
+    }
+    IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
+    IMPORT_MAX.fetch_max(want_end, std::sync::atomic::Ordering::Release);
+}
+
 /// Forgets every import overlapping `start..end` (its pages are other pages
 /// now) and hands what it was made of to `crate::remap`, to be freed once the
 /// GPU is past it. The next view of those bytes imports them again. Answers
@@ -1440,51 +1461,86 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     {
         return 0;
     }
+    // Check if any partially-mapped multi-VMA buffer span grew/changed in its
+    // tail `[base..want_end)`; if so, widen the retirement range to cover its
+    // existing partial import at `base`.
+    let mut retire_start = start;
+    let mut retire_end = end;
+    {
+        let mut spans = GROWABLE_SPANS.lock();
+        if !spans.is_empty() {
+            spans.retain(|&(g_base, g_end)| {
+                if g_base < end && g_end > start {
+                    retire_start = retire_start.min(g_base);
+                    retire_end = retire_end.max(g_base.saturating_add(4096));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     // Hold `IMPORTS` and `IMPORT_HELD` together (matching `device_address_covered`'s
     // lock order) so a concurrent `import_at` cannot insert a new import between
     // `IMPORTS.remove` and `IMPORT_HELD.remove`.
     let mut all = IMPORTS.write();
     let mut held = IMPORT_HELD.write();
     let ranges: Vec<std::ops::Range<u64>> = all
-        .overlapping(&(start..end))
+        .overlapping(&(retire_start..retire_end))
         .map(|(r, _)| r.clone())
         .collect();
     if ranges.is_empty() {
         return 0;
     }
+    let mut retired_held = 0u64;
     for r in &ranges {
         all.remove(r.clone());
         if let Some(h) = held.remove(&r.start) {
             crate::counters::import_gone(r.end - r.start);
             crate::remap::retire(Box::new(h));
+            retired_held += 1;
         }
     }
+    drop(held);
+    drop(all);
+    if retired_held > 0 || retire_start < start || retire_end > end {
+        crate::list::table_cache::bump_generation();
+    }
+    crate::list::heap_roots::on_import_retired(retire_start, retire_end);
     ranges.len() as u64
 }
 
 /// Atomically registers an import and its `Held` owner under `(IMPORTS, IMPORT_HELD)`,
 /// preserving `IMPORT_HELD` start-key invariants across overlapping/split ranges and
 /// retiring any displaced `Held` instead of dropping it synchronously.
+/// Returns `true` if any existing `IMPORTS` entry was displaced or split.
 fn register_import(
     base: u64,
     bytes: u64,
     buffer: u64,
     device: u64,
     held_owner: std::sync::Arc<victory_vulkan::mirror::Held>,
-) {
+) -> bool {
     if bytes == 0 {
-        return;
+        return false;
     }
     let end = base.saturating_add(bytes);
     let mut retired = Vec::new();
+    let displaced;
     {
         let mut all = IMPORTS.write();
         let mut held = IMPORT_HELD.write();
-        let overlaps: Vec<std::ops::Range<u64>> = all
+        let overlaps: Vec<(std::ops::Range<u64>, (u64, u64, u64))> = all
             .overlapping(&(base..end))
-            .map(|(r, _)| r.clone())
+            .map(|(r, &v)| (r.clone(), v))
             .collect();
-        for r in overlaps {
+        displaced = !overlaps.is_empty();
+        let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
+        for (r, (old_buf, old_dev, old_into)) in overlaps {
+            if r.end > end {
+                let delta = end - r.start;
+                suffix = Some((end..r.end, (old_buf, old_dev + delta, old_into + delta)));
+            }
             if r.start == base {
                 continue;
             }
@@ -1502,6 +1558,9 @@ fn register_import(
             }
         }
         all.insert(base..end, (buffer, device, 0));
+        if let Some((sr, sv)) = suffix {
+            all.insert(sr, sv);
+        }
         IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
         IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
         if let Some(old) = held.insert(base, held_owner) {
@@ -1511,6 +1570,10 @@ fn register_import(
     for old in retired {
         crate::remap::retire(Box::new(old));
     }
+    if displaced {
+        crate::list::heap_roots::on_import_retired(base, end);
+    }
+    displaced
 }
 
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
@@ -1770,7 +1833,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // ([`retire_imports`]), and then until the GPU is past them
     // (`crate::remap`): a buffer destroyed while a list names it is a
     // use-after-free the driver is entitled to report.
-    register_import(
+    if register_import(
         base,
         span,
         import.buffer,
@@ -1781,7 +1844,9 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
             buffer,
             import.device_address,
         )),
-    );
+    ) {
+        crate::list::table_cache::bump_generation();
+    }
     guard.finish(Some(import.buffer));
     crate::counters::import_made(span);
     tracing::debug!(
@@ -1789,6 +1854,282 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         buffer = format_args!("{:#x}", import.buffer),
         "a title page range is imported"
     );
+    Some(import.buffer)
+}
+
+/// Minimum buffer size that qualifies for contiguous multi-VMA host import
+/// (4 MiB). Small streaming buffers stay on the zero-churn `phys::place` /
+/// `import_at` path so tiny adjacent buffers never coalesce and retire
+/// in-flight `VkBuffer`s mid-frame.
+const MIN_SPAN_IMPORT: u64 = 4 << 20;
+
+/// Maximum contiguous multi-VMA host import span (512 MiB).
+const MAX_SPAN_IMPORT: u64 = 512 << 20;
+
+/// Pure span-coalescing planner for [`import_span`]: merges `[base..target_end)`
+/// with any overlapping existing `IMPORT_HELD` spans into one union range so
+/// overlapping or shared-page buffers (e.g., `0xf4700000..0xf6d00000` and
+/// `0xf5200000..0x100000000`, or adjacent sub-allocated buffers sharing a 4 KiB
+/// boundary page) converge to ONE import instead of displacing each other in an
+/// infinite ping-pong loop.
+///
+/// Returns `Some((merged_base, merged_end))` when the union fits within
+/// `max_span` and is continuously readable (`readable(merged_base) >= merged_end`),
+/// or `None` when coalescing cannot safely absorb the overlapping held ranges
+/// (caller must NOT overwrite existing held ranges).
+fn coalesce_span_plan(
+    base: u64,
+    target_end: u64,
+    max_span: u64,
+    held_ranges: &[std::ops::Range<u64>],
+    readable: impl Fn(u64) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    let mut lo = base;
+    let mut hi = target_end;
+    let mut touched_held = false;
+    for _ in 0..8 {
+        let mut grew = false;
+        for r in held_ranges {
+            if r.start < hi && r.end > lo {
+                touched_held = true;
+                if r.start < lo {
+                    lo = r.start;
+                    grew = true;
+                }
+                if r.end > hi {
+                    hi = r.end;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    if hi <= lo {
+        return None;
+    }
+    if hi - lo > max_span {
+        return None;
+    }
+    if touched_held && lo < base {
+        let avail = readable(lo)? & !4095;
+        if avail < hi {
+            return None;
+        }
+    } else if hi > target_end {
+        let avail = readable(lo)? & !4095;
+        if avail < hi {
+            return None;
+        }
+    }
+    Some((lo, hi))
+}
+
+fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
+    let held_ranges: Vec<std::ops::Range<u64>> = {
+        let imports = IMPORTS.read();
+        let held = IMPORT_HELD.read();
+        if held.is_empty() {
+            return Some((base, target_end));
+        }
+        // Scan a generous window around `base..target_end` (up to `MAX_SPAN_IMPORT`
+        // in either direction) so transitive overlaps are captured in one lock.
+        let win_lo = base.saturating_sub(MAX_SPAN_IMPORT);
+        let win_hi = target_end.saturating_add(MAX_SPAN_IMPORT);
+        imports
+            .overlapping(&(win_lo..win_hi))
+            .filter(|(r, _)| held.contains_key(&r.start))
+            .map(|(r, _)| r.clone())
+            .collect()
+    };
+    if held_ranges.is_empty() {
+        return Some((base, target_end));
+    }
+    coalesce_span_plan(base, target_end, MAX_SPAN_IMPORT, &held_ranges, readable_end)
+}
+
+/// Imports a contiguous GPU range covering `address .. address + byte_size`
+/// even when the title mapped that virtual buffer via multiple non-contiguous
+/// `XMemMapPhysicalPages` runs (separate `memfd` VMAs).
+///
+/// Small/single-run views stay on the zero-overhead `phys::place` path; only
+/// views whose readable host memory extends past a single physical run create
+/// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
+pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    if byte_size < MIN_SPAN_IMPORT {
+        return import_at(address);
+    }
+    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address)
+        && range.end.saturating_sub(address) >= byte_size
+    {
+        return Some(buffer);
+    }
+    const ALIGN: u64 = 4096;
+    let base = address & !(ALIGN - 1);
+    let max_end = base.saturating_add(MAX_SPAN_IMPORT);
+    let want_end = address
+        .saturating_add(byte_size)
+        .saturating_add(ALIGN - 1)
+        & !(ALIGN - 1);
+    let capped_want = want_end.min(max_end);
+
+    // Fast path: an existing import already covers the full requested span.
+    let existing = IMPORTS
+        .read()
+        .get_key_value(&address)
+        .map(|(r, &(buf, _, _))| (r.start, r.end, buf));
+    if let Some((_, ex_end, ex_buf)) = existing
+        && ex_end >= capped_want
+    {
+        crate::counters::import_hit();
+        return Some(ex_buf);
+    }
+
+    let avail_end = readable_end(address)
+        .map(|e| e & !(ALIGN - 1))
+        .unwrap_or(0);
+    let target_end = capped_want.min(avail_end);
+
+    if let Some((_, ex_end, ex_buf)) = existing {
+        if target_end <= ex_end {
+            if capped_want > ex_end {
+                note_growable_span(base, capped_want);
+            }
+            crate::counters::import_hit();
+            return Some(ex_buf);
+        }
+    } else {
+        // Common case 1: a single physical run already covers `target_end`.
+        #[cfg(target_os = "linux")]
+        if let Some(place) = crate::phys::place(address)
+            && place.va_hi >= target_end
+        {
+            hold_chunk(&place);
+            if capped_want > place.va_hi {
+                note_growable_span(base, capped_want);
+            }
+            return Some(place.buffer);
+        }
+        // Common case 2: not a physical-page run (regular VirtualAlloc arena)
+        // and the requested span fits inside `import_at`'s normal 64 MiB chunk.
+        // Delegate to `import_at` so thousands of small buffers share one chunk
+        // instead of fragmenting `IMPORTS` into tiny per-buffer allocations.
+        const CHUNK: u64 = 64 << 20;
+        if let Some((map_start, map_end)) = mapped_range(address) {
+            let rel = address.saturating_sub(map_start);
+            let chunk_base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
+            let chunk_end = map_end.min(chunk_base.saturating_add(CHUNK)) & !(ALIGN - 1);
+            if chunk_end >= target_end && address >= chunk_base {
+                return import_at(address);
+            }
+        }
+    }
+
+    if target_end.saturating_sub(base) < ALIGN || address < base || address >= target_end {
+        return import_at(address);
+    }
+
+    let queue = crate::record::shared()?;
+    let mut attempt = 0;
+    let (guard, import_base, import_end) = loop {
+        let Some((ib, ie)) = coalesce_with_imports(base, target_end) else {
+            return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+        };
+        let sp = ie.saturating_sub(ib);
+        if sp < ALIGN || address < ib || address >= ie {
+            return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+        }
+        match IN_FLIGHT_IMPORTS.acquire_range(address, (ib, sp)) {
+            crate::import_dedup::Flight::Joined(_) => {
+                if let Some((r_end, ex_buf)) = IMPORTS
+                    .read()
+                    .get_key_value(&address)
+                    .map(|(r, &(buf, _, _))| (r.end, buf))
+                    && r_end >= target_end
+                {
+                    crate::counters::import_hit();
+                    return Some(ex_buf);
+                }
+                attempt += 1;
+                if attempt >= 4 {
+                    return imported_place(address).map(|(b, _)| b).or_else(|| import_at(address));
+                }
+            }
+            crate::import_dedup::Flight::Leader(guard) => {
+                // Re-check coverage and re-coalesce under leadership.
+                if let Some((r_end, ex_buf)) = IMPORTS
+                    .read()
+                    .get_key_value(&address)
+                    .map(|(r, &(buf, _, _))| (r.end, buf))
+                    && r_end >= target_end
+                {
+                    guard.finish(Some(ex_buf));
+                    crate::counters::import_hit();
+                    return Some(ex_buf);
+                }
+                let Some((ib2, ie2)) = coalesce_with_imports(base, target_end) else {
+                    guard.finish(None);
+                    return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+                };
+                if ie2.saturating_sub(ib2) < ALIGN || address < ib2 || address >= ie2 {
+                    guard.finish(None);
+                    return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+                }
+                break (guard, ib2, ie2);
+            }
+        }
+    };
+    let span = import_end.saturating_sub(import_base);
+
+    let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    let imported = victory_vulkan::mirror::import(queue.device(), import_base as usize, span);
+    vulkan.done();
+    let (import, memory, buffer) = match imported {
+        Ok(imported) => imported,
+        Err(why) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    base = format_args!("{import_base:#x}"),
+                    span = format_args!("{span:#x}"),
+                    byte_size = format_args!("{byte_size:#x}"),
+                    why,
+                    "multi-VMA span import failed; falling back to single-run import"
+                );
+            }
+            guard.finish(None);
+            return import_at(address);
+        }
+    };
+    tracing::info!(
+        base = format_args!("{import_base:#x}"),
+        span = format_args!("{span:#x}"),
+        requested = format_args!("{byte_size:#x}"),
+        device_address = format_args!("{:#x}", import.device_address),
+        "imported contiguous buffer span across VMAs"
+    );
+    let displaced = register_import(
+        import_base,
+        span,
+        import.buffer,
+        import.device_address,
+        std::sync::Arc::new(victory_vulkan::mirror::Held::new(
+            queue.device(),
+            memory,
+            buffer,
+            import.device_address,
+        )),
+    );
+    if displaced {
+        crate::list::table_cache::bump_generation();
+    }
+    if capped_want > import_end {
+        note_growable_span(import_base, capped_want);
+    }
+    guard.finish(Some(import.buffer));
+    crate::counters::import_made(span);
     Some(import.buffer)
 }
 
@@ -7878,5 +8219,70 @@ mod linux_tests {
             0,
             "Resource::drop on Linux must retire target state"
         );
+    }
+}
+
+#[cfg(test)]
+mod import_span_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_heap_and_material_pool_coalesce_without_ping_pong() {
+        // Exact GTA6 addresses: descriptor heap 0xf4700000..0xf6d00000 and
+        // 174 MiB material pool 0xf5200000..0x100000000.
+        let mat = 0xf520_0000u64..0x1_0000_0000u64;
+        let heap = 0xf470_0000u64..0xf6d0_0000u64;
+        let union = coalesce_span_plan(
+            heap.start,
+            heap.end,
+            MAX_SPAN_IMPORT,
+            &[mat.clone()],
+            |_| Some(0x1_0000_0000),
+        );
+        assert_eq!(union, Some((0xf470_0000, 0x1_0000_0000)));
+        // Once merged, both heap and material pool fit inside the single union.
+        let (u_lo, u_hi) = union.unwrap();
+        assert!(u_lo <= heap.start && u_hi >= heap.end);
+        assert!(u_lo <= mat.start && u_hi >= mat.end);
+    }
+
+    #[test]
+    fn shared_boundary_page_chain_coalesces_transitively() {
+        // Exact GTA6 sub-allocated buffer chain sharing 4 KiB boundary pages.
+        let b1 = 0xf3_9af9_0000u64..0xf3_9ba0_e000u64;
+        let b2 = 0xf3_9ba0_d000u64..0xf3_9d1f_a000u64;
+        let b3 = 0xf3_9d1f_9000u64..0xf3_9d5f_a000u64;
+        let merged = coalesce_span_plan(
+            b2.start,
+            b2.end,
+            MAX_SPAN_IMPORT,
+            &[b1.clone(), b3.clone()],
+            |_| Some(0xf3_a000_0000),
+        );
+        assert_eq!(merged, Some((b1.start, b3.end)));
+    }
+
+    #[test]
+    fn non_coalesceable_overlap_refuses_to_displace_held_import() {
+        // If merging exceeds MAX_SPAN_IMPORT or hits a hole, coalesce returns
+        // None so the caller never overwrites a live held range.
+        let existing = 0x1_0000_0000u64..0x1_1800_0000u64; // 384 MiB
+        let too_wide = coalesce_span_plan(
+            0x0_f000_0000,
+            0x1_0100_0000, // overlaps existing -> union is 640 MiB > 512 MiB
+            MAX_SPAN_IMPORT,
+            &[existing.clone()],
+            |_| Some(0x2_0000_0000),
+        );
+        assert_eq!(too_wide, None);
+
+        let hole = coalesce_span_plan(
+            0x1_17ff_0000,
+            0x1_1900_0000,
+            MAX_SPAN_IMPORT,
+            &[existing],
+            |_| Some(0x1_1800_0000), // unreadable past 0x1_1800_0000
+        );
+        assert_eq!(hole, None);
     }
 }

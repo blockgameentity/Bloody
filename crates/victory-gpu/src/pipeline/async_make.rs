@@ -33,13 +33,14 @@ struct QueuedJob {
 }
 
 impl QueuedJob {
-    fn effective_priority(&self) -> (usize, u64) {
+    fn effective_priority(&self) -> (usize, usize, u64) {
+        let tier = self.priority >> 24;
+        let size = self.priority & ((1 << 24) - 1);
         let boost = self
             .binds
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(64) as usize);
-        let rank = self.priority / boost.max(1);
-        (rank, self.seq)
+        (tier, size / boost.max(1), self.seq)
     }
 }
 
@@ -594,7 +595,6 @@ fn start(lane: Lane) -> &'static Pool {
     }
     pool
 }
-
 #[cfg(test)]
 #[path = "async_make_tests.rs"]
 mod tests;

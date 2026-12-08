@@ -123,6 +123,22 @@ fn fast_now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// Returns the guest virtual base address of the active resource descriptor heap, or `0`.
+pub(crate) fn start_addr() -> u64 {
+    HEAP.lock().start
+}
+
+/// Invalidates the cached descriptor-heap GPU device address when an import
+/// overlapping the heap is retired or replaced.
+pub(crate) fn on_import_retired(start: u64, end: u64) {
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    let hi = RANGE.1.load(Ordering::Relaxed);
+    if hi > lo && start < hi && end > lo {
+        FAST_DEV_ADDR.store(0, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+    }
+}
+
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
 pub(crate) fn set(heaps: &[crate::object::This]) {
     let Some((start, count, step)) = heaps.iter().find_map(|h| crate::descriptor::view_heap_of(*h)) else {
@@ -422,7 +438,8 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             return None;
         }
         FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
-        let imported = crate::resource::import_at(heap.start);
+        let imported =
+            crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
         let (jobs, looked) = heap.gather();
         (heap.start, heap.count, heap.step, jobs, looked, imported)
     };

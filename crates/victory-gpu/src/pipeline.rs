@@ -836,6 +836,38 @@ fn hand_out(
     )
 }
 
+/// Per-vertex-shader input layouts observed via `CreatePipelineState` (stream),
+/// keyed by vertex shader hash. Console-serialized pipelines (`create_described`)
+/// omit the D3D12 input-layout subobject, so looking up the vertex shader's
+/// previously declared layout restores formats like `DXGI_FORMAT_R16G16B16A16_FLOAT`
+/// (8-byte light volume spheres/cones) instead of falling back to `R32G32_SFLOAT`.
+static KNOWN_INPUT_ELEMENTS: OnceLock<Mutex<HashMap<String, Arc<[(u32, u32, u32)]>>>> =
+    OnceLock::new();
+
+pub(crate) fn known_input_elements(vs_hash: &str) -> Option<Arc<[(u32, u32, u32)]>> {
+    KNOWN_INPUT_ELEMENTS.get()?.lock().get(vs_hash).cloned()
+}
+
+fn resolve_input_elements(
+    shaders: &[Arc<Shader>],
+    input_elements: Vec<(u32, u32, u32)>,
+) -> Arc<[(u32, u32, u32)]> {
+    let vs_hash = shaders.iter().find(|s| s.stage == "vertex").map(|s| s.hash());
+    if !input_elements.is_empty() {
+        let elements: Arc<[(u32, u32, u32)]> = input_elements.into();
+        if let Some(hash) = vs_hash {
+            KNOWN_INPUT_ELEMENTS
+                .get_or_init(Default::default)
+                .lock()
+                .insert(hash.to_string(), Arc::clone(&elements));
+        }
+        return elements;
+    }
+    vs_hash
+        .and_then(known_input_elements)
+        .unwrap_or_default()
+}
+
 fn hand_out_with_elements(
     shaders: Vec<Arc<Shader>>,
     input_elements: Vec<(u32, u32, u32)>,
@@ -864,6 +896,7 @@ fn hand_out_with_elements(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    let input_elements = resolve_input_elements(&shaders, input_elements);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -875,7 +908,7 @@ fn hand_out_with_elements(
         builder,
         shaders: shaders.into(),
         bound: std::sync::atomic::AtomicBool::new(false),
-        input_elements: input_elements.into(),
+        input_elements,
         blend,
         blend_rest,
         writes,

@@ -387,6 +387,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
+    /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
+    /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
+    /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
+    pub(crate) hi_lane_keys: std::collections::HashSet<(u8, u32)>,
+    pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -503,6 +508,83 @@ impl<'a> Emitter<'a> {
             desc_heap: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             ssa_cache: registers::SsaCache::new(),
+            hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
+            hi_lane_spills: HashMap::new(),
+        }
+    }
+
+    /// Scans `ir` on split-wave hosts (`wave64` on 32-lane GPU) for SGPR-spill
+    /// VGPRs whose high lanes (`host_lanes..64`) are only accessed via constant-lane
+    /// `v_writelane_b32` / `v_readlane_b32`.
+    fn collect_hi_lane_spills(
+        ir: &Program,
+        host_lanes: u32,
+    ) -> std::collections::HashSet<(u8, u32)> {
+        let mut keys = std::collections::HashSet::new();
+        if !ir.wave64 || host_lanes >= wave::CONSOLE_WAVE {
+            return keys;
+        }
+        let mut non_spill = [false; 256];
+        for block in &ir.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                if matches!(name, "v_writelane_b32" | "v_readlane_b32") {
+                    if let Fields::Valu(v) = &inst.fields {
+                        let dyn_lane = wave::constant_lane(v.src[1]).is_none();
+                        if dyn_lane {
+                            if let Some(Operand::Vector { reg, .. }) = v.dst {
+                                non_spill[reg as usize] = true;
+                            }
+                            if let Operand::Vector { reg, .. } = v.src[0] {
+                                non_spill[reg as usize] = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for &(reg, _) in &inst.reads {
+                    if let Reg::V(r) = reg {
+                        non_spill[r as usize] = true;
+                    }
+                }
+                for &(reg, _) in &inst.writes {
+                    if let Reg::V(r) = reg {
+                        non_spill[r as usize] = true;
+                    }
+                }
+            }
+        }
+        for block in &ir.blocks {
+            for inst in &block.insts {
+                if inst.name() != "v_writelane_b32" {
+                    continue;
+                }
+                if let Fields::Valu(v) = &inst.fields
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && !non_spill[reg as usize]
+                    && let Some(lane) = wave::constant_lane(v.src[1])
+                    && lane >= host_lanes
+                    && lane < wave::CONSOLE_WAVE
+                {
+                    keys.insert((reg, lane));
+                }
+            }
+        }
+        keys
+    }
+
+    fn init_hi_lane_spills(&mut self, b: &mut Builder) {
+        if self.hi_lane_keys.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<(u8, u32)> = self.hi_lane_keys.iter().copied().collect();
+        sorted.sort_unstable();
+        let i32_ = self.types.i32_;
+        let zero = b.constant_i32(0);
+        for key in sorted {
+            let var = self.new_variable(b, i32_);
+            b.store(var, zero);
+            self.hi_lane_spills.insert(key, var);
         }
     }
 
@@ -809,6 +891,7 @@ impl<'a> Emitter<'a> {
         // run never became pipelines.
         self.decls_at = Some(b.function_len());
         self.init_addr_vars(b);
+        self.init_hi_lane_spills(b);
         self.init_wave_mask_bcnt(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own

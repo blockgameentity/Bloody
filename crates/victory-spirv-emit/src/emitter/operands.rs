@@ -140,6 +140,20 @@ impl<'a> Emitter<'a> {
         // 32-lane host wave completes cleanly without UB. Other lanes > 32
         // (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) and
         // `v_writelane_b32` with lane >= 32 remain refused.
+        if let victory_shader::gfx10::Fields::Valu(v) = &inst.fields {
+            if inst.name() == "v_writelane_b32"
+                && let Some(Operand::Vector { reg, .. }) = v.dst
+                && self.hi_lane_keys.contains(&(reg, lane))
+            {
+                return None;
+            }
+            if inst.name() == "v_readlane_b32"
+                && let Operand::Vector { reg, .. } = v.src[0]
+                && self.hi_lane_keys.contains(&(reg, lane))
+            {
+                return None;
+            }
+        }
         if inst.name() == "v_readlane_b32"
             && (lane == self.host_lanes || lane == self.host_lanes + 4)
         {
@@ -192,6 +206,13 @@ impl<'a> Emitter<'a> {
         // A scalar source is already every lane's copy.
         if !matches!(v.src[0], Operand::Vector { .. }) {
             return Ok(value);
+        }
+        if self.split_wave()
+            && let Operand::Vector { reg, .. } = v.src[0]
+            && let Some(lane) = super::wave::constant_lane(v.src[1])
+            && let Some(&var) = self.hi_lane_spills.get(&(reg, lane))
+        {
+            return Ok(b.load(i32_, var));
         }
         // On a 32-lane host, `v_readlane_b32 ..., 32` (and `36` = `host_lanes + 4`
         // for 8x8 tile `(4, 4)` quadrant reductions) is DXC's Wave64 upper-half

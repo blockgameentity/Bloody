@@ -126,10 +126,11 @@ fn read_image_rgba_in_stats(
         format,
         vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16B16A16_SFLOAT
     );
+    let packed_rgb10a2 = format == vk::Format::A2B10G10R10_UNORM_PACK32;
     let swizzle = match format {
         vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => true,
-        _ if floats => false,
+        _ if floats || packed_rgb10a2 => false,
         other => {
             return Err(format!(
                 "read_image_rgba: {other:?} is not an RGBA format, so its bytes are not pixels"
@@ -156,6 +157,8 @@ fn read_image_rgba_in_stats(
     };
     let (mut rgba, float_stats) = if floats {
         float_rgba(format, &copied)
+    } else if packed_rgb10a2 {
+        (rgb10a2_rgba(&copied), FloatStats::default())
     } else {
         (copied, FloatStats::default())
     };
@@ -362,6 +365,21 @@ fn staged_readback(
     // is finished (the fence above), and nothing else uses the memory.
     unsafe { staging.destroy(device.device()) };
     result
+}
+
+/// Unpacks `A2B10G10R10_UNORM_PACK32` (DXGI `R10G10B10A2_UNORM`, format 64)
+/// into 8-bit RGBA for diagnostic `VICTORY_PASS_TARGETS=1` dumps.
+fn rgb10a2_rgba(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for px in bytes.chunks_exact(4) {
+        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        let r = (((w & 0x3ff) * 255 + 511) / 1023) as u8;
+        let g = ((((w >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
+        let b = ((((w >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
+        let a = (((w >> 30) & 0x3) * 85) as u8;
+        out.extend_from_slice(&[r, g, b, a]);
+    }
+    out
 }
 
 /// The eight-bit RGBA a float image's bytes are, tone-mapped.

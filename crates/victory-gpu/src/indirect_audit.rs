@@ -178,6 +178,10 @@ pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled:
     tracker().lock().set_list_shader(list_id, shader_hash, &label, compiled);
 }
 
+pub(crate) fn current_compute_shader(list_id: usize) -> Option<(String, String, bool)> {
+    tracker().lock().list_shaders.get(&list_id).cloned()
+}
+
 fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
     use crate::descriptor::View;
     let Some(end) = crate::resource::readable_end(table_host) else { return };

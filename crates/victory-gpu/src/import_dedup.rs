@@ -109,16 +109,18 @@ impl<K: Copy + Eq + Hash, V: Clone> SingleFlight<K, V> {
 
 impl<V: Clone> SingleFlight<(u64, u64), V> {
     /// Claims leadership for `(base, span)`, or joins any active in-flight
-    /// range `(b, s)` covering `address` (`b <= address < b + s`).
+    /// range `(b, s)` overlapping `[base .. base + span)` or covering `address`.
     pub(crate) fn acquire_range(&self, address: u64, key: (u64, u64)) -> Flight<'_, (u64, u64), V> {
+        let (req_lo, req_len) = key;
+        let req_hi = req_lo.saturating_add(req_len);
         let existing = {
             let mut map = self.active.lock();
             if let Some(slot) = map.get(&key) {
                 Ok(Arc::clone(slot))
-            } else if let Some((_, slot)) = map
-                .iter()
-                .find(|&((b, s), _)| address >= *b && address < b.saturating_add(*s))
-            {
+            } else if let Some((_, slot)) = map.iter().find(|&((b, s), _)| {
+                let b_hi = b.saturating_add(*s);
+                (address >= *b && address < b_hi) || (req_lo < b_hi && req_hi > *b)
+            }) {
                 Ok(Arc::clone(slot))
             } else {
                 let slot = Arc::new(Slot::new());

@@ -432,6 +432,101 @@ mod tests {
         let outside = 0x7eff_ffffu64;
         assert!(outside < placement.device_address);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_spans_two_adjacent_memfd_vmas() {
+        let Ok(Some(device)) = crate::device::create(c"mirror_vma_test", &[]) else {
+            return;
+        };
+        if !device.extensions.external_memory_host {
+            return;
+        }
+        // Create a 256 KiB memfd and map two NON-CONTIGUOUS 64 KiB slices
+        // (offset 128 KiB and offset 0) into two ADJACENT virtual addresses.
+        let name = std::ffi::CString::new("vma_span_test").unwrap();
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create failed");
+        assert_eq!(unsafe { libc::ftruncate(fd, 256 * 1024) }, 0);
+        let hole = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                128 * 1024,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(hole, libc::MAP_FAILED);
+        let base = hole as usize;
+        let m1 = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                64 * 1024,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                128 * 1024,
+            )
+        };
+        assert_eq!(m1 as usize, base);
+        let m2 = unsafe {
+            libc::mmap(
+                (base + 64 * 1024) as *mut libc::c_void,
+                64 * 1024,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(m2 as usize, base + 64 * 1024);
+        unsafe {
+            *(base as *mut u32) = 0x1122_3344;
+            *((base + 64 * 1024) as *mut u32) = 0x5566_7788;
+        }
+        let res = super::import(&device, base, 128 * 1024);
+        eprintln!(
+            "import_spans_two_adjacent_memfd_vmas result: {:?}",
+            res.as_ref().map(|(imp, _, _)| (imp.buffer, imp.device_address))
+        );
+        let (imp, mem, buf) = res.expect("VK_EXT_external_memory_host failed across adjacent memfd VMAs");
+        let _held = super::Held::new(&device, mem, buf, imp.device_address);
+        // Copy both halves on the GPU to a staging buffer and verify both VMAs read back accurately.
+        let staging = crate::copy_memory::Staging::new(&device, 128 * 1024).expect("staging");
+        let mut stream = crate::stream::Stream::new();
+        stream.push(crate::stream::Command::CopyMemory(crate::copy_memory::MemoryCopy {
+            src: buf,
+            src_offset: 0,
+            dst: staging.buffer(),
+            dst_offset: 0,
+            size: 128 * 1024,
+            note: 0,
+        }));
+        let pool = device.pool().expect("pool");
+        let mut cmds = pool.buffer().expect("cmd");
+        cmds.begin().expect("begin");
+        stream.record(&cmds).expect("record");
+        cmds.end().expect("end");
+        device.submit(&cmds, &[], &[], ash::vk::Fence::null()).expect("submit");
+        {
+            let _q = device.queue_access();
+            unsafe { device.device().device_wait_idle() }.expect("idle");
+        }
+        let bytes = unsafe { staging.bytes(128 * 1024) };
+        let w0 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(bytes[64 * 1024..64 * 1024 + 4].try_into().unwrap());
+        eprintln!("GPU readback: w0={w0:#x} (expect 0x11223344), w1={w1:#x} (expect 0x55667788)");
+        drop(staging);
+        drop(_held);
+        unsafe {
+            libc::munmap(hole, 128 * 1024);
+            libc::close(fd);
+        }
+        assert_eq!(w0, 0x1122_3344, "first VMA mismatch");
+        assert_eq!(w1, 0x5566_7788, "second VMA mismatch");
+    }
 }
 
 /// The memory and buffer of one [`import`], owned: dropping it frees both.

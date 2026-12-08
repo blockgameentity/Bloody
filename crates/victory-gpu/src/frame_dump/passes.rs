@@ -23,10 +23,6 @@ pub(super) fn collect_pass_metas(
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for (pass_idx, p) in passes.iter().enumerate() {
-        let Some(k) = p.target_key else { continue };
-        if !seen.insert(k) {
-            continue;
-        }
         let mut shaders = Vec::new();
         for d in &p.draws {
             if d.key.pipeline_raw != 0
@@ -36,12 +32,36 @@ pub(super) fn collect_pass_metas(
                 shaders.push(lbl.clone());
             }
         }
-        out.push(PassTargetMeta {
-            pass_idx,
-            target_key: k,
-            format_bits: p.formats.first().copied().or(p.depth_format).unwrap_or(0),
-            shaders: shaders.join(", "),
-        });
+        let shaders_str = shaders.join(", ");
+        if p.color_keys.is_empty() {
+            let Some(k) = p.target_key else { continue };
+            if !seen.insert(k) {
+                continue;
+            }
+            out.push(PassTargetMeta {
+                pass_idx,
+                target_key: k,
+                format_bits: p.formats.first().copied().or(p.depth_format).unwrap_or(0),
+                shaders: shaders_str,
+            });
+        } else {
+            for (rt_i, &(k, fmt)) in p.color_keys.iter().enumerate() {
+                if !seen.insert(k) {
+                    continue;
+                }
+                let lbl = if rt_i == 0 {
+                    shaders_str.clone()
+                } else {
+                    format!("RT{rt_i}: {shaders_str}")
+                };
+                out.push(PassTargetMeta {
+                    pass_idx,
+                    target_key: k,
+                    format_bits: fmt,
+                    shaders: lbl,
+                });
+            }
+        }
     }
     out
 }
@@ -176,6 +196,9 @@ mod tests {
             cull_mode: None,
             stencil_test: None,
             stencil_compare: None,
+            write_masks: None,
+            blend_enable: None,
+            color_keys: vec![(index as usize, victory_vulkan::format::numbers::r16g16b16a16_sfloat())],
             clear_ds: None,
             draws: Vec::new(),
         };

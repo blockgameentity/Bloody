@@ -272,9 +272,9 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
     };
     commands.barrier(&[Barrier::MemoryScoped {
         src_stage: S::ALL_TRANSFER,
-        dst_stage: S::ALL_COMMANDS,
+        dst_stage: S::ALL_COMMANDS | S::HOST,
         src_access: A::TRANSFER_WRITE,
-        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
     }]);
 }
 

@@ -25,16 +25,19 @@ mod order;
 mod passes;
 mod plan;
 mod png;
+mod present;
+mod probe;
+use probe::{probe_path, write_probe_list};
 mod preview;
 
+pub(crate) use present::on_present;
 pub(crate) use preview::{capture_draw_inputs, record_draw_inputs};
 mod quads;
-
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use victory_vulkan::stream::{Command, Stream, handles};
@@ -154,48 +157,6 @@ fn pass_targets_enabled() -> bool {
     })
 }
 
-/// Where the range probe's pass list goes (`VICTORY_RANGE_PROBE`), or `None`.
-///
-/// The switch carries the path the way `VICTORY_FRAME_DUMP` does: `1` alone
-/// turns the probe on but names no file, and a report with no file has no
-/// section. `victory-soak` passes its own path here.
-fn probe_path() -> Option<&'static PathBuf> {
-    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let raw = std::env::var_os(crate::range_probe::SWITCH)?;
-        if raw.is_empty() || raw == "0" {
-            return None;
-        }
-        Some(PathBuf::from(raw))
-    })
-    .as_ref()
-}
-
-/// Writes the pass list a range-probe table is built from (`VICTORY_RANGE_PROBE`).
-///
-/// One line per pass of the presented frame, in the columns
-/// [`victory_formats::range_probe::Report`]'s table needs: index, the pixel
-/// shader that wrote it, its extent and its destination's format number (the
-/// depth format for a pass with no colour target). Nothing is reduced — the
-/// device half is [`crate::range_probe`]'s and answers `None` — so every row of
-/// the report built from this reads `not probed`.
-fn write_probe_list(path: &Path, passes: &[PassRecord]) {
-    let pipes = pipelines().lock();
-    let mut list = String::new();
-    for (index, pass) in passes.iter().enumerate() {
-        list.push_str(&format!(
-            "{index}|{}|{}|{}|{}\n",
-            passes::pixel_shader(pass, &pipes).unwrap_or_else(|| format!("pass_{index}")),
-            pass.extent.0,
-            pass.extent.1,
-            pass.formats.first().copied().or(pass.depth_format).unwrap_or(0),
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, list);
-}
 /// Metadata for each unique offscreen render pass target in the most recent frame.
 #[derive(Clone, Debug)]
 pub(crate) struct PassTargetMeta {
@@ -214,6 +175,7 @@ pub(crate) fn last_pass_metas() -> Vec<PassTargetMeta> {
 struct PassRecord {
     target_key: Option<usize>,
     target_image_raw: Option<u64>,
+    color_keys: Vec<(usize, i32)>,
     extent: (u32, u32),
     formats: Vec<i32>,
     depth_format: Option<i32>,
@@ -224,6 +186,8 @@ struct PassRecord {
     cull_mode: Option<String>,
     stencil_test: Option<bool>,
     stencil_compare: Option<String>,
+    write_masks: Option<Vec<u8>>,
+    blend_enable: Option<Vec<bool>>,
     clear_ds: Option<(Option<f32>, Option<u8>)>,
     draws: Vec<DrawRecord>,
 }
@@ -265,6 +229,7 @@ struct FrameState {
     queued_roots: Vec<String>,
     last_pass_metas: Vec<PassTargetMeta>,
     root_constants_slot4: HashMap<u64, Slot4Value>,
+    root_tables: HashMap<u64, [u64; 3]>,
     pass_indirects: BTreeMap<usize, Vec<(&'static str, victory_vulkan::stream::handles::Buffer, u64)>>,
 }
 
@@ -280,6 +245,7 @@ impl FrameState {
             queued_roots: Vec::new(),
             last_pass_metas: Vec::new(),
             root_constants_slot4: HashMap::new(),
+            root_tables: HashMap::new(),
             pass_indirects: BTreeMap::new(),
         }
     }
@@ -292,6 +258,21 @@ impl FrameState {
         }
         self.root_constants_slot4.insert(offset, value);
     }
+
+    fn insert_root_tables(&mut self, offset: u64, r012: [u64; 3]) {
+        if self.root_tables.len() >= MAX_SLOT4_ENTRIES && !self.root_tables.contains_key(&offset) {
+            self.root_tables.clear();
+        }
+        self.root_tables.insert(offset, r012);
+    }
+}
+
+/// Records `[r0, r1, r2]` host addresses for parameter-ring offset `offset`.
+pub(crate) fn record_root_tables(offset: u32, r012: [u64; 3]) {
+    if dump_path().is_none() {
+        return;
+    }
+    state().lock().insert_root_tables(u64::from(offset), r012);
 }
 
 /// Records the first two dwords of inline root constants for `slot 4` at
@@ -338,6 +319,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
         let mut cur_cull_mode: Option<String> = None;
         let mut cur_stencil_test: Option<bool> = None;
         let mut cur_stencil_compare: Option<String> = None;
+        let mut cur_write_masks: Option<Vec<u8>> = None;
+        let mut cur_blend_enable: Option<Vec<bool>> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         for cmd in stream.commands() {
             match cmd {
@@ -396,6 +379,20 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 p.stencil_compare = Some(s);
                             }
                         }
+                        DynamicState::ColorWriteMask { masks, .. } => {
+                            let m: Vec<u8> = masks.iter().map(|f| f.as_raw() as u8).collect();
+                            cur_write_masks = Some(m.clone());
+                            if let Some(p) = st.passes.last_mut() {
+                                p.write_masks = Some(m);
+                            }
+                        }
+                        DynamicState::ColorBlendEnable { enable, .. } => {
+                            let e = enable.clone();
+                            cur_blend_enable = Some(e.clone());
+                            if let Some(p) = st.passes.last_mut() {
+                                p.blend_enable = Some(e);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -407,6 +404,13 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                 } => {
                     let first_raw = color.first().map(|(img, _, _)| handles::image_raw(*img));
                     let target_key = first_raw.and_then(crate::target::key_of_image);
+                    let color_keys: Vec<(usize, i32)> = color
+                        .iter()
+                        .filter_map(|(img, _, fmt)| {
+                            crate::target::key_of_image(handles::image_raw(*img))
+                                .map(|k| (k, handles::format_bits(*fmt)))
+                        })
+                        .collect();
                     let formats = color
                         .iter()
                         .map(|(_, _, fmt)| handles::format_bits(*fmt))
@@ -415,6 +419,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                     st.passes.push(PassRecord {
                         target_key,
                         target_image_raw: first_raw,
+                        color_keys,
                         extent: (extent.width, extent.height),
                         formats,
                         depth_format,
@@ -425,6 +430,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         cull_mode: cur_cull_mode.clone(),
                         stencil_test: cur_stencil_test,
                         stencil_compare: cur_stencil_compare.clone(),
+                        write_masks: cur_write_masks.clone(),
+                        blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
@@ -433,6 +440,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                     st.passes.push(PassRecord {
                         target_key: None,
                         target_image_raw: None,
+                        color_keys: Vec::new(),
                         extent: (extent.width, extent.height),
                         formats: Vec::new(),
                         depth_format: None,
@@ -443,6 +451,8 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         cull_mode: cur_cull_mode.clone(),
                         stencil_test: cur_stencil_test,
                         stencil_compare: cur_stencil_compare.clone(),
+                        write_masks: cur_write_masks.clone(),
+                        blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
@@ -583,184 +593,6 @@ pub(crate) fn record_submission(streams: &[Stream]) {
             }
         }
     }
-}
-
-/// Flushes the completed frame's pass/draw summary on present, throttled to
-/// ~1/s so `frame-dump.txt` tracks the latest presented frame with low overhead.
-pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
-    let dump = dump_path();
-    if dump.is_none() && !pass_targets_enabled() && probe_path().is_none() {
-        return;
-    }
-    let mut st = state().lock();
-    let passes = std::mem::take(&mut st.passes);
-    let dispatches = std::mem::take(&mut st.dispatches);
-    let draw_inputs = std::mem::take(&mut st.draw_inputs);
-    let pass_indirects = std::mem::take(&mut st.pass_indirects);
-    // Retain `root_constants_slot4` across presents: frame N+1 command lists
-    // are often recorded before Present(N) runs, so wiping on present drops
-    // frame N+1's slot-4 metadata. Growth is bounded by `MAX_SLOT4_ENTRIES`.
-    if !passes.is_empty() {
-        let labels = LABELS.get().map(|m| m.lock());
-        st.last_pass_metas = passes::collect_pass_metas(&passes, labels.as_deref());
-    }
-    let Some(path) = dump else {
-        // A probe asked for alone needs no dump: the pass list is the whole
-        // of what it writes, and it is rewritten at the dump's own pace.
-        if let Some(probe) = probe_path()
-            && st
-                .last_written
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            st.last_written = Some(Instant::now());
-            write_probe_list(probe, &passes);
-        }
-        return;
-    };
-    let total_draws: usize = passes.iter().map(|p| p.draws.len()).sum();
-    if passes.is_empty() && dispatches == 0 {
-        return;
-    }
-    let should_write = st
-        .last_written
-        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1) && total_draws > 0);
-    if !should_write {
-        return;
-    }
-    st.last_written = Some(Instant::now());
-
-    let pipes = pipelines().lock();
-    let mut out = String::new();
-    let shown_str = shown.map_or_else(|| "none".to_owned(), |k| format!("{k:#x}"));
-    out.push_str(&format!(
-        "frame={frame} shown={shown_str} passes={} draws={total_draws} dispatches={dispatches}\n",
-        passes.len()
-    ));
-
-    let shader_dir = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("frame-shaders");
-    let mut frame_pipes: BTreeSet<u64> = BTreeSet::new();
-
-    for (idx, pass) in passes.iter().enumerate() {
-        let is_presented = shown.is_some() && pass.target_key == shown;
-        let target_label = match (pass.target_key, pass.target_image_raw) {
-            (Some(k), _) => format!("{k:#x}"),
-            (None, Some(img)) => format!("img:{img:#x}"),
-            (None, None) => "unknown".to_owned(),
-        };
-        let tag = if is_presented { " [PRESENTED]" } else { "" };
-        let clear_ds_str = pass.clear_ds.map_or_else(String::new, |(d, s)| {
-            format!(" clear_ds=({d:?},{s:?})")
-        });
-        let ds_str = format!(
-            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} stencil_cmp={} cull={}{clear_ds_str}",
-            pass.depth_test,
-            pass.depth_write,
-            pass.depth_compare.as_deref().unwrap_or("none"),
-            pass.stencil_test,
-            pass.stencil_compare.as_deref().unwrap_or("none"),
-            pass.cull_mode.as_deref().unwrap_or("none"),
-        );
-        out.push_str(&format!(
-            "pass #{idx}: target={target_label} {}x{} fmts={:?} depth={:?} clear=[{:.2},{:.2},{:.2},{:.2}]{ds_str} draws={}{tag}\n",
-            pass.extent.0,
-            pass.extent.1,
-            pass.formats,
-            pass.depth_format,
-            pass.clear[0],
-            pass.clear[1],
-            pass.clear[2],
-            pass.clear[3],
-            pass.draws.len(),
-        ));
-
-        out.push_str(&order::order_line(pass, &pipes));
-        if let Some(refs) = pass_indirects.get(&idx) {
-            for audit in crate::indirect_audit::summarize_pass_indirects(idx, refs) {
-                out.push_str(&crate::indirect_audit::format_audit_line(&audit));
-            }
-        }
-        let mut grouped: BTreeMap<DrawKey, (usize, Option<u64>)> = BTreeMap::new();
-        for d in &pass.draws {
-            if d.key.pipeline_raw != 0 {
-                frame_pipes.insert(d.key.pipeline_raw);
-            }
-            let entry = grouped.entry(d.key.clone()).or_insert((0, d.param_offset));
-            entry.0 += 1;
-            entry.1 = d.param_offset;
-        }
-        for (k, (times, off)) in grouped {
-            let pipe_str = pipes
-                .get(&k.pipeline_raw)
-                .map(|m| format!("{} topo={} {}", m.label, m.topology, m.state))
-                .unwrap_or_else(|| format!("pipe:{:#x}", k.pipeline_raw));
-            let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
-            let rc4_str = off
-                .and_then(|o| st.root_constants_slot4.get(&o))
-                .map_or_else(String::new, |v| match *v {
-                    Slot4Value::Constants([w0, w1]) => format!(" rc4=[{w0:#x},{w1:#x}]"),
-                    Slot4Value::Address(addr) => format!(" r4={addr:#x}"),
-                });
-            let range = if k.kind == "draw_indexed" {
-                format!(" first={} base={}", k.first_index, k.vertex_offset)
-            } else if k.first_index != 0 {
-                format!(" first={}", k.first_index)
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "  {}x {}({}x{}{range}) param={off_str}{rc4_str} {pipe_str}\n",
-                times, k.kind, k.count, k.instances
-            ));
-            if k.kind == "draw_indexed"
-                && let Some(preview) = draw_inputs.get(&(k.count, k.first_index, k.vertex_offset))
-            {
-                out.push_str(&format!("    inputs: {preview}\n"));
-            }
-        }
-    }
-
-    // Write SPIR-V binaries for every pipeline used in the dumped frame.
-    if !frame_pipes.is_empty() {
-        let _ = std::fs::create_dir_all(&shader_dir);
-        let mut dumped = Vec::new();
-        for pipe_raw in frame_pipes {
-            if let Some(meta) = pipes.get(&pipe_raw) {
-                for (stage, hash, spv) in &meta.stages {
-                    let fname = format!("{stage}-{hash}.spv");
-                    if st.written_shaders.insert(fname.clone()) {
-                        let _ = std::fs::write(shader_dir.join(&fname), spv);
-                        if let Some(asm) = victory_spirv_emit::disasm::disassemble_spv(spv) {
-                            let _ = std::fs::write(
-                                shader_dir.join(format!("{stage}-{hash}.spvasm")),
-                                asm,
-                            );
-                        }
-                    }
-                    dumped.push(fname);
-                }
-            }
-        }
-        if !dumped.is_empty() {
-            dumped.sort();
-            dumped.dedup();
-            out.push_str(&format!(
-                "frame shaders ({}): {}\n",
-                shader_dir.display(),
-                dumped.join(", ")
-            ));
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        crate::buffer_dump::dump_on_present(frame, parent);
-    } else {
-        crate::buffer_dump::dump_on_present(frame, Path::new("."));
-    }
-    let _ = std::fs::write(path, out);
 }
 
 #[cfg(test)]

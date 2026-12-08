@@ -480,6 +480,20 @@ fn publish_graphics_words(
     }
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
+        let r2_val = match roots[2] {
+            Root::Address(a) => a,
+            Root::Constants => consts
+                .iter()
+                .find(|(slot, _, _)| *slot == 2)
+                .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
+            Root::None => 0,
+        };
+        let r012 = [
+            match roots[0] { Root::Address(a) => a, _ => 0 },
+            match roots[1] { Root::Address(a) => a, _ => 0 },
+            r2_val,
+        ];
+        crate::frame_dump::record_root_tables(at, r012);
         if let Some((_, cwords, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
             crate::frame_dump::record_root_constants_slot4(at, [cwords[0], cwords[1]]);
         } else if let Root::Address(addr) = roots[4] {

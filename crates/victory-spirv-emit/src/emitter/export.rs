@@ -18,6 +18,8 @@ use victory_spirv::module::Id;
 use super::{Emitter, unsupported};
 use crate::Error;
 
+mod mesh;
+
 impl<'a> Emitter<'a> {
     /// One export instruction.
     pub(crate) fn export(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
@@ -432,126 +434,6 @@ impl<'a> Emitter<'a> {
             b.composite_construct(vec, &parts)
         };
         b.store(pointer, value);
-        Ok(())
-    }
-
-    /// Mesh-stage export: indexes `gl_MeshVerticesEXT[idx].Position`,
-    /// `out_param[idx]`, or `gl_PrimitiveTriangleIndicesEXT[idx]` guarded by
-    /// `LocalInvocationIndex < limit`.
-    fn export_mesh(
-        &mut self,
-        b: &mut Builder,
-        export: &victory_shader::io::Export,
-        row: &crate::interface::Row,
-    ) -> Result<(), Error> {
-        let Some(idx_row) = self
-            .interface
-            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
-            .copied()
-        else {
-            return Ok(());
-        };
-        let u32_ = self.types.u32_;
-        let f32_ = self.types.f32_;
-        let bool_ = self.types.bool_;
-        let local_idx = b.load(u32_, idx_row.variable.id);
-        let (max_v, max_p) = self.mesh_limits;
-        let is_prim = matches!(export.target, victory_shader::io::Target::Primitive);
-        let (in_bounds, last_v) = if let (Some(_), Some(sync)) = (self.machine, self.mesh_sync) {
-            // Guard against writing any mesh output before `OpSetMeshOutputsEXT`
-            // has executed (`mesh_sync[2] == 2`) or past the actual allocated
-            // `(verts, prims)` counts (`mesh_sync[0]`, `mesh_sync[1]`): on
-            // NVIDIA hardware, writing out-of-bounds meshlet slots or triangle
-            // vertex indices >= `verts` corrupts the mesh output buffer (Xid 32).
-            let wg_ptr = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
-            let c0 = b.constant_u32(0);
-            let c1 = b.constant_u32(1);
-            let c2 = b.constant_u32(2);
-            let p_verts = b.access_chain(wg_ptr, sync, &[c0]);
-            let p_prims = b.access_chain(wg_ptr, sync, &[c1]);
-            let p_state = b.access_chain(wg_ptr, sync, &[c2]);
-            let actual_v = b.load(u32_, p_verts);
-            let actual_p = b.load(u32_, p_prims);
-            let alloc_state = b.load(u32_, p_state);
-            let allocated = b.iequal(bool_, alloc_state, c2);
-            let limit = if is_prim { actual_p } else { actual_v };
-            let idx_ok = b.ult(bool_, local_idx, limit);
-            let mut ok = b.logical_and(bool_, allocated, idx_ok);
-            if is_prim {
-                let has_verts = b.ugt(bool_, actual_v, c0);
-                ok = b.logical_and(bool_, ok, has_verts);
-            }
-            let v_minus_1 = b.isub(u32_, actual_v, c1);
-            (ok, v_minus_1)
-        } else {
-            let limit = b.constant_u32(if is_prim { max_p } else { max_v });
-            (
-                b.ult(bool_, local_idx, limit),
-                b.constant_u32(max_v.saturating_sub(1)),
-            )
-        };
-        self.flush_and_clear_ssa(b);
-        let write_blk = b.reserve_label();
-        let merge_blk = b.reserve_label();
-        b.selection_merge(merge_blk, 0);
-        b.branch_conditional(in_bounds, write_blk, merge_blk);
-        b.label(write_blk.label);
-        if is_prim {
-            let raw = match export.values[0].and_then(|v| self.load_i32(b, v)) {
-                Some(v) => b.bitcast(u32_, v),
-                None => b.constant_u32(0),
-            };
-            let mask10 = b.constant_u32(0x3ff);
-            let sh10 = b.constant_u32(10);
-            let sh20 = b.constant_u32(20);
-            let clamp_v = |b: &mut Builder, x: Id| {
-                let over = b.ugt(bool_, x, last_v);
-                b.select(u32_, over, last_v, x)
-            };
-            let i0 = b.bitwise_and(u32_, raw, mask10);
-            let i0 = clamp_v(b, i0);
-            let t1 = b.shift_right_logical(u32_, raw, sh10);
-            let i1 = b.bitwise_and(u32_, t1, mask10);
-            let i1 = clamp_v(b, i1);
-            let t2 = b.shift_right_logical(u32_, raw, sh20);
-            let i2 = b.bitwise_and(u32_, t2, mask10);
-            let i2 = clamp_v(b, i2);
-            let uvec3 = b.vector(u32_, 3);
-            let tri = b.composite_construct(uvec3, &[i0, i1, i2]);
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
-            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
-            b.store(at, tri);
-        } else if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
-            let (lo_val, hi_val) = self.unpack_fp16_export(b, export);
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
-            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
-            b.store(at, lo_val);
-            if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
-                let hi_at = b.access_chain(ptr_ty, hi_row.variable.id, &[local_idx]);
-                b.store(hi_at, hi_val);
-            }
-        } else {
-            let mut parts = Vec::with_capacity(4);
-            for k in 0..4usize {
-                let id = match export.values[k].and_then(|v| self.load_i32(b, v)) {
-                    Some(bits) => b.bitcast(f32_, bits),
-                    None => b.undef(f32_),
-                };
-                parts.push(id);
-            }
-            let val = b.composite_construct(self.types.f32_4, &parts);
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
-            let at = if matches!(export.target, victory_shader::io::Target::Position(_)) {
-                let zero = b.constant_u32(0);
-                b.access_chain(ptr_ty, row.variable.id, &[local_idx, zero])
-            } else {
-                b.access_chain(ptr_ty, row.variable.id, &[local_idx])
-            };
-            b.store(at, val);
-        }
-        self.flush_and_clear_ssa(b);
-        b.branch(merge_blk);
-        b.label(merge_blk.label);
         Ok(())
     }
 

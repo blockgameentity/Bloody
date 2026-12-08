@@ -336,6 +336,15 @@ impl<'a> Emitter<'a> {
                 if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
                     return Err(past);
                 }
+                if self.split_wave()
+                    && let Reg::V(reg) = dst
+                    && let Some(lane) = super::wave::constant_lane(v.src[1])
+                    && let Some(&var) = self.hi_lane_spills.get(&(reg, lane))
+                {
+                    let new_val = self.bits_of(b, inst, v.src[0]);
+                    b.store(var, new_val);
+                    return Ok(());
+                }
                 self.write_lane(b, inst, &v, dst)?
             }
             // Bitfield insert: `(a & b) | (!a & c)`, a mask choosing each bit from

@@ -1,13 +1,15 @@
 //! The geometry stage that completes a console rectangle list.
 //!
 //! A rectangle list (`DI_PT_RECTLIST`, the title's topology 17) gives three
-//! corners per rectangle, the second the one between the other two, and the
-//! hardware adds the fourth at `v0 + v2 - v1` -- from the vertex shader's
-//! *outputs*, so a vertex shader that fetches its own vertices by index is
-//! completed the same as one fed by a vertex input. Vulkan has no such
-//! primitive; this stage takes each rectangle as a triangle and emits two:
-//! `(v0, v1, v2)` and `(v0, v2, v3)`, both turning the same way, the same
-//! split `victory-gpu`'s CPU expansion (`primitive::expand_rects`) makes.
+//! corners per rectangle and the hardware synthesizes the fourth opposite the
+//! right-angle corner (`va + vb - vc`, where `vc` is the right-angle corner) --
+//! from the vertex shader's *outputs*, so a vertex shader that fetches its own
+//! vertices by index is completed the same as one fed by a vertex input.
+//! Titles use both `(TL, BL, BR)` (right angle at `v1`) and `(TL, BL, TR)`
+//! (right angle at `v0`, e.g. `VS_TiledLighting`), so this stage identifies
+//! the right-angle corner dynamically as the vertex opposite the longest XY
+//! edge (the hypotenuse) and emits two consistently-wound triangles:
+//! `(v0, v1, v2)` and `(diag_a, diag_b, v3)`.
 //!
 //! The module is fixed in shape, so it is written as words rather than
 //! through the emitter's builder: a `Position` and one `vec4` per location
@@ -21,6 +23,8 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     // Ids, fixed first.
     let void = m.id();
     let fn_ty = m.id();
+    let bool_ = m.id();
+    let v4bool = m.id();
     let f32_ = m.id();
     let v4 = m.id();
     let u32_ = m.id();
@@ -63,6 +67,8 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     }
     m.op(19, &[void]);
     m.op(33, &[fn_ty, void]);
+    m.op(20, &[bool_]); // OpTypeBool
+    m.op(23, &[v4bool, bool_, 4]); // OpTypeVector %bool 4
     m.op(22, &[f32_, 32]);
     m.op(23, &[v4, f32_, 4]);
     m.op(21, &[u32_, 32, 0]);
@@ -82,26 +88,94 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     m.op(54, &[void, main, 0, fn_ty]); // OpFunction
     let label = m.id();
     m.op(248, &[label]);
-    // Each row's three corners and its fourth.
-    let mut corners: Vec<[u32; 4]> = Vec::with_capacity(rows.len());
+
+    // Load the three input vertices for every row (row 0 is BuiltIn Position).
+    let mut loaded: Vec<[u32; 3]> = Vec::with_capacity(rows.len());
     for &(input, _, _) in &rows {
-        let mut v = [0u32; 4];
+        let mut v = [0u32; 3];
         for k in 0..3 {
             let at = m.id();
             m.op(65, &[ptr_in_v4, at, input, idx[k]]); // OpAccessChain
             v[k] = m.id();
             m.op(61, &[v4, v[k], at]); // OpLoad
         }
-        let sum = m.id();
-        m.op(129, &[v4, sum, v[0], v[2]]); // OpFAdd
-        v[3] = m.id();
-        m.op(131, &[v4, v[3], sum, v[1]]); // OpFSub
-        corners.push(v);
+        loaded.push(v);
     }
-    for triangle in [[0usize, 1, 2], [0, 2, 3]] {
+
+    // Identify the right-angle corner from row 0 (Position) XY edge lengths:
+    // the longest edge is the diagonal (hypotenuse), and its opposite vertex
+    // is the right-angle corner.
+    let [p0, p1, p2] = loaded[0];
+    let d01 = xy_dist2(&mut m, f32_, p0, p1);
+    let d12 = xy_dist2(&mut m, f32_, p1, p2);
+    let d20 = xy_dist2(&mut m, f32_, p2, p0);
+
+    // r0: right angle at v0 (d12 is longest)
+    let d12_ge_d20 = m.id();
+    m.op(188, &[bool_, d12_ge_d20, d12, d20]); // OpFOrdGreaterThanEqual
+    let d12_ge_d01 = m.id();
+    m.op(188, &[bool_, d12_ge_d01, d12, d01]);
+    let r0 = m.id();
+    m.op(167, &[bool_, r0, d12_ge_d20, d12_ge_d01]); // OpLogicalAnd
+
+    // r2: right angle at v2 (!r0 && d01 >= d20); otherwise right angle at v1.
+    let not_r0 = m.id();
+    m.op(168, &[bool_, not_r0, r0]); // OpLogicalNot
+    let d01_ge_d20 = m.id();
+    m.op(188, &[bool_, d01_ge_d20, d01, d20]);
+    let r2 = m.id();
+    m.op(167, &[bool_, r2, not_r0, d01_ge_d20]); // OpLogicalAnd
+
+    // SPIR-V 1.0 requires a vector boolean condition when selecting vec4s.
+    let r0_v4 = m.id();
+    m.op(80, &[v4bool, r0_v4, r0, r0, r0, r0]); // OpCompositeConstruct
+    let r2_v4 = m.id();
+    m.op(80, &[v4bool, r2_v4, r2, r2, r2, r2]);
+
+    // Build all 6 emitted vertices per row:
+    //   tri1 = (v0, v1, v2)
+    //   tri2 = (v2, v1, v1+v2-v0) if r0
+    //        | (v1, v0, v0+v1-v2) if r2
+    //        | (v0, v2, v0+v2-v1) otherwise (right angle at v1)
+    let mut emitted: Vec<[u32; 6]> = Vec::with_capacity(rows.len());
+    for &[v0, v1, v2] in &loaded {
+        let s12 = m.id();
+        m.op(129, &[v4, s12, v1, v2]);
+        let c0 = m.id();
+        m.op(131, &[v4, c0, s12, v0]); // v1 + v2 - v0
+
+        let s01 = m.id();
+        m.op(129, &[v4, s01, v0, v1]);
+        let c2 = m.id();
+        m.op(131, &[v4, c2, s01, v2]); // v0 + v1 - v2
+
+        let s02 = m.id();
+        m.op(129, &[v4, s02, v0, v2]);
+        let c1 = m.id();
+        m.op(131, &[v4, c1, s02, v1]); // v0 + v2 - v1
+
+        let c12 = m.id();
+        m.op(169, &[v4, c12, r2_v4, c2, c1]); // OpSelect
+        let v3 = m.id();
+        m.op(169, &[v4, v3, r0_v4, c0, c12]);
+
+        let t2_0_12 = m.id();
+        m.op(169, &[v4, t2_0_12, r2_v4, v1, v0]);
+        let t2_0 = m.id();
+        m.op(169, &[v4, t2_0, r0_v4, v2, t2_0_12]);
+
+        let t2_1_12 = m.id();
+        m.op(169, &[v4, t2_1_12, r2_v4, v0, v2]);
+        let t2_1 = m.id();
+        m.op(169, &[v4, t2_1, r0_v4, v1, t2_1_12]);
+
+        emitted.push([v0, v1, v2, t2_0, t2_1, v3]);
+    }
+
+    for triangle in [[0usize, 1, 2], [3, 4, 5]] {
         for corner in triangle {
             for (row, &(_, output, _)) in rows.iter().enumerate() {
-                m.op(62, &[output, corners[row][corner]]); // OpStore
+                m.op(62, &[output, emitted[row][corner]]); // OpStore
             }
             m.op(218, &[]); // OpEmitVertex
         }
@@ -110,6 +184,29 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     m.op(253, &[]); // OpReturn
     m.op(56, &[]); // OpFunctionEnd
     m.finish()
+}
+
+/// Squared XY distance between two `vec4` positions.
+fn xy_dist2(m: &mut Words, f32_: u32, a: u32, b: u32) -> u32 {
+    let ax = m.id();
+    m.op(81, &[f32_, ax, a, 0]); // OpCompositeExtract
+    let ay = m.id();
+    m.op(81, &[f32_, ay, a, 1]);
+    let bx = m.id();
+    m.op(81, &[f32_, bx, b, 0]);
+    let by = m.id();
+    m.op(81, &[f32_, by, b, 1]);
+    let dx = m.id();
+    m.op(131, &[f32_, dx, bx, ax]); // OpFSub
+    let dy = m.id();
+    m.op(131, &[f32_, dy, by, ay]);
+    let dx2 = m.id();
+    m.op(133, &[f32_, dx2, dx, dx]); // OpFMul
+    let dy2 = m.id();
+    m.op(133, &[f32_, dy2, dy, dy]);
+    let sum = m.id();
+    m.op(129, &[f32_, sum, dx2, dy2]); // OpFAdd
+    sum
 }
 
 #[derive(Default)]

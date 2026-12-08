@@ -146,21 +146,40 @@ fn v_readlane_of_lane_31_allowed_on_wave32_host() {
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
 }
 
-/// `v_writelane_b32` targeting lane >= 32 is likewise refused on a 32-lane host.
+/// `v_writelane_b32` targeting lane >= 32 on a VGPR that is also read as a
+/// normal vector register is still refused on a 32-lane host.
 #[test]
 fn v_writelane_of_lane_32_refused_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
     // `v_writelane_b32 v8, s3, 32` (VOP3 0x361, vdst=8, src0=s3, src1=inline 32).
     words.extend(vop3(0x361, 8, [3, 128 + 32, 0]));
+    // `v_add_nc_u32 v9, v8, v0` (VOP2 0x25, vdst=9, src0=v8, vsrc1=v0) makes v8 a non-spill VGPR.
+    words.push((0x25 << 25) | (9 << 17) | (0 << 9) | (V0 + 8));
     words.push(0xBF81_0000);
-    let err = try_compute(&words, 8).expect_err("lane 32 writelane must be refused");
+    let err = try_compute(&words, 8).expect_err("non-spill lane 32 writelane must be refused");
     victory_shader::emit::set_host_max_wave(0);
     let msg = err.to_string();
     assert!(
         msg.contains("v_writelane_b32 of lane 32 on a host of 32-lane waves"),
         "unexpected error: {msg}"
     );
+}
+
+/// Pure SGPR-to-VGPR spilling (`v_writelane_b32` + `v_readlane_b32` on lanes
+/// 32..63, as emitted by DXC for `indirect_light_probes:CS_IrradianceCache_Shade`)
+/// translates cleanly to function-scope spill variables on a 32-lane host
+/// without emitting UB `OpGroupNonUniformShuffle`.
+#[test]
+fn v_writelane_and_readlane_spill_lane_32_allowed_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    words.extend(vop3(0x361, 8, [3, 128 + 32, 0])); // v_writelane_b32 v8, s3, 32
+    words.extend(vop3(0x360, 4, [V0 + 8, 128 + 32, 0])); // v_readlane_b32 s4, v8, 32
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 8);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
 }
 
 /// A dynamic SGPR lane index (`v_readlane_b32 s2, v0, s4`) masks to 31 on a

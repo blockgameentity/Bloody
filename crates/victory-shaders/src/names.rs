@@ -227,6 +227,16 @@ pub fn name_of(hash: &str) -> Option<String> {
         .map(|n| short(n).to_owned())
 }
 
+/// The title's full `"effect:entry"` name for `hash16`, if the table has one yet.
+pub fn full_name_of(hash: &str) -> Option<String> {
+    INDEX
+        .get()
+        .as_ref()?
+        .as_ref()?
+        .get(hash)
+        .cloned()
+}
+
 /// A hash as a line should carry it: `5983e7a1cb6cacb2`, or
 /// `5983e7a1cb6cacb2(PS_IntegrateEnvBRDF)` when the title named it.
 pub fn label(hash: &str) -> String {

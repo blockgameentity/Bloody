@@ -155,35 +155,47 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     }
 }
 
+/// Added to the queue priority of normal (non-critical) compute shaders so
+/// critical world-rendering passes always sort ahead of them while still
+/// running shortest-job-first within each tier.
+const NORMAL_TIER: usize = 1 << 24;
+
 /// Added to the queue priority of ray-tracing compute shaders so tiled
 /// lighting, culling and material-mask shaders compile ahead of them.
 const RAYTRACING_PENALTY: usize = 1 << 30;
 
 fn shader_name(shader: &Shader) -> Option<String> {
-    victory_shaders::names::name_of(&shader.hash().to_string())
+    victory_shaders::names::full_name_of(&shader.hash().to_string())
 }
 
-/// Compute queue priority for `name` / `bytes`:
-/// - `0` (highest) for critical world-rendering passes (`tiled_lighting` /
-///   material-mask shaders, `subsurfacescatter`, `instanceculling`,
-///   `meshlet_culling`) so they never starve behind secondary `GiantCompute`
-///   compiles (e.g. `CS_GenerateMaterialMasks` sat 84.8 s in `world-rel-118`).
-/// - `bytes + RAYTRACING_PENALTY` for ray-tracing, GPU-particle, and
-///   classified-scattering shaders so they compile after core passes.
-/// - `bytes` otherwise (shortest-job-first).
+/// Compute queue priority for `name` / `bytes` (lower = higher priority):
+/// - `bytes` (tier 0, shortest-job-first) for core world-rendering passes
+///   (`tiled_lighting`, material masks, `CS_SkyRadianceCache*`,
+///   `sky_scattering`, `CS_Gather_Classified_*`, `CS_ApplyCombinedDeferred`,
+///   `CS_ClearScatteringTransmittanceVolumes`, `CS_ClassifyRayTiles`,
+///   `indirect_light_probes:CS_IrradianceCache*`, `CS_Primary_Shade*`,
+///   `cascadeshadows_rendering`, `subsurfacescatter`, `instanceculling`,
+///   `meshlet_culling`, `distantobjects`) so small essential shaders like
+///   9 KB `CS_SkyRadianceCache_Camera_Gather` compile immediately ahead of
+///   large classified raymarching shaders.
+/// - `NORMAL_TIER + bytes` otherwise (shortest-job-first).
+/// - `RAYTRACING_PENALTY + bytes` for ray-tracing, screen-probe, BVH skinning,
+///   and GPU-particle shaders so they compile after core passes.
 fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
     let Some(name) = name else {
-        return bytes;
+        return NORMAL_TIER.saturating_add(bytes);
     };
     let n = name.to_ascii_lowercase();
     let deferred = n.contains("raytracing")
+        || n.contains("cs_raytrace")
         || n.contains("rtshadow")
         || n.contains("sr_tracing")
         || n.contains("sr_denoising")
         || n.contains("cs_raymiss")
-        || n.contains("gpuparticleupdate")
-        || n.contains("gpuparticleemit")
-        || n.contains("scattering_transmittance_system:cs_gather_classified_");
+        || n.contains("cs_screenprobes_")
+        || n.contains("gpuparticle")
+        || n.contains("bvh_skinning")
+        || n.contains("hair_bvh_resolve");
     if deferred {
         return bytes.saturating_add(RAYTRACING_PENALTY);
     }
@@ -192,10 +204,33 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
         || n.contains("cs_materialtiles")
         || n.contains("cs_resetmaterialtilesindirectargs")
         || n.contains("cs_setmaterialtileindirectargs")
+        || n.contains("deferred_tiled:cs_depthprocessinghbo")
+        || n.contains("deferred_tiled:cs_compute")
+        || n.contains("deferred_tiled:cs_reset")
+        || n.contains("deferred_lighting:lightmixoutputcs_")
+        || n.contains("cs_shadowmask")
+        || n.contains("cs_skyradiancecache")
+        || n.contains("sky_scattering")
+        || n.contains("cs_clearscatteringtransmittancevolumes")
+        || n.contains("cs_classifyraytiles")
+        || n.contains("cs_applycombineddeferred")
+        || n.contains("cs_reconstructraymarchclassified")
+        || n.contains("cs_generateprecisionvolume")
+        || n.contains("indirect_diffuse_lighting:cs_finalgather_")
+        || n.contains("indirect_light_probes:cs_irradiancecache")
+        || n.contains("indirect_light_probes:cs_primary_shade")
+        || n.contains("indirect_light_probes:cs_primary_prefilterandintegrateirradiancesh")
+        || n.contains("indirect_light_probes:cs_primary_gathervbuffer")
+        || n.contains("cascadeshadows_rendering")
         || n.contains("subsurfacescatter")
         || n.contains("instanceculling")
-        || n.contains("meshlet_culling");
-    if critical { 0 } else { bytes }
+        || n.contains("meshlet_culling")
+        || n.contains("distantobjects");
+    if critical {
+        bytes
+    } else {
+        NORMAL_TIER.saturating_add(bytes)
+    }
 }
 
 fn queue_priority(shader: &Shader, bytes: usize) -> usize {
@@ -348,26 +383,38 @@ mod tests {
             "subsurfacescatter:CS_SubsurfaceScatter",
             "InstanceCulling:CS_Tree_BatchCull",
             "meshlet_culling:CS_MeshletCull",
+            "scattering_transmittance_system:CS_SkyRadianceCache_Camera_Gather",
+            "scattering_transmittance_system:CS_ReconstructRaymarchClassifiedNoAlpha",
+            "deferred_tiled:CS_DepthProcessingHBO",
+            "deferred_lighting:LightMixOutputCS_Scene_Lights",
+            "indirect_diffuse_lighting:CS_FinalGather_0_1_1_0",
+            "indirect_light_probes:CS_IrradianceCache_Shade",
         ] {
+            let p = rt_adjusted(Some(critical), big);
             assert_eq!(
-                rt_adjusted(Some(critical), big),
-                0,
-                "{critical} should get priority 0 ahead of secondary compute shaders"
+                p, big,
+                "{critical} should get tier-0 bytes priority ahead of secondary compute shaders"
             );
         }
+        let gather = rt_adjusted(
+            Some("scattering_transmittance_system:CS_Gather_Classified_0"),
+            64 * 1024,
+        );
+        assert_eq!(gather, NORMAL_TIER + 64 * 1024);
         let secondary = rt_adjusted(Some("ambient:CS_SecondaryPass"), 64 * 1024);
-        assert_eq!(secondary, 64 * 1024);
-        assert_eq!(rt_adjusted(None, big), big);
-        // Even a much smaller RT/particle/scattering shader sorts after a bigger normal one.
+        assert_eq!(secondary, NORMAL_TIER + 64 * 1024);
+        assert!(rt_adjusted(Some("scattering_transmittance_system:CS_SkyRadianceCache_Camera_Gather"), 9 * 1024) < secondary);
+        assert_eq!(rt_adjusted(None, big), NORMAL_TIER + big);
+        // Even a much smaller RT/particle/screenprobe shader sorts after a bigger normal one.
         for deferred in [
             "raytracing:CS_RaytracingResolve_Reflections",
             "rtdirectionalshadows:CS_RTShadowTrace",
             "sr_tracing:CS_Trace",
             "sr_denoising:CS_Denoise",
             "CS_RayMiss_Primary",
+            "indirect_diffuse_lighting:CS_ScreenProbes_ActivateRays",
             "GpuParticleUpdate_Main",
             "GpuParticleEmit_Sparks",
-            "scattering_transmittance_system:CS_Gather_Classified_High",
         ] {
             let p = rt_adjusted(Some(deferred), 16 * 1024);
             assert!(p > secondary && p > big, "{deferred} should queue behind lighting/culling");

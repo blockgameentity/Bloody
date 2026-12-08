@@ -1235,7 +1235,7 @@ extern "win64" fn copy_resource(this: This, dst: This, src: This) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, src);
+    copy_images::copy_resource(this, dst, src);
 }
 
 extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
@@ -1409,7 +1409,15 @@ extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: 
         });
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, src, len);
+    if dst != 0 && src != 0 && len > 0 && dst != src {
+        record_call::copy_buffer(this, dst, 0, src, 0, len);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MEM_COPY_N: AtomicU64 = AtomicU64::new(0);
+        let n = MEM_COPY_N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(n, dst = format_args!("{dst:#x}"), src = format_args!("{src:#x}"), len, "CopyMemoryToMemoryX recorded");
+        }
+    }
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -1425,7 +1433,34 @@ extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
-    let _ = (this, x, y, z, flags);
+    {
+        const THREAD_DIMENSIONS: u32 = 0x20;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DX_N: AtomicU64 = AtomicU64::new(0);
+        let n = DX_N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(n, x, y, z, flags = format_args!("{flags:#x}"), "DispatchX called on Vulkan");
+        }
+        if flags & THREAD_DIMENSIONS == 0 {
+            record_call::dispatch(this, x, y, z);
+        } else {
+            static TD_N: AtomicU64 = AtomicU64::new(0);
+            let td = TD_N.fetch_add(1, Ordering::Relaxed) + 1;
+            let cs = crate::indirect_audit::current_compute_shader(this as usize);
+            let hash = cs.as_ref().map(|(h, _, _)| h.as_str()).unwrap_or("none");
+            let first_for_hash = {
+                static SEEN: std::sync::OnceLock<parking_lot::Mutex<rustc_hash::FxHashSet<String>>> =
+                    std::sync::OnceLock::new();
+                let mut g = SEEN.get_or_init(Default::default).lock();
+                g.len() < 32 && g.insert(hash.to_owned())
+            };
+            if td <= 4 || first_for_hash || td.is_power_of_two() {
+                let label = cs.as_ref().map(|(_, l, _)| l.as_str()).unwrap_or("none");
+                let compiled = cs.as_ref().map(|(_, _, c)| *c).unwrap_or(false);
+                tracing::warn!(td, x, y, z, flags = format_args!("{flags:#x}"), shader = %label, compiled, "DispatchX with THREAD_DIMENSIONS skipped on Vulkan");
+            }
+        }
+    }
 }
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
@@ -2197,6 +2232,9 @@ mod record_call {
         // the queue's timeline never moved again. Each side is resolved to the
         // buffer it lies in, the way a vertex bind is, and a copy that one
         // side cannot hold is left out rather than sent.
+        if size == 0 {
+            return;
+        }
         let (Some(from), Some(to)) = (
             src.checked_add(src_offset).and_then(crate::resource::device_span),
             dst.checked_add(dst_offset).and_then(crate::resource::device_span),
@@ -2206,6 +2244,13 @@ mod record_call {
         };
         if from.2 < size || to.2 < size {
             refused_copy("a side's buffer ends before the copy does", src, dst, size);
+            return;
+        }
+        if from.0 == to.0
+            && from.1 < to.1.saturating_add(size)
+            && to.1 < from.1.saturating_add(size)
+        {
+            refused_copy("overlapping copy within one buffer", src, dst, size);
             return;
         }
         record(
@@ -2727,7 +2772,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
     const TEXTURE_KIND: u32 = 1;
     const TEXTURE_SIZE: usize = 64;
     const ACC_UAV: u32 = 0x10;
-    const LAYOUT_UAV: u32 = 7;
+    // D3D12_BARRIER_LAYOUT: UNORDERED_ACCESS = 3,
+    // DIRECT_QUEUE_UNORDERED_ACCESS = 22, COMPUTE_QUEUE_UNORDERED_ACCESS = 23.
+    let is_uav_layout = |layout: u32| matches!(layout, 3 | 22 | 23);
     if groups.is_null() || count == 0 {
         return;
     }
@@ -2746,9 +2793,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             let access_after = header[3];
             let layout_before = header[4];
             let layout_after = header[5];
-            let ended_uav = ((access_before & ACC_UAV) != 0 || layout_before == LAYOUT_UAV)
+            let ended_uav = ((access_before & ACC_UAV) != 0 || is_uav_layout(layout_before))
                 && (access_after & ACC_UAV) == 0
-                && layout_after != LAYOUT_UAV;
+                && !is_uav_layout(layout_after);
             if !ended_uav {
                 continue;
             }

@@ -481,18 +481,18 @@ pub(crate) fn sampled_view(
     }
     let span_bytes = span(&desc, needed);
     crate::counters::memory::texture_made(ptr as u64, span_bytes);
-    uploaded_with_phys(
-        key,
-        ptr as u64,
-        span_bytes,
-        &desc,
-        phys_info.as_ref().map(|(_, _, pk)| pk.clone()),
-        false,
-    );
-    if !desc.gpu_writable()
-        && let Some((_, cached_span, pk)) = phys_info
-    {
-        phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
+    if !desc.gpu_writable() {
+        uploaded_with_phys(
+            key,
+            ptr as u64,
+            span_bytes,
+            &desc,
+            phys_info.as_ref().map(|(_, _, pk)| pk.clone()),
+            false,
+        );
+        if let Some((_, cached_span, pk)) = phys_info {
+            phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
+        }
     }
     Some((raw, !img.is_general()))
 }

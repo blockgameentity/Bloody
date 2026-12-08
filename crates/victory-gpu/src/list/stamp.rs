@@ -223,7 +223,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // to the texture (H1: a deferred descriptor with no address froze the GPU).
     let dev_addr = match target_host {
         Some(buf) if buf >= 0x10000 => {
-            let _ = crate::resource::import_at(buf);
+            let _ = crate::resource::import_span(buf, u64::from(byte_size));
             crate::resource::device_address_of(buf)
         }
         _ => 0,

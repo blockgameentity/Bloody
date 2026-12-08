@@ -8,7 +8,7 @@
 //!    IDs into a 16-bit depth-stencil texture (`DXGI 118`) through an
 //!    `R16_UNORM`/`R16_UINT` storage twin; this pass rasterises those 16-bit
 //!    steps into the `D24_UNORM_S8_UINT` depth plane using the exact
-//!    `0x37800000` (`1/65536`) scale that `VS_TiledLighting` emits so
+//!    `0x37800080` (`1/65535`) scale that `VS_TiledLighting` emits so
 //!    `depth_cmp = EQUAL` matches bit-for-bit without touching stencil.
 //! 2. **Cross-format depth copies** (`DepthCopyMode::Float`): copies the depth
 //!    plane of a combined `D32_SFLOAT_S8_UINT` (`DXGI 19`) target into a
@@ -31,7 +31,7 @@ pub enum DepthCopyMode {
     /// Reads `texture2D` `.r` as-is (`D32_SFLOAT_S8_UINT` depth view or `R32_SFLOAT` twin).
     Float,
     /// Reads `utexture2D` (`R16_UINT`) `.r` as 16-bit steps: `65535 -> 1.0`,
-    /// else `float(step) * uintBitsToFloat(0x37800000u)` matching `VS_TiledLighting`.
+    /// else `float(step) * uintBitsToFloat(0x37800080u)` (`1/65535`) matching `VS_TiledLighting`.
     Steps16,
 }
 
