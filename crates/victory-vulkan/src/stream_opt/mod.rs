@@ -223,30 +223,21 @@ fn is_generic_memory_barrier(barrier: &Barrier) -> bool {
     }
 }
 
-/// Scans forward from `barrier_idx` to determine consumer stages before the
-/// next full memory barrier (establishing a Vulkan Sync2 dependency chain).
-/// Falls back to `WorkStages::ALL` if the stream ends before a chaining barrier.
+/// Scans forward from `barrier_idx` to check whether conditional rendering
+/// follows (requiring `ALL_COMMANDS` / `MEMORY_READ | MEMORY_WRITE`); otherwise
+/// returns `WorkStages::ALL` so writes made available by a producer-narrowed
+/// barrier remain visible across chained heterogeneous stages (e.g.
+/// `Compute -> Barrier -> Draw -> Barrier -> Compute`).
 pub fn lookahead_consumer_stages(commands: &[Command], barrier_idx: usize) -> WorkStages {
-    let mut consumers = WorkStages::EMPTY;
     for (offset, cmd) in commands[barrier_idx + 1..].iter().enumerate() {
         let idx = barrier_idx + 1 + offset;
         if !crate::bisect::enabled(cmd, idx) {
-            continue;
-        }
-        if let Command::Barrier(bs) = cmd {
-            if bs.iter().any(is_generic_memory_barrier)
-                && !consumers.is_empty()
-                && !consumers.contains(WorkStages::CONDITIONAL)
-            {
-                return consumers;
-            }
             continue;
         }
         let work = command_work_stages(cmd);
         if work.contains(WorkStages::CONDITIONAL) {
             return WorkStages::CONDITIONAL;
         }
-        consumers = consumers.union(work);
     }
     WorkStages::ALL
 }

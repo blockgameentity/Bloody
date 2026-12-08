@@ -26,11 +26,13 @@ pub const D3D12_COMMAND_LIST_TYPE_COMPUTE: u32 = 2;
 /// Maximum signal entries retained per D3D12 fence in the cross-queue bridge.
 const MAX_SIGNALS_PER_FENCE: usize = 64;
 
-/// Whether async compute queue routing is enabled (default ON;
-/// `VICTORY_ASYNC_COMPUTE=0` opts out for A/B testing).
+/// Whether async compute queue routing is enabled (opt-in via
+/// `VICTORY_ASYNC_COMPUTE=1`; disabled by default until out-of-order D3D12
+/// `Wait`-before-`Signal`, dual-timeline `Fence` completion, and per-queue
+/// `target_layout` synchronization are wired).
 pub fn async_compute_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "1"))
 }
 
 /// Which Vulkan submission lane executes a D3D12 submission.

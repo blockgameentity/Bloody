@@ -198,7 +198,8 @@ fn narrow_barriers_scopes_compute_to_compute_and_drops_redundant_empty_barrier()
     };
     assert_eq!(src_stage, S::COMPUTE_SHADER);
     assert_eq!(src_access, A::SHADER_WRITE);
-    assert_eq!(dst_stage, S::COMPUTE_SHADER | S::DRAW_INDIRECT);
+    assert!(!dst_stage.contains(S::ALL_COMMANDS));
+    assert!(dst_stage.contains(S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER | S::DRAW_INDIRECT));
     assert!(dst_access.contains(A::SHADER_READ | A::SHADER_WRITE | A::INDIRECT_COMMAND_READ));
     assert!(!dst_access.contains(A::MEMORY_READ | A::MEMORY_WRITE));
 

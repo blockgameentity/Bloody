@@ -275,10 +275,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     } else {
         queue::transfer_plan(&families, chosen.family)
     };
-    let compute_plan = if std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "0") {
-        None
-    } else {
+    let compute_plan = if std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "1") {
         queue::resolve_compute_plan(&families, chosen.family, transfer_plan)
+    } else {
+        None
     };
     let queue_plan = queue::QueueCreatePlan::new(chosen.family, transfer_plan, compute_plan);
     let queue_info = queue_plan.infos();
@@ -412,19 +412,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // The EXT feature and extension are not asked for (`VUID-VkDeviceCreateInfo-pNext-04748`
     // and `-ppEnabledExtensionNames-03328` forbid pairing them with KHR); promoted SPIR-V
     // does not need them.
-    let want_ext_bda = false;
-    // `VUID-VkShaderModuleCreateInfo-pCode-08742`: the emitted module declares
-    // `SPV_EXT_physical_storage_buffer`, which the KHR bit above does not
-    // satisfy.
     let mut ext_bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
+    let want_ext_bda = false;
     if want_ext_bda {
         ext_bda = ext_bda.buffer_device_address(true);
-    } else {
-        tracing::warn!(
-            "this adapter does not offer VK_EXT_buffer_device_address bufferDeviceAddress, so \
-             SPV_EXT_physical_storage_buffer is not enabled: every \
-             VUID-VkShaderModuleCreateInfo-pCode-08742 is expected"
-        );
     }
     if offered.descriptor_indexing {
         indexing = indexing
