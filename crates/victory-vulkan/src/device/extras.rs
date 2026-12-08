@@ -48,6 +48,9 @@ pub struct Extras {
     pub fifo_latest_ready: bool,
     /// `robustness2`'s `robustImageAccess2`: an out-of-range texel reads 0.
     pub robust_image_access2: bool,
+    /// `VK_KHR_pipeline_executable_properties` (only with `VICTORY_SHADER_STATS=1`):
+    /// the driver's compiled-code statistics per pipeline (`crate::shader_stats`).
+    pub shader_stats: bool,
 }
 
 impl Extras {
@@ -159,6 +162,7 @@ pub(super) fn query(
     let mut id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
     let mut wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
     let mut latest = vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
+    let mut exec = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     macro_rules! link {
         ($on:expr, $node:ident) => {
@@ -198,6 +202,9 @@ pub(super) fn query(
         has(vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME) && maint_ok,
         latest
     );
+    let stats_asked = std::env::var_os("VICTORY_SHADER_STATS").is_some_and(|v| v == "1")
+        && has(vk::KHR_PIPELINE_EXECUTABLE_PROPERTIES_NAME);
+    link!(stats_asked, exec);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -221,6 +228,7 @@ pub(super) fn query(
             && maint_ok
             && on(latest.present_mode_fifo_latest_ready),
         robust_image_access2: false,
+        shader_stats: stats_asked && on(exec.pipeline_executable_info),
     }
 }
 
@@ -261,6 +269,7 @@ impl Extras {
             self.fifo_latest_ready,
             vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME,
         );
+        add(self.shader_stats, vk::KHR_PIPELINE_EXECUTABLE_PROPERTIES_NAME);
         names
     }
 }
@@ -278,6 +287,7 @@ pub(super) struct Chain {
     id2: vk::PhysicalDevicePresentId2FeaturesKHR<'static>,
     wait2: vk::PhysicalDevicePresentWait2FeaturesKHR<'static>,
     latest: vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR<'static>,
+    exec: vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>,
 }
 
 impl Chain {
@@ -310,6 +320,8 @@ impl Chain {
         link!(o.present_id2 || o.present_wait2, id2);
         link!(o.present_wait2, wait2);
         link!(o.fifo_latest_ready, latest);
+        self.exec.pipeline_executable_info = vk::Bool32::from(o.shader_stats);
+        link!(o.shader_stats, exec);
         tail
     }
 }

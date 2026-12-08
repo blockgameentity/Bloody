@@ -203,6 +203,10 @@ pub(super) fn made_ok(
         "state=dynamic".to_owned(),
         dump_stages,
     );
+    if let Some(queue) = crate::record::shared() {
+        let label: Vec<String> = shaders.iter().map(|s| crate::pipeline::compute::labelled(s)).collect();
+        victory_vulkan::shader_stats::log(queue.device(), pipeline.handle(), &label.join("+"));
+    }
     let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let ms = us as f64 / 1e3;
     if ms > 500.0 {

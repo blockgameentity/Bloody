@@ -107,6 +107,14 @@ pub(crate) fn prime(container: &[u8]) -> bool {
     true
 }
 
+/// `stage:hash(name)` for logs (`VICTORY_SHADER_STATS`).
+pub(crate) fn labelled(shader: &Shader) -> String {
+    match shader_name(shader) {
+        Some(name) => format!("{}:{}({name})", shader.stage, shader.hash()),
+        None => format!("{}:{}", shader.stage, shader.hash()),
+    }
+}
+
 /// Whether `container`'s program is a compute program (and only that).
 pub(crate) fn is_compute_container(container: &[u8]) -> bool {
     use victory_shader::native::HwStage;
@@ -344,6 +352,7 @@ fn make(
     }
     match result {
         Ok(pipeline) => {
+            victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
             super::vk_cache::save_compute_soon();
             crate::frame_dump::label_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),

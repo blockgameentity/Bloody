@@ -1694,7 +1694,7 @@ impl Pipeline {
                     .unwrap_or(vk::Format::UNDEFINED),
             );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(layout.pipeline_create_flags())
+            .flags(layout.pipeline_create_flags() | crate::shader_stats::flags(device))
             .stages(&infos)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
@@ -1783,7 +1783,7 @@ impl Pipeline {
             stage_info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
         }
         let mut info = vk::ComputePipelineCreateInfo::default()
-            .flags(layout.pipeline_create_flags())
+            .flags(layout.pipeline_create_flags() | crate::shader_stats::flags(device))
             .stage(stage_info)
             .layout(layout.handle());
         // Vulkan 1.4 `pipelineRobustness`: a title compute pass is the one
