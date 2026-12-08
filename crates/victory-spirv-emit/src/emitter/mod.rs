@@ -505,7 +505,15 @@ impl<'a> Emitter<'a> {
                 self.shared = Some(module.global(lds_arr, StorageClass::Workgroup).id);
             }
         }
-        if self.stage() == Stage::Compute && self.use_machine && self.lds_plan.needs_machine_sync {
+        let has_s_barrier = self
+            .ir
+            .blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"));
+        if self.stage() == Stage::Compute
+            && self.use_machine
+            && (self.lds_plan.needs_machine_sync || has_s_barrier)
+        {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, 2);
             self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);

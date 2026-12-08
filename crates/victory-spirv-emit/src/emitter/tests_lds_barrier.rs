@@ -275,3 +275,85 @@ fn no_barrier_inside_divergent_loop_and_reconvergence_gets_uniform_barrier() {
     );
 }
 
+#[test]
+fn state_machine_compute_s_barrier_and_lds_has_zero_barriers_in_switch_cases() {
+    // Irreducible CFG (two-entry loop {Block 1, Block 2}) forcing state-machine
+    // mode, with divergent-length paths to an explicit `s_barrier` (Block 3)
+    // AND split-wave LDS accesses (Blocks 1, 2, 3, 4).
+    let mut w = vec![
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        0x7E04_0280, // 1: v_mov_b32 v2, 0
+        0x7E08_0280, // 2: v_mov_b32 v4, 0
+        0x7E0A_0281, // 3: v_mov_b32 v5, 1
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc, 0, v0
+        0xBF87_0004, // 5: s_cbranch_vccnz +4 -> word 10 (Block 2)
+        // Block 1 (word 6..9):
+        0x4A08_0881, // 6: v_add_nc_u32 v4, 1, v4
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 2, 0, 0)); // 7..8: ds_write_b32 v1, v2
+    w.push(0xBF87_0005); // 9: s_cbranch_vccnz +5 -> word 15 (Block 3)
+    // Block 2 (word 10..14):
+    w.extend(ds(DS_OR_B32, 0, 1, 5, 0, 0)); // 10..11: ds_or_b32 v1, v5
+    w.extend([
+        0x4A08_0881, // 12: v_add_nc_u32 v4, 1, v4
+        0x7D08_0882, // 13: v_cmp_gt_i32 vcc, 2, v4
+        0xBF87_FFF7, // 14: s_cbranch_vccnz -9 -> word 6 (Block 1)
+    ]);
+    // Block 3 (word 15..17, uniform reconvergence with explicit s_barrier):
+    w.extend(ds(DS_WRITE_B32, 0, 1, 5, 0, 0)); // 15..16: ds_write_b32 v1, v5
+    w.push(0xBF8A_0000); // 17: s_barrier
+    // Block 4 (word 18..22, uniform block with intra-block atomic + read):
+    w.extend(ds(DS_OR_B32, 0, 1, 5, 0, 0)); // 18..19: ds_or_b32 v1, v5
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // 20..21: ds_read_b32 v3, v1
+    w.push(0xBF81_0000); // 22: s_endpgm
+
+    let program = make_cs(&w, [64, 1, 1], true);
+    let translated = with_host_wave(32, || {
+        crate::driver::translate_program(&program).expect("translates")
+    });
+    if let Some(err) = validate(&translated.spirv) {
+        panic!("state-machine spirv-val failed: {err}");
+    }
+    assert_eq!(
+        count(&translated.spirv, Op::Switch),
+        1,
+        "irreducible CFG must emit state-machine OpSwitch"
+    );
+
+    // Walk instructions tracking whether we are inside the OpSwitch's
+    // selection construct (from OpSwitch until its OpSelectionMerge label).
+    let insts = parse(&translated.spirv).expect("valid SPIR-V");
+    let mut pending_merge: Option<u32> = None;
+    let mut switch_merge: Option<u32> = None;
+    let mut barriers_in_switch = 0usize;
+    let mut barriers_in_plain = 0usize;
+    for inst in &insts {
+        if inst.op == Op::Label as u32 {
+            let lbl = inst.operands[0];
+            if switch_merge == Some(lbl) {
+                switch_merge = None;
+            }
+        } else if inst.op == Op::SelectionMerge as u32 {
+            pending_merge = Some(inst.operands[0]);
+        } else if inst.op == Op::Switch as u32 {
+            switch_merge = pending_merge.take();
+        } else if inst.op == Op::BranchConditional as u32 {
+            pending_merge = None;
+        } else if inst.op == Op::ControlBarrier as u32 {
+            if switch_merge.is_some() {
+                barriers_in_switch += 1;
+            } else {
+                barriers_in_plain += 1;
+            }
+        }
+    }
+    assert_eq!(
+        barriers_in_switch, 0,
+        "must emit 0 OpControlBarrier inside OpSwitch cases"
+    );
+    assert_eq!(
+        barriers_in_plain, 2,
+        "expected exactly the 2 uniform OpControlBarriers in PLAIN (compute_sync_step)"
+    );
+}
+
