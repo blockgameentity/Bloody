@@ -36,7 +36,10 @@ pub use caps::{Caps, CapsMask, Feature, MaskError, apply};
 pub use create::{Device, create};
 pub use extras::{Extras, binding_report_asked};
 pub use features::{Eds3, Extensions};
-pub use queue::{PRIORITY, family, wanted};
+pub use queue::{
+    COMPUTE_PRIORITY, ComputePlan, PRIORITY, TransferPlan, compute_plan, family,
+    resolve_compute_plan, transfer_plan, wanted,
+};
 pub use ray_tracing::RayTracing;
 
 #[cfg(test)]

@@ -30,11 +30,15 @@ use parking_lot::Mutex;
 /// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
 const MARGIN: u64 = 256;
 
-/// The last timeline value the queue issued ([`note_issued`]).
+/// The last timeline value the primary graphics queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 
-/// Retired things, with the value the queue must reach before they go.
-static RETIRED: Mutex<Vec<(u64, Box<dyn Send>)>> = Mutex::new(Vec::new());
+/// The last timeline value the async compute queue issued ([`note_compute_issued`]).
+static COMPUTE_ISSUED: AtomicU64 = AtomicU64::new(0);
+
+/// Retired things, with the `(graphics, compute)` timeline values that must be
+/// reached before they go.
+static RETIRED: Mutex<Vec<(u64, u64, Box<dyn Send>)>> = Mutex::new(Vec::new());
 
 /// Counts for the log: imports retired, images marked, things released,
 /// remaps reported, writes reported.
@@ -85,27 +89,44 @@ fn images(start: u64, len: u64, content_changed: bool) {
     }
 }
 
-/// Keeps `thing` until the queue is [`MARGIN`] submissions past now.
+/// Keeps `thing` until the graphics queue is [`MARGIN`] submissions past now
+/// and all in-flight async compute submissions have completed.
 pub(crate) fn retire(thing: Box<dyn Send>) {
-    let due = ISSUED.load(Relaxed) + MARGIN;
-    RETIRED.lock().push((due, thing));
+    let due_gfx = ISSUED.load(Relaxed) + MARGIN;
+    let due_compute = COMPUTE_ISSUED.load(Relaxed);
+    RETIRED.lock().push((due_gfx, due_compute, thing));
 }
 
-/// Records the value the queue just issued.
+/// Records the value the primary graphics queue just issued.
 pub(crate) fn note_issued(value: u64) {
     ISSUED.fetch_max(value, Relaxed);
 }
 
-/// Frees what the GPU is past: everything due at or below `completed`.
+/// Records the value the async compute queue just issued.
+pub(crate) fn note_compute_issued(value: u64) {
+    COMPUTE_ISSUED.fetch_max(value, Relaxed);
+}
+
+/// Frees what the GPU is past: everything due at or below `completed`
+/// (assuming compute has no pending work).
+#[cfg(test)]
 pub(crate) fn release(completed: u64) {
+    release_with_compute(completed, u64::MAX);
+}
+
+/// Frees what both the graphics queue (`graphics_done`) and async compute
+/// queue (`compute_done`) are past.
+pub(crate) fn release_with_compute(graphics_done: u64, compute_done: u64) {
     let gone: Vec<Box<dyn Send>> = {
         let mut retired = RETIRED.lock();
         if retired.is_empty() {
             return;
         }
-        let (due, kept): (Vec<_>, Vec<_>) = retired.drain(..).partition(|(at, _)| *at <= completed);
+        let (due, kept): (Vec<_>, Vec<_>) = retired
+            .drain(..)
+            .partition(|(at_gfx, at_comp, _)| *at_gfx <= graphics_done && *at_comp <= compute_done);
         *retired = kept;
-        due.into_iter().map(|(_, thing)| thing).collect()
+        due.into_iter().map(|(_, _, thing)| thing).collect()
     };
     if !gone.is_empty() {
         COUNTS[2].fetch_add(gone.len() as u64, Relaxed);

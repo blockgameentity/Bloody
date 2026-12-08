@@ -597,10 +597,15 @@ extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT 
 }
 extern "win64" fn release(this: This) -> u32 {
     let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
     if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-        lock(&KINDS).retain(|k| k.0 != this as usize);
+        if let Some(shared) = crate::record::shared_if_open() {
+            shared.bridge().forget_queue(this as usize);
+        }
+        #[cfg(windows)]
+        {
+            lock(&WAITING).retain(|&q| q != this as usize);
+            lock(&KINDS).retain(|k| k.0 != this as usize);
+        }
     }
     left
 }
@@ -675,19 +680,24 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // The same frame, on Vulkan: what the title recorded as a stream.
-        submit_to_vulkan(lists);
+        let queue_kind = if this.is_null() { 0 } else { queue(this).kind };
+        submit_to_vulkan(this as usize, queue_kind, lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
         return;
     }
-    let _ = this;
+    let queue_kind = if this.is_null() { 0 } else { queue(this).kind };
     // No host D3D12 on this target: the Vulkan recording of the lists *is*
     // the submission. The records were made as the title called (see
     // `crate::list::record`), so a run here plays the frame that the title
     // recorded.
     // SAFETY: the title passes `count` lists.
-    submit_to_vulkan(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    submit_to_vulkan(
+        this as usize,
+        queue_kind,
+        unsafe { std::slice::from_raw_parts(lists, count as usize) },
+    );
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -936,7 +946,7 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     );
 }
 
-fn submit_to_vulkan(lists: &[This]) {
+fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     if lists.is_empty() {
         return;
     }
@@ -999,38 +1009,91 @@ fn submit_to_vulkan(lists: &[This]) {
             crate::pipeline::inject::passes(stream, &own, &nulls)
         })
         .collect();
-    let Some(queue) = crate::record::shared() else {
+    let Some(shared) = crate::record::shared() else {
         return;
     };
     crate::list::views::capture_draw_bind();
     crate::frame_dump::record_submission(&streams);
     crate::record::contention_line();
-    // The GPU wait a ring slot needs is taken before the queue lock, so a
-    // slow frame on the card holds only the next submission, not every
-    // thread that builds a pipeline or uploads a texture meanwhile.
-    // Submissions stay one at a time, so the slots cannot move between this
-    // wait and the submit (`record::shared`'s module docs).
-    let _submitting = crate::record::SUBMITTING.lock();
-    let pending = queue.lock().slot_wait(streams.len());
+    let lane = crate::record::submit2::select_lane(
+        queue_kind,
+        shared.has_async_compute(),
+        &streams,
+    );
+    let has_value_wait = crate::list::take_value_waits_any(lists);
+    let is_compute = lane == crate::record::QueueLane::Compute;
+    // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
+    // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
+    let _submitting = if is_compute {
+        crate::record::COMPUTE_SUBMITTING.lock()
+    } else {
+        crate::record::SUBMITTING.lock()
+    };
+    let pending = if is_compute {
+        shared
+            .lock_compute()
+            .and_then(|comp| comp.slot_wait(streams.len()))
+    } else {
+        shared.lock().slot_wait(streams.len())
+    };
     if let Some(pending) = pending
         && let Err(e) = pending.wait()
     {
-        tracing::warn!(%e, "a slot wait outside the queue lock failed; the submission waits under it");
+        tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
     }
-    let mut queue = queue.lock();
+    let cross_wait = shared
+        .bridge()
+        .take_wait_for_submit(queue_id, lane, has_value_wait);
+    let mut waits = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
+    if let Some((other_lane, other_val)) = cross_wait
+        && let Some(sem) = shared.wait_sem(other_lane, other_val)
+    {
+        waits.push(sem);
+    }
+    let mut recorder_guard = if is_compute {
+        match shared.lock_compute() {
+            Some(g) => g,
+            None => shared.lock(),
+        }
+    } else {
+        shared.lock()
+    };
     victory_vulkan::sanitize::flush_if_dirty();
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
-    match queue.execute_streams(&streams) {
+    match recorder_guard.execute_streams_with_waits(&streams, &waits) {
         Ok(value) => {
-            // What a remap retired is freed once the GPU is past it
+            shared.bridge().on_submit(queue_id, lane, value);
+            if let Some((_, other_val)) = cross_wait {
+                shared.bridge().note_waited(lane, other_val);
+            }
+            // What a remap retired is freed once both queues are past it
             // (`crate::remap`).
-            crate::remap::note_issued(value);
+            if is_compute {
+                crate::remap::note_compute_issued(value);
+            } else {
+                crate::remap::note_issued(value);
+            }
             #[cfg(not(windows))]
-            crate::texcopy::issued(value, &streams);
-            if let Ok(done) = queue.completed() {
-                crate::remap::release(done);
+            crate::texcopy::issued_on(is_compute, value, &streams);
+            if let Ok(done) = recorder_guard.completed() {
+                let (gfx_done, comp_done) = if is_compute {
+                    (
+                        shared
+                            .completed_for(crate::record::QueueLane::Graphics)
+                            .unwrap_or(0),
+                        done,
+                    )
+                } else {
+                    (
+                        done,
+                        shared
+                            .completed_for(crate::record::QueueLane::Compute)
+                            .unwrap_or(u64::MAX),
+                    )
+                };
+                crate::remap::release_with_compute(gfx_done, comp_done);
                 completed = Some(done);
             }
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1056,6 +1119,7 @@ fn submit_to_vulkan(lists: &[This]) {
                     lists = lists.len(),
                     commands,
                     value,
+                    ?lane,
                     composition = %kinds.join(","),
                     "frame submitted on Vulkan"
                 );
@@ -1175,11 +1239,11 @@ fn submit_to_vulkan(lists: &[This]) {
     }
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.
-    drop(queue);
+    drop(recorder_guard);
     drop(_submitting);
     #[cfg(not(windows))]
     if let Some(done) = completed {
-        crate::texcopy::completed(done);
+        crate::texcopy::completed_on(is_compute, done);
     }
     #[cfg(windows)]
     let _ = completed;
@@ -1224,7 +1288,11 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::late_signal(fence as usize, value) {
         return S_OK;
     }
-    let _ = this;
+    if !this.is_null()
+        && let Some(shared) = crate::record::shared_if_open()
+    {
+        shared.bridge().on_signal(this as usize, fence as usize, value);
+    }
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
@@ -1285,6 +1353,14 @@ extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             // The fence may have got there meanwhile.
             release_held(false);
         }
+    }
+    #[cfg(not(windows))]
+    if !this.is_null()
+        && let Some(shared) = crate::record::shared_if_open()
+    {
+        shared
+            .bridge()
+            .on_wait(this as usize, queue(this).kind, fence as usize, value);
     }
     let _ = (this, value);
     S_OK
@@ -1538,6 +1614,12 @@ extern "win64" fn present(
             // SAFETY: the plane lists `count` resources.
             .map(|plane| unsafe { *plane.resources } as usize)
     };
+    #[cfg(not(windows))]
+    if !this.is_null()
+        && let Some(shared) = crate::record::shared_if_open()
+    {
+        shared.sync_present_compute(this as usize);
+    }
     crate::isolator::on_present();
     crate::frame_dump::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);

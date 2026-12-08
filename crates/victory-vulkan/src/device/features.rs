@@ -256,6 +256,8 @@ pub(super) struct Offered {
     pub(super) maintenance4: bool,
     pub(super) maintenance5: bool,
     pub(super) maintenance6: bool,
+    /// `VK_EXT_descriptor_buffer`'s `descriptorBuffer` feature bit.
+    pub(super) descriptor_buffer: bool,
     /// `VK_EXT_descriptor_heap`'s `descriptorHeap` feature bit (P1). Queried in
     /// its own chain below, because it is not one of the core 1.4 bits.
     pub(super) descriptor_heap: bool,
@@ -372,6 +374,15 @@ impl Offered {
         vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(self.mesh_shader)
     }
 
+    /// The `VK_EXT_descriptor_buffer` feature struct, chained when its
+    /// extension name and `descriptorBuffer` feature bit are both available.
+    pub(super) fn descriptor_buffer_features(
+        &self,
+    ) -> vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static> {
+        vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default()
+            .descriptor_buffer(self.descriptor_buffer)
+    }
+
     /// The `VK_EXT_descriptor_heap` feature struct (P1): enabling the
     /// extension's *name* without its feature bit is not a usable device, and
     /// `descriptorHeap` is what every `vkCmdBindResourceHeapEXT` rests on.
@@ -418,6 +429,22 @@ fn query_mesh_shader(
     mesh.mesh_shader == vk::TRUE
 }
 
+fn query_descriptor_buffer(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    offered: bool,
+) -> bool {
+    if !offered {
+        return false;
+    }
+    let mut desc_buf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default();
+    query.p_next = std::ptr::from_mut(&mut desc_buf).cast::<std::ffi::c_void>();
+    // SAFETY: `physical` belongs to `instance`, and `desc_buf` outlives the call.
+    unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    desc_buf.descriptor_buffer == vk::TRUE
+}
+
 fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     let mut heap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
@@ -460,6 +487,7 @@ pub(super) fn available_features(
         && twelve.descriptor_binding_partially_bound == vk::TRUE
         && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE
         && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE;
+    let exts = available_extensions(instance, physical);
     Offered {
         dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
         synchronization2: thirteen.synchronization2 == vk::TRUE,
@@ -502,33 +530,26 @@ pub(super) fn available_features(
         shader_float_controls2: api_1_4 && fourteen.shader_float_controls2 == vk::TRUE,
         shader_expect_assume: api_1_4 && fourteen.shader_expect_assume == vk::TRUE,
         pipeline_robustness: api_1_4 && fourteen.pipeline_robustness == vk::TRUE,
-        // The extension's own feature bit, asked in a chain of its own: the
-        // name alone (in `wanted`) is not a device that may call
-        // `vkCmdBindResourceHeapEXT`.
+        descriptor_buffer: query_descriptor_buffer(
+            instance,
+            physical,
+            exts.iter().any(|name| name == "VK_EXT_descriptor_buffer"),
+        ),
         descriptor_heap: query_descriptor_heap(instance, physical),
         pipeline_binary: query_pipeline_binary(
             instance,
             physical,
-            available_extensions(instance, physical)
-                .iter()
-                .any(|name| name == "VK_KHR_pipeline_binary"),
+            exts.iter().any(|name| name == "VK_KHR_pipeline_binary"),
         ),
         mesh_shader: query_mesh_shader(
             instance,
             physical,
-            available_extensions(instance, physical)
-                .iter()
-                .any(|name| name == "VK_EXT_mesh_shader"),
+            exts.iter().any(|name| name == "VK_EXT_mesh_shader"),
         ),
         // A new `p_next` chain of its own (`ray_tracing.rs`): the three
         // ray-tracing structs are not in the 1.4 one above. What comes back is
         // offered, not granted: `VICTORY_CAPS_MASK` hides it afterwards.
-        ray_tracing: super::ray_tracing::query(
-            instance,
-            physical,
-            &available_extensions(instance, physical),
-            descriptor_indexing,
-        ),
+        ray_tracing: super::ray_tracing::query(instance, physical, &exts, descriptor_indexing),
     }
 }
 

@@ -46,36 +46,20 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
         return;
     }
+    // Queue-agnostic `ALL_COMMANDS` + `MEMORY_*` on the non-transfer side
+    // covers prior/subsequent work on both graphics and compute-only queues
+    // without emitting graphics-only stage/access bits on a compute queue.
     let pre = Barrier::MemoryScoped {
-        src_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        src_stage: S::ALL_COMMANDS,
         dst_stage: S::ALL_TRANSFER,
-        src_access: A::SHADER_WRITE
-            | A::COLOR_ATTACHMENT_WRITE
-            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
-            | A::TRANSFER_WRITE,
+        src_access: A::MEMORY_WRITE,
         dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE,
     };
     let post = Barrier::MemoryScoped {
         src_stage: S::ALL_TRANSFER,
-        dst_stage: S::DRAW_INDIRECT
-            | S::ALL_GRAPHICS
-            | S::COMPUTE_SHADER
-            | S::ALL_TRANSFER
-            | S::HOST,
+        dst_stage: S::ALL_COMMANDS,
         src_access: A::TRANSFER_WRITE,
-        dst_access: A::INDIRECT_COMMAND_READ
-            | A::INDEX_READ
-            | A::VERTEX_ATTRIBUTE_READ
-            | A::UNIFORM_READ
-            | A::SHADER_READ
-            | A::SHADER_WRITE
-            | A::COLOR_ATTACHMENT_READ
-            | A::COLOR_ATTACHMENT_WRITE
-            | A::DEPTH_STENCIL_ATTACHMENT_READ
-            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
-            | A::TRANSFER_READ
-            | A::TRANSFER_WRITE
-            | A::HOST_READ,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     };
     commands.barrier(&[pre]);
     for c in copies {
@@ -105,10 +89,16 @@ impl Staging {
             if heap.pointer().is_none() {
                 return Err("the staging heap is not mapped".to_owned());
             }
-            let info = vk::BufferCreateInfo::default()
+            let shared = device.compute_sharing_families();
+            let mut info = vk::BufferCreateInfo::default()
                 .size(heap.size())
                 .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            if let Some(ref families) = shared {
+                info = info
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(families);
+            }
             // SAFETY: `info` describes one buffer and outlives the call.
             let buffer = unsafe { device.device().create_buffer(&info, None) }
                 .map_err(|e| format!("vkCreateBuffer({} bytes) failed: {e}", heap.size()))?;
@@ -282,21 +272,9 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
     };
     commands.barrier(&[Barrier::MemoryScoped {
         src_stage: S::ALL_TRANSFER,
-        dst_stage: S::DRAW_INDIRECT
-            | S::ALL_GRAPHICS
-            | S::COMPUTE_SHADER
-            | S::ALL_TRANSFER
-            | S::HOST,
+        dst_stage: S::ALL_COMMANDS,
         src_access: A::TRANSFER_WRITE,
-        dst_access: A::INDIRECT_COMMAND_READ
-            | A::INDEX_READ
-            | A::VERTEX_ATTRIBUTE_READ
-            | A::UNIFORM_READ
-            | A::SHADER_READ
-            | A::SHADER_WRITE
-            | A::TRANSFER_READ
-            | A::TRANSFER_WRITE
-            | A::HOST_READ,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     }]);
 }
 

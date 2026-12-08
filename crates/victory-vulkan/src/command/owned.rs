@@ -24,7 +24,17 @@ use rayon::prelude::*;
 
 use super::record::CommandBuffer;
 use crate::device::Device;
+use crate::submit2::Sem;
 use crate::sync::Timeline;
+
+/// Which device queue a [`Ring`] allocates command pools for and submits to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingQueue {
+    /// Primary graphics/compute queue ([`Device::queue`], [`Device::graphics_family`]).
+    Graphics,
+    /// Async compute queue ([`Device::compute_queue`], [`Device::compute_family`]).
+    Compute,
+}
 
 /// Dedicated pool for parallel `ExecuteCommandLists` stream recording so
 /// multi-list submissions do not contend with shader compilation or DStorage.
@@ -53,10 +63,10 @@ struct Slot {
 }
 
 impl Slot {
-    fn allocate(device: &Device) -> Result<Slot, String> {
+    fn allocate(device: &Device, queue_family: u32) -> Result<Slot, String> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(device.queue_family());
+            .queue_family_index(queue_family);
         // SAFETY: the family index came from this device's own adapter, and
         // each slot exclusively owns its pool and buffer until `Ring::drop`.
         let pool = unsafe { device.device().create_command_pool(&info, None) }
@@ -116,23 +126,58 @@ impl Slot {
 /// A device and `count` per-slot `(VkCommandPool, VkCommandBuffer)` pairs.
 pub struct Ring {
     device: std::sync::Arc<Device>,
+    queue: RingQueue,
+    queue_family: u32,
     slots: Vec<Slot>,
 }
 
 impl Ring {
-    /// `count` primary buffers (each with its own pool) on `device`'s queue
-    /// family, taking ownership of the device.
+    /// `count` primary buffers (each with its own pool) on `device`'s primary
+    /// graphics queue family, taking ownership of the device.
     pub fn new(device: impl Into<std::sync::Arc<Device>>, count: u32) -> Result<Ring, String> {
+        Self::on_queue(device, count, RingQueue::Graphics)
+    }
+
+    /// `count` primary buffers (each with its own pool) on `device`'s async
+    /// compute queue family ([`Device::compute_family`]).
+    pub fn new_compute(
+        device: impl Into<std::sync::Arc<Device>>,
+        count: u32,
+    ) -> Result<Ring, String> {
+        Self::on_queue(device, count, RingQueue::Compute)
+    }
+
+    fn on_queue(
+        device: impl Into<std::sync::Arc<Device>>,
+        count: u32,
+        queue: RingQueue,
+    ) -> Result<Ring, String> {
         let device: std::sync::Arc<Device> = device.into();
         if count == 0 {
             return Err("a command ring needs at least one buffer".to_owned());
         }
+        let queue_family = match queue {
+            RingQueue::Graphics => device.graphics_family(),
+            RingQueue::Compute => device.compute_family(),
+        };
         let mut ring = Ring {
             device,
+            queue,
+            queue_family,
             slots: Vec::with_capacity(count as usize),
         };
         ring.ensure(count as usize)?;
         Ok(ring)
+    }
+
+    /// Which queue this ring submits to.
+    pub fn queue(&self) -> RingQueue {
+        self.queue
+    }
+
+    /// The queue family index this ring's command pools were created for.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
     }
 
     /// The device the ring records on.
@@ -164,7 +209,8 @@ impl Ring {
         let extra = needed - self.slots.len();
         self.slots.reserve(extra);
         for _ in 0..extra {
-            self.slots.push(Slot::allocate(&self.device)?);
+            self.slots
+                .push(Slot::allocate(&self.device, self.queue_family)?);
         }
         Ok(())
     }
@@ -241,6 +287,24 @@ impl Ring {
         wait: Option<u64>,
         signal: u64,
     ) -> Result<(), String> {
+        let handle = timeline.handle();
+        let waits: Vec<Sem> = wait
+            .map(|v| Sem::timeline(handle, v))
+            .into_iter()
+            .collect();
+        self.submit_with_waits(slots, timeline, &waits, signal)
+    }
+
+    /// Submits `slots` in order on this ring's queue ([`RingQueue::Graphics`]
+    /// or [`RingQueue::Compute`]), waiting on arbitrary `waits` (including
+    /// cross-queue timeline semaphores) and signalling `timeline` at `signal`.
+    pub fn submit_with_waits(
+        &mut self,
+        slots: &[usize],
+        timeline: &Timeline,
+        waits: &[Sem],
+        signal: u64,
+    ) -> Result<(), String> {
         if slots.is_empty() {
             return Err("a submission needs at least one command buffer".to_owned());
         }
@@ -256,8 +320,14 @@ impl Ring {
                 }
             }
         }
-        self.device
-            .submit_timeline_many(&handles, timeline, wait, signal)
+        match self.queue {
+            RingQueue::Graphics => self
+                .device
+                .submit_timeline_many_with_waits(&handles, timeline, waits, signal),
+            RingQueue::Compute => self
+                .device
+                .submit_compute_timeline_many(&handles, timeline, waits, signal),
+        }
     }
 }
 

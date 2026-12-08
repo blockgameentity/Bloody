@@ -66,6 +66,26 @@ impl Heap {
         bytes: u64,
         addressable: bool,
     ) -> Result<Heap, String> {
+        // SAFETY: caller upholds `new_shared`'s contract.
+        unsafe { Self::new_shared(device, memory_type, class, bytes, addressable, None) }
+    }
+
+    /// Like [`Heap::new`], optionally creating the heap's spanning address
+    /// buffer with `VK_SHARING_MODE_CONCURRENT` across `queue_families` (when
+    /// `queue_families` has 2+ distinct families, e.g. `[graphics, compute]`).
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Heap::new`]; any provided `queue_families` must be valid,
+    /// distinct family indices on `device`.
+    pub unsafe fn new_shared(
+        device: &ash::Device,
+        memory_type: u32,
+        class: Class,
+        bytes: u64,
+        addressable: bool,
+        queue_families: Option<&[u32]>,
+    ) -> Result<Heap, String> {
         let size = reservation_size(bytes);
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
@@ -127,7 +147,7 @@ impl Heap {
         };
 
         let (buffer, base_address) = if class.needs_address() && addressable {
-            match create_address_buffer(device, memory, size) {
+            match create_address_buffer(device, memory, size, queue_families) {
                 Ok((buffer, base)) => (Some(buffer), base),
                 Err(e) => {
                     // Undo what was made, so a failure here leaves nothing
@@ -300,13 +320,14 @@ fn create_address_buffer(
     device: &ash::Device,
     memory: vk::DeviceMemory,
     size: u64,
+    queue_families: Option<&[u32]>,
 ) -> Result<(vk::Buffer, u64), String> {
     // The address buffer stands for every suballocation of the heap, and a
     // suballocation is whatever the console asked for: a copy's source or
     // destination (`VUID-vkCmdCopyBufferToImage-srcBuffer-00174`) as often as
     // a shader's storage buffer. A buffer whose usage is only
     // `SHADER_DEVICE_ADDRESS` cannot be any of them.
-    let info = vk::BufferCreateInfo::default()
+    let mut info = vk::BufferCreateInfo::default()
         .size(size)
         .usage(
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -319,6 +340,13 @@ fn create_address_buffer(
                 | vk::BufferUsageFlags::INDIRECT_BUFFER,
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    if let Some(families) = queue_families
+        && families.len() > 1
+    {
+        info = info
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(families);
+    }
     // SAFETY: `info` describes one buffer and outlives the call.
     let buffer = unsafe { device.create_buffer(&info, None) }
         .map_err(|e| format!("vkCreateBuffer({size} bytes) failed: {e}"))?;

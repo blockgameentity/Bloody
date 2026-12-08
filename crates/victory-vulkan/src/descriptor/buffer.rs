@@ -309,13 +309,32 @@ impl Buffer {
         memory_type: u32,
         host_visible: bool,
     ) -> Result<Buffer, String> {
-        let create = vk::BufferCreateInfo::default()
+        Self::new_shared(device, bytes, memory_type, host_visible, None)
+    }
+
+    /// Like [`Buffer::new`], optionally sharing the descriptor buffer across
+    /// `queue_families` (`[graphics, compute]`) via `VK_SHARING_MODE_CONCURRENT`.
+    pub fn new_shared(
+        device: &ash::Device,
+        bytes: u64,
+        memory_type: u32,
+        host_visible: bool,
+        queue_families: Option<&[u32]>,
+    ) -> Result<Buffer, String> {
+        let mut create = vk::BufferCreateInfo::default()
             .size(bytes)
             .usage(
                 vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if let Some(families) = queue_families
+            && families.len() > 1
+        {
+            create = create
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families);
+        }
         // SAFETY: a plain buffer creation on a valid device.
         let buffer = unsafe { device.create_buffer(&create, None) }
             .map_err(|e| format!("vkCreateBuffer(descriptor): {e}"))?;
@@ -485,7 +504,14 @@ impl GpuHeap {
                 properties.memory_types.len()
             )
         })?;
-        let buffer = Buffer::new(device.device(), bytes, index, true)?;
+        let shared = device.compute_sharing_families();
+        let buffer = Buffer::new_shared(
+            device.device(),
+            bytes,
+            index,
+            true,
+            shared.as_ref().map(|f| f.as_slice()),
+        )?;
         if buffer.mapped().is_none() {
             return Err("a descriptor heap's memory must be host-visible".to_owned());
         }

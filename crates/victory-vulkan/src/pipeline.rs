@@ -845,7 +845,8 @@ impl Bound {
     /// at all.
     pub fn new(device: &Device, layout: &Layout) -> Result<Bound, String> {
         let raw = device.device();
-        let info = vk::BufferCreateInfo::default()
+        let shared = device.compute_sharing_families();
+        let mut info = vk::BufferCreateInfo::default()
             .size(PARAMETERS_BYTES)
             // No `SHADER_DEVICE_ADDRESS`: a storage-buffer descriptor names
             // this buffer, and a buffer created with the address usage needs
@@ -854,6 +855,11 @@ impl Bound {
             // followed by `VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324`.
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if let Some(ref families) = shared {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families);
+        }
         // SAFETY: `info` describes one buffer on this device and outlives the
         // call; nothing else owns either handle yet.
         let buffer = match unsafe { raw.create_buffer(&info, None) } {

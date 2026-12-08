@@ -194,12 +194,21 @@ impl Timeline {
     /// (the usual case, so the wait covers the work) names the timeline in
     /// `Device::submit_timeline` below.
     pub fn signal(&self, device: &Device, value: u64) -> Result<(), String> {
-        // The semaphore and value are a pair the queue is allowed to signal.
+        self.signal_with_waits(device, &[], value)
+    }
+
+    /// Signals `value` on the primary graphics queue after `waits` complete.
+    pub fn signal_with_waits(
+        &self,
+        device: &Device,
+        waits: &[crate::submit2::Sem],
+        value: u64,
+    ) -> Result<(), String> {
         let _queue = device.queue_access();
         crate::submit2::submit(
             device,
             &[],
-            &[],
+            waits,
             &[crate::submit2::Sem::timeline(self.semaphore, value)],
             vk::Fence::null(),
         )
@@ -207,6 +216,42 @@ impl Timeline {
         self.next
             .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Signals `value` on the async compute queue after `waits` complete.
+    pub fn signal_compute_with_waits(
+        &self,
+        device: &Device,
+        waits: &[crate::submit2::Sem],
+        value: u64,
+    ) -> Result<(), String> {
+        let _queue = device.compute_access();
+        crate::submit2::submit_compute(
+            device,
+            &[],
+            waits,
+            &[crate::submit2::Sem::timeline(self.semaphore, value)],
+            vk::Fence::null(),
+        )
+        .map_err(|e| format!("{e} (compute signal)"))?;
+        self.next
+            .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Inserts a zero-buffer GPU-side wait for `(self, value)` on the primary
+    /// graphics queue, ordering subsequent graphics/present work after it
+    /// without stalling the CPU.
+    pub fn queue_wait_on_graphics(&self, device: &Device, value: u64) -> Result<(), String> {
+        let _queue = device.queue_access();
+        crate::submit2::submit(
+            device,
+            &[],
+            &[crate::submit2::Sem::timeline(self.semaphore, value)],
+            &[],
+            vk::Fence::null(),
+        )
+        .map_err(|e| format!("{e} (queue wait)"))
     }
 
     /// The next value a signal from this object would use.

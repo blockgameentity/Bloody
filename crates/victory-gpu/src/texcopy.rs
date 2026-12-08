@@ -68,8 +68,8 @@ struct Table {
 static TABLE: std::sync::LazyLock<Mutex<Table>> =
     std::sync::LazyLock::new(|| Mutex::new(Table { jobs: HashMap::new(), order: VecDeque::new(), next: 1 }));
 
-/// Jobs in a submission, with the queue value that must complete first.
-static DUE: Mutex<Vec<(u64, Job)>> = Mutex::new(Vec::new());
+/// Jobs in a submission, tagged with `(is_compute_lane, timeline_value, job)`.
+static DUE: Mutex<Vec<(bool, u64, Job)>> = Mutex::new(Vec::new());
 
 /// Staging buffers nothing uses.
 static POOL: Mutex<Vec<Staging>> = Mutex::new(Vec::new());
@@ -147,9 +147,16 @@ pub(crate) fn register(job: Job) -> u64 {
     id
 }
 
-/// `streams` were submitted and run as queue value `value`: their tagged
+/// `streams` were submitted on the graphics queue as `value`: their tagged
 /// copies become due when it completes.
+#[allow(dead_code)]
 pub(crate) fn issued(value: u64, streams: &[Stream]) {
+    issued_on(false, value, streams);
+}
+
+/// `streams` were submitted on the given lane (`compute == true` for async
+/// compute, `false` for graphics) as `value`.
+pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
     let mut found = Vec::new();
     for stream in streams {
         for command in stream.commands() {
@@ -167,22 +174,31 @@ pub(crate) fn issued(value: u64, streams: &[Stream]) {
     let mut due = DUE.lock();
     for id in found {
         if let Some(job) = table.jobs.remove(&id) {
-            due.push((value, job));
+            due.push((compute, value, job));
         }
     }
 }
 
-/// The queue has completed everything up to `done`: puts what it copied in
-/// place.
+/// The graphics queue has completed everything up to `done`: puts what it
+/// copied in place.
+#[allow(dead_code)]
 pub(crate) fn completed(done: u64) {
+    completed_on(false, done);
+}
+
+/// The specified lane (`compute == true` for async compute, `false` for
+/// graphics) has completed everything up to `done`.
+pub(crate) fn completed_on(compute: bool, done: u64) {
     let ready: Vec<Job> = {
         let mut due = DUE.lock();
         if due.is_empty() {
             return;
         }
-        let (ready, kept): (Vec<_>, Vec<_>) = due.drain(..).partition(|(at, _)| *at <= done);
+        let (ready, kept): (Vec<_>, Vec<_>) = due
+            .drain(..)
+            .partition(|(lane, at, _)| *lane == compute && *at <= done);
         *due = kept;
-        ready.into_iter().map(|(_, job)| job).collect()
+        ready.into_iter().map(|(_, _, job)| job).collect()
     };
     if ready.is_empty() {
         return;

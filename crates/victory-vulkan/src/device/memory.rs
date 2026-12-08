@@ -33,15 +33,17 @@ impl Device {
                 properties.memory_types.len()
             ));
         };
+        let shared = self.compute_sharing_families();
         // SAFETY: the index came from the adapter's own table, and the
         // caller promises to free the heap before the device goes.
         unsafe {
-            Heap::new(
+            Heap::new_shared(
                 self.device(),
                 index,
                 class,
                 bytes,
                 self.extensions.buffer_device_address,
+                shared.as_ref().map(|f| f.as_slice()),
             )
         }
     }

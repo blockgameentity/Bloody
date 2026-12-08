@@ -4,8 +4,6 @@
 
 use ash::vk;
 
-use crate::device::Device;
-
 /// What to create: the fields a committed resource carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Description {
@@ -283,4 +281,53 @@ pub fn default_usage() -> vk::ImageUsageFlags {
     vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_DST
         | vk::ImageUsageFlags::TRANSFER_SRC
+}
+
+/// Computes the unique queue family indices for `VK_SHARING_MODE_CONCURRENT`
+/// image creation across graphics, optional dedicated transfer, and optional
+/// dedicated compute families. Returns `(families, count, transfer_concurrent)`.
+///
+/// When `count > 1`, the image is created with `SHARING_MODE_CONCURRENT` across
+/// `&families[..count]` so zero queue-family ownership transfer barriers are
+/// ever needed across graphics, async compute, and async transfer queues.
+pub(crate) fn image_sharing_families(
+    graphics_family: u32,
+    dedicated_transfer: Option<u32>,
+    dedicated_compute: Option<u32>,
+    usage: vk::ImageUsageFlags,
+) -> ([u32; 3], usize, bool) {
+    let share_transfer = dedicated_transfer.is_some()
+        && usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+        && !usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::HOST_TRANSFER,
+        );
+    let share_compute = dedicated_compute.is_some()
+        && usage.intersects(
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        );
+    let mut families = [graphics_family, 0, 0];
+    let mut count = 1usize;
+    if share_transfer
+        && let Some(tf) = dedicated_transfer
+        && !families[..count].contains(&tf)
+    {
+        families[count] = tf;
+        count += 1;
+    }
+    if share_compute
+        && let Some(cf) = dedicated_compute
+        && !families[..count].contains(&cf)
+    {
+        families[count] = cf;
+        count += 1;
+    }
+    let transfer_concurrent = dedicated_transfer.is_none() || share_transfer;
+    (families, count, transfer_concurrent)
 }

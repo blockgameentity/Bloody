@@ -27,13 +27,17 @@ use std::ffi::CStr;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
-use victory_vulkan::command::Ring;
+use victory_vulkan::command::{Ring, RingQueue, Sem, sanitize_stream_for_compute};
 use victory_vulkan::device::{self, Device};
 use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
 mod shared;
-pub use shared::{SUBMITTING, Shared, SlotWait, contention, contention_line};
+pub mod submit2;
+pub use shared::{
+    COMPUTE_SUBMITTING, SUBMITTING, Shared, SlotWait, contention, contention_line,
+};
+pub use submit2::{CrossQueueSync, QueueLane, async_compute_enabled};
 
 /// One command list: what a console title records into.
 ///
@@ -234,6 +238,30 @@ impl Recorder {
         })
     }
 
+    /// A secondary async-compute queue sharing `device` (command pools on
+    /// `Device::compute_family()`, submissions on `Device::compute_queue()`).
+    pub fn new_compute(device: std::sync::Arc<Device>, slots: u32) -> Result<Recorder, String> {
+        let ring = Ring::new_compute(device, slots)?;
+        let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
+        Ok(Recorder {
+            timeline,
+            ring,
+            next: 0,
+            slots: slots as usize,
+            slot_values: vec![0; slots as usize],
+            slots_scratch: (0..slots as usize).collect(),
+            timing: crate::gpu_time::Slots::default(),
+            last_submit: None,
+            lost: false,
+        })
+    }
+
+    /// Shared handle to this recorder's timeline semaphore for lock-free
+    /// cross-queue waits and completion queries.
+    pub(crate) fn timeline_arc(&self) -> std::sync::Arc<Timeline> {
+        std::sync::Arc::clone(&self.timeline)
+    }
+
     /// The device the queue records on.
     pub fn device(&self) -> &Device {
         self.ring.device()
@@ -337,7 +365,22 @@ impl Recorder {
     /// does not consume it — so the queue is handed a *copy* of each stream
     /// and the ring records that. An empty slice is a signal with nothing to
     /// run, exactly as in `execute`.
-    pub fn execute_streams(&mut self, streams: &[victory_vulkan::stream::Stream]) -> Result<u64, String> {
+    pub fn execute_streams(
+        &mut self,
+        streams: &[victory_vulkan::stream::Stream],
+    ) -> Result<u64, String> {
+        self.execute_streams_with_waits(streams, &[])
+    }
+
+    /// Like [`execute_streams`](Self::execute_streams), waiting on `waits`
+    /// (such as cross-queue timeline semaphores) before the GPU starts executing
+    /// this submission.
+    pub fn execute_streams_with_waits(
+        &mut self,
+        streams: &[victory_vulkan::stream::Stream],
+        waits: &[Sem],
+    ) -> Result<u64, String> {
+        let is_compute = self.ring.queue() == RingQueue::Compute;
         // A lost device takes no more work: every later submission is
         // `ERROR_DEVICE_LOST` at best and a crash inside the driver at worst
         // (the loader's own bookkeeping is torn down while the title still
@@ -351,37 +394,56 @@ impl Recorder {
         }
         if streams.is_empty() {
             let value = self.next + 1;
-            self.timeline.signal(self.ring.device(), value)?;
+            if is_compute {
+                self.timeline
+                    .signal_compute_with_waits(self.ring.device(), waits, value)?;
+            } else {
+                self.timeline
+                    .signal_with_waits(self.ring.device(), waits, value)?;
+            }
             self.next = value;
             return Ok(value);
         }
         self.ensure_slots(streams.len())?;
         // `VICTORY_FAULT_TEST=1`: loses the device on the first submission by a
         // store through `0xdead0000`, to see what `VK_EXT_device_fault` reports.
-        static FAULT_TEST_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static FAULT_TEST: std::sync::Once = std::sync::Once::new();
-        if *FAULT_TEST_ENABLED
-            .get_or_init(|| std::env::var_os("VICTORY_FAULT_TEST").is_some_and(|v| v == "1"))
-        {
-            FAULT_TEST.call_once(|| {
-                let waited = self.ring.device().provoke_fault();
-                tracing::warn!(?waited, "VICTORY_FAULT_TEST: the device was lost on purpose");
-                self.lost = true;
-                self.ring.device().log_fault();
-            });
-            if self.lost {
-                let value = self.next + 1;
-                self.next = value;
-                return Ok(value);
+        if !is_compute {
+            static FAULT_TEST_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static FAULT_TEST: std::sync::Once = std::sync::Once::new();
+            if *FAULT_TEST_ENABLED
+                .get_or_init(|| std::env::var_os("VICTORY_FAULT_TEST").is_some_and(|v| v == "1"))
+            {
+                FAULT_TEST.call_once(|| {
+                    let waited = self.ring.device().provoke_fault();
+                    tracing::warn!(?waited, "VICTORY_FAULT_TEST: the device was lost on purpose");
+                    self.lost = true;
+                    self.ring.device().log_fault();
+                });
+                if self.lost {
+                    let value = self.next + 1;
+                    self.next = value;
+                    return Ok(value);
+                }
             }
         }
         let filtered;
-        let active_streams: &[victory_vulkan::stream::Stream] = if crate::isolator::active() {
+        let base_streams: &[victory_vulkan::stream::Stream] = if crate::isolator::active() {
             filtered = crate::isolator::filter_streams(streams);
             &filtered
         } else {
             streams
         };
+        let sanitized: Vec<std::borrow::Cow<'_, Stream>>;
+        let active_streams: Vec<&Stream> = if is_compute {
+            sanitized = base_streams
+                .iter()
+                .map(sanitize_stream_for_compute)
+                .collect();
+            sanitized.iter().map(std::borrow::Cow::as_ref).collect()
+        } else {
+            base_streams.iter().collect()
+        };
+        let allow_timestamps = !is_compute || self.ring.device().compute_timestamps_supported();
         let value = self.next + 1;
         let max_used = self
             .slot_values
@@ -396,20 +458,31 @@ impl Recorder {
         if max_used != 0 {
             self.wait(max_used)?;
         }
-        if should_parallel_record(active_streams) {
+        if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
                 timing: Option<&'a mut victory_vulkan::timestamps::TimestampPool>,
                 seed: victory_vulkan::target_layout::LayoutMap,
                 final_layouts: victory_vulkan::target_layout::LayoutMap,
             }
-            let seeds = victory_vulkan::stream::Stream::plan_layouts(active_streams);
-            let mut timing_slots = self
-                .timing
-                .prepare_many(self.ring.device(), active_streams.len());
+            let seeds = if is_compute {
+                // Compute streams never open render passes (`BeginTarget`), so
+                // their layout pre-pass touches only rare image copies; plan
+                // against the sanitized/base slice safely.
+                victory_vulkan::stream::Stream::plan_layouts(base_streams)
+            } else {
+                victory_vulkan::stream::Stream::plan_layouts(base_streams)
+            };
+            let mut timing_slots = if allow_timestamps {
+                self.timing
+                    .prepare_many(self.ring.device(), active_streams.len())
+            } else {
+                None
+            };
             let mut tasks: Vec<RecordTask<'_>> = match timing_slots.as_deref_mut() {
                 Some(slice) => active_streams
                     .iter()
+                    .copied()
                     .zip(slice.iter_mut())
                     .zip(seeds)
                     .map(|((stream, timing), seed)| RecordTask {
@@ -421,6 +494,7 @@ impl Recorder {
                     .collect(),
                 None => active_streams
                     .iter()
+                    .copied()
                     .zip(seeds)
                     .map(|(stream, seed)| RecordTask {
                         stream,
@@ -441,16 +515,20 @@ impl Recorder {
             let finals: Vec<_> = tasks.into_iter().map(|t| t.final_layouts).collect();
             victory_vulkan::target_layout::commit_layouts(&finals);
         } else {
-            for (slot, stream) in active_streams.iter().enumerate() {
-                let timing = self.timing.take(self.ring.device(), slot);
+            for (slot, stream) in active_streams.iter().copied().enumerate() {
+                let timing = if allow_timestamps {
+                    self.timing.take(self.ring.device(), slot)
+                } else {
+                    None
+                };
                 self.ring
                     .record(slot, |commands| stream.record_with(commands, timing))?;
             }
         }
-        if let Err(e) = self.ring.submit(
+        if let Err(e) = self.ring.submit_with_waits(
             &self.slots_scratch[..active_streams.len()],
             &self.timeline,
-            None,
+            waits,
             value,
         ) {
             // The message spellings differ (`ERROR_DEVICE_LOST`,
@@ -470,9 +548,11 @@ impl Recorder {
                 *entry = value;
             }
         }
-        self.last_submit = Some((value, describe(active_streams)));
+        self.last_submit = Some((value, describe(base_streams)));
         self.next = value;
-        victory_vulkan::stats::issued(value);
+        if !is_compute {
+            victory_vulkan::stats::issued(value);
+        }
         Ok(value)
     }
 
@@ -494,7 +574,7 @@ impl Recorder {
 /// Minimum total commands across 2+ non-empty streams to justify worker wakeups.
 const PARALLEL_RECORD_MIN_CMDS: usize = 64;
 
-fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
+fn should_parallel_record_refs(streams: &[&victory_vulkan::stream::Stream]) -> bool {
     let mut non_empty = 0usize;
     let mut total_cmds = 0usize;
     for stream in streams {
@@ -504,6 +584,12 @@ fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
         }
     }
     non_empty >= 2 && total_cmds >= PARALLEL_RECORD_MIN_CMDS
+}
+
+#[cfg(test)]
+fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
+    let refs: Vec<&victory_vulkan::stream::Stream> = streams.iter().collect();
+    should_parallel_record_refs(&refs)
 }
 
 /// The words for the last commands of a list, a draw's size and a dispatch's
@@ -682,10 +768,10 @@ impl Handoff {
 /// The `Mutex` guards the recorder (ring, slot values, timeline) and is
 /// taken by submissions only; [`Shared::device`] reaches the device without
 /// it, and the queue itself is locked by the device (`Device::queue_access`).
+static SHARED_QUEUE: std::sync::OnceLock<Option<Shared>> = std::sync::OnceLock::new();
+
 pub fn shared() -> Option<&'static Shared> {
-    static QUEUE: std::sync::OnceLock<Option<Shared>> =
-        std::sync::OnceLock::new();
-    QUEUE
+    SHARED_QUEUE
         .get_or_init(|| match Recorder::open(c"victory", &[], 64) {
             Ok(Some(recorder)) => Some(Shared::new(recorder)),
             Ok(None) => {
@@ -701,6 +787,12 @@ pub fn shared() -> Option<&'static Shared> {
             }
         })
         .as_ref()
+}
+
+/// Returns the shared queue only if it has already been opened, without
+/// initializing Vulkan (safe to call from `Drop` hooks and unit tests).
+pub fn shared_if_open() -> Option<&'static Shared> {
+    SHARED_QUEUE.get().and_then(|opt| opt.as_ref())
 }
 
 #[cfg(test)]

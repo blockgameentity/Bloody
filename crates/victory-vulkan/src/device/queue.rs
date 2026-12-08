@@ -71,8 +71,77 @@ pub fn transfer_plan(
     None
 }
 
+/// How an async compute queue should be allocated at `vkCreateDevice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputePlan {
+    pub family: u32,
+    pub queue_index: u32,
+    pub dedicated_family: bool,
+}
+
+/// Chooses an async compute queue when available:
+/// 1. First dedicated `COMPUTE && !GRAPHICS` family (`queue_index = 0`).
+/// 2. Otherwise a second queue (`queue_index = 1`) on `graphics_family` if `queue_count >= 2`.
+/// 3. `None` when the adapter exposes only one queue.
+pub fn compute_plan(
+    families: &[vk::QueueFamilyProperties],
+    graphics_family: u32,
+) -> Option<ComputePlan> {
+    if let Some((idx, _)) = families.iter().enumerate().find(|(i, f)| {
+        *i as u32 != graphics_family
+            && f.queue_count > 0
+            && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+            && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+    }) {
+        return Some(ComputePlan {
+            family: idx as u32,
+            queue_index: 0,
+            dedicated_family: true,
+        });
+    }
+    let gfx_count = families
+        .get(graphics_family as usize)
+        .map_or(0, |f| f.queue_count);
+    if gfx_count >= 2 {
+        return Some(ComputePlan {
+            family: graphics_family,
+            queue_index: 1,
+            dedicated_family: false,
+        });
+    }
+    None
+}
+
+/// Resolves [`compute_plan`] without colliding with `transfer` on `graphics_family`.
+pub fn resolve_compute_plan(
+    families: &[vk::QueueFamilyProperties],
+    graphics_family: u32,
+    transfer: Option<TransferPlan>,
+) -> Option<ComputePlan> {
+    let plan = compute_plan(families, graphics_family)?;
+    if plan.dedicated_family {
+        return Some(plan);
+    }
+    let transfer_on_gfx =
+        transfer.is_some_and(|t| !t.dedicated_family && t.family == graphics_family);
+    if !transfer_on_gfx {
+        return Some(plan);
+    }
+    let gfx_count = families
+        .get(graphics_family as usize)
+        .map_or(0, |f| f.queue_count);
+    (gfx_count >= 3).then_some(ComputePlan {
+        family: graphics_family,
+        queue_index: 2,
+        dedicated_family: false,
+    })
+}
+
 /// The priority of the primary graphics/compute queue.
 pub const PRIORITY: f32 = 1.0;
+
+/// The priority of the async compute queue.
+pub const COMPUTE_PRIORITY: f32 = 0.75;
 
 /// The priority of the async texture-staging transfer queue.
 pub const TRANSFER_PRIORITY: f32 = 0.5;
@@ -87,6 +156,119 @@ pub fn create_info(queue_family: u32, priority: &[f32]) -> vk::DeviceQueueCreate
         .queue_priorities(priority)
 }
 
+/// Owned priority storage backing `VkDeviceQueueCreateInfo` for graphics plus
+/// optional async transfer and async compute queues (up to 3 unique families).
+pub(super) struct QueueCreatePlan {
+    graphics_family: u32,
+    gfx_prios: [f32; 3],
+    gfx_len: usize,
+    dedicated_transfer: Option<u32>,
+    dedicated_compute: Option<u32>,
+    transfer_prio: [f32; 1],
+    compute_prio: [f32; 1],
+}
+
+impl QueueCreatePlan {
+    pub(super) fn new(
+        graphics_family: u32,
+        transfer: Option<TransferPlan>,
+        compute: Option<ComputePlan>,
+    ) -> Self {
+        let mut gfx_prios = [PRIORITY, 0.0, 0.0];
+        let mut gfx_len = 1usize;
+        let mut dedicated_transfer = None;
+        let mut dedicated_compute = None;
+        if let Some(t) = transfer {
+            if t.dedicated_family {
+                dedicated_transfer = Some(t.family);
+            } else {
+                gfx_prios[t.queue_index as usize] = TRANSFER_PRIORITY;
+                gfx_len = gfx_len.max(t.queue_index as usize + 1);
+            }
+        }
+        if let Some(c) = compute {
+            if c.dedicated_family {
+                dedicated_compute = Some(c.family);
+            } else {
+                gfx_prios[c.queue_index as usize] = COMPUTE_PRIORITY;
+                gfx_len = gfx_len.max(c.queue_index as usize + 1);
+            }
+        }
+        Self {
+            graphics_family,
+            gfx_prios,
+            gfx_len,
+            dedicated_transfer,
+            dedicated_compute,
+            transfer_prio: [TRANSFER_PRIORITY],
+            compute_prio: [COMPUTE_PRIORITY],
+        }
+    }
+
+    pub(super) fn infos(&self) -> Vec<vk::DeviceQueueCreateInfo<'_>> {
+        let mut out = Vec::with_capacity(3);
+        out.push(create_info(
+            self.graphics_family,
+            &self.gfx_prios[..self.gfx_len],
+        ));
+        if let Some(family) = self.dedicated_transfer {
+            out.push(create_info(family, &self.transfer_prio));
+        }
+        if let Some(family) = self.dedicated_compute {
+            out.push(create_info(family, &self.compute_prio));
+        }
+        out
+    }
+}
+
+/// Fetches the optional async transfer and async compute queues from `device`
+/// matching the plans passed to `vkCreateDevice`.
+pub(super) fn fetch_async_queues(
+    device: &ash::Device,
+    families: &[vk::QueueFamilyProperties],
+    transfer_plan: Option<TransferPlan>,
+    compute_plan: Option<ComputePlan>,
+) -> (Option<TransferQueue>, Option<ComputeQueue>) {
+    let transfer = transfer_plan.map(|p| {
+        // SAFETY: queue matches the `VkDeviceQueueCreateInfo` passed to `vkCreateDevice`.
+        let q = unsafe { device.get_device_queue(p.family, p.queue_index) };
+        tracing::info!(
+            transfer_family = p.family,
+            queue_index = p.queue_index,
+            dedicated_family = p.dedicated_family,
+            "async transfer queue enabled (VICTORY_ASYNC_TRANSFER=0 to disable)"
+        );
+        TransferQueue {
+            family: p.family,
+            queue: q,
+            dedicated_family: p.dedicated_family,
+            access: Mutex::new(()),
+        }
+    });
+    let compute = compute_plan.map(|p| {
+        // SAFETY: queue matches the `VkDeviceQueueCreateInfo` passed to `vkCreateDevice`.
+        let q = unsafe { device.get_device_queue(p.family, p.queue_index) };
+        let timestamps_supported = families
+            .get(p.family as usize)
+            .is_some_and(|f| f.timestamp_valid_bits > 0);
+        tracing::info!(
+            compute_family = p.family,
+            queue_index = p.queue_index,
+            dedicated_family = p.dedicated_family,
+            timestamps_supported,
+            "async compute queue enabled (VICTORY_ASYNC_COMPUTE=0 to disable)"
+        );
+        ComputeQueue {
+            family: p.family,
+            queue: q,
+            dedicated_family: p.dedicated_family,
+            timestamps_supported,
+            access: Mutex::new(()),
+        }
+    });
+    (transfer, compute)
+}
+
 /// Optional dedicated/secondary transfer queue owned by [`super::create::Device`].
 pub(super) struct TransferQueue {
     pub(super) family: u32,
@@ -95,12 +277,22 @@ pub(super) struct TransferQueue {
     pub(super) access: Mutex<()>,
 }
 
-/// Lock-free timeline tracker bridging async staging uploads -> primary queue.
+/// Optional dedicated/secondary async compute queue owned by [`super::create::Device`].
+pub(super) struct ComputeQueue {
+    pub(super) family: u32,
+    pub(super) queue: vk::Queue,
+    pub(super) dedicated_family: bool,
+    pub(super) timestamps_supported: bool,
+    pub(super) access: Mutex<()>,
+}
+
+/// Lock-free timeline tracker bridging async staging uploads -> graphics/compute queues.
 #[derive(Default)]
 pub(super) struct TransferSync {
     pub(super) semaphore: AtomicU64,
     pub(super) submitted: AtomicU64,
     pub(super) waited: AtomicU64,
+    pub(super) compute_waited: AtomicU64,
 }
 
 /// Immutable physical-device properties and format feature cache for fast image creation.
@@ -214,6 +406,57 @@ impl super::create::Device {
         self.queue_access.lock()
     }
 
+    /// The primary graphics/compute queue family index (alias for [`Self::queue_family`]).
+    pub fn graphics_family(&self) -> u32 {
+        self.queue_family()
+    }
+
+    /// The queue used for async compute dispatches, or the primary queue when
+    /// no separate compute queue was created.
+    pub fn compute_queue(&self) -> vk::Queue {
+        self.compute.as_ref().map_or(self.queue(), |c| c.queue)
+    }
+
+    /// The queue family index of [`Self::compute_queue`].
+    pub fn compute_family(&self) -> u32 {
+        self.compute
+            .as_ref()
+            .map_or(self.queue_family(), |c| c.family)
+    }
+
+    /// Whether [`Self::compute_queue`] is a separate `VkQueue` from [`Self::queue`].
+    pub fn has_async_compute(&self) -> bool {
+        self.compute.is_some()
+    }
+
+    /// Whether [`Self::compute_queue`] belongs to a distinct dedicated compute family.
+    pub fn has_dedicated_compute_family(&self) -> bool {
+        self.compute.as_ref().is_some_and(|c| c.dedicated_family)
+    }
+
+    /// Whether [`Self::compute_family`] supports timestamp queries (`timestampValidBits > 0`).
+    pub fn compute_timestamps_supported(&self) -> bool {
+        self.compute
+            .as_ref()
+            .is_some_and(|c| c.timestamps_supported)
+    }
+
+    /// Queue family indices `[graphics, compute]` when async compute runs on a
+    /// distinct family, or `None` when graphics and compute share one family.
+    pub fn compute_sharing_families(&self) -> Option<[u32; 2]> {
+        self.has_dedicated_compute_family()
+            .then_some([self.graphics_family(), self.compute_family()])
+    }
+
+    /// External-synchronization lock for [`Self::compute_queue`]. Shares
+    /// [`Self::queue_access`] when no separate compute queue exists.
+    pub fn compute_access(&self) -> parking_lot::MutexGuard<'_, ()> {
+        match &self.compute {
+            Some(c) => c.access.lock(),
+            None => self.queue_access.lock(),
+        }
+    }
+
     /// The queue used for async texture staging transfers, or the primary queue
     /// when the adapter only exposed one queue.
     pub fn transfer_queue(&self) -> vk::Queue {
@@ -282,6 +525,28 @@ impl super::create::Device {
     pub(crate) fn mark_transfer_waited(&self, value: u64) {
         self.transfer_sync
             .waited
+            .fetch_max(value, Ordering::Release);
+    }
+
+    /// Returns `(semaphore, value)` if an async transfer submission has not yet
+    /// been awaited by [`Self::compute_queue`].
+    pub(crate) fn pending_transfer_wait_compute(&self) -> Option<(vk::Semaphore, u64)> {
+        let submitted = self.transfer_sync.submitted.load(Ordering::Acquire);
+        let waited = self.transfer_sync.compute_waited.load(Ordering::Relaxed);
+        if submitted <= waited {
+            return None;
+        }
+        let raw = self.transfer_sync.semaphore.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        Some((vk::Semaphore::from_raw(raw), submitted))
+    }
+
+    /// Records that [`Self::compute_queue`] submitted a wait up to `value`.
+    pub(crate) fn mark_transfer_waited_compute(&self, value: u64) {
+        self.transfer_sync
+            .compute_waited
             .fetch_max(value, Ordering::Release);
     }
 

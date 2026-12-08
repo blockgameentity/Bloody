@@ -121,20 +121,24 @@ impl Image {
         // `maintenance4` sizes the image before it exists; without it the
         // image is created first and asked afterwards (`PLAN.md` §2.1).
         let mut info = description.create_info();
-        let concurrent_families = [device.queue_family(), device.transfer_family()];
-        let share_transfer = device.has_dedicated_transfer_family()
-            && description.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
-            && !description.usage.intersects(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::HOST_TRANSFER,
+        let dedicated_transfer = device
+            .has_dedicated_transfer_family()
+            .then(|| device.transfer_family());
+        let dedicated_compute = device
+            .has_dedicated_compute_family()
+            .then(|| device.compute_family());
+        let (concurrent_families, concurrent_count, transfer_concurrent) =
+            description::image_sharing_families(
+                device.graphics_family(),
+                dedicated_transfer,
+                dedicated_compute,
+                description.usage,
             );
-        if share_transfer {
+        if concurrent_count > 1 {
             info = info
                 .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&concurrent_families);
+                .queue_family_indices(&concurrent_families[..concurrent_count]);
         }
-        let transfer_concurrent = !device.has_dedicated_transfer_family() || share_transfer;
         // O13: whenever `MUTABLE_FORMAT` is set solely for P5(b) detile views
         // (not typeless color resources that may cast to arbitrary compatible
         // formats), chain `VkImageFormatListCreateInfo` listing only the detile
@@ -480,5 +484,47 @@ mod tests {
         assert_eq!(linear.mag_filter, vk::Filter::LINEAR);
         assert_eq!(linear.address_mode_v, vk::SamplerAddressMode::REPEAT);
         assert_eq!(linear.max_lod, vk::LOD_CLAMP_NONE);
+    }
+
+    #[test]
+    fn image_sharing_families_combines_graphics_transfer_and_compute() {
+        use vk::ImageUsageFlags as U;
+        // Sampled upload texture on RTX 4090 (gfx=0, xfer=1, compute=2): shares all 3.
+        let (f, n, xfer_ok) =
+            description::image_sharing_families(0, Some(1), Some(2), U::SAMPLED | U::TRANSFER_DST);
+        assert_eq!(&f[..n], &[0, 1, 2]);
+        assert!(xfer_ok);
+
+        // Color render target: excludes transfer, still shares [0, 2] with compute.
+        let (f, n, xfer_ok) = description::image_sharing_families(
+            0,
+            Some(1),
+            Some(2),
+            U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_DST,
+        );
+        assert_eq!(&f[..n], &[0, 2]);
+        assert!(!xfer_ok);
+
+        // Depth target: shares [0, 2] with compute.
+        let (f, n, xfer_ok) = description::image_sharing_families(
+            0,
+            Some(1),
+            Some(2),
+            U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED,
+        );
+        assert_eq!(&f[..n], &[0, 2]);
+        assert!(!xfer_ok);
+
+        // Storage image with only dedicated compute: shares [0, 2].
+        let (f, n, xfer_ok) =
+            description::image_sharing_families(0, None, Some(2), U::STORAGE | U::SAMPLED);
+        assert_eq!(&f[..n], &[0, 2]);
+        assert!(xfer_ok);
+
+        // Single family (no dedicated transfer or compute): EXCLUSIVE (count == 1).
+        let (f, n, xfer_ok) =
+            description::image_sharing_families(0, None, None, U::STORAGE | U::COLOR_ATTACHMENT);
+        assert_eq!(&f[..n], &[0]);
+        assert!(xfer_ok);
     }
 }
