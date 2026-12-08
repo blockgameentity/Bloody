@@ -166,7 +166,11 @@ impl Uploads {
         });
         match sent {
             Ok(()) => {
-                crate::target_layout::set(image.handle(), to_layout);
+                crate::target_layout::set_writer(
+                    image.handle(),
+                    to_layout,
+                    crate::target_layout::TargetWriter::TRANSFER,
+                );
                 if use_transfer_queue {
                     submit.last_transfer_value = value;
                     device.note_transfer_submitted(value);

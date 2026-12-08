@@ -65,53 +65,70 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
     if commands.pass_is_open() {
         return;
     }
-    let src_was = crate::target_layout::get(r.from);
-    let dst_was = crate::target_layout::get(r.to);
-    let to = |image, format, from: L, src_access, dst_access| Barrier::Image {
-        image,
-        aspect: crate::format::aspect(format),
-        from,
-        to: L::GENERAL,
-        src: S::ALL_COMMANDS,
-        dst: S::ALL_TRANSFER,
-        src_access,
-        dst_access,
+    let (src_was, src_writer) = crate::target_layout::state_of(r.from);
+    let (dst_was, dst_writer) = crate::target_layout::state_of(r.to);
+    let (src_stage, src_access) = if src_was == L::UNDEFINED {
+        // Never-tracked image treated as GENERAL may have been written by compute or prior pass.
+        (S::ALL_COMMANDS, A::MEMORY_WRITE)
+    } else {
+        src_writer.src_scope()
     };
+    let (dst_stage, dst_src_access) = dst_writer.src_scope();
     let src_from = if src_was == L::UNDEFINED {
         L::GENERAL
     } else {
         src_was
     };
     let before = [
-        to(
-            r.from,
-            r.from_format,
-            src_from,
-            A::MEMORY_WRITE,
-            A::TRANSFER_READ,
-        ),
-        to(
-            r.to,
-            r.to_format,
-            dst_was,
-            A::MEMORY_WRITE,
-            A::TRANSFER_WRITE,
-        ),
+        Barrier::Image {
+            image: r.from,
+            aspect: crate::format::aspect(r.from_format),
+            from: src_from,
+            to: L::GENERAL,
+            src: src_stage,
+            dst: S::ALL_TRANSFER,
+            src_access,
+            dst_access: A::TRANSFER_READ,
+        },
+        Barrier::Image {
+            image: r.to,
+            aspect: crate::format::aspect(r.to_format),
+            from: dst_was,
+            to: L::GENERAL,
+            src: dst_stage,
+            dst: S::ALL_TRANSFER,
+            src_access: dst_src_access,
+            dst_access: A::TRANSFER_WRITE,
+        },
     ];
     commands.barrier(&before);
     commands.copy_image_regions(r.from, r.to, &[region(r)]);
-    crate::target_layout::set(r.to, L::GENERAL);
-    let after = |image, format| Barrier::Image {
-        image,
-        aspect: crate::format::aspect(format),
+    crate::target_layout::set_writer(
+        r.to,
+        L::GENERAL,
+        crate::target_layout::TargetWriter::TRANSFER,
+    );
+    let to_aspect = crate::format::aspect(r.to_format);
+    let attach_access = if to_aspect.contains(vk::ImageAspectFlags::COLOR) {
+        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE
+    } else {
+        A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+    };
+    let after = Barrier::Image {
+        image: r.to,
+        aspect: to_aspect,
         from: L::GENERAL,
         to: L::GENERAL,
         src: S::ALL_TRANSFER,
-        dst: S::ALL_COMMANDS,
+        dst: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
         src_access: A::TRANSFER_WRITE,
-        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+        dst_access: A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::TRANSFER_READ
+            | A::TRANSFER_WRITE
+            | attach_access,
     };
-    commands.barrier(&[after(r.to, r.to_format)]);
+    commands.barrier(&[after]);
 }
 
 #[cfg(test)]
