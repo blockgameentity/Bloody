@@ -55,6 +55,7 @@ mod memory_guard;
 mod memory_guard_fns;
 mod names;
 mod operands;
+mod pixel_inputs;
 mod ptr_check;
 mod register_address;
 mod registers;
@@ -111,6 +112,8 @@ mod tests_diff7_pk;
 mod tests_diff8;
 #[cfg(test)]
 mod tests_diff8_lane;
+#[cfg(test)]
+mod tests_pixel;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
@@ -532,6 +535,8 @@ impl<'a> Emitter<'a> {
             self.load_mesh_inputs(b);
         } else if self.stage() == Stage::Compute {
             self.load_compute_inputs(b);
+        } else if self.stage() == Stage::Pixel {
+            self.load_fragment_inputs(b);
         }
         self.load_root_constants(b);
         let entry_inputs = self.ir.inputs.clone();

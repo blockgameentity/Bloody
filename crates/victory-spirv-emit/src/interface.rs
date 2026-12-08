@@ -215,6 +215,22 @@ impl Interface {
             variable: row,
             components: 4,
         });
+        if io
+            .inputs
+            .iter()
+            .any(|(_, i)| matches!(i, victory_shader::io::Input::FrontFace))
+        {
+            let ff = module.builtin(BuiltIn::FrontFacing, module.bool_ty);
+            self.builtins.insert(
+                BuiltIn::FrontFacing,
+                Row {
+                    location: None,
+                    builtin: Some(BuiltIn::FrontFacing),
+                    variable: ff,
+                    components: 1,
+                },
+            );
+        }
         let mut seen: Vec<(u8, u8)> = Vec::new();
         for (_, interp) in &io.interps {
             let attribute = match interp {
