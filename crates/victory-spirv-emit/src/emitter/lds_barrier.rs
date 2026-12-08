@@ -355,7 +355,7 @@ fn post_dominates_entry(
 }
 
 /// Returns `true` for each block `b` that can reach itself in >= 1 CFG edges.
-fn blocks_in_cycles(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
+pub(crate) fn blocks_in_cycles(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
     let mut in_cycle = vec![false; n];
     let mut seen = vec![false; n];
     let mut q = VecDeque::new();

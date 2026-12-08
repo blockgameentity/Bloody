@@ -10,6 +10,7 @@ use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::{io, ir, native, resource, structure};
 
 use crate::Error;
+use crate::emitter::barrier_flow::{BarrierFlow, classify};
 use crate::module::{Module, Stage};
 
 /// A translated shader: the module plus what a pipeline must bind for it.
@@ -73,13 +74,19 @@ pub fn translate(container: &[u8]) -> Result<Translation, Error> {
 
 /// Translates one native program.
 pub fn translate_program(program: &NativeProgram) -> Result<Translation, Error> {
+    translate_with(program, false)
+}
+
+/// [`translate_program`], optionally forcing the per-lane state machine (the
+/// barrier census compares the two shapes of one program).
+pub fn translate_with(program: &NativeProgram, force_machine: bool) -> Result<Translation, Error> {
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
     let st = st?;
-    let out = emit(program, &p, &st, &io, &res);
+    let out = emit_with(program, &p, &st, &io, &res, force_machine);
     // One line per program: a title that shows no image is usually a shader
     // that did not translate, and the *reason* is what a reader needs.
     match &out {
@@ -105,7 +112,11 @@ pub fn translate_program(program: &NativeProgram) -> Result<Translation, Error> 
 /// - Multi-block `Stage::Compute` with `s_barrier` (relies on `compute_sync_step`
 ///   so workgroup barriers execute at the uniform top-level loop even when lanes
 ///   take early `s_endpgm` or divergent scalar branches, preventing `Xid 13` / `Xid 109`).
-fn requires_machine_sync(program: &NativeProgram, p: &ir::Program) -> bool {
+fn requires_machine_sync(
+    program: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> bool {
     if matches!(program.stage, HwStage::Ms | HwStage::Gs) {
         return p.blocks.iter().any(|blk| {
             blk.insts.iter().any(|ins| {
@@ -119,10 +130,15 @@ fn requires_machine_sync(program: &NativeProgram, p: &ir::Program) -> bool {
         });
     }
     if program.stage == HwStage::Cs && p.blocks.len() > 1 {
-        return p
-            .blocks
-            .iter()
-            .any(|blk| blk.insts.iter().any(|ins| ins.name() == "s_barrier"));
+        // Structured emission keeps the barrier an `OpControlBarrier`, which
+        // is only safe where every lane of the workgroup reaches it
+        // (`emitter::barrier_flow`); the rest stay on the machine.
+        // `VICTORY_BARRIER_STRUCTURED=0` restores "every barrier on the machine".
+        return match classify(program, p, st) {
+            BarrierFlow::None => false,
+            BarrierFlow::Divergent => true,
+            _ => std::env::var_os("VICTORY_BARRIER_STRUCTURED").is_some_and(|v| v == "0"),
+        };
     }
     false
 }
@@ -135,7 +151,19 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<Translation, Error> {
-    let why = if requires_machine_sync(program, p) {
+    emit_with(program, p, st, io, res, false)
+}
+
+/// [`emit`], optionally forcing the state machine.
+pub fn emit_with(
+    program: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    force_machine: bool,
+) -> Result<Translation, Error> {
+    let why = if force_machine || requires_machine_sync(program, p, st) {
         "Stage::Mesh requires mesh_sync".to_owned()
     } else {
         // Structured first: it is what Vulkan likes best and what most programs

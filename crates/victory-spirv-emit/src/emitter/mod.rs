@@ -27,6 +27,7 @@ mod bvh;
 mod bvh_node;
 mod bvh_triangle;
 mod cfg_graph;
+pub mod barrier_flow;
 mod cfg_norm;
 mod code_table;
 mod compare;
@@ -98,6 +99,8 @@ mod tests_image_sample;
 mod tests_lane;
 #[cfg(test)]
 mod tests_lds;
+#[cfg(test)]
+mod tests_barrier_flow;
 #[cfg(test)]
 mod tests_lds_barrier;
 #[cfg(test)]

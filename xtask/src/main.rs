@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod barriers;
 mod keys;
 mod policy;
 mod rt;
@@ -73,6 +74,10 @@ enum Cmd {
         /// reason, the ones inside an RT program marked.
         #[arg(long)]
         rt: bool,
+        /// Census of the multi-block compute programs with `s_barrier`: how
+        /// their barriers are reached and the SPIR-V words of each shape.
+        #[arg(long)]
+        barriers: bool,
     },
     /// A controller game on a keyboard: the binding file, and the signatures a
     /// patch needs.
@@ -104,6 +109,7 @@ fn main() -> Result<()> {
             strict,
             report,
             rt,
+            barriers,
         } => {
             let cfg = victory_core::Config::load()?;
             let roots = if paths.is_empty() {
@@ -115,6 +121,9 @@ fn main() -> Result<()> {
                 !roots.is_empty(),
                 "no paths to walk: pass some, or configure a game directory"
             );
+            if barriers {
+                return barriers::run(&roots, jobs.unwrap_or(0));
+            }
             if rt {
                 return rt::run(&roots, jobs.unwrap_or(0), strict, report);
             }

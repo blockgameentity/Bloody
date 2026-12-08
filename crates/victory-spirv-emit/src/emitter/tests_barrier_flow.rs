@@ -1,0 +1,137 @@
+//! Which `s_barrier` compute programs leave the state machine
+//! (`barrier_flow`): uniform flow is structured, lane-dependent flow stays on
+//! the machine, and every module passes `spirv-val`.
+
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+use victory_shader::{ir, structure};
+use victory_spirv::ops::Op;
+
+use super::barrier_flow::{BarrierFlow, classify};
+use super::tests::{count, validate};
+
+const S_BARRIER: u32 = 0xBF8A_0000;
+const S_ENDPGM: u32 = 0xBF81_0000;
+const V_MOV_V1_0: u32 = 0x7E02_0280;
+const V_MOV_V4_0: u32 = 0x7E08_0280;
+const V_ADD_V4_1: u32 = 0x4A08_0881;
+const V_CMP_EQ_VCC_V0: u32 = 0x7D84_0080;
+const V_CMP_GT_VCC_2_V4: u32 = 0x7D08_0882;
+const S_CMP_EQ_S2_0: u32 = 0xBF06_8002;
+
+fn program(words: &[u32]) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 11,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn flow(program: &NativeProgram) -> BarrierFlow {
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).expect("ir");
+    let st = structure::structure(&p).expect("structured");
+    classify(program, &p, &st)
+}
+
+/// Translates and returns `(switches, barriers)` after `spirv-val`.
+fn shape(program: &NativeProgram) -> (usize, usize) {
+    let t = crate::driver::translate_program(program).expect("translates");
+    if let Some(err) = validate(&t.spirv) {
+        panic!("spirv-val failed: {err}");
+    }
+    (count(&t.spirv, Op::Switch), count(&t.spirv, Op::ControlBarrier))
+}
+
+#[test]
+fn barrier_after_a_scalar_uniform_diamond_is_structured() {
+    let p = program(&[
+        S_CMP_EQ_S2_0,
+        0xBF85_0001, // s_cbranch_scc1 +1 -> the barrier
+        V_MOV_V1_0,
+        S_BARRIER,
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Uniform);
+    let (switches, barriers) = shape(&p);
+    assert_eq!(switches, 0, "uniform flow must not use the state machine");
+    assert_eq!(barriers, 1);
+}
+
+#[test]
+fn barrier_inside_a_uniform_scalar_arm_is_structured() {
+    let p = program(&[
+        S_CMP_EQ_S2_0,
+        0xBF85_0002, // s_cbranch_scc1 +2 -> end
+        S_BARRIER,
+        V_MOV_V1_0,
+        S_ENDPGM,
+    ]);
+    // The arm depends on a branch every lane takes alike.
+    assert_eq!(flow(&p), BarrierFlow::Uniform);
+    assert_eq!(shape(&p).0, 0);
+}
+
+#[test]
+fn barrier_under_a_vcc_branch_stays_on_the_machine() {
+    let p = program(&[
+        V_CMP_EQ_VCC_V0,
+        0xBF86_0001, // s_cbranch_vccz +1 -> the mov
+        S_BARRIER,
+        V_MOV_V1_0,
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    let (switches, _) = shape(&p);
+    assert_eq!(switches, 1, "divergent barrier must run as a state machine");
+}
+
+#[test]
+fn barrier_under_a_readfirstlane_branch_stays_on_the_machine() {
+    // `v_readfirstlane_b32 s4, v0` is wave-uniform but not workgroup-uniform.
+    let p = program(&[
+        0x7E08_0500, // v_readfirstlane_b32 s4, v0
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF85_0002, // s_cbranch_scc1 +2 -> end
+        S_BARRIER,
+        V_MOV_V1_0,
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    assert_eq!(shape(&p).0, 1);
+}
+
+#[test]
+fn uniform_scalar_loop_with_a_barrier_is_structured() {
+    let p = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        S_BARRIER,   // loop header
+        0x8004_8184, // s_add_u32 s4, s4, 1
+        0xBF0A_0204, // s_cmp_lt_u32 s4, s2
+        0xBF85_FFFC, // s_cbranch_scc1 -4 -> the barrier
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::UniformLoop);
+    let (switches, barriers) = shape(&p);
+    assert_eq!(switches, 0);
+    assert_eq!(barriers, 1);
+}
+
+#[test]
+fn lane_dependent_loop_with_a_barrier_stays_on_the_machine() {
+    let p = program(&[
+        V_MOV_V4_0,
+        S_BARRIER,
+        V_ADD_V4_1,
+        V_CMP_GT_VCC_2_V4,
+        0xBF87_FFFC, // s_cbranch_vccnz -4 -> the barrier
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    assert_eq!(shape(&p).0, 1);
+}
