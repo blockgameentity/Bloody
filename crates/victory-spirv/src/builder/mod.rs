@@ -107,6 +107,8 @@ pub struct Builder {
     interface: Vec<Id>,
     /// Input/output globals, the only interface allowed before SPIR-V 1.4.
     io_interface: Vec<Id>,
+    /// The `Id` of the most recently emitted `OpLabel` in the current function.
+    pub(super) current_label: Option<Id>,
 }
 
 /// A table this many quarters full grows before the next insert.

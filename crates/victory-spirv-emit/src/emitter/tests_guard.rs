@@ -452,3 +452,39 @@ fn s_bcnt1_on_v_cmp_vcc_uses_subgroup_ballot() {
     assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
     assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
 }
+
+/// An `s_load_dwordx8` emits a single `guarded_load_8` helper call (one
+/// `ptr_check_admits` check for all 32 bytes) rather than two `guarded_load_4`
+/// calls, and validates cleanly with `spirv-val`.
+#[test]
+fn s_load_dwordx8_uses_single_guarded_load_8_call() {
+    use super::tests_ptr::with_ptr_check;
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let on = with_ptr_check(true, || {
+        compute_module_with(
+            &[
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+                0xFA00_0000,
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBF81_0000, // s_endpgm
+            ],
+            4,
+            layout,
+        )
+    });
+    if let Some(error) = validate(&on) {
+        panic!("guarded_load_8 module failed spirv-val: {error}");
+    }
+    // 1 call to `guarded_load_8` in main + 1 call to `ptr_check_admits` + 1 call to `ptr_check_refused` = 3.
+    assert_eq!(count(&on, Op::FunctionCall), 3);
+}

@@ -41,12 +41,12 @@ const SLOT_BYTE_LEN_OFFSET: u32 = 12;
 
 /// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
 /// the resolved 64-bit Vulkan device address of the view's underlying buffer.
-const SLOT_DEV_ADDR_OFFSET: u32 = 16;
+pub(super) const SLOT_DEV_ADDR_OFFSET: u32 = 16;
 
 /// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
 /// the buffer's element stride (`StructureByteStride` / typed element width)
 /// for buffer views (`tex_slot == 0`), used by `idxen` MUBUF accesses.
-const SLOT_STRIDE_OFFSET: u32 = 24;
+pub(super) const SLOT_STRIDE_OFFSET: u32 = 24;
 
 /// Magic tag (`"vVIE"`, `0x4549_5676`) written at byte `+0` of every 32-byte
 /// descriptor slot. Checking this before reading `+16` prevents non-table root
@@ -60,8 +60,73 @@ pub(crate) struct HelperFns {
     pub refused: Option<Id>,
     pub resolve_table: Option<Id>,
     pub resolve_stride: Option<Id>,
+    pub resolve_load_stride: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
+    pub guarded_load_8: Option<Id>,
+    pub guarded_load_16: Option<Id>,
     pub guarded_store: [Option<Id>; 4],
+}
+
+/// Per-SPIR-V-block cache of read-only root parameter loads and resolved
+/// descriptor-table addresses/strides. Cleared automatically whenever
+/// `Builder::current_label()` changes so every cached `Id` strictly dominates
+/// its reuse in the same SPIR-V basic block.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockAddrCache {
+    block: Option<Id>,
+    params: Vec<(u32, Id)>,
+    table_loads: Vec<(Address, Id)>,
+    table_strides: Vec<((Address, Id), Id)>,
+}
+
+impl BlockAddrCache {
+    fn sync(&mut self, block: Option<Id>) {
+        if self.block != block || block.is_none() {
+            self.block = block;
+            self.params.clear();
+            self.table_loads.clear();
+            self.table_strides.clear();
+        }
+    }
+
+    pub(crate) fn get_param(&mut self, block: Option<Id>, slot: u32) -> Option<Id> {
+        self.sync(block);
+        self.params.iter().find(|&&(s, _)| s == slot).map(|&(_, id)| id)
+    }
+
+    pub(crate) fn put_param(&mut self, block: Option<Id>, slot: u32, id: Id) {
+        self.sync(block);
+        if block.is_some() {
+            self.params.push((slot, id));
+        }
+    }
+
+    fn get_table_load(&mut self, block: Option<Id>, addr: Address) -> Option<Id> {
+        self.sync(block);
+        self.table_loads.iter().find(|&&(a, _)| a == addr).map(|&(_, id)| id)
+    }
+
+    fn put_table_load(&mut self, block: Option<Id>, addr: Address, id: Id) {
+        self.sync(block);
+        if block.is_some() {
+            self.table_loads.push((addr, id));
+        }
+    }
+
+    fn get_table_stride(&mut self, block: Option<Id>, addr: Address, default_stride: Id) -> Option<Id> {
+        self.sync(block);
+        self.table_strides
+            .iter()
+            .find(|&&((a, d), _)| a == addr && d == default_stride)
+            .map(|&(_, id)| id)
+    }
+
+    fn put_table_stride(&mut self, block: Option<Id>, addr: Address, default_stride: Id, id: Id) {
+        self.sync(block);
+        if block.is_some() {
+            self.table_strides.push(((addr, default_stride), id));
+        }
+    }
 }
 
 impl<'a> Emitter<'a> {
@@ -75,14 +140,15 @@ impl<'a> Emitter<'a> {
         imm: i32,
         soffset: Operand,
     ) -> Id {
+        let has_soff = !matches!(
+            soffset,
+            Operand::Scalar { code: 125, .. } | Operand::Const(128)
+        );
         if imm != 0 {
             let add = b.constant_u32(imm as u32);
             offset = b.iadd(self.types.u32_, offset, add);
         }
-        if !matches!(
-            soffset,
-            Operand::Scalar { code: 125, .. } | Operand::Const(128)
-        ) {
+        if has_soff {
             let bits = self.bits_of(b, inst, soffset);
             let add = b.bitcast(self.types.u32_, bits);
             offset = b.iadd(self.types.u32_, offset, add);
@@ -90,6 +156,26 @@ impl<'a> Emitter<'a> {
         let ceiling = b.constant_u32(IMPORT_SPAN);
         let over = b.ugt(self.types.bool_, offset, ceiling);
         b.select(self.types.u32_, over, ceiling, offset)
+    }
+
+    /// Computes an SMEM `s_buffer_load_*` offset from base `0` + `imm` +
+    /// `soffset`, folding constant offsets at emit time.
+    pub(crate) fn add_smem_offset_from_zero(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        imm: i32,
+        soffset: Operand,
+    ) -> Id {
+        let has_soff = !matches!(
+            soffset,
+            Operand::Scalar { code: 125, .. } | Operand::Const(128)
+        );
+        if !has_soff {
+            return b.constant_u32((imm as u32).min(IMPORT_SPAN));
+        }
+        let zero = b.constant_u32(0);
+        self.add_smem_offset(b, inst, zero, imm, soffset)
     }
     /// Reads the 64-bit buffer device address stored at `table_addr + 16`,
     /// returning `0` if the table's root parameter is null, via the per-module
@@ -108,12 +194,22 @@ impl<'a> Emitter<'a> {
         allow_raw_fallback: bool,
         access_end: Id,
     ) -> Result<Id, Error> {
+        let cur_block = b.current_label();
+        if allow_raw_fallback
+            && let Some(cached) = self.addr_cache.get_table_load(cur_block, table_addr)
+        {
+            return Ok(cached);
+        }
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
         let fallback = b.constant_bool(allow_raw_fallback);
         let u64_ = b.int(64, false);
         let fn_id = *self.helpers.resolve_table.get_or_insert_with(|| b.id());
-        Ok(b.call(u64_, fn_id, &[table_u64, table_off, fallback, access_end]))
+        let resolved = b.call(u64_, fn_id, &[table_u64, table_off, fallback, access_end]);
+        if allow_raw_fallback {
+            self.addr_cache.put_table_load(cur_block, table_addr, resolved);
+        }
+        Ok(resolved)
     }
 
     /// Reads the stamped buffer element stride at `table_addr + 24`, returning
@@ -126,10 +222,54 @@ impl<'a> Emitter<'a> {
         table_addr: Address,
         default_stride: Id,
     ) -> Result<Id, Error> {
+        let cur_block = b.current_label();
+        if let Some(cached) = self
+            .addr_cache
+            .get_table_stride(cur_block, table_addr, default_stride)
+        {
+            return Ok(cached);
+        }
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
         let fn_id = *self.helpers.resolve_stride.get_or_insert_with(|| b.id());
-        Ok(b.call(self.types.u32_, fn_id, &[table_u64, table_off, default_stride]))
+        let stride = b.call(self.types.u32_, fn_id, &[table_u64, table_off, default_stride]);
+        self.addr_cache
+            .put_table_stride(cur_block, table_addr, default_stride, stride);
+        Ok(stride)
+    }
+
+    /// Resolves both the read-only buffer device address (`+16`) and element
+    /// stride (`+24`) for a table load in a single `ptr_check_admits` call.
+    pub(crate) fn resolve_table_load_and_stride(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        table_addr: Address,
+        default_stride: Id,
+    ) -> Result<(Id, Id), Error> {
+        let cur_block = b.current_label();
+        if let (Some(addr), Some(stride)) = (
+            self.addr_cache.get_table_load(cur_block, table_addr),
+            self.addr_cache
+                .get_table_stride(cur_block, table_addr, default_stride),
+        ) {
+            return Ok((addr, stride));
+        }
+        let table_u64 = self.base_address(b, inst, table_addr)?;
+        let table_off = self.byte_offset(b, table_addr)?;
+        let u64_ = b.int(64, false);
+        let ret_ty = b.struct_of(&[u64_, self.types.u32_]);
+        let fn_id = *self
+            .helpers
+            .resolve_load_stride
+            .get_or_insert_with(|| b.id());
+        let pair = b.call(ret_ty, fn_id, &[table_u64, table_off, default_stride]);
+        let addr = b.composite_extract(u64_, pair, 0);
+        let stride = b.composite_extract(self.types.u32_, pair, 1);
+        self.addr_cache.put_table_load(cur_block, table_addr, addr);
+        self.addr_cache
+            .put_table_stride(cur_block, table_addr, default_stride, stride);
+        Ok((addr, stride))
     }
 
     /// Emits the body of the per-module `resolve_table_stride` helper `OpFunction`.
@@ -284,6 +424,12 @@ impl<'a> Emitter<'a> {
                 self.emit_guarded_load_fn(b, id, (idx + 1) as u8);
             }
         }
+        if let Some(id) = self.helpers.guarded_load_8 {
+            self.emit_guarded_load_fn(b, id, 8);
+        }
+        if let Some(id) = self.helpers.guarded_load_16 {
+            self.emit_guarded_load_fn(b, id, 16);
+        }
         let stores = self.helpers.guarded_store;
         for (idx, maybe_id) in stores.into_iter().enumerate() {
             if let Some(id) = maybe_id {
@@ -295,6 +441,9 @@ impl<'a> Emitter<'a> {
         }
         if let Some(id) = self.helpers.resolve_stride {
             self.emit_resolve_stride_fn(b, id);
+        }
+        if let Some(id) = self.helpers.resolve_load_stride {
+            self.emit_resolve_load_stride_fn(b, id);
         }
         let helpers = self.helpers;
         if let Some(id) = helpers.admits {
@@ -316,6 +465,21 @@ impl<'a> Emitter<'a> {
         n: u8,
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
+        if matches!(n, 8 | 16) {
+            let ret_ty = self.guarded_load_ret_ty(b, n);
+            let slot = if n == 8 {
+                &mut self.helpers.guarded_load_8
+            } else {
+                &mut self.helpers.guarded_load_16
+            };
+            let fn_id = *slot.get_or_insert_with(|| b.id());
+            let result = b.call(ret_ty, fn_id, &[base_u64, offset]);
+            for k in 0..n {
+                let elem = b.composite_extract(self.types.i32_, result, u32::from(k));
+                self.store_i32(b, dst(k), elem);
+            }
+            return Ok(());
+        }
         let mut chunk = 0u8;
         while chunk < n {
             let take = (n - chunk).min(4);

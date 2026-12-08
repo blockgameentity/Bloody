@@ -111,7 +111,7 @@ impl<'a> Emitter<'a> {
             AccessBase::Table(table_addr) => {
                 let zero = b.constant_u32(0);
                 let base_u64 = self.resolve_table_address(b, inst, table_addr, true, zero)?;
-                let offset = self.add_smem_offset(b, inst, zero, *smem_off, *soffset);
+                let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
                 (base_u64, offset)
             }
         };
@@ -190,13 +190,23 @@ impl<'a> Emitter<'a> {
         let mut in_code = false;
         let access_base = self.access_base(inst)?;
         let default_stride = b.constant_u32(u32::from(n) * DWORD);
+        let allow_fallback = !storing && rmw.is_none();
         // Resolve the view's element stride once when `idxen` or MUBUF
         // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
         // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
+        // For loads, combine address + stride into one `ptr_check_admits` call.
+        let mut resolved_table_base: Option<Id> = None;
         let table_stride = if (*idxen || is_mubuf_format)
             && let AccessBase::Table(table_addr) = access_base
         {
-            Some(self.resolve_table_stride(b, inst, table_addr, default_stride)?)
+            if allow_fallback {
+                let (base, stride) =
+                    self.resolve_table_load_and_stride(b, inst, table_addr, default_stride)?;
+                resolved_table_base = Some(base);
+                Some(stride)
+            } else {
+                Some(self.resolve_table_stride(b, inst, table_addr, default_stride)?)
+            }
         } else {
             None
         };
@@ -262,19 +272,22 @@ impl<'a> Emitter<'a> {
                 }
             }
             AccessBase::Table(table_addr) => {
-                let allow_fallback = !storing && rmw.is_none();
-                let access_end = if allow_fallback {
-                    b.constant_u32(0)
+                if let Some(base) = resolved_table_base {
+                    base
                 } else {
-                    let span = format_span.unwrap_or(default_stride);
-                    let end = b.iadd(self.types.u32_, offset, span);
-                    // Guard against 32-bit wraparound: if `end < offset`, pass 0 so
-                    // `resolve_table_address` discards the write.
-                    let wrapped = b.ult(self.types.bool_, end, offset);
-                    let zero32 = b.constant_u32(0);
-                    b.select(self.types.u32_, wrapped, zero32, end)
-                };
-                self.resolve_table_address(b, inst, table_addr, allow_fallback, access_end)?
+                    let access_end = if allow_fallback {
+                        b.constant_u32(0)
+                    } else {
+                        let span = format_span.unwrap_or(default_stride);
+                        let end = b.iadd(self.types.u32_, offset, span);
+                        // Guard against 32-bit wraparound: if `end < offset`, pass 0 so
+                        // `resolve_table_address` discards the write.
+                        let wrapped = b.ult(self.types.bool_, end, offset);
+                        let zero32 = b.constant_u32(0);
+                        b.select(self.types.u32_, wrapped, zero32, end)
+                    };
+                    self.resolve_table_address(b, inst, table_addr, allow_fallback, access_end)?
+                }
             }
         };
         let Some(Operand::Vector { reg, .. }) = *data else {
@@ -460,20 +473,18 @@ impl<'a> Emitter<'a> {
     /// rule skips both, which is why the switch is part of the cache key and
     /// not a runtime decision.
     pub(crate) fn byte_offset(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
-        let base = b.constant_u32(address.offset);
-        let offset = match address.dynamic {
-            None => base,
-            Some(d) => {
-                let Some(value) = self.load_addr_term(b, d) else {
-                    return Err(Error::Unsupported {
-                        offset: 0,
-                        what: "an untracked dynamic address term",
-                    });
-                };
-                let bits = b.bitcast(self.types.u32_, value);
-                b.iadd(self.types.u32_, base, bits)
-            }
+        let Some(d) = address.dynamic else {
+            return Ok(b.constant_u32(address.offset.min(IMPORT_SPAN as u32)));
         };
+        let base = b.constant_u32(address.offset);
+        let Some(value) = self.load_addr_term(b, d) else {
+            return Err(Error::Unsupported {
+                offset: 0,
+                what: "an untracked dynamic address term",
+            });
+        };
+        let bits = b.bitcast(self.types.u32_, value);
+        let offset = b.iadd(self.types.u32_, base, bits);
         // Always clamped, and the exemption `robustBufferAccess2` used to give
         // is gone. That feature clamps to the *physical device's* address
         // space, not to a buffer's range, so a shader's computed address that
@@ -614,6 +625,10 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+        let cur_block = b.current_label();
+        if let Some(cached) = self.addr_cache.get_param(cur_block, slot) {
+            return Ok(cached);
+        }
         // `block` is `struct { u64[] }`, so the chain is member 0, then the
         // element.
         let index = b.constant_u32(slot);
@@ -634,6 +649,7 @@ impl<'a> Emitter<'a> {
         // to say so -- so the value is named, and a disassembly of the module
         // (`spirv-dis` names OpName) can point at it.
         b.name(value, "root_parameter");
+        self.addr_cache.put_param(cur_block, slot, value);
         Ok(value)
     }
 

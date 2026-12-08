@@ -77,6 +77,7 @@ impl Builder {
             .collect();
         let label = self.module.id();
         self.module.op(Op::Label, None, Some(label), &[]);
+        self.current_label = Some(label);
         self.name(id, name);
         (
             Function {
@@ -91,6 +92,7 @@ impl Builder {
     pub fn block(&mut self) -> Block {
         let label = self.module.id();
         self.module.op(Op::Label, None, Some(label), &[]);
+        self.current_label = Some(label);
         Block { label, done: false }
     }
 
@@ -108,10 +110,16 @@ impl Builder {
     /// Writes the `OpLabel` of the block `id`, starting its body.
     pub fn label(&mut self, id: Id) -> Block {
         self.module.op(Op::Label, None, Some(id), &[]);
+        self.current_label = Some(id);
         Block {
             label: id,
             done: false,
         }
+    }
+
+    /// The `Id` of the most recently emitted `OpLabel`.
+    pub fn current_label(&self) -> Option<Id> {
+        self.current_label
     }
 
     /// The block whose label is `label`, so an instruction can be written
