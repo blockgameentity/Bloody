@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
 
-use super::made::{linear_mip0, uploaded_with_phys};
+use super::made::uploaded_with_phys;
 use super::phys_cache::{self, PhysDescKey, PhysKey};
 use super::plane::{Plane, plane_views};
 use super::{DESCRIPTIONS, TARGETS, Target, This, image};
@@ -193,41 +193,41 @@ pub(crate) fn sampled_placed_view(
     let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
     if !gpu_detiled {
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
-        let has_rest = base > 0 || img_desc.mips + mip_shift > 1 || img_desc.layers > 1;
-        let (mip0, rest) = if base == 0 && has_rest && needed >= 64 * 1024 {
-            rayon::join(
-                || Some(linear_mip0(addr as *const u8, desc, needed)),
-                || levels(addr, desc, img_desc, base, mip_shift),
-            )
-        } else {
-            let mip0 = (base == 0).then(|| linear_mip0(addr as *const u8, desc, needed));
-            let rest = levels(addr, desc, img_desc, base, mip_shift);
-            (mip0, rest)
-        };
+        let cpu = super::detile::detile_placed_cpu(addr, desc, img_desc, needed, base, mip_shift);
         detiling.done();
-        let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + rest.len());
-        if let Some(detiled) = &mip0 {
+        let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + cpu.rest.len());
+        if let Some(detiled) = &cpu.mip0 {
             if detiled.is_none() {
                 crate::counters::memory::read(crate::counters::memory::Reader::Upload, addr, needed);
             }
-            // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
-            let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
-            levels.push(((0, 0), detiled.as_deref().unwrap_or(raw)));
-        } else if rest.is_empty() {
+            let mip0_slice = if let Some(det) = detiled.as_deref() {
+                det
+            } else if let Some(pulled) = cpu.raw_mip0.as_deref() {
+                pulled
+            } else {
+                // SAFETY: `addr..addr+needed` was just checked to lie in readable mappings.
+                unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) }
+            };
+            levels.push(((0, 0), mip0_slice));
+        } else if cpu.rest.is_empty() {
             super::made::retire(key);
             return None;
         }
-        levels.extend(rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
+        levels.extend(cpu.rest.iter().map(|(sub, rows)| (*sub, rows.as_slice())));
         let uploading = crate::counters::time(crate::counters::Stage::Upload);
-        let sent = victory_vulkan::upload::upload_levels(device, &tracked.image, &levels);
+        let sent = victory_vulkan::upload::upload_levels_with_layout(
+            device,
+            &tracked.image,
+            &levels,
+            desc.gpu_writable(),
+        );
         uploading.done();
         if let Err(why) = sent {
             tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
             super::made::retire(key);
             return None;
         }
-    }
-    if desc.gpu_writable() {
+    } else if desc.gpu_writable() {
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
     let (raw, sro) = {
@@ -300,95 +300,6 @@ pub(super) fn view_from_rel(
     let raw = view.raw();
     target.firsts.push((rel, plane, view));
     Some(raw)
-}
-
-/// Every level from mip `base` on (all layers), detiled from the texture's
-/// memory, as `((mip - mip_shift, layer), tight rows)`; without mip 0 of layer
-/// 0, which the caller has. Empty when there are none or they cannot be read.
-fn levels(addr: u64, desc: &ResourceDesc, d: victory_vulkan::image::Description, base: u32, mip_shift: u32) -> Vec<((u32, u32), Vec<u8>)> {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static LEVELS: AtomicU64 = AtomicU64::new(0);
-    static FAILED: AtomicU64 = AtomicU64::new(0);
-    let orig_mips = d.mips + mip_shift;
-    if base == 0 && orig_mips <= 1 && d.layers <= 1 {
-        return Vec::new();
-    }
-    let fail = |why: &str| {
-        let n = FAILED.fetch_add(1, Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
-                addr = format_args!("{addr:#x}"),
-                why,
-                failed = n,
-                mips = orig_mips,
-                layers = d.layers,
-                base,
-                "a placed texture's levels were not uploaded: they show what the image's memory held"
-            );
-        }
-        Vec::new()
-    };
-    let Some(texture) = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1) else {
-        return fail("no layout");
-    };
-    let layout = &texture.planes[0].layout;
-    let reads = if base > 0 { layout.bytes_from(base) } else { texture.size };
-    match crate::resource::readable_end(addr) {
-        Some(end) if addr.saturating_add(reads) <= end => {}
-        _ => return fail("layout not readable"),
-    }
-    crate::counters::memory::read(crate::counters::memory::Reader::Detile, addr, reads);
-    // SAFETY: those bytes lie in readable memory (checked).
-    let tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
-    let element = layout.desc.element_bytes as usize;
-    let mut specs = Vec::with_capacity((d.mips * d.layers) as usize);
-    let mut total_bytes = 0usize;
-    for layer in 0..d.layers {
-        for mip in base..orig_mips {
-            if (mip, layer) == (0, 0) {
-                continue;
-            }
-            let Some(m) = layout.mips.get(mip as usize) else {
-                return fail("mip outside the layout");
-            };
-            let row = m.width as usize * element;
-            let len = row * m.height as usize;
-            total_bytes = total_bytes.saturating_add(len);
-            specs.push((mip, layer, row, len));
-        }
-    }
-    let detile_one = |(mip, layer, row, len): (u32, u32, usize, usize)| {
-        let mut rows = vec![0u8; len];
-        layout
-            .detile(tiled, mip, layer, &mut rows, row, len)
-            .map(|()| ((mip - mip_shift, layer), rows))
-    };
-    let out: Vec<((u32, u32), Vec<u8>)> = if specs.len() > 1 && total_bytes >= 256 * 1024 {
-        use rayon::prelude::*;
-        let Ok(res) = specs
-            .into_par_iter()
-            .map(detile_one)
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return fail("detile refused");
-        };
-        res
-    } else {
-        let Ok(res) = specs
-            .into_iter()
-            .map(detile_one)
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return fail("detile refused");
-        };
-        res
-    };
-    let n = LEVELS.fetch_add(out.len() as u64, Relaxed) + out.len() as u64;
-    let before = n - out.len() as u64;
-    if before == 0 || before.leading_zeros() != n.leading_zeros() {
-        tracing::info!(levels = n, base, "placed textures: levels past mip 0 uploaded");
-    }
-    out
 }
 
 #[cfg(test)]

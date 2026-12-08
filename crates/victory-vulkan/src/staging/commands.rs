@@ -25,18 +25,20 @@ use crate::device::Device;
 use crate::image::Image;
 
 /// Records the copies `region` (each from `buffer` into one level of `image`,
-/// which is in `from`) on `cb`, ending with the image sampled-readable. One
-/// barrier pair for all of them: a texture's levels travel together.
+/// which is in `from`) on `cb`, ending in `to_layout`. One barrier pair for
+/// all of them: a texture's levels travel together.
 ///
 /// When `transfer_only` is `true`, the image is freshly `UNDEFINED` and
 /// uploaded on the async transfer queue, so only transfer-queue-valid stages
 /// and accesses (`NONE -> ALL_TRANSFER -> NONE`) are used and cross-queue
 /// visibility is established by the staging timeline semaphore.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     device: &Device,
     cb: vk::CommandBuffer,
     image: &Image,
     from: vk::ImageLayout,
+    to_layout: vk::ImageLayout,
     region: &[vk::BufferImageCopy],
     buffer: vk::Buffer,
     transfer_only: bool,
@@ -91,7 +93,7 @@ pub(super) fn record(
             image,
             range,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            to_layout,
             false,
             transfer_only,
         );
@@ -102,7 +104,7 @@ pub(super) fn record(
             image,
             range,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            to_layout,
             false,
             transfer_only,
         );
@@ -215,7 +217,11 @@ fn barrier2(
             S::ALL_TRANSFER,
             S::ALL_COMMANDS,
             vk::AccessFlags2::TRANSFER_WRITE,
-            ALL_READS,
+            if to == vk::ImageLayout::GENERAL {
+                ALL_READS | ALL_WRITES
+            } else {
+                ALL_READS
+            },
         ),
     };
     let barrier = [vk::ImageMemoryBarrier2::default()
@@ -271,9 +277,13 @@ fn barrier1(
             S::TRANSFER,
             S::ALL_COMMANDS,
             vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::MEMORY_READ
-                | vk::AccessFlags::SHADER_READ
-                | vk::AccessFlags::TRANSFER_READ,
+            if to == vk::ImageLayout::GENERAL {
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+            } else {
+                vk::AccessFlags::MEMORY_READ
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::TRANSFER_READ
+            },
         ),
     };
     let barrier = [vk::ImageMemoryBarrier::default()

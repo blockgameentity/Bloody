@@ -25,7 +25,9 @@ use crate::device::Device;
 mod description;
 mod view;
 
-pub use description::{Description, block_view_format, default_usage};
+pub use description::{
+    Description, block_view_format, default_usage, detile_view_bytes, detile_view_format,
+};
 pub use view::{ImageView, Sampler, SamplerDescription};
 
 use description::supported_usage;
@@ -99,12 +101,12 @@ impl Image {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
         description.usage = supported_usage(description.usage, features);
-        // P5(b): BC images written by the GPU detile compute shader need
-        // `STORAGE` via `EXTENDED_USAGE` (carried only on the uncompressed
-        // `R32G32_UINT` / `R32G32B32A32_UINT` view; stripped on compressed
-        // views via `VkImageViewUsageCreateInfo`).
+        // P5(b): BC and uncompressed color images written by the GPU detile
+        // compute shader need `STORAGE` via `EXTENDED_USAGE` (carried only on
+        // the integer `R*_UINT` view; stripped on sampled views via
+        // `VkImageViewUsageCreateInfo`).
         if description.block_view_compatible {
-            let ok = block_view_format(description.format).is_some_and(|vf| {
+            let ok = detile_view_format(description.format).is_some_and(|vf| {
                 features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
                     && device
                         .optimal_format_features(vf)
@@ -133,18 +135,25 @@ impl Image {
                 .queue_family_indices(&concurrent_families);
         }
         let transfer_concurrent = !device.has_dedicated_transfer_family() || share_transfer;
-        // O13: whenever `MUTABLE_FORMAT` is set (P5(b) block-view images),
-        // chain `VkImageFormatListCreateInfo` listing only the 2 view formats
-        // so NVIDIA preserves hardware lossless DCC compression (default ON;
-        // `VICTORY_DCC_FORMAT_LIST=0` opts out).
+        // O13: whenever `MUTABLE_FORMAT` is set solely for P5(b) detile views
+        // (not typeless color resources that may cast to arbitrary compatible
+        // formats), chain `VkImageFormatListCreateInfo` listing only the detile
+        // view format(s) so NVIDIA preserves hardware lossless DCC compression
+        // (default ON; `VICTORY_DCC_FORMAT_LIST=0` opts out).
         let dcc_formats: [vk::Format; 2];
         let mut format_list = vk::ImageFormatListCreateInfo::default();
         if description.block_view_compatible
+            && !description.mutable_format
             && !std::env::var_os("VICTORY_DCC_FORMAT_LIST").is_some_and(|v| v == "0")
-            && let Some(vf) = block_view_format(description.format)
+            && let Some(vf) = detile_view_format(description.format)
         {
             dcc_formats = [description.format, vf];
-            format_list = vk::ImageFormatListCreateInfo::default().view_formats(&dcc_formats);
+            let list_slice = if description.format == vf {
+                &dcc_formats[..1]
+            } else {
+                &dcc_formats[..]
+            };
+            format_list = vk::ImageFormatListCreateInfo::default().view_formats(list_slice);
             info.p_next = std::ptr::from_mut(&mut format_list).cast();
         }
         let sized = if device.has_maintenance4() {

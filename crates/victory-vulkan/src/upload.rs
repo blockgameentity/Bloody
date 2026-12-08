@@ -161,6 +161,18 @@ impl<'a> Upload<'a> {
 /// image. An image made with `HOST_TRANSFER` (`VICTORY_HOST_IMAGE_COPY=1`)
 /// is written by `vkCopyMemoryToImage` instead.
 pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
+    upload_with_layout(device, image, bytes, false)
+}
+
+/// Like [`upload`], ending directly in `GENERAL` layout when `general` is
+/// `true` (saving a second `transition_to_general` submission for GPU-writable
+/// textures).
+pub fn upload_with_layout(
+    device: &Device,
+    image: &Image,
+    bytes: &[u8],
+    general: bool,
+) -> Result<(), String> {
     let description = image.description();
     let needed = byte_size(description.format, description.width, description.height)
         .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
@@ -171,29 +183,56 @@ pub fn upload(device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String
         ));
     }
     if crate::host_copy::usable(device, image) {
-        return crate::host_copy::host_upload(device, image, &bytes[..needed as usize]);
+        crate::host_copy::host_upload(device, image, &bytes[..needed as usize])?;
+        if general {
+            transition_to_general(device, image)?;
+        }
+        return Ok(());
     }
+    let to_layout = if general {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    };
     device
         .uploads()?
-        .upload(device, image, &bytes[..needed as usize])
+        .upload_with_layout(device, image, &bytes[..needed as usize], to_layout)
 }
 
 /// [`upload`] for every level in `levels` (`((mip, layer), tight rows of the
 /// whole level)`) of a fresh image: through the staging ring in one
-/// submission, or level by level with host copy (which needs mip 0 of layer 0
-/// first: its first copy is what moves the image out of `UNDEFINED`).
-pub fn upload_levels(device: &Device, image: &Image, levels: &[((u32, u32), &[u8])]) -> Result<(), String> {
+/// submission, or batched in one `vkCopyMemoryToImage` call with host copy.
+pub fn upload_levels(
+    device: &Device,
+    image: &Image,
+    levels: &[((u32, u32), &[u8])],
+) -> Result<(), String> {
+    upload_levels_with_layout(device, image, levels, false)
+}
+
+/// Like [`upload_levels`], ending directly in `GENERAL` layout when `general`
+/// is `true` so GPU-writable textures avoid a second transition submission.
+pub fn upload_levels_with_layout(
+    device: &Device,
+    image: &Image,
+    levels: &[((u32, u32), &[u8])],
+    general: bool,
+) -> Result<(), String> {
     if crate::host_copy::usable(device, image) {
-        let Some((&((0, 0), mip0), rest)) = levels.split_first() else {
-            return Err("host copy needs mip 0 of layer 0 first".to_owned());
-        };
-        upload(device, image, mip0)?;
-        for &((mip, layer), rows) in rest {
-            crate::host_copy::host_refresh_level(device, image, mip, layer, rows)?;
+        crate::host_copy::host_upload_levels(device, image, levels)?;
+        if general {
+            transition_to_general(device, image)?;
         }
         return Ok(());
     }
-    device.uploads()?.upload_levels(device, image, levels)
+    let to_layout = if general {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    };
+    device
+        .uploads()?
+        .upload_levels_with_layout(device, image, levels, to_layout)
 }
 
 /// Re-copies the texel rectangle `(x, y, width, height)` of mip 0 from

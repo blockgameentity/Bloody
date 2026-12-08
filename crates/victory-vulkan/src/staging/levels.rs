@@ -41,6 +41,45 @@ pub(super) fn layout(
 }
 
 impl Uploads {
+    /// Mip 0 of `image` from `bytes`, ending in `to_layout`.
+    pub fn upload_with_layout(
+        &self,
+        device: &Device,
+        image: &Image,
+        bytes: &[u8],
+        to_layout: vk::ImageLayout,
+    ) -> Result<(), String> {
+        let d = image.description();
+        let plan = plan::plan(
+            d.format,
+            d.width,
+            d.height,
+            Rect::whole(d.width, d.height),
+            self.limits,
+        )
+        .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
+        let need = plan.src_pitch * plan.rows;
+        if (bytes.len() as u64) < need {
+            return Err(format!(
+                "{} bytes for an image that needs {need}",
+                bytes.len()
+            ));
+        }
+        self.copy(
+            device,
+            Job {
+                image,
+                from: vk::ImageLayout::UNDEFINED,
+                to: to_layout,
+                sub: (0, 0),
+                plan,
+                src: bytes,
+            },
+        )?;
+        UPLOADS.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
     /// `levels` (`((mip, layer), tight rows of the whole level)`) into an
     /// image whose contents are not wanted: the image ends in
     /// `SHADER_READ_ONLY_OPTIMAL`. One submission for all of them.
@@ -49,6 +88,22 @@ impl Uploads {
         device: &Device,
         image: &Image,
         levels: &[((u32, u32), &[u8])],
+    ) -> Result<(), String> {
+        self.upload_levels_with_layout(
+            device,
+            image,
+            levels,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+    }
+
+    /// Like [`upload_levels`](Self::upload_levels), ending in `to_layout`.
+    pub fn upload_levels_with_layout(
+        &self,
+        device: &Device,
+        image: &Image,
+        levels: &[((u32, u32), &[u8])],
+        to_layout: vk::ImageLayout,
     ) -> Result<(), String> {
         let d = image.description();
         if let Some(&((mip, layer), _)) = levels.iter().find(|((m, l), _)| *m >= d.mips || *l >= d.layers) {
@@ -59,7 +114,14 @@ impl Uploads {
             return Ok(());
         };
         if plans.len() == 1 {
-            let job = Job { image, from: vk::ImageLayout::UNDEFINED, sub: levels[0].0, plan: first, src: levels[0].1 };
+            let job = Job {
+                image,
+                from: vk::ImageLayout::UNDEFINED,
+                to: to_layout,
+                sub: levels[0].0,
+                plan: first,
+                src: levels[0].1,
+            };
             self.copy(device, job)?;
             UPLOADS.fetch_add(1, Relaxed);
             return Ok(());
@@ -76,13 +138,40 @@ impl Uploads {
             }
             Ok::<(), String>(())
         })();
-        let region: Vec<vk::BufferImageCopy> = plans
-            .iter()
-            .zip(levels)
-            .map(|(&(plan, at), &(sub, _))| plan::region(&plan, staged.offset + at, d.format, sub))
-            .collect();
-        let sent = written
-            .and_then(|()| self.submit_regions(device, image, vk::ImageLayout::UNDEFINED, &region, &staged));
+        // Avoid heap allocation for typical mip chains (<= 16 levels).
+        const STACK_REGIONS: usize = 16;
+        let sent = written.and_then(|()| {
+            if plans.len() <= STACK_REGIONS {
+                let mut stack = [vk::BufferImageCopy::default(); STACK_REGIONS];
+                for (i, (&(plan, at), &(sub, _))) in plans.iter().zip(levels).enumerate() {
+                    stack[i] = plan::region(&plan, staged.offset + at, d.format, sub);
+                }
+                self.submit_regions(
+                    device,
+                    image,
+                    vk::ImageLayout::UNDEFINED,
+                    to_layout,
+                    &stack[..plans.len()],
+                    &staged,
+                )
+            } else {
+                let region: Vec<vk::BufferImageCopy> = plans
+                    .iter()
+                    .zip(levels)
+                    .map(|(&(plan, at), &(sub, _))| {
+                        plan::region(&plan, staged.offset + at, d.format, sub)
+                    })
+                    .collect();
+                self.submit_regions(
+                    device,
+                    image,
+                    vk::ImageLayout::UNDEFINED,
+                    to_layout,
+                    &region,
+                    &staged,
+                )
+            }
+        });
         match sent {
             Ok(value) => {
                 self.seal(&staged.home, value);

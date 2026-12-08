@@ -103,9 +103,17 @@ impl Description {
     /// The `VkImageCreateInfo` this description states.
     pub fn create_info(&self) -> vk::ImageCreateInfo<'static> {
         let flags = if self.block_view_compatible {
-            vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
-                | vk::ImageCreateFlags::MUTABLE_FORMAT
-                | vk::ImageCreateFlags::EXTENDED_USAGE
+            if block_view_format(self.format).is_some() {
+                vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
+                    | vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE
+            } else {
+                // `VUID-VkImageCreateInfo-flags-01572`: `BLOCK_TEXEL_VIEW_COMPATIBLE`
+                // is only valid on compressed formats; uncompressed color formats
+                // alias their same-size `R*_UINT` storage view via `MUTABLE_FORMAT`
+                // + `EXTENDED_USAGE`.
+                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+            }
         } else if self.mutable_format {
             vk::ImageCreateFlags::MUTABLE_FORMAT
         } else {
@@ -158,6 +166,80 @@ pub fn block_view_format(format: vk::Format) -> Option<vk::Format> {
         | F::BC6H_SFLOAT_BLOCK
         | F::BC7_UNORM_BLOCK
         | F::BC7_SRGB_BLOCK => Some(F::R32G32B32A32_UINT),
+        _ => None,
+    }
+}
+
+/// The integer storage view format paired with any GPU-detilable color image:
+/// BC1..BC7 block-texel views (`R32G32_UINT` / `R32G32B32A32_UINT`) plus
+/// same-size compatibility-class uncompressed color formats (`R8_UINT`,
+/// `R16_UINT`, `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
+///
+/// Excludes depth/stencil formats, 96-bit RGB32 (no 96-bit storage format),
+/// and `A8_UNORM` (distinct `8_BIT_ALPHA` Vulkan compatibility class).
+pub fn detile_view_format(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    if let Some(bc) = block_view_format(format) {
+        return Some(bc);
+    }
+    match format {
+        F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => {
+            Some(F::R32G32B32A32_UINT)
+        }
+        F::R16G16B16A16_SFLOAT
+        | F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_UINT
+        | F::R16G16B16A16_SINT
+        | F::R32G32_SFLOAT
+        | F::R32G32_UINT
+        | F::R32G32_SINT => Some(F::R32G32_UINT),
+        F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SRGB
+        | F::R8G8B8A8_SNORM
+        | F::R8G8B8A8_UINT
+        | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_UNORM
+        | F::B8G8R8A8_SRGB
+        | F::R16G16_SFLOAT
+        | F::R16G16_UNORM
+        | F::R16G16_SNORM
+        | F::R16G16_UINT
+        | F::R16G16_SINT
+        | F::R32_SFLOAT
+        | F::R32_UINT
+        | F::R32_SINT
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::A2B10G10R10_UINT_PACK32
+        | F::B10G11R11_UFLOAT_PACK32
+        | F::E5B9G9R9_UFLOAT_PACK32 => Some(F::R32_UINT),
+        F::R8G8_UNORM
+        | F::R8G8_SNORM
+        | F::R8G8_UINT
+        | F::R8G8_SINT
+        | F::R16_SFLOAT
+        | F::R16_UNORM
+        | F::R16_SNORM
+        | F::R16_UINT
+        | F::R16_SINT
+        | F::R5G6B5_UNORM_PACK16
+        | F::A1R5G5B5_UNORM_PACK16
+        | F::A4R4G4B4_UNORM_PACK16 => Some(F::R16_UINT),
+        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT => Some(F::R8_UINT),
+        _ => None,
+    }
+}
+
+/// Element byte width (`1`, `2`, `4`, `8`, or `16`) of a storage view format
+/// returned by [`detile_view_format`], without exposing `ash::vk` to callers.
+pub fn detile_view_bytes(view_format: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    match view_format {
+        F::R8_UINT => Some(1),
+        F::R16_UINT => Some(2),
+        F::R32_UINT => Some(4),
+        F::R32G32_UINT => Some(8),
+        F::R32G32B32A32_UINT => Some(16),
         _ => None,
     }
 }

@@ -29,26 +29,52 @@ impl Uploads {
     /// Records and submits; answers the timeline value the copy signals.
     pub(super) fn submit_copy(&self, device: &Device, job: &Job<'_>, staged: &Staged) -> Result<u64, String> {
         let region = [plan::region(&job.plan, staged.offset, job.image.format(), job.sub)];
-        self.submit_regions(device, job.image, job.from, &region, staged)
+        self.submit_regions(device, job.image, job.from, job.to, &region, staged)
     }
 
     /// Records `region` (copies out of `staged`'s buffer into `image`, which
-    /// is in `from`) and submits; answers the timeline value it signals.
+    /// is in `from`, ending in `to_layout`) and submits; answers the timeline
+    /// value it signals.
     pub(super) fn submit_regions(
         &self,
         device: &Device,
         image: &Image,
         from: vk::ImageLayout,
+        to_layout: vk::ImageLayout,
         region: &[vk::BufferImageCopy],
         staged: &Staged,
     ) -> Result<u64, String> {
         let mut submit = self.submit.lock();
-        let done = self.timeline.value().unwrap_or(0);
         let use_transfer_queue = async_transfer_enabled()
             && device.has_async_transfer()
             && from == vk::ImageLayout::UNDEFINED
             && image.is_transfer_concurrent();
         let use_transfer_pool = use_transfer_queue && submit.transfer_pool.is_some();
+        let other_last = if use_transfer_queue {
+            submit.last_graphics_value
+        } else {
+            submit.last_transfer_value
+        };
+        let mut done = submit.last_seen_done;
+        let has_ready_cb = {
+            let list = if use_transfer_pool {
+                &submit.free_transfer
+            } else {
+                &submit.free
+            };
+            list.iter().any(|&(v, _)| v <= done)
+        };
+        let list_non_empty = if use_transfer_pool {
+            !submit.free_transfer.is_empty()
+        } else {
+            !submit.free.is_empty()
+        };
+        if (list_non_empty && !has_ready_cb) || other_last > done {
+            if let Ok(fresh) = self.timeline.value() {
+                done = done.max(fresh);
+                submit.last_seen_done = done;
+            }
+        }
         let (pool, free_list) = if let Some(tp) = submit.transfer_pool.filter(|_| use_transfer_pool) {
             (tp, &mut submit.free_transfer)
         } else {
@@ -84,6 +110,7 @@ impl Uploads {
             cb,
             image,
             from,
+            to_layout,
             region,
             staged.buffer.buffer(),
             use_transfer_queue,
@@ -139,7 +166,7 @@ impl Uploads {
         });
         match sent {
             Ok(()) => {
-                crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                crate::target_layout::set(image.handle(), to_layout);
                 if use_transfer_queue {
                     submit.last_transfer_value = value;
                     device.note_transfer_submitted(value);

@@ -185,3 +185,80 @@ pub(crate) fn host_refresh_level(
     crate::stats::host_copy(needed);
     Ok(())
 }
+
+/// Batches every level in `levels` (`((mip, layer), tight rows)`) of a fresh
+/// `HOST_TRANSFER` image into one layout transition and one `vkCopyMemoryToImage`
+/// call instead of one driver call per mip level.
+pub(crate) fn host_upload_levels(
+    device: &Device,
+    image: &Image,
+    levels: &[((u32, u32), &[u8])],
+) -> Result<(), String> {
+    if levels.is_empty() {
+        return Ok(());
+    }
+    let description = image.description();
+    let aspect = crate::format::aspect(description.format);
+    let mut regions = Vec::with_capacity(levels.len());
+    let mut total_bytes = 0u64;
+    for &((mip, layer), rows) in levels {
+        if mip >= description.mips || layer >= description.layers {
+            return Err(format!("mip {mip} layer {layer} is outside the image"));
+        }
+        let width = (description.width >> mip).max(1);
+        let height = (description.height >> mip).max(1);
+        let needed = level_bytes(
+            description.format,
+            description.width,
+            description.height,
+            mip,
+        )
+        .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
+        if (rows.len() as u64) < needed {
+            return Err(format!(
+                "{} bytes for mip {mip} layer {layer} that needs {needed}",
+                rows.len()
+            ));
+        }
+        total_bytes += needed;
+        regions.push(
+            vk::MemoryToImageCopy::default()
+                .host_pointer(rows.as_ptr().cast())
+                .memory_row_length(0)
+                .memory_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(aspect)
+                        .mip_level(mip)
+                        .base_array_layer(layer)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                }),
+        );
+    }
+    let transition = [vk::HostImageLayoutTransitionInfo::default()
+        .image(image.handle())
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .subresource_range(image.whole())];
+    // SAFETY: `host_image_copy` is enabled on `device`, the image carries
+    // `HOST_TRANSFER`, and `transition` borrows for the call.
+    unsafe { device.device().transition_image_layout(&transition) }
+        .map_err(|e| format!("vkTransitionImageLayout (upload_levels): {e}"))?;
+    let info = vk::CopyMemoryToImageInfo::default()
+        .dst_image(image.handle())
+        .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .regions(&regions);
+    // SAFETY: every slice in `levels` was bounds-checked against `needed` and
+    // outlives this synchronous call; the image is in `SHADER_READ_ONLY_OPTIMAL`.
+    unsafe { device.device().copy_memory_to_image(&info) }
+        .map_err(|e| format!("vkCopyMemoryToImage (upload_levels): {e}"))?;
+    crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    crate::stats::host_copy(total_bytes);
+    Ok(())
+}
