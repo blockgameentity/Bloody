@@ -311,7 +311,8 @@ impl Builder {
     }
 
     /// The module as a file, header and all.
-    pub fn finish(self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
+        crate::opt::optimize(&mut self.module);
         self.module.finish()
     }
 

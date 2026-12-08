@@ -387,6 +387,11 @@ impl Module {
         &self.sections[section as usize]
     }
 
+    /// Mutable access to one section's instruction words (for [`crate::opt`]).
+    pub(crate) fn section_mut(&mut self, section: Section) -> &mut Vec<u32> {
+        &mut self.sections[section as usize]
+    }
+
     /// The instruction words written so far, in the file's order.
     pub fn words(&self) -> Vec<u32> {
         let mut out = Vec::new();

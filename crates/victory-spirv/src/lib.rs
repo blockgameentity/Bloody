@@ -25,6 +25,7 @@ pub mod builder;
 pub mod enums;
 pub mod module;
 pub mod ops;
+pub mod opt;
 pub mod parse;
 pub mod types;
 
