@@ -126,6 +126,7 @@ impl<'a> Emitter<'a> {
         if inst.name() == "s_barrier" {
             self.close_guard(b);
             self.instruction(b, inst);
+            self.lds_barrier_after_inst(i, inst);
             return;
         }
         let guard = self
@@ -137,7 +138,9 @@ impl<'a> Emitter<'a> {
             .flatten();
         let Some(guard) = guard else {
             self.close_guard(b);
+            self.lds_barrier_before_inst(b, i, inst);
             self.instruction(b, inst);
+            self.lds_barrier_after_inst(i, inst);
             return;
         };
         let shape = match &inst.fields {
@@ -147,20 +150,27 @@ impl<'a> Emitter<'a> {
         };
         if matches!(shape, Shape::Branch) && self.guards.open.is_some_and(|(g, _)| g == guard) {
             self.instruction(b, inst);
+            self.lds_barrier_after_inst(i, inst);
             return;
         }
         self.close_guard(b);
+        self.lds_barrier_before_inst(b, i, inst);
         let Some(condition) = self.lane_bit(b, guard) else {
             self.guards.unevaluated += 1;
             self.instruction(b, inst);
+            self.lds_barrier_after_inst(i, inst);
             return;
         };
         match shape {
             Shape::Branch => {
                 self.open_guard(b, guard, condition);
                 self.instruction(b, inst);
+                self.lds_barrier_after_inst(i, inst);
             }
-            Shape::Select => self.select_writes(b, inst, condition),
+            Shape::Select => {
+                self.select_writes(b, inst, condition);
+                self.lds_barrier_after_inst(i, inst);
+            }
             Shape::Kill => {
                 // `if (!guard) kill;`, then the export for the lanes left.
                 let alive = b.reserve_label().label;
@@ -187,6 +197,7 @@ impl<'a> Emitter<'a> {
         b.branch(at);
         b.label(merge);
         self.block = merge;
+        self.lds_barrier_on_guard_close();
     }
 
     fn open_guard(&mut self, b: &mut Builder, guard: Bool, condition: Id) {
