@@ -105,10 +105,21 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21), 23);
     assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22), 24 | bit);
     assert_eq!(encode_tex_slot(25, None, Plane::Stencil, 22), 25 | bit);
-    // UAV MipSlice extraction for TEXTURE2D (4) and TEXTURE2DARRAY (5).
+    // UAV MipSlice extraction for TEXTURE2D (4), TEXTURE2DARRAY (5), and TEXTURE3D (8).
     assert_eq!(uav_first_mip(&[42, 4, 3, 0]), 3);
     assert_eq!(uav_first_mip(&[42, 5, 2, 0]), 2);
+    assert_eq!(uav_first_mip(&[42, 8, 4, 0]), 4);
     assert_eq!(uav_first_mip(&[42, 1, 7, 0]), 0);
+    // 1D / 3D dimension tags in bits 29..=30 (2D = 0).
+    let d1 = victory_vulkan::pipeline::IMAGE_DIM_1D;
+    let d3 = victory_vulkan::pipeline::IMAGE_DIM_3D;
+    let tex1d = rgba8_unorm.with_dimension(2);
+    let tex3d = rgba8_unorm.with_dimension(4);
+    let tex3d_u = r32_uint.with_dimension(4);
+    assert_eq!(encode_tex_slot(31, Some(&tex1d), Plane::Default, 0), 31 | d1);
+    assert_eq!(encode_tex_slot(32, Some(&tex3d), Plane::Default, 0), 32 | d3);
+    assert_eq!(encode_tex_slot(33, Some(&tex3d_u), Plane::Default, 0), 33 | d3 | bit);
+    assert_eq!(encode_tex_slot(0, Some(&tex3d), Plane::Default, 0), 0);
 }
 
 #[test]

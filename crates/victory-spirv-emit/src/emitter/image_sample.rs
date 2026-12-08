@@ -24,9 +24,8 @@ use victory_spirv::builder::{Builder, ImageOperands};
 use victory_spirv::enums::StorageClass;
 
 use super::body::unsupported;
-use super::memory_guard::VIEW_TAG;
 use super::trans::Glsl;
-use super::{Emitter, ImageDim, SAMPLED_COUNT};
+use super::{Emitter, ImageDim};
 use crate::Error;
 
 /// `(coords, grads)` per GFX10 `dim & 7`:
@@ -116,12 +115,7 @@ impl<'a> Emitter<'a> {
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
         let img_dim = ImageDim::from_gfx10(*dim);
-
-        let index = self.image_sample_slot(b, inst, *rsrc);
-        let binding = self.types.sampled_binding(img_dim, false);
-        let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
-        let at = b.access_chain(ptr, binding.block, &[index]);
-        let sampled = b.load(binding.sampled, at);
+        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
 
         // Walk RDNA2 MIMG address dwords in hardware order:
         // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].
@@ -181,46 +175,35 @@ impl<'a> Emitter<'a> {
             None
         };
 
-        // Emit the SPIR-V sample instruction. Non-pixel stages must never use
-        // `OpImageSampleImplicitLod` (`spirv-val` requires Fragment).
-        let texel = if let Some((ddx, ddy)) = grad {
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_GRAD, &[ddx, ddy]),
-            )
-        } else if let Some(lod) = explicit_lod {
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_LOD, &[lod]),
-            )
-        } else if self.stage() == crate::module::Stage::Pixel {
-            if let Some(bias_val) = bias {
-                b.image_sample_implicit_lod(
-                    self.types.f32_4,
-                    sampled,
-                    coordinate,
-                    ImageOperands::Some(IMG_OP_BIAS, &[bias_val]),
-                )
-            } else {
-                b.image_sample_implicit_lod(
-                    self.types.f32_4,
-                    sampled,
-                    coordinate,
-                    ImageOperands::None,
-                )
-            }
+        let zero_i = b.constant_i32(0);
+        let texel = if img_dim == ImageDim::TwoD {
+            let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
+            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias)
         } else {
-            let lod = b.constant_f32(0.0);
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_LOD, &[lod]),
-            )
+            // 1D/3D descriptors must never sample the 2D StandIn (slot 0) or a
+            // mismatched-dimension view (`VUID-vkCmdDispatch-viewType-07752`).
+            let nonzero = b.inotequal(self.types.bool_, raw_index, zero_i);
+            let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
+            let zero_f = b.constant_f32(0.0);
+            let zero_v4 = b.constant_composite(self.types.f32_4, &[zero_f, zero_f, zero_f, zero_f]);
+            let texel_var = self.new_variable(b, self.types.f32_4);
+            b.store(texel_var, zero_v4);
+            let then_lbl = b.reserve_label().label;
+            let merge_lbl = b.reserve_label().label;
+            let (then_at, merge_at) = (b.at(then_lbl), b.at(merge_lbl));
+            b.selection_merge(merge_at, 0);
+            b.branch_conditional(can_access, then_at, merge_at);
+
+            b.label(then_lbl);
+            self.block = then_lbl;
+            let sampled_texel =
+                self.emit_sample_call(b, raw_index, img_dim, coordinate, grad, explicit_lod, bias);
+            b.store(texel_var, sampled_texel);
+            b.branch(merge_at);
+
+            b.label(merge_lbl);
+            self.block = merge_lbl;
+            b.load(self.types.f32_4, texel_var)
         };
 
         // `dmask` picks the components, and they land in consecutive registers
@@ -263,27 +246,61 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Resolves the Set 1 combined image sampler slot index from `rsrc`.
-    fn image_sample_slot(&mut self, b: &mut Builder, inst: &Inst, rsrc: Operand) -> Id {
-        let raw_tag = self.bits_of(b, inst, rsrc);
-        let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
-        match rsrc {
-            Operand::Scalar { code, .. } if code < 100 => {
-                let slot_word = self.bits_of(
-                    b,
-                    inst,
-                    Operand::Scalar {
-                        code: code.wrapping_add(6),
-                        dwords: 1,
-                    },
-                );
-                let magic = b.constant_i32(VIEW_TAG as i32);
-                let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
-                let zero = b.constant_i32(0);
-                b.select(self.types.i32_, is_table, masked, zero)
+    /// Loads the Set 1 `OpTypeSampledImage` at `index` and emits the SPIR-V
+    /// sample op (`ExplicitLod` in non-pixel stages or when `grad`/`lod` is set).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sample_call(
+        &mut self,
+        b: &mut Builder,
+        index: Id,
+        img_dim: ImageDim,
+        coordinate: Id,
+        grad: Option<(Id, Id)>,
+        explicit_lod: Option<Id>,
+        bias: Option<Id>,
+    ) -> Id {
+        let binding = self.types.sampled_binding(img_dim, false);
+        let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
+        let at = b.access_chain(ptr, binding.block, &[index]);
+        let sampled = b.load(binding.sampled, at);
+        if let Some((ddx, ddy)) = grad {
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_GRAD, &[ddx, ddy]),
+            )
+        } else if let Some(lod) = explicit_lod {
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_LOD, &[lod]),
+            )
+        } else if self.stage() == crate::module::Stage::Pixel {
+            if let Some(bias_val) = bias {
+                b.image_sample_implicit_lod(
+                    self.types.f32_4,
+                    sampled,
+                    coordinate,
+                    ImageOperands::Some(IMG_OP_BIAS, &[bias_val]),
+                )
+            } else {
+                b.image_sample_implicit_lod(
+                    self.types.f32_4,
+                    sampled,
+                    coordinate,
+                    ImageOperands::None,
+                )
             }
-            _ => b.bitwise_and(self.types.i32_, raw_tag, mask),
+        } else {
+            let lod = b.constant_f32(0.0);
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_LOD, &[lod]),
+            )
         }
     }
 

@@ -43,9 +43,10 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         }
         let img_dim = ImageDim::from_gfx10(*dim);
-        let (index, is_uint) = self.image_slot_and_uint(b, inst, *rsrc);
+        let (index, is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
         let zero = b.constant_i32(0);
-        let bound = b.inotequal(self.types.bool_, index, zero);
+        let nonzero = b.inotequal(self.types.bool_, index, zero);
+        let bound = b.logical_and(self.types.bool_, nonzero, dim_ok);
         self.flush_and_clear_ssa(b);
         let write = b.reserve_label().label;
         let merge = b.reserve_label().label;

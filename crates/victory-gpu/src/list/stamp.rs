@@ -74,7 +74,9 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
 /// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
 /// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`,
 /// when `view_dxgi` (non-zero typed SRV/UAV format) resolves to an unsigned
-/// integer Vulkan format (`*_UINT`), or when `desc` itself does.
+/// integer Vulkan format (`*_UINT`), or when `desc` itself does, and stamping
+/// the 2-bit image dimension tag (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` /
+/// `IMAGE_DIM_3D`) from `desc.dimension`.
 pub(super) fn encode_tex_slot(
     slot: u32,
     desc: Option<&crate::resource::ResourceDesc>,
@@ -96,18 +98,23 @@ pub(super) fn encode_tex_slot(
                     .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
             }),
         };
+    let dim_bits = match desc.map(crate::resource::ResourceDesc::dimension) {
+        Some(2) => victory_vulkan::pipeline::IMAGE_DIM_1D,
+        Some(4) => victory_vulkan::pipeline::IMAGE_DIM_3D,
+        _ => victory_vulkan::pipeline::IMAGE_DIM_2D,
+    };
+    let mut encoded = slot | dim_bits;
     if is_uint {
-        slot | victory_vulkan::pipeline::UINT_IMAGE_BIT
-    } else {
-        slot
+        encoded |= victory_vulkan::pipeline::UINT_IMAGE_BIT;
     }
+    encoded
 }
 
 /// Extracts `MipSlice` from a `D3D12_UNORDERED_ACCESS_VIEW_DESC` (`TEXTURE2D` = 4,
-/// `TEXTURE2DARRAY` = 5), where the union starts at word 2.
+/// `TEXTURE2DARRAY` = 5, `TEXTURE3D` = 8), where the union starts at word 2.
 fn uav_first_mip(view: &[u32]) -> u32 {
     match *view {
-        [_, 4 | 5, mip, ..] => mip.min(15),
+        [_, 4 | 5 | 8, mip, ..] => mip.min(15),
         _ => 0,
     }
 }

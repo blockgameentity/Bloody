@@ -72,12 +72,12 @@ impl<'a> Emitter<'a> {
         let live = b.uge(self.types.bool_, base_u64, min_addr);
         // `VICTORY_PTR_CHECK`: the same admission test the full-width load
         // takes, so a half-width read is refused outside every imported range
-        // instead of faulting. The span is the channels' dwords: `channels`
-        // halves live two to a dword, so `(channels + 1) / 2` of them.
+        // instead of faulting. The loop loads `channels` 32-bit floats (`channels`
+        // dwords) before packing them into half pairs.
         let ok = match self.ptr_check {
             None => live,
             Some(check) => {
-                let span = u64::from(channels.div_ceil(2)) * u64::from(DWORD);
+                let span = u64::from(channels) * u64::from(DWORD);
                 let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
                 b.logical_and(self.types.bool_, live, inside)
             }

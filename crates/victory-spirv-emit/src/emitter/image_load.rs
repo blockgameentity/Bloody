@@ -14,7 +14,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::memory_guard::VIEW_TAG;
-use super::{Emitter, ImageDim, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
+use super::{Emitter, IMAGE_DIM_MASK, ImageDim, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
 use crate::Error;
 
 /// Number of spatial/array coordinate components before an optional mip level,
@@ -23,23 +23,28 @@ use crate::Error;
 const DIM_COORDS: [usize; 8] = [1, 2, 3, 3, 2, 3, 3, 4];
 
 impl<'a> Emitter<'a> {
-    /// Resolves `(slot_index, is_uint)` from a descriptor resource operand.
+    /// Resolves `(slot_index, is_uint, dim_matches)` from a descriptor resource
+    /// operand for `img_dim`.
     ///
     /// When `rsrc` is a stamped descriptor table slot (`s[code] == VIEW_TAG`),
-    /// `s[code + 6]` carries the Set 1 / Set 2 slot in bits `0..18` and
+    /// `s[code + 6]` carries the Set 1 / Set 2 slot in bits `0..18`, the 2-bit
+    /// image dimension tag (`IMAGE_DIM_*`) in bits `29..=30`, and
     /// [`UINT_IMAGE_BIT`] in bit 31 when the bound `VkImageView` has an
     /// unsigned integer format (`*_UINT`).
-    pub(super) fn image_slot_and_uint(
+    pub(super) fn image_slot_info(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         rsrc: Operand,
-    ) -> (Id, Id) {
+        img_dim: ImageDim,
+    ) -> (Id, Id, Id) {
         let raw_tag = self.bits_of(b, inst, rsrc);
         let zero = b.constant_i32(0);
         let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
         let uint_bit = b.constant_i32(UINT_IMAGE_BIT as i32);
-        match rsrc {
+        let dim_mask = b.constant_i32(IMAGE_DIM_MASK as i32);
+        let expected_dim = b.constant_i32(img_dim.encoded_bits() as i32);
+        let raw_slot = match rsrc {
             Operand::Scalar { code, .. } if code < 100 => {
                 let slot_word = self.bits_of(
                     b,
@@ -51,32 +56,22 @@ impl<'a> Emitter<'a> {
                 );
                 let magic = b.constant_i32(VIEW_TAG as i32);
                 let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
-                let index = b.select(self.types.i32_, is_table, masked, zero);
-                let flagged = b.bitwise_and(self.types.i32_, slot_word, uint_bit);
-                let has_flag = b.inotequal(self.types.bool_, flagged, zero);
-                let is_uint = b.logical_and(self.types.bool_, is_table, has_flag);
-                (index, is_uint)
+                b.select(self.types.i32_, is_table, slot_word, zero)
             }
-            _ => {
-                let index = b.bitwise_and(self.types.i32_, raw_tag, mask);
-                let flagged = b.bitwise_and(self.types.i32_, raw_tag, uint_bit);
-                let is_uint = b.inotequal(self.types.bool_, flagged, zero);
-                (index, is_uint)
-            }
-        }
+            _ => raw_tag,
+        };
+        let index = b.bitwise_and(self.types.i32_, raw_slot, mask);
+        let nonzero = b.inotequal(self.types.bool_, index, zero);
+        let flagged = b.bitwise_and(self.types.i32_, raw_slot, uint_bit);
+        let has_flag = b.inotequal(self.types.bool_, flagged, zero);
+        let is_uint = b.logical_and(self.types.bool_, nonzero, has_flag);
+        let slot_dim = b.bitwise_and(self.types.i32_, raw_slot, dim_mask);
+        let dim_matches = b.iequal(self.types.bool_, slot_dim, expected_dim);
+        (index, is_uint, dim_matches)
     }
 
-    /// Resolves a Set 1 float `OpTypeSampledImage` handle for `img_dim` and
-    /// extracts its underlying `OpTypeImage` via `OpImage`.
-    fn sampled_image_handle(
-        &mut self,
-        b: &mut Builder,
-        inst: &Inst,
-        rsrc: Operand,
-        img_dim: ImageDim,
-    ) -> Id {
-        let (index, _) = self.image_slot_and_uint(b, inst, rsrc);
+    /// Loads the Set 1 float `OpTypeImage` handle at `index` for `img_dim`.
+    fn sampled_image_at(&mut self, b: &mut Builder, index: Id, img_dim: ImageDim) -> Id {
         let binding = self.types.sampled_binding(img_dim, false);
         let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
         let at = b.access_chain(ptr, binding.block, &[index]);
@@ -108,38 +103,82 @@ impl<'a> Emitter<'a> {
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
         let img_dim = ImageDim::from_gfx10(*dim);
-        let image = self.sampled_image_handle(b, inst, *rsrc, img_dim);
+        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
         let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
         let u32_ = self.types.u32_;
+        let zero_i = b.constant_i32(0);
+        let zero_u = b.constant_u32(0);
         let one = b.constant_u32(1);
-        let (width, height, depth) = match img_dim {
-            ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
-            ImageDim::TwoD => {
-                let u32_2 = b.vector(u32_, 2);
-                let size = b.image_query_size_lod(u32_2, image, lod);
-                (
-                    b.composite_extract(u32_, size, 0),
-                    b.composite_extract(u32_, size, 1),
-                    one,
-                )
-            }
-            ImageDim::ThreeD => {
-                let u32_3 = b.vector(u32_, 3);
-                let size = b.image_query_size_lod(u32_3, image, lod);
-                (
-                    b.composite_extract(u32_, size, 0),
-                    b.composite_extract(u32_, size, 1),
-                    b.composite_extract(u32_, size, 2),
-                )
-            }
-        };
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
-        let levels = if (dmask & 0x8) != 0 {
-            b.image_query_levels(u32_, image)
+
+        let parts = if img_dim == ImageDim::TwoD {
+            let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
+            let image = self.sampled_image_at(b, index, img_dim);
+            let u32_2 = b.vector(u32_, 2);
+            let size = b.image_query_size_lod(u32_2, image, lod);
+            let width = b.composite_extract(u32_, size, 0);
+            let height = b.composite_extract(u32_, size, 1);
+            let levels = if (dmask & 0x8) != 0 {
+                b.image_query_levels(u32_, image)
+            } else {
+                one
+            };
+            [width, height, one, levels]
         } else {
-            one
+            // 1D/3D descriptors must never query the 2D StandIn (slot 0) or a
+            // mismatched-dimension view (`VUID-vkCmdDispatch-viewType-07752`).
+            let nonzero = b.inotequal(self.types.bool_, raw_index, zero_i);
+            let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
+            let w_var = self.new_variable(b, u32_);
+            let h_var = self.new_variable(b, u32_);
+            let d_var = self.new_variable(b, u32_);
+            let l_var = self.new_variable(b, u32_);
+            b.store(w_var, zero_u);
+            b.store(h_var, zero_u);
+            b.store(d_var, zero_u);
+            b.store(l_var, zero_u);
+            let then_lbl = b.reserve_label().label;
+            let merge_lbl = b.reserve_label().label;
+            let (then_at, merge_at) = (b.at(then_lbl), b.at(merge_lbl));
+            b.selection_merge(merge_at, 0);
+            b.branch_conditional(can_access, then_at, merge_at);
+
+            b.label(then_lbl);
+            self.block = then_lbl;
+            let image = self.sampled_image_at(b, raw_index, img_dim);
+            let (width, height, depth) = match img_dim {
+                ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
+                ImageDim::ThreeD => {
+                    let u32_3 = b.vector(u32_, 3);
+                    let size = b.image_query_size_lod(u32_3, image, lod);
+                    (
+                        b.composite_extract(u32_, size, 0),
+                        b.composite_extract(u32_, size, 1),
+                        b.composite_extract(u32_, size, 2),
+                    )
+                }
+                ImageDim::TwoD => unreachable!(),
+            };
+            let levels = if (dmask & 0x8) != 0 {
+                b.image_query_levels(u32_, image)
+            } else {
+                one
+            };
+            b.store(w_var, width);
+            b.store(h_var, height);
+            b.store(d_var, depth);
+            b.store(l_var, levels);
+            b.branch(merge_at);
+
+            b.label(merge_lbl);
+            self.block = merge_lbl;
+            [
+                b.load(u32_, w_var),
+                b.load(u32_, h_var),
+                b.load(u32_, d_var),
+                b.load(u32_, l_var),
+            ]
         };
-        let parts = [width, height, depth, levels];
         let mut to = 0u8;
         for (k, &part) in parts.iter().enumerate() {
             if (dmask >> k) & 1 == 0 {
@@ -174,7 +213,7 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let img_dim = ImageDim::from_gfx10(*dim);
-        let (index, is_uint) = self.image_slot_and_uint(b, inst, *rsrc);
+        let (raw_index, raw_is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
 
         let zero = b.constant_i32(0);
         let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
@@ -192,7 +231,30 @@ impl<'a> Emitter<'a> {
             active_count
         };
 
-        self.flush_and_clear_ssa(b);
+        let (index, is_uint, outer_merge) = if img_dim == ImageDim::TwoD {
+            let safe_idx = b.select(self.types.i32_, dim_ok, raw_index, zero);
+            let safe_uint = b.logical_and(self.types.bool_, raw_is_uint, dim_ok);
+            self.flush_and_clear_ssa(b);
+            (safe_idx, safe_uint, None)
+        } else {
+            // Pre-zero output registers so a null or mismatched-dimension 1D/3D
+            // slot skips the fetch cleanly without touching the 2D StandIn.
+            for k in 0..written_regs {
+                self.store_i32(b, Reg::V(reg.wrapping_add(k)), zero);
+            }
+            let nonzero = b.inotequal(self.types.bool_, raw_index, zero);
+            let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
+            self.flush_and_clear_ssa(b);
+            let fetch_lbl = b.reserve_label().label;
+            let outer_lbl = b.reserve_label().label;
+            let (fetch_at, outer_at) = (b.at(fetch_lbl), b.at(outer_lbl));
+            b.selection_merge(outer_at, 0);
+            b.branch_conditional(can_access, fetch_at, outer_at);
+            b.label(fetch_lbl);
+            self.block = fetch_lbl;
+            (raw_index, raw_is_uint, Some((outer_lbl, outer_at)))
+        };
+
         let uint_lbl = b.reserve_label().label;
         let float_lbl = b.reserve_label().label;
         let merge_lbl = b.reserve_label().label;
@@ -294,6 +356,11 @@ impl<'a> Emitter<'a> {
 
         b.label(merge_lbl);
         self.block = merge_lbl;
+        if let Some((outer_lbl, outer_at)) = outer_merge {
+            b.branch(outer_at);
+            b.label(outer_lbl);
+            self.block = outer_lbl;
+        }
         if *tfe || *lwe {
             self.store_i32(b, Reg::V(reg.wrapping_add(written_regs)), zero);
         }

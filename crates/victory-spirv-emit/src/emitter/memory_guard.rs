@@ -195,7 +195,9 @@ impl<'a> Emitter<'a> {
         access_end: Id,
     ) -> Result<Id, Error> {
         let cur_block = b.current_label();
+        let cacheable = table_addr.dynamic.is_none() && table_addr.register.is_none();
         if allow_raw_fallback
+            && cacheable
             && let Some(cached) = self.addr_cache.get_table_load(cur_block, table_addr)
         {
             return Ok(cached);
@@ -206,7 +208,7 @@ impl<'a> Emitter<'a> {
         let u64_ = b.int(64, false);
         let fn_id = *self.helpers.resolve_table.get_or_insert_with(|| b.id());
         let resolved = b.call(u64_, fn_id, &[table_u64, table_off, fallback, access_end]);
-        if allow_raw_fallback {
+        if allow_raw_fallback && cacheable {
             self.addr_cache.put_table_load(cur_block, table_addr, resolved);
         }
         Ok(resolved)
@@ -223,9 +225,11 @@ impl<'a> Emitter<'a> {
         default_stride: Id,
     ) -> Result<Id, Error> {
         let cur_block = b.current_label();
-        if let Some(cached) = self
-            .addr_cache
-            .get_table_stride(cur_block, table_addr, default_stride)
+        let cacheable = table_addr.dynamic.is_none() && table_addr.register.is_none();
+        if cacheable
+            && let Some(cached) = self
+                .addr_cache
+                .get_table_stride(cur_block, table_addr, default_stride)
         {
             return Ok(cached);
         }
@@ -233,8 +237,10 @@ impl<'a> Emitter<'a> {
         let table_off = self.byte_offset(b, table_addr)?;
         let fn_id = *self.helpers.resolve_stride.get_or_insert_with(|| b.id());
         let stride = b.call(self.types.u32_, fn_id, &[table_u64, table_off, default_stride]);
-        self.addr_cache
-            .put_table_stride(cur_block, table_addr, default_stride, stride);
+        if cacheable {
+            self.addr_cache
+                .put_table_stride(cur_block, table_addr, default_stride, stride);
+        }
         Ok(stride)
     }
 
@@ -248,11 +254,14 @@ impl<'a> Emitter<'a> {
         default_stride: Id,
     ) -> Result<(Id, Id), Error> {
         let cur_block = b.current_label();
-        if let (Some(addr), Some(stride)) = (
-            self.addr_cache.get_table_load(cur_block, table_addr),
-            self.addr_cache
-                .get_table_stride(cur_block, table_addr, default_stride),
-        ) {
+        let cacheable = table_addr.dynamic.is_none() && table_addr.register.is_none();
+        if cacheable
+            && let (Some(addr), Some(stride)) = (
+                self.addr_cache.get_table_load(cur_block, table_addr),
+                self.addr_cache
+                    .get_table_stride(cur_block, table_addr, default_stride),
+            )
+        {
             return Ok((addr, stride));
         }
         let table_u64 = self.base_address(b, inst, table_addr)?;
@@ -266,9 +275,11 @@ impl<'a> Emitter<'a> {
         let pair = b.call(ret_ty, fn_id, &[table_u64, table_off, default_stride]);
         let addr = b.composite_extract(u64_, pair, 0);
         let stride = b.composite_extract(self.types.u32_, pair, 1);
-        self.addr_cache.put_table_load(cur_block, table_addr, addr);
-        self.addr_cache
-            .put_table_stride(cur_block, table_addr, default_stride, stride);
+        if cacheable {
+            self.addr_cache.put_table_load(cur_block, table_addr, addr);
+            self.addr_cache
+                .put_table_stride(cur_block, table_addr, default_stride, stride);
+        }
         Ok((addr, stride))
     }
 

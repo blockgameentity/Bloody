@@ -154,6 +154,17 @@ impl ResourceDesc {
         self.flags & (1 | 2 | 4) != 0
     }
 
+    /// D3D12 resource dimension (`1` = buffer, `2` = 1D, `3` = 2D, `4` = 3D).
+    pub(crate) fn dimension(&self) -> u32 {
+        self.dimension
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dimension(mut self, dimension: u32) -> Self {
+        self.dimension = dimension;
+        self
+    }
+
     /// Canonical image-shaping signature for physical-backing deduplication,
     /// ignoring `alignment`, `sample_quality`, and console metadata flags that
     /// do not affect `vulkan_image` or `texture_layout`.

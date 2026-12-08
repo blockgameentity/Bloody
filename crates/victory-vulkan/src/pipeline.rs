@@ -65,6 +65,17 @@ pub const SAMPLED_COUNT: u32 = 262_144;
 /// Must match `victory_spirv_emit::emitter::UINT_IMAGE_BIT`.
 pub const UINT_IMAGE_BIT: u32 = 1 << 31;
 
+/// Two-bit image-dimension tag stamped into bits `29..=30` of word `+24`
+/// (`s[rsrc + 6]`) so shaders never access a 2D `VkImageView` (including the
+/// 2D `StandIn` at slot `0`) through a `Dim1D` or `Dim3D` `OpTypeImage` array
+/// (`VUID-vkCmdDispatch-viewType-07752`).
+/// Must match `victory_spirv_emit::emitter::IMAGE_DIM_*`.
+pub const IMAGE_DIM_SHIFT: u32 = 29;
+pub const IMAGE_DIM_MASK: u32 = 3 << IMAGE_DIM_SHIFT;
+pub const IMAGE_DIM_2D: u32 = 0 << IMAGE_DIM_SHIFT;
+pub const IMAGE_DIM_1D: u32 = 1 << IMAGE_DIM_SHIFT;
+pub const IMAGE_DIM_3D: u32 = 2 << IMAGE_DIM_SHIFT;
+
 /// The bindings a pipeline layout offers: the parameter block, and the
 /// sampled-image array a shader that samples a texture reads.
 ///

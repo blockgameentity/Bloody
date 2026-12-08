@@ -151,6 +151,13 @@ pub(crate) const SAMPLED_COUNT: u32 = 262_144;
 /// Flag bit stamped into `s[rsrc + 6]` for `*_UINT` image views.
 /// Must match `victory_vulkan::pipeline::UINT_IMAGE_BIT`.
 pub(crate) const UINT_IMAGE_BIT: u32 = 1 << 31;
+/// Two-bit image-dimension tag stamped into bits `29..=30` of `s[rsrc + 6]`.
+/// Must match `victory_vulkan::pipeline::IMAGE_DIM_*`.
+pub(crate) const IMAGE_DIM_SHIFT: u32 = 29;
+pub(crate) const IMAGE_DIM_MASK: u32 = 3 << IMAGE_DIM_SHIFT;
+pub(crate) const IMAGE_DIM_2D: u32 = 0 << IMAGE_DIM_SHIFT;
+pub(crate) const IMAGE_DIM_1D: u32 = 1 << IMAGE_DIM_SHIFT;
+pub(crate) const IMAGE_DIM_3D: u32 = 2 << IMAGE_DIM_SHIFT;
 use victory_spirv::module::Id;
 
 use crate::Error;
@@ -173,6 +180,15 @@ impl ImageDim {
             0 => Self::OneD,
             2 => Self::ThreeD,
             _ => Self::TwoD,
+        }
+    }
+
+    /// Matching 2-bit dimension tag in `s[rsrc + 6]` (`IMAGE_DIM_*`).
+    pub(crate) fn encoded_bits(self) -> u32 {
+        match self {
+            Self::OneD => IMAGE_DIM_1D,
+            Self::TwoD => IMAGE_DIM_2D,
+            Self::ThreeD => IMAGE_DIM_3D,
         }
     }
 }
