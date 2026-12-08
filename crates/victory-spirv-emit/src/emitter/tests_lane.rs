@@ -522,25 +522,15 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         })
         .map(|i| i.operands[0])
         .expect("BuiltIn::InstanceIndex declared");
-    let inst_load = parsed_attr
+    // With intra-block SSA + post-emit SPIR-V DCE, the overwritten `InstanceIndex`
+    // seed store AND its now-dead `OpLoad` are both eliminated, leaving only the
+    // explicit attribute channel 3 (from `Location 0` `vec4`) for `v3`.
+    let dead_inst_load = parsed_attr
         .iter()
-        .find(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&inst_id_attr))
-        .expect("OpLoad of InstanceIndex")
-        .operands[1];
-    let inst_bits = parsed_attr
-        .iter()
-        .find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&inst_load))
-        .expect("OpBitcast of InstanceIndex")
-        .operands[1];
-    // With intra-block dead-store elimination, the overwritten `InstanceIndex`
-    // seed store to `v3` is elided and replaced directly by the explicit
-    // attribute store (channel 3 extracted from the `Location 0` `vec4` input).
-    let dead_seed_stored = parsed_attr
-        .iter()
-        .any(|i| i.op == Op::Store as u32 && i.operands.get(1) == Some(&inst_bits));
+        .any(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&inst_id_attr));
     assert!(
-        !dead_seed_stored,
-        "overwritten InstanceIndex seed store to v3 should be eliminated by intra-block SSA"
+        !dead_inst_load,
+        "overwritten InstanceIndex seed load should be eliminated by SSA + SPIR-V DCE"
     );
     let attr_ch3_stored = parsed_attr
         .iter()
