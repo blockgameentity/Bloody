@@ -9,16 +9,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use victory_input::bits as pad_bits;
 use victory_settings::{
     Capabilities, FileWatcher, MenuAction, MenuController, MenuKey, RowKind, SettingsStore,
     open_folder,
 };
 use victory_vulkan::overlay::{
-    GlyphAtlas, MenuPanel, MenuRowView as OverlayRow, OverlayDrawList, install_provider,
+    GlyphAtlas, MenuPanel, MenuRowView as OverlayRow, OverlayDrawList, PromptHitRect,
+    install_provider,
 };
 use victory_vulkan::presenter::Presenter;
 
 use crate::keybinds_ui::KeybindsUi;
+use crate::ux_context::{GameUiContext, pc_settings_prompt_glyph};
 use crate::ux_polish::{
     FirstRunScreen, SettingMeasure, Sparkline, ToastQueue, active_input_device,
     menu_footer_prompts, note_gamepad_activity, note_keyboard_activity, screenshot_output_path,
@@ -31,24 +34,29 @@ const VK_LEFT: u8 = 0x25;
 const VK_UP: u8 = 0x26;
 const VK_RIGHT: u8 = 0x27;
 const VK_DOWN: u8 = 0x28;
-const VK_F1: u8 = 0x70;
+const VK_O: u8 = 0x4F;
 const VK_F2: u8 = 0x71;
 const VK_F12: u8 = 0x7B;
 
-// GameInput button bitmasks for pad menu navigation & View+Menu chord.
-const PAD_MENU: u32 = 1 << 2;
-const PAD_VIEW: u32 = 1 << 3;
-const PAD_A: u32 = 1 << 4;
-const PAD_B: u32 = 1 << 5;
-const PAD_DPAD_UP: u32 = 1 << 8;
-const PAD_DPAD_DOWN: u32 = 1 << 9;
-const PAD_DPAD_LEFT: u32 = 1 << 10;
-const PAD_DPAD_RIGHT: u32 = 1 << 11;
+// Gamepad button masks matching `victory_input::pad::bits`.
+const PAD_MENU: u32 = pad_bits::START as u32;
+const PAD_VIEW: u32 = pad_bits::BACK as u32;
+const PAD_LB: u32 = pad_bits::LEFT_BUMPER as u32;
+const PAD_RB: u32 = pad_bits::RIGHT_BUMPER as u32;
+const PAD_A: u32 = pad_bits::A as u32;
+const PAD_B: u32 = pad_bits::B as u32;
+const PAD_DPAD_UP: u32 = pad_bits::DPAD_UP as u32;
+const PAD_DPAD_DOWN: u32 = pad_bits::DPAD_DOWN as u32;
+const PAD_DPAD_LEFT: u32 = pad_bits::DPAD_LEFT as u32;
+const PAD_DPAD_RIGHT: u32 = pad_bits::DPAD_RIGHT as u32;
 
 struct State {
     store: Arc<SettingsStore>,
     watcher: FileWatcher,
     menu: MenuController,
+    ui_context: GameUiContext,
+    prompt_rect: Option<PromptHitRect>,
+    cursor_pos: Option<(f32, f32)>,
     toasts: ToastQueue,
     sparkline: Sparkline,
     measure: SettingMeasure,
@@ -88,6 +96,9 @@ pub fn init() {
         store,
         watcher,
         menu,
+        ui_context: GameUiContext::TitleScreen,
+        prompt_rect: None,
+        cursor_pos: None,
         toasts,
         sparkline: Sparkline::default(),
         measure: SettingMeasure::default(),
@@ -116,11 +127,14 @@ pub fn note_connected_pad(name: Option<&str>) {
 }
 
 /// Per-frame hook called from `WindowSink::present` with frame delta, current
-/// keyboard state, and gamepad count/buttons/axes.
+/// keyboard/pointer state, and gamepad count/buttons/axes.
+#[allow(clippy::too_many_arguments)]
 pub fn on_frame(
     presenter: &mut Presenter,
     dt_ms: f64,
     held_keys: &[(u32, u8)],
+    cursor_pos: Option<(f32, f32)>,
+    left_click: Option<(f32, f32)>,
     pad_count: usize,
     pad_buttons: u32,
     pad_left: (f32, f32),
@@ -131,7 +145,7 @@ pub fn on_frame(
     victory_gpu::pipeline::async_make::note_frame_ms(dt_ms);
 
     // Real-time controller <-> keyboard prompt glyph switching (with deadzone).
-    if !held_keys.is_empty() {
+    if !held_keys.is_empty() || left_click.is_some() {
         note_keyboard_activity();
     }
     note_gamepad_activity(pad_buttons, pad_left, pad_right, pad_triggers.0, pad_triggers.1);
@@ -141,6 +155,8 @@ pub fn on_frame(
     };
     let now = Instant::now();
     let mut s = rt.lock();
+    s.cursor_pos = cursor_pos;
+    s.ui_context.update_world_state(victory_gpu::world_frames_active());
 
     if !s.first_frame_cleared {
         s.first_frame_cleared = true;
@@ -222,17 +238,31 @@ pub fn on_frame(
     }
 
     let mut logical_keys = Vec::new();
-    if newly_pressed(VK_F1) {
-        s.keybinds.open = false;
-        s.keybinds.listening = false;
-        logical_keys.push(MenuKey::ToggleF1);
-    } else if s.menu.is_open() && s.keybinds.open {
+    let lb_rb_now = pad_buttons & (PAD_LB | PAD_RB) == (PAD_LB | PAD_RB);
+    let lb_rb_prev = s.prev_pad_buttons & (PAD_LB | PAD_RB) == (PAD_LB | PAD_RB);
+    let pad_lb_rb_edge = lb_rb_now && !lb_rb_prev;
+
+    if !s.menu.is_open() {
+        if newly_pressed(VK_ESCAPE) || pad_new & PAD_MENU != 0 {
+            s.ui_context.toggle_pause();
+        }
+        if s.ui_context.should_open_pc_settings(
+            s.prompt_rect,
+            left_click,
+            newly_pressed(VK_O),
+            pad_lb_rb_edge,
+        ) {
+            s.keybinds.open = false;
+            s.keybinds.listening = false;
+            logical_keys.push(MenuKey::ToggleF1);
+        }
+    } else if s.keybinds.open {
         let mut kb = std::mem::replace(&mut s.keybinds, KeybindsUi::open(store.folder()));
         let mut toasts = std::mem::take(&mut s.toasts);
         kb.handle_inputs(&newly_pressed_vks, pad_new, &mut toasts, now);
         s.keybinds = kb;
         s.toasts = toasts;
-    } else if s.menu.is_open() {
+    } else {
         if newly_pressed(VK_UP) || pad_new & PAD_DPAD_UP != 0 {
             logical_keys.push(MenuKey::Up);
         }
@@ -248,7 +278,7 @@ pub fn on_frame(
         if newly_pressed(VK_RETURN) || pad_new & PAD_A != 0 {
             logical_keys.push(MenuKey::Confirm);
         }
-        if newly_pressed(VK_ESCAPE) || pad_new & PAD_B != 0 {
+        if newly_pressed(VK_ESCAPE) || newly_pressed(VK_O) || pad_new & (PAD_B | PAD_MENU) != 0 {
             logical_keys.push(MenuKey::Cancel);
         }
     }
@@ -362,6 +392,7 @@ fn render_overlay(
     }
 
     if s.menu.is_open() {
+        s.prompt_rect = None;
         if s.keybinds.open {
             s.keybinds.render(atlas, viewport, s.pressed_mask, &mut list);
         } else {
@@ -384,13 +415,23 @@ fn render_overlay(
                 atlas,
                 viewport,
                 &MenuPanel {
-                    title: "BLOODY // SETTINGS",
+                    title: "PC SETTINGS",
                     rows: &overlay_rows,
                     footer: &footer,
                     toast: panel_toast,
                 },
             );
         }
+    } else if s.ui_context.shows_pc_settings_prompt() && !s.first_run.visible {
+        let glyph = pc_settings_prompt_glyph(active_input_device());
+        let hovered = s
+            .prompt_rect
+            .zip(s.cursor_pos)
+            .is_some_and(|(r, (px, py))| r.contains(px, py));
+        let rect = list.push_native_settings_prompt(atlas, viewport, glyph, "PC Settings", hovered);
+        s.prompt_rect = Some(rect);
+    } else {
+        s.prompt_rect = None;
     }
 
     s.sparkline.render(atlas, viewport, &mut list);
@@ -403,7 +444,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_overlay_returns_empty_draw_list_for_rule_2() {
+    fn idle_in_game_overlay_returns_empty_draw_list_and_title_pause_show_prompt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("victory.toml");
         let store = Arc::new(
@@ -415,6 +456,9 @@ mod tests {
             watcher: FileWatcher::new(&store, Duration::from_millis(500)),
             store,
             menu: MenuController::new(None),
+            ui_context: GameUiContext::InGame,
+            prompt_rect: None,
+            cursor_pos: None,
             toasts: ToastQueue::default(),
             sparkline: Sparkline::default(),
             measure: SettingMeasure::default(),
@@ -428,8 +472,20 @@ mod tests {
             prev_pad_count: 0,
         }));
         let atlas = GlyphAtlas::build_default();
+        // Rule 2: InGame (pause menu closed) emits ZERO quads and clears prompt hit rect.
         let list = render_overlay(&state, &atlas, (1920, 1080));
-        assert!(list.is_empty(), "hidden overlay must emit zero quads (Rule 2)");
+        assert!(list.is_empty(), "InGame overlay must emit zero quads (Rule 2)");
+        assert!(state.lock().prompt_rect.is_none());
+
+        // TitleScreen and InGamePauseMenu render the native PC Settings prompt with a clickable hit rect.
+        for ctx in [GameUiContext::TitleScreen, GameUiContext::InGamePauseMenu] {
+            state.lock().ui_context = ctx;
+            let list = render_overlay(&state, &atlas, (1920, 1080));
+            assert!(!list.is_empty(), "{ctx:?} should render the native PC Settings prompt");
+            let rect = state.lock().prompt_rect.expect("clickable prompt rect");
+            assert!(rect.w > 40.0 && rect.h > 20.0);
+            assert!(rect.contains(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+        }
     }
 
     #[test]

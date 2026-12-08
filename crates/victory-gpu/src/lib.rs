@@ -248,6 +248,12 @@ pub fn off_the_frames_cores() -> usize {
     }
 }
 
+/// Returns `true` once 3D world rendering pipelines have started compiling
+/// (distinguishing front-end / title screens from live 3D gameplay with zero overhead).
+pub fn world_frames_active() -> bool {
+    pipeline::vulkan::made_count() >= 64
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

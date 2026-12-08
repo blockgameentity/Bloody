@@ -67,13 +67,13 @@ pub fn menu_footer_prompts(device: ActiveInputDevice) -> [(ButtonGlyph, &'static
             (ButtonGlyph::A, "Select"),
             (ButtonGlyph::B, "Back"),
             (ButtonGlyph::DpadUp, "Navigate"),
-            (ButtonGlyph::Menu, "Settings"),
+            (ButtonGlyph::Menu, "Close"),
         ],
         ActiveInputDevice::Keyboard => [
             (ButtonGlyph::Key("ENTER"), "Select"),
             (ButtonGlyph::Key("ESC"), "Back"),
             (ButtonGlyph::Key("ARROWS"), "Navigate"),
-            (ButtonGlyph::Key("F1"), "Settings"),
+            (ButtonGlyph::Key("O"), "Close"),
         ],
     }
 }
@@ -317,7 +317,7 @@ impl FirstRunScreen {
             y + 68.0 * scale,
             scale * 0.85,
             Color::MUTED,
-            "Press F1 (or hold View+Menu) anytime for Settings.",
+            "Open PC Settings from the Title Screen or Pause Menu (Esc / Menu).",
         );
         list.push_text(
             atlas,

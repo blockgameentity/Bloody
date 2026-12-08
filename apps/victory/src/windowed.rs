@@ -118,6 +118,8 @@ impl Sink for WindowSink {
             dt
         };
         let held_keys = title::shared().held_keys();
+        let cursor_pos = title::shared().cursor_position();
+        let left_click = title::shared().take_left_click();
         let (pad_count, pad_buttons, pad_left, pad_right, pad_triggers, pad_name) = match self.pads.as_ref() {
             Some(devices) => {
                 let pads = devices.pads();
@@ -147,6 +149,8 @@ impl Sink for WindowSink {
             presenter,
             dt_ms,
             &held_keys,
+            cursor_pos,
+            left_click,
             pad_count,
             pad_buttons,
             pad_left,

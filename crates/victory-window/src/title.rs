@@ -19,7 +19,7 @@ use std::sync::atomic::{
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
@@ -39,6 +39,10 @@ pub struct Shared {
     focused: AtomicBool,
     /// The physical keys held down while the window has focus.
     keys: Mutex<Vec<KeyCode>>,
+    /// Latest pointer position in physical pixels inside the client area.
+    cursor: Mutex<Option<(f32, f32)>>,
+    /// Most recent unconsumed left mouse click in physical pixels.
+    pending_click: Mutex<Option<(f32, f32)>>,
     /// Whether the first key press was said in the log.
     heard: AtomicBool,
 }
@@ -91,6 +95,19 @@ impl Shared {
             .iter()
             .filter_map(|code| scan_and_vk(*code))
             .collect()
+    }
+
+    /// Latest cursor position in physical pixels, if known while focused.
+    pub fn cursor_position(&self) -> Option<(f32, f32)> {
+        if !self.focused() {
+            return None;
+        }
+        *self.cursor.lock()
+    }
+
+    /// Takes the most recent left-button click position in physical pixels, if any.
+    pub fn take_left_click(&self) -> Option<(f32, f32)> {
+        self.pending_click.lock().take()
     }
 
     /// A key went down or up. A key that has no entry in [`crate::keys`] is
@@ -259,6 +276,20 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
                         shared.key(code, event.state == ElementState::Pressed);
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                *shared.cursor.lock() = Some((position.x as f32, position.y as f32));
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if shared.focused() {
+                    if let Some(pos) = *shared.cursor.lock() {
+                        *shared.pending_click.lock() = Some(pos);
                     }
                 }
             }

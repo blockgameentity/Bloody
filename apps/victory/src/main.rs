@@ -22,6 +22,7 @@ mod shader;
 mod shader_find;
 mod shader_names;
 mod translate;
+mod ux_context;
 mod ux_polish;
 mod ux_runtime;
 mod windowed;

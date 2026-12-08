@@ -22,9 +22,10 @@ cargo build --release -p victory
 
 ### Runtime Features & Controls
 
-- **Uncapped FPS by default**: windowed presentation defaults to uncapped (`IMMEDIATE -> MAILBOX -> FIFO`). Set `VICTORY_VSYNC=1` or toggle V-Sync live inside the `F1` menu.
-- **In-game PC Settings & Overlay (`F1` or hold `View + Menu` 1 s)**:
-  - Zero-overhead Vulkan 2D overlay plane (`victory-vulkan::overlay`) — emits zero GPU work when hidden.
+- **Uncapped FPS by default**: windowed presentation defaults to uncapped (`IMMEDIATE -> MAILBOX -> FIFO`). Set `VICTORY_VSYNC=1` or toggle V-Sync live inside **PC Settings**.
+- **Native PC Settings (Title Screen & In-Game `Esc` / `Menu` Pause Menu)**:
+  - Open **PC Settings** directly from the native bottom prompt bar on the **Title Screen** or inside the in-game **Pause Menu (`Esc` / `Menu`)** (click with the mouse, press `O` on keyboard, or press `LB + RB` on controller).
+  - Zero-overhead Vulkan 2D overlay plane (`victory-vulkan::overlay`) — emits zero GPU work during gameplay.
   - Persists user settings in `victory.toml` with backup & automatic crash-revert guarding (`victory-settings`).
   - **Real-time Xbox controller <-> keyboard glyph swapping**: prompts switch instantaneously between Xbox glyphs (`(A)`, `(B)`, `(D-Pad)`) and keyboard keycaps (`[Enter]`, `[Esc]`, `[Arrows]`) on live keyboard or gamepad input (with stick/trigger deadzone filtering).
   - **`F2` frame-time sparkline** (rolling 120-frame graph + p50/p99), **`F12` PNG screenshot**, top-right toasts, and automatic **20 s before/after live setting delta measurement**.
@@ -40,7 +41,7 @@ cargo build --release -p victory
 
 #### Controls
 
-- **Overlay hotkeys**: `F1` (or hold `View + Menu` 1 s) Settings Menu · `F2` Frame-time Sparkline · `F12` Screenshot
+- **PC Settings & Overlay**: Open **PC Settings** from the Title Screen or in-game Pause Menu (`Esc` / `Menu` -> click **PC Settings**, `O`, or `LB + RB`) · `F2` Frame-time Sparkline · `F12` Screenshot
 - **Gamepads**: standard USB/Bluetooth controllers work plug-and-play via `gilrs` while the window is focused.
 - **Default keyboard map** (physical key positions when focused):
   - **Left stick**: `W` `A` `S` `D` (`F` press) · **Right stick**: `I` `J` `K` `L` (`H` press)

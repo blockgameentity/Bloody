@@ -84,6 +84,11 @@ pub(crate) fn made_ms() -> (u64, u64) {
     (MADE_US[0].load(Ordering::Relaxed) / 1000, MADE_US[1].load(Ordering::Relaxed) / 1000)
 }
 
+/// Number of title graphics pipelines compiled on Vulkan so far.
+pub(crate) fn made_count() -> u64 {
+    COUNTS[0].load(Ordering::Relaxed)
+}
+
 /// Binds answered "not yet" because a worker was still making the pipeline.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
