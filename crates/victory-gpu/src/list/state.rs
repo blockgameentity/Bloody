@@ -312,7 +312,7 @@ pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
     root(this, true, slot, address, false);
 }
 
-pub(super) use super::ignored_state as scissors;
+
 
 /// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:
 /// the title's clear of the image behind `view`, recorded in its place in
@@ -559,32 +559,54 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};
-/// `RSSetViewports`: the console's viewport rectangles.
+/// `RSSetViewports`: the title's viewport, as the dynamic viewport every
+/// pipeline declares (the first one: pipelines declare one).
 ///
-/// Discarded on this path today -- the rendering pass sets its own -- and a
-/// title that states a zero-area or off-target viewport is therefore ignored
-/// rather than honoured, which is harmless. Logged because an empty picture
-/// with everything else sound is exactly what a wrong viewport looks like.
+/// It used to be recorded only for the first four calls of a run (the push
+/// sat inside the logging guard), so every later pass drew with the pass's
+/// full-target viewport: the light-proxy pass, which rasterizes one fragment
+/// per light-grid cell into a grid-sized viewport, ran its binning loop and
+/// its atomics for every pixel of a 1280x720 target instead -- 2 s per draw
+/// and Xid 109 (`target/loop/world-rel-167-ts`).
 pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f32; 6]) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    if SAID.fetch_add(1, Ordering::Relaxed) < 4 && !views.is_null() && count > 0 {
-        // SAFETY: the title passes `count` viewports.
-        let all = unsafe { std::slice::from_raw_parts(views, count as usize) };
-        tracing::warn!(count, views = ?all, "the title states a viewport");
-        // The title's own rectangle is the pass's -- measured
-        // `[0, 0, 3840, 2160, 0, 1]`, the whole screen -- but "discarded" is
-        // only harmless while it agrees with the pass. Recording it as the
-        // dynamic state the pipeline declares makes the agreement the title's
-        // statement rather than an assumption.
-        if let Some(&rect) = all.first() {
-            if let Some(mut list) = super::vulkan(this) {
-                list.stream_mut().push(
-                    victory_vulkan::stream::Command::SetViewport(vec![
-                        victory_vulkan::stream::handles::viewport(rect),
-                    ]),
-                );
-            }
+    if views.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: the title passes `count` viewports.
+    let all = unsafe { std::slice::from_raw_parts(views, count as usize) };
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::info!(count, views = ?all, "the title states a viewport");
         }
+    }
+    if let Some(mut list) = super::vulkan(this) {
+        list.stream_mut().push(victory_vulkan::stream::Command::SetViewport(vec![
+            victory_vulkan::stream::handles::viewport(all[0]),
+        ]));
+    }
+}
+
+/// `VICTORY_SCISSOR_TEST=full`: the title's scissors are not applied (every
+/// draw clips to the whole target), the A/B for a picture cut by a rectangle.
+fn scissor_test_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
+}
+
+/// `RSSetScissorRects`: the title's scissor, as the dynamic scissor every
+/// pipeline declares (the first one). It was ignored on this path, so every
+/// draw was clipped to the whole target only.
+pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32; 4]) {
+    if rects.is_null() || count == 0 || scissor_test_full() {
+        return;
+    }
+    // SAFETY: the title passes `count` rectangles.
+    let first = unsafe { *rects };
+    if let Some(mut list) = super::vulkan(this) {
+        list.stream_mut().push(victory_vulkan::stream::Command::SetScissor(vec![
+            victory_vulkan::stream::handles::scissor(first),
+        ]));
     }
 }

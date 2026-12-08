@@ -498,6 +498,20 @@ pub mod handles {
     /// The console's `RSSetViewports` is that rectangle, and `vk::Viewport`
     /// is the same six numbers: the translation is a copy, done here so
     /// `victory-gpu` needs no `ash`.
+    /// A scissor from a title's `RECT` (`left, top, right, bottom`): the same
+    /// top-left origin in both APIs (the viewport flip leaves framebuffer
+    /// coordinates alone); a negative edge is clamped to 0 as Vulkan requires.
+    pub fn scissor(rect: [i32; 4]) -> ash::vk::Rect2D {
+        let (left, top) = (rect[0].max(0), rect[1].max(0));
+        ash::vk::Rect2D {
+            offset: ash::vk::Offset2D { x: left, y: top },
+            extent: ash::vk::Extent2D {
+                width: rect[2].saturating_sub(left).max(0) as u32,
+                height: rect[3].saturating_sub(top).max(0) as u32,
+            },
+        }
+    }
+
     pub fn viewport(rect: [f32; 6]) -> ash::vk::Viewport {
         ash::vk::Viewport {
             x: rect[0],
@@ -979,8 +993,13 @@ impl Stream {
                 );
                 skip_cursor = 0;
                 last_begin = Some(command);
-                last_viewport = None;
-                last_scissor = None;
+                // The title's viewport and scissor outlive a change of target
+                // (D3D12 state), and the pass just set its whole area over
+                // them: what the title set last is put back (a viewport set
+                // before `OMSetRenderTargets` was lost here).
+                for again in [last_viewport, last_scissor].into_iter().flatten() {
+                    again.record_with_desc_state(commands, &mut desc_state)?;
+                }
                 commands.set_stencil_reference(stencil_reference);
                 if let Some(bind) = held.take() {
                     bind.record(commands)?;
