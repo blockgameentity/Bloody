@@ -67,10 +67,19 @@ pub const COUNT_AT: usize = MAX_ENTRIES * ENTRY_BYTES;
 /// Where the refused-access counter is, one `u32`.
 pub const COUNTER_AT: usize = COUNT_AT + 4;
 
-/// Bytes of the whole table buffer the push constant points at.
-pub const TABLE_BYTES: usize = COUNTER_AT + 4;
+/// How many widest ranges are cached in the table header for the shader's
+/// branchless fast path (main GPU heap + secondary heap/ring).
+pub const HOT_ENTRIES: usize = 2;
 
-/// Words of [`TABLE_BYTES`]: what a buffer upload or a push constant carries.
+/// Where the [`HOT_ENTRIES`] precomputed `(base, end)` `u64` pairs sit:
+/// immediately after [`COUNTER_AT`], 8-byte aligned and in the same 64-byte
+/// cache line as [`COUNT_AT`].
+pub const HOT_AT: usize = COUNTER_AT + 4;
+
+/// Bytes of the whole table buffer the shader reads.
+pub const TABLE_BYTES: usize = HOT_AT + HOT_ENTRIES * ENTRY_BYTES;
+
+/// Words of [`TABLE_BYTES`]: what a buffer upload carries.
 pub const TABLE_WORDS: usize = TABLE_BYTES / 4;
 
 /// One imported range: `base .. base + span`, half-open.
@@ -239,8 +248,27 @@ impl ImportTable {
         self.find(addr).is_some_and(|r| r.contains(addr, span))
     }
 
-    /// The table as the `u32`s the shader reads: eight `(base, span)` pairs
-    /// little-endian, then the entry count, then the counter at zero.
+    /// Up to [`HOT_ENTRIES`] widest ranges (largest `span`, tie-broken by
+    /// lowest `base`) for the shader's branchless fast path.
+    pub fn hot_ranges(&self) -> [Option<Range>; HOT_ENTRIES] {
+        let mut top: [Option<Range>; HOT_ENTRIES] = [None; HOT_ENTRIES];
+        for &r in &self.ranges {
+            let better = |cand: Range, cur: Range| {
+                cand.span > cur.span || (cand.span == cur.span && cand.base < cur.base)
+            };
+            if top[0].is_none_or(|cur| better(r, cur)) {
+                top[1] = top[0];
+                top[0] = Some(r);
+            } else if top[1].is_none_or(|cur| better(r, cur)) {
+                top[1] = Some(r);
+            }
+        }
+        top
+    }
+
+    /// The table as the `u32`s the shader reads: sorted `(base, span)` pairs
+    /// little-endian, then the entry count, then the counter at zero, then
+    /// [`HOT_ENTRIES`] widest `(base, end)` pairs for the branchless fast path.
     ///
     /// The counter is the shader's to increment; the host writes it once, to
     /// zero, so a read-back means "accesses refused since this upload".
@@ -254,6 +282,16 @@ impl ImportTable {
             out[at + 3] = (r.span >> 32) as u32;
         }
         out[COUNT_AT / 4] = self.ranges.len() as u32;
+        for (i, r) in self.hot_ranges().into_iter().enumerate() {
+            if let Some(r) = r {
+                let at = HOT_AT / 4 + i * (ENTRY_BYTES / 4);
+                let end = r.end();
+                out[at] = r.base as u32;
+                out[at + 1] = (r.base >> 32) as u32;
+                out[at + 2] = end as u32;
+                out[at + 3] = (end >> 32) as u32;
+            }
+        }
         out
     }
 }

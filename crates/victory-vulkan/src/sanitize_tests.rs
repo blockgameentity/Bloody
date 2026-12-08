@@ -2,7 +2,8 @@
 //! the one invariant it shares with the emitter.
 
 use crate::sanitize::{
-    self, COUNT_AT, COUNTER_AT, ENTRY_BYTES, ImportTable, MAX_ENTRIES, Range, TABLE_WORDS,
+    self, COUNT_AT, COUNTER_AT, ENTRY_BYTES, HOT_AT, HOT_ENTRIES, ImportTable, MAX_ENTRIES, Range,
+    TABLE_WORDS,
 };
 
 /// Sorted by base, no two ranges overlapping, and none touching either.
@@ -190,6 +191,17 @@ fn the_encoder_writes_the_entries_then_the_count_and_a_zero_counter() {
         0,
         "the counter the shader increments"
     );
+    // Hot-2 fast-path slots hold the widest ranges first with precomputed `end`.
+    let hot = HOT_AT / 4;
+    let end0 = 0x7f00_1234_5678_9abcu64 + 0x2000_0030;
+    assert_eq!(words[hot], 0x5678_9abc);
+    assert_eq!(words[hot + 1], 0x7f00_1234);
+    assert_eq!(words[hot + 2], end0 as u32);
+    assert_eq!(words[hot + 3], (end0 >> 32) as u32);
+    assert_eq!(words[hot + 4], 0x1000);
+    assert_eq!(words[hot + 5], 0);
+    assert_eq!(words[hot + 6], 0x1100);
+    assert_eq!(words[hot + 7], 0);
     assert_eq!(ENTRY_BYTES, 4 * 4);
 }
 
@@ -210,17 +222,19 @@ fn the_push_constant_carries_the_address_low_dword_first() {
 #[test]
 fn the_layout_matches_the_emitters() {
     assert_eq!(MAX_ENTRIES, 256, "the emitter's MAX_RANGES");
-    assert_eq!(COUNT_AT, 64 * 16, "64 16-byte entries");
+    assert_eq!(COUNT_AT, 256 * 16, "256 16-byte entries");
     assert_eq!(COUNTER_AT, COUNT_AT + 4, "the count, then the counter");
+    assert_eq!(HOT_AT, COUNTER_AT + 4, "hot fast-path entries after counter");
+    assert_eq!(HOT_ENTRIES, 2, "two hot fast-path entries");
     assert_eq!(
         sanitize::TABLE_BYTES,
-        COUNTER_AT + 4,
-        "the buffer the push points at"
+        HOT_AT + HOT_ENTRIES * ENTRY_BYTES,
+        "the buffer the shader reads"
     );
     assert_eq!(
         TABLE_WORDS,
         sanitize::TABLE_BYTES / 4,
-        "its words, as a push would carry"
+        "its words, as uploaded"
     );
 }
 
@@ -291,4 +305,35 @@ fn a_publish_banks_what_the_guard_had_already_refused() {
     // zeroed is lost: 7 + 0 + 2 banked, plus the 2 the current table holds.
     publish(2);
     assert_eq!(total(2), 11);
+}
+
+#[test]
+fn hot_ranges_selects_the_two_widest_heaps_regardless_of_address_order() {
+    let empty = ImportTable::new();
+    assert_eq!(empty.hot_ranges(), [None, None]);
+    let one = table(&[(0x5000, 0x100)]);
+    assert_eq!(one.hot_ranges(), [Range::new(0x5000, 0x100), None]);
+    // Smallest range sits at the lowest VA (entry 0); the two widest sit at
+    // higher VAs and must be promoted to hot[0] and hot[1].
+    let many = table(&[
+        (0x1000, 0x100),            // entry 0: tiny
+        (0x2000_0000, 0x4000_0000), // 1 GiB (2nd widest)
+        (0x9000_0000, 0x1000),      // tiny
+        (0x4_0000_0000, 0x4_0000_0000), // 16 GiB (widest)
+    ]);
+    assert_eq!(
+        many.hot_ranges(),
+        [
+            Range::new(0x4_0000_0000, 0x4_0000_0000),
+            Range::new(0x2000_0000, 0x4000_0000),
+        ]
+    );
+    let words = many.words();
+    let hot = HOT_AT / 4;
+    let h0_base = u64::from(words[hot]) | (u64::from(words[hot + 1]) << 32);
+    let h0_end = u64::from(words[hot + 2]) | (u64::from(words[hot + 3]) << 32);
+    assert_eq!((h0_base, h0_end), (0x4_0000_0000, 0x8_0000_0000));
+    let h1_base = u64::from(words[hot + 4]) | (u64::from(words[hot + 5]) << 32);
+    let h1_end = u64::from(words[hot + 6]) | (u64::from(words[hot + 7]) << 32);
+    assert_eq!((h1_base, h1_end), (0x2000_0000, 0x6000_0000));
 }

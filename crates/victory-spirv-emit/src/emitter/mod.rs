@@ -279,6 +279,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
+    /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
+    /// addresses/strides ([`memory_guard::BlockAddrCache`]).
+    pub(crate) addr_cache: memory_guard::BlockAddrCache,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
     pub(crate) mesh_limits: (u32, u32),
     /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
@@ -398,6 +401,7 @@ impl<'a> Emitter<'a> {
             addr_vars: HashMap::new(),
             ptr_check: None,
             helpers: memory_guard::HelperFns::default(),
+            addr_cache: memory_guard::BlockAddrCache::default(),
             mesh_limits: (256, 256),
             mesh_sync: None,
             compute_sync: None,
