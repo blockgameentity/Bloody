@@ -443,7 +443,10 @@ impl<'a> Emitter<'a> {
     /// (immediately after `close_guard`, before any new guard opens or before
     /// an unguarded instruction executes).
     pub(crate) fn lds_barrier_before_inst(&mut self, b: &mut Builder, block: usize, inst: &Inst) {
-        if !self.lds_plan.active || !self.lds_plan.uniform_blocks[block] {
+        if !self.lds_plan.active
+            || !self.lds_plan.uniform_blocks[block]
+            || (self.machine.is_some() && block > 0)
+        {
             return;
         }
         let Some(acc) = lds_access(inst) else {
@@ -492,6 +495,7 @@ impl<'a> Emitter<'a> {
             || !self.lds_plan.uniform_blocks[block]
             || self.lds_plan.phase == LdsPhase::Clean
             || !self.lds_plan.has_lds_access_after[block]
+            || (self.machine.is_some() && block > 0)
         {
             return;
         }

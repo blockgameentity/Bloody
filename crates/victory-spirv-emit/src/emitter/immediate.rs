@@ -56,7 +56,7 @@ impl<'a> Emitter<'a> {
             // per-wave in both, so subgroup scope is what it means; compute
             // keeps the workgroup scope because its LDS is workgroup-wide.
             "s_barrier" => {
-                if self.stage() == super::Stage::Mesh
+                if matches!(self.stage(), super::Stage::Mesh | super::Stage::Compute)
                     && let Some(waiting) = self.machine.and_then(|m| m.at_barrier)
                 {
                     // Defer the workgroup barrier to the uniform loop-level
