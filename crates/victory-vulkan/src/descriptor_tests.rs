@@ -181,3 +181,239 @@ fn addresses_off_the_grid_have_no_index() {
     // Past the last index a u32 handle can name.
     assert_eq!(index_of(0, (u64::from(u32::MAX) + 1) * STRIDE), None);
 }
+
+fn rtx4090_props() -> crate::descriptor::bound::Properties {
+    crate::descriptor::bound::Properties {
+        offset_alignment: 256,
+        storage_buffer_size: 16,
+        combined_image_sampler_size: 8,
+        storage_image_size: 4,
+        max_descriptor_buffer_bindings: 8,
+        max_resource_descriptor_buffer_bindings: 8,
+        max_sampler_descriptor_buffer_bindings: 1,
+        max_resource_descriptor_buffer_range: 1 << 32,
+        max_sampler_descriptor_buffer_range: 1 << 30,
+        descriptor_buffer_address_space_size: 1 << 32,
+        resource_descriptor_buffer_address_space_size: 1 << 32,
+        sampler_descriptor_buffer_address_space_size: 1 << 30,
+        combined_image_sampler_single_array: true,
+    }
+}
+
+#[test]
+fn descriptor_buffer_align_up_handles_powers_non_powers_and_overflow() {
+    use crate::descriptor::bound::align_up;
+    assert_eq!(align_up(0, 256), Some(0));
+    assert_eq!(align_up(1, 256), Some(256));
+    assert_eq!(align_up(256, 256), Some(256));
+    assert_eq!(align_up(257, 256), Some(512));
+    assert_eq!(align_up(17, 64), Some(64));
+    assert_eq!(align_up(13, 0), Some(13));
+    assert_eq!(align_up(13, 1), Some(13));
+    assert_eq!(align_up(10, 6), Some(12));
+    assert_eq!(align_up(u64::MAX, 256), None);
+}
+
+#[test]
+fn descriptor_buffer_fallback_toggle_respects_env_and_device_caps() {
+    use crate::descriptor::bound::{enabled_for, env_enabled_for};
+    assert!(env_enabled_for(None));
+    assert!(env_enabled_for(Some("1")));
+    assert!(env_enabled_for(Some("true")));
+    assert!(!env_enabled_for(Some("0")));
+    assert!(!env_enabled_for(Some("off")));
+    assert!(!env_enabled_for(Some("false")));
+    assert!(!env_enabled_for(Some("no")));
+
+    assert!(enabled_for(true, true, None));
+    assert!(enabled_for(true, true, Some("1")));
+    assert!(!enabled_for(true, true, Some("0")));
+    assert!(!enabled_for(false, true, None));
+    assert!(!enabled_for(true, false, None));
+}
+
+#[test]
+fn descriptor_buffer_split2_plan_aligns_set0_set1_set2_offsets() {
+    use crate::descriptor::bound::{BufferLayoutMode, SetBufferPlan};
+    use crate::pipeline::{PARAMETERS_SLICE_BYTES, PARAMETERS_SLICES, SAMPLED_COUNT};
+
+    let props = rtx4090_props();
+    let plan = SetBufferPlan::compute(
+        props,
+        16,
+        0,
+        u64::from(SAMPLED_COUNT) * 8,
+        0,
+        u64::from(SAMPLED_COUNT) * 4,
+        0,
+        PARAMETERS_SLICES,
+        SAMPLED_COUNT,
+    )
+    .expect("RTX 4090 properties produce a valid Split2 plan");
+
+    assert_eq!(plan.mode, BufferLayoutMode::Split2);
+    assert_eq!(plan.buffer_count(), 2);
+    assert_eq!(plan.set_buffer_indices(), [0, 1, 0]);
+    assert_eq!(plan.set0_stride, 256);
+    assert_eq!(plan.set0_base_offset, 0);
+    assert_eq!(plan.set1_base_offset, 0);
+    assert_eq!(plan.set2_base_offset, PARAMETERS_SLICES * 256);
+    assert_eq!(plan.set2_base_offset % props.offset_alignment, 0);
+    assert_eq!(plan.set1_size, u64::from(SAMPLED_COUNT) * 8);
+    assert_eq!(plan.set2_size, u64::from(SAMPLED_COUNT) * 4);
+    assert_eq!(
+        plan.resource_buffer_bytes,
+        PARAMETERS_SLICES * 256 + u64::from(SAMPLED_COUNT) * 4
+    );
+    assert_eq!(plan.sampled_buffer_bytes, u64::from(SAMPLED_COUNT) * 8);
+
+    // Every parameter slice offset is aligned to descriptorBufferOffsetAlignment.
+    for slice in [0u64, 1, 7, 1024, PARAMETERS_SLICES - 1] {
+        let param_bytes = slice * PARAMETERS_SLICE_BYTES;
+        let off = plan.set0_offset_for_param_bytes(param_bytes, PARAMETERS_SLICE_BYTES);
+        assert_eq!(off, slice * 256);
+        assert_eq!(off % props.offset_alignment, 0);
+        assert_eq!(plan.set0_descriptor_write_offset(slice), Some(slice * 256));
+    }
+    // Out-of-range parameter byte offset clamps to the last valid slice.
+    assert_eq!(
+        plan.set0_offset_for_param_bytes(
+            (PARAMETERS_SLICES + 99) * PARAMETERS_SLICE_BYTES,
+            PARAMETERS_SLICE_BYTES,
+        ),
+        (PARAMETERS_SLICES - 1) * 256
+    );
+    assert_eq!(plan.set0_descriptor_write_offset(PARAMETERS_SLICES), None);
+
+    // Set 1 & Set 2 slot arithmetic and bounds.
+    assert_eq!(plan.sampled_slot_write_offset(0), Some(0));
+    assert_eq!(plan.sampled_slot_write_offset(42), Some(42 * 8));
+    assert_eq!(plan.sampled_slot_write_offset(SAMPLED_COUNT), None);
+    assert_eq!(
+        plan.storage_slot_write_offset(1),
+        Some(plan.set2_base_offset + 4)
+    );
+    assert_eq!(plan.storage_slot_write_offset(SAMPLED_COUNT), None);
+
+    let offsets = plan.set_offsets(3 * PARAMETERS_SLICE_BYTES, PARAMETERS_SLICE_BYTES);
+    assert_eq!(offsets, [3 * 256, 0, plan.set2_base_offset]);
+}
+
+#[test]
+fn descriptor_buffer_unified1_plan_falls_back_on_single_resource_binding() {
+    use crate::descriptor::bound::{BufferLayoutMode, SetBufferPlan};
+
+    let mut props = rtx4090_props();
+    props.max_resource_descriptor_buffer_bindings = 1;
+    props.offset_alignment = 64;
+    props.storage_buffer_size = 32;
+    props.combined_image_sampler_size = 64;
+    props.storage_image_size = 32;
+
+    let plan = SetBufferPlan::compute(props, 48, 16, 0, 32, 0, 16, 16, 64)
+        .expect("single resource binding uses Unified1");
+    assert_eq!(plan.mode, BufferLayoutMode::Unified1);
+    assert_eq!(plan.buffer_count(), 1);
+    assert_eq!(plan.set_buffer_indices(), [0, 0, 0]);
+    assert_eq!(plan.set0_stride, 64);
+    assert_eq!(plan.set0_base_offset, 0);
+    assert_eq!(plan.set1_base_offset, 16 * 64);
+    assert_eq!(plan.set1_base_offset % 64, 0);
+    assert_eq!(plan.set2_base_offset, plan.set1_base_offset + plan.set1_size);
+    assert_eq!(plan.set2_base_offset % 64, 0);
+    assert_eq!(plan.sampled_buffer_bytes, 0);
+    assert_eq!(plan.set0_descriptor_write_offset(2), Some(2 * 64 + 16));
+    assert_eq!(
+        plan.sampled_slot_write_offset(3),
+        Some(plan.set1_base_offset + 32 + 3 * 64)
+    );
+    assert_eq!(
+        plan.storage_slot_write_offset(5),
+        Some(plan.set2_base_offset + 16 + 5 * 32)
+    );
+}
+
+#[test]
+fn descriptor_buffer_plan_rejects_insufficient_driver_limits() {
+    use crate::descriptor::bound::SetBufferPlan;
+
+    let mut no_single_array = rtx4090_props();
+    no_single_array.combined_image_sampler_single_array = false;
+    assert!(SetBufferPlan::estimate(no_single_array, 64, 64).is_err());
+
+    let mut tiny_sampler_range = rtx4090_props();
+    tiny_sampler_range.max_sampler_descriptor_buffer_range = 1024;
+    assert!(SetBufferPlan::estimate(tiny_sampler_range, 64, 1024).is_err());
+
+    let mut zero_size = rtx4090_props();
+    zero_size.storage_image_size = 0;
+    assert!(SetBufferPlan::estimate(zero_size, 64, 64).is_err());
+
+    let mut zero_bindings = rtx4090_props();
+    zero_bindings.max_sampler_descriptor_buffer_bindings = 0;
+    assert!(SetBufferPlan::estimate(zero_bindings, 64, 64).is_err());
+}
+
+#[test]
+fn descriptor_buffer_layout_flags_and_types_satisfy_vulkan_vuids() {
+    use crate::pipeline::{
+        PARAMETERS_SET, SAMPLED_SET, STORAGE_SET, set0_descriptor_type, set_binding_flags,
+        set_layout_create_flags,
+    };
+
+    // Descriptor-buffer mode:
+    // - VUID-VkDescriptorSetLayoutCreateInfo-flags-08005: Set 0 is STORAGE_BUFFER (not _DYNAMIC).
+    assert_eq!(
+        set0_descriptor_type(true, false),
+        vk::DescriptorType::STORAGE_BUFFER
+    );
+    // - VUID-VkPipelineLayoutCreateInfo-pSetLayouts-08008: ALL 3 sets have DESCRIPTOR_BUFFER_EXT.
+    // - VUID-...-08001/-08002: NO PUSH_DESCRIPTOR and NO UPDATE_AFTER_BIND_POOL.
+    for set in [PARAMETERS_SET, SAMPLED_SET, STORAGE_SET] {
+        let flags = set_layout_create_flags(set, true, false, true);
+        assert_eq!(flags, vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT);
+        assert!(!flags.contains(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL));
+        assert!(!flags.contains(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR));
+    }
+    // - VUID-...-08003: NO UPDATE_AFTER_BIND binding flag; PARTIALLY_BOUND only on Set 1 & Set 2.
+    assert_eq!(set_binding_flags(PARAMETERS_SET, true, true), None);
+    assert_eq!(
+        set_binding_flags(SAMPLED_SET, true, true),
+        Some(vk::DescriptorBindingFlags::PARTIALLY_BOUND)
+    );
+    assert_eq!(
+        set_binding_flags(STORAGE_SET, true, true),
+        Some(vk::DescriptorBindingFlags::PARTIALLY_BOUND)
+    );
+
+    // Fallback (push descriptor) mode:
+    assert_eq!(
+        set0_descriptor_type(false, true),
+        vk::DescriptorType::STORAGE_BUFFER
+    );
+    assert_eq!(
+        set_layout_create_flags(PARAMETERS_SET, false, true, true),
+        vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR
+    );
+    assert_eq!(
+        set_layout_create_flags(SAMPLED_SET, false, true, true),
+        vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
+    );
+    assert_eq!(
+        set_binding_flags(SAMPLED_SET, false, true),
+        Some(
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+        )
+    );
+
+    // Fallback (pooled STORAGE_BUFFER_DYNAMIC) mode:
+    assert_eq!(
+        set0_descriptor_type(false, false),
+        vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+    );
+    assert_eq!(
+        set_layout_create_flags(PARAMETERS_SET, false, false, true),
+        vk::DescriptorSetLayoutCreateFlags::empty()
+    );
+}

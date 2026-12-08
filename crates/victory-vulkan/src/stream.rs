@@ -770,6 +770,7 @@ impl Stream {
         let mut skip_cursor: usize = 0;
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
+        let mut desc_state = crate::descriptor::bound::CommandBindState::default();
 
         let flush_copies = |commands: &CommandBuffer<'_>,
                             run: &mut Vec<&crate::copy_memory::MemoryCopy>,
@@ -857,7 +858,7 @@ impl Stream {
                         .into_iter()
                         .flatten()
                     {
-                        again.record(commands)?;
+                        again.record_with_desc_state(commands, &mut desc_state)?;
                     }
                     if last_bind.is_none() {
                         commands.bind_graphics(false);
@@ -898,7 +899,7 @@ impl Stream {
                         flush_copies(commands, &mut run, &mut pending, &mut dirty);
                     } else {
                         // `BeginRendering` pass (non-title): keep legacy guard.
-                        command.record(commands)?;
+                        command.record_with_desc_state(commands, &mut desc_state)?;
                         continue;
                     }
                 }
@@ -927,7 +928,7 @@ impl Stream {
                     flush_copies(commands, &mut run, &mut pending, &mut dirty);
                 }
                 pending.flush(commands);
-                command.record(commands)?;
+                command.record_with_desc_state(commands, &mut desc_state)?;
                 if matches!(
                     command,
                     Command::Dispatch { .. } | Command::DispatchIndirect { .. }
@@ -978,7 +979,7 @@ impl Stream {
                     bind.record(commands)?;
                 }
                 if let Some(sets) = held_sets.take() {
-                    sets.record(commands)?;
+                    sets.record_with_desc_state(commands, &mut desc_state)?;
                 }
                 dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                 continue;
@@ -990,13 +991,13 @@ impl Stream {
                 skipped_clears.clear();
                 skip_cursor = 0;
                 pending.flush(commands);
-                command.record(commands)?;
+                command.record_with_desc_state(commands, &mut desc_state)?;
                 commands.set_stencil_reference(stencil_reference);
                 if let Some(bind) = held.take() {
                     bind.record(commands)?;
                 }
                 if let Some(sets) = held_sets.take() {
-                    sets.record(commands)?;
+                    sets.record_with_desc_state(commands, &mut desc_state)?;
                 }
                 dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                 continue;
@@ -1029,7 +1030,7 @@ impl Stream {
                     .into_iter()
                     .flatten()
                 {
-                    again.record(commands)?;
+                    again.record_with_desc_state(commands, &mut desc_state)?;
                 }
                 if last_bind.is_none() {
                     commands.bind_graphics(false);
@@ -1067,7 +1068,7 @@ impl Stream {
                 Command::SetStencilReference(reference) => stencil_reference = *reference,
                 _ => {}
             }
-            command.record(commands)?;
+            command.record_with_desc_state(commands, &mut desc_state)?;
             if is_draw_cmd {
                 crate::target_layout::note_graphics_draw();
             } else if matches!(
@@ -1511,6 +1512,38 @@ impl Command {
         self.record_with_depth_cmp(commands, None)
     }
 
+    /// Records this command while maintaining per-command-buffer
+    /// `VK_EXT_descriptor_buffer` bindings and Set 0/1/2 offset state.
+    fn record_with_desc_state(
+        &self,
+        commands: &CommandBuffer<'_>,
+        desc_state: &mut crate::descriptor::bound::CommandBindState,
+    ) -> Result<(), String> {
+        match self {
+            Command::BindDescriptorSets {
+                point,
+                layout,
+                sets,
+                dynamic_offsets,
+                ..
+            } if desc_state.try_record_bind_descriptor_sets(
+                commands,
+                *point,
+                *layout,
+                sets,
+                dynamic_offsets,
+            ) =>
+            {
+                Ok(())
+            }
+            Command::SetDescriptorOffsets { .. } => {
+                desc_state.invalidate_offsets();
+                self.record(commands)
+            }
+            _ => self.record(commands),
+        }
+    }
+
     /// Records this one command, using `depth_compare` to choose the default
     /// `UNDEFINED` depth clear value (`1.0` for forward-Z, `0.0` for reversed-Z).
     fn record_with_depth_cmp(
@@ -1581,7 +1614,24 @@ impl Command {
                 first_set,
                 sets,
                 dynamic_offsets,
-            } => commands.bind_descriptor_sets(*point, *layout, *first_set, sets, dynamic_offsets),
+            } => {
+                let mut one_shot = crate::descriptor::bound::CommandBindState::default();
+                if !one_shot.try_record_bind_descriptor_sets(
+                    commands,
+                    *point,
+                    *layout,
+                    sets,
+                    dynamic_offsets,
+                ) {
+                    commands.bind_descriptor_sets(
+                        *point,
+                        *layout,
+                        *first_set,
+                        sets,
+                        dynamic_offsets,
+                    );
+                }
+            }
             Command::PushDescriptorBuffer {
                 point,
                 layout,

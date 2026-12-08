@@ -85,7 +85,7 @@ pub fn publish_compute(
         stage_info.p_next = std::ptr::from_mut(smci).cast::<c_void>();
     }
     let mut flags2 = vk::PipelineCreateFlags2CreateInfo::default()
-        .flags(capture_flags(vk::PipelineCreateFlags::empty()));
+        .flags(capture_flags(layout.pipeline_create_flags()));
     let mut robust = vk::PipelineRobustnessCreateInfo::default()
         .storage_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
         .uniform_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
