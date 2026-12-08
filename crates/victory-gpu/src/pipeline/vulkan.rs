@@ -319,11 +319,10 @@ fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
         .sum()
 }
 
-fn graphics_class_for_shaders(shaders: &[Arc<Shader>]) -> super::async_make::GraphicsClass {
+pub(super) fn graphics_class_for_shaders(shaders: &[Arc<Shader>]) -> super::async_make::GraphicsClass {
     shaders
         .iter()
-        .filter_map(|s| victory_shaders::names::name_of(&s.hash().to_string()))
-        .map(|name| super::async_make::classify_world_graphics(&name))
+        .map(|s| super::async_make::graphics_class_for_hash(s.hash()))
         .min()
         .unwrap_or(super::async_make::GraphicsClass::Secondary)
 }
@@ -333,8 +332,8 @@ fn is_critical_graphics_shaders(shaders: &[Arc<Shader>]) -> bool {
 }
 
 /// Worker half of an async graphics compile: measures combined SPIR-V size and
-/// re-queues medium/giant pipelines onto `Lane::Graphics` / `Lane::GiantGraphics`
-/// so slow compiles never starve `FastGraphics` or normal graphics lanes.
+/// re-queues lighting/medium/giant pipelines onto `Lane::Lighting` / `Lane::Graphics` /
+/// `Lane::GiantGraphics` so slow compiles never starve `FastGraphics` or lighting.
 #[allow(clippy::too_many_arguments)]
 fn build_async(
     slot: Arc<Slot>,
@@ -350,11 +349,9 @@ fn build_async(
     let is_mesh = shaders
         .iter()
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
-    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh) {
-        let priority = super::async_make::graphics_priority(
-            graphics_class_for_shaders(&shaders),
-            spirv_bytes,
-        );
+    let class = graphics_class_for_shaders(&shaders);
+    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
+        let priority = super::async_make::graphics_priority(class, spirv_bytes);
         super::async_make::submit_prioritized(
             next_lane,
             priority,
@@ -724,7 +721,7 @@ fn make(
     let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
     let depth = depth.map(format);
     let began = std::time::Instant::now();
-    let _big_guard = (max_spirv_bytes > super::async_make::BIG_GRAPHICS_LOCK_SPIRV).then(super::async_make::big_graphics_compile_lock);
+    let _big_guard = super::async_make::graphics_compile_lock(graphics_class_for_shaders(shaders), max_spirv_bytes);
     let result = Pipeline::graphics(
         device,
         layout,

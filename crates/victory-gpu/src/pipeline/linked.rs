@@ -274,7 +274,15 @@ pub(super) fn make(
             optimized,
         )
     });
-    let _big_guard = (optimized && big).then(super::async_make::big_graphics_compile_lock);
+    let is_lighting = super::vulkan::graphics_class_for_shaders(shaders)
+        == super::async_make::GraphicsClass::Lighting;
+    let _big_guard = (optimized && big).then(|| {
+        if is_lighting {
+            super::async_make::big_lighting_compile_lock()
+        } else {
+            super::async_make::big_graphics_compile_lock()
+        }
+    });
     let pipeline = library::link(
         device,
         layout,

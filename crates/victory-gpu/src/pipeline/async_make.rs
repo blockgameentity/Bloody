@@ -96,6 +96,11 @@ pub(crate) enum Lane {
     /// TAA2, UI, and other small graphics passes (< 48 KiB combined SPIR-V) so
     /// they never wait behind medium or giant world/mesh shader compiles.
     FastGraphics,
+    /// Dedicated 2-worker lane for `GraphicsClass::Lighting` passes >= 48 KiB
+    /// (`TL_PS_*`, `TL_PS_NoDir_*`, `PS_TAA2_*`, `ps_sky_*`, point/spot/capsule/
+    /// quad lights, `PS_SSSResolve`): compiles 2-way in parallel without ever
+    /// routing to `GiantGraphics` or waiting on `big_graphics_compile_lock()`.
+    Lighting,
     /// Medium world geometry / mesh graphics pipelines (48..512 KiB SPIR-V):
     /// never touches `big_graphics_compile_lock()`, so 128..512 KiB GBuffer
     /// mesh shaders never stall behind >512 KiB compiles.
@@ -131,6 +136,7 @@ impl Lane {
     fn name(self) -> &'static str {
         match self {
             Lane::FastGraphics => "pipeline-fast",
+            Lane::Lighting => "pipeline-light",
             Lane::Graphics => "pipeline",
             Lane::GiantGraphics => "pipeline-giant",
             Lane::Compute => "pipeline-cs",
@@ -141,19 +147,19 @@ impl Lane {
         }
     }
 
-    /// Workers per lane.
+    /// Workers per lane (foreground total = 18 == `COMPILE_WORKER_CAP`).
     fn workers(self) -> usize {
         let _ = std::thread::available_parallelism();
         match self {
-            // Dedicated fast lane for small graphics passes (< 48 KiB SPIR-V:
-            // sky, deferred lighting, tonemap, TAA2, UI) — low RAM, fast links.
-            Lane::FastGraphics => 4,
-            // Medium graphics/mesh pipelines (48..512 KiB SPIR-V): 4 concurrent
-            // workers, none of which acquire `big_graphics_compile_lock()`.
-            Lane::Graphics => 4,
-            // Giant graphics pipelines (>= 512 KiB SPIR-V): 2 workers (single
-            // stages >512 KiB serialize on `big_graphics_compile_lock()`, so
-            // extra workers only park on the mutex).
+            // Dedicated fast lane for small graphics passes (< 48 KiB SPIR-V).
+            Lane::FastGraphics => 3,
+            // Dedicated 2-worker lane for `GraphicsClass::Lighting` (>= 48 KiB):
+            // caps concurrent `TL_PS_*` compiles at 2 to bound peak PSS while
+            // draining ~180 lighting pipelines without GiantGraphics starvation.
+            Lane::Lighting => 2,
+            // Medium graphics/mesh pipelines (48..512 KiB SPIR-V).
+            Lane::Graphics => 3,
+            // Giant graphics pipelines (>= 512 KiB non-lighting SPIR-V).
             Lane::GiantGraphics => 2,
             Lane::Compute => 3,
             Lane::BigCompute => 3,
@@ -179,22 +185,37 @@ pub(crate) const GIANT_GRAPHICS_SPIRV: usize = BIG_GRAPHICS_LOCK_SPIRV;
 /// [`BIG_GRAPHICS_LOCK_SPIRV`] (512 KiB).
 pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = BIG_GRAPHICS_LOCK_SPIRV;
 
-/// Target graphics compile lane for a pipeline's combined SPIR-V size and mesh flag.
-pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool) -> Lane {
-    let giant = if is_mesh { GIANT_GRAPHICS_SPIRV } else { GIANT_NON_MESH_GRAPHICS_SPIRV };
+/// A single `GraphicsClass::Lighting` compile above this SPIR-V size (1 MiB)
+/// serializes on [`big_lighting_compile_lock`] rather than [`big_graphics_compile_lock`],
+/// so 550–800 KiB `TL_PS_*` pipelines compile 2-way in parallel on [`Lane::Lighting`]
+/// without ever waiting on giant mesh/GBuffer compiles.
+pub(crate) const BIG_LIGHTING_LOCK_SPIRV: usize = 1024 * 1024;
+
+/// Target graphics compile lane for a pipeline's combined SPIR-V size, mesh flag,
+/// and priority class.
+pub(crate) fn graphics_lane_for_spirv(
+    combined_spirv_bytes: usize,
+    is_mesh: bool,
+    class: GraphicsClass,
+) -> Lane {
     if combined_spirv_bytes < FAST_GRAPHICS_SPIRV {
-        Lane::FastGraphics
-    } else if combined_spirv_bytes < giant {
+        return Lane::FastGraphics;
+    }
+    if class == GraphicsClass::Lighting {
+        return Lane::Lighting;
+    }
+    let giant = if is_mesh { GIANT_GRAPHICS_SPIRV } else { GIANT_NON_MESH_GRAPHICS_SPIRV };
+    if combined_spirv_bytes < giant {
         Lane::Graphics
     } else {
         Lane::GiantGraphics
     }
 }
 
-/// Priority class for a graphics pipeline on `FastGraphics`/`Graphics`/`GiantGraphics`.
+/// Priority class for a graphics pipeline on `FastGraphics`/`Lighting`/`Graphics`/`GiantGraphics`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum GraphicsClass {
-    /// Tiled lighting, sky, and TAA2 (Tier 0).
+    /// Tiled lighting, sky, TAA2, local lights, and SSS resolve (Tier 0).
     Lighting,
     /// Primary GBuffer geometry (`MS_VS_TransformD`, `PS_DeferredTextured`; Tier 1/2).
     GBuffer,
@@ -206,10 +227,14 @@ pub(crate) enum GraphicsClass {
 pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
     let n = name.to_ascii_lowercase();
     if n.contains("vs_tiledlighting")
-        || n.contains("tl_ps_pbr_")
-        || n.contains("tl_ps_nodir_pbr_")
+        || n.contains("tl_ps_")
         || n.contains("ps_taa2_")
         || n.contains("ps_sky_")
+        || n.contains("pspointlight")
+        || n.contains("psspotlight")
+        || n.contains("pscapsulelight")
+        || n.contains("psquadlight")
+        || n.contains("ps_sssresolve")
     {
         GraphicsClass::Lighting
     } else if n.contains("ps_deferredtextured") || n.contains("ms_vs_transformd") {
@@ -217,6 +242,13 @@ pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
     } else {
         GraphicsClass::Secondary
     }
+}
+
+/// Classifies a shader hash by looking up its title name.
+pub(crate) fn graphics_class_for_hash(hash: &str) -> GraphicsClass {
+    victory_shaders::names::name_of(hash)
+        .map(|name| classify_world_graphics(&name))
+        .unwrap_or(GraphicsClass::Secondary)
 }
 
 /// Whether a shader name belongs to a critical world lighting, GBuffer, TAA2,
@@ -255,11 +287,14 @@ pub(crate) fn graphics_next_tier(
     current: Lane,
     combined_spirv_bytes: usize,
     is_mesh: bool,
+    class: GraphicsClass,
 ) -> Option<Lane> {
-    let target = graphics_lane_for_spirv(combined_spirv_bytes, is_mesh);
+    let target = graphics_lane_for_spirv(combined_spirv_bytes, is_mesh, class);
     match (current, target) {
-        (Lane::FastGraphics, Lane::Graphics | Lane::GiantGraphics) => Some(target),
-        (Lane::Graphics, Lane::GiantGraphics) => Some(Lane::GiantGraphics),
+        (Lane::FastGraphics, Lane::Lighting | Lane::Graphics | Lane::GiantGraphics) => {
+            Some(target)
+        }
+        (Lane::Graphics, Lane::Lighting | Lane::GiantGraphics) => Some(target),
         _ => None,
     }
 }
@@ -272,24 +307,37 @@ pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
     BIG_COMPILE.lock()
 }
 
-/// Serializes foreground giant graphics/mesh shader compiles separately from
-/// [`big_compile_lock`] so a slow compute compile or background LTO relink
-/// cannot stall interactive graphics.
+/// Serializes foreground giant non-lighting graphics/mesh shader compiles
+/// separately from [`big_compile_lock`] and [`big_lighting_compile_lock`].
 pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
     static BIG_GRAPHICS_COMPILE: Mutex<()> = Mutex::new(());
     BIG_GRAPHICS_COMPILE.lock()
 }
 
-static POOLS: [OnceLock<&'static Pool>; 8] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
+/// Serializes >1 MiB `GraphicsClass::Lighting` compiles only against each other,
+/// never behind [`big_graphics_compile_lock`].
+pub(crate) fn big_lighting_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static BIG_LIGHTING_COMPILE: Mutex<()> = Mutex::new(());
+    BIG_LIGHTING_COMPILE.lock()
+}
+
+/// Acquires the large-shader compile lock for a graphics stage when required.
+/// `GraphicsClass::Lighting` never takes [`big_graphics_compile_lock`].
+pub(crate) fn graphics_compile_lock(
+    class: GraphicsClass,
+    spirv_bytes: usize,
+) -> Option<parking_lot::MutexGuard<'static, ()>> {
+    match class {
+        GraphicsClass::Lighting => {
+            (spirv_bytes > BIG_LIGHTING_LOCK_SPIRV).then(big_lighting_compile_lock)
+        }
+        GraphicsClass::GBuffer | GraphicsClass::Secondary => {
+            (spirv_bytes > BIG_GRAPHICS_LOCK_SPIRV).then(big_graphics_compile_lock)
+        }
+    }
+}
+
+static POOLS: [OnceLock<&'static Pool>; 9] = [const { OnceLock::new() }; 9];
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
 /// makes the binding thread wait for the compiler, the old way.
@@ -371,6 +419,7 @@ fn is_foreground(lane: Lane) -> bool {
     matches!(
         lane,
         Lane::FastGraphics
+            | Lane::Lighting
             | Lane::Graphics
             | Lane::GiantGraphics
             | Lane::Compute
@@ -385,6 +434,7 @@ fn is_foreground(lane: Lane) -> bool {
 pub(crate) fn foreground_busy() -> bool {
     FOREGROUND_ACTIVE.load(Ordering::Relaxed) > 0
         || pending(Lane::FastGraphics) > 0
+        || pending(Lane::Lighting) > 0
         || pending(Lane::Graphics) > 0
         || pending(Lane::GiantGraphics) > 0
         || pending(Lane::Compute) > 0

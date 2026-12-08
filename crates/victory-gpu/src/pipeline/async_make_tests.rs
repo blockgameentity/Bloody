@@ -113,40 +113,51 @@ fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
 
 #[test]
 fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
-    assert_eq!(Lane::FastGraphics.workers(), 4);
-    assert_eq!(Lane::Graphics.workers(), 4);
+    assert_eq!(Lane::FastGraphics.workers(), 3);
+    assert_eq!(Lane::Lighting.workers(), 2);
+    assert_eq!(Lane::Graphics.workers(), 3);
     assert_eq!(Lane::GiantGraphics.workers(), 2);
-    assert_eq!(graphics_lane_for_spirv(0, true), Lane::FastGraphics);
-    assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV - 1, true), Lane::FastGraphics);
-    assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true), Lane::GiantGraphics);
-    // Both mesh and non-mesh stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB)
+    let fg_workers = Lane::FastGraphics.workers()
+        + Lane::Lighting.workers()
+        + Lane::Graphics.workers()
+        + Lane::GiantGraphics.workers()
+        + Lane::Compute.workers()
+        + Lane::BigCompute.workers()
+        + Lane::GiantCompute.workers();
+    assert!(fg_workers <= COMPILE_WORKER_CAP, "fg_workers={fg_workers} > {COMPILE_WORKER_CAP}");
+    let sec = GraphicsClass::Secondary;
+    let gb = GraphicsClass::GBuffer;
+    assert_eq!(graphics_lane_for_spirv(0, true, gb), Lane::FastGraphics);
+    assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV - 1, true, gb), Lane::FastGraphics);
+    assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true, gb), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true, gb), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true, gb), Lane::GiantGraphics);
+    // Both mesh and non-mesh non-lighting stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB)
     // so 128..512 KiB GBuffer mesh shaders never stall behind >512 KiB compiles
     // serialized on big_graphics_compile_lock().
-    assert_eq!(graphics_lane_for_spirv(192 * 1024, false), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(500 * 1024, false), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false), Lane::GiantGraphics);
-    assert_eq!(graphics_lane_for_spirv(620 * 1024, false), Lane::GiantGraphics);
-    assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(620 * 1024, true), Lane::GiantGraphics);
+    assert_eq!(graphics_lane_for_spirv(192 * 1024, false, sec), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(500 * 1024, false, sec), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false, sec), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false, sec), Lane::GiantGraphics);
+    assert_eq!(graphics_lane_for_spirv(620 * 1024, false, sec), Lane::GiantGraphics);
+    assert_eq!(graphics_lane_for_spirv(300 * 1024, true, gb), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(620 * 1024, true, gb), Lane::GiantGraphics);
 
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false), None);
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false), Some(Lane::Graphics));
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 500 * 1024, false), Some(Lane::Graphics));
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false, sec), None);
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false, sec), Some(Lane::Graphics));
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 500 * 1024, false, sec), Some(Lane::Graphics));
     assert_eq!(
-        graphics_next_tier(Lane::FastGraphics, GIANT_NON_MESH_GRAPHICS_SPIRV, false),
+        graphics_next_tier(Lane::FastGraphics, GIANT_NON_MESH_GRAPHICS_SPIRV, false, sec),
         Some(Lane::GiantGraphics)
     );
-    assert_eq!(graphics_next_tier(Lane::Graphics, 500 * 1024, false), None);
-    assert_eq!(graphics_next_tier(Lane::Graphics, 620 * 1024, false), Some(Lane::GiantGraphics));
-    // Never let any >= BIG_GRAPHICS_LOCK_SPIRV shader sit on Lane::Graphics.
+    assert_eq!(graphics_next_tier(Lane::Graphics, 500 * 1024, false, sec), None);
+    assert_eq!(graphics_next_tier(Lane::Graphics, 620 * 1024, false, sec), Some(Lane::GiantGraphics));
+    // Never let any >= BIG_GRAPHICS_LOCK_SPIRV non-lighting shader sit on Lane::Graphics.
     assert_eq!(BIG_GRAPHICS_LOCK_SPIRV, 512 * 1024);
     assert_eq!(GIANT_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
     assert_eq!(GIANT_NON_MESH_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
-    assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
-    assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
+    assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true, gb), Some(Lane::GiantGraphics));
+    assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true, gb), None);
 
     // Verify GiantGraphics runs multiple jobs concurrently and never blocks FastGraphics/Graphics.
     let (release, held) = std::sync::mpsc::channel::<()>();
@@ -179,8 +190,14 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
         "VS_TiledLighting",
         "TL_PS_PBR_MATERIAL_STANDARD",
         "TL_PS_NoDir_PBR_MATERIAL_TERRAIN",
+        "TL_PS_Deferred_Custom",
         "PS_TAA2_Resolve",
         "ps_sky_paraboloid_reflection",
+        "PSPointLight",
+        "PSSpotLight",
+        "PSCapsuleLight",
+        "PSQuadLight",
+        "PS_SSSResolve",
     ] {
         assert!(is_critical_world_graphics(lighting), "{lighting}");
         assert_eq!(classify_world_graphics(lighting), GraphicsClass::Lighting, "{lighting}");
@@ -282,4 +299,92 @@ fn giant_compute_pending_reflects_live_queue_depth() {
     }
     done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("queued job drained");
     assert_eq!(pending(Lane::GiantCompute), 0, "pending() must drop back to 0 once drained");
+}
+
+#[test]
+fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
+    let tl_class = classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD");
+    assert_eq!(tl_class, GraphicsClass::Lighting);
+    let tl_bytes = 650 * 1024;
+    assert_eq!(graphics_lane_for_spirv(tl_bytes, false, tl_class), Lane::Lighting);
+    assert_ne!(graphics_lane_for_spirv(tl_bytes, false, tl_class), Lane::GiantGraphics);
+    assert_eq!(
+        graphics_next_tier(Lane::FastGraphics, tl_bytes, false, tl_class),
+        Some(Lane::Lighting)
+    );
+    assert_eq!(graphics_next_tier(Lane::Lighting, tl_bytes, false, tl_class), None);
+
+    let monster_class = classify_world_graphics("MSNC_VS_TransformSkinD");
+    assert_ne!(monster_class, GraphicsClass::Lighting);
+    let monster_bytes = 1_270 * 1024;
+    assert_eq!(graphics_lane_for_spirv(monster_bytes, true, monster_class), Lane::GiantGraphics);
+
+    // Saturate GiantGraphics with a 1.24 MiB MSNC_VS_TransformSkinD holding big_graphics_compile_lock().
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(Mutex::new(release_rx));
+    for i in 0..Lane::GiantGraphics.workers() {
+        let locked_tx = locked_tx.clone();
+        let release_rx = std::sync::Arc::clone(&release_rx);
+        submit_to(
+            Lane::GiantGraphics,
+            Box::new(move || {
+                let _guard = if i == 0 {
+                    let g = graphics_compile_lock(monster_class, monster_bytes);
+                    assert!(g.is_some(), "1.24 MiB mesh monster must take big_graphics_compile_lock");
+                    let _ = locked_tx.send(());
+                    g
+                } else {
+                    None
+                };
+                let _ = release_rx.lock().recv_timeout(std::time::Duration::from_secs(10));
+            }),
+        );
+    }
+    locked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("GiantGraphics monster acquired big_graphics_compile_lock");
+
+    // Two ~650 KiB TL_PS_PBR_MATERIAL_STANDARD compiles on Lane::Lighting must
+    // both finish immediately without blocking on big_graphics_compile_lock()
+    // or GiantGraphics, and even a >1 MiB lighting shader must not block on it.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    for tag in ["tl-1", "tl-2"] {
+        let done_tx = done_tx.clone();
+        submit_to(
+            Lane::Lighting,
+            Box::new(move || {
+                let guard = graphics_compile_lock(tl_class, tl_bytes);
+                assert!(guard.is_none(), "650 KiB TL_PS_* should not take any compile lock");
+                let _ = done_tx.send(tag);
+            }),
+        );
+    }
+    let mut got = [
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("TL_PS_* #1 should not block on MSNC_VS_TransformSkinD"),
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("TL_PS_* #2 should not block on MSNC_VS_TransformSkinD"),
+    ];
+    got.sort_unstable();
+    assert_eq!(got, ["tl-1", "tl-2"]);
+
+    let (big_tl_tx, big_tl_rx) = std::sync::mpsc::channel();
+    submit_to(
+        Lane::Lighting,
+        Box::new(move || {
+            let _guard = graphics_compile_lock(tl_class, 1_100 * 1024);
+            assert!(_guard.is_some(), ">1 MiB lighting uses big_lighting_compile_lock");
+            let _ = big_tl_tx.send(());
+        }),
+    );
+    big_tl_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect(">1 MiB lighting must use big_lighting_compile_lock, not big_graphics_compile_lock");
+
+    for _ in 0..Lane::GiantGraphics.workers() {
+        let _ = release_tx.send(());
+    }
 }

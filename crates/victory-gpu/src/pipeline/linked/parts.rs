@@ -116,8 +116,9 @@ pub(crate) fn pre_raster(
         stage: *stage,
         module,
     }));
+    let class = super::super::async_make::graphics_class_for_hash(hash);
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
-    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
+    let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::pre_raster(device, layout, &infos, cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
@@ -155,8 +156,9 @@ pub(crate) fn pre_raster_mesh(
         stage: victory_vulkan::warm::stage_of(6)?,
         module: &module,
     };
+    let class = super::super::async_make::graphics_class_for_hash(hash);
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
-    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
+    let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
@@ -196,8 +198,9 @@ pub(crate) fn fragment(
         stage: victory_vulkan::warm::stage_of(1)?,
         module: &module,
     };
+    let class = super::super::async_make::graphics_class_for_hash(hash);
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
-    let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
+    let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::fragment_shader(device, layout, &stage, cache!(device));
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
