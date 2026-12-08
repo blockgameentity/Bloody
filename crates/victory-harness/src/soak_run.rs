@@ -255,6 +255,11 @@ pub fn soak_with_env(
             if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
                 tracing::debug!("could not turn core dumps off for the run");
             }
+            // Die with the soak: an orphan keeps the GPU and `scripts/gpu`'s flock (fd 9).
+            // SAFETY: prctl on our own process between fork and exec; the forking
+            // thread waits on this child below, so it outlives it.
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             Ok(())
         });
     }
