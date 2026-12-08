@@ -99,9 +99,12 @@ pub fn translate_program(program: &NativeProgram) -> Result<Translation, Error> 
 }
 
 /// Returns `true` when `program` MUST run in state-machine mode for GPU
-/// deadlock/safety invariants (e.g. `Stage::Mesh` with `GS_ALLOC_REQ` or
-/// `s_barrier`, which relies on `mesh_sync_step` + `export.rs`'s `mesh_sync`
-/// output bounds check to prevent `Xid 109` / `Xid 32`).
+/// deadlock/safety invariants:
+/// - `Stage::Mesh` with `GS_ALLOC_REQ` or `s_barrier` (relies on `mesh_sync_step`
+///   + `export.rs`'s `mesh_sync` output bounds check to prevent `Xid 109` / `Xid 32`).
+/// - Multi-block `Stage::Compute` with `s_barrier` (relies on `compute_sync_step`
+///   so workgroup barriers execute at the uniform top-level loop even when lanes
+///   take early `s_endpgm` or divergent scalar branches, preventing `Xid 13` / `Xid 109`).
 fn requires_machine_sync(program: &NativeProgram, p: &ir::Program) -> bool {
     if matches!(program.stage, HwStage::Ms | HwStage::Gs) {
         return p.blocks.iter().any(|blk| {
@@ -114,6 +117,12 @@ fn requires_machine_sync(program: &NativeProgram, p: &ir::Program) -> bool {
                     )
             })
         });
+    }
+    if program.stage == HwStage::Cs && p.blocks.len() > 1 {
+        return p
+            .blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|ins| ins.name() == "s_barrier"));
     }
     false
 }

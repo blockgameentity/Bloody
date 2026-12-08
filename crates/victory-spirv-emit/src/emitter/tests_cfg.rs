@@ -376,3 +376,37 @@ fn mesh_shader_with_gs_alloc_req_preserves_mesh_sync_machine() {
         "Stage::Mesh with GS_ALLOC_REQ/s_barrier must keep mesh_sync state machine"
     );
 }
+
+#[test]
+fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
+    // A reducible multi-block Stage::Compute shader with an early branch and
+    // `s_barrier` MUST keep `use_machine = true` (`OpSwitch == 1`) so
+    // `compute_sync_step` executes the workgroup barrier uniformly at the loop
+    // top even when some lanes hit early `s_endpgm`.
+    let code = [
+        0xBF06_8080, // s_cmp_eq_u32 0, 0
+        0xBF85_0001, // s_cbranch_scc1 +1 (skip early s_endpgm)
+        S_ENDPGM,    // early exit
+        0xBF8A_0000, // s_barrier
+        S_ENDPGM,
+    ];
+    let prog = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(victory_shader::native::ComputeIo {
+            threads: [128, 1, 1],
+            rsrc2: 0,
+        }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let tr = crate::driver::translate_program(&prog).expect("translates");
+    validate_vk13(&tr.spirv);
+    assert_eq!(
+        count_op(&tr.spirv, Op::Switch),
+        1,
+        "multi-block Stage::Compute with s_barrier must keep compute_sync_step state machine"
+    );
+}
