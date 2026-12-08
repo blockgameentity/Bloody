@@ -232,11 +232,13 @@ struct DrawRecord {
     param_offset: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot4Value {
     Constants([u32; 2]),
     Address(u64),
 }
+
+const MAX_SLOT4_ENTRIES: usize = 65_536;
 
 struct FrameState {
     passes: Vec<PassRecord>,
@@ -267,6 +269,15 @@ impl FrameState {
             root_constants_slot4: HashMap::new(),
         }
     }
+
+    fn insert_slot4(&mut self, offset: u64, value: Slot4Value) {
+        if self.root_constants_slot4.len() >= MAX_SLOT4_ENTRIES
+            && !self.root_constants_slot4.contains_key(&offset)
+        {
+            self.root_constants_slot4.clear();
+        }
+        self.root_constants_slot4.insert(offset, value);
+    }
 }
 
 /// Records the first two dwords of inline root constants for `slot 4` at
@@ -277,8 +288,7 @@ pub(crate) fn record_root_constants_slot4(offset: u32, words: [u32; 2]) {
     }
     state()
         .lock()
-        .root_constants_slot4
-        .insert(u64::from(offset), Slot4Value::Constants(words));
+        .insert_slot4(u64::from(offset), Slot4Value::Constants(words));
 }
 
 /// Records a `Root::Address` on `slot 4` at parameter-ring offset `offset`
@@ -289,8 +299,7 @@ pub(crate) fn record_root_address_slot4(offset: u32, addr: u64) {
     }
     state()
         .lock()
-        .root_constants_slot4
-        .insert(u64::from(offset), Slot4Value::Address(addr));
+        .insert_slot4(u64::from(offset), Slot4Value::Address(addr));
 }
 
 static STATE: OnceLock<Mutex<FrameState>> = OnceLock::new();
@@ -549,7 +558,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
     let draw_inputs = std::mem::take(&mut st.draw_inputs);
-    let rc4_map = std::mem::take(&mut st.root_constants_slot4);
+    // Retain `root_constants_slot4` across presents: frame N+1 command lists
+    // are often recorded before Present(N) runs, so wiping on present drops
+    // frame N+1's slot-4 metadata. Growth is bounded by `MAX_SLOT4_ENTRIES`.
     if !passes.is_empty() {
         let labels = LABELS.get().map(|m| m.lock());
         st.last_pass_metas = passes::collect_pass_metas(&passes, labels.as_deref());
@@ -642,7 +653,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 .unwrap_or_else(|| format!("pipe:{:#x}", k.pipeline_raw));
             let off_str = off.map_or_else(|| "none".to_owned(), |o| format!("+{o}"));
             let rc4_str = off
-                .and_then(|o| rc4_map.get(&o))
+                .and_then(|o| st.root_constants_slot4.get(&o))
                 .map_or_else(String::new, |v| match *v {
                     Slot4Value::Constants([w0, w1]) => format!(" rc4=[{w0:#x},{w1:#x}]"),
                     Slot4Value::Address(addr) => format!(" r4={addr:#x}"),
@@ -706,4 +717,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     }
     let _ = std::fs::write(path, out);
 }
+
+#[cfg(test)]
+mod tests;
 

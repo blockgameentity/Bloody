@@ -256,18 +256,21 @@ pub(crate) fn bind_for(
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     let slot_job = slot.clone();
+                    let initial_lane = if non_mesh {
+                        super::async_make::Lane::FastGraphics
+                    } else {
+                        super::async_make::Lane::Graphics
+                    };
                     let job = Box::new(move || {
-                        let _complete = slot_job.completion();
-                        let made = settle(&slot_job, topology, make(&shaders, &color, depth, topology, &elements));
-                        let _ = slot_job.cell.set(made);
-                        super::counters::publish();
+                        let complete = slot_job.completion();
+                        build_async(slot_job, shaders, color, depth, topology, elements, initial_lane, complete);
                     });
                     if post_or_present || lighting_or_sky {
                         super::async_make::submit_front(job);
                     } else if non_mesh {
                         super::async_make::submit_to(super::async_make::Lane::FastGraphics, job);
                     } else {
-                        super::async_make::submit(job);
+                        super::async_make::submit_to(super::async_make::Lane::Graphics, job);
                     }
                 }
                 if post_or_present {
@@ -286,11 +289,57 @@ pub(crate) fn bind_for(
     // The slot is initialised once per key: that is the miss.
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
-        let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements));
+        let spirv_bytes = combined_spirv_len(shaders);
+        let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements, spirv_bytes));
         super::counters::publish();
         made
     });
     slot.current().map(|pipeline| pipeline.bind_command())
+}
+
+/// Sums translated SPIR-V byte lengths across graphics stages (populates
+/// `fast_cache` so subsequent `linked::make` / `make` calls hit the cache).
+fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
+    shaders
+        .iter()
+        .filter(|s| matches!(s.stage, "vertex" | "pixel" | "mesh"))
+        .filter_map(|s| {
+            victory_shaders::fast_cache::translate_or_cached(s.hash(), s.container())
+                .ok()
+                .map(|(t, _)| t.spirv.len())
+        })
+        .sum()
+}
+
+/// Worker half of an async graphics compile: measures combined SPIR-V size and
+/// re-queues medium/giant pipelines onto `Lane::Graphics` / `Lane::GiantGraphics`
+/// so slow compiles never starve `FastGraphics` or normal graphics lanes.
+#[allow(clippy::too_many_arguments)]
+fn build_async(
+    slot: Arc<Slot>,
+    shaders: Vec<Arc<Shader>>,
+    color: Vec<i32>,
+    depth: Option<i32>,
+    topology: u32,
+    elements: Arc<[(u32, u32, u32)]>,
+    lane: super::async_make::Lane,
+    complete: made::Complete,
+) {
+    let spirv_bytes = combined_spirv_len(&shaders);
+    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes) {
+        super::async_make::submit_prioritized(
+            next_lane,
+            spirv_bytes,
+            Box::new(move || {
+                build_async(slot, shaders, color, depth, topology, elements, next_lane, complete);
+            }),
+        );
+        return;
+    }
+    let _complete = complete;
+    let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes));
+    let _ = slot.cell.set(made);
+    super::counters::publish();
 }
 
 /// The bind for the pass `command` opens, when `command` says what its
@@ -470,6 +519,7 @@ fn make(
     depth: Option<i32>,
     topology: u32,
     elements: &[(u32, u32, u32)],
+    spirv_bytes: usize,
 ) -> Option<Built> {
     let queue = crate::record::shared()?;
     let device = queue.device();
@@ -501,7 +551,7 @@ fn make(
         if let Some((pipeline, linked)) =
             super::linked::make(device, layout, shaders, color, depth, &shape, elements)
         {
-            let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, began);
+            let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, spirv_bytes, began);
             return Some((pipeline, Some(linked)));
         }
     }
@@ -663,7 +713,7 @@ fn make(
         victory_core::arena::trim_soon();
     }
     match result {
-        Ok(pipeline) => Some((made_ok(pipeline, topology, dump_stages, shaders, began), None)),
+        Ok(pipeline) => Some((made_ok(pipeline, topology, dump_stages, shaders, spirv_bytes, began), None)),
         Err(e) => {
             refused(shaders, &e);
             None

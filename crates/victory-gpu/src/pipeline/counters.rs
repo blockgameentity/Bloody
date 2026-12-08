@@ -130,7 +130,9 @@ fn json(s: &Seen) -> String {
         ("pipeline_ms_max", super::vulkan::made_ms().1),
         ("cache_saves", super::vk_cache::saves()),
         ("pending_binds", super::vulkan::pending()),
+        ("queue_fast_graphics", super::async_make::pending(super::async_make::Lane::FastGraphics)),
         ("queue_graphics", super::async_make::pending(super::async_make::Lane::Graphics)),
+        ("queue_giant_graphics", super::async_make::pending(super::async_make::Lane::GiantGraphics)),
         ("queue_compute", super::async_make::pending(super::async_make::Lane::Compute)),
         ("queue_big_compute", super::async_make::pending(super::async_make::Lane::BigCompute)),
     ]

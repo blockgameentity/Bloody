@@ -92,12 +92,15 @@ struct Pool {
 /// Which workers a job runs on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Lane {
-    /// Dedicated fast lane for fullscreen post-process, tonemap, and swapchain
-    /// composite passes (`post_or_present`) so they never wait behind giant
-    /// world/mesh shader compiles.
+    /// Dedicated fast lane for fullscreen post-process, tonemap, sky, lighting,
+    /// TAA2, UI, and other small graphics passes (< 48 KiB combined SPIR-V) so
+    /// they never wait behind medium or giant world/mesh shader compiles.
     FastGraphics,
-    /// World geometry / mesh graphics pipelines.
+    /// Medium world geometry / mesh graphics pipelines (48..128 KiB SPIR-V).
     Graphics,
+    /// Giant graphics pipelines (>= 128 KiB combined SPIR-V): 1 worker so a
+    /// multi-second compile can never starve `FastGraphics` or `Graphics`.
+    GiantGraphics,
     /// A normal compute pipeline a bind is waiting for (10–50 ms compiles).
     Compute,
     /// Large compute pipelines (16 KiB+ container / 96..512 KiB SPIR-V):
@@ -124,6 +127,7 @@ impl Lane {
         match self {
             Lane::FastGraphics => "pipeline-fast",
             Lane::Graphics => "pipeline",
+            Lane::GiantGraphics => "pipeline-giant",
             Lane::Compute => "pipeline-cs",
             Lane::BigCompute => "pipeline-cs-big",
             Lane::GiantCompute => "pipeline-cs-giant",
@@ -136,18 +140,47 @@ impl Lane {
     fn workers(self) -> usize {
         let _ = std::thread::available_parallelism();
         match self {
-            // Dedicated fast lane for non-mesh VS+PS passes (deferred lighting,
-            // sky, fullscreen post/tonemap/present) — tiny shaders, low RAM.
-            Lane::FastGraphics => 3,
-            // Cap concurrent pipeline compilers strictly so `libnvidia-glcore`
-            // does not multiply transient multi-GiB compiler IR across threads.
-            Lane::Graphics => 2,
+            // Dedicated fast lane for small graphics passes (< 48 KiB SPIR-V:
+            // sky, deferred lighting, tonemap, TAA2, UI) — low RAM, fast links.
+            Lane::FastGraphics => 4,
+            // Medium graphics/mesh pipelines (48..128 KiB SPIR-V).
+            Lane::Graphics => 3,
+            // Giant graphics pipelines (>= 128 KiB SPIR-V): isolated to 1 worker
+            // so multi-second compiles cannot starve normal graphics lanes.
+            Lane::GiantGraphics => 1,
             Lane::Compute => 3,
             Lane::BigCompute => 2,
             Lane::GiantCompute => 1,
             Lane::Background => 1,
             Lane::Warm => 1,
         }
+    }
+}
+
+/// Combined SPIR-V below this routes to [`Lane::FastGraphics`].
+pub(crate) const FAST_GRAPHICS_SPIRV: usize = 48 * 1024;
+/// Combined SPIR-V at or above this routes to [`Lane::GiantGraphics`].
+pub(crate) const GIANT_GRAPHICS_SPIRV: usize = 128 * 1024;
+
+/// Target graphics compile lane for a pipeline's combined SPIR-V size.
+pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize) -> Lane {
+    if combined_spirv_bytes < FAST_GRAPHICS_SPIRV {
+        Lane::FastGraphics
+    } else if combined_spirv_bytes < GIANT_GRAPHICS_SPIRV {
+        Lane::Graphics
+    } else {
+        Lane::GiantGraphics
+    }
+}
+
+/// Returns a heavier lane to re-queue onto when `combined_spirv_bytes` exceeds
+/// `current`'s tier, or `None` when `current` should compile the pipeline now.
+pub(crate) fn graphics_next_tier(current: Lane, combined_spirv_bytes: usize) -> Option<Lane> {
+    let target = graphics_lane_for_spirv(combined_spirv_bytes);
+    match (current, target) {
+        (Lane::FastGraphics, Lane::Graphics | Lane::GiantGraphics) => Some(target),
+        (Lane::Graphics, Lane::GiantGraphics) => Some(Lane::GiantGraphics),
+        _ => None,
     }
 }
 
@@ -167,7 +200,8 @@ pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()
     BIG_GRAPHICS_COMPILE.lock()
 }
 
-static POOLS: [OnceLock<&'static Pool>; 7] = [
+static POOLS: [OnceLock<&'static Pool>; 8] = [
+    OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -229,7 +263,7 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
 const P99_BUDGET_US: u64 = 16_600;
 /// Total compile-worker concurrency cap (counted across foreground + warm).
-const COMPILE_WORKER_CAP: usize = 11;
+const COMPILE_WORKER_CAP: usize = 14;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -258,6 +292,7 @@ fn is_foreground(lane: Lane) -> bool {
         lane,
         Lane::FastGraphics
             | Lane::Graphics
+            | Lane::GiantGraphics
             | Lane::Compute
             | Lane::BigCompute
             | Lane::GiantCompute
@@ -271,6 +306,7 @@ pub(crate) fn foreground_busy() -> bool {
     FOREGROUND_ACTIVE.load(Ordering::Relaxed) > 0
         || pending(Lane::FastGraphics) > 0
         || pending(Lane::Graphics) > 0
+        || pending(Lane::GiantGraphics) > 0
         || pending(Lane::Compute) > 0
         || pending(Lane::BigCompute) > 0
         || pending(Lane::GiantCompute) > 0
@@ -509,5 +545,43 @@ mod tests {
         submit_to(Lane::Warm, Box::new(move || tx.send(()).expect("warm ran")));
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("Lane::Warm runs when foreground and p99 budget are clear");
+    }
+
+    #[test]
+    fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
+        assert_eq!(Lane::FastGraphics.workers(), 4);
+        assert_eq!(Lane::Graphics.workers(), 3);
+        assert_eq!(Lane::GiantGraphics.workers(), 1);
+        assert_eq!(graphics_lane_for_spirv(0), Lane::FastGraphics);
+        assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV - 1), Lane::FastGraphics);
+        assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV), Lane::Graphics);
+        assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1), Lane::Graphics);
+        assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV), Lane::GiantGraphics);
+        assert_eq!(graphics_lane_for_spirv(256 * 1024), Lane::GiantGraphics);
+
+        assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024), None);
+        assert_eq!(graphics_next_tier(Lane::FastGraphics, FAST_GRAPHICS_SPIRV), Some(Lane::Graphics));
+        assert_eq!(graphics_next_tier(Lane::FastGraphics, GIANT_GRAPHICS_SPIRV), Some(Lane::GiantGraphics));
+        assert_eq!(graphics_next_tier(Lane::Graphics, 64 * 1024), None);
+        assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV), Some(Lane::GiantGraphics));
+        assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024), None);
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        submit_to(
+            Lane::GiantGraphics,
+            Box::new(move || {
+                let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_to(Lane::FastGraphics, Box::new({ let tx = tx.clone(); move || { let _ = tx.send("fast"); } }));
+        submit_to(Lane::Graphics, Box::new(move || { let _ = tx.send("med"); }));
+        let mut got = [
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("fast/med ran"),
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("fast/med ran"),
+        ];
+        let _ = release.send(());
+        got.sort_unstable();
+        assert_eq!(got, ["fast", "med"]);
     }
 }

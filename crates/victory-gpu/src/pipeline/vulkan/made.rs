@@ -78,16 +78,19 @@ impl Slot {
 
     /// Completes a started compile on both normal return and unwind. The
     /// worker catches the panic after this guard has released the waiters.
-    pub(super) fn completion(self: &Arc<Self>) -> impl Drop {
-        struct Complete(Arc<Slot>);
-        impl Drop for Complete {
-            fn drop(&mut self) {
-                let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
-                *done = true;
-                self.0.finished.notify_all();
-            }
-        }
+    pub(super) fn completion(self: &Arc<Self>) -> Complete {
         Complete(Arc::clone(self))
+    }
+}
+
+/// Drop guard that releases [`Slot::wait`] callers when a compile finishes or unwinds.
+pub(super) struct Complete(Arc<Slot>);
+
+impl Drop for Complete {
+    fn drop(&mut self) {
+        let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.finished.notify_all();
     }
 }
 
@@ -187,6 +190,7 @@ pub(super) fn made_ok(
     topology: u32,
     dump_stages: Vec<(String, String, Vec<u8>)>,
     shaders: &[Arc<Shader>],
+    spirv_bytes: usize,
     began: std::time::Instant,
 ) -> Arc<Pipeline> {
     let us = began.elapsed().as_micros() as u64;
@@ -200,11 +204,31 @@ pub(super) fn made_ok(
         dump_stages,
     );
     let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 8 || n.is_power_of_two() {
+    let ms = us as f64 / 1e3;
+    if ms > 500.0 {
+        let named: Vec<String> = shaders
+            .iter()
+            .map(|s| {
+                let hash = s.hash();
+                match victory_shaders::names::name_of(hash) {
+                    Some(name) => format!("{}:{hash}({name})", s.stage),
+                    None => format!("{}:{hash}", s.stage),
+                }
+            })
+            .collect();
+        tracing::warn!(
+            pipelines = n,
+            shaders = ?named,
+            spirv_bytes,
+            ms,
+            "slow graphics pipeline compile (> 500 ms)"
+        );
+    } else if n <= 8 || n.is_power_of_two() {
         tracing::info!(
             pipelines = n,
             stages = ?shaders,
-            ms = began.elapsed().as_secs_f64() * 1e3,
+            spirv_bytes,
+            ms,
             "a title pipeline is now a Vulkan pipeline"
         );
     }
