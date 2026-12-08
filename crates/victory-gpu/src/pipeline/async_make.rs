@@ -168,7 +168,9 @@ pub(crate) const GIANT_GRAPHICS_SPIRV: usize = 128 * 1024;
 /// hundreds of mesh GBuffer variants on `GiantGraphics`.
 pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = 1024 * 1024;
 /// A single graphics compile above this SPIR-V size takes [`big_graphics_compile_lock`].
-pub(crate) const BIG_GRAPHICS_LOCK_SPIRV: usize = 1024 * 1024;
+/// Kept at 512 KiB (below [`GIANT_NON_MESH_GRAPHICS_SPIRV`]) so concurrent driver IR
+/// graphs of huge shaders never stack up in `other.anon` (+3.4 GiB PSS spike at 1 MiB).
+pub(crate) const BIG_GRAPHICS_LOCK_SPIRV: usize = 512 * 1024;
 
 /// Target graphics compile lane for a pipeline's combined SPIR-V size and mesh flag.
 pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool) -> Lane {

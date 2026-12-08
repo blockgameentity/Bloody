@@ -137,6 +137,9 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
         Some(Lane::GiantGraphics)
     );
     assert_eq!(graphics_next_tier(Lane::Graphics, 550 * 1024, false), None);
+    // Big-compile lock stays at 512 KiB so lighting shaders above it serialize driver IR memory.
+    assert_eq!(BIG_GRAPHICS_LOCK_SPIRV, 512 * 1024);
+    assert!(BIG_GRAPHICS_LOCK_SPIRV < GIANT_NON_MESH_GRAPHICS_SPIRV);
     assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
     assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
 
