@@ -296,12 +296,16 @@ impl KeybindsUi {
         list.push_rect(atlas, sx, sy, sw, 28.0 * scale, Color::ROW_SELECTED);
         list.push_text(atlas, sx + 12.0 * scale, sy + 4.0 * scale, scale * 0.78, Color::TEXT, &style_txt);
 
-        let hint = if self.pending_conflict.is_some() {
-            "[Tab] Swap Conflict   [Up/Down] Select   [Esc] Back"
-        } else {
-            "[Up/Down] Select   [Enter/A] Rebind or Cycle Style   [Esc/B] Back"
-        };
-        list.push_text(atlas, x + 18.0 * scale, y + h - 28.0 * scale, scale * 0.72, Color::MUTED, hint);
+        if self.pending_conflict.is_some() {
+            list.push_text(
+                atlas,
+                x + 18.0 * scale,
+                y + h - 28.0 * scale,
+                scale * 0.72,
+                Color::ACCENT,
+                "[Tab] Swap",
+            );
+        }
     }
 }
 

@@ -23,7 +23,7 @@ use victory_vulkan::presenter::Presenter;
 use crate::keybinds_ui::KeybindsUi;
 use crate::ux_context::{GameUiContext, pc_settings_prompt_glyph};
 use crate::ux_polish::{
-    FirstRunScreen, SettingMeasure, Sparkline, ToastQueue, active_input_device,
+    SettingMeasure, Sparkline, ToastQueue, active_input_device,
     menu_footer_prompts, note_gamepad_activity, note_keyboard_activity, screenshot_output_path,
 };
 
@@ -60,7 +60,6 @@ struct State {
     toasts: ToastQueue,
     sparkline: Sparkline,
     measure: SettingMeasure,
-    first_run: FirstRunScreen,
     keybinds: KeybindsUi,
     pressed_mask: u32,
     first_frame_cleared: bool,
@@ -89,7 +88,6 @@ pub fn init() {
         toasts.push(msg, now);
     }
     let watcher = FileWatcher::new(&store, Duration::from_millis(500));
-    let first_run = FirstRunScreen::open(store.folder());
     let keybinds = KeybindsUi::open(store.folder());
     let menu = MenuController::new(snap.startup_toast.clone());
     let state = Arc::new(Mutex::new(State {
@@ -102,7 +100,6 @@ pub fn init() {
         toasts,
         sparkline: Sparkline::default(),
         measure: SettingMeasure::default(),
-        first_run,
         keybinds,
         pressed_mask: 0,
         first_frame_cleared: false,
@@ -218,15 +215,7 @@ pub fn on_frame(
         }
     }
 
-    // Dismiss first-run welcome screen on Enter / A / Esc.
     let pad_new = pad_buttons & !s.prev_pad_buttons;
-    if s.first_run.visible {
-        if newly_pressed(VK_RETURN) || newly_pressed(VK_ESCAPE) || pad_new & (PAD_A | PAD_B) != 0 {
-            s.first_run.dismiss();
-        }
-        s.prev_pad_buttons = pad_buttons;
-        return;
-    }
 
     // View + Menu 1s gamepad chord toggles the settings menu.
     if s.menu.update_gamepad_chord(
@@ -370,8 +359,7 @@ fn apply_audio_endpoint(value: &str, toasts: &mut ToastQueue, now: Instant) {
 }
 
 /// Builds the frame's [`OverlayDrawList`]. Returns an empty list (Rule 2: zero
-/// GPU work) whenever menu, first-run, toasts, sparkline, and warm status are
-/// all idle.
+/// GPU work) whenever menu, toasts, sparkline, and warm status are all idle.
 fn render_overlay(
     state: &Arc<Mutex<State>>,
     atlas: &GlyphAtlas,
@@ -385,10 +373,6 @@ fn render_overlay(
     let warm_line = victory_gpu::pipeline::warm_book::warm_status().format_line();
     if !warm_line.is_empty() {
         list.push_status_line(atlas, viewport, &warm_line);
-    }
-
-    if s.first_run.visible {
-        s.first_run.render(atlas, viewport, &mut list);
     }
 
     if s.menu.is_open() {
@@ -422,7 +406,7 @@ fn render_overlay(
                 },
             );
         }
-    } else if s.ui_context.shows_pc_settings_prompt() && !s.first_run.visible {
+    } else if s.ui_context.shows_pc_settings_prompt() {
         let glyph = pc_settings_prompt_glyph(active_input_device());
         let hovered = s
             .prompt_rect
@@ -462,7 +446,6 @@ mod tests {
             toasts: ToastQueue::default(),
             sparkline: Sparkline::default(),
             measure: SettingMeasure::default(),
-            first_run: FirstRunScreen::open(dir.path()),
             keybinds: KeybindsUi::open(dir.path()),
             pressed_mask: 0,
             first_frame_cleared: true,

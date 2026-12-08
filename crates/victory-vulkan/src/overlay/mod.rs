@@ -426,13 +426,12 @@ impl OverlayDrawList {
             atlas,
             viewport,
             &MenuPanel {
-                title: "BLOODY // OVERLAY TEST",
+                title: "OVERLAY TEST",
                 rows: &rows,
                 footer: &footer,
                 toast: None,
             },
         );
-        list.push_status_line(atlas, viewport, "Overlay Spike Active | 0-overhead when hidden");
         list
     }
 }

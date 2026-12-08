@@ -1,6 +1,6 @@
 //! Step 10 UX polish primitives: toasts, 120-frame frame-time sparkline,
-//! live setting A/B measurement (20s before vs 20s after), `F12` screenshot
-//! pathing, and first-run welcome panel.
+//! live setting A/B measurement (20s before vs 20s after), and `F12` screenshot
+//! pathing.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -275,69 +275,6 @@ impl SettingMeasure {
     }
 }
 
-/// Optional first-run welcome overlay (shown when `VICTORY_FIRST_RUN=1` and
-/// `<data>/first_run_done` does not yet exist).
-#[derive(Debug)]
-pub struct FirstRunScreen {
-    marker: PathBuf,
-    pub visible: bool,
-}
-
-impl FirstRunScreen {
-    pub fn open(data_dir: &Path) -> Self {
-        let marker = data_dir.join("first_run_done");
-        let requested = std::env::var("VICTORY_FIRST_RUN").as_deref() == Ok("1");
-        let visible = requested && !marker.exists();
-        Self { marker, visible }
-    }
-
-    pub fn dismiss(&mut self) {
-        self.visible = false;
-        if let Some(parent) = self.marker.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&self.marker, b"1\n");
-    }
-
-    pub fn render(&self, atlas: &GlyphAtlas, viewport: (u32, u32), list: &mut OverlayDrawList) {
-        if !self.visible || viewport.0 == 0 || viewport.1 == 0 {
-            return;
-        }
-        let scale = ui_scale(viewport);
-        let w = (560.0 * scale).min(viewport.0 as f32 - 64.0 * scale);
-        let h = (220.0 * scale).round();
-        let x = ((viewport.0 as f32 - w) * 0.5).max(16.0);
-        let y = ((viewport.1 as f32 - h) * 0.5).max(16.0);
-        list.push_rect(atlas, x, y, w, h, Color::PANEL_BG);
-        list.push_rect(atlas, x, y, w, 3.0 * scale, Color::ACCENT);
-        list.push_text(atlas, x + 24.0 * scale, y + 20.0 * scale, scale * 1.1, Color::TEXT, "WELCOME TO BLOODY");
-        list.push_text(
-            atlas,
-            x + 24.0 * scale,
-            y + 68.0 * scale,
-            scale * 0.85,
-            Color::MUTED,
-            "Open PC Settings from the Title Screen or Pause Menu (Esc / Menu).",
-        );
-        list.push_text(
-            atlas,
-            x + 24.0 * scale,
-            y + 102.0 * scale,
-            scale * 0.85,
-            Color::MUTED,
-            "Press F12 to save a screenshot. Gamepads work plug-and-play.",
-        );
-        let bx = x + 24.0 * scale;
-        let by = y + h - 54.0 * scale;
-        let glyph = match active_input_device() {
-            ActiveInputDevice::Gamepad => ButtonGlyph::A,
-            ActiveInputDevice::Keyboard => ButtonGlyph::Key("ENTER"),
-        };
-        let bw = list.push_button(atlas, bx, by, scale * 0.9, glyph);
-        list.push_text(atlas, bx + bw + 10.0 * scale, by + 2.0 * scale, scale * 0.85, Color::TEXT, "Continue");
-    }
-}
-
 /// Builds `<data_dir>/screenshots/victory-<epoch_ms>.png` and ensures the directory exists.
 pub fn screenshot_output_path(data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = data_dir.join("screenshots");
@@ -406,17 +343,11 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_path_creates_directory_and_first_run_dismisses() {
+    fn screenshot_path_creates_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = screenshot_output_path(dir.path()).expect("path");
         assert!(path.parent().unwrap().is_dir());
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
-        let mut fr = FirstRunScreen {
-            marker: dir.path().join("first_run_done"),
-            visible: true,
-        };
-        fr.dismiss();
-        assert!(!fr.visible && fr.marker.exists());
     }
 
     #[test]
