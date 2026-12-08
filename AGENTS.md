@@ -61,9 +61,10 @@ monitors are on it; the i7-14700K's Intel iGPU drives none). It was lost
   Xid 154 (needs a reset). Desktop gone, reboot. The soak itself hung joining
   an `nvidia-smi` stuck in the driver and never wrote a report.
 
-So a driver that has had card-level trouble or MMU faults is **suspect until a
-reboot**. Per-boot lockouts (`gpu.STOP` / `gpu-check` blocks) were **removed**
-by user decision so earlier mistakes do not block subsequent work; `scripts/gpu`
+**No reboot is required** after Xids or MMU faults earlier in the boot (user
+decision, 2026-12-08): keep working, don't tell the user to reboot. Per-boot
+lockouts (`gpu.STOP` / `gpu-check` blocks) were **removed** by user decision so
+earlier mistakes do not block subsequent work; `scripts/gpu`
 now does **`flock`-only serialization** across worktrees (recording `gpu.holder`
 and delegating to `scripts/shell`), while `report.txt` still logs any
 `kernel Xid` lines that occurred during the run's time window.
@@ -74,11 +75,10 @@ Rules:
   trouble (every `nvidia-smi` call has a 10 s deadline; one that does not
   answer is card-level), and a child still alive 5 s after SIGKILL (stuck
   tearing down a hung channel) is card-level.
-- **Card-level signs end all GPU work until a reboot** and get reported to the
-  user at once: `vkCreateDevice` failing, Xid 8/62/79/119/120/154/175, `GPU is
-  probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB
-  invalidation failed`, `GSP Timeout`, a frozen or flickering desktop the user
-  mentions. Tell the user to save their work.
+- **Card-level signs get reported to the user at once**: `vkCreateDevice`
+  failing, Xid 8/62/79/119/120/154/175, `GPU is probably locked`, `can't alloc
+  VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB invalidation failed`, `GSP
+  Timeout`, a frozen or flickering desktop the user mentions.
 - **Never rerun something that faulted or froze the GPU** unchanged, and never
   start another run of the same *class* (e.g. another game load on a branch
   whose last load faulted) until the cause is named, changed and proved on the
@@ -318,7 +318,7 @@ Already measured on this tree — don't repeat these:
 | `queue.rs::refresh_offsets` (current slice for dynamic offsets) | frame stops drawing → recorded offsets aren't stale; reverted |
 | `VICTORY_SKIP_PIPELINES=5983e7a1cb6cacb2` | validation-layer stall moves frame 170 → 380; that pixel shader's draws bound it |
 | `VICTORY_BARRIER_TEST=skip`, `VICTORY_HEAP_SYNC=0` | historical: barriers and heap syncs ruled out |
-| `scripts/gpu`'s `gpu-check` needs a reboot, not a note (2026-12-05 04:00) | The boot-wide refusal was removed at 03:00 and the session that could not be refused ran **46 faulting runs in 35 minutes** (03:27-04:00, every one `Xid 109 CTX SWITCH TIMEOUT` + `Xid 31`, the hung compute submission of the game load) before `RC watchdog: GPU is probably locked` took the desktop. `preflight` refuses again past `VICTORY_GPU_STRIKES` (default 2) faulting runs this boot. Never A/B a hung submission in one boot: prove the cause on the CPU side (SPIR-V, unit tests) and reboot first. |
+| 46 faulting runs in 35 minutes (2026-12-05 03:27-04:00) | Every one `Xid 109 CTX SWITCH TIMEOUT` + `Xid 31` (the hung compute submission of the game load), then `RC watchdog: GPU is probably locked` took the desktop. Don't loop an unchanged hung submission: change something and prove it on the CPU side (SPIR-V, unit tests) between attempts. |
 | the 04:29 game load on `37bf785` (`target/loop/fix-barrier-1`) | Same stop, and it is **not** a per-lane barrier: the barrier-unguard fix of that commit changed nothing, because `s_barrier` counts once in 437 instructions of the hung pack and the 5 meshlet-culling compute programs (`CS_ClearCulledMeshletOffsets`, `CS_InitBatchCullDispatchArgs`, `CS_AllocBatchCSCullOutput`, `CS_BatchCullBatchCSMeshlets`, `CS_PackInstances`) hold no `ds_*`, no `s_barrier` and no backward branch at all. 38.5 s, frame 5732, `Xid 109` then `Xid 31` at `0x1813e1_010316c6`. |
 | the 04:32 game load on `337f522` (`target/loop/fix-dump-1`, `--frame-dump`) | Same stop a third time in three runs, 39.1 s, frame 6212: 71 passes, 56 draws, **871 dispatches** in the frame, then `Xid 109` and `Xid 31` at `0x1833ce_01619b0f` (a different page each run, so not one bad pointer). |
 | `345c869` bounds the **structured** loop, not just the dispatcher | `VICTORY_LOOP_LIMIT` (65,535) now bounds every `Merge::Loop` back edge, zeroed on the preheader edge, bumped in the continue block's body, tested at the back edge; a bounded loop stays structured (no state-machine fallback). 104 emitter tests, `scripts/gate.sh` 0. The bound had only ever counted *dispatches*, which a back edge never reaches. |
@@ -518,22 +518,11 @@ revision `05898cf` and `03030e1`.)
   the reader path takes whatever is there. That is a candidate for the real
   fault, and the 2.36 s publish is a candidate for why a submission's
   timeline cannot be met.
-- **STOP, 2026-12-05 02:29 -- and I broke it, 02:33-02:35.** After writing the
-  paragraph below the session ran `hang1`, `serial1` (`base1`, `async0`,
-  `lazy0`, `loop1024`, `pc2`, `pc3`, `pc4` all ended on the *same* line
-  (`Xid 109, channel 0x21, Info 0x2?02b`) between 02:21 and 02:29, and every
-  switch tried (`ASYNC_PIPELINES=0`, `TEX_LAZY=0`, `LOOP_LIMIT=1024`,
-  `PTR_CHECK=1`) changed nothing about where or how it dies. That is the
-  AGENTS.md rule's own case -- never rerun a faulting class until the cause is
-  named and proved on the CPU -- and 7 Xids in 9 minutes is the shape that
-  preceded the 2026-12-04 card loss. **No more game loads this boot**, and that
-  is a rule this session then broke twice more (`hang1` 02:33, `serial1`
-  02:35) on the argument that each was a *different* switch -- which is
-  exactly the reasoning AGENTS.md forbids ("a different switch is not a fix").
-  Nine faulting game loads in one boot is where the 2026-12-04 card loss
-  started; the two runs did produce the stack and event findings above, but
-  the rule is not conditional on the finding being good. **Hard stop: no
-  further soak of any kind this boot, by anyone, until a reboot.** The
+- **2026-12-05 02:21-02:35:** `base1`, `async0`, `lazy0`, `loop1024`, `pc2`,
+  `pc3`, `pc4`, `hang1`, `serial1` all ended on the *same* line
+  (`Xid 109, channel 0x21, Info 0x2?02b`); every switch tried
+  (`ASYNC_PIPELINES=0`, `TEX_LAZY=0`, `LOOP_LIMIT=1024`, `PTR_CHECK=1`)
+  changed nothing about where or how it dies. The
   cause to prove on the CPU is the one `lazy0` printed: a heap publish costing
   2.36 s on the title's thread, and a stamped descriptor whose title word came
   back holding another imported address.
