@@ -163,8 +163,12 @@ pub(crate) const FAST_GRAPHICS_SPIRV: usize = 48 * 1024;
 /// Combined SPIR-V at or above this routes mesh pipelines to [`Lane::GiantGraphics`].
 pub(crate) const GIANT_GRAPHICS_SPIRV: usize = 128 * 1024;
 /// Non-mesh `VS+PS` pipelines (lighting, sky, postfx, tonemap) stay on
-/// `FastGraphics`/`Graphics` up to 256 KiB so they never starve behind mesh variants.
-pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = 256 * 1024;
+/// `FastGraphics`/`Graphics` up to 1 MiB so the 300-550 KiB `VS_TiledLighting` +
+/// `TL_PS_PBR_MATERIAL_*` deferred lighting pipelines never starve behind
+/// hundreds of mesh GBuffer variants on `GiantGraphics`.
+pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = 1024 * 1024;
+/// A single graphics compile above this SPIR-V size takes [`big_graphics_compile_lock`].
+pub(crate) const BIG_GRAPHICS_LOCK_SPIRV: usize = 1024 * 1024;
 
 /// Target graphics compile lane for a pipeline's combined SPIR-V size and mesh flag.
 pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool) -> Lane {

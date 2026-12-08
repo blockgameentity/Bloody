@@ -116,7 +116,7 @@ pub(crate) fn pre_raster(
         stage: *stage,
         module,
     }));
-    let big = spirv_bytes > 512 * 1024;
+    let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::pre_raster(device, layout, &infos, cache!(device));
     drop(_big_guard);
@@ -155,7 +155,7 @@ pub(crate) fn pre_raster_mesh(
         stage: victory_vulkan::warm::stage_of(6)?,
         module: &module,
     };
-    let big = spirv_bytes > 512 * 1024;
+    let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device));
     drop(_big_guard);
@@ -196,7 +196,7 @@ pub(crate) fn fragment(
         stage: victory_vulkan::warm::stage_of(1)?,
         module: &module,
     };
-    let big = spirv_bytes > 512 * 1024;
+    let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = big.then(super::super::async_make::big_graphics_compile_lock);
     let pipeline = library::fragment_shader(device, layout, &stage, cache!(device));
     drop(_big_guard);

@@ -697,7 +697,7 @@ fn make(
     let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
     let depth = depth.map(format);
     let began = std::time::Instant::now();
-    let _big_guard = (max_spirv_bytes > 512 * 1024).then(super::async_make::big_graphics_compile_lock);
+    let _big_guard = (max_spirv_bytes > super::async_make::BIG_GRAPHICS_LOCK_SPIRV).then(super::async_make::big_graphics_compile_lock);
     let result = Pipeline::graphics(
         device,
         layout,

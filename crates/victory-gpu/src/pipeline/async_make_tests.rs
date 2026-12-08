@@ -121,15 +121,22 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true), Lane::GiantGraphics);
-    // Non-mesh VS+PS (lighting, sky, postfx, tonemap) stay on Graphics up to 256 KiB.
+    // Non-mesh VS+PS (lighting, sky, postfx, tonemap) stay on Graphics up to 1 MiB.
     assert_eq!(graphics_lane_for_spirv(192 * 1024, false), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(550 * 1024, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false), Lane::GiantGraphics);
+    // Mesh pipelines at the same size still go to GiantGraphics.
+    assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::GiantGraphics);
 
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false), None);
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false), Some(Lane::Graphics));
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 256 * 1024, false), Some(Lane::GiantGraphics));
-    assert_eq!(graphics_next_tier(Lane::Graphics, 192 * 1024, false), None);
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 550 * 1024, false), Some(Lane::Graphics));
+    assert_eq!(
+        graphics_next_tier(Lane::FastGraphics, GIANT_NON_MESH_GRAPHICS_SPIRV, false),
+        Some(Lane::GiantGraphics)
+    );
+    assert_eq!(graphics_next_tier(Lane::Graphics, 550 * 1024, false), None);
     assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
     assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
 
