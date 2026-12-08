@@ -77,6 +77,11 @@ static RUNTIME: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
 pub fn init() {
     let Ok(store) = SettingsStore::open_default(Capabilities::default()) else {
         tracing::warn!("victory-settings store unavailable; overlay menu disabled");
+        install_provider(Some(Arc::new(|atlas, viewport| {
+            let mut list = OverlayDrawList::new();
+            crate::hud::render_status_badge(atlas, viewport, &mut list);
+            list
+        })));
         return;
     };
     let store = Arc::new(store);
@@ -408,11 +413,8 @@ fn render_overlay(
     let now = Instant::now();
     let mut s = state.lock();
 
-    // Bottom-right status line from in-process shader warm-up (hidden when idle).
-    let warm_line = victory_gpu::pipeline::warm_book::warm_status().format_line();
-    if !warm_line.is_empty() {
-        list.push_status_line(atlas, viewport, &warm_line);
-    }
+    // Bottom-right shader precompilation / warm-up status badge (hidden when idle/complete).
+    crate::hud::render_status_badge(atlas, viewport, &mut list);
 
     if s.menu.is_open() {
         s.prompt_rect = None;

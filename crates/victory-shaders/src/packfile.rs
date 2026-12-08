@@ -96,18 +96,33 @@ impl Packfile {
 }
 
 /// Process-wide lazily-mapped packfile for `dir`.
-pub fn load_bytes<'a>(dir: &Path, hash: &str) -> Option<Vec<u8>> {
+fn process_packfile(dir: &Path) -> Option<&'static (PathBuf, Packfile)> {
     if !enabled() {
         return None;
     }
     static PACK: OnceLock<Option<(PathBuf, Packfile)>> = OnceLock::new();
-    let pair = PACK
-        .get_or_init(|| Packfile::open(dir).map(|p| (dir.to_path_buf(), p)))
-        .as_ref()?;
+    PACK.get_or_init(|| Packfile::open(dir).map(|p| (dir.to_path_buf(), p)))
+        .as_ref()
+}
+
+/// Process-wide lazily-mapped packfile lookup for `dir`.
+pub fn load_bytes(dir: &Path, hash: &str) -> Option<Vec<u8>> {
+    let pair = process_packfile(dir)?;
     if pair.0 != dir {
         return Packfile::open(dir)?.get(hash).map(|s| s.to_vec());
     }
     pair.1.get(hash).map(|s| s.to_vec())
+}
+
+/// Fast zero-allocation membership check in `<dir>/shaders.pack`.
+pub fn contains(dir: &Path, hash: &str) -> bool {
+    let Some(pair) = process_packfile(dir) else {
+        return false;
+    };
+    if pair.0 != dir {
+        return Packfile::open(dir).is_some_and(|p| p.get(hash).is_some());
+    }
+    pair.1.get(hash).is_some()
 }
 
 /// Packs all `<dir>/<prefix>/<hash>.zst` files into `<dir>/shaders.pack`

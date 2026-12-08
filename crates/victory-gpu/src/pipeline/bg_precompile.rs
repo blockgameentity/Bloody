@@ -1,0 +1,249 @@
+//! Non-blocking background shader precompilation worker for `victory run`.
+//!
+//! Runs on low-priority (`SCHED_IDLE` on Linux, pinned to background/E-cores)
+//! worker threads while the player is in menus or in-game, yielding immediately
+//! whenever [`super::async_make::foreground_busy`] or rolling frame p99 exceeds
+//! the frame budget so active gameplay and loading are never blocked.
+//!
+//! Progress is published lock-free to [`super::precompile_status::global`] so
+//! the windowed overlay HUD (`apps/victory/src/hud.rs`) displays
+//! `"Precompiling X of Y shaders | Z%"` in the bottom-right corner and hides
+//! automatically once `done == total`.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
+
+use super::precompile_status::{self, PrecompileStatus};
+
+/// Sleep interval while yielding to foreground pipeline compiles or heavy frames.
+const YIELD_SLEEP: Duration = Duration::from_millis(25);
+/// Maximum wait for Vulkan device init to publish `host_max_wave()`.
+const WAVE_WAIT_LIMIT: Duration = Duration::from_secs(30);
+/// Periodic allocator trim cadence (in translated shaders) to keep RSS bounded.
+const TRIM_EVERY: usize = 128;
+
+/// Evaluates whether background precompilation should run given the
+/// `VICTORY_BG_PRECOMPILE` env override and whether this run is windowed.
+///
+/// - Windowed (`VICTORY_HEADLESS` unset): enabled by default unless `=0`.
+/// - Headless (`VICTORY_HEADLESS` set): disabled by default unless `=1`.
+pub fn enabled_with(env_override: Option<&str>, windowed: bool) -> bool {
+    match env_override.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => windowed,
+    }
+}
+
+/// Whether background shader precompilation is enabled for this run.
+pub fn enabled(windowed: bool) -> bool {
+    let val = std::env::var("VICTORY_BG_PRECOMPILE").ok();
+    enabled_with(val.as_deref(), windowed)
+}
+
+/// Worker thread count (conservative by default to avoid starving gameplay or
+/// inflating allocator RSS; overridable via `VICTORY_BG_PRECOMPILE_THREADS`).
+fn worker_count(job_count: usize) -> usize {
+    if let Some(n) = std::env::var("VICTORY_BG_PRECOMPILE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.min(job_count.max(1));
+    }
+    let avail = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (avail / 4).clamp(1, 4).min(job_count.max(1))
+}
+
+#[cfg(target_os = "linux")]
+fn set_idle_priority() {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `pid = 0` configures the calling thread only; failure under
+    // restricted containers or cgroups is ignored cleanly.
+    unsafe {
+        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_idle_priority() {}
+
+/// Spawns the non-blocking background precompilation coordinator thread for
+/// `archive` (`shaders.rpf`) if enabled. Safe to call once per process.
+pub fn start(archive: PathBuf, windowed: bool) {
+    if !enabled(windowed) {
+        return;
+    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("bg-precompile".into())
+            .spawn(move || run_precompile(archive, precompile_status::global()));
+    });
+}
+
+/// Signals background precompilation threads to exit cleanly.
+pub fn stop() {
+    precompile_status::request_stop();
+}
+
+fn wait_for_wave_width(status: &PrecompileStatus) -> bool {
+    let deadline = Instant::now() + WAVE_WAIT_LIMIT;
+    while victory_shader::emit::host_max_wave() == 0 {
+        if status.stop_requested() || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+fn yield_if_busy(status: &PrecompileStatus) -> bool {
+    while super::async_make::foreground_busy() || super::async_make::p99_exceeds_budget() {
+        if status.stop_requested() {
+            return false;
+        }
+        std::thread::sleep(YIELD_SLEEP);
+    }
+    !status.stop_requested()
+}
+
+fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
+    set_idle_priority();
+    victory_core::topology::pin_background_worker();
+
+    if !wait_for_wave_width(status) {
+        return;
+    }
+    if victory_shaders::fast_cache::spirv_cache_dir().is_none() {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(&archive) else {
+        return;
+    };
+    // SAFETY: `archive` is the title's static `shaders.rpf` asset file.
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        return;
+    };
+    let jobs = victory_shaders::sources::sources(&map);
+    if jobs.is_empty() {
+        return;
+    }
+
+    let total = jobs.len() as u64;
+    status.begin(total);
+    let threads = worker_count(jobs.len());
+    let began = Instant::now();
+    let next = AtomicUsize::new(0);
+    let seen = Mutex::new(FxHashSet::default());
+    // [translated, already_cached, refused, duplicate_or_corrupt]
+    let counts = [const { AtomicUsize::new(0) }; 4];
+
+    tracing::info!(
+        total,
+        threads,
+        archive = %archive.display(),
+        "background shader precompilation started"
+    );
+
+    std::thread::scope(|s| {
+        for worker_idx in 0..threads {
+            let _ = std::thread::Builder::new()
+                .name(format!("bg-precompile-{worker_idx}"))
+                .spawn_scoped(s, || {
+                    set_idle_priority();
+                    victory_core::topology::pin_background_worker();
+                    loop {
+                        if status.stop_requested() {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(idx) else {
+                            break;
+                        };
+                        let Some(bytes) = job.bytes() else {
+                            counts[3].fetch_add(1, Ordering::Relaxed);
+                            status.advance(1);
+                            continue;
+                        };
+                        let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
+                        if !seen.lock().insert(hash.clone()) {
+                            counts[3].fetch_add(1, Ordering::Relaxed);
+                            status.advance(1);
+                            continue;
+                        }
+                        // Fast path: skip already-cached entries immediately without
+                        // yielding or decompressing, counting them toward `done`.
+                        if victory_shaders::fast_cache::is_cached(&hash) {
+                            counts[1].fetch_add(1, Ordering::Relaxed);
+                            status.advance(1);
+                            continue;
+                        }
+                        if !yield_if_busy(status) {
+                            break;
+                        }
+                        match victory_shaders::fast_cache::precompile_container(&bytes) {
+                            Ok(true) => {
+                                counts[1].fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(false) => {
+                                let n = counts[0].fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(TRIM_EVERY) {
+                                    victory_core::arena::trim();
+                                } else {
+                                    victory_core::arena::trim_thread_soon();
+                                }
+                            }
+                            Err(_) => {
+                                counts[2].fetch_add(1, Ordering::Relaxed);
+                                victory_core::arena::trim_thread_soon();
+                            }
+                        }
+                        status.advance(1);
+                    }
+                });
+        }
+    });
+
+    status.finish();
+    #[cfg(unix)]
+    {
+        // SAFETY: read-only file mapping of `shaders.rpf`; drops linear-scan PTEs.
+        let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    }
+    drop(map);
+    victory_core::arena::trim();
+
+    tracing::info!(
+        total,
+        translated = counts[0].load(Ordering::Relaxed),
+        cached = counts[1].load(Ordering::Relaxed),
+        refused = counts[2].load(Ordering::Relaxed),
+        skipped = counts[3].load(Ordering::Relaxed),
+        stopped_early = status.stop_requested(),
+        threads,
+        ms = began.elapsed().as_millis() as u64,
+        "background shader precompilation finished"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enabled_with;
+
+    #[test]
+    fn enabled_policy_defaults_on_for_windowed_and_off_for_headless() {
+        assert!(enabled_with(None, true));
+        assert!(!enabled_with(None, false));
+        assert!(!enabled_with(Some("0"), true));
+        assert!(!enabled_with(Some("0"), false));
+        assert!(enabled_with(Some("1"), true));
+        assert!(enabled_with(Some("1"), false));
+        assert!(enabled_with(Some(" 1 "), false));
+    }
+}

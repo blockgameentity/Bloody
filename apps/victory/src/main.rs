@@ -15,6 +15,7 @@ mod args;
 mod census;
 mod descriptions;
 mod frames;
+mod hud;
 mod inspect;
 mod keybinds_ui;
 mod run;
