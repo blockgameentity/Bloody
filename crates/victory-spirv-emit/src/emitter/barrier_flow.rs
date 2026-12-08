@@ -45,13 +45,16 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     let barriers: Vec<usize> = (0..n)
         .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
         .collect();
-    if program.stage != HwStage::Cs || n < 2 || barriers.is_empty() || st.exits.len() != n {
+    if program.stage != HwStage::Cs || n < 2 || barriers.is_empty() {
         return BarrierFlow::None;
+    }
+    // What this pass cannot read stays on the machine (the safe side).
+    if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return BarrierFlow::Divergent;
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    let (divergent, ctrl) = divergent_branches(program, p, st, &succ, &ipdom);
-    let _ = divergent;
+    let ctrl = divergent_control(program, p, st, &succ, &ipdom);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
     }
@@ -135,15 +138,15 @@ fn control_dependent(
     ctrl
 }
 
-/// Blocks whose closing branch can send lanes of one workgroup different
-/// ways, and the blocks control dependent on them.
-fn divergent_branches(
+/// The blocks control dependent on a branch that can send lanes of one
+/// workgroup different ways.
+fn divergent_control(
     program: &NativeProgram,
     p: &Program,
     st: &Structured,
     succ: &[Vec<usize>],
     ipdom: &[usize],
-) -> (Vec<bool>, Vec<bool>) {
+) -> Vec<bool> {
     let n = p.blocks.len();
     let max = p
         .blocks
@@ -158,12 +161,20 @@ fn divergent_branches(
         .max()
         .map_or(0, |m| m as usize + 1);
     let mut tainted = vec![false; max + 1];
-    let tg_info = match &program.io {
-        StageIo::Cs(cs) => cs.system_sgprs().1,
-        _ => None,
+    // Workgroup-uniform inputs are the user SGPRs and the group ids. The
+    // thread-group-info SGPR (wave index in the group), SGPRs the hardware
+    // leaves uninitialized, VCC, M0, EXEC (a group's last wave may be
+    // partial) and SCC can differ between waves.
+    let (tg_info, initialized) = match &program.io {
+        StageIo::Cs(cs) => (cs.system_sgprs().1, cs.initialized_sgprs()),
+        _ => (None, 0),
     };
     for &(reg, v) in &p.inputs {
-        if matches!(reg, Reg::V(_)) || matches!((reg, tg_info), (Reg::S(s), Some(t)) if s == t) {
+        let hot = match reg {
+            Reg::S(s) => s >= initialized || Some(s) == tg_info,
+            Reg::V(_) | Reg::Scc => true,
+        };
+        if hot {
             tainted[v.0 as usize] = true;
         }
     }
@@ -210,7 +221,7 @@ fn divergent_branches(
             .collect();
         let next_ctrl = control_dependent(n, succ, ipdom, &next);
         if next == divergent && next_ctrl == ctrl {
-            return (divergent, ctrl);
+            return ctrl;
         }
         divergent = next;
         ctrl = next_ctrl;

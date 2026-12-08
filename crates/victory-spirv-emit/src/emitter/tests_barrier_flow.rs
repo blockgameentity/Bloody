@@ -26,7 +26,8 @@ fn program(words: &[u32]) -> NativeProgram {
         layout: vec![],
         used: vec![],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 1 << 11,
+            // 4 user SGPRs (s0..s3 workgroup-uniform), as a title program sets.
+            rsrc2: 1 << 11 | 4 << 1,
             threads: [64, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -130,6 +131,36 @@ fn lane_dependent_loop_with_a_barrier_stays_on_the_machine() {
         V_ADD_V4_1,
         V_CMP_GT_VCC_2_V4,
         0xBF87_FFFC, // s_cbranch_vccnz -4 -> the barrier
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    assert_eq!(shape(&p).0, 1);
+}
+
+#[test]
+fn barrier_under_an_uninitialized_sgpr_branch_stays_on_the_machine() {
+    // s8 is above the 4 user SGPRs: whatever the previous wave left, so it
+    // may differ between the waves of one group.
+    let p = program(&[
+        0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        0xBF85_0002, // s_cbranch_scc1 +2 -> end
+        S_BARRIER,
+        V_MOV_V1_0,
+        S_ENDPGM,
+    ]);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    assert_eq!(shape(&p).0, 1);
+}
+
+#[test]
+fn barrier_under_an_exec_count_branch_stays_on_the_machine() {
+    // The last wave of a group may start with a partial EXEC.
+    let p = program(&[
+        0xBE84_107E, // s_bcnt1_i32_b64 s4, exec
+        0xBF06_C004, // s_cmp_eq_u32 s4, 64
+        0xBF85_0002, // s_cbranch_scc1 +2 -> end
+        S_BARRIER,
+        V_MOV_V1_0,
         S_ENDPGM,
     ]);
     assert_eq!(flow(&p), BarrierFlow::Divergent);
