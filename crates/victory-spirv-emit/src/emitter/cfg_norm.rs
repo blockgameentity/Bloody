@@ -79,13 +79,30 @@ pub struct NormCfg {
     pub nodes: Vec<NormNode>,
     /// Number of synthetic `i32` exit-dispatch variables needed.
     pub num_exit_vars: usize,
-    /// [`node_cap`] of the input program.
+    /// Node cap of every transform: [`MAX_NORM_NODES`], or [`node_cap`] of
+    /// the input program when extended.
     cap: usize,
+    /// Loop-normalization passes: 16, or [`MAX_LOOP_PASSES`] when extended.
+    passes: usize,
 }
 
 impl NormCfg {
     /// Builds and normalizes a virtual CFG from the IR blocks and lane exits.
     pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+        Self::build_with(blocks, exits, false)
+    }
+
+    /// [`Self::build`], with `extended` loop normalization: every multi-exit
+    /// loop of a large program, not the first 16 within 768 nodes. Only a
+    /// retry: as the first attempt it made ~370 more pixel programs fail
+    /// validation archive-wide (their loops nest fine through trampolines
+    /// without an exit dispatcher), so the driver asks for it only after the
+    /// default nesting was refused.
+    pub fn build_with(
+        blocks: &[victory_shader::ir::Block],
+        exits: &[LaneExit],
+        extended: bool,
+    ) -> Self {
         let n = blocks.len();
         if n == 0 {
             return Self::default();
@@ -129,7 +146,8 @@ impl NormCfg {
         let mut cfg = NormCfg {
             nodes,
             num_exit_vars: 0,
-            cap: node_cap(n),
+            cap: if extended { node_cap(n) } else { MAX_NORM_NODES },
+            passes: if extended { MAX_LOOP_PASSES } else { 16 },
         };
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
         let mut cloned_insts = 0usize;
@@ -147,7 +165,7 @@ impl NormCfg {
     /// Transform 1: unify every multi-exit natural loop (`exits.len() >= 2`)
     /// through a single `SetExitVar` -> `TestExitVar` dispatcher outside the loop.
     fn normalize_multi_exit_loops(&mut self) {
-        for _ in 0..MAX_LOOP_PASSES {
+        for _ in 0..self.passes {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
@@ -242,7 +260,7 @@ impl NormCfg {
             }
             let extra_clones = preds[t].len() - 1;
             let cost = extra_clones * self.nodes[t].inst_cost;
-            if *cloned_insts + cost > budget || self.nodes.len() + extra_clones > MAX_NORM_NODES {
+            if *cloned_insts + cost > budget || self.nodes.len() + extra_clones > self.cap {
                 continue;
             }
             let template = self.nodes[t].clone();
@@ -332,7 +350,7 @@ impl NormCfg {
                         };
                         if cost > MAX_SPLIT_REGION_INSTS
                             || *cloned_insts + cost > budget
-                            || self.nodes.len() + region.len() > MAX_NORM_NODES
+                            || self.nodes.len() + region.len() > self.cap
                         {
                             continue;
                         }

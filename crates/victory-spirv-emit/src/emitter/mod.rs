@@ -335,6 +335,9 @@ pub(crate) struct Emitter<'a> {
     machine: Option<machine::Machine>,
     /// Whether to emit the state machine rather than nested control flow.
     pub(crate) use_machine: bool,
+    /// Nested emission over the extended loop normalization
+    /// ([`super::emitter::cfg_norm::NormCfg::build_with`]): the driver's retry.
+    pub(crate) extended_norm: bool,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -486,6 +489,7 @@ impl<'a> Emitter<'a> {
             edge_shim_labels: Vec::new(),
             machine: None,
             use_machine: false,
+            extended_norm: false,
             site: (0, 0),
             parameters: None,
             shared: None,
@@ -949,7 +953,7 @@ impl<'a> Emitter<'a> {
             }
             self.machine_tail(b, machine);
         } else {
-            self.cfg = structure::Structured::of(&self.ir.blocks, &self.st.exits);
+            self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.extended_norm);
             self.emit_structured(b);
         }
         // The last block's terminator is already written; a return after it

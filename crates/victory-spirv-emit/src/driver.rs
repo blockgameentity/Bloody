@@ -141,24 +141,19 @@ pub fn emit(
         // Structured first: it is what Vulkan likes best and what most programs
         // take. A module nothing has checked is only known to be a module; the
         // validator is what makes "emitted" mean "Vulkan will take it".
-        let (spirv, emitter) = assemble(program, p, st, io, res, false);
-        match emitter.gap.as_ref().map(gap_error) {
-            Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(e),
-            Some(Error::Unsupported { what, .. }) => what.to_owned(),
-            Some(other) => return Err(other),
-            None => match crate::validate::validate(&spirv).reason() {
-                None => return Ok(translation(program, spirv, emitter)),
-                Some(why) => {
-                    // `VICTORY_STRUCTURED_DUMP=<dir>`: the refused nested module,
-                    // for `spirv-dis` at the line the validator names.
-                    if let Some(dir) = std::env::var_os("VICTORY_STRUCTURED_DUMP") {
-                        let dir = std::path::PathBuf::from(dir);
-                        let _ = std::fs::create_dir_all(&dir);
-                        let name = format!("{:?}-{}-blocks.spv", program.stage, p.blocks.len());
-                        let _ = std::fs::write(dir.join(name), &spirv);
-                    }
-                    why.to_owned()
+        // The default nesting, then the extended loop normalization (every
+        // multi-exit loop of a large program, `cfg_norm::build_with`): a
+        // retry only, since as the first attempt it refused ~370 more programs.
+        match nested(program, p, st, io, res, false) {
+            Ok(done) => return Ok(done),
+            Err(Err(e)) => return Err(e),
+            Err(Ok(first)) => match nested(program, p, st, io, res, true) {
+                Ok(done) => {
+                    tracing::debug!(stage = ?program.stage, blocks = p.blocks.len(), "nested only with extended loop normalization");
+                    return Ok(done);
                 }
+                Err(Err(e)) => return Err(e),
+                Err(Ok(_)) => first,
             },
         }
     };
@@ -171,7 +166,7 @@ pub fn emit(
     // draw (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`),
     // so which programs fall back, and why, is worth a line.
     tracing::info!(stage = ?program.stage, blocks = p.blocks.len(), why = %why, "structured emission refused: the program runs as a state machine");
-    let (spirv, emitter) = assemble(program, p, st, io, res, true);
+    let (spirv, emitter) = assemble(program, p, st, io, res, true, false);
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
     }
@@ -185,6 +180,40 @@ pub fn emit(
             let _ = why;
             Err(Error::Invalid(second.to_owned()))
         }
+    }
+}
+
+/// One nested (structured) attempt: the translation, `Err(Ok(why))` when the
+/// state machine may still take the program, or `Err(Err(e))` for a gap no
+/// shape can express.
+fn nested(
+    program: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    extended: bool,
+) -> Result<Translation, Result<String, Error>> {
+    let (spirv, emitter) = assemble(program, p, st, io, res, false, extended);
+    match emitter.gap.as_ref().map(gap_error) {
+        Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => Err(Err(e)),
+        Some(Error::Unsupported { what, .. }) => Err(Ok(what.to_owned())),
+        Some(other) => Err(Err(other)),
+        None => match crate::validate::validate(&spirv).reason() {
+            None => Ok(translation(program, spirv, emitter)),
+            Some(why) => {
+                // `VICTORY_STRUCTURED_DUMP=<dir>`: the refused nested module,
+                // for `spirv-dis` at the line the validator names.
+                if let Some(dir) = std::env::var_os("VICTORY_STRUCTURED_DUMP") {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let tag = if extended { "-extended" } else { "" };
+                    let name = format!("{:?}-{}-blocks{tag}.spv", program.stage, p.blocks.len());
+                    let _ = std::fs::write(dir.join(name), &spirv);
+                }
+                Err(Ok(why.to_owned()))
+            }
+        },
     }
 }
 
@@ -232,6 +261,7 @@ fn assemble<'a>(
     io: &'a io::Io,
     res: &'a resource::Resources,
     use_machine: bool,
+    extended: bool,
 ) -> (Vec<u8>, crate::emitter::Emitter<'a>) {
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
@@ -257,6 +287,7 @@ fn assemble<'a>(
     }
     let mut emitter = crate::emitter::Emitter::new(program, p, st, io, res);
     emitter.use_machine = use_machine;
+    emitter.extended_norm = extended;
     // The emitter declares into this module and then writes its function
     // into the same one: two id spaces shared nothing but their numbers.
     emitter.declare(&mut module);
@@ -278,7 +309,7 @@ pub(crate) fn translate_with_registers(
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
     let st = st?;
-    let (spirv, emitter) = assemble(program, &p, &st, &io, &res, false);
+    let (spirv, emitter) = assemble(program, &p, &st, &io, &res, false, false);
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
     }

@@ -117,7 +117,12 @@ pub struct Structured {
 impl Structured {
     /// Computes the structured CFG plan from the IR blocks and lane exits.
     pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
-        let norm = NormCfg::build(blocks, exits);
+        Self::of_with(blocks, exits, false)
+    }
+
+    /// [`Self::of`] over [`NormCfg::build_with`]`(.., extended)`.
+    pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], extended: bool) -> Self {
+        let norm = NormCfg::build_with(blocks, exits, extended);
         let n = norm.nodes.len();
         if n == 0 {
             return Self::default();
@@ -324,7 +329,24 @@ impl Structured {
         let construct_contains_body = |c: Construct, u: usize| -> bool {
             let h = c.header();
             match c {
-                Construct::Loop(_) => loop_bodies[&h].contains(&u),
+                // SPIR-V's loop construct is every block the header dominates
+                // and the merge does not, which is wider than the natural body:
+                // a block that leaves the loop without reaching the back edge
+                // (`if (c) { tail; goto after_loop }`) is still inside it, so
+                // its edge to the loop's logical merge must go through the
+                // loop's effective merge. Judged by the natural body alone it
+                // went straight to the logical merge, and `spirv-val` refused
+                // the module ("exits the loop ... not via a structured exit"):
+                // `ps_light_proxy_conservative` then ran as a state machine.
+                Construct::Loop(_) => {
+                    loop_bodies[&h].contains(&u)
+                        || (strictly_dom(&dom, h, u)
+                            && loop_logical
+                                .get(&h)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|m| !bit_is_set(&dom[u], m)))
+                }
                 Construct::Selection(_) => {
                     strictly_dom(&dom, h, u)
                         && sel_logical
