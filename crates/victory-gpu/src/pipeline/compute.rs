@@ -139,6 +139,7 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     match make(&shaders, shader, lane) {
         Built::Done(made) => {
             let _ = slot.cell.set(made);
+            super::counters::publish_queues();
         }
         Built::Requeue(next, spirv_bytes) => {
             let binds = Arc::clone(&slot.binds);
@@ -161,13 +162,22 @@ fn shader_name(shader: &Shader) -> Option<String> {
     victory_shaders::names::name_of(&shader.hash().to_string())
 }
 
-/// `bytes`, pushed behind every normal shader when `name` is a ray-tracing one.
+/// `bytes`, pushed behind every normal shader when `name` is a ray-tracing,
+/// GPU-particle, or classified-scattering compute shader so tiled lighting,
+/// culling, and material masks always compile first (RT still compiles cleanly).
 fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
-    let rt = name.is_some_and(|n| {
+    let deferred = name.is_some_and(|n| {
         let n = n.to_ascii_lowercase();
-        n.contains("raytracing") || n.contains("rtshadow")
+        n.contains("raytracing")
+            || n.contains("rtshadow")
+            || n.contains("sr_tracing")
+            || n.contains("sr_denoising")
+            || n.contains("cs_raymiss")
+            || n.contains("gpuparticleupdate")
+            || n.contains("gpuparticleemit")
+            || n.contains("scattering_transmittance_system:cs_gather_classified_")
     });
-    if rt { bytes.saturating_add(RAYTRACING_PENALTY) } else { bytes }
+    if deferred { bytes.saturating_add(RAYTRACING_PENALTY) } else { bytes }
 }
 
 fn queue_priority(shader: &Shader, bytes: usize) -> usize {
@@ -310,13 +320,23 @@ mod tests {
         let big = 400 * 1024;
         let lighting = rt_adjusted(Some("tiled_lighting:CS_ClusterLightsWorldSpace"), big);
         let cull = rt_adjusted(Some("InstanceCulling:CS_Tree_BatchCull"), big);
-        let rt = rt_adjusted(Some("raytracing:CS_RaytracingResolve_Reflections"), 16 * 1024);
-        let shadows = rt_adjusted(Some("rtdirectionalshadows:CS_RTShadowTrace"), 16 * 1024);
         assert_eq!(lighting, big);
         assert_eq!(cull, big);
         assert_eq!(rt_adjusted(None, big), big);
-        // Even a much smaller RT shader sorts after a bigger non-RT one.
-        assert!(rt > lighting && rt > cull && shadows > lighting);
+        // Even a much smaller RT/particle/scattering shader sorts after a bigger lighting/culling one.
+        for deferred in [
+            "raytracing:CS_RaytracingResolve_Reflections",
+            "rtdirectionalshadows:CS_RTShadowTrace",
+            "sr_tracing:CS_Trace",
+            "sr_denoising:CS_Denoise",
+            "CS_RayMiss_Primary",
+            "GpuParticleUpdate_Main",
+            "GpuParticleEmit_Sparks",
+            "scattering_transmittance_system:CS_Gather_Classified_High",
+        ] {
+            let p = rt_adjusted(Some(deferred), 16 * 1024);
+            assert!(p > lighting && p > cull, "{deferred} should queue behind lighting/culling");
+        }
     }
 
     #[test]

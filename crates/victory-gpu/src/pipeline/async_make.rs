@@ -184,6 +184,26 @@ pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool
     }
 }
 
+/// Whether a shader name belongs to a critical world lighting, GBuffer, TAA2,
+/// or sky graphics pass that should jump ahead of particles/shadows/secondary
+/// passes on graphics lanes.
+pub(crate) fn is_critical_world_graphics(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("vs_tiledlighting")
+        || n.contains("tl_ps_pbr_")
+        || n.contains("ps_deferredtextured")
+        || n.contains("ms_vs_transformd")
+        || n.contains("ps_taa2_")
+        || n.contains("ps_sky_")
+}
+
+/// Queue priority for a graphics pipeline on `FastGraphics`/`Graphics`/`GiantGraphics`:
+/// critical world lighting/GBuffer/TAA2/sky get priority `0`, while other
+/// pipelines sort by SPIR-V size (`>= 1`).
+pub(crate) fn graphics_priority(critical: bool, spirv_bytes: usize) -> usize {
+    if critical { 0 } else { spirv_bytes.max(1) }
+}
+
 /// Returns a heavier lane to re-queue onto when `combined_spirv_bytes` exceeds
 /// `current`'s tier, or `None` when `current` should compile the pipeline now.
 pub(crate) fn graphics_next_tier(

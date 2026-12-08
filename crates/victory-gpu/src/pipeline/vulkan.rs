@@ -266,14 +266,17 @@ pub(crate) fn bind_for(
                     } else {
                         super::async_make::Lane::Graphics
                     };
+                    let critical = is_critical_graphics_shaders(&shaders);
                     let job = Box::new(move || {
                         let complete = slot_job.completion();
                         build_async(slot_job, shaders, color, depth, topology, elements, initial_lane, complete);
                     });
-                    if post_or_present || lighting_or_sky {
+                    if post_or_present || lighting_or_sky || (non_mesh && critical) {
                         super::async_make::submit_front(job);
                     } else if non_mesh {
                         super::async_make::submit_to(super::async_make::Lane::FastGraphics, job);
+                    } else if critical {
+                        super::async_make::submit_prioritized(super::async_make::Lane::Graphics, 0, job);
                     } else {
                         super::async_make::submit_to(super::async_make::Lane::Graphics, job);
                     }
@@ -316,6 +319,14 @@ fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
         .sum()
 }
 
+fn is_critical_graphics_shaders(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| {
+        victory_shaders::names::name_of(&s.hash().to_string())
+            .as_deref()
+            .is_some_and(super::async_make::is_critical_world_graphics)
+    })
+}
+
 /// Worker half of an async graphics compile: measures combined SPIR-V size and
 /// re-queues medium/giant pipelines onto `Lane::Graphics` / `Lane::GiantGraphics`
 /// so slow compiles never starve `FastGraphics` or normal graphics lanes.
@@ -335,9 +346,13 @@ fn build_async(
         .iter()
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh) {
+        let priority = super::async_make::graphics_priority(
+            is_critical_graphics_shaders(&shaders),
+            spirv_bytes,
+        );
         super::async_make::submit_prioritized(
             next_lane,
-            spirv_bytes,
+            priority,
             Box::new(move || {
                 build_async(slot, shaders, color, depth, topology, elements, next_lane, complete);
             }),

@@ -156,16 +156,7 @@ fn json(s: &Seen) -> String {
     format!("{{{}}}", body.join(","))
 }
 
-/// Writes the totals where `VICTORY_PIPELINE_STATS` says, and to the log at
-/// each power of two keys. Called after the miss's pipeline is made, so
-/// `made` and `refused` are current.
-pub(super) fn publish() {
-    let guard = SEEN.lock();
-    let Some(s) = guard.as_ref() else { return };
-    let text = json(s);
-    if s.keys.is_power_of_two() {
-        tracing::info!(keys = s.keys, counters = %text, "pipeline key counters");
-    }
+fn write_stats_file(text: &str) {
     if let Some(path) = std::env::var_os("VICTORY_PIPELINE_STATS") {
         // Written beside and renamed over, so a reader that arrives mid-write
         // (or a SIGKILL during it) sees the previous complete file.
@@ -177,6 +168,27 @@ pub(super) fn publish() {
     }
 }
 
+/// Writes the totals where `VICTORY_PIPELINE_STATS` says, and to the log at
+/// each power of two keys. Called after the miss's pipeline is made, so
+/// `made` and `refused` are current.
+pub(super) fn publish() {
+    let guard = SEEN.lock();
+    let Some(s) = guard.as_ref() else { return };
+    let text = json(s);
+    if s.keys.is_power_of_two() {
+        tracing::info!(keys = s.keys, counters = %text, "pipeline key counters");
+    }
+    write_stats_file(&text);
+}
+
+/// Refreshes `VICTORY_PIPELINE_STATS` with current live queue depths (e.g. as
+/// compute lanes drain) without re-logging the power-of-two graphics line.
+pub(super) fn publish_queues() {
+    let guard = SEEN.lock();
+    let Some(s) = guard.as_ref() else { return };
+    write_stats_file(&json(s));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +198,7 @@ mod tests {
         let text = json(&Seen::default());
         assert!(text.starts_with("{\"lookups\":") && text.ends_with('}'));
         assert!(text.contains("\"keys\":0,"));
+        assert!(text.contains("\"queue_giant_compute\":"));
         assert!(!text.contains('['));
     }
 }
