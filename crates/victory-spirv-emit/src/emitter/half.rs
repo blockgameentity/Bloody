@@ -158,6 +158,9 @@ impl<'a> Emitter<'a> {
             _ => {}
         }
         // The compares are not here: `compare.rs` reads their halves.
+        if let Some(result) = self.half_native_f16_op(b, inst, v, dst, stem)? {
+            return Ok(result);
+        }
         if let Some(result) = self.half_float_op(b, inst, v, dst, stem)? {
             return self.finish_half_float(b, inst, v, dst, result);
         }
@@ -166,7 +169,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The `op_sel` bit of source `at`: the half it reads.
-    fn opsel(&self, v: &Valu, at: usize) -> bool {
+    pub(super) fn opsel(&self, v: &Valu, at: usize) -> bool {
         v.opsel >> at & 1 != 0
     }
 
@@ -316,11 +319,10 @@ impl<'a> Emitter<'a> {
         b: &mut Builder,
         inst: &Inst,
         v: &Valu,
-        dst: Reg,
+        _dst: Reg,
         stem: &str,
     ) -> Result<Option<Id>, Error> {
         let f32_ = self.types.f32_;
-        let bool_ = self.types.bool_;
         let Some(op) = stem.strip_suffix("_f16") else {
             return Ok(None);
         };
@@ -353,47 +355,11 @@ impl<'a> Emitter<'a> {
                 _ => return Err(unsupported(inst)),
             }));
         }
-        let operand = |this: &mut Self, b: &mut Builder, at: usize| this.half_f32(b, inst, v, at);
         Ok(Some(match op {
-            "add" | "sub" | "subrev" | "mul" | "max" | "min" => {
-                let a = operand(self, b, 0)?;
-                let c = operand(self, b, 1)?;
-                match op {
-                    "add" => b.fadd(f32_, a, c),
-                    "sub" => b.fsub(f32_, a, c),
-                    "subrev" => b.fsub(f32_, c, a),
-                    "mul" => b.fmul(f32_, a, c),
-                    "max" => self.glsl(b, f32_, Glsl::NMax, &[a, c]),
-                    _ => self.glsl(b, f32_, Glsl::NMin, &[a, c]),
-                }
-            }
-            "fma" | "mad" | "fmamk" | "fmaak" => {
-                let a = operand(self, b, 0)?;
-                let c = operand(self, b, 1)?;
-                let d = operand(self, b, 2)?;
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
-            }
-            // `D = S0 * S1 + D`: the accumulator is the destination's low half.
-            "fmac" => {
-                let a = operand(self, b, 0)?;
-                let c = operand(self, b, 1)?;
-                let old = inst.read(dst).and_then(|value| self.load_i32(b, value));
-                let accumulator = match old {
-                    Some(old) => {
-                        let old = b.bitcast(self.types.u32_, old);
-                        let mask = b.constant_u32(0xFFFF);
-                        let field = b.bitwise_and(self.types.u32_, old, mask);
-                        self.unpack_half(b, field)
-                    }
-                    None => b.constant_f32(0.0),
-                };
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, accumulator])
-            }
             "min3" | "max3" | "med3" => {
-                let a = operand(self, b, 0)?;
-                let c = operand(self, b, 1)?;
-                let d = operand(self, b, 2)?;
-                let _ = bool_;
+                let a = self.half_f32(b, inst, v, 0)?;
+                let c = self.half_f32(b, inst, v, 1)?;
+                let d = self.half_f32(b, inst, v, 2)?;
                 self.three(b, &format!("v_{op}_f32"), a, c, d, true)
             }
             _ => return Ok(None),

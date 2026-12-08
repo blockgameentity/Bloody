@@ -199,6 +199,22 @@ pub(super) fn exec(
             }
             out(at)
         }
+        82 => {
+            fn insert(target: &mut Val, path: &[u32], value: Val) {
+                match path.split_first() {
+                    None => *target = value,
+                    Some((&k, rest)) => {
+                        let Val::Comp(parts) = target else {
+                            panic!("insert into a scalar")
+                        };
+                        insert(&mut parts[k as usize], rest, value);
+                    }
+                }
+            }
+            let mut composite = v(3);
+            insert(&mut composite, &o[4..], v(2));
+            out(composite)
+        }
         83 => out(v(2)),
         124 => out(match (&types[&ty], v(2)) {
             (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
@@ -458,6 +474,7 @@ fn glsl_half(which: u32, a: &[Val]) -> Val {
     let h = |k: usize| a[k].h();
     let f = |k: usize| f16_to_f32(u32::from(h(k)));
     Val::Half(match which {
+        4 => h(0) & 0x7FFF,
         37 | 79 => {
             let (fa, fb) = (f(0), f(1));
             if fa.is_nan() {

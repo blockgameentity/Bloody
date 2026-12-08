@@ -261,3 +261,77 @@ fn half_dot_product() {
     ]);
     assert_eq!(r.f(3), 11.5);
 }
+
+#[test]
+fn scalar_f16_modifiers_opsel_omod_clamp() {
+    // v_add_f16 with abs(src0) + neg(src1) and omod=*2: (|-2.0| + -1.0) * 2 = 2.0 (0x4000).
+    let r = run(&[
+        mov(0, 0xC000), // -2.0h
+        mov(1, ONE_HALF),
+        vop3m(
+            0x132,
+            2,
+            [V0, V1, 128],
+            Mods {
+                abs: 0b001,
+                neg: 0b010,
+                omod: 1,
+                ..Mods::default()
+            },
+        ),
+    ]);
+    assert_eq!(r.v(2), TWO_HALF);
+
+    // v_fma_f16 with abs+neg on src0 (-|2.0| = -2.0), opsel[3]=1 (write high, keep low),
+    // and clamp: (-2.0 * -1.0 + -0.5) = 1.5 -> clamped to 1.0 (0x3C00) in high half.
+    let r = run(&[
+        mov(0, TWO_HALF),
+        mov(1, 0xBC00), // -1.0h
+        mov(2, 0xB800), // -0.5h
+        mov(3, 0xDEAD_1234),
+        vop3m(
+            0x34B,
+            3,
+            [V0, V1, V2],
+            Mods {
+                abs: 0b001,
+                neg: 0b001,
+                clamp: true,
+                opsel: 0b1000,
+                ..Mods::default()
+            },
+        ),
+    ]);
+    assert_eq!(r.v(3), (ONE_HALF << 16) | 0x1234);
+}
+
+#[test]
+fn perm_b32_const_selector_fast_path() {
+    let perm_vop3_lit = |dst: u32, s0: u32, s1: u32, lit: u32| -> Vec<u32> {
+        vec![
+            0xD400_0000 | (0x344 << 16) | dst,
+            s0 | (s1 << 9) | (255 << 18),
+            lit,
+        ]
+    };
+    let s0 = 0x8172_6354u32; // bit 31 = 1, bit 15 = 0
+    let s1 = 0x1234_89ABu32; // bit 31 = 0, bit 15 = 1
+    let cases: &[(u32, u32)] = &[
+        (0x0C06_0500, 0x0072_63AB), // mesh vertex unpack pattern
+        (0x0504_0100, 0x6354_89AB), // pack low halves
+        (0x0C0C_0706, 0x0000_8172), // high 16 bits of S0
+        (0x0302_0100, s1),          // identity S1
+        (0x0706_0504, s0),          // identity S0
+        (0x0808_0100, 0xFFFF_89AB), // sign-extend S1 bit 15 (1)
+        (0x0B0A_0908, 0xFF00_00FF), // all 4 sign selectors
+        (0x0C0C_0C0C, 0x0000_0000), // all zeros
+        (0x0D0E_0F10, 0xFFFF_FFFF), // all 0xFF
+    ];
+    for &(sel, want) in cases {
+        let r = run(&[mov(0, s0), mov(1, s1), perm_vop3_lit(2, V0, V1, sel)]);
+        assert_eq!(r.v(2), want, "v_perm_b32 literal sel={sel:#010x}");
+    }
+    // Inline integer constant selector: 0 (Const(128) = 0x0000_0000 -> splat byte 0 of S1).
+    let r = run(&[mov(0, s0), mov(1, s1), vop3(0x344, 2, [V0, V1, 128])]);
+    assert_eq!(r.v(2), 0xABAB_ABAB);
+}
