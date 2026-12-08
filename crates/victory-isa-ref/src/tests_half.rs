@@ -327,24 +327,27 @@ fn packed_integer_arithmetic_wraps_at_sixteen_bits() {
 }
 
 #[test]
-fn packed_shift_counts_of_sixteen_or_more() {
-    // The count is the first source of a `*rev` shift, and 16 or more zeroes
-    // (or fills) instead of wrapping round to a shift by 0.
+fn packed_shift_counts_mask_to_four_bits() {
+    // RDNA2 VOP3P 16-bit shifts mask the per-lane count to `S0[3:0]` (& 15).
     for count in [16u16, 17, 31, 0xffff] {
+        let shift = count & 15;
         let c = half::pack(count, count);
         assert_eq!(
-            pk(Op::VPkLshlrevB16, c, half::pack(0xffff, 0xffff)),
-            0,
+            pk(Op::VPkLshlrevB16, c, half::pack(0xffff, 0x1234)),
+            half::pack(0xffffu16 << shift, 0x1234u16 << shift),
             "shl {count}"
         );
         assert_eq!(
-            pk(Op::VPkLshrrevB16, c, half::pack(0xffff, 0xffff)),
-            0,
+            pk(Op::VPkLshrrevB16, c, half::pack(0xffff, 0x1234)),
+            half::pack(0xffffu16 >> shift, 0x1234u16 >> shift),
             "lshr {count}"
         );
         assert_eq!(
             pk(Op::VPkAshrrevI16, c, half::pack(0x8000, 0x7fff)),
-            half::pack(0xffff, 0),
+            half::pack(
+                ((0x8000u16 as i16) >> shift) as u16,
+                ((0x7fffu16 as i16) >> shift) as u16,
+            ),
             "ashr {count}"
         );
     }

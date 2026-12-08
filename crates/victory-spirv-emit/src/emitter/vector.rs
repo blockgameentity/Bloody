@@ -187,10 +187,12 @@ impl<'a> Emitter<'a> {
                 let size = b.bitwise_and(u32_, size_bits, thirty_one);
                 let offset = b.bitwise_and(u32_, offset_bits, thirty_one);
                 let zero = b.constant_u32(0);
+                let one_u = b.constant_u32(1);
                 let empty = b.iequal(bool_, size, zero);
+                let safe_size = b.select(u32_, empty, one_u, size);
                 let all = b.constant_u32(!0u32);
                 let thirty_two = b.constant_u32(32);
-                let below = b.isub(u32_, thirty_two, size);
+                let below = b.isub(u32_, thirty_two, safe_size);
                 let reach = b.shift_right_logical(u32_, all, below);
                 let mask = b.select(u32_, empty, zero, reach);
                 let shifted = b.shift_left(u32_, mask, offset);
@@ -387,11 +389,13 @@ impl<'a> Emitter<'a> {
                 let a = self.src_bits(b, inst, &v, 0);
                 self.glsl(b, i32_, Glsl::FindILsb, &[a])
             }
-            // `v_add_lshl_u32`: `(a + b) << c`, an address in one instruction.
+            // `v_add_lshl_u32`: `(a + b) << (c & 31)`, an address in one instruction.
             "v_add_lshl_u32" => {
                 let a = self.src_bits(b, inst, &v, 0);
                 let c = self.src_bits(b, inst, &v, 1);
-                let shift = self.src_bits(b, inst, &v, 2);
+                let raw = self.src_bits(b, inst, &v, 2);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 let sum = b.iadd(i32_, a, c);
                 b.shift_left(i32_, sum, shift)
             }
@@ -452,8 +456,10 @@ impl<'a> Emitter<'a> {
             // and sent every glyph quad of a string but one off the screen.
             "v_lshl_add_u32" => {
                 let value = self.src_bits(b, inst, &v, 0);
-                let shift = self.src_bits(b, inst, &v, 1);
+                let raw = self.src_bits(b, inst, &v, 1);
                 let extra = self.src_bits(b, inst, &v, 2);
+                let mask31 = b.constant_i32(31);
+                let shift = b.bitwise_and(i32_, raw, mask31);
                 let shifted = b.shift_left(i32_, value, shift);
                 b.iadd(i32_, shifted, extra)
             }

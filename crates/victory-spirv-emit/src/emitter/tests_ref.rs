@@ -61,11 +61,6 @@ fn identity(w: [u32; 3]) -> [u32; 3] {
     w
 }
 
-/// `v_bfe_*`'s offset and width as the single control word the oracle reads.
-fn bfe_control(w: [u32; 3]) -> [u32; 3] {
-    [w[0], (w[2] & 0x1f) << 16 | (w[1] & 0x1f), 0]
-}
-
 fn vgpr(name: &'static str, opcode: u32, op: Op, mask: [u32; 3]) -> Case {
     Case {
         name,
@@ -109,24 +104,9 @@ fn cases() -> Vec<Case> {
         vgpr("v_alignbit_b32", 0x14e, Op::VAlignbitB32, [u32::MAX, u32::MAX, 63]),
         vgpr("v_alignbyte_b32", 0x14f, Op::VAlignbyteB32, [u32::MAX, u32::MAX, 3]),
         vgpr("v_perm_b32", 0x344, Op::VPermB32, [u32::MAX; 3]),
+        vgpr("v_bfe_u32", 0x148, Op::VBfeU32, [u32::MAX, 0x1f, 0x1f]),
+        vgpr("v_bfe_i32", 0x149, Op::VBfeI32, [u32::MAX, 0x1f, 0x1f]),
     ];
-    // `v_bfe_*`: the emitter reads three sources, the oracle one control word.
-    for (name, opcode, op) in [
-        ("v_bfe_u32", 0x148, Op::VBfeU32),
-        ("v_bfe_i32", 0x149, Op::VBfeI32),
-    ] {
-        out.push(Case {
-            name,
-            words: vop3(opcode, DST, [V0, V1, V2]),
-            op,
-            sources: 3,
-            oracle_sources: 2,
-            oracle: bfe_control,
-            mask: [u32::MAX, 0x1f, 0x1f],
-            preset_vcc: false,
-            kind: Kind::Vgpr,
-        });
-    }
     for (name, opcode, op) in [
         // `v_cmp_f_*`/`v_cmp_t_*` are absent here: the emitter refuses them, so
         // there is no arithmetic to compare (see the report on this module).

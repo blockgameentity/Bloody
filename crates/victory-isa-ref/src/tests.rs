@@ -38,28 +38,28 @@ fn wave(op: Op, sources: &[Source], exec: u64, before: &Lanes) -> Lanes {
     mask::merge(exec, before, &after)
 }
 
-// --- shifts: a count of 32 or more is not a masked count -------------------
+// --- shifts: RDNA2 masks 32-bit shift counts to the low 5 bits (& 31) ------
 
 #[test]
-fn shifts_of_32_or_more_saturate() {
-    // lshr: zero.
-    assert_eq!(lane(Op::VLshrrevB32, &[32, 0xffff_ffff], 0), 0);
-    assert_eq!(lane(Op::VLshrrevB32, &[33, 0xffff_ffff], 0), 0);
-    // shl: zero.
-    assert_eq!(lane(Op::VLshlrevB32, &[32, 0xffff_ffff], 0), 0);
+fn shifts_mask_count_to_five_bits() {
+    // lshr: count & 31.
+    assert_eq!(lane(Op::VLshrrevB32, &[32, 0xffff_ffff], 0), 0xffff_ffff);
+    assert_eq!(lane(Op::VLshrrevB32, &[33, 0xffff_ffff], 0), 0x7fff_ffff);
+    // shl: count & 31.
+    assert_eq!(lane(Op::VLshlrevB32, &[32, 0xffff_ffff], 0), 0xffff_ffff);
     assert_eq!(
         lane(Op::VLshlrevB32, &[0xffff_ffff, 1], 0),
-        0,
-        "count is the full value"
+        INT_MIN,
+        "0xffff_ffff & 31 == 31"
     );
-    // ashr: the sign bit fills.
-    assert_eq!(lane(Op::VAshrrevI32, &[32, 0xffff_ffff], 0) as i32, -1);
-    assert_eq!(lane(Op::VAshrrevI32, &[64, INT_MIN], 0), 0xffff_ffff);
-    assert_eq!(lane(Op::VAshrrevI32, &[32, 0x7fff_ffff], 0), 0);
+    // ashr: count & 31.
+    assert_eq!(lane(Op::VAshrrevI32, &[32, 0x8000_0001], 0), 0x8000_0001);
+    assert_eq!(lane(Op::VAshrrevI32, &[64, INT_MIN], 0), INT_MIN);
+    assert_eq!(lane(Op::VAshrrevI32, &[33, 0x7fff_ffff], 0), 0x3fff_ffff);
     // The scalar forms follow the same rule.
-    assert_eq!(one(Op::SLshrB32, &[0xffff_ffff, 32]), 0);
-    assert_eq!(one(Op::SLshlB32, &[0xffff_ffff, 32]), 0);
-    assert_eq!(one(Op::SAshrI32, &[0xffff_ffff, 32]) as i32, -1);
+    assert_eq!(one(Op::SLshrB32, &[0xffff_ffff, 32]), 0xffff_ffff);
+    assert_eq!(one(Op::SLshlB32, &[0xffff_ffff, 32]), 0xffff_ffff);
+    assert_eq!(one(Op::SAshrI32, &[0x8000_0001, 32]), 0x8000_0001);
     assert_eq!(one(Op::SAshrI32, &[INT_MIN, 31]), 0xffff_ffff);
 }
 
@@ -151,25 +151,27 @@ fn bitwise_ops_on_alternating_patterns() {
 fn bitfield_extract_insert_and_field_mask() {
     // offset 0, width 16 of 0x0000abcd, signed: the top bit of the field is set.
     let control = 16 << 16;
-    assert_eq!(lane(Op::VBfeU32, &[0x0000_abcd, control], 0), 0xabcd);
-    assert_eq!(lane(Op::VBfeI32, &[0x0000_abcd, control], 0), 0xffff_abcd);
+    assert_eq!(lane(Op::VBfeU32, &[0x0000_abcd, 0, 16], 0), 0xabcd);
+    assert_eq!(lane(Op::VBfeI32, &[0x0000_abcd, 0, 16], 0), 0xffff_abcd);
     assert_eq!(one(Op::SBfeU32, &[0x0000_abcd, control]), 0xabcd);
     assert_eq!(one(Op::SBfeI32, &[0x0000_abcd, control]), 0xffff_abcd);
     // shift `a` right by 4, size 4
-    let control = (4 << 16) | 4;
-    assert_eq!(lane(Op::VBfeU32, &[0x0000_00f0, control], 0), 0xf);
-    assert_eq!(lane(Op::VBfeI32, &[0x0000_00f0, control], 0), 0xffff_ffff);
-    // size 0 extracts nothing; size >= 32 is sign-extended as the whole word.
-    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 0], 0), 0);
-    assert_eq!(
-        lane(Op::VBfeU32, &[0xffff_ffff, 0x7f << 16], 0),
-        0xffff_ffff
-    );
-    // v_bfm_b32(size, offset)
+    assert_eq!(lane(Op::VBfeU32, &[0x0000_00f0, 4, 4], 0), 0xf);
+    assert_eq!(lane(Op::VBfeI32, &[0x0000_00f0, 4, 4], 0), 0xffff_ffff);
+    // size 0 extracts nothing; v_bfe masks width to 5 bits, s_bfe caps 7-bit width at 32.
+    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 0, 0], 0), 0);
+    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 0, 32], 0), 0);
+    assert_eq!(one(Op::SBfeU32, &[0xffff_ffff, 0x7f << 16]), 0xffff_ffff);
+    // offset + width >= 32: signed BFE arithmetic-shifts from bit 31 of S0.
+    assert_eq!(lane(Op::VBfeI32, &[0x8000_0000, 24, 16], 0), 0xffff_ff80);
+    assert_eq!(one(Op::SBfeI32, &[0x8000_0000, (16 << 16) | 24]), 0xffff_ff80);
+    // v_bfm_b32(size, offset): size and offset are both masked to 5 bits (& 31).
     assert_eq!(lane(Op::VBfmB32, &[8, 8], 0), 0x0000_ff00);
-    assert_eq!(lane(Op::VBfmB32, &[32, 0], 0), 0xffff_ffff);
+    assert_eq!(lane(Op::VBfmB32, &[32, 0], 0), 0);
+    assert_eq!(lane(Op::VBfmB32, &[33, 4], 0), 0x0000_0010);
     assert_eq!(lane(Op::VBfmB32, &[0, 5], 0), 0);
     assert_eq!(one(Op::SBfmB32, &[4, 28]), 0xf000_0000);
+    assert_eq!(one(Op::SBfmB32, &[32, 0]), 0);
     // v_bfi_b32(mask, insert, keep): `(S0 & S1) | (~S0 & S2)`, so the *first*
     // source is the mask.
     assert_eq!(
@@ -288,8 +290,8 @@ fn shift_add_is_shift_of_the_first_source() {
     assert_eq!(lane(Op::VLshlAddU32, &[1, 4, 3], 0), 19);
     assert_eq!(
         lane(Op::VLshlAddU32, &[1, 32, 7], 0),
-        7,
-        "shift 32 zeroes the shifted term"
+        8,
+        "shift 32 masks to 0: (1 << 0) + 7 = 8"
     );
     assert_eq!(lane(Op::VLshlAddU32, &[0xffff_ffff, 0, 1], 0), 0);
     assert_eq!(lane(Op::VAddLshlU32, &[0xffff_ffff, 1, 1], 0), 0);

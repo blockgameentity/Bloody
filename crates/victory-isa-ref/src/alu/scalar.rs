@@ -1,8 +1,8 @@
 //! Scalar (uniform) instructions: SOP1, SOP2 and SOPC.
 
 use crate::bits::{
-    absdiff_i32, ashr32, ashr64, bfe, bfm_b32, lshr32, lshr64, reverse_bits32, shl32, shl64,
-    sign_extend,
+    absdiff_i32, ashr32, ashr64, bfe, bfe_i32, bfe_u32, bfm_b32, lshr32, lshr64, reverse_bits32,
+    shl32, shl64, sign_extend,
 };
 use crate::op::Op;
 use crate::run::{Field, Operands, Outputs};
@@ -46,8 +46,8 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         SMovB32 => (a, None),
         SNotB32 => (!a, None),
         SBreveB32 => (reverse_bits32(a), None),
-        // `s_cselect_b32` takes the second source when SCC is set.
-        SCselectB32 => (if operands.scc { b } else { a }, None),
+        // `s_cselect_b32` takes the first source when SCC is set (`SCC ? S0 : S1`).
+        SCselectB32 => (if operands.scc { a } else { b }, None),
         // `s_absdiff_i32` sets SCC when the second source is unsigned-greater
         // than the first, and answers all-ones when the difference is
         // `INT_MIN`'s magnitude.
@@ -108,12 +108,11 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
 
         SBfeU32 => {
             let (offset, size) = bfe(b);
-            (lshr32(a, offset) & bfm_b32(size, 0), None)
+            (bfe_u32(a, offset, size), None)
         }
         SBfeI32 => {
             let (offset, size) = bfe(b);
-            let field = lshr32(a, offset) & bfm_b32(size, 0);
-            (sign_extend(field, size), None)
+            (bfe_i32(a, offset, size), None)
         }
         SBfmB32 => (bfm_b32(a, b), None),
         // `s_mul_hi_*`: the high word of the 64-bit product, unsigned and

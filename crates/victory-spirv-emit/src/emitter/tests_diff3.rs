@@ -187,9 +187,7 @@ fn differential_float_trig_nan_and_vop3_mods() {
             break;
         }
         let (gld, _, _) = run_emitted(&[mov(0, bits), mov(1, 3u32), vop3(0x362, DST, [V0, V1, 128])]);
-        // Note: `victory-isa-ref` takes `(exponent, value)` in `VLdexpF32`,
-        // whereas RDNA2 hardware `v_ldexp_f32` takes `(src0=value, src1=exponent)`.
-        let (wld, _) = oracle_vec(Op::VLdexpF32, &[3, bits]);
+        let (wld, _) = oracle_vec(Op::VLdexpF32, &[bits, 3]);
         if !float_bits_eq(gld, wld) {
             mismatches.push(format!("v_ldexp_f32({x}, 3): got {gld:#x} want {wld:#x}"));
             break;

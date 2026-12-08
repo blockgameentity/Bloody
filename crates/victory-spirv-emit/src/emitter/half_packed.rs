@@ -91,17 +91,7 @@ impl<'a> Emitter<'a> {
                 let field = self.half_field(b, inst, v, at, from_high);
                 operands.push(self.widen16(b, field, signed && !(is_shift && at == 0)));
             }
-            let mut res = self.int16(b, inst, op, signed, &operands)?;
-            if is_shift {
-                let in_range = b.ult(self.types.bool_, operands[0], sixteen);
-                let fill = if op == "ashrrev" {
-                    let thirty_one = b.constant_u32(31);
-                    b.shift_right_arithmetic(u32_, operands[1], thirty_one)
-                } else {
-                    b.constant_u32(0)
-                };
-                res = b.select(u32_, in_range, res, fill);
-            }
+            let res = self.int16(b, inst, op, signed, &operands)?;
             *slot = Some(res);
         }
         let [Some(low), Some(high)] = parts else {

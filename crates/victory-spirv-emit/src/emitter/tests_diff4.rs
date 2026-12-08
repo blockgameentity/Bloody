@@ -208,6 +208,36 @@ fn differential_scalar_carry_and_cmp() {
             }
         }
     }
+    // 1b. `s_subb_u32` borrow-out regression: check SCC directly when
+    // `a == c && scc_in == 1` (must borrow) and `c == 0 && a > 0 && scc_in == 1`
+    // (must NOT borrow).
+    for &(a, c, scc_in) in &[
+        (0u32, 0u32, false),
+        (0, 0, true),
+        (5, 5, true),
+        (5, 0, true),
+        (5, 4, true),
+        (4, 5, false),
+    ] {
+        // Seed SCC via `s_sub_u32`: `0 - 1` sets SCC=1, `0 - 0` sets SCC=0.
+        let seed_rhs = if scc_in { 1u32 } else { 0u32 };
+        let (_, _, got, _, got_scc) = run_emitted(&[
+            smov(S0, 0),
+            smov(S1, seed_rhs),
+            sop2(0x01, SDST + 1, S0, S1), // s_sub_u32 -> sets SCC = scc_in
+            smov(S2, a),
+            smov(S3, c),
+            sop2(0x05, SDST, S2, S3), // s_subb_u32
+        ]);
+        let (p, b1) = a.overflowing_sub(c);
+        let (want, b2) = p.overflowing_sub(u32::from(scc_in));
+        let want_scc = u32::from(b1 || b2);
+        if got != want || got_scc != want_scc {
+            mismatches.push(format!(
+                "s_subb_u32({a:#x}, {c:#x}, scc={scc_in}): got ({got:#x}, {got_scc}) want ({want:#x}, {want_scc})"
+            ));
+        }
+    }
 
     // 2. s_absdiff_i32 (0x2c)
     'abs_outer: for &a in &edges {

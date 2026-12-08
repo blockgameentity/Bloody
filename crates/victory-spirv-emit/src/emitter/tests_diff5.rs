@@ -192,7 +192,18 @@ fn differential_scalar_bitwise_and_64bit_ops() {
 
     // 5. s_bfe_u64 (0x29) & s_bfe_i64 (0x2a)
     let val64 = 0x8000_abcd_1234_5678u64;
-    for &(off, width) in &[(0u32, 0u32), (0, 16), (4, 8), (28, 12), (32, 16), (48, 16), (0, 64), (16, 48)] {
+    for &(off, width) in &[
+        (0u32, 0u32),
+        (0, 16),
+        (4, 8),
+        (28, 12),
+        (32, 16),
+        (48, 16),
+        (48, 32),
+        (56, 16),
+        (0, 64),
+        (16, 48),
+    ] {
         let ctrl = (width << 16) | off;
         let (ulo, uhi, _) = run_emitted(&[
             smov(S0, val64 as u32),
@@ -221,11 +232,10 @@ fn differential_scalar_bitwise_and_64bit_ops() {
         let got_i = u64::from(ilo) | (u64::from(ihi) << 32);
         let want_i = if w == 0 {
             0
-        } else if w == 64 {
-            want_u
+        } else if o + w >= 64 {
+            ((val64 as i64) >> o) as u64
         } else {
-            let shift = 64 - w;
-            (((want_u << shift) as i64) >> shift) as u64
+            (((val64 << (64 - o - w)) as i64) >> (64 - w)) as u64
         };
         if got_i != want_i {
             mismatches.push(format!("s_bfe_i64(off={off}, w={width}): got {got_i:#018x} want {want_i:#018x}"));

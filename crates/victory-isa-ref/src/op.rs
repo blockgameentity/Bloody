@@ -218,8 +218,8 @@ ops! {
     VLshlOrB32    => "v_lshl_or_b32", Vgpr, 3;
     VAndOrB32     => "v_and_or_b32", Vgpr, 3;
     VOr3B32       => "v_or3_b32", Vgpr, 3;
-    VBfeU32       => "v_bfe_u32", Vgpr, 2;
-    VBfeI32       => "v_bfe_i32", Vgpr, 2;
+    VBfeU32       => "v_bfe_u32", Vgpr, 3;
+    VBfeI32       => "v_bfe_i32", Vgpr, 3;
     VBfmB32       => "v_bfm_b32", Vgpr, 2;
     VBfiB32       => "v_bfi_b32", Vgpr, 3;
     VAlignbitB32  => "v_alignbit_b32", Vgpr, 3;

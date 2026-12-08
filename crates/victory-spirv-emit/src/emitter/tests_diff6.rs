@@ -164,15 +164,10 @@ fn differential_batch6_int_bitops_mul24_and_swap() {
     }
 
     // v_bfm_b32 (VOP3 0x363): RDNA2 masks width & offset to 5 bits (`S0[4:0]`, `S1[4:0]`).
-    // Compare against victory-isa-ref for `size < 32`, and verify RDNA2 5-bit mask for `size >= 32`.
     'bfm: for &a in &INT_EDGES {
         for &b in &INT_EDGES {
             let got = run_emitted(&[mov(0, a), mov(1, b), vop3(0x363, DST, [V0, V1, 0])]);
-            let want = if (a & 31) == 0 {
-                0
-            } else {
-                oracle_vec(Op::VBfmB32, &[a & 31, b & 31])
-            };
+            let want = oracle_vec(Op::VBfmB32, &[a, b]);
             if got != want {
                 mismatches.push(format!("v_bfm_b32({a:#x}, {b:#x}): got {got:#x} want {want:#x}"));
                 break 'bfm;
@@ -180,26 +175,30 @@ fn differential_batch6_int_bitops_mul24_and_swap() {
         }
     }
 
-    // 3. v_lshl_or_b32 (VOP3 0x36f): (S0 << (S1 & 31)) | S2 (including shift >= 32!)
-    'lshl_or: for &a in &[0u32, 1, 0xdead_beef, 0x8000_0001] {
+    // 3. v_lshl_or_b32 (0x36f), v_lshl_add_u32 (0x346), v_add_lshl_u32 (0x347)
+    // including shift >= 32 (RDNA2 masks shift amount to 5 bits).
+    'lshl_ops: for &a in &[0u32, 1, 0xdead_beef, 0x8000_0001] {
         for &sh in &[0u32, 1, 15, 31, 32, 33, 63, 0xffff_ffff] {
             for &c in &[0u32, 0x0f0f_0f0f, 0xffff_ffff] {
-                let got = run_emitted(&[
-                    mov(0, a),
-                    mov(1, sh),
-                    mov(2, c),
-                    vop3(0x36f, DST, [V0, V1, V2]),
-                ]);
-                let want = if sh < 32 {
-                    oracle_vec(Op::VLshlOrB32, &[a, sh, c])
-                } else {
-                    a.wrapping_shl(sh & 31) | c
-                };
-                if got != want {
-                    mismatches.push(format!(
-                        "v_lshl_or_b32({a:#x}, sh={sh:#x}, {c:#x}): got {got:#x} want {want:#x}"
-                    ));
-                    break 'lshl_or;
+                for &(name, opc, op, args) in &[
+                    ("v_lshl_or_b32", 0x36fu32, Op::VLshlOrB32, [a, sh, c]),
+                    ("v_lshl_add_u32", 0x346, Op::VLshlAddU32, [a, sh, c]),
+                    ("v_add_lshl_u32", 0x347, Op::VAddLshlU32, [a, c, sh]),
+                ] {
+                    let got = run_emitted(&[
+                        mov(0, args[0]),
+                        mov(1, args[1]),
+                        mov(2, args[2]),
+                        vop3(opc, DST, [V0, V1, V2]),
+                    ]);
+                    let want = oracle_vec(op, &args);
+                    if got != want {
+                        mismatches.push(format!(
+                            "{name}({:#x}, {:#x}, {:#x}): got {got:#x} want {want:#x}",
+                            args[0], args[1], args[2]
+                        ));
+                        break 'lshl_ops;
+                    }
                 }
             }
         }

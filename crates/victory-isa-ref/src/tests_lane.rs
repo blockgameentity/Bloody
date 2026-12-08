@@ -299,25 +299,24 @@ fn a_ballot_under_a_partial_exec_keeps_its_lanes() {
 /// composes a full 64-lane popcount and neither is a dword truncation.
 #[test]
 fn mbcnt_counts_a_64_lane_mask_below_the_lane() {
-    // Bit 0 and bit 63.
-    let mask = 0x8000_0000_0000_0001u64;
-    let out = run_wave(
+    // Low mask has bit 0 set; lane 31 sees 1 set bit below it.
+    let out_lo = run_wave(
         Op::VMbcntLoU32B32,
-        &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(31),
+        &Operands::with(&[Source::of(0x0000_0001), Source::of(0)]).lane(31),
         64,
     );
     assert_eq!(
-        out.vector[31], 1,
+        out_lo.vector[31], 1,
         "one set bit of the low word below lane 31"
     );
-    // Bit 35: one set bit of the high word below lane 40.
-    let mask = 0x0000_0008_0000_0000u64;
-    let out = run_wave(
+    // High mask `a = 0x0000_0008` places bit 3 at lane 35; lane 40 sees 1 set bit,
+    // and chaining `b = 5` adds (not ORs) to yield 6.
+    let out_hi = run_wave(
         Op::VMbcntHiU32B32,
-        &Operands::with(&[Source::pair(mask), Source::of(0)]).lane(40),
+        &Operands::with(&[Source::of(0x0000_0008), Source::of(5)]).lane(40),
         64,
     );
-    assert_eq!(out.vector[40], 1);
+    assert_eq!(out_hi.vector[40], 6);
 }
 
 /// Every test above is 64 lanes wide, and the register file is that wide: a

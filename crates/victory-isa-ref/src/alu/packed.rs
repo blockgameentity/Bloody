@@ -10,14 +10,12 @@
 //! high halves in the high lane. [`Operands::half_select`] is where a harness
 //! says which it wants.
 //!
-//! All of these are 16 bits wide. A shift count of 16 or more zeroes the
-//! result (`v_pk_lshlrev_b16`, `v_pk_lshrrev_b16`) or fills it from the sign
-//! bit (`v_pk_ashrrev_i16`), and the arithmetic wraps at 16 bits — the same
-//! rule [`crate::bits`] applies at 32, one width down. An `i16` operation is
-//! the same bits as its `u16` counterpart (two's complement addition, a
-//! product's low half), so those pairs share an arm.
+//! All of these are 16 bits wide. Shift counts are masked to the low 4 bits
+//! (`S0[3:0]`), and arithmetic wraps at 16 bits — the same rule [`crate::bits`]
+//! applies at 32, one width down. An `i16` operation is the same bits as its
+//! `u16` counterpart (two's complement addition, a product's low half), so
+//! those pairs share an arm.
 
-use crate::bits::{ashr32, lshr32};
 use crate::half::{self, Mode};
 use crate::op::Op;
 use crate::run::{Field, Operands, Outputs};
@@ -28,14 +26,14 @@ fn mad16(a: u16, b: u16, c: u16) -> u16 {
     ((u32::from(a) * u32::from(b)) as u16).wrapping_add(c)
 }
 
-/// `a >> b` of a 16-bit field, zero when `b >= 16`.
-fn lshr16(a: u16, b: u32) -> u16 {
-    lshr32(u32::from(a), b) as u16
+/// `a >> (b & 15)` of a 16-bit unsigned field.
+fn lshr16(a: u16, b: u16) -> u16 {
+    a >> (b & 15)
 }
 
-/// `a >> b` of a 16-bit signed field, the sign filling when `b >= 16`.
-fn ashr16(a: u16, b: u32) -> u16 {
-    ashr32(i32::from(a as i16), b) as u16
+/// `a >> (b & 15)` of a 16-bit signed field.
+fn ashr16(a: u16, b: u16) -> u16 {
+    ((a as i16) >> (b & 15)) as u16
 }
 
 /// Every opcode [`eval`] answers: the VOP3P `v_pk_*` forms this crate
@@ -89,17 +87,10 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
             VPkMadI16 | VPkMadU16 => mad16(read(0, high), read(1, high), read(2, high)) as u32,
             // The low 16 bits of the product, signed or unsigned.
             VPkMulLoU16 => read(0, high).wrapping_mul(read(1, high)) as u32,
-            // The `*rev` shifts take the count in the first source.
-            VPkLshlrevB16 => {
-                let (shift, value) = (read(0, high), read(1, high));
-                if u32::from(shift) >= 16 {
-                    0
-                } else {
-                    u32::from(value) << shift
-                }
-            }
-            VPkLshrrevB16 => lshr16(read(1, high), read(0, high).into()).into(),
-            VPkAshrrevI16 => ashr16(read(1, high), read(0, high).into()).into(),
+            // The `*rev` shifts take the count in the first source, masked to `S0[3:0]`.
+            VPkLshlrevB16 => u32::from(read(1, high) << (read(0, high) & 15)),
+            VPkLshrrevB16 => lshr16(read(1, high), read(0, high)).into(),
+            VPkAshrrevI16 => ashr16(read(1, high), read(0, high)).into(),
             VPkMaxI16 => (read(0, high) as i16).max(read(1, high) as i16) as u16 as u32,
             VPkMinI16 => (read(0, high) as i16).min(read(1, high) as i16) as u16 as u32,
             VPkMaxU16 => read(0, high).max(read(1, high)).into(),

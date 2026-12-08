@@ -46,17 +46,17 @@ fn scalar_forms_are_the_uniform_vector_ops() {
     assert_eq!(one(Op::SNotB32, &[a]), !a);
     assert_eq!(one(Op::SBreveB32, &[1]), INT_MIN);
     assert_eq!(one(Op::SBreveB32, &[0x1234_5678]), 0x1e6a_2c48);
-    // s_cselect_b32 reads SCC: set takes the second source, clear the first.
+    // s_cselect_b32 reads SCC: set takes the first source (S0), clear the second (S1).
     let out = run_one(
         Op::SCselectB32,
         &Operands::with(&[7.into(), 9.into()]).scc(true),
     );
-    assert_eq!(out.scalar, 9);
+    assert_eq!(out.scalar, 7);
     let out = run_one(
         Op::SCselectB32,
         &Operands::with(&[7.into(), 9.into()]).scc(false),
     );
-    assert_eq!(out.scalar, 7);
+    assert_eq!(out.scalar, 9);
     // s_absdiff_i32 sets SCC when the second source is unsigned-greater.
     assert_eq!(one(Op::SAbsdiffI32, &[5, 2]), 3);
     assert!(!scc(Op::SAbsdiffI32, 5, 2));
@@ -182,16 +182,15 @@ fn carry_in_at_zero_and_one() {
 
 #[test]
 fn shift_of_exactly_sixty_four() {
-    let value = 0xffff_ffff_ffff_ffffu64;
-    assert_eq!(qword(Op::SLshrB64, value, 64), 0);
-    assert_eq!(qword(Op::SLshlB64, value, 64), 0);
-    assert_eq!(
-        qword(Op::SAshrI64, value, 64),
-        u64::MAX,
-        "a negative pair fills"
-    );
-    assert_eq!(qword(Op::SAshrI64, 0x7fff_ffff_ffff_ffff, 64), 0);
-    assert_eq!(qword(Op::SLshrB64, value, 63), 1);
+    let value = 0x8000_0000_0000_0001u64;
+    // RDNA2 64-bit scalar shifts mask the count to 6 bits (& 63): 64 == 0, 65 == 1.
+    assert_eq!(qword(Op::SLshrB64, value, 64), value);
+    assert_eq!(qword(Op::SLshlB64, value, 64), value);
+    assert_eq!(qword(Op::SAshrI64, value, 64), value);
+    assert_eq!(qword(Op::SLshrB64, value, 65), value >> 1);
+    assert_eq!(qword(Op::SLshlB64, value, 65), value << 1);
+    assert_eq!(qword(Op::SAshrI64, value, 65), ((value as i64) >> 1) as u64);
+    assert_eq!(qword(Op::SLshrB64, u64::MAX, 63), 1);
     assert_eq!(qword(Op::SLshlB64, 1, 63), 1u64 << 63);
     assert_eq!(
         qword(Op::SAshrI64, 0xffff_ffff_0000_0000, 4),
@@ -229,31 +228,41 @@ fn pair_moves_and_bitsets() {
 fn bfe_width_zero_and_thirty_two() {
     // Width 0 extracts nothing, signed or unsigned, and does not shift by 32.
     for op in [Op::VBfeI32, Op::VBfeU32] {
-        assert_eq!(lane(op, &[0xffff_ffff, 0], 0), 0, "{} width 0", op.name());
+        assert_eq!(lane(op, &[0xffff_ffff, 0, 0], 0), 0, "{} width 0", op.name());
         assert_eq!(
-            lane(op, &[0xffff_ffff, 7], 0),
+            lane(op, &[0xffff_ffff, 7, 0], 0),
             0,
             "{} width 0 at offset 7",
             op.name()
         );
+        // `v_bfe_*` masks width to 5 bits, so width=32 is width=0.
+        assert_eq!(lane(op, &[0xffff_ffff, 0, 32], 0), 0, "{} width 32", op.name());
     }
     for op in [Op::SBfeI32, Op::SBfeU32] {
         assert_eq!(one(op, &[0xffff_ffff, 0]), 0, "{} width 0", op.name());
     }
-    // Width 32 is the whole word from the offset, signed when it says so.
+    // `s_bfe_*` has a 7-bit width capped at 32: width 32 is the whole word.
     let wide = 32 << 16;
-    assert_eq!(lane(Op::VBfeU32, &[0x8000_0000, wide], 0), INT_MIN);
-    assert_eq!(lane(Op::VBfeI32, &[0x8000_0000, wide], 0), INT_MIN);
-    assert_eq!(lane(Op::VBfeI32, &[0x7fff_ffff, wide], 0), 0x7fff_ffff);
-    // A width above 32 is capped at the register's width.
-    assert_eq!(lane(Op::VBfeI32, &[0xffff_ffff, 40 << 16], 0), 0xffff_ffff);
-    // With an offset the field is the word shifted down first.
+    assert_eq!(one(Op::SBfeU32, &[0x8000_0000, wide]), INT_MIN);
+    assert_eq!(one(Op::SBfeI32, &[0x8000_0000, wide]), INT_MIN);
+    assert_eq!(one(Op::SBfeI32, &[0x7fff_ffff, wide]), 0x7fff_ffff);
+    // A width above 32 is capped at 32 in `s_bfe_*`.
+    assert_eq!(one(Op::SBfeI32, &[0xffff_ffff, 40 << 16]), 0xffff_ffff);
+    // When `offset + width >= 32`, signed BFE arithmetic-shifts from bit 31 of S0.
     assert_eq!(
-        lane(Op::VBfeI32, &[0xffff_ffff, (40 << 16) | 4], 0),
-        0x0fff_ffff
+        one(Op::SBfeI32, &[0xffff_ffff, (40 << 16) | 4]),
+        0xffff_ffff
+    );
+    assert_eq!(
+        lane(Op::VBfeI32, &[0x8000_0000, 24, 16], 0),
+        0xffff_ff80
+    );
+    assert_eq!(
+        one(Op::SBfeI32, &[0x8000_0000, (16 << 16) | 24]),
+        0xffff_ff80
     );
     // The offset is five bits, so 32 is offset 0.
-    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, (8 << 16) | 32], 0), 0xff);
+    assert_eq!(lane(Op::VBfeU32, &[0xffff_ffff, 32, 8], 0), 0xff);
     assert_eq!(one(Op::SBfeI32, &[0x0000_abcd, 16 << 16]), 0xffff_abcd);
     assert_eq!(one(Op::SBfeI32, &[0x0000_abcd, 0]), 0);
 }
@@ -297,15 +306,21 @@ fn mbcnt_counts_the_mask_below_the_lane() {
     assert_eq!(merged[0], 0xdead, "lane 0 is not executing");
     assert_eq!(merged[4], 4, "bits 0..3 are below lane 4");
     assert_eq!(merged[7], 7, "bits 0..6 are below lane 7");
-    // The second source is OR-ed into the count, which is how the two halves
-    // compose a mask's popcount below the lane.
+    // The second source is added (wrapping) to the count, which is how `lo`
+    // and `hi` compose a full 64-lane popcount below the lane.
     let mut after = before;
     after[7] = run_one(
         Op::VMbcntLoU32B32,
-        &Operands::with(&[Source::pair(0b1111_1111), Source::of(0x100)]).lane(7),
+        &Operands::with(&[Source::of(0b1111_1111), Source::of(3)]).lane(7),
     )
     .vector[7];
-    assert_eq!(after[7], 0x107, "seven of the eight bits are below lane 7");
+    assert_eq!(after[7], 10, "7 bits below lane 7 + 3 = 10 (not 7 | 3 = 7)");
+    let wrapped = run_one(
+        Op::VMbcntLoU32B32,
+        &Operands::with(&[Source::of(0b1111_1111), Source::of(u32::MAX)]).lane(7),
+    )
+    .vector[7];
+    assert_eq!(wrapped, 6, "wrapping_add(u32::MAX)");
 }
 
 // --- min3/max3/med3 with equal operands ------------------------------------

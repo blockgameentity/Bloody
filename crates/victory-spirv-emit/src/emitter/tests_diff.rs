@@ -362,6 +362,7 @@ fn differential_bitfield_half_and_scalar_opcodes() {
         (0xdead_beef, 0, 0),
         (0xdead_beef, 0, 32),
         (0x8000_0000, 0, 32),
+        (0x8000_0000, 24, 16),
         (0xdead_beef, 16, 16),
         (0xdead_beef, 20, 20),
         (0xdead_beef, 31, 1),
@@ -381,9 +382,8 @@ fn differential_bitfield_half_and_scalar_opcodes() {
                 vop3(opcode, DST, [V0, V1, V2]),
             ];
             let (got, _, _, _) = run_emitted(&parts);
-            let ctrl = ((width & 0x1f) << 16) | (off & 0x1f);
-            let (want, _) = oracle_vec(op, &[src, ctrl], 0);
-            if width < 32 && got != want {
+            let (want, _) = oracle_vec(op, &[src, off, width], 0);
+            if got != want {
                 mismatches.push(format!(
                     "{name}({src:#x}, off={off}, w={width}): got {got:#x} want {want:#x}"
                 ));

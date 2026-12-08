@@ -7,8 +7,8 @@
 //! [`Outputs::masked`] applies on the caller's side.
 
 use crate::bits::{
-    alignbit_b32, alignbyte_b32, ashr32, bfe, bfm_b32, lshr32, med_u32, perm_b32, reverse_bits32,
-    shl32, sign_extend,
+    alignbit_b32, alignbyte_b32, ashr32, bfe_i32, bfe_u32, bfm_b32, lshr32, med_u32, perm_b32,
+    reverse_bits32, shl32,
 };
 use crate::float::{clamp_01, frexp_exp, frexp_mant, ldexp, max_num, min_num, mul_legacy};
 use crate::op::{Dest, Op};
@@ -74,15 +74,11 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // `v_cndmask_b32 vdst, src0, src1, vcc`: src1 when VCC's lane bit is
         // set, src0 when it is clear (AMD RDNA2 ISA: `D.u = VCC[i] ? S1.u : S0.u`).
         VCndmaskB32 => (if operands.vcc_bit() { b } else { a }, None),
-        // `v_mbcnt_lo_u32_b32` counts the set bits of `a` below this lane and
-        // keeps `b` where it is set; `v_mbcnt_hi_u32_b32` is the same on the
-        // upper 32 lanes, so the pair composes a full mask popcount below the
-        // lane. `a` is a whole mask word here, not `a`'s bit of this lane.
-        VMbcntLoU32B32 => (mbcnt(operands.qword(0) & 0xffff_ffff, lane) | b, None),
-        VMbcntHiU32B32 => (
-            mbcnt(operands.qword(0) & 0xffff_ffff_0000_0000, lane) | b,
-            None,
-        ),
+        // `v_mbcnt_lo_u32_b32` counts the set bits of `a` (lanes 0..31) below
+        // this lane and adds `b`; `v_mbcnt_hi_u32_b32` does the same for `a`
+        // placed at lanes 32..63 (`(a as u64) << 32`).
+        VMbcntLoU32B32 => (mbcnt(u64::from(a), lane).wrapping_add(b), None),
+        VMbcntHiU32B32 => (mbcnt(u64::from(a) << 32, lane).wrapping_add(b), None),
 
         VAdd3U32 => (a.wrapping_add(b).wrapping_add(c), None),
         // `v_lshl_add_u32` is `(S0 << S1[4:0]) + S2` -- the *first* source is
@@ -94,15 +90,8 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VLshlOrB32 => (shl32(a, b) | c, None),
         VAndOrB32 => ((a & b) | c, None),
         VOr3B32 => (a | b | c, None),
-        VBfeU32 => {
-            let (offset, size) = bfe(b);
-            (lshr32(a, offset) & bfm_b32(size, 0), None)
-        }
-        VBfeI32 => {
-            let (offset, size) = bfe(b);
-            let field = lshr32(a, offset) & bfm_b32(size, 0);
-            (sign_extend(field, size), None)
-        }
+        VBfeU32 => (bfe_u32(a, b & 31, c & 31), None),
+        VBfeI32 => (bfe_i32(a, b & 31, c & 31), None),
         VBfmB32 => (bfm_b32(a, b), None),
         // `v_bfi_b32` is `D = (S0 & S1) | (~S0 & S2)`: **S0 is the mask**, S1
         // the bits inserted where it is set, S2 the bits kept where it is
@@ -165,9 +154,8 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // in the low half of the destination word.
         VFrexpMantF32 => (finish(operands, frexp_mant(f32::from_bits(a))), None),
         VFrexpExpI32F32 => (frexp_exp(f32::from_bits(a)) as u32, None),
-        // `v_ldexp_f32 value, exponent`: the exponent is the first source, as
-        // the mnemonic spells it.
-        VLdexpF32 => (finish(operands, ldexp(f32::from_bits(b), a as i32)), None),
+        // `v_ldexp_f32 vdst, src0, src1`: `S0 * 2^S1` (value is S0, exponent is S1).
+        VLdexpF32 => (finish(operands, ldexp(f32::from_bits(a), b as i32)), None),
         // `min3`/`max3`/`med3`: the same `minNum`/`maxNum` as the two-input
         // forms, so a NaN is dropped where it would have been kept.
         VMin3F32 => {

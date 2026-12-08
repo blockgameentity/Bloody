@@ -275,7 +275,7 @@ fn ldexp_of(value: f32, exponent: u32) -> f32 {
     f32::from_bits(
         run_one(
             Op::VLdexpF32,
-            &Operands::with(&[Source::of(exponent), Source::of(value.to_bits())]),
+            &Operands::with(&[Source::of(value.to_bits()), Source::of(exponent)]),
         )
         .vector[0],
     )
@@ -380,10 +380,10 @@ fn the_new_float_ops_run_over_a_whole_wave() {
     // A wave32 cannot touch a lane above 31, whatever EXEC says.
     let out = run_wave(Op::VFrexpExpI32F32, &Operands::with(&[x]).exec(1 << 40), 32);
     assert_eq!(out.vector[40], 0x4000_0000);
-    // `v_ldexp_f32` at every lane of a wave64.
+    // `v_ldexp_f32` at every lane of a wave64 (`src0 = value, src1 = exponent`).
     let value = Source::of(1.0f32.to_bits());
     let shift = Source::of(4);
-    let out = run_wave(Op::VLdexpF32, &Operands::with(&[shift, value]), 64);
+    let out = run_wave(Op::VLdexpF32, &Operands::with(&[value, shift]), 64);
     assert!(out.vector.iter().all(|&word| word == 16.0f32.to_bits()));
 }
 

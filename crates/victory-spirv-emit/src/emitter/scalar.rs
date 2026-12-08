@@ -554,9 +554,8 @@ impl<'a> Emitter<'a> {
                     let partial = b.isub(i32_, a, c);
                     let out = b.isub(i32_, partial, carry);
                     let under = b.ult(bool_, a, c);
-                    // The carry-in can borrow too: `a - c` was exact and zero.
-                    let exact_zero = b.iequal(bool_, partial, a);
-                    let more = b.logical_and(bool_, exact_zero, scc);
+                    // The carry-in borrows too when `partial == 0 && carry == 1`.
+                    let more = b.ult(bool_, partial, carry);
                     (out, b.logical_or(bool_, under, more))
                 };
                 self.store_bit(b, Reg::Scc, carried);
@@ -595,10 +594,12 @@ impl<'a> Emitter<'a> {
                 let size = b.bitwise_and(u32_, a_bits, thirty_one);
                 let offset = b.bitwise_and(u32_, c_bits, thirty_one);
                 let zero = b.constant_u32(0);
+                let one = b.constant_u32(1);
                 let empty = b.iequal(bool_, size, zero);
+                let safe_size = b.select(u32_, empty, one, size);
                 let all = b.constant_u32(!0u32);
                 let thirty_two = b.constant_u32(32);
-                let below = b.isub(u32_, thirty_two, size);
+                let below = b.isub(u32_, thirty_two, safe_size);
                 let reach = b.shift_right_logical(u32_, all, below);
                 let mask = b.select(u32_, empty, zero, reach);
                 let shifted = b.shift_left(u32_, mask, offset);
@@ -738,24 +739,33 @@ impl<'a> Emitter<'a> {
         let shifted = b.shift_right_logical(u32_, control, sixteen);
         let raw_width = b.bitwise_and(u32_, shifted, mask127);
         let is_zero = b.iequal(bool_, raw_width, zero_u);
-        // Clamp width to [1, 32] so `32 - width` stays in [0, 31] (no 32-bit shift UB).
-        let ge32 = b.uge(bool_, raw_width, thirty_two);
-        let one_u = b.constant_u32(1);
-        let safe_w = b.select(u32_, is_zero, one_u, raw_width);
-        let width = b.select(u32_, ge32, thirty_two, safe_w);
-        let bits = b.isub(u32_, thirty_two, width);
-        let field = b.shift_right_logical(i32_, value, offset);
-        let all = b.constant_u32(!0u32);
-        let reach = b.shift_right_logical(u32_, all, bits);
-        let reach = b.bitcast(i32_, reach);
-        let masked = b.bitwise_and(i32_, field, reach);
-        let out = if !signed {
-            masked
-        } else {
-            let shl = b.shift_left(i32_, masked, bits);
-            b.shift_right_arithmetic(i32_, shl, bits)
-        };
-        b.select(i32_, is_zero, zero_i, out)
+        if !signed {
+            let ge32 = b.uge(bool_, raw_width, thirty_two);
+            let one_u = b.constant_u32(1);
+            let safe_w = b.select(u32_, is_zero, one_u, raw_width);
+            let width = b.select(u32_, ge32, thirty_two, safe_w);
+            let bits = b.isub(u32_, thirty_two, width);
+            let field = b.shift_right_logical(i32_, value, offset);
+            let all = b.constant_u32(!0u32);
+            let reach = b.shift_right_logical(u32_, all, bits);
+            let reach = b.bitcast(i32_, reach);
+            let masked = b.bitwise_and(i32_, field, reach);
+            return b.select(i32_, is_zero, zero_i, masked);
+        }
+        // RDNA2 `s_bfe_i32`: when `offset + width >= 32`, `D.i = S0.i >> offset`
+        // (arithmetic shift); else `(S0.i << (32 - offset - width)) >>_a (32 - width)`.
+        let sum = b.iadd(u32_, offset, raw_width);
+        let ge32 = b.uge(bool_, sum, thirty_two);
+        let use_full = b.logical_or(bool_, is_zero, ge32);
+        let arith_full = b.shift_right_arithmetic(i32_, value, offset);
+        let shl_raw = b.isub(u32_, thirty_two, sum);
+        let shr_raw = b.isub(u32_, thirty_two, raw_width);
+        let safe_shl = b.select(u32_, use_full, zero_u, shl_raw);
+        let safe_shr = b.select(u32_, use_full, zero_u, shr_raw);
+        let shl = b.shift_left(i32_, value, safe_shl);
+        let normal = b.shift_right_arithmetic(i32_, shl, safe_shr);
+        let extended = b.select(i32_, ge32, arith_full, normal);
+        b.select(i32_, is_zero, zero_i, extended)
     }
 
     /// `s_bfe_u64` / `s_bfe_i64`: 64-bit bitfield extract with 6-bit offset
@@ -793,20 +803,31 @@ impl<'a> Emitter<'a> {
         let shifted_ctrl = b.shift_right_logical(u32_, ctrl_u, sixteen);
         let raw_w = b.bitwise_and(u32_, shifted_ctrl, mask127);
         let is_zero = b.iequal(bool_, raw_w, zero_u32);
-        let ge64 = b.uge(bool_, raw_w, c64_u32);
-        let safe_w = b.select(u32_, is_zero, one_u32, raw_w);
-        let width32 = b.select(u32_, ge64, c64_u32, safe_w);
-        let bits32 = b.isub(u32_, c64_u32, width32);
-        let bits64 = b.uconvert(u64_, bits32);
-
-        let field = b.shift_right_logical(u64_, val64, off64);
-        let shl = b.shift_left(u64_, field, bits64);
         let out = if !signed {
+            let ge64 = b.uge(bool_, raw_w, c64_u32);
+            let safe_w = b.select(u32_, is_zero, one_u32, raw_w);
+            let width32 = b.select(u32_, ge64, c64_u32, safe_w);
+            let bits32 = b.isub(u32_, c64_u32, width32);
+            let bits64 = b.uconvert(u64_, bits32);
+            let field = b.shift_right_logical(u64_, val64, off64);
+            let shl = b.shift_left(u64_, field, bits64);
             b.shift_right_logical(u64_, shl, bits64)
         } else {
-            let s_shl = b.bitcast(i64_, shl);
-            let s_res = b.shift_right_arithmetic(i64_, s_shl, bits64);
-            b.bitcast(u64_, s_res)
+            let sum32 = b.iadd(u32_, off32, raw_w);
+            let ge64 = b.uge(bool_, sum32, c64_u32);
+            let use_full = b.logical_or(bool_, is_zero, ge64);
+            let s_val64 = b.bitcast(i64_, val64);
+            let arith_full = b.shift_right_arithmetic(i64_, s_val64, off64);
+            let shl_raw = b.isub(u32_, c64_u32, sum32);
+            let shr_raw = b.isub(u32_, c64_u32, raw_w);
+            let shl32 = b.select(u32_, use_full, zero_u32, shl_raw);
+            let shr32 = b.select(u32_, use_full, zero_u32, shr_raw);
+            let shl64 = b.uconvert(u64_, shl32);
+            let shr64 = b.uconvert(u64_, shr32);
+            let shl = b.shift_left(i64_, s_val64, shl64);
+            let normal = b.shift_right_arithmetic(i64_, shl, shr64);
+            let picked = b.select(i64_, ge64, arith_full, normal);
+            b.bitcast(u64_, picked)
         };
         let zero64 = b.constant_u64(0);
         let final64 = b.select(u64_, is_zero, zero64, out);

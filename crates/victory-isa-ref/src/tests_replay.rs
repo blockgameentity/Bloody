@@ -32,9 +32,12 @@ fn seeded() -> Wave {
 fn fixture() -> Program {
     Program::new(
         vec![
-            // low byte of V1: `v_bfe_u32` carries its offset in [4:0] and its
-            // width in [22:16] of the control word.
-            inst(VBfeU32, Reg::Vgpr(2), &[Reg::Vgpr(1), Reg::Imm(8 << 16)]),
+            // low byte of V1: `v_bfe_u32(src0, offset, width)`.
+            inst(
+                VBfeU32,
+                Reg::Vgpr(2),
+                &[Reg::Vgpr(1), Reg::Imm(0), Reg::Imm(8)],
+            ),
             // (V0 << 1) + V2
             inst(
                 VLshlAddU32,
@@ -49,8 +52,8 @@ fn fixture() -> Program {
             inst(VMinU32, Reg::Vgpr(4), &[Reg::Vgpr(3), Reg::Imm(0x40)]),
             // SCC = S0 == 6 (s_cmpk_eq_i32)
             inst(SCmpkEqI32, Reg::Scc, &[Reg::Sgpr(0)]).literal(6),
-            // S1 = SCC ? S0 : 0xdead
-            inst(SCselectB32, Reg::Sgpr(1), &[Reg::Imm(0xdead), Reg::Sgpr(0)]),
+            // S1 = SCC ? S0 : 0xdead (`s_cselect_b32 sdst, src0, src1`)
+            inst(SCselectB32, Reg::Sgpr(1), &[Reg::Sgpr(0), Reg::Imm(0xdead)]),
             // V5 = V5 + S1 (only VCC-selected lanes carry nothing; every lane adds)
             inst(VAddNcU32, Reg::Vgpr(5), &[Reg::Vgpr(5), Reg::Sgpr(1)]),
         ],
