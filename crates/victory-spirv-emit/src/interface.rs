@@ -249,32 +249,12 @@ impl Interface {
         }
     }
 
-    /// Vertex inputs: `gl_VertexIndex`, and nothing else.
+    /// Vertex inputs: fetched attribute rows (one `vec4` `Input` per row),
+    /// `gl_VertexIndex` (`v0`), and `gl_InstanceIndex` (`v3`).
     ///
-    /// The console fetches vertex attributes through the signature rows
-    /// (`Input::Attribute { row, channel }`, read by the fetch path in
-    /// `emitter`), which the emitter serves from the shader's own instructions
-    /// -- never from a vertex `Input` location. Nothing here reads
-    /// `Interface::attribute`, and the host pipeline carries no
-    /// `VkVertexInputAttributeDescription` at all (`victory-vulkan`
-    /// `Pipeline::graphics` passes a bare default), so a location declared
-    /// here is one nothing fills: Vulkan refuses the mismatch with
-    /// `VUID-VkGraphicsPipelineCreateInfo-Input-07904`. Declaring none is the
-    /// honest interface.
-    ///
-    /// This used to say a vertex shader's attributes were never loaded from a
-    /// declared `Input`, and that the two pieces it needed -- a pipeline that
-    /// describes them and a device buffer over the title's vertex bytes -- did
-    /// not exist. Both do now: `Pipeline::graphics` takes the locations from
-    /// [`Self::attribute_locations`] with the stride of the vertex view the
-    /// title bound, and `victory-gpu::list::views` binds that view. Measured
-    /// after that, a vertex program reports `attributes=3
-    /// locations=[(0,4),(1,4),(2,4)]` and the pipeline is built with
-    /// `stride=24 described=[(0,3,106,0),(1,1,37,12),(2,2,103,16)]`.
-    ///
-    /// What is left is not here: it is the *other* vertex program this title
-    /// binds (`attributes=0`, `in{} out{1}`), whose draws still say "its
-    /// positions come from the root parameters".
+    /// `Pipeline::graphics` takes the declared locations from
+    /// [`Self::attribute_locations`] with the bound vertex view's stride so the
+    /// pipeline and shader interfaces agree (`VUID-VkGraphicsPipelineCreateInfo-Input-07904`).
     fn declare_vertex_inputs(&mut self, module: &mut Module, io: &Io) {
         // The attributes the fetch reads, one `vec4` per *row* at
         // `attribute_location(row)`: the console's fetch writes channel `c` of
@@ -320,16 +300,18 @@ impl Interface {
             }
             let _ = channel;
         }
-        let index = module.builtin(BuiltIn::VertexIndex, module.u32_ty);
-        self.builtins.insert(
-            BuiltIn::VertexIndex,
-            Row {
-                location: None,
-                builtin: Some(BuiltIn::VertexIndex),
-                variable: index,
-                components: 1,
-            },
-        );
+        for builtin in [BuiltIn::VertexIndex, BuiltIn::InstanceIndex] {
+            let variable = module.builtin(builtin, module.u32_ty);
+            self.builtins.insert(
+                builtin,
+                Row {
+                    location: None,
+                    builtin: Some(builtin),
+                    variable,
+                    components: 1,
+                },
+            );
+        }
     }
 
     /// Outputs: the position, the depth, colour targets and parameters.
