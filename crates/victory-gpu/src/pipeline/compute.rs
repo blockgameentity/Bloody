@@ -163,22 +163,39 @@ fn shader_name(shader: &Shader) -> Option<String> {
     victory_shaders::names::name_of(&shader.hash().to_string())
 }
 
-/// `bytes`, pushed behind every normal shader when `name` is a ray-tracing,
-/// GPU-particle, or classified-scattering compute shader so tiled lighting,
-/// culling, and material masks always compile first (RT still compiles cleanly).
+/// Compute queue priority for `name` / `bytes`:
+/// - `0` (highest) for critical world-rendering passes (`tiled_lighting` /
+///   material-mask shaders, `subsurfacescatter`, `instanceculling`,
+///   `meshlet_culling`) so they never starve behind secondary `GiantCompute`
+///   compiles (e.g. `CS_GenerateMaterialMasks` sat 84.8 s in `world-rel-118`).
+/// - `bytes + RAYTRACING_PENALTY` for ray-tracing, GPU-particle, and
+///   classified-scattering shaders so they compile after core passes.
+/// - `bytes` otherwise (shortest-job-first).
 fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
-    let deferred = name.is_some_and(|n| {
-        let n = n.to_ascii_lowercase();
-        n.contains("raytracing")
-            || n.contains("rtshadow")
-            || n.contains("sr_tracing")
-            || n.contains("sr_denoising")
-            || n.contains("cs_raymiss")
-            || n.contains("gpuparticleupdate")
-            || n.contains("gpuparticleemit")
-            || n.contains("scattering_transmittance_system:cs_gather_classified_")
-    });
-    if deferred { bytes.saturating_add(RAYTRACING_PENALTY) } else { bytes }
+    let Some(name) = name else {
+        return bytes;
+    };
+    let n = name.to_ascii_lowercase();
+    let deferred = n.contains("raytracing")
+        || n.contains("rtshadow")
+        || n.contains("sr_tracing")
+        || n.contains("sr_denoising")
+        || n.contains("cs_raymiss")
+        || n.contains("gpuparticleupdate")
+        || n.contains("gpuparticleemit")
+        || n.contains("scattering_transmittance_system:cs_gather_classified_");
+    if deferred {
+        return bytes.saturating_add(RAYTRACING_PENALTY);
+    }
+    let critical = n.contains("tiled_lighting")
+        || n.contains("cs_generatematerialmasks")
+        || n.contains("cs_materialtiles")
+        || n.contains("cs_resetmaterialtilesindirectargs")
+        || n.contains("cs_setmaterialtileindirectargs")
+        || n.contains("subsurfacescatter")
+        || n.contains("instanceculling")
+        || n.contains("meshlet_culling");
+    if critical { 0 } else { bytes }
 }
 
 fn queue_priority(shader: &Shader, bytes: usize) -> usize {
@@ -319,13 +336,29 @@ mod tests {
 
     #[test]
     fn raytracing_compute_queues_behind_lighting_and_culling() {
-        let big = 400 * 1024;
-        let lighting = rt_adjusted(Some("tiled_lighting:CS_ClusterLightsWorldSpace"), big);
-        let cull = rt_adjusted(Some("InstanceCulling:CS_Tree_BatchCull"), big);
-        assert_eq!(lighting, big);
-        assert_eq!(cull, big);
+        let big = 545 * 1024;
+        for critical in [
+            "tiled_lighting:CS_ClusterLightsWorldSpace",
+            "tiled_lighting:CS_GenerateMaterialMasks",
+            "CS_GenerateMaterialMasks",
+            "CS_MaterialTiles",
+            "CS_MaterialTilesInitial",
+            "CS_ResetMaterialTilesIndirectArgs",
+            "CS_SetMaterialTileIndirectArgs",
+            "subsurfacescatter:CS_SubsurfaceScatter",
+            "InstanceCulling:CS_Tree_BatchCull",
+            "meshlet_culling:CS_MeshletCull",
+        ] {
+            assert_eq!(
+                rt_adjusted(Some(critical), big),
+                0,
+                "{critical} should get priority 0 ahead of secondary compute shaders"
+            );
+        }
+        let secondary = rt_adjusted(Some("ambient:CS_SecondaryPass"), 64 * 1024);
+        assert_eq!(secondary, 64 * 1024);
         assert_eq!(rt_adjusted(None, big), big);
-        // Even a much smaller RT/particle/scattering shader sorts after a bigger lighting/culling one.
+        // Even a much smaller RT/particle/scattering shader sorts after a bigger normal one.
         for deferred in [
             "raytracing:CS_RaytracingResolve_Reflections",
             "rtdirectionalshadows:CS_RTShadowTrace",
@@ -337,7 +370,7 @@ mod tests {
             "scattering_transmittance_system:CS_Gather_Classified_High",
         ] {
             let p = rt_adjusted(Some(deferred), 16 * 1024);
-            assert!(p > lighting && p > cull, "{deferred} should queue behind lighting/culling");
+            assert!(p > secondary && p > big, "{deferred} should queue behind lighting/culling");
         }
     }
 

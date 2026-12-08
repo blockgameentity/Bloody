@@ -85,8 +85,12 @@ pub struct Module {
     subgroup: bool,
     /// The sampled-image array, made once (see [`Module::sampled_images`]).
     sampled: Option<Variable>,
-    /// The unsigned storage-image array, made on the first UAV store.
+    /// The unsigned-integer sampled-image array aliased on Set 1, Binding 0.
+    sampled_uint: Option<Variable>,
+    /// The float storage-image array on Set 2, Binding 0.
     storage: Option<Variable>,
+    /// The unsigned-integer storage-image array aliased on Set 2, Binding 0.
+    storage_uint: Option<Variable>,
     /// The `VICTORY_PTR_CHECK` push constant, made once (see
     /// [`Module::pointer_check`]).
     pointer_check: Option<Variable>,
@@ -173,7 +177,9 @@ impl Module {
             depth_replacing: false,
             subgroup: false,
             sampled: None,
+            sampled_uint: None,
             storage: None,
+            storage_uint: None,
             pointer_check: None,
             mesh_limits: (256, 256),
             interface: Vec::new(),
@@ -405,6 +411,34 @@ impl Module {
         self.interface.push(id);
         variable
     }
+
+    /// Set 1, Binding 0 aliased as unsigned-integer 2D sampled images
+    /// (`utexture2D` + sampler) for `image_load` on `VK_FORMAT_*_UINT` views.
+    pub fn sampled_images_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.sampled_uint {
+            return existing;
+        }
+        let u32_ = self.u32_ty;
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: u32_,
+            dim: victory_spirv::enums::Dim::TwoD,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 1,
+            format: 0,
+        });
+        let combined = self.builder.sampled_image_type(image);
+        let array = self.builder.array(combined, count);
+        let space = victory_spirv::enums::StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[SAMPLED_SET]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        let variable = Variable { id, ty: array, space };
+        self.sampled_uint = Some(variable);
+        self.interface.push(id);
+        variable
+    }
     /// Set 2: floating-point / UNORM 2D storage images (`image2D`). Format zero
     /// means the view's format; `StorageImageWriteWithoutFormat` permits the
     /// write.
@@ -432,6 +466,34 @@ impl Module {
         self.storage = Some(variable);
         // SPIR-V 1.4 and later list every global referenced by the entry
         // point, not only Input/Output variables.
+        self.interface.push(id);
+        variable
+    }
+
+    /// Set 2, Binding 0 aliased as unsigned-integer 2D storage images
+    /// (`uimage2D`) for `image_store` on `VK_FORMAT_*_UINT` UAVs.
+    pub fn storage_images_uint(&mut self, count: u32) -> Variable {
+        if let Some(existing) = self.storage_uint {
+            return existing;
+        }
+        let u32_ = self.u32_ty;
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: u32_,
+            dim: victory_spirv::enums::Dim::TwoD,
+            depth: 0,
+            arrayed: false,
+            multisampled: false,
+            sampled_kind: 2,
+            format: 0,
+        });
+        let array = self.builder.array(image, count);
+        let space = victory_spirv::enums::StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.builder.capability(Capability::StorageImageWriteWithoutFormat);
+        let variable = Variable { id, ty: array, space };
+        self.storage_uint = Some(variable);
         self.interface.push(id);
         variable
     }
