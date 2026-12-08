@@ -312,6 +312,67 @@ fn uint_and_float_image_load_store_with_nsa_validates() {
     assert_eq!(count(&module, Op::ImageWrite), 2);
 }
 
+/// 3D and 1D `image_load`, `image_load_mip`, `image_get_resinfo`, and
+/// `image_store` emit aliased `Dim::ThreeD` / `Dim::OneD` arrays on Set 1 and
+/// Set 2 with matching `ivec3` / `i32` coords and `Sampled1D` / `Image1D`,
+/// validating cleanly with `spirv-val`.
+#[test]
+fn image_load_store_and_resinfo_3d_and_1d_validate() {
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let module = compute_module_with(
+        &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0x7E06_0283, // v_mov_b32 v3, 3
+            // image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+            0xF000_1F10,
+            0x0002_0400,
+            // image_load_mip v8, v[0:3], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_3D unorm
+            0xF004_1110,
+            0x0002_0800,
+            // image_store v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+            0xF020_1F10,
+            0x0002_0400,
+            // image_get_resinfo v[12:15], v3, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+            0xF038_1F10,
+            0x0002_0C03,
+            // image_load v9, v0, s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_1D unorm
+            0xF000_1100,
+            0x0002_0900,
+            // image_store v[4:7], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_1D unorm
+            0xF020_1F00,
+            0x0002_0400,
+            // image_get_resinfo v[16:19], v3, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_1D unorm
+            0xF038_1F00,
+            0x0002_1003,
+            0xBF81_0000, // s_endpgm
+        ],
+        20,
+        layout,
+    );
+    if let Some(error) = validate(&module) {
+        panic!("3D/1D image_load/store/resinfo failed spirv-val: {error}");
+    }
+    // 3 image_load* x 2 + 2 resinfo = 8 OpImage, 6 OpImageFetch, 4 OpImageWrite, 2 resinfo queries.
+    assert_eq!(count(&module, Op::ImageFetch), 6);
+    assert_eq!(count(&module, Op::ImageWrite), 4);
+    assert_eq!(count(&module, Op::ImageQuerySizeLod), 2);
+}
+
 /// `s_ff1_i32_b64 s50, exec` and `s_bcnt1_i32_b64 s51, exec` must ballot the
 /// per-lane `EXEC` mask across the host subgroup so Wave 0 and Wave 1 both
 /// elect their real first active lane and count active lanes accurately.

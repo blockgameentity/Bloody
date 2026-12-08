@@ -14,7 +14,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::memory_guard::VIEW_TAG;
-use super::{Emitter, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
+use super::{Emitter, ImageDim, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
 use crate::Error;
 
 /// Number of spatial/array coordinate components before an optional mip level,
@@ -67,25 +67,33 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Resolves a Set 1 float `OpTypeSampledImage` handle and extracts its
-    /// underlying `OpTypeImage` via `OpImage`.
-    fn sampled_image_handle(&mut self, b: &mut Builder, inst: &Inst, rsrc: Operand) -> Id {
+    /// Resolves a Set 1 float `OpTypeSampledImage` handle for `img_dim` and
+    /// extracts its underlying `OpTypeImage` via `OpImage`.
+    fn sampled_image_handle(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+        img_dim: ImageDim,
+    ) -> Id {
         let (index, _) = self.image_slot_and_uint(b, inst, rsrc);
-        let ptr = b.pointer(StorageClass::UniformConstant, self.types.sampled);
-        let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
-        let sampled = b.load(self.types.sampled, at);
-        b.image_from_sampled(self.types.sampled_image, sampled)
+        let binding = self.types.sampled_binding(img_dim, false);
+        let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
+        let at = b.access_chain(ptr, binding.block, &[index]);
+        let sampled = b.load(binding.sampled, at);
+        b.image_from_sampled(binding.image, sampled)
     }
 
     /// Emits `OpImageQuerySizeLod` + `OpImageQueryLevels` for
-    /// `image_get_resinfo`, returning `(width, height, 1, mip_count)` filtered
-    /// by `dmask`.
+    /// `image_get_resinfo`, returning `(width, height, depth, mip_count)`
+    /// filtered by `dmask` for 1D, 2D, and 3D images.
     pub(crate) fn image_get_resinfo(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         let Fields::Image {
             data,
             addr,
             rsrc,
             dmask,
+            dim,
             a16,
             ..
         } = &inst.fields
@@ -99,19 +107,37 @@ impl<'a> Emitter<'a> {
             self.image_query_cap = true;
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
-        let image = self.sampled_image_handle(b, inst, *rsrc);
+        let img_dim = ImageDim::from_gfx10(*dim);
+        let image = self.sampled_image_handle(b, inst, *rsrc, img_dim);
         let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
         let u32_ = self.types.u32_;
-        let u32_2 = b.vector(u32_, 2);
-        let size = b.image_query_size_lod(u32_2, image, lod);
-        let width = b.composite_extract(u32_, size, 0);
-        let height = b.composite_extract(u32_, size, 1);
-        let depth = b.constant_u32(1);
+        let one = b.constant_u32(1);
+        let (width, height, depth) = match img_dim {
+            ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
+            ImageDim::TwoD => {
+                let u32_2 = b.vector(u32_, 2);
+                let size = b.image_query_size_lod(u32_2, image, lod);
+                (
+                    b.composite_extract(u32_, size, 0),
+                    b.composite_extract(u32_, size, 1),
+                    one,
+                )
+            }
+            ImageDim::ThreeD => {
+                let u32_3 = b.vector(u32_, 3);
+                let size = b.image_query_size_lod(u32_3, image, lod);
+                (
+                    b.composite_extract(u32_, size, 0),
+                    b.composite_extract(u32_, size, 1),
+                    b.composite_extract(u32_, size, 2),
+                )
+            }
+        };
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
         let levels = if (dmask & 0x8) != 0 {
             b.image_query_levels(u32_, image)
         } else {
-            depth
+            one
         };
         let parts = [width, height, depth, levels];
         let mut to = 0u8;
@@ -127,7 +153,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emits `OpImage` + `OpImageFetch` for `image_load`, `image_load_mip`,
-    /// `image_load_pck*`, and `image_load_mip_pck*`.
+    /// `image_load_pck*`, and `image_load_mip_pck*` (1D, 2D, and 3D).
     pub(crate) fn image_load(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         let Fields::Image {
             data,
@@ -147,17 +173,11 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
+        let img_dim = ImageDim::from_gfx10(*dim);
         let (index, is_uint) = self.image_slot_and_uint(b, inst, *rsrc);
 
         let zero = b.constant_i32(0);
-        let x = self.image_addr_i32(b, inst, addr, 0, *a16);
-        let y = if (*dim & 7) == 0 {
-            zero
-        } else {
-            self.image_addr_i32(b, inst, addr, 1, *a16)
-        };
-        let coord_ty = b.vector(self.types.i32_, 2);
-        let coordinate = b.composite_construct(coord_ty, &[x, y]);
+        let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
         let lod = if inst.name().contains("_mip") {
             let mip_index = DIM_COORDS[usize::from(*dim & 7)];
             self.image_addr_i32(b, inst, addr, mip_index, *a16)
@@ -184,10 +204,11 @@ impl<'a> Emitter<'a> {
         // so bitmasks are never flushed by FTZ or rejected by VUID 07753.
         b.label(uint_lbl);
         self.block = uint_lbl;
-        let ptr_u = b.pointer(StorageClass::UniformConstant, self.types.sampled_uint);
-        let at_u = b.access_chain(ptr_u, self.types.sampled_uint_block, &[index]);
-        let sampled_u = b.load(self.types.sampled_uint, at_u);
-        let image_u = b.image_from_sampled(self.types.sampled_uint_image, sampled_u);
+        let uint_b = self.types.sampled_binding(img_dim, true);
+        let ptr_u = b.pointer(StorageClass::UniformConstant, uint_b.sampled);
+        let at_u = b.access_chain(ptr_u, uint_b.block, &[index]);
+        let sampled_u = b.load(uint_b.sampled, at_u);
+        let image_u = b.image_from_sampled(uint_b.image, sampled_u);
         let texel_u = b.image_fetch(
             self.types.u32_4,
             image_u,
@@ -227,10 +248,11 @@ impl<'a> Emitter<'a> {
         // Floating-point / normalized path (`UNORM`, `SFLOAT`, `SRGB`, depth).
         b.label(float_lbl);
         self.block = float_lbl;
-        let ptr_f = b.pointer(StorageClass::UniformConstant, self.types.sampled);
-        let at_f = b.access_chain(ptr_f, self.types.sampled_block, &[index]);
-        let sampled_f = b.load(self.types.sampled, at_f);
-        let image_f = b.image_from_sampled(self.types.sampled_image, sampled_f);
+        let float_b = self.types.sampled_binding(img_dim, false);
+        let ptr_f = b.pointer(StorageClass::UniformConstant, float_b.sampled);
+        let at_f = b.access_chain(ptr_f, float_b.block, &[index]);
+        let sampled_f = b.load(float_b.sampled, at_f);
+        let image_f = b.image_from_sampled(float_b.image, sampled_f);
         let texel_f = b.image_fetch(
             self.types.f32_4,
             image_f,
@@ -276,6 +298,33 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, Reg::V(reg.wrapping_add(written_regs)), zero);
         }
         Ok(())
+    }
+
+    /// Builds the integer coordinate (`i32` for 1D, `ivec2` for 2D, `ivec3`
+    /// for 3D) for `OpImageFetch` and `OpImageWrite`.
+    pub(super) fn image_int_coord(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        img_dim: ImageDim,
+        a16: bool,
+    ) -> Id {
+        let x = self.image_addr_i32(b, inst, addr, 0, a16);
+        match img_dim {
+            ImageDim::OneD => x,
+            ImageDim::TwoD => {
+                let y = self.image_addr_i32(b, inst, addr, 1, a16);
+                let coord_ty = b.vector(self.types.i32_, 2);
+                b.composite_construct(coord_ty, &[x, y])
+            }
+            ImageDim::ThreeD => {
+                let y = self.image_addr_i32(b, inst, addr, 1, a16);
+                let z = self.image_addr_i32(b, inst, addr, 2, a16);
+                let coord_ty = b.vector(self.types.i32_, 3);
+                b.composite_construct(coord_ty, &[x, y, z])
+            }
+        }
     }
 
     /// Reads the `elem`-th integer coordinate from an MIMG `addr` list,

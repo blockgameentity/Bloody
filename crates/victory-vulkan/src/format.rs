@@ -101,9 +101,16 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         97 | 98 => F::BC7_UNORM_BLOCK,
         99 => F::BC7_SRGB_BLOCK,
         115 => F::A4R4G4B4_UNORM_PACK16,
-        // 0 is UNKNOWN; 89 is the XR-bias layout Vulkan cannot express; the
-        // rest (video, palettized, the typeless 32-bit depth views) are not
-        // ones this backend makes an image of.
+        // Console 16-bit depth + 8-bit stencil (`118` = `D16_UNORM_S8_UINT`,
+        // `119` = `R16_UNORM_X8_TYPELESS`, `120` = `X16_TYPELESS_G8_UINT`).
+        // NVIDIA desktop Vulkan drivers do not expose `VK_FORMAT_D16_UNORM_S8_UINT`,
+        // so `D24_UNORM_S8_UINT` stands in (matching `victory-gpu`'s `pc_format`:
+        // 118->45, 119->46, 120->47), preserving UNORM depth + 8-bit stencil
+        // semantics and dual-plane `depth_view`/`stencil_view` sampling.
+        118 | 119 | 120 => F::D24_UNORM_S8_UINT,
+        // 0 is UNKNOWN; 39 (`R32_TYPELESS`) and 53 (`R16_TYPELESS`) depend on
+        // `ALLOW_DEPTH_STENCIL` via `from_console_for_flags`; 89 is XR-bias;
+        // the rest (video, palettized) are not ones this backend makes an image of.
         _ => return None,
     };
     Some(format)
@@ -119,14 +126,23 @@ pub fn from_console_for_flags(value: u32, flags: u32) -> Option<vk::Format> {
         } else {
             vk::Format::R32_SFLOAT
         }),
+        53 => Some(if flags & ALLOW_DEPTH_STENCIL != 0 {
+            vk::Format::D16_UNORM
+        } else {
+            vk::Format::R16_UNORM
+        }),
         _ => from_console(value),
     }
 }
 
 /// Whether `console` is a typeless color DXGI format (`*_TYPELESS`) that may
-/// be viewed through typed SRV/UAV formats (e.g. `R32_TYPELESS` -> `R32_UINT`).
+/// be viewed through typed SRV/UAV formats (e.g. `R32_TYPELESS` -> `R32_UINT`,
+/// `R16_TYPELESS` -> `R16_SFLOAT`/`R16_UINT`).
 pub fn is_typeless_color(console: u32) -> bool {
-    matches!(console, 1 | 5 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 60 | 90 | 92)
+    matches!(
+        console,
+        1 | 5 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 90 | 92
+    )
 }
 
 /// Whether `view_format` can legally alias an uncompressed color image created
@@ -186,16 +202,18 @@ pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
 }
 
 /// Whether a DXGI SRV format code samples the stencil plane of a combined
-/// depth-stencil target (`X32_TYPELESS_G8X24_UINT` = 22, `X24_TYPELESS_G8_UINT` = 47).
+/// depth-stencil target (`X32_TYPELESS_G8X24_UINT` = 22, `X24_TYPELESS_G8_UINT` = 47,
+/// console `X16_TYPELESS_G8_UINT` = 120).
 pub fn is_stencil_srv(dxgi: u32) -> bool {
-    matches!(dxgi, 22 | 47)
+    matches!(dxgi, 22 | 47 | 120)
 }
 
 /// Whether a DXGI SRV format code samples the depth plane of a depth or
 /// depth-stencil target (`R32_FLOAT_X8X24_TYPELESS` = 21, `R24_UNORM_X8_TYPELESS` = 46,
+/// console `D16_UNORM_S8_UINT` = 118, `R16_UNORM_X8_TYPELESS` = 119,
 /// plus typed depth formats 20, 40, 45, 55).
 pub fn is_depth_srv(dxgi: u32) -> bool {
-    matches!(dxgi, 20 | 21 | 40 | 45 | 46 | 55)
+    matches!(dxgi, 20 | 21 | 40 | 45 | 46 | 55 | 118 | 119)
 }
 
 /// Whether `format` is a combined depth-stencil format whose attachment view
@@ -319,6 +337,30 @@ mod tests {
         assert_eq!(from_console_for_flags(39, 0x8030_0002), Some(vk::Format::D32_SFLOAT));
         assert_eq!(from_console_for_flags(39, 0x0), Some(vk::Format::R32_SFLOAT));
         assert_eq!(from_console_for_flags(39, 0x1), Some(vk::Format::R32_SFLOAT));
+        assert_eq!(
+            from_console(53),
+            None,
+            "R16_TYPELESS: depth or colour, not guessed"
+        );
+        assert_eq!(from_console_for_flags(53, 0x2), Some(vk::Format::D16_UNORM));
+        assert_eq!(
+            from_console_for_flags(53, 0x8030_0006),
+            Some(vk::Format::D16_UNORM)
+        );
+        assert_eq!(from_console_for_flags(53, 0x0), Some(vk::Format::R16_UNORM));
+        assert_eq!(from_console_for_flags(53, 0x1), Some(vk::Format::R16_UNORM));
+        assert!(is_typeless_color(53));
+        for typed in [54, 56, 57, 58, 59] {
+            let vf = from_console(typed).expect("16-bit typed format");
+            assert!(
+                view_format_compatible(vk::Format::R16_UNORM, vf),
+                "R16_TYPELESS color view compatibility with DXGI {typed} ({vf:?})"
+            );
+            assert!(
+                !view_format_compatible(vk::Format::D16_UNORM, vf),
+                "D16_UNORM depth image must not color-alias DXGI {typed}"
+            );
+        }
         assert_eq!(from_console(u32::MAX), None);
     }
 
@@ -437,11 +479,18 @@ mod tests {
         assert_eq!(from_console(22), Some(vk::Format::D32_SFLOAT_S8_UINT));
         assert_eq!(from_console(46), Some(vk::Format::D24_UNORM_S8_UINT));
         assert_eq!(from_console(47), Some(vk::Format::D24_UNORM_S8_UINT));
-        for dxgi in [22, 47] {
+        assert_eq!(from_console(118), Some(vk::Format::D24_UNORM_S8_UINT));
+        assert_eq!(from_console(119), Some(vk::Format::D24_UNORM_S8_UINT));
+        assert_eq!(from_console(120), Some(vk::Format::D24_UNORM_S8_UINT));
+        assert_eq!(
+            from_console_for_flags(118, 0x8030_0006),
+            Some(vk::Format::D24_UNORM_S8_UINT)
+        );
+        for dxgi in [22, 47, 120] {
             assert!(is_stencil_srv(dxgi), "stencil {dxgi}");
             assert!(!is_depth_srv(dxgi), "not depth {dxgi}");
         }
-        for dxgi in [20, 21, 40, 45, 46, 55] {
+        for dxgi in [20, 21, 40, 45, 46, 55, 118, 119] {
             assert!(is_depth_srv(dxgi), "depth {dxgi}");
             assert!(!is_stencil_srv(dxgi), "not stencil {dxgi}");
         }
