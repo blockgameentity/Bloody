@@ -43,6 +43,8 @@
 
 use std::sync::LazyLock;
 
+use crate::sanitize_publish::{HEAP_BYTES, Publisher};
+
 use parking_lot::Mutex;
 
 /// How many merged ranges the shader's copy of this holds.
@@ -396,7 +398,7 @@ pub fn is_dirty() -> bool {
 /// direction, and the one that made `VICTORY_PTR_CHECK=1` harmless before this
 /// existed.
 pub fn table_address() -> Option<u64> {
-    TABLE_BUFFER.lock().as_ref().map(|held| held.address)
+    TABLE_BUFFER.lock().as_ref().map(|held| held.address())
 }
 
 /// The table's device-side home: the mapping the host writes and the address
@@ -407,12 +409,7 @@ pub fn table_address() -> Option<u64> {
 /// write and the shader need — the CPU pointer and the device address — are
 /// plain integers, and the heap's memory is never freed (it lasts as long as
 /// the device), so nothing is lost by dropping the handle.
-struct TableBuffer {
-    mapped: usize,
-    address: u64,
-}
-
-static TABLE_BUFFER: LazyLock<Mutex<Option<TableBuffer>>> = LazyLock::new(|| Mutex::new(None));
+static TABLE_BUFFER: LazyLock<Mutex<Option<Publisher>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Ascribes the table a device buffer and writes the current ranges into it.
 ///
@@ -435,7 +432,7 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // with a plain store, and the shader reads it by device address.
     // SAFETY: the device is live and outlives this heap, which is never freed
     // until the process ends (the table lives as long as the device).
-    let heap = unsafe { device.heap(crate::resource::Class::Upload, TABLE_BYTES as u64)? };
+    let heap = unsafe { device.heap(crate::resource::Class::Upload, HEAP_BYTES as u64)? };
     let Some(address) = heap.address() else {
         return Err("the guard's table heap has no device address".to_owned());
     };
@@ -447,10 +444,9 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // table alive for the device's life. It holds a `NonNull`, which is why it
     // cannot be stored in the static itself.
     std::mem::forget(heap);
-    let mut table = TableBuffer {
-        mapped: at.as_ptr() as usize,
-        address,
-    };
+    // SAFETY: the heap was asked for `HEAP_BYTES`, is mapped, page-aligned, and
+    // never freed (forgotten above).
+    let mut table = unsafe { Publisher::new(at.as_ptr() as usize, address) };
     let built = self::table();
     warn_if_dropped(&built);
     write_table(&mut table, &built);
@@ -477,34 +473,8 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
 /// only a kernel line after the draw already dereferenced it.
 pub fn refused() -> Option<u32> {
     let held = TABLE_BUFFER.lock();
-    let table = held.as_ref()?;
-    // The table is one buffer the guard increments and the host rewrites, so a
-    // publish zeroes the counter and the count after it starts from scratch.
-    // Added up here: the number a report prints is "refused this run", not
-    // "refused since the last of 100 publishes".
-    let since = refused_now(table);
-    Some(
-        REFUSED_TOTAL
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(u64::from(since)) as u32,
-    )
+    Some(held.as_ref()?.refused())
 }
-
-/// The counter as the shader last left it: what one publish's worth of the
-/// table holds.
-fn refused_now(table: &TableBuffer) -> u32 {
-    // SAFETY: `Class::Upload` is host-visible and coherent and was asked for
-    // exactly `TABLE_BYTES`, so `COUNTER_AT .. + 4` is inside the mapping. The
-    // shader may write it while this reads: the read is one aligned word, and
-    // a torn read of a counter is a count from one side or the other of the
-    // increment, which is what a tally of races can say.
-    let bytes =
-        unsafe { std::slice::from_raw_parts((table.mapped as *const u8).add(COUNTER_AT), 4) };
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-/// Every refusal counted before the current table was written.
-static REFUSED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Logs once per higher watermark when `ImportTable::of` had to drop ranges
 /// beyond [`MAX_ENTRIES`].
@@ -559,34 +529,16 @@ pub fn upload() {
 
 /// Writes `built`'s [`ImportTable::words`] into the heap's mapping, zeroing
 /// the rest so a stale entry past the count is never read as a range.
-fn write_table(table: &mut TableBuffer, built: &ImportTable) {
-    // Bank the refusals against the table being replaced before the rewrite zeroes them.
-    let since = refused_now(table);
-    REFUSED_TOTAL.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
+fn write_table(table: &mut Publisher, built: &ImportTable) {
     // `VICTORY_PTR_TABLE_LOG`: an MMU fault's page inside a range is a stale import.
     if std::env::var_os("VICTORY_PTR_TABLE_LOG").is_some() {
         let list: Vec<String> =
             built.ranges().iter().map(|r| format!("{:#x}..{:#x}", r.base(), r.end())).collect();
         tracing::info!(n = list.len(), dropped = built.dropped(), ranges = %list.join(" "), "VICTORY_PTR_CHECK table");
     }
-    let at = table.mapped as *mut u8;
-    let words = built.words();
-    // SAFETY: `Class::Upload` is host-visible and coherent, so the mapping is
-    // the heap's first `TABLE_BYTES` bytes and is ours to write; the heap was
-    // asked for exactly that size. The copy is bounded by both lengths.
-    unsafe {
-        let bytes = std::slice::from_raw_parts_mut(at, TABLE_BYTES);
-        let count = words.len().min(TABLE_WORDS);
-        for (i, word) in words.iter().take(count).enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        // The rest stays zero: the shader `OpSelect`s on `count > i`, so an
-        // entry past the count is never read, but a zero is the right thing to
-        // leave there if that ever changes.
-        for byte in &mut bytes[count * 4..] {
-            *byte = 0;
-        }
-    }
+    // A fresh slot, then one pointer flip: never a table a shader can see half written
+    // (`sanitize_publish`).
+    table.publish(&built.words());
 }
 
 pub fn table() -> ImportTable {

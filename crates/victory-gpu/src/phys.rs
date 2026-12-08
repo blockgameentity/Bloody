@@ -231,6 +231,7 @@ pub(crate) struct Chunk {
     len: u64,
     buffer: u64,
     device: u64,
+    memory: victory_vulkan::sparse_window::Memory,
 }
 
 impl Drop for Chunk {
@@ -354,11 +355,24 @@ pub(crate) fn place(address: u64) -> Option<Place> {
         }
     };
     count(1);
+    // `VICTORY_SPARSE_WINDOW`: the same chunk bytes are also bound into the
+    // sparse window at their title address, and the address a shader gets is
+    // the window's. `None` (off, outside the window, unaligned) keeps the
+    // chunk buffer's address.
+    let windowed = crate::record::shared().and_then(|queue| {
+        victory_vulkan::sparse_window::bind(
+            queue.device(),
+            plan.va_lo,
+            plan.va_hi - plan.va_lo,
+            chunk.memory,
+            plan.into,
+        )
+    });
     Some(Place {
         va_lo: plan.va_lo,
         va_hi: plan.va_hi,
         buffer: chunk.buffer,
-        device: chunk.device + plan.into,
+        device: windowed.unwrap_or(chunk.device + plan.into),
         into: plan.into,
     })
 }

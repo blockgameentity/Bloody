@@ -273,6 +273,9 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push((format!("phys.{name}"), n));
     }
     out.push(("ucrt_heap_mib".into(), victory_core::arena::ucrt_live_bytes() >> 20));
+    for (name, n) in victory_vulkan::sparse_window::counts() {
+        out.push((format!("sparse.{name}"), n));
+    }
     memory::fields(&mut out);
     // Called with no lock held: a provider may take locks of its own.
     let providers = PROVIDERS.lock().clone();

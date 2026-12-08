@@ -280,33 +280,6 @@ fn dirty_flag_tracks_imports_and_retirements() {
     sanitize::retired_at(base);
 }
 
-/// The refusal count is a run's total, not the last table's: a publish zeroes
-/// the word the guard increments, and a report that read only that word would
-/// say `0` for a run that had refused thousands before its last publish.
-#[test]
-fn a_publish_banks_what_the_guard_had_already_refused() {
-    // The table only exists on a device, so this asserts the arithmetic the
-    // two functions share rather than a mapped buffer: the same add that
-    // `write_table` does.
-    let banked = std::sync::atomic::AtomicU64::new(0);
-    let publish = |since: u32| {
-        banked.fetch_add(u64::from(since), std::sync::atomic::Ordering::Relaxed);
-    };
-    let total = |now: u32| {
-        banked
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(u64::from(now)) as u32
-    };
-    publish(7);
-    assert_eq!(total(0), 7, "a publish after seven refusals keeps them");
-    publish(0);
-    assert_eq!(total(3), 10, "and adds what the new table has since");
-    // Each publish banks what it held at that moment, so nothing a publish
-    // zeroed is lost: 7 + 0 + 2 banked, plus the 2 the current table holds.
-    publish(2);
-    assert_eq!(total(2), 11);
-}
-
 #[test]
 fn hot_ranges_selects_the_two_widest_heaps_regardless_of_address_order() {
     let empty = ImportTable::new();

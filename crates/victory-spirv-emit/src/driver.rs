@@ -117,7 +117,13 @@ fn requires_machine_sync(
     p: &ir::Program,
     st: &structure::Structured,
 ) -> bool {
-    if matches!(program.stage, HwStage::Ms | HwStage::Gs) {
+    // A mesh program stays structured when its output allocation has a
+    // workgroup-uniform point (`emitter::mesh_alloc`); only one without goes
+    // to `mesh_sync_step`.
+    if program.stage == HwStage::Ms {
+        return crate::emitter::mesh_alloc::plan(p, st).is_err();
+    }
+    if program.stage == HwStage::Gs {
         return p.blocks.iter().any(|blk| {
             blk.insts.iter().any(|ins| {
                 ins.name() == "s_barrier"
@@ -323,6 +329,43 @@ fn assemble<'a>(
         emitter.run(b, function);
     });
     (spirv, emitter)
+}
+
+/// How a mesh program would be emitted: the alloc plan (or why there is none),
+/// the structured module's size in words (`None` if it did not nest or
+/// validate) and the state machine's.
+#[derive(Debug, Clone)]
+pub struct MeshCensus {
+    pub plan: String,
+    pub blocks: usize,
+    pub structured_words: Option<usize>,
+    pub machine_words: Option<usize>,
+}
+
+/// Diagnostic for a mesh `program`: the data the structured/machine choice is
+/// made on (`victory-shaders/examples/mesh_census.rs`).
+pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, program)?;
+    let st = st?;
+    let plan = match crate::emitter::mesh_alloc::plan(&p, &st) {
+        Ok(None) => "none".to_owned(),
+        Ok(Some(a)) => format!("{:?}", a.kind),
+        Err(why) => format!("machine: {why}"),
+    };
+    let size = |machine: bool| {
+        let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, false);
+        (emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none())
+            .then_some(spirv.len() / 4)
+    };
+    Ok(MeshCensus {
+        plan,
+        blocks: p.blocks.len(),
+        structured_words: size(false),
+        machine_words: size(true),
+    })
 }
 
 /// The module of `program` (the nested form, no validator) and the function

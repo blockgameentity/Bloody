@@ -44,6 +44,8 @@ mod half;
 mod half_packed;
 mod heap_chain;
 mod immediate;
+pub(crate) mod mesh_alloc;
+mod mesh_defer;
 mod image_load;
 mod image_sample;
 mod image_store;
@@ -97,6 +99,8 @@ mod tests_heap;
 mod tests_image_sample;
 #[cfg(test)]
 mod tests_lane;
+#[cfg(test)]
+mod tests_mesh_alloc;
 #[cfg(test)]
 mod tests_lds;
 #[cfg(test)]
@@ -381,6 +385,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_limits: (u32, u32),
     /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
     pub(crate) mesh_sync: Option<Id>,
+    /// Where a structured mesh shader allocates its outputs ([`mesh_alloc`]).
+    pub(crate) mesh_alloc: Option<mesh_alloc::MeshAlloc>,
+    /// Exports waiting for the alloc point; the dwords one performed there reads.
+    pub(crate) mesh_deferred: Vec<mesh_defer::Deferred>,
+    pub(crate) export_snapshot: Option<[Option<Id>; 4]>,
     /// Workgroup `[u32; 2]` sync scratch for `Stage::Compute` split-wave LDS
     /// barriers in state-machine mode (`[0]=any_alive`, `[1]=any_unblocked`).
     pub(crate) compute_sync: Option<Id>,
@@ -510,6 +519,9 @@ impl<'a> Emitter<'a> {
             addr_cache: memory_guard::BlockAddrCache::default(),
             mesh_limits: (256, 256),
             mesh_sync: None,
+            mesh_alloc: None,
+            mesh_deferred: Vec::new(),
+            export_snapshot: None,
             compute_sync: None,
             lds_plan,
             desc_heap: None,
@@ -956,6 +968,9 @@ impl<'a> Emitter<'a> {
             }
             self.machine_tail(b, machine);
         } else {
+            if self.stage() == Stage::Mesh {
+                self.plan_mesh_alloc(b);
+            }
             self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.extended_norm);
             self.emit_structured(b);
         }

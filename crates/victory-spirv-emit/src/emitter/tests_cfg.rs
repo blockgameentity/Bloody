@@ -341,10 +341,11 @@ fn giant_machine_budget_caps_at_4096_above_64_blocks() {
 }
 
 #[test]
-fn mesh_shader_with_gs_alloc_req_preserves_mesh_sync_machine() {
-    // A reducible Stage::Mesh shader with `s_sendmsg(GS_ALLOC_REQ)` MUST keep
-    // `use_machine = true` (`OpSwitch == 1`) so `mesh_sync_step` executes
-    // `OpSetMeshOutputsEXT` uniformly across the workgroup.
+fn mesh_shader_with_gs_alloc_req_is_structured_with_one_set_mesh_outputs() {
+    // A reducible Stage::Mesh shader with `s_sendmsg(GS_ALLOC_REQ)` in a
+    // uniform block stays structured (`mesh_alloc`): no `OpSwitch`, and
+    // `OpSetMeshOutputsEXT` exactly once (see `tests_mesh_alloc` for the
+    // conditional message and the deferred-export shapes).
     let code = [
         0xBEFC_0380, // s_mov_b32 m0, 0
         0xBF90_0009, // s_sendmsg GS_ALLOC_REQ (imm = 9)
@@ -372,9 +373,10 @@ fn mesh_shader_with_gs_alloc_req_preserves_mesh_sync_machine() {
     validate_vk13(&tr.spirv);
     assert_eq!(
         count_op(&tr.spirv, Op::Switch),
-        1,
-        "Stage::Mesh with GS_ALLOC_REQ/s_barrier must keep mesh_sync state machine"
+        0,
+        "Stage::Mesh with a uniform GS_ALLOC_REQ stays structured"
     );
+    assert_eq!(count_op(&tr.spirv, Op::SetMeshOutputsEXT), 1);
 }
 
 #[test]

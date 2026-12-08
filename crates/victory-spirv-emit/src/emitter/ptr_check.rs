@@ -24,6 +24,15 @@
 //! | `128` | the entry count, one `u32` (`ImportTable::len`) |
 //! | `132` | the counter, one `u32`: how many accesses the guard refused |
 //!
+//! The parameter slot does not name that table directly but a fixed *header*
+//! whose first `u64` is the current table's address and whose `u32` at byte 8
+//! is the refused-access counter: the host never rewrites a table a shader can
+//! see, it fills the next one and flips the header's pointer
+//! (`victory_vulkan::sanitize_publish`). Rewriting one table in place let a
+//! reader see entry bases of the new list with spans of the old, admitting the
+//! gap between two imports -- the intermittent Xid 13 in
+//! `CS_MaterialTilesInitial`.
+//!
 //! The scan is a structured loop over `min(count, MAX_RANGES)` entries that
 //! stops at the first one holding the access, so the reads stay inside the
 //! host's buffer whatever the count is. It was the table unrolled at every
@@ -63,8 +72,15 @@ pub const MAX_RANGES: u32 = crate::sanitize::MAX_ENTRIES as u32;
 /// Where the table's entry count is, one `u32`.
 const COUNT_AT: u32 = MAX_RANGES * ENTRY_BYTES;
 
-/// Where the refused-access counter is, one `u32`.
+/// Where the refused-access counter is, one `u32`, in the table slot's own
+/// layout (unused by the shader now: the live counter is in the header).
 const COUNTER_AT: u32 = COUNT_AT + 4;
+
+/// The header `POINTER_CHECK_SLOT` names: its first `u64` is the address of the
+/// current table, and the refused-access counter sits at byte 8
+/// (`victory_vulkan::sanitize_publish`).
+const HEADER_TABLE_AT: u32 = 0;
+const HEADER_COUNTER_AT: u32 = 8;
 
 /// Where the two widest ranges' precomputed `(base, end)` `u64` pairs sit:
 /// immediately after [`COUNTER_AT`], 8-byte aligned and in the same 64-byte
@@ -230,7 +246,13 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let dwords = b.convert_u_to_ptr(dwords_ptr, table);
+        let header = b.convert_u_to_ptr(dwords_ptr, table);
+        // The header never changes; it names the *current* table, which is
+        // immutable once visible (`victory_vulkan::sanitize_publish`), so the
+        // scan below never sees a table the host is half way through writing.
+        let zero_at = b.constant_u32(HEADER_TABLE_AT);
+        let current = self.word_at(b, header, zero_at);
+        let dwords = b.convert_u_to_ptr(dwords_ptr, current);
         // Branchless 2-entry hot fast path: checks the two widest heaps'
         // precomputed `(base, end)` pairs (all in one 64-byte L1 cache line
         // with `COUNT_AT`, no `iadd`, no `count` load). Admits >95% of valid
@@ -397,7 +419,7 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let dwords = b.convert_u_to_ptr(ptr, table);
-        let counter_at = b.constant_u32(COUNTER_AT);
+        let counter_at = b.constant_u32(HEADER_COUNTER_AT);
         let at = self.dword_pointer(b, dwords, counter_at, 0);
         let scope = b.constant_u32(DEVICE).0;
         let relaxed = b.constant_u32(RELAXED).0;

@@ -238,6 +238,18 @@ pub fn run_translate_warm(options: &Options, hot_file: &Path) -> Result<()> {
     if std::env::var_os("VICTORY_HOST_WAVE").is_none() {
         cmd.env("VICTORY_HOST_WAVE", "32");
     }
+    // `translate --warm` must not outlive a soak killed during the warm: it
+    // inherits `scripts/gpu`'s flock (fd 9) and would hold every later GPU run.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl on the child itself between fork and exec; this thread
+    // waits on it in `status()` below, so it outlives the child.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     println!(
         "warm-from     {} ({jobs} threads via {})",
         hot_file.display(),
