@@ -30,8 +30,21 @@ const MAX_TERM_CLONE_INSTS: usize = 48;
 const MAX_SPLIT_REGION_INSTS: usize = 160;
 /// Minimum clone instruction budget (scales to 75% of original shader size).
 const MIN_CLONE_BUDGET_INSTS: usize = 320;
-/// Maximum total normalized nodes (prevents blowup on pathological CFGs).
+/// Minimum cap on total normalized nodes (prevents blowup on pathological
+/// CFGs). The cap a program gets scales with its size ([`node_cap`]): a fixed
+/// 768 stopped normalizing a 662-block pixel shader after a few of its ~40
+/// multi-exit loops, so its structured module failed validation and the whole
+/// program ran as the per-lane state machine at ~860 ms per draw
+/// (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`).
 const MAX_NORM_NODES: usize = 768;
+/// Multi-exit loops normalized per program: one per pass, each pass re-derives
+/// the loops of the changed graph. It was 16, fewer than such a shader has.
+const MAX_LOOP_PASSES: usize = 512;
+
+/// The node cap for a program of `blocks` IR blocks.
+fn node_cap(blocks: usize) -> usize {
+    MAX_NORM_NODES.max(blocks.saturating_mul(4))
+}
 /// Maximum cross-arm split iterations.
 const MAX_SPLIT_ITERS: usize = 64;
 
@@ -66,6 +79,8 @@ pub struct NormCfg {
     pub nodes: Vec<NormNode>,
     /// Number of synthetic `i32` exit-dispatch variables needed.
     pub num_exit_vars: usize,
+    /// [`node_cap`] of the input program.
+    cap: usize,
 }
 
 impl NormCfg {
@@ -114,6 +129,7 @@ impl NormCfg {
         let mut cfg = NormCfg {
             nodes,
             num_exit_vars: 0,
+            cap: node_cap(n),
         };
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
         let mut cloned_insts = 0usize;
@@ -131,7 +147,7 @@ impl NormCfg {
     /// Transform 1: unify every multi-exit natural loop (`exits.len() >= 2`)
     /// through a single `SetExitVar` -> `TestExitVar` dispatcher outside the loop.
     fn normalize_multi_exit_loops(&mut self) {
-        for _ in 0..16 {
+        for _ in 0..MAX_LOOP_PASSES {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
@@ -157,7 +173,7 @@ impl NormCfg {
                     continue;
                 }
                 let exit_list: Vec<usize> = exits.into_iter().collect();
-                if self.nodes.len() + exit_list.len() * 3 > MAX_NORM_NODES {
+                if self.nodes.len() + exit_list.len() * 3 > self.cap {
                     return;
                 }
                 let var_idx = self.num_exit_vars;

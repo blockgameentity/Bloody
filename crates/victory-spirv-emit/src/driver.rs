@@ -148,7 +148,17 @@ pub fn emit(
             Some(other) => return Err(other),
             None => match crate::validate::validate(&spirv).reason() {
                 None => return Ok(translation(program, spirv, emitter)),
-                Some(why) => why.to_owned(),
+                Some(why) => {
+                    // `VICTORY_STRUCTURED_DUMP=<dir>`: the refused nested module,
+                    // for `spirv-dis` at the line the validator names.
+                    if let Some(dir) = std::env::var_os("VICTORY_STRUCTURED_DUMP") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let name = format!("{:?}-{}-blocks.spv", program.stage, p.blocks.len());
+                        let _ = std::fs::write(dir.join(name), &spirv);
+                    }
+                    why.to_owned()
+                }
             },
         }
     };
@@ -156,6 +166,11 @@ pub fn emit(
     // amount of merge analysis makes an irreducible graph legal. The retry
     // emits the same program as a per-lane state machine, which is
     // structured by construction; only a program that fails both is a gap.
+    // The state machine is correct but slow on the GPU (one loop over a switch
+    // of every block, per lane): a pixel shader taken there cost ~860 ms per
+    // draw (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`),
+    // so which programs fall back, and why, is worth a line.
+    tracing::info!(stage = ?program.stage, blocks = p.blocks.len(), why = %why, "structured emission refused: the program runs as a state machine");
     let (spirv, emitter) = assemble(program, p, st, io, res, true);
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
