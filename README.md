@@ -10,54 +10,6 @@ Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-N
 
 ---
 
-## Capabilities & Performance Architecture
-
-- **Native RDNA2 → SPIR-V compiler (`victory-shader`, `victory-spirv-emit`, `victory-isa-ref`)**:
-  - Translates graphics, compute, amplification, and mesh shaders (`VK_EXT_mesh_shader` / `SPV_EXT_mesh_shader`), `ExecuteIndirect` (`Draw`, `DrawIndexed`, `Dispatch`, `DispatchMesh`, counted and uncounted), and full `image_store` variants.
-  - Fast-path `DONT_INLINE` `ptr_check` helpers, `VK_KHR_pipeline_binary` caching, and a **100%-coverage RDNA2-vs-SPIR-V differential fuzzer** checking scalar, vector, bitfield, 16-bit/packed, double, compare, SDWA, and DPP/cross-lane instructions against `victory-isa-ref`.
-- **Multi-threaded Vulkan 1.4 backend (`victory-gpu`, `victory-vulkan`)**:
-  - **Parallel `ExecuteCommandLists` recording**: per-slot `VkCommandPool`s with race-free cross-stream `Stream::plan_layouts` and a dedicated recording thread pool.
-  - **Async `VK_QUEUE_TRANSFER` uploads**: dedicated transfer queue with monotonic timeline-semaphore bridging and 128 MiB staging ring into 256 MiB placed image blocks (eliminating BAR1 exhaustion).
-  - **Parallel CPU detiling & descriptor-heap scanning**: rayon-parallelised texture detiling (`victory-formats`), coalesced dirty-range descriptor-heap sweeps, and 64-way sharded descriptor stamping.
-  - **Scoped D3D12 Enhanced Barriers**: exact `d3d12.h` sync/access translation to `Barrier::MemoryScoped` with `DRAW_INDIRECT` guards.
-  - **Uncapped default presentation**: windowed mode defaults to `IMMEDIATE → MAILBOX → FIFO` (`VICTORY_VSYNC=1` for vsync) with live gamepad (`gilrs`) and keyboard input.
-  - **Host memory & VRAM discipline**: aggressive host PSS and VRAM overhead reduction (reclaiming freed/dead allocations and shrinking driver/metadata overhead without crippling live title streaming pools).
-- **Roadmap**: UX, visual bring-up, and next-stage performance milestones are tracked in `PLAN_UX.md`.
-
----
-
-## Workspace Layout
-
-Internal crates stay platform-independent; host-specific glue lives in `victory-linux` / `victory-windows`, and graphics is Vulkan everywhere.
-
-| Crate | Responsibility |
-|---|---|
-| `victory-core` | Shared types, hashing, tracing, and low-level utilities |
-| `victory-pe` | PE/COFF image parsing, sections, `.pdata`, imports, and exports |
-| `victory-loader` | Maps title PE images, TLS, SEH, threads, and `dll!symbol` resolution |
-| `victory-hle` | Console API HLE: D3D12, GDK/XDK (`xgameruntime`), Win32, DirectStorage, XUser, Bink2, audio, input |
-| `victory-gpu` | D3D12 objects (devices, queues, command lists, descriptors, targets, pipelines) mapped onto Vulkan |
-| `victory-vulkan` | Portable Vulkan 1.4 backend: instance, device, queues, dynamic rendering, staging, swapchain, readback |
-| `victory-shader` | Console shader container unpacking, RDNA2/GFX10 decoding, CFG structurizer, and resource tracing |
-| `victory-spirv` | Low-level SPIR-V binary builder, parser, and validator glue |
-| `victory-spirv-emit` | RDNA2 → SPIR-V emitter, guard/sanitizer passes, and differential fuzzer tests |
-| `victory-shaders` | Shader archive (`shaders.rpf` / SGD5) discovery, hash→name index, and pre-compilation |
-| `victory-isa-ref` | Portable CPU reference interpreter for RDNA2 ISA instructions used by the differential fuzzer |
-| `victory-formats` | Console pixel format tables (`dxgiformat.h`), BCn decoders, and parallel texture detiling |
-| `victory-pipeline` | Pipeline state stream parsing and shader/state metadata books |
-| `victory-conformance` | Pure D3D12 → Vulkan state translation conformance tables (samplers, depth/stencil, rasterizer) |
-| `victory-game` | Title-specific metadata, paths, and bring-up hooks |
-| `victory-remap` | Controller-to-keyboard prompt texture remapper |
-| `victory-window` | Cross-platform windowing (`winit` Wayland/X11) |
-| `victory-input` | Cross-platform live input (`gilrs` gamepads and keyboard fallback) |
-| `victory-linux` | Linux host OS glue (active target) |
-| `victory-windows` | Legacy Windows host OS glue inherited from the fork (unmaintained) |
-| `victory-harness` | `victory-soak` bounded soak runner, crash/stall disassembler, visual differ, and regression gates |
-| `apps/victory` | Main CLI binary (`run`, `inspect`, `translate`, `shader-names`, `config`, `census`) |
-| `xtask` | Workspace tasks (`cargo xtask shaders --strict`, `tune`, `keys`) |
-
----
-
 ## Quick Start
 
 Enter the Nix dev shell (provides the Vulkan loader, NVIDIA ICD, `spirv-tools`, and native runtime libraries), build the release binary, and launch directly into an interactive desktop window:
@@ -68,22 +20,78 @@ cargo build --release -p victory
 ./target/release/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
-### Options & Controls
+### Runtime Features & Controls
 
-- **Presentation**: windowed mode defaults to uncapped (`IMMEDIATE → MAILBOX → FIFO`). Set `VICTORY_VSYNC=1` to enable V-Sync.
-- **Saves & config**: set `VICTORY_DATA_DIR=/path/to/data` to choose where profile saves and settings are stored.
-- **Gamepads**: standard USB/Bluetooth controllers work plug-and-play via `gilrs` as soon as the window has focus.
-- **Default keyboard controls** (active while the window is focused):
-  - **Left stick**: `W` `A` `S` `D` · **Right stick**: `I` `J` `K` `L`
+- **Uncapped FPS by default**: windowed presentation defaults to uncapped (`IMMEDIATE -> MAILBOX -> FIFO`). Set `VICTORY_VSYNC=1` or toggle V-Sync live inside the `F1` menu.
+- **In-game PC Settings & Overlay (`F1` or hold `View + Menu` 1 s)**:
+  - Zero-overhead Vulkan 2D overlay plane (`victory-vulkan::overlay`) — emits zero GPU work when hidden.
+  - Persists user settings in `victory.toml` with backup & automatic crash-revert guarding (`victory-settings`).
+  - **Real-time Xbox controller <-> keyboard glyph swapping**: prompts switch instantaneously between Xbox glyphs (`(A)`, `(B)`, `(D-Pad)`) and keyboard keycaps (`[Enter]`, `[Esc]`, `[Arrows]`) on live keyboard or gamepad input (with stick/trigger deadzone filtering).
+  - **`F2` frame-time sparkline** (rolling 120-frame graph + p50/p99), **`F12` PNG screenshot**, top-right toasts, and automatic **20 s before/after live setting delta measurement**.
+- **PC Graphics Settings** (no Series X / Series S console toggle):
+  - **Ray Tracing** (`Off` | `On`), **LOD Quality** (`Low` | `Medium` | `High` | `Ultra`), **Shadow Quality** (`Low` | `Medium` | `High` | `Ultra`), **Reflections** (`Low` | `High` | `RT`), and **Volumetrics** (`Low` | `Medium` | `High`), patched via hash-guarded retail hooks and RT compute shader gates while preserving full Series X memory pools and frame pacing.
+  - **Live Vignette** (`On` | `Off`): switches the 6 `*WithVignette` post-process pixel shaders to their stock non-vignette twin shaders with **zero restart**.
+- **Linux Audio**: shared `cpal` mixer supporting XAudio2, WASAPI, and 7.1.4 Spatial Audio (`ISpatialAudioClient`), with live volume/mute-when-unfocused/output-device switching and `VICTORY_AUDIO_DUMP=<file.wav>`.
+- **Linux DLSS SR, 2x Frame Generation + Reflex, & HDR10**:
+  - On-demand resumable SHA-256 downloader for NVIDIA NGX (`dlopen("libnvidia-ngx.so.1")` — zero static NVIDIA libraries), portable FidelityFX capture routing, and `VK_NV_low_latency2` Reflex latency markers/sleep.
+  - HDR10 presentation via `VK_EXT_swapchain_colorspace`, real CTA-861 EDID HDR Static Metadata luminance parsing (`/sys/class/drm/card*-*/edid`), read-only Wayland `wp_color_manager_v1` probing, and `A2B10G10R10_UNORM_PACK32` + `HDR10_ST2084_EXT` swapchain with `VK_EXT_hdr_metadata` (honest SDR fallback when the display has no HDR).
+- **Shader Warm-Up**: in-process `Lane::Warm` (`SCHED_IDLE`, efficiency cores, p99 frame-time paced), default-on portable pipeline book (`VICTORY_PIPELINE_BOOK=0` disables), and async `pipeline.cache` prefetch.
+- **Saves & config**: set `VICTORY_DATA_DIR=/path/to/data` to choose where profile saves and `victory.toml` live.
+
+#### Controls
+
+- **Overlay hotkeys**: `F1` (or hold `View + Menu` 1 s) Settings Menu · `F2` Frame-time Sparkline · `F12` Screenshot
+- **Gamepads**: standard USB/Bluetooth controllers work plug-and-play via `gilrs` while the window is focused.
+- **Default keyboard map** (physical key positions when focused):
+  - **Left stick**: `W` `A` `S` `D` (`F` press) · **Right stick**: `I` `J` `K` `L` (`H` press)
   - **Triggers (LT / RT)**: `Z` / `C` · **Bumpers (LB / RB)**: `Q` / `E`
   - **Face buttons**: `Enter` (A), `Backspace` (B), `X`, `Y`
   - **D-Pad**: Arrow keys · **Menu / View**: `Esc` / `Tab`
 
 ---
 
-## Development & Testing
+## Current Status
 
-For development, profiling, and automated regression runs:
+- **Stability**: 180 s full world soaks run cleanly with **0 Xids, 0 VUIDs, 0 GPU timeline freezes, and 0 crashes**.
+- **Verified subsystems**: full Linux `cpal` / Spatial Audio output, zero-overhead Vulkan 2D overlay plane, PC graphics settings + live Vignette/RT toggles, DLSS/DLSS-G/HDR10 device & swapchain paths, and **first 3D world geometry rendering in GBuffer RT0**.
+- **Active focus**: full 3D scene lighting, post-process, and final display output bring-up.
+
+---
+
+## Workspace & Architecture
+
+Internal crates stay platform-independent; host-specific glue lives in `victory-linux` / `victory-windows`, and graphics is Vulkan 1.4 everywhere.
+
+| Crate | Responsibility |
+|---|---|
+| `victory-core` | Shared types, XXH3-128 hashing, tracing, and low-level utilities |
+| `victory-pe` | PE/COFF image parsing, sections, `.pdata`, imports, and exports |
+| `victory-loader` | Maps title PE images, TLS, SEH, threads, and `dll!symbol` resolution |
+| `victory-hle` | Console API HLE: D3D12, GDK/XDK (`xgameruntime`), Win32, DirectStorage, XUser, Bink2, `cpal` 7.1.4 spatial audio, portable FidelityFX capture, HDR display, live input |
+| `victory-gpu` | D3D12.X objects & command recording onto Vulkan, NGX DLSS SR / DLSS-G 2x + Reflex, `Lane::GiantGraphics` & `Lane::Warm` compile lanes, PC graphics live shader gates, async uploads |
+| `victory-vulkan` | Portable Vulkan 1.4 backend: instance/device/NGX extensions, zero-overhead 2D overlay plane, HDR10 (`VK_EXT_swapchain_colorspace` / EDID / PQ), dynamic rendering, async transfer, swapchain |
+| `victory-settings` | `victory.toml` settings store, crash-revert `pending` guard, `FileWatcher`, overlay menu controller, and resumable SHA-256 NGX downloader |
+| `victory-shader` | Console shader container unpacking, RDNA2/GFX10 decoding, CFG structurizer, and resource tracing |
+| `victory-spirv` | Low-level SPIR-V binary builder, parser, and validator glue |
+| `victory-spirv-emit` | RDNA2 -> SPIR-V emitter, guard/sanitizer passes, and differential fuzzer tests |
+| `victory-shaders` | Shader archive (`shaders.rpf` / SGD5) discovery, hash->name index, and pre-compilation |
+| `victory-isa-ref` | Portable CPU reference interpreter for RDNA2 ISA instructions used by the differential fuzzer |
+| `victory-formats` | Console pixel format tables (`dxgiformat.h`), BCn decoders, and parallel texture detiling |
+| `victory-pipeline` | Pipeline state stream parsing and shader/state metadata books |
+| `victory-conformance` | Pure D3D12 -> Vulkan state translation conformance tables (samplers, depth/stencil, rasterizer) |
+| `victory-game` | Title-specific metadata, paths, and bring-up hooks |
+| `victory-remap` | Controller-to-keyboard prompt remapper with binding conflict detection and swap resolution |
+| `victory-window` | Cross-platform windowing (`winit` Wayland/X11) |
+| `victory-input` | Cross-platform live input (`gilrs` gamepads and keyboard events) |
+| `victory-linux` | Linux host OS glue (active target) |
+| `victory-windows` | Legacy Windows host OS glue inherited from the fork (unmaintained) |
+| `victory-harness` | `victory-soak` bounded soak runner, crash/stall disassembler, visual differ, and regression gates |
+| `apps/victory` | Main CLI binary (`run`, `inspect`, `translate`, `shader-names`, `config`, `census`), UX runtime, and hash-guarded PC graphics patches |
+| `xtask` | Workspace tasks (`cargo xtask shaders --strict`, `tune`, `keys`) |
+
+---
+
+## Development & Testing
 
 - `scripts/shell <cmd>` — cached Nix dev-shell wrapper (~0.05 s/call; `SHELL_REFRESH=1 scripts/shell true` refreshes) for CPU builds and tests.
 - `scripts/gpu <cmd>` — acquires the cross-worktree GPU `flock` before running any GPU workload (one GPU run at a time).
