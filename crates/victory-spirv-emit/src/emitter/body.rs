@@ -35,6 +35,7 @@ impl<'a> Emitter<'a> {
             self.loop_over = Some(over);
         }
         let block = self.ir.blocks[i].clone();
+        self.lds_barrier_on_block_enter(b, i);
         // The phis: one store per edge from each predecessor.
         for phi in &block.phis {
             let args: Vec<(usize, Value)> = block
@@ -86,6 +87,7 @@ impl<'a> Emitter<'a> {
         // The block's exit runs in every lane that reached it.
         if !terminated {
             self.close_guard(b);
+            self.lds_barrier_on_block_exit(b, i);
         }
         // A block that cannot be terminated has no SPIR-V form, and a block
         // without a terminator is invalid whatever follows: both are gaps

@@ -100,8 +100,13 @@ pub(crate) struct Machine {
     pub after: Id,
     /// The switch's merge, written after the shader's blocks.
     pub plain: Id,
-    /// Per-lane barrier wait flag (`bool`), `Some` for `Stage::Mesh`.
+    /// Per-lane barrier wait flag (`bool`), `Some` for `Stage::Mesh` or
+    /// `Stage::Compute` split-wave LDS sync.
     pub at_barrier: Option<Id>,
+    /// Per-lane `i32` recording the last uniform block synchronized by
+    /// `compute_sync_step` (`-1` initially), `Some` only when `compute_sync`
+    /// is active.
+    pub last_barrier_block: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -111,17 +116,19 @@ impl<'a> Emitter<'a> {
         let header = b.reserve_label().label;
         let dispatch = b.reserve_label().label;
         let is_mesh = self.stage() == super::Stage::Mesh && self.mesh_sync.is_some();
+        let is_compute_sync =
+            self.stage() == super::Stage::Compute && self.compute_sync.is_some();
+        let use_sync = is_mesh || is_compute_sync;
         let plain = b.reserve_label().label;
-        let continue_at = if is_mesh {
-            // In `Stage::Mesh`, every switch case exits to `plain` (the
-            // selection merge), which runs the uniform barrier/alloc sync
-            // step and then branches to `after` (loop merge) or `backedge`
-            // (loop continue).
+        let continue_at = if use_sync {
+            // Every switch case exits to `plain` (the selection merge), which
+            // runs the uniform barrier sync step and then branches to `after`
+            // (loop merge) or `backedge` (loop continue).
             plain
         } else {
             b.reserve_label().label
         };
-        let backedge = if is_mesh {
+        let backedge = if use_sync {
             b.reserve_label().label
         } else {
             continue_at
@@ -132,10 +139,16 @@ impl<'a> Emitter<'a> {
         let pc = self.new_variable(b, self.types.i32_);
         let zero = b.constant_i32(0);
         b.store(pc, zero);
-        let at_barrier = is_mesh.then(|| {
+        let at_barrier = use_sync.then(|| {
             let v = self.new_variable(b, self.types.bool_);
             let f = b.constant_bool(false);
             b.store(v, f);
+            v
+        });
+        let last_barrier_block = is_compute_sync.then(|| {
+            let v = self.new_variable(b, self.types.i32_);
+            let neg1 = b.constant_i32(-1);
+            b.store(v, neg1);
             v
         });
         if is_mesh {
@@ -204,6 +217,7 @@ impl<'a> Emitter<'a> {
             after,
             plain,
             at_barrier,
+            last_barrier_block,
         }
     }
 
@@ -265,6 +279,16 @@ impl<'a> Emitter<'a> {
             // all switch cases and the default target land here uniformly.
             b.label(machine.plain);
             self.mesh_sync_step(b, machine, waiting, sync);
+            b.label(machine.backedge);
+            let hdr = b.at(machine.header);
+            b.branch(hdr);
+            b.label(machine.after);
+            b.return_void();
+            return;
+        }
+        if let (Some(waiting), Some(sync)) = (machine.at_barrier, self.compute_sync) {
+            b.label(machine.plain);
+            self.compute_sync_step(b, machine, waiting, sync);
             b.label(machine.backedge);
             let hdr = b.at(machine.header);
             b.branch(hdr);

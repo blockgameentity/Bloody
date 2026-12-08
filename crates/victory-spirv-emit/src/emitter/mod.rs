@@ -47,6 +47,7 @@ mod interp;
 mod lanes;
 mod lds;
 mod lds_access;
+mod lds_barrier;
 mod lds_rmw;
 mod machine;
 mod masks;
@@ -90,6 +91,8 @@ mod tests_heap;
 mod tests_lane;
 #[cfg(test)]
 mod tests_lds;
+#[cfg(test)]
+mod tests_lds_barrier;
 #[cfg(test)]
 mod tests_compute;
 #[cfg(test)]
@@ -264,6 +267,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_limits: (u32, u32),
     /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
     pub(crate) mesh_sync: Option<Id>,
+    /// Workgroup `[u32; 2]` sync scratch for `Stage::Compute` split-wave LDS
+    /// barriers in state-machine mode (`[0]=any_alive`, `[1]=any_unblocked`).
+    pub(crate) compute_sync: Option<Id>,
+    /// Split-wave Workgroup LDS barrier insertion plan ([`lds_barrier`]).
+    pub(crate) lds_plan: lds_barrier::SplitWaveLdsPlan,
     /// P1 `SPV_EXT_descriptor_heap` chain when `VICTORY_DESC_HEAP=1`.
     pub(crate) desc_heap: Option<heap_chain::HeapChain>,
     /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
@@ -305,6 +313,8 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        let host_lanes = wave::host_lanes();
+        let lds_plan = lds_barrier::SplitWaveLdsPlan::analyze(program, ir, st, host_lanes);
         Emitter {
             program,
             ir,
@@ -356,7 +366,7 @@ impl<'a> Emitter<'a> {
             code_table: None,
             float64: false,
             image_query_cap: false,
-            host_lanes: wave::host_lanes(),
+            host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
             addr_terms: Self::collect_addr_terms(res),
@@ -365,6 +375,8 @@ impl<'a> Emitter<'a> {
             helpers: memory_guard::HelperFns::default(),
             mesh_limits: (256, 256),
             mesh_sync: None,
+            compute_sync: None,
+            lds_plan,
             desc_heap: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
         }
@@ -492,6 +504,11 @@ impl<'a> Emitter<'a> {
                 let lds_arr = module.builder().array(u32_ty, memory::LDS_DWORDS);
                 self.shared = Some(module.global(lds_arr, StorageClass::Workgroup).id);
             }
+        }
+        if self.stage() == Stage::Compute && self.use_machine && self.lds_plan.needs_machine_sync {
+            let u32_ty = module.u32_ty;
+            let arr = module.builder().array(u32_ty, 2);
+            self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);
         }
         if std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1") {
             let b = module.builder();

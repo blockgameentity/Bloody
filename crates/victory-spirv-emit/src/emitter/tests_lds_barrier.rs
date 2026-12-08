@@ -1,0 +1,277 @@
+//! Split-wave Workgroup LDS barrier insertion tests (`lds_barrier`).
+//!
+//! Validates with `spirv-val` that:
+//! 1. A 64-thread Wave64 compute shader on a Wave32 host (`host_max_wave = 32`)
+//!    with `if (tid == 0) { lds[0] = 0; } atomicOr(lds[0], x); if (tid == 0) {
+//!    out = lds[0]; }` receives uniform `OpControlBarrier(Workgroup, Workgroup,
+//!    AcquireRelease | WorkgroupMemory)` between the 3 phases and NONE inside
+//!    the divergent `if (tid == 0)` selections.
+//! 2. A `<= 32`-thread shader or Wave64 host (`host_max_wave = 0` or `64`)
+//!    receives NO extra barriers.
+//! 3. Multi-block CFG branches (structured and state-machine) place barriers
+//!    strictly at provably uniform reconvergence points and pass `spirv-val`.
+
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+use victory_spirv::ops::Op;
+use victory_spirv::parse::parse;
+
+use super::tests::{count, validate};
+
+/// Mutex serializing tests that mutate global `host_max_wave`.
+static WAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn with_host_wave<T>(wave: u32, f: impl FnOnce() -> T) -> T {
+    let _guard = WAVE_LOCK.lock();
+    let prev = victory_shader::emit::host_max_wave();
+    victory_shader::emit::set_host_max_wave(wave);
+    let out = f();
+    victory_shader::emit::set_host_max_wave(prev);
+    out
+}
+
+/// Encodes a DS instruction: opcode, `vdst`, `vaddr`, `data0`, `data1`, 16-bit offset.
+fn ds(op: u32, vdst: u32, vaddr: u32, data0: u32, data1: u32, offset: u32) -> [u32; 2] {
+    [
+        0xD800_0000 | op << 18 | (offset >> 8) << 8 | (offset & 0xFF),
+        vaddr | data0 << 8 | data1 << 16 | vdst << 24,
+    ]
+}
+
+const DS_WRITE_B32: u32 = 0x0D;
+const DS_OR_B32: u32 = 0x0A;
+const DS_READ_B32: u32 = 0x36;
+
+/// `COMPUTE_PGM_RSRC2`: thread id x in `v0`.
+const RSRC2: u32 = 1 << 11;
+
+fn make_cs(words: &[u32], threads: [u32; 3], wave64: bool) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: RSRC2, threads }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Builds the 3-phase single-block guarded LDS pattern:
+///   if (v0 == 0) { lds[0] = 0; }
+///   atomicOr(lds[0], 1);
+///   if (v0 == 0) { v3 = lds[0]; }
+fn three_phase_guarded_lds() -> Vec<u32> {
+    let mut w = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0  (addr = 0)
+        0x7E04_0280, // v_mov_b32 v2, 0  (init value = 0)
+        0x7E08_0281, // v_mov_b32 v4, 1  (or bit = 1)
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBEBE_246A, // s_and_saveexec_b64 s[62:63], vcc
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 2, 0, 0)); // ds_write_b32 v1, v2
+    w.push(0xBEFE_043E); // s_mov_b64 exec, s[62:63]
+    w.extend(ds(DS_OR_B32, 0, 1, 4, 0, 0)); // ds_or_b32 v1, v4
+    w.extend([
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBEBE_246A, // s_and_saveexec_b64 s[62:63], vcc
+    ]);
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // ds_read_b32 v3, v1
+    w.extend([
+        0xBEFE_043E, // s_mov_b64 exec, s[62:63]
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// Builds the same 3-phase pattern using explicit CFG branches (`s_cbranch_execz`):
+///   block 0: if (v0 != 0) goto block 2; else goto block 1
+///   block 1: ds_write_b32 lds[0], 0; goto block 2
+///   block 2: ds_or_b32 lds[0], 1; if (v0 != 0) goto block 4; else goto block 3
+///   block 3: ds_read_b32 v3, lds[0]; goto block 4
+///   block 4: s_endpgm
+fn three_phase_branched_lds() -> Vec<u32> {
+    let mut w = vec![
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        0x7E04_0280, // 1: v_mov_b32 v2, 0
+        0x7E08_0281, // 2: v_mov_b32 v4, 1
+        0x7D84_0080, // 3: v_cmp_eq_u32 vcc, 0, v0
+        0xBEBE_246A, // 4: s_and_saveexec_b64 s[62:63], vcc
+        0xBF88_0002, // 5: s_cbranch_execz +2 -> 8 (skip 2-dword ds_write_b32)
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 2, 0, 0)); // 6..7: ds_write_b32 v1, v2
+    w.push(0xBEFE_043E); // 8: s_mov_b64 exec, s[62:63]
+    w.extend(ds(DS_OR_B32, 0, 1, 4, 0, 0)); // 9..10: ds_or_b32 v1, v4
+    w.extend([
+        0x7D84_0080, // 11: v_cmp_eq_u32 vcc, 0, v0
+        0xBEBE_246A, // 12: s_and_saveexec_b64 s[62:63], vcc
+        0xBF88_0002, // 13: s_cbranch_execz +2 -> 16 (skip 2-dword ds_read_b32)
+    ]);
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // 14..15: ds_read_b32 v3, v1
+    w.extend([
+        0xBEFE_043E, // 16: s_mov_b64 exec, s[62:63]
+        0xBF81_0000, // 17: s_endpgm
+    ]);
+    w
+}
+
+/// Checks that every `OpControlBarrier` in `module` is at selection depth 0
+/// (never inside an `OpSelectionMerge` branch) and returns `(depth, op_index)`
+/// for each barrier plus the positions of `OpStore` (Workgroup), `OpAtomicOr`,
+/// and `OpLoad` (Workgroup).
+fn check_barriers_outside_selections(module: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let insts = parse(module).expect("valid SPIR-V");
+    let mut active_merges: Vec<u32> = Vec::new();
+    let mut pending_merge: Option<u32> = None;
+    let mut barrier_indices = Vec::new();
+    let mut barrier_depths = Vec::new();
+    for (idx, inst) in insts.iter().enumerate() {
+        if inst.op == Op::Label as u32 {
+            let lbl = inst.operands[0];
+            while active_merges.last() == Some(&lbl) {
+                active_merges.pop();
+            }
+        } else if inst.op == Op::SelectionMerge as u32 {
+            pending_merge = Some(inst.operands[0]);
+        } else if inst.op == Op::BranchConditional as u32 {
+            if let Some(m) = pending_merge.take() {
+                active_merges.push(m);
+            }
+        } else if inst.op == Op::ControlBarrier as u32 {
+            barrier_indices.push(idx);
+            barrier_depths.push(active_merges.len());
+        }
+    }
+    (barrier_indices, barrier_depths)
+}
+
+#[test]
+fn split_wave_64_thread_lds_inserts_uniform_barriers_between_phases() {
+    let program = make_cs(&three_phase_guarded_lds(), [64, 1, 1], true);
+    let translated = with_host_wave(32, || {
+        crate::driver::translate_program(&program).expect("translates")
+    });
+    if let Some(err) = validate(&translated.spirv) {
+        panic!("spirv-val failed: {err}");
+    }
+    assert_eq!(
+        count(&translated.spirv, Op::ControlBarrier),
+        2,
+        "expected 2 uniform barriers between init, atomicOr, and read phases"
+    );
+    let (indices, depths) = check_barriers_outside_selections(&translated.spirv);
+    assert_eq!(indices.len(), 2);
+    assert_eq!(
+        depths,
+        vec![0, 0],
+        "no OpControlBarrier may appear inside a divergent if (tid == 0) selection"
+    );
+    // Verify ordering: OpAtomicOr sits strictly between Barrier #1 and Barrier #2.
+    let insts = parse(&translated.spirv).expect("valid SPIR-V");
+    let atomic_idx = insts
+        .iter()
+        .position(|i| i.op == Op::AtomicOr as u32)
+        .expect("OpAtomicOr present");
+    assert!(
+        indices[0] < atomic_idx && atomic_idx < indices[1],
+        "barriers ({indices:?}) must bracket OpAtomicOr ({atomic_idx})"
+    );
+}
+
+#[test]
+fn no_extra_barriers_for_32_threads_or_wave64() {
+    let words = three_phase_guarded_lds();
+    // 1. <= 32 threads on Wave32 host: single warp, no split-wave barrier needed.
+    let p32 = make_cs(&words, [32, 1, 1], true);
+    let t32 = with_host_wave(32, || crate::driver::translate_program(&p32).expect("translates"));
+    if let Some(err) = validate(&t32.spirv) {
+        panic!("32-thread spirv-val failed: {err}");
+    }
+    assert_eq!(count(&t32.spirv, Op::ControlBarrier), 0);
+
+    // 2. host_max_wave == 0 (unspecified -> assume Wave64): no extra barriers.
+    let p64 = make_cs(&words, [64, 1, 1], true);
+    let t0 = with_host_wave(0, || crate::driver::translate_program(&p64).expect("translates"));
+    assert_eq!(count(&t0.spirv, Op::ControlBarrier), 0);
+
+    // 3. host_max_wave == 64 (native Wave64 host): no extra barriers.
+    let t64 = with_host_wave(64, || crate::driver::translate_program(&p64).expect("translates"));
+    assert_eq!(count(&t64.spirv, Op::ControlBarrier), 0);
+}
+
+#[test]
+fn split_wave_branched_cfg_places_barriers_at_uniform_reconvergence() {
+    let program = make_cs(&three_phase_branched_lds(), [8, 8, 1], true);
+    let translated = with_host_wave(32, || {
+        crate::driver::translate_program(&program).expect("translates")
+    });
+    if let Some(err) = validate(&translated.spirv) {
+        panic!("branched spirv-val failed: {err}");
+    }
+    assert_eq!(
+        count(&translated.spirv, Op::ControlBarrier),
+        2,
+        "expected 2 uniform barriers at reconvergence block 2 (entry and exit)"
+    );
+    let (_, depths) = check_barriers_outside_selections(&translated.spirv);
+    assert_eq!(
+        depths,
+        vec![0, 0],
+        "barriers must be outside divergent branches"
+    );
+}
+
+#[test]
+fn no_barrier_inside_divergent_loop_and_reconvergence_gets_uniform_barrier() {
+    // Block 0: if (v0 == 0) ds_write_b32 lds[0], 0; jump to loop header (block 1)
+    // Block 1 (loop): v4 = v4 + 1; ds_or_b32 lds[0], 1; v_cmp_gt_i32 vcc, 2, v4; s_cbranch_vccnz block 1
+    // Block 2 (reconvergence, post-dominates 0, not in cycle): ds_read_b32 v3, lds[0]; s_endpgm
+    let mut w = vec![
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        0x7E04_0280, // 1: v_mov_b32 v2, 0
+        0x7E08_0280, // 2: v_mov_b32 v4, 0
+        0x7E0A_0281, // 3: v_mov_b32 v5, 1
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc, 0, v0
+        0xBEBE_246A, // 5: s_and_saveexec_b64 s[62:63], vcc
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 2, 0, 0)); // 6..7: ds_write_b32 v1, v2
+    w.push(0xBEFE_043E); // 8: s_mov_b64 exec, s[62:63]
+    // Loop header (word 9):
+    w.push(0x4A08_0881); // 9: v_add_nc_u32 v4, 1, v4
+    w.extend(ds(DS_OR_B32, 0, 1, 5, 0, 0)); // 10..11: ds_or_b32 v1, v5
+    w.push(0x7D08_0882); // 12: v_cmp_gt_i32 vcc, 2, v4
+    w.push(0xBF87_FFFB); // 13: s_cbranch_vccnz -5 -> word 9
+    // Reconvergence block (word 14):
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // 14..15: ds_read_b32 v3, v1
+    w.push(0xBF81_0000); // 16: s_endpgm
+
+    let program = make_cs(&w, [64, 1, 1], true);
+    let translated = with_host_wave(32, || {
+        crate::driver::translate_program(&program).expect("translates")
+    });
+    if let Some(err) = validate(&translated.spirv) {
+        panic!("loop spirv-val failed: {err}");
+    }
+    let insts = parse(&translated.spirv).expect("valid SPIR-V");
+    // Verify NO OpControlBarrier sits inside the loop body (between OpLoopMerge
+    // and its merge label).
+    let mut loop_merge: Option<u32> = None;
+    let mut in_loop = false;
+    let mut barriers_outside = 0usize;
+    for inst in &insts {
+        if inst.op == Op::Label as u32 && Some(inst.operands[0]) == loop_merge {
+            in_loop = false;
+            loop_merge = None;
+        } else if inst.op == Op::LoopMerge as u32 {
+            loop_merge = Some(inst.operands[0]);
+            in_loop = true;
+        } else if inst.op == Op::ControlBarrier as u32 {
+            assert!(!in_loop, "OpControlBarrier must NEVER be emitted inside a loop");
+            barriers_outside += 1;
+        }
+    }
+    assert_eq!(
+        barriers_outside, 2,
+        "expected 2 uniform barriers: before loop (after init) and after loop (before read)"
+    );
+}
+
