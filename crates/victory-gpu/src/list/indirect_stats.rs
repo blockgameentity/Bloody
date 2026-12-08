@@ -171,6 +171,7 @@ pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
     let Some((bucket, nonzero)) = classify_args(kind, &words, count_word) else {
         return;
     };
+    crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero);
     WIN_CALLS[bucket].fetch_add(1, Relaxed);
     TOT_CALLS[bucket].fetch_add(1, Relaxed);
     if nonzero {

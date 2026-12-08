@@ -80,6 +80,7 @@ mod external;
 pub mod fence;
 pub mod frame;
 pub(crate) mod frame_dump;
+pub(crate) mod indirect_audit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

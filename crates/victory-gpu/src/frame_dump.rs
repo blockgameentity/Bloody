@@ -52,6 +52,11 @@ fn dump_path() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+/// Whether `VICTORY_FRAME_DUMP` is enabled.
+pub(crate) fn enabled() -> bool {
+    dump_path().is_some()
+}
+
 /// Metadata recorded for each built Vulkan pipeline so draws can name their
 /// vertex/pixel shaders and dump SPIR-V for presented passes.
 #[derive(Clone)]
@@ -253,6 +258,7 @@ struct FrameState {
     queued_roots: Vec<String>,
     last_pass_metas: Vec<PassTargetMeta>,
     root_constants_slot4: HashMap<u64, Slot4Value>,
+    pass_indirects: BTreeMap<usize, Vec<(&'static str, victory_vulkan::stream::handles::Buffer, u64)>>,
 }
 
 impl FrameState {
@@ -267,6 +273,7 @@ impl FrameState {
             queued_roots: Vec::new(),
             last_pass_metas: Vec::new(),
             root_constants_slot4: HashMap::new(),
+            pass_indirects: BTreeMap::new(),
         }
     }
 
@@ -475,8 +482,12 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         });
                     }
                 }
-                Command::DrawIndirect { count, .. }
-                | Command::DrawIndirectCount { max_count: count, .. } => {
+                Command::DrawIndirect { buffer, offset, count }
+                | Command::DrawIndirectCount { buffer, offset, max_count: count, .. } => {
+                    if !st.passes.is_empty() {
+                        let pass_idx = st.passes.len() - 1;
+                        st.pass_indirects.entry(pass_idx).or_default().push(("draw_indirect", *buffer, *offset));
+                    }
                     if let Some(pass) = st.passes.last_mut() {
                         pass.draws.push(DrawRecord {
                             key: DrawKey {
@@ -491,8 +502,12 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         });
                     }
                 }
-                Command::DrawIndexedIndirect { count, .. }
-                | Command::DrawIndexedIndirectCount { max_count: count, .. } => {
+                Command::DrawIndexedIndirect { buffer, offset, count }
+                | Command::DrawIndexedIndirectCount { buffer, offset, max_count: count, .. } => {
+                    if !st.passes.is_empty() {
+                        let pass_idx = st.passes.len() - 1;
+                        st.pass_indirects.entry(pass_idx).or_default().push(("draw_indexed_indirect", *buffer, *offset));
+                    }
                     if let Some(pass) = st.passes.last_mut() {
                         pass.draws.push(DrawRecord {
                             key: DrawKey {
@@ -522,8 +537,12 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         });
                     }
                 }
-                Command::DrawMeshTasksIndirect { count, .. }
-                | Command::DrawMeshTasksIndirectCount { max_count: count, .. } => {
+                Command::DrawMeshTasksIndirect { buffer, offset, count }
+                | Command::DrawMeshTasksIndirectCount { buffer, offset, max_count: count, .. } => {
+                    if !st.passes.is_empty() {
+                        let pass_idx = st.passes.len() - 1;
+                        st.pass_indirects.entry(pass_idx).or_default().push(("draw_mesh_indirect", *buffer, *offset));
+                    }
                     if let Some(pass) = st.passes.last_mut() {
                         pass.draws.push(DrawRecord {
                             key: DrawKey {
@@ -558,6 +577,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
     let draw_inputs = std::mem::take(&mut st.draw_inputs);
+    let pass_indirects = std::mem::take(&mut st.pass_indirects);
     // Retain `root_constants_slot4` across presents: frame N+1 command lists
     // are often recorded before Present(N) runs, so wiping on present drops
     // frame N+1's slot-4 metadata. Growth is bounded by `MAX_SLOT4_ENTRIES`.
@@ -637,6 +657,11 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         ));
 
         out.push_str(&order::order_line(pass, &pipes));
+        if let Some(refs) = pass_indirects.get(&idx) {
+            for audit in crate::indirect_audit::summarize_pass_indirects(idx, refs) {
+                out.push_str(&crate::indirect_audit::format_audit_line(&audit));
+            }
+        }
         let mut grouped: BTreeMap<DrawKey, (usize, Option<u64>)> = BTreeMap::new();
         for d in &pass.draws {
             if d.key.pipeline_raw != 0 {

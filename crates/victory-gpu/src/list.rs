@@ -20,7 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) mod heap_roots;
 #[cfg(not(windows))]
-mod indirect_stats;
+pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 mod stamp;
 pub(crate) use stamp::SLOT_MARK;
@@ -1488,6 +1488,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         let skipped = crate::pipeline::is_skipped(pipeline);
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
+            if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
+                crate::indirect_audit::note_compute_pipeline(
+                    this as usize,
+                    cs.hash(),
+                    command.is_some(),
+                );
+            }
             if let Some(mut list) = vulkan(this) {
                 match command {
                     Some(command) => {
@@ -2001,6 +2008,7 @@ mod record_call {
 
     /// `Dispatch(x, y, z)`.
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        crate::indirect_audit::note_compute_dispatch(this as usize);
         record(this, Command::Dispatch { x, y, z });
     }
 
@@ -2300,6 +2308,9 @@ extern "win64" fn execute_indirect(
             }
         }
         indirect_stats::note(*kind, address, counter);
+        if *kind == 2 || *kind == 105 {
+            crate::indirect_audit::note_compute_dispatch(this as usize);
+        }
         ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
     }
     if ran {
