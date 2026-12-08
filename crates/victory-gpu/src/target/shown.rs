@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use parking_lot::Mutex;
 use victory_vulkan::device::Device;
 use victory_vulkan::presenter::Source;
+use victory_vulkan::readback::FloatStats;
 
 use super::{TARGETS, This, has};
 
@@ -186,6 +187,7 @@ pub(crate) fn summarize_rgba_with_format(
     height: u32,
     format_bits: i32,
     rgba: &[u8],
+    float_stats: FloatStats,
 ) -> RgbaSummary {
     let mut chunks = rgba.chunks_exact(4);
     let Some(first) = chunks.next() else {
@@ -194,9 +196,9 @@ pub(crate) fn summarize_rgba_with_format(
             height,
             format_bits,
             non_zero_px: 0,
-            nan_px: 0,
-            inf_px: 0,
-            neg_px: 0,
+            nan_px: float_stats.nan_px,
+            inf_px: float_stats.inf_px,
+            neg_px: float_stats.neg_px,
             min: [0; 4],
             max: [0; 4],
             min_luma: 0.0,
@@ -230,9 +232,9 @@ pub(crate) fn summarize_rgba_with_format(
         height,
         format_bits,
         non_zero_px,
-        nan_px: 0,
-        inf_px: 0,
-        neg_px: 0,
+        nan_px: float_stats.nan_px,
+        inf_px: float_stats.inf_px,
+        neg_px: float_stats.neg_px,
         min,
         max,
         min_luma,
@@ -242,7 +244,7 @@ pub(crate) fn summarize_rgba_with_format(
 
 #[cfg(test)]
 pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummary {
-    summarize_rgba_with_format(width, height, 37, rgba)
+    summarize_rgba_with_format(width, height, 37, rgba, FloatStats::default())
 }
 
 /// [`write_png`], for a caller that knows which title resource the frame is.
@@ -340,9 +342,9 @@ fn write_png_summary_inner(
     }
     // Serialize layout lookup and readback submission against `execute_streams`
     // so concurrent queues cannot transition the target mid-readback.
-    let (width, height, rgba) = {
+    let (width, height, rgba, float_stats) = {
         let _submitting = crate::record::SUBMITTING.lock();
-        victory_vulkan::readback::read_image_rgba_tracked(device, &image)
+        victory_vulkan::readback::read_image_rgba_tracked_stats(device, &image)
             .map_err(|why| format!("read back {key:#x}: {why}"))?
     };
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -397,7 +399,13 @@ fn write_png_summary_inner(
     }
     std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
         .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
-    Ok(summarize_rgba_with_format(width, height, format_bits, &rgba))
+    Ok(summarize_rgba_with_format(
+        width,
+        height,
+        format_bits,
+        &rgba,
+        float_stats,
+    ))
 }
 
 /// The area of the last pass a title target opened, `(width, height)`.
@@ -453,5 +461,42 @@ mod tests {
         assert!(err.contains("no longer live"));
         assert_eq!(resolve_target_key(Some(0xBEEF_0002), true), Ok((0xDEAD_0001, false)));
         *LAST_COLOR.lock() = prev;
+    }
+
+    #[test]
+    fn float_readback_stats_flow_into_rgba_summary() {
+        // 4 RGBA32F pixels: NaN, +Inf, negative, and valid positive.
+        let mut f32_bytes = Vec::new();
+        for px in [
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [f32::INFINITY, 0.5, 0.0, 1.0],
+            [-0.25, 0.5, 0.1, 1.0],
+            [0.5, 0.25, 0.1, 1.0],
+        ] {
+            for c in px {
+                f32_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let (rgba, stats) =
+            victory_vulkan::readback::float_rgba(ash::vk::Format::R32G32B32A32_SFLOAT, &f32_bytes);
+        let s = summarize_rgba_with_format(2, 2, 109, &rgba, stats);
+        assert_eq!((s.nan_px, s.inf_px, s.neg_px), (1, 1, 1));
+        assert!(s.non_zero_px >= 2);
+
+        // 3 RGBA16F pixels: qNaN (0x7e00), -Inf (0xfc00), -1.0 (0xbc00).
+        let mut f16_bytes = Vec::new();
+        for px in [
+            [0x7e00u16, 0x0000, 0x0000, 0x3c00],
+            [0xfc00, 0x3c00, 0x0000, 0x3c00],
+            [0xbc00, 0x3800, 0x0000, 0x3c00],
+        ] {
+            for h in px {
+                f16_bytes.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        let (rgba16, stats16) =
+            victory_vulkan::readback::float_rgba(ash::vk::Format::R16G16B16A16_SFLOAT, &f16_bytes);
+        let s16 = summarize_rgba_with_format(3, 1, 97, &rgba16, stats16);
+        assert_eq!((s16.nan_px, s16.inf_px, s16.neg_px), (1, 1, 1));
     }
 }

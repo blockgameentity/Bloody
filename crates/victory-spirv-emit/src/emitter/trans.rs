@@ -219,7 +219,13 @@ impl<'a> Emitter<'a> {
             }
             "v_log_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                self.glsl(b, f32_, Glsl::Log2, &[a])
+                // GLSL.std.450 `Log2(x)` is undefined for `x <= 0.0`, while
+                // RDNA2 defines `v_log_f32(±0.0) = -Inf` (so `exp2(-Inf) = 0`).
+                let zero = b.constant_f32(0.0);
+                let is_zero = b.ford_equal(bool_, a, zero);
+                let neg_inf = b.constant_f32(f32::NEG_INFINITY);
+                let logged = self.glsl(b, f32_, Glsl::Log2, &[a]);
+                b.select(f32_, is_zero, neg_inf, logged)
             }
             "v_floor_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
@@ -327,7 +333,7 @@ impl<'a> Emitter<'a> {
         } else {
             tokens.last().copied().unwrap_or_default()
         };
-        result == "f32"
+        result == "f32" || name == "v_mul_f32_legacy"
     }
 
     /// `min3`/`max3`/`med3` of `a`, `c`, `d`: two two-input picks, since
