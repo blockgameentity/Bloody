@@ -47,6 +47,9 @@ static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 impl Drop for Fence {
     fn drop(&mut self) {
         LIVE.lock().remove(&((&raw const self.value) as usize));
+        if let Some(shared) = crate::record::shared_if_open() {
+            shared.bridge().forget_fence((&raw const *self) as usize);
+        }
     }
 }
 

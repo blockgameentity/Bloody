@@ -67,6 +67,7 @@ pub fn pointer_check_enabled() -> bool {
     !std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
 }
 
+mod compute;
 mod dynamic;
 mod indirect;
 pub mod issued;
@@ -75,8 +76,13 @@ mod record;
 mod render;
 mod transfer;
 
+pub use crate::submit2::Sem;
+pub use compute::{
+    sanitize_barrier_for_compute, sanitize_stream_for_compute, stream_is_compute_eligible,
+    streams_are_compute_eligible,
+};
 pub use indirect::{MultiDraw, MultiDrawIndexed};
-pub use owned::Ring;
+pub use owned::{Ring, RingQueue};
 #[cfg(test)]
 pub(crate) use record::next_bind_state;
 pub use record::{Barrier, CommandBuffer, Pool, enhanced_memory_barrier, whole};
@@ -86,7 +92,7 @@ pub use transfer::{buffer_image_copy, whole_image};
 use ash::vk;
 
 use crate::device::Device;
-use crate::submit2::{self, Sem};
+use crate::submit2;
 
 impl Device {
     /// A command pool on this device's one queue family.
@@ -135,18 +141,50 @@ impl Device {
         wait_value: Option<u64>,
         signal_value: u64,
     ) -> Result<(), String> {
-        if buffers.is_empty() {
-            return Err("a submission needs at least one command buffer".to_owned());
-        }
         let handle = timeline.handle();
         let waits: Vec<Sem> = wait_value
             .map(|v| Sem::timeline(handle, v))
             .into_iter()
             .collect();
-        let signals = [Sem::timeline(handle, signal_value)];
+        self.submit_timeline_many_with_waits(buffers, timeline, &waits, signal_value)
+    }
+
+    /// Submits `buffers` on the primary graphics queue, waiting on `waits`
+    /// (which may include cross-queue timeline semaphores) and signalling
+    /// `timeline` at `signal_value`.
+    pub fn submit_timeline_many_with_waits(
+        &self,
+        buffers: &[vk::CommandBuffer],
+        timeline: &crate::sync::Timeline,
+        waits: &[Sem],
+        signal_value: u64,
+    ) -> Result<(), String> {
+        if buffers.is_empty() {
+            return Err("a submission needs at least one command buffer".to_owned());
+        }
+        let signals = [Sem::timeline(timeline.handle(), signal_value)];
         let _queue = self.queue_access();
-        submit2::submit(self, buffers, &waits, &signals, vk::Fence::null())
+        submit2::submit(self, buffers, waits, &signals, vk::Fence::null())
             .map_err(|e| format!("{e} (timeline, {} buffers)", buffers.len()))
+    }
+
+    /// Submits `buffers` on [`Device::compute_queue`], waiting on `waits`
+    /// (such as a graphics timeline semaphore) and signalling `timeline` at
+    /// `signal_value`.
+    pub fn submit_compute_timeline_many(
+        &self,
+        buffers: &[vk::CommandBuffer],
+        timeline: &crate::sync::Timeline,
+        waits: &[Sem],
+        signal_value: u64,
+    ) -> Result<(), String> {
+        if buffers.is_empty() {
+            return Err("a submission needs at least one command buffer".to_owned());
+        }
+        let signals = [Sem::timeline(timeline.handle(), signal_value)];
+        let _queue = self.compute_access();
+        submit2::submit_compute(self, buffers, waits, &signals, vk::Fence::null())
+            .map_err(|e| format!("{e} (compute timeline, {} buffers)", buffers.len()))
     }
 
     /// Submits one buffer, waiting on and signalling timeline values.

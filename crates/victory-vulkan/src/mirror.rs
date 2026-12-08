@@ -110,10 +110,20 @@ impl Mirror {
                 device.name()
             ));
         };
+        let shared = device.compute_sharing_families();
         // SAFETY: `memory_type` came from this adapter's list and `class`
         // asked for exactly the properties it has; the device outlives the
         // heap because `Mirror` keeps the handle it needs to free it.
-        let heap = unsafe { Heap::new(device.device(), memory_type, class, bytes, true) }?;
+        let heap = unsafe {
+            Heap::new_shared(
+                device.device(),
+                memory_type,
+                class,
+                bytes,
+                true,
+                shared.as_ref().map(|f| f.as_slice()),
+            )
+        }?;
         let placement = heap
             .pointer()
             .zip(heap.buffer())
@@ -317,7 +327,8 @@ pub fn import(
     // robustness to zero, which is a vertex at the origin and a black frame.
     // `VUID-vkBindBufferMemory-bufferDeviceAddress-03339` requires the memory to
     // carry `DEVICE_ADDRESS` too, which the allocation above now asks for.
-    let buffer_info = ash::vk::BufferCreateInfo::default()
+    let shared = device.compute_sharing_families();
+    let mut buffer_info = ash::vk::BufferCreateInfo::default()
         .size(bytes)
         .usage(
             ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -330,7 +341,11 @@ pub fn import(
                 | ash::vk::BufferUsageFlags::INDIRECT_BUFFER,
         )
         .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
-    let mut buffer_info = buffer_info;
+    if let Some(ref families) = shared {
+        buffer_info = buffer_info
+            .sharing_mode(ash::vk::SharingMode::CONCURRENT)
+            .queue_family_indices(families);
+    }
     buffer_info.p_next = std::ptr::from_mut(&mut external).cast();
     // SAFETY: a plain buffer creation on this device.
     let buffer = match unsafe { device.device().create_buffer(&buffer_info, None) } {

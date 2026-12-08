@@ -39,6 +39,7 @@ pub struct Device {
     pub(super) queue_access: parking_lot::Mutex<()>,
     pub(crate) uploads: std::sync::OnceLock<Result<crate::staging::Uploads, String>>,
     pub(super) transfer: Option<queue::TransferQueue>,
+    pub(super) compute: Option<queue::ComputeQueue>,
     pub(super) transfer_sync: queue::TransferSync,
     pub(super) device_cache: queue::DeviceCache,
     ngx: ngx::Offered,
@@ -227,7 +228,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         tracing::info!("no validation layer: this run cannot see a VUID, and cannot reproduce one");
     }
 
-    let (logical, queue, transfer, extensions, ngx) = match open(&instance, &chosen) {
+    let (logical, queue, transfer, compute, extensions, ngx) = match open(&instance, &chosen) {
         Ok(opened) => opened,
         Err(e) => {
             adapter::close(&instance);
@@ -249,17 +250,24 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         queue_access: parking_lot::Mutex::new(()),
         uploads: std::sync::OnceLock::new(),
         transfer,
+        compute,
         transfer_sync: queue::TransferSync::default(),
         device_cache,
         ngx,
     }))
 }
 
-/// The logical device with its primary queue and optional async transfer queue.
-fn open(
-    instance: &ash::Instance,
-    chosen: &Chosen,
-) -> Result<(ash::Device, vk::Queue, Option<queue::TransferQueue>, Extensions, ngx::Offered), String> {
+/// The logical device with its primary queue and optional async queues.
+type OpenedDevice = (
+    ash::Device,
+    vk::Queue,
+    Option<queue::TransferQueue>,
+    Option<queue::ComputeQueue>,
+    Extensions,
+    ngx::Offered,
+);
+
+fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, String> {
     // SAFETY: `chosen.physical` was enumerated from `instance`.
     let families = unsafe { instance.get_physical_device_queue_family_properties(chosen.physical) };
     let transfer_plan = if std::env::var_os("VICTORY_ASYNC_TRANSFER").is_some_and(|v| v == "0") {
@@ -267,22 +275,13 @@ fn open(
     } else {
         queue::transfer_plan(&families, chosen.family)
     };
-    let single_prio = [queue::PRIORITY];
-    let dual_prios = [queue::PRIORITY, queue::TRANSFER_PRIORITY];
-    let xfer_prio = [queue::TRANSFER_PRIORITY];
-    let mut queue_info = Vec::with_capacity(2);
-    match transfer_plan {
-        Some(p) if !p.dedicated_family => {
-            queue_info.push(queue::create_info(chosen.family, &dual_prios));
-        }
-        Some(p) => {
-            queue_info.push(queue::create_info(chosen.family, &single_prio));
-            queue_info.push(queue::create_info(p.family, &xfer_prio));
-        }
-        None => {
-            queue_info.push(queue::create_info(chosen.family, &single_prio));
-        }
-    }
+    let compute_plan = if std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "0") {
+        None
+    } else {
+        queue::resolve_compute_plan(&families, chosen.family, transfer_plan)
+    };
+    let queue_plan = queue::QueueCreatePlan::new(chosen.family, transfer_plan, compute_plan);
+    let queue_info = queue_plan.infos();
 
     // The backend asks for two extensions, and *asks for them here*: a
     // function ash only resolves when the extension is enabled is a hard
@@ -442,6 +441,7 @@ fn open(
     // for exactly when the extension's name was enabled; `extensions.descriptor_heap`
     // then says whether the device has it, and `VICTORY_CAPS_MASK` can hide it
     // from every phase without the device changing.
+    let mut desc_buf_features = offered.descriptor_buffer_features();
     let mut heap_features = offered.descriptor_heap_features();
     let mut binary_features = offered.pipeline_binary_features();
     let mut mesh_features = offered.mesh_shader_features();
@@ -497,6 +497,10 @@ fn open(
         mesh_features.p_next = chain;
         chain = std::ptr::from_mut(&mut mesh_features).cast::<std::ffi::c_void>();
     }
+    if enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME) && offered.descriptor_buffer {
+        desc_buf_features.p_next = chain;
+        chain = std::ptr::from_mut(&mut desc_buf_features).cast::<std::ffi::c_void>();
+    }
     if enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME) {
         heap_features.p_next = chain;
         chain = std::ptr::from_mut(&mut heap_features).cast::<std::ffi::c_void>();
@@ -514,7 +518,8 @@ fn open(
         // a heap that asks for none while its buffers carry
         // `SHADER_DEVICE_ADDRESS` is `VUID-vkBindBufferMemory-bufferDeviceAddress-03339`.
         buffer_device_address: want_bda || want_ext_bda,
-        descriptor_buffer: enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
+        descriptor_buffer: offered.descriptor_buffer
+            && enabled.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME),
         descriptor_heap: enabled.contains(&vk::EXT_DESCRIPTOR_HEAP_NAME),
         shader_untyped_pointers: enabled.contains(&vk::KHR_SHADER_UNTYPED_POINTERS_NAME),
         multi_draw: enabled.contains(&vk::EXT_MULTI_DRAW_NAME),
@@ -581,20 +586,7 @@ fn open(
     // SAFETY: the queues belong to the device just created and match the
     // `VkDeviceQueueCreateInfo` slice passed to `vkCreateDevice`.
     let queue = unsafe { device.get_device_queue(chosen.family, 0) };
-    let transfer = transfer_plan.map(|p| {
-        let q = unsafe { device.get_device_queue(p.family, p.queue_index) };
-        tracing::info!(
-            transfer_family = p.family,
-            queue_index = p.queue_index,
-            dedicated_family = p.dedicated_family,
-            "async transfer queue enabled (VICTORY_ASYNC_TRANSFER=0 to disable)"
-        );
-        queue::TransferQueue {
-            family: p.family,
-            queue: q,
-            dedicated_family: p.dedicated_family,
-            access: parking_lot::Mutex::new(()),
-        }
-    });
-    Ok((device, queue, transfer, extensions, ngx_offered))
+    let (transfer, compute) =
+        queue::fetch_async_queues(&device, &families, transfer_plan, compute_plan);
+    Ok((device, queue, transfer, compute, extensions, ngx_offered))
 }

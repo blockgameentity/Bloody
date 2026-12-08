@@ -57,8 +57,11 @@ fn a_device_is_created_and_dropped() {
     assert_ne!(device.physical(), vk::PhysicalDevice::null());
     assert_ne!(device.queue(), vk::Queue::null());
     assert_ne!(device.transfer_queue(), vk::Queue::null());
+    assert_ne!(device.compute_queue(), vk::Queue::null());
+    assert_eq!(device.graphics_family(), device.queue_family());
     assert!(device.queue_family() < 64, "{}", device.queue_family());
     assert!(device.transfer_family() < 64, "{}", device.transfer_family());
+    assert!(device.compute_family() < 64, "{}", device.compute_family());
     // Dropping closes the device and the instance behind it; a second
     // creation proves the instance is reusable afterwards.
     drop(device);
@@ -141,5 +144,86 @@ fn transfer_sync_tracks_pending_uploads_lock_free() {
     assert_eq!(sync.waited.load(Ordering::Acquire), 0);
     sync.waited.fetch_max(3, Ordering::Release);
     assert_eq!(sync.waited.load(Ordering::Acquire), 3);
-    assert_eq!(vk::Semaphore::from_raw(sync.semaphore.load(Ordering::Acquire)).as_raw(), 0x1234);
+    assert_eq!(
+        vk::Semaphore::from_raw(sync.semaphore.load(Ordering::Acquire)).as_raw(),
+        0x1234
+    );
+}
+
+#[test]
+fn compute_plan_prefers_dedicated_family_then_second_graphics_queue() {
+    use super::queue::{ComputePlan, TransferPlan, compute_plan, resolve_compute_plan, transfer_plan};
+    let qf = |flags: vk::QueueFlags, count: u32| {
+        vk::QueueFamilyProperties::default()
+            .queue_flags(flags)
+            .queue_count(count)
+    };
+    let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+    let compute = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+    let transfer_only = vk::QueueFlags::TRANSFER;
+
+    // RTX 4090 layout: family 0 graphics, family 1 transfer, family 2 dedicated compute.
+    let rtx = [qf(all, 16), qf(transfer_only, 2), qf(compute, 8)];
+    let rtx_xfer = transfer_plan(&rtx, 0);
+    assert_eq!(
+        compute_plan(&rtx, 0),
+        Some(ComputePlan {
+            family: 2,
+            queue_index: 0,
+            dedicated_family: true,
+        })
+    );
+    assert_eq!(
+        resolve_compute_plan(&rtx, 0, rtx_xfer),
+        Some(ComputePlan {
+            family: 2,
+            queue_index: 0,
+            dedicated_family: true,
+        })
+    );
+
+    // No dedicated compute family, dedicated transfer family, >= 2 graphics queues.
+    let dual = [qf(all, 4), qf(transfer_only, 2)];
+    let dual_xfer = transfer_plan(&dual, 0);
+    assert_eq!(
+        compute_plan(&dual, 0),
+        Some(ComputePlan {
+            family: 0,
+            queue_index: 1,
+            dedicated_family: false,
+        })
+    );
+    assert_eq!(
+        resolve_compute_plan(&dual, 0, dual_xfer),
+        Some(ComputePlan {
+            family: 0,
+            queue_index: 1,
+            dedicated_family: false,
+        })
+    );
+
+    // Single family with 3 queues: transfer takes index 1, compute gets index 2.
+    let shared3 = [qf(all, 3)];
+    let xfer_on_gfx = Some(TransferPlan {
+        family: 0,
+        queue_index: 1,
+        dedicated_family: false,
+    });
+    assert_eq!(
+        resolve_compute_plan(&shared3, 0, xfer_on_gfx),
+        Some(ComputePlan {
+            family: 0,
+            queue_index: 2,
+            dedicated_family: false,
+        })
+    );
+
+    // Single family with 2 queues: transfer takes index 1, compute shares primary (None).
+    let shared2 = [qf(all, 2)];
+    assert_eq!(resolve_compute_plan(&shared2, 0, xfer_on_gfx), None);
+
+    // Single-queue adapter: fallback to primary (None).
+    let single = [qf(all, 1)];
+    assert_eq!(compute_plan(&single, 0), None);
+    assert_eq!(resolve_compute_plan(&single, 0, None), None);
 }

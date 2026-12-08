@@ -19,7 +19,7 @@
 
 use ash::vk;
 
-use crate::command::{ALL_READS, ALL_WRITES, Barrier, CommandBuffer};
+use crate::command::{Barrier, CommandBuffer};
 
 /// Bytes of one title memory range into another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +45,12 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
         return;
     }
+    // Queue-agnostic `MEMORY_WRITE` / `MEMORY_READ | MEMORY_WRITE` covers all
+    // prior writes and future reads on both graphics and compute-only queues
+    // without emitting graphics-only access bits on a compute queue.
     let barrier = Barrier::Memory {
-        src_access: ALL_WRITES,
-        dst_access: ALL_READS | ALL_WRITES,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
     };
     commands.barrier(&[barrier]);
     for c in copies {
@@ -77,10 +80,16 @@ impl Staging {
             if heap.pointer().is_none() {
                 return Err("the staging heap is not mapped".to_owned());
             }
-            let info = vk::BufferCreateInfo::default()
+            let shared = device.compute_sharing_families();
+            let mut info = vk::BufferCreateInfo::default()
                 .size(heap.size())
                 .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            if let Some(ref families) = shared {
+                info = info
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(families);
+            }
             // SAFETY: `info` describes one buffer and outlives the call.
             let buffer = unsafe { device.device().create_buffer(&info, None) }
                 .map_err(|e| format!("vkCreateBuffer({} bytes) failed: {e}", heap.size()))?;
@@ -244,7 +253,7 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
     };
     commands.barrier(&[Barrier::Memory {
         src_access: A::TRANSFER_WRITE,
-        dst_access: ALL_READS | ALL_WRITES,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     }]);
 }
 

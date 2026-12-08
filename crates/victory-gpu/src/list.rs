@@ -2490,6 +2490,26 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
     unmet
 }
 
+/// Drains any console `WaitOnValue` records attached to `lists` and returns
+/// `true` if at least one wait was recorded (used on Linux to insert a GPU
+/// cross-queue timeline wait between graphics and async compute).
+pub(crate) fn take_value_waits_any(lists: &[This]) -> bool {
+    let mut waits = VALUE_WAITS.lock();
+    if waits.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    waits.retain(|&(list, _)| {
+        if lists.iter().any(|&l| l as usize == list) {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
 /// The waits each of the submitted `lists` recorded (taken from them),
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]

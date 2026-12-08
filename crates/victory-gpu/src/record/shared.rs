@@ -27,21 +27,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use victory_vulkan::command::Sem;
 use victory_vulkan::device::Device;
 use victory_vulkan::sync::Timeline;
 
 use super::Recorder;
+use super::submit2::{CrossQueueSync, QueueLane, async_compute_enabled};
 
 /// How long one sample of a timeline wait runs before the counter is looked
 /// at again.
 pub(super) const SAMPLE: Duration = Duration::from_secs(2);
 
-/// Submissions, one at a time, across their unlocked wait and their submit.
+/// Direct (graphics) queue submissions, one at a time, across unlocked wait
+/// and submit.
 pub static SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// The queue: a [`Recorder`] behind a lock that measures its own contention.
+/// Async compute queue submissions, one at a time, completely independent of
+/// [`SUBMITTING`] so compute recording and submission never block on graphics.
+pub static COMPUTE_SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The process's Vulkan submission state: primary graphics [`Recorder`],
+/// optional async compute [`Recorder`] on `Device::compute_family()`, lock-free
+/// timeline handles, and the cross-queue synchronization bridge.
 pub struct Shared {
     recorder: parking_lot::Mutex<Recorder>,
+    compute: Option<parking_lot::Mutex<Recorder>>,
+    graphics_timeline: Arc<Timeline>,
+    compute_timeline: Option<Arc<Timeline>>,
+    bridge: CrossQueueSync,
     device: Arc<Device>,
 }
 
@@ -51,7 +64,94 @@ static BLOCKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 impl Shared {
     pub(super) fn new(recorder: Recorder) -> Shared {
         let device = recorder.ring.shared_device();
-        Shared { recorder: parking_lot::Mutex::new(recorder), device }
+        let graphics_timeline = recorder.timeline_arc();
+        let (compute, compute_timeline) =
+            if async_compute_enabled() && device.has_async_compute() {
+                match Recorder::new_compute(Arc::clone(&device), recorder.slots() as u32) {
+                    Ok(comp) => {
+                        let tl = comp.timeline_arc();
+                        tracing::info!(
+                            graphics_family = device.graphics_family(),
+                            compute_family = device.compute_family(),
+                            dedicated_family = device.has_dedicated_compute_family(),
+                            slots = comp.slots(),
+                            "async compute recorder ring initialized"
+                        );
+                        (Some(parking_lot::Mutex::new(comp)), Some(tl))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            %e,
+                            "async compute recorder ring unavailable; falling back to graphics queue"
+                        );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+        Shared {
+            recorder: parking_lot::Mutex::new(recorder),
+            compute,
+            graphics_timeline,
+            compute_timeline,
+            bridge: CrossQueueSync::new(),
+            device,
+        }
+    }
+
+    /// Whether a dedicated async compute [`Recorder`] ring is active.
+    pub fn has_async_compute(&self) -> bool {
+        self.compute.is_some()
+    }
+
+    /// The cross-queue `DIRECT <-> COMPUTE` fence/timeline synchronization bridge.
+    pub fn bridge(&self) -> &CrossQueueSync {
+        &self.bridge
+    }
+
+    /// Builds a [`Sem`] waiting on `lane`'s timeline at `value` without taking
+    /// either recorder lock.
+    pub fn wait_sem(&self, lane: QueueLane, value: u64) -> Option<Sem> {
+        if value == 0 {
+            return None;
+        }
+        let tl = match lane {
+            QueueLane::Graphics => Some(&self.graphics_timeline),
+            QueueLane::Compute => self.compute_timeline.as_ref(),
+        }?;
+        Some(Sem::timeline(tl.handle(), value))
+    }
+
+    /// Queries the GPU-completed timeline counter of `lane` without taking
+    /// either recorder lock.
+    pub fn completed_for(&self, lane: QueueLane) -> Option<u64> {
+        let tl = match lane {
+            QueueLane::Graphics => Some(&self.graphics_timeline),
+            QueueLane::Compute => self.compute_timeline.as_ref(),
+        }?;
+        tl.value().ok()
+    }
+
+    /// Locks the async compute [`Recorder`] (independent of [`Self::lock`]).
+    pub fn lock_compute(&self) -> Option<parking_lot::MutexGuard<'_, Recorder>> {
+        self.compute.as_ref().map(|m| m.lock())
+    }
+
+    /// Orders subsequent graphics/present operations on `queue_id` after any
+    /// pending async compute dependency without blocking the CPU.
+    pub fn sync_present_compute(&self, queue_id: usize) {
+        let Some(compute_tl) = self.compute_timeline.as_ref() else {
+            return;
+        };
+        let Some(val) = self.bridge.take_present_compute_wait(queue_id) else {
+            return;
+        };
+        if let Err(e) = compute_tl.queue_wait_on_graphics(&self.device, val) {
+            tracing::warn!(%e, val, "present async compute sync wait failed");
+        } else {
+            self.bridge.note_waited(QueueLane::Graphics, val);
+        }
     }
 
     /// The device, without the queue lock.

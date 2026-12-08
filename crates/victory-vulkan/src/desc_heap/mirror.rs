@@ -123,10 +123,16 @@ impl Slab {
         let dev = device.device();
         let usage =
             vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let info = vk::BufferCreateInfo::default()
+        let shared = device.compute_sharing_families();
+        let mut info = vk::BufferCreateInfo::default()
             .size(layout.size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if let Some(ref families) = shared {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families);
+        }
         // SAFETY: a create info this function owns, on a live device.
         let buffer = unsafe { dev.create_buffer(&info, None) }
             .map_err(|e| format!("vkCreateBuffer({} bytes): {e}", layout.size))?;

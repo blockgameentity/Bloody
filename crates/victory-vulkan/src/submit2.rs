@@ -79,6 +79,42 @@ pub fn submit_on(
     submit_raw(device, queue, buffers, waits, signals, fence)
 }
 
+/// Submits `buffers` on [`Device::compute_queue`], waiting for `waits` (plus
+/// any pending async staging transfer barrier not yet seen by compute) and
+/// signalling `signals`. The caller holds [`Device::compute_access`].
+pub fn submit_compute(
+    device: &Device,
+    buffers: &[vk::CommandBuffer],
+    waits: &[Sem],
+    signals: &[Sem],
+    fence: vk::Fence,
+) -> Result<(), String> {
+    if let Some((sem, val)) = device.pending_transfer_wait_compute() {
+        let mut all_waits = Vec::with_capacity(waits.len() + 1);
+        all_waits.extend_from_slice(waits);
+        all_waits.push(Sem::timeline(sem, val));
+        submit_raw(
+            device,
+            device.compute_queue(),
+            buffers,
+            &all_waits,
+            signals,
+            fence,
+        )?;
+        device.mark_transfer_waited_compute(val);
+        Ok(())
+    } else {
+        submit_raw(
+            device,
+            device.compute_queue(),
+            buffers,
+            waits,
+            signals,
+            fence,
+        )
+    }
+}
+
 fn submit_raw(
     device: &Device,
     queue: vk::Queue,
