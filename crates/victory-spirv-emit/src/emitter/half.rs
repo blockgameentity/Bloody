@@ -36,7 +36,7 @@ pub(crate) fn is_half(name: &str) -> bool {
 
 /// An inline float constant's bit pattern as a half (operand codes 240-248:
 /// 0.5, -0.5, 1, -1, 2, -2, 4, -4 and 1/(2*pi)).
-fn inline_half(code: u8) -> Option<u32> {
+pub(super) fn inline_half(code: u8) -> Option<u32> {
     Some(match code {
         240 => 0x3800,
         241 => 0xB800,

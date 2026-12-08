@@ -238,6 +238,8 @@ pub(super) struct Offered {
     pub(super) shader_int64: bool,
     /// `shaderFloat64`: a translated shader that computes in doubles (`v_add_f64`).
     pub(super) shader_float64: bool,
+    /// `shaderFloat16` (Vulkan 1.2): native `OpCapability Float16` (`vec2<f16>`).
+    pub(super) shader_float16: bool,
     pub(super) storage_write_without_format: bool,
     pub(super) fragment_stores: bool,
     pub(super) vertex_stores: bool,
@@ -465,6 +467,7 @@ pub(super) fn available_features(
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,
+        shader_float16: twelve.shader_float16 == vk::TRUE,
         storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,

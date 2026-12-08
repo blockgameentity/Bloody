@@ -33,6 +33,12 @@ impl Builder {
         self.constant_typed(ty, &words)
     }
 
+    /// The 16-bit float whose IEEE 754 binary16 bit pattern is `bits`.
+    pub fn constant_f16(&mut self, bits: u16) -> Id {
+        let ty = self.float(16);
+        self.constant_typed(ty, &[u32::from(bits)])
+    }
+
     /// The 32-bit float whose bits are `bits` (taken as `value.to_bits()`).
     pub fn constant_f32(&mut self, value: f32) -> Id {
         let ty = self.float(32);

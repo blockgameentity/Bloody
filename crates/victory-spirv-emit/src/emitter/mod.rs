@@ -242,6 +242,8 @@ pub(crate) struct Emitter<'a> {
     /// The program's own code as a constant array (and its length in dwords),
     /// made when an access reads the constant table the compiler appends to it.
     pub(crate) code_table: Option<code_table::CodeTable>,
+    /// Whether the module declares `Float16` (native packed half arithmetic).
+    pub(crate) float16: bool,
     /// Whether the module declares `Float64` (a double was used).
     pub(crate) float64: bool,
     /// Whether the module declares `ImageQuery` (`image_get_resinfo` was used).
@@ -364,6 +366,7 @@ impl<'a> Emitter<'a> {
             parameters: None,
             shared: None,
             code_table: None,
+            float16: false,
             float64: false,
             image_query_cap: false,
             host_lanes,

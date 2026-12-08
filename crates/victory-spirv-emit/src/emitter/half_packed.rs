@@ -6,32 +6,115 @@
 //! `op_sel_hi[i]` which half the *high* lane reads; `neg[i]` and `neg_hi[i]`
 //! negate the two lanes' operands separately.
 
-use victory_shader::gfx10::Valu;
+use victory_shader::gfx10::{Operand, Valu};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
+use victory_spirv::ops::Capability;
 
 use super::trans::Glsl;
 use super::{Emitter, unsupported};
 use crate::Error;
 
 impl<'a> Emitter<'a> {
-    /// The half source `at` gives `lane` (`false` the low lane): `op_sel` or
-    /// `op_sel_hi` picks the half, and the lane's own negate applies.
-    fn lane_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize, high: bool) -> Id {
-        let from_high = if high {
-            v.opsel_hi >> at & 1
+    /// Lazily enables `OpCapability Float16` and returns `vec2<f16>`.
+    fn v2f16_type(&mut self, b: &mut Builder) -> Id {
+        if !self.float16 {
+            b.capability(Capability::Float16);
+            self.float16 = true;
+        }
+        let f16_ = b.float(16);
+        b.vector(f16_, 2)
+    }
+
+    /// Source `at` as `vec2<f16>` with `op_sel`/`op_sel_hi` swizzles and
+    /// per-lane `neg`/`neg_hi` applied.
+    fn packed_f16_src(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        at: usize,
+        v2f16: Id,
+    ) -> Id {
+        let neg_lo = (v.neg >> at) & 1 != 0;
+        let neg_hi = (v.neg_hi >> at) & 1 != 0;
+        if let Operand::Const(code) = v.src[at]
+            && let Some(bits) = super::half::inline_half(code)
+        {
+            let bits = bits as u16;
+            let c_lo = b.constant_f16(if neg_lo { bits ^ 0x8000 } else { bits });
+            let c_hi = b.constant_f16(if neg_hi { bits ^ 0x8000 } else { bits });
+            return b.constant_composite(v2f16, &[c_lo, c_hi]);
+        }
+        let raw = self.src_bits(b, inst, v, at);
+        let mut vec = b.bitcast(v2f16, raw);
+        let lo_sel = u32::from((v.opsel >> at) & 1);
+        let hi_sel = u32::from((v.opsel_hi >> at) & 1);
+        if (lo_sel, hi_sel) != (0, 1) {
+            vec = b.vector_shuffle(v2f16, vec, vec, &[lo_sel, hi_sel]);
+        }
+        match (neg_lo, neg_hi) {
+            (false, false) => vec,
+            (true, true) => b.fnegate(v2f16, vec),
+            (true, false) => {
+                let neg = b.fnegate(v2f16, vec);
+                b.vector_shuffle(v2f16, neg, vec, &[0, 3])
+            }
+            (false, true) => {
+                let neg = b.fnegate(v2f16, vec);
+                b.vector_shuffle(v2f16, vec, neg, &[0, 3])
+            }
+        }
+    }
+
+    /// Applies VOP3P `omod` and `clamp` natively on `vec2<f16>`.
+    fn output_modifier_v2f16(&mut self, b: &mut Builder, value: Id, v: &Valu, v2f16: Id) -> Id {
+        let mut out = value;
+        // 1: ×2, 2: ×4, 3: ÷2.
+        let factor_bits = match v.omod {
+            0 => None,
+            1 => Some(0x4000u16), // 2.0h
+            2 => Some(0x4400u16), // 4.0h
+            3 => Some(0x3800u16), // 0.5h
+            _ => unreachable!("omod is two bits"),
+        };
+        if let Some(bits) = factor_bits {
+            let c = b.constant_f16(bits);
+            let scale = b.constant_composite(v2f16, &[c, c]);
+            out = b.fmul(v2f16, out, scale);
+        }
+        if v.clamp {
+            let z = b.constant_f16(0x0000);
+            let o = b.constant_f16(0x3C00);
+            let zero = b.constant_composite(v2f16, &[z, z]);
+            let one = b.constant_composite(v2f16, &[o, o]);
+            // IEEE minNum/maxNum order maps NaN and -0.0 cleanly to +0.0.
+            out = self.glsl(b, v2f16, Glsl::NMax, &[out, zero]);
+            out = self.glsl(b, v2f16, Glsl::NMin, &[out, one]);
+        }
+        out
+    }
+
+    /// Unpacks both half lanes of source `at` in one `UnpackHalf2x16`, applying
+    /// `op_sel`/`op_sel_hi` and per-lane `neg`/`neg_hi`.
+    fn unpacked_pair_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> (Id, Id) {
+        let f32_ = self.types.f32_;
+        let pair = if let Operand::Const(code) = v.src[at]
+            && let Some(bits) = super::half::inline_half(code)
+        {
+            let packed = b.constant_u32(bits | (bits << 16));
+            self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[packed])
         } else {
-            v.opsel >> at & 1
-        } != 0;
-        let field = self.half_field(b, inst, v, at, from_high);
-        let value = self.unpack_half(b, field);
-        let negate = if high {
-            v.neg_hi >> at & 1
-        } else {
-            v.neg >> at & 1
-        } != 0;
-        self.apply_modifiers(b, value, negate, false)
+            let raw = self.src_bits(b, inst, v, at);
+            let raw_u = b.bitcast(self.types.u32_, raw);
+            self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[raw_u])
+        };
+        let lo_raw = b.composite_extract(f32_, pair, u32::from((v.opsel >> at) & 1));
+        let hi_raw = b.composite_extract(f32_, pair, u32::from((v.opsel_hi >> at) & 1));
+        let lo = self.apply_modifiers(b, lo_raw, v.neg >> at & 1 != 0, false);
+        let hi = self.apply_modifiers(b, hi_raw, v.neg_hi >> at & 1 != 0, false);
+        (lo, hi)
     }
 
     /// `v_pk_*`: the low and the high lane, then both halves in one dword.
@@ -42,33 +125,28 @@ impl<'a> Emitter<'a> {
         v: &Valu,
         name: &str,
     ) -> Result<Id, Error> {
-        let f32_ = self.types.f32_;
         let u32_ = self.types.u32_;
         let stem = name.strip_prefix("v_pk_").unwrap_or(name);
         if let Some(op) = stem.strip_suffix("_f16") {
-            let mut lanes = [None; 2];
-            for (n, slot) in lanes.iter_mut().enumerate() {
-                let high = n == 1;
-                let a = self.lane_f32(b, inst, v, 0, high);
-                let c = self.lane_f32(b, inst, v, 1, high);
-                let out = match op {
-                    "add" => b.fadd(f32_, a, c),
-                    "mul" => b.fmul(f32_, a, c),
-                    "min" => self.glsl(b, f32_, Glsl::NMin, &[a, c]),
-                    "max" => self.glsl(b, f32_, Glsl::NMax, &[a, c]),
-                    "fma" => {
-                        let d = self.lane_f32(b, inst, v, 2, high);
-                        self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
-                    }
-                    _ => return Err(unsupported(inst)),
-                };
-                *slot = Some(self.output_modifier(b, out, v)?);
-            }
-            let [Some(low), Some(high)] = lanes else {
+            if !matches!(op, "add" | "mul" | "min" | "max" | "fma") {
                 return Err(unsupported(inst));
+            }
+            let v2f16 = self.v2f16_type(b);
+            let a = self.packed_f16_src(b, inst, v, 0, v2f16);
+            let c = self.packed_f16_src(b, inst, v, 1, v2f16);
+            let out = match op {
+                "add" => b.fadd(v2f16, a, c),
+                "mul" => b.fmul(v2f16, a, c),
+                "min" => self.glsl(b, v2f16, Glsl::NMin, &[a, c]),
+                "max" => self.glsl(b, v2f16, Glsl::NMax, &[a, c]),
+                "fma" => {
+                    let d = self.packed_f16_src(b, inst, v, 2, v2f16);
+                    self.glsl(b, v2f16, Glsl::Fma, &[a, c, d])
+                }
+                _ => unreachable!(),
             };
-            let both = self.pack_halves(b, low, high);
-            return Ok(b.bitcast(self.types.i32_, both));
+            let out = self.output_modifier_v2f16(b, out, v, v2f16);
+            return Ok(b.bitcast(self.types.i32_, out));
         }
         // The 16-bit integer forms, lane by lane.
         let signed = stem.ends_with("_i16");
@@ -184,14 +262,10 @@ impl<'a> Emitter<'a> {
             widened.opsel_hi = 0b11;
         }
         let v = &widened;
-        let low = {
-            let a = self.lane_f32(b, inst, v, 0, false);
-            let c = self.lane_f32(b, inst, v, 1, false);
-            b.fmul(f32_, a, c)
-        };
-        let a = self.lane_f32(b, inst, v, 0, true);
-        let c = self.lane_f32(b, inst, v, 1, true);
-        let both = self.glsl(b, f32_, Glsl::Fma, &[a, c, low]);
+        let (a_lo, a_hi) = self.unpacked_pair_f32(b, inst, v, 0);
+        let (c_lo, c_hi) = self.unpacked_pair_f32(b, inst, v, 1);
+        let low = b.fmul(f32_, a_lo, c_lo);
+        let both = self.glsl(b, f32_, Glsl::Fma, &[a_hi, c_hi, low]);
         let accumulator = if v.src.len() > 2 {
             let bits = self.src_bits(b, inst, v, 2);
             let raw = b.bitcast(f32_, bits);
