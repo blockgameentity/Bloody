@@ -1,0 +1,448 @@
+//! P5(b) GPU texture detile compute dispatcher (`VICTORY_TEX_GPU_DETILE`).
+//!
+//! Dispatches `victory_spirv`-built compute shaders that read tiled or linear
+//! BC1..BC7 blocks and uncompressed 1/2/4/8/16-byte color texels directly from
+//! P3 64-bit `PhysicalStorageBuffer` addresses — including multi-page scattered
+//! `XMemMapPhysicalPagesScatter` textures via a 64 KiB page BDA table — and
+//! write directly into an integer storage view (`R8_UINT`, `R16_UINT`,
+//! `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
+
+mod shader;
+
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use victory_formats::texture::DetileParams;
+
+#[allow(unused_imports)]
+pub(crate) use shader::{detile_spirv, retile_spirv};
+
+const PAGE_BYTES: u64 = 64 * 1024;
+const FLAG_LINEAR: u32 = 1;
+const FLAG_SCATTERED: u32 = 2;
+
+/// Whether P5(b) GPU detile is enabled (default ON; `VICTORY_TEX_GPU_DETILE=0`
+/// opts out). Automatically falls back to CPU detile when a texture uses an
+/// unsupported format/swizzle or cannot be covered by P3 GPU imports.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v == "0"))
+}
+
+fn shaders() -> victory_vulkan::detile::DetileShaders<'static> {
+    static B1: OnceLock<Vec<u8>> = OnceLock::new();
+    static B2: OnceLock<Vec<u8>> = OnceLock::new();
+    static B4: OnceLock<Vec<u8>> = OnceLock::new();
+    static B8: OnceLock<Vec<u8>> = OnceLock::new();
+    static B16: OnceLock<Vec<u8>> = OnceLock::new();
+    victory_vulkan::detile::DetileShaders {
+        b1: B1.get_or_init(|| shader::detile_spirv_bytes(1)),
+        b2: B2.get_or_init(|| shader::detile_spirv_bytes(2)),
+        b4: B4.get_or_init(|| shader::detile_spirv_bytes(4)),
+        b8: B8.get_or_init(|| shader::detile_spirv_bytes(8)),
+        b16: B16.get_or_init(|| shader::detile_spirv_bytes(16)),
+    }
+}
+
+enum GpuSource {
+    Contiguous {
+        bda: u64,
+        pin: Option<Arc<victory_vulkan::mirror::Held>>,
+    },
+    Scattered {
+        page_bdas: Vec<u64>,
+        first_offset: u32,
+        pins: Vec<Arc<victory_vulkan::mirror::Held>>,
+    },
+}
+
+/// Resolves `[addr, addr + reads)` into either a single contiguous GPU device
+/// address or a per-64-KiB-page BDA table for `XMemMapPhysicalPagesScatter`
+/// textures spanning non-contiguous physical runs.
+fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSource> {
+    if reads == 0 {
+        return None;
+    }
+    // 1B/2B shaders read their enclosing 4-byte aligned word (`elem_addr & !3`).
+    if elem_bytes < 4 && (addr & 3) != 0 {
+        return None;
+    }
+    let cover_len = if elem_bytes < 4 {
+        reads.next_multiple_of(4)
+    } else {
+        reads
+    };
+    if let Some((bda, pin)) = crate::resource::device_address_covered(addr, cover_len) {
+        return Some(GpuSource::Contiguous { bda, pin });
+    }
+    crate::resource::import_at(addr);
+    if let Some((bda, pin)) = crate::resource::device_address_covered(addr, cover_len) {
+        return Some(GpuSource::Contiguous { bda, pin });
+    }
+
+    // Scattered fallback: resolve each 64 KiB virtual page separately.
+    let first_offset = (addr & (PAGE_BYTES - 1)) as u32;
+    let total_rel = u64::from(first_offset).checked_add(cover_len)?;
+    if total_rel > u64::from(u32::MAX) {
+        return None;
+    }
+    let num_pages = total_rel.div_ceil(PAGE_BYTES) as usize;
+    if num_pages <= 1 || num_pages > 65_536 {
+        return None;
+    }
+    let end_va = addr.checked_add(cover_len)?;
+    let base_page_va = addr & !(PAGE_BYTES - 1);
+    let mut page_bdas = Vec::with_capacity(num_pages);
+    let mut pins: Vec<Arc<victory_vulkan::mirror::Held>> = Vec::new();
+    for k in 0..num_pages {
+        let (seg_va, seg_len) = if k == 0 {
+            (addr, (PAGE_BYTES - u64::from(first_offset)).min(cover_len))
+        } else {
+            let va = base_page_va + (k as u64) * PAGE_BYTES;
+            (va, (end_va - va).min(PAGE_BYTES))
+        };
+        let (seg_bda, seg_pin) = match crate::resource::device_address_covered(seg_va, seg_len) {
+            Some(pair) => pair,
+            None => {
+                crate::resource::import_at(seg_va);
+                crate::resource::device_address_covered(seg_va, seg_len)?
+            }
+        };
+        let page_base = if k == 0 {
+            seg_bda.checked_sub(u64::from(first_offset))?
+        } else {
+            seg_bda
+        };
+        page_bdas.push(page_base);
+        if let Some(arc) = seg_pin
+            && !pins.iter().any(|existing| Arc::ptr_eq(existing, &arc))
+        {
+            pins.push(arc);
+        }
+    }
+    Some(GpuSource::Scattered {
+        page_bdas,
+        first_offset,
+        pins,
+    })
+}
+
+/// Attempts to detile every mip (`base..d.mips + mip_shift`) and layer
+/// (`0..d.layers`) of `image` directly on the GPU from P3 device memory at
+/// `addr`.
+///
+/// Returns `true` when the GPU compute dispatch was submitted (the caller
+/// skips CPU detiling and staging upload); returns `false` when any
+/// precondition is not met so the caller falls back cleanly to the CPU path.
+pub(crate) fn try_detile_gpu(
+    device: &victory_vulkan::device::Device,
+    image: &victory_vulkan::image::Image,
+    addr: u64,
+    desc: &crate::resource::ResourceDesc,
+    base: u32,
+    mip_shift: u32,
+) -> bool {
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static SCATTERED_DONE: AtomicU64 = AtomicU64::new(0);
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_NO_VIEW: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_NO_LAYOUT: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_UNCOVERED: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_PARAMS: AtomicU64 = AtomicU64::new(0);
+
+    if !enabled() {
+        return false;
+    }
+    let d = image.description();
+    if !d.block_view_compatible {
+        FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        return false;
+    }
+    let Some(view_format) = victory_vulkan::image::detile_view_format(d.format) else {
+        FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        return false;
+    };
+    let Some(expected_elem) = victory_vulkan::image::detile_view_bytes(view_format) else {
+        FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        return false;
+    };
+    let Some(texture) = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1)
+    else {
+        FALLBACK_NO_LAYOUT.fetch_add(1, Relaxed);
+        return false;
+    };
+    let layout = &texture.planes[0].layout;
+    if layout.desc.element_bytes != expected_elem {
+        FALLBACK_NO_LAYOUT.fetch_add(1, Relaxed);
+        return false;
+    }
+    let reads = if base > 0 {
+        layout.bytes_from(base)
+    } else {
+        texture.size
+    };
+    let Some(source) = resolve_gpu_source(addr, reads, expected_elem) else {
+        FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
+        return false;
+    };
+
+    let tables = layout.pattern_tables();
+    let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
+    let table_words: Vec<u32> = if is_linear {
+        vec![0, 0]
+    } else {
+        let bw = layout.block[0].max(1) as usize;
+        let bh = layout.block[1].max(1) as usize;
+        if tables[0].len() < bw || tables[1].len() < bh {
+            FALLBACK_PARAMS.fetch_add(1, Relaxed);
+            return false;
+        }
+        let mut v = Vec::with_capacity(bw + bh);
+        v.extend_from_slice(&tables[0][..bw]);
+        v.extend_from_slice(&tables[1][..bh]);
+        v
+    };
+    let all_shaders = shaders();
+    let Ok(tables_bda) =
+        victory_vulkan::detile::upload_pattern_table(device, all_shaders, &table_words)
+    else {
+        return false;
+    };
+
+    let (src_bda, scattered, first_offset) = match &source {
+        GpuSource::Contiguous { bda, .. } => (*bda, false, 0u32),
+        GpuSource::Scattered { first_offset, .. } => (0u64, true, *first_offset),
+    };
+
+    let orig_mips = d.mips + mip_shift;
+    let mut dispatches = Vec::with_capacity(((orig_mips.saturating_sub(base)) * d.layers) as usize);
+    for layer in 0..d.layers {
+        for mip in base..orig_mips {
+            let Some(p) = layout.detile_params(mip, layer) else {
+                FALLBACK_PARAMS.fetch_add(1, Relaxed);
+                return false;
+            };
+            if p.width == 0 || p.height == 0 {
+                continue;
+            }
+            let push = PushParams::from_detile(
+                src_bda,
+                tables_bda,
+                &p,
+                tables,
+                scattered,
+                first_offset,
+            );
+            let mut push_bytes = [0u8; victory_vulkan::detile::PUSH_BYTES];
+            push_bytes.copy_from_slice(bytemuck::bytes_of(&push));
+            dispatches.push(victory_vulkan::detile::DetileDispatch {
+                mip: mip - mip_shift,
+                layer,
+                width_blocks: p.width,
+                height_blocks: p.height,
+                push_bytes,
+            });
+        }
+    }
+    if dispatches.is_empty() {
+        return false;
+    }
+    let (page_bdas, keep_alive): (&[u64], Option<Box<dyn Send>>) = match &source {
+        GpuSource::Contiguous { pin, .. } => (
+            &[],
+            pin.as_ref().map(|arc| Box::new(Arc::clone(arc)) as Box<dyn Send>),
+        ),
+        GpuSource::Scattered {
+            page_bdas, pins, ..
+        } => (
+            page_bdas.as_slice(),
+            (!pins.is_empty()).then(|| Box::new(pins.clone()) as Box<dyn Send>),
+        ),
+    };
+    match victory_vulkan::detile::run_detile(
+        device,
+        image,
+        view_format,
+        all_shaders,
+        &dispatches,
+        page_bdas,
+        keep_alive,
+    ) {
+        Ok(()) => {
+            let n = DONE.fetch_add(1, Relaxed) + 1;
+            let scat = if scattered {
+                SCATTERED_DONE.fetch_add(1, Relaxed) + 1
+            } else {
+                SCATTERED_DONE.load(Relaxed)
+            };
+            if n == 1 || n.is_power_of_two() {
+                tracing::info!(
+                    textures = n,
+                    scattered = scat,
+                    dispatches = dispatches.len(),
+                    format = ?d.format,
+                    fb_no_view = FALLBACK_NO_VIEW.load(Relaxed),
+                    fb_no_layout = FALLBACK_NO_LAYOUT.load(Relaxed),
+                    fb_uncovered = FALLBACK_UNCOVERED.load(Relaxed),
+                    fb_params = FALLBACK_PARAMS.load(Relaxed),
+                    "P5(b) GPU detile: textures detiled directly on GPU"
+                );
+            }
+            true
+        }
+        Err(why) => {
+            let n = FAILED.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::warn!(%why, failed = n, "P5(b) GPU detile failed; falling back to CPU");
+            }
+            false
+        }
+    }
+}
+
+/// Push-constant payload for one 2D mip/slice detile dispatch (72 bytes, <= 128 B).
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(crate) struct PushParams {
+    pub src_addr: u64,
+    pub tables_addr: u64,
+    pub flags: u32,       // bit 0: linear, bit 1: scattered 64 KiB page table
+    pub elem_bytes: u32,  // 1, 2, 4, 8, or 16
+    pub width: u32,       // in elements (BC blocks or uncompressed texels)
+    pub height: u32,      // in elements
+    pub base_off: u32,    // slice * slice_size + mip_offset
+    pub pitch: u32,       // padded width in elements
+    pub bw: u32,          // micro-tile width in elements
+    pub bh: u32,          // micro-tile height in elements
+    pub block_log2: u32,  // log2(tile bytes)
+    pub tail_x: u32,
+    pub tail_y: u32,
+    pub pz: u32,          // pre-looked-up tables[2][inner]
+    pub pitch_tiles: u32, // pitch / bw (precomputed on CPU)
+    pub first_offset: u32, // addr & 0xFFFF when scattered, else 0
+}
+
+impl PushParams {
+    pub(crate) fn from_detile(
+        src_addr: u64,
+        tables_addr: u64,
+        p: &DetileParams,
+        tables: [&[u32]; 3],
+        scattered: bool,
+        first_offset: u32,
+    ) -> Self {
+        let z = p.first;
+        let slice = z / p.slab.max(1);
+        let inner = (z % p.slab.max(1)) as usize;
+        let base_off = slice
+            .wrapping_mul(p.slice_size)
+            .wrapping_add(p.mip_offset);
+        let pz = tables[2].get(inner).copied().unwrap_or(0);
+        let bw = p.block_w.max(1);
+        let flags = (if p.linear { FLAG_LINEAR } else { 0 })
+            | (if scattered { FLAG_SCATTERED } else { 0 });
+        Self {
+            src_addr,
+            tables_addr,
+            flags,
+            elem_bytes: p.element_bytes,
+            width: p.width,
+            height: p.height,
+            base_off,
+            pitch: p.pitch,
+            bw,
+            bh: p.block_h.max(1),
+            block_log2: p.block_log2,
+            tail_x: p.tail_x,
+            tail_y: p.tail_y,
+            pz,
+            pitch_tiles: p.pitch / bw,
+            first_offset: if scattered { first_offset } else { 0 },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_formats::block_view::BlockView;
+    use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+    #[test]
+    fn detile_spirv_all_widths_and_retile_pass_spirv_val() {
+        assert_eq!(
+            std::mem::size_of::<PushParams>(),
+            victory_vulkan::detile::PUSH_BYTES
+        );
+        for elem_bytes in [1u32, 2, 4, 8, 16] {
+            let spv = shader::detile_spirv_bytes(elem_bytes);
+            assert_eq!(spv.len() % 4, 0);
+            match victory_spirv_emit::validate::validate(&spv) {
+                victory_spirv_emit::validate::Validity::Valid
+                | victory_spirv_emit::validate::Validity::Unavailable => {}
+                victory_spirv_emit::validate::Validity::Invalid(why) => {
+                    panic!("P5(b) detile SPIR-V ({elem_bytes}B) failed spirv-val: {why}");
+                }
+            }
+        }
+        for view in [BlockView::R32G32, BlockView::R32G32B32A32] {
+            for (kind, spv) in [("detile", detile_spirv(view)), ("retile", retile_spirv(view))] {
+                assert_eq!(spv.len() % 4, 0);
+                match victory_spirv_emit::validate::validate(&spv) {
+                    victory_spirv_emit::validate::Validity::Valid
+                    | victory_spirv_emit::validate::Validity::Unavailable => {}
+                    victory_spirv_emit::validate::Validity::Invalid(why) => {
+                        panic!("P5(b)/P9 {kind} SPIR-V ({view:?}) failed spirv-val: {why}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_uncompressed_and_scattered_push_params_match_layout() {
+        // RGBA8 (4B), R16F (2B), R8 (1B), RGBA16F (8B), RGBA32F (16B) all have
+        // matching `detile_view_format` <-> `layout.desc.element_bytes`.
+        let cases = [
+            (61u32, 1u32, Swizzle::SW_4KB_S),  // R8_UNORM
+            (54, 2, Swizzle::SW_4KB_S),        // R16_FLOAT
+            (28, 4, Swizzle::SW_4KB_S),        // R8G8B8A8_UNORM
+            (28, 4, Swizzle::LINEAR),          // linear RGBA8
+            (10, 8, Swizzle::SW_64KB_S),       // R16G16B16A16_FLOAT
+            (2, 16, Swizzle::SW_64KB_S),       // R32G32B32A32_FLOAT
+            (98, 16, Swizzle::SW_4KB_S),       // BC7_UNORM
+        ];
+        for (dxgi, expected_bytes, swizzle) in cases {
+            let vk_fmt = victory_vulkan::format::from_console(dxgi).expect("vk fmt");
+            let vf = victory_vulkan::image::detile_view_format(vk_fmt).expect("detile view");
+            assert_eq!(
+                victory_vulkan::image::detile_view_bytes(vf),
+                Some(expected_bytes),
+                "dxgi={dxgi}"
+            );
+            let tex = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 128,
+                depth_or_array: 2,
+                mips: 5,
+                format: dxgi,
+                samples: 1,
+                swizzle,
+            })
+            .expect("texture layout");
+            let layout = &tex.planes[0].layout;
+            assert_eq!(layout.desc.element_bytes, expected_bytes);
+            let tables = layout.pattern_tables();
+            let p = layout.detile_params(2, 1).expect("detile params");
+            let contig = PushParams::from_detile(0x1000, 0x2000, &p, tables, false, 0x400);
+            assert_eq!(contig.flags & FLAG_SCATTERED, 0);
+            assert_eq!(contig.first_offset, 0);
+            assert_eq!(contig.elem_bytes, expected_bytes);
+            let scat = PushParams::from_detile(0x3000, 0x2000, &p, tables, true, 0x400);
+            assert_eq!(scat.flags & FLAG_SCATTERED, FLAG_SCATTERED);
+            assert_eq!(scat.first_offset, 0x400);
+            assert_eq!(scat.flags & FLAG_LINEAR, u32::from(swizzle == Swizzle::LINEAR));
+        }
+    }
+}

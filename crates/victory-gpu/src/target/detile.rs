@@ -1,0 +1,318 @@
+//! Fast CPU texture detile and WC streaming-load helpers.
+//!
+//! When a texture falls back from P5(b) GPU detile to CPU detile/upload, its
+//! guest bytes frequently reside in Write-Combining (WC) memory. Random/scalar
+//! reads from WC memory stall the CPU pipeline (~100-300 MB/s), whereas
+//! pulling the tiled source once into cached RAM with `x86_64` AVX2 `MOVNTDQA`
+//! (`_mm256_stream_load_si256`) runs at 15-25 GB/s before detiling every mip
+//! and layer from cached memory (eliminating both random WC reads and double
+//! WC reads across mip 0 + lower mips).
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::counters::memory::{Class, Reader};
+use crate::resource::ResourceDesc;
+
+/// Returns `true` when `addr` lives in a Write-Combining or Uncached guest
+/// memory reservation where scalar/strided CPU reads are severely penalized.
+#[inline]
+pub(crate) fn is_uncached_wc(addr: u64) -> bool {
+    matches!(
+        crate::counters::memory::classify(addr),
+        Class::WriteCombined | Class::Uncached
+    )
+}
+
+/// Copies `src` (WC / uncached guest memory) into cached `dst` using AVX2
+/// `MOVNTDQA` 32-byte burst loads on `x86_64` (portable scalar fallback elsewhere).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn copy_from_wc(dst: &mut [u8], src: &[u8]) {
+    victory_core::nt_copy::copy_from_wc(dst, src);
+}
+
+/// Pulls `raw` (originating at guest `addr`) into a cached `Vec<u8>` via
+/// `MOVNTDQA` if `addr` is WC/UC, or borrows `raw` zero-copy if already cached.
+#[inline]
+pub(crate) fn pull_if_wc<'a>(addr: u64, raw: &'a [u8]) -> Cow<'a, [u8]> {
+    if !raw.is_empty() && is_uncached_wc(addr) {
+        Cow::Owned(victory_core::nt_copy::copy_from_wc_to_vec(raw))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Output of [`detile_placed_cpu`]: mip 0 (detiled or cached raw linear bytes)
+/// plus all remaining mips/layers `((mip - mip_shift, layer), tight rows)`.
+pub(super) struct CpuDetiledLevels {
+    /// `Some(Some(bytes))` = tiled mip 0 detiled; `Some(None)` = mip 0 is raw
+    /// linear bytes (in `raw_mip0` if pulled from WC, else caller's `addr`);
+    /// `None` = `base > 0` (no mip 0).
+    pub(super) mip0: Option<Option<Vec<u8>>>,
+    /// Cached copy of raw linear mip 0 when `mip0 == Some(None)` and `addr` is WC.
+    pub(super) raw_mip0: Option<Vec<u8>>,
+    /// Every level `(mip - mip_shift, layer)` from `base..orig_mips` and
+    /// `0..layers`, excluding `(0, 0)` which is in `mip0`.
+    pub(super) rest: Vec<((u32, u32), Vec<u8>)>,
+}
+
+/// Detiles all required levels of a placed texture at `addr` on the CPU,
+/// pulling WC/UC guest memory **once** via AVX2 `MOVNTDQA` into cached RAM
+/// before running `layout.detile` across mip 0 and all remaining levels.
+pub(super) fn detile_placed_cpu(
+    addr: u64,
+    desc: &ResourceDesc,
+    d: victory_vulkan::image::Description,
+    needed: u64,
+    base: u32,
+    mip_shift: u32,
+) -> CpuDetiledLevels {
+    static LEVELS: AtomicU64 = AtomicU64::new(0);
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+
+    let orig_mips = d.mips + mip_shift;
+    let has_rest = base > 0 || orig_mips > 1 || d.layers > 1;
+    let log_fail = |why: &str| {
+        if !has_rest {
+            return;
+        }
+        let n = FAILED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                addr = format_args!("{addr:#x}"),
+                why,
+                failed = n,
+                mips = orig_mips,
+                layers = d.layers,
+                base,
+                "a placed texture's levels were not uploaded: they show what the image's memory held"
+            );
+        }
+    };
+
+    let pull_raw_mip0 = || -> Option<Vec<u8>> {
+        if base != 0 || !is_uncached_wc(addr) {
+            return None;
+        }
+        // SAFETY: caller verified `addr..addr+needed` lies in readable mappings.
+        let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
+        Some(victory_core::nt_copy::copy_from_wc_to_vec(raw))
+    };
+
+    let Some(texture) = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+        log_fail("no layout");
+        return CpuDetiledLevels {
+            mip0: (base == 0).then_some(None),
+            raw_mip0: pull_raw_mip0(),
+            rest: Vec::new(),
+        };
+    };
+    let layout = &texture.planes[0].layout;
+    let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
+
+    // Fast path: single-mip, single-layer linear texture needs no detiling.
+    if base == 0 && !has_rest && is_linear {
+        return CpuDetiledLevels {
+            mip0: Some(None),
+            raw_mip0: pull_raw_mip0(),
+            rest: Vec::new(),
+        };
+    }
+
+    let reads = if base > 0 {
+        layout.bytes_from(base)
+    } else {
+        texture.size
+    };
+    let readable_all = crate::resource::readable_end(addr)
+        .is_some_and(|end| addr.saturating_add(reads) <= end);
+    if !readable_all {
+        log_fail("layout not readable");
+        return CpuDetiledLevels {
+            mip0: (base == 0).then_some(None),
+            raw_mip0: pull_raw_mip0(),
+            rest: Vec::new(),
+        };
+    }
+
+    crate::counters::memory::read(Reader::Detile, addr, reads);
+    // SAFETY: `addr..addr+reads` lies in readable memory (checked above).
+    let raw_tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
+    // Pull WC/UC source ONCE via AVX2 MOVNTDQA so every mip/layer detiles from cached RAM.
+    let tiled = pull_if_wc(addr, raw_tiled);
+    let tiled_slice: &[u8] = tiled.as_ref();
+
+    let element = layout.desc.element_bytes as usize;
+    let want_detile_mip0 = base == 0
+        && !is_linear
+        && layout
+            .mips
+            .first()
+            .is_some_and(|m| (m.width as usize * element * m.height as usize) as u64 == needed);
+
+    let mut specs = Vec::with_capacity((d.mips * d.layers) as usize);
+    let mut total_bytes = 0usize;
+    for layer in 0..d.layers {
+        for mip in base..orig_mips {
+            if (mip, layer) == (0, 0) && !want_detile_mip0 {
+                continue;
+            }
+            let Some(m) = layout.mips.get(mip as usize) else {
+                log_fail("mip outside the layout");
+                return CpuDetiledLevels {
+                    mip0: (base == 0).then_some(None),
+                    raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && is_uncached_wc(addr))
+                        .then(|| tiled_slice[..needed as usize].to_vec()),
+                    rest: Vec::new(),
+                };
+            };
+            let row = m.width as usize * element;
+            let len = row * m.height as usize;
+            total_bytes = total_bytes.saturating_add(len);
+            specs.push((mip, layer, row, len));
+        }
+    }
+
+    let detile_one = |(mip, layer, row, len): (u32, u32, usize, usize)| {
+        let mut rows = vec![0u8; len];
+        layout
+            .detile(tiled_slice, mip, layer, &mut rows, row, len)
+            .map(|()| ((mip, layer), rows))
+    };
+
+    let detiled_all: Result<Vec<_>, _> = if specs.len() > 1 && total_bytes >= 256 * 1024 {
+        use rayon::prelude::*;
+        specs.into_par_iter().map(detile_one).collect()
+    } else {
+        specs.into_iter().map(detile_one).collect()
+    };
+
+    let Ok(all) = detiled_all else {
+        log_fail("detile refused");
+        return CpuDetiledLevels {
+            mip0: (base == 0).then_some(None),
+            raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && is_uncached_wc(addr))
+                .then(|| tiled_slice[..needed as usize].to_vec()),
+            rest: Vec::new(),
+        };
+    };
+
+    let mut mip0_bytes: Option<Vec<u8>> = None;
+    let mut rest = Vec::with_capacity(all.len());
+    for ((mip, layer), rows) in all {
+        if (mip, layer) == (0, 0) && want_detile_mip0 {
+            mip0_bytes = Some(rows);
+        } else {
+            rest.push(((mip - mip_shift, layer), rows));
+        }
+    }
+
+    if !rest.is_empty() {
+        let added = rest.len() as u64;
+        let n = LEVELS.fetch_add(added, Relaxed) + added;
+        let before = n - added;
+        if before == 0 || before.leading_zeros() != n.leading_zeros() {
+            tracing::info!(levels = n, base, "placed textures: levels past mip 0 uploaded");
+        }
+    }
+
+    let (mip0, raw_mip0) = if base == 0 {
+        if let Some(det) = mip0_bytes {
+            (Some(Some(det)), None)
+        } else {
+            let cached_raw = if is_uncached_wc(addr) && tiled_slice.len() >= needed as usize {
+                Some(tiled_slice[..needed as usize].to_vec())
+            } else {
+                None
+            };
+            (Some(None), cached_raw)
+        }
+    } else {
+        (None, None)
+    };
+
+    CpuDetiledLevels {
+        mip0,
+        raw_mip0,
+        rest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn copy_from_wc_matches_bytes_for_aligned_and_unaligned_spans() {
+        let src: Vec<u8> = (0..10_000usize)
+            .map(|i| (i.wrapping_mul(29) ^ (i >> 3) ^ 0x3C) as u8)
+            .collect();
+        for &(off, len) in &[
+            (0, 0),
+            (1, 15),
+            (0, 64),
+            (5, 64),
+            (17, 128),
+            (31, 129),
+            (3, 4097),
+            (0, 8192),
+        ] {
+            let mut dst = vec![0xEEu8; len + 11];
+            copy_from_wc(&mut dst[7..7 + len], &src[off..off + len]);
+            assert_eq!(&dst[7..7 + len], &src[off..off + len], "off={off} len={len}");
+            assert!(dst[..7].iter().all(|&b| b == 0xEE));
+            assert!(dst[7 + len..].iter().all(|&b| b == 0xEE));
+        }
+    }
+
+    #[test]
+    fn pull_if_wc_copies_only_wc_and_preserves_tiled_detile_exactness() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 128,
+            height: 128,
+            depth: 1,
+            mips: 4,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        };
+        let layout = Layout::new(&desc).expect("layout");
+        let mut tiled = vec![0u8; layout.size as usize];
+        let mut expected = Vec::new();
+        for mip in 0..4u32 {
+            let m = &layout.mips[mip as usize];
+            let row = m.width as usize * 16;
+            let len = row * m.height as usize;
+            let linear: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(17) ^ (mip as usize * 53)) & 0xFF) as u8)
+                .collect();
+            layout
+                .tile(&mut tiled, mip, 0, &linear, row, len)
+                .expect("tile");
+            expected.push((mip, row, len, linear));
+        }
+
+        // Default heap buffer is not classified as WC -> borrowed zero-copy.
+        let addr = tiled.as_ptr() as u64;
+        let borrowed = pull_if_wc(addr, &tiled);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
+        // Register its address as WC (0x400) -> MOVNTDQA owned pull, exact detile.
+        crate::counters::memory::reserved(addr, tiled.len() as u64, 0x400, 0);
+        let pulled = pull_if_wc(addr, &tiled);
+        assert!(matches!(pulled, Cow::Owned(_)));
+        assert_eq!(pulled.as_ref(), tiled.as_slice());
+        for (mip, row, len, want) in expected {
+            let mut got = vec![0u8; len];
+            layout
+                .detile(pulled.as_ref(), mip, 0, &mut got, row, len)
+                .expect("detile");
+            assert_eq!(got, want, "mip {mip}");
+        }
+        crate::counters::memory::released(addr);
+    }
+}

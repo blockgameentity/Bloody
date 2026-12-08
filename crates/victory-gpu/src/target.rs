@@ -29,6 +29,7 @@ use victory_vulkan::image::{Image, ImageView};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod detile;
 pub(crate) mod gpu_detile;
 
 /// One title resource's image on this device, and its whole-resource view.
@@ -266,7 +267,7 @@ fn image_or_reuse(
     }
     if !desc.gpu_writable()
         && gpu_detile::enabled()
-        && victory_vulkan::image::block_view_format(description.format).is_some()
+        && victory_vulkan::image::detile_view_format(description.format).is_some()
     {
         description.block_view_compatible = true;
     }
@@ -431,10 +432,15 @@ pub(crate) fn sampled_view(
                 linear_mip0(ptr, &desc, needed)
             })
             .flatten();
-        let bytes = if readable {
-            // SAFETY: `ptr..ptr+needed` was just checked to lie in readable
-            // mappings, and `needed` is the tightly-packed mip-0 byte size.
-            unsafe { std::slice::from_raw_parts(ptr, needed as usize) }
+        let pulled;
+        let bytes = if let Some(d) = detiled.as_deref() {
+            d
+        } else if readable {
+            crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);
+            // SAFETY: `ptr..ptr+needed` lies in readable mappings (checked above).
+            let raw = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
+            pulled = detile::pull_if_wc(ptr as u64, raw);
+            pulled.as_ref()
         } else {
             tracing::info!(
                 resource = format_args!("{key:#x}"),
@@ -449,21 +455,15 @@ pub(crate) fn sampled_view(
             zeros = vec![0u8; needed as usize];
             &zeros[..]
         };
-        if readable && detiled.is_none() {
-            crate::counters::memory::read(
-                crate::counters::memory::Reader::Upload,
-                ptr as u64,
-                needed,
-            );
-        }
-        let bytes = detiled.as_deref().unwrap_or(bytes);
         let uploading = crate::counters::time(crate::counters::Stage::Upload);
-        let sent = victory_vulkan::upload::upload(device, &img, bytes);
+        let sent = victory_vulkan::upload::upload_with_layout(device, &img, bytes, desc.gpu_writable());
         uploading.done();
         if let Err(why) = sent {
             tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
             return None;
         }
+    } else if desc.gpu_writable() {
+        let _ = victory_vulkan::upload::transition_to_general(device, &img);
     }
     let span_bytes = span(&desc, needed);
     crate::counters::memory::texture_made(ptr as u64, span_bytes);
@@ -479,9 +479,6 @@ pub(crate) fn sampled_view(
         && let Some((_, cached_span, pk)) = phys_info
     {
         phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
-    }
-    if desc.gpu_writable() {
-        let _ = victory_vulkan::upload::transition_to_general(device, &img);
     }
     Some((raw, !img.is_general()))
 }

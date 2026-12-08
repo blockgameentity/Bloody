@@ -167,6 +167,8 @@ struct Submit {
     /// before the next graphics-queue staging submission even if a prior
     /// graphics frame already marked `TransferSync` waited.
     last_transfer_value: u64,
+    /// Last timeline value observed complete, to avoid redundant driver queries.
+    last_seen_done: u64,
     next: u64,
 }
 
@@ -197,6 +199,7 @@ pub struct Uploads {
 struct Job<'a> {
     image: &'a Image,
     from: vk::ImageLayout,
+    to: vk::ImageLayout,
     sub: (u32, u32),
     plan: Plan,
     src: &'a [u8],
@@ -274,6 +277,7 @@ impl Uploads {
                 free_transfer: Vec::new(),
                 last_graphics_value: 0,
                 last_transfer_value: 0,
+                last_seen_done: 0,
                 next: 0,
             }),
             timeline,
@@ -290,34 +294,7 @@ impl Uploads {
     /// `SHADER_READ_ONLY_OPTIMAL`. When this returns the copy is on the queue;
     /// every later submission sees the finished image.
     pub fn upload(&self, device: &Device, image: &Image, bytes: &[u8]) -> Result<(), String> {
-        let d = image.description();
-        let plan = plan::plan(
-            d.format,
-            d.width,
-            d.height,
-            Rect::whole(d.width, d.height),
-            self.limits,
-        )
-        .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
-        let need = plan.src_pitch * plan.rows;
-        if (bytes.len() as u64) < need {
-            return Err(format!(
-                "{} bytes for an image that needs {need}",
-                bytes.len()
-            ));
-        }
-        self.copy(
-            device,
-            Job {
-                image,
-                from: vk::ImageLayout::UNDEFINED,
-                sub: (0, 0),
-                plan,
-                src: bytes,
-            },
-        )?;
-        UPLOADS.fetch_add(1, Relaxed);
-        Ok(())
+        self.upload_with_layout(device, image, bytes, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
     }
 
     /// The rows of `rect` of mip 0 of an image [`upload`](Self::upload)
@@ -365,6 +342,7 @@ impl Uploads {
             Job {
                 image,
                 from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                to: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 sub: (0, 0),
                 plan,
                 src,
@@ -403,6 +381,7 @@ impl Uploads {
             Job {
                 image,
                 from: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                to: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 sub: (mip, layer),
                 plan,
                 src: rows,
@@ -448,10 +427,30 @@ impl Uploads {
 
     /// A range of `plan.size` bytes: from the ring, or a one-off buffer.
     fn reserve(&self, device: &Device, plan: &Plan) -> Result<Staged, String> {
-        self.retire();
         let size = plan.size;
         let big = size > self.ring.size() / BIG_FRACTION;
         if !big {
+            // Fast path: allocate without a `vkGetSemaphoreCounterValue` ioctl
+            // when the ring has ample headroom and no overflow buffers await free.
+            let (fast_slot, need_retire) = {
+                let mut state = self.state.lock();
+                let need = !state.overflow.is_empty() || state.ring.used() > self.ring.size() / 2;
+                let slot = if !need { state.ring.alloc(size, plan.align) } else { None };
+                if slot.is_some() {
+                    RING_HIGH.fetch_max(state.ring.used(), Relaxed);
+                }
+                (slot, need || slot.is_none())
+            };
+            if let Some(slot) = fast_slot {
+                return Ok(Staged {
+                    buffer: Arc::clone(&self.ring),
+                    offset: slot.offset,
+                    home: Home::Ring { id: slot.id },
+                });
+            }
+            if need_retire {
+                self.retire();
+            }
             let started = Instant::now();
             let mut waited = false;
             loop {
@@ -485,6 +484,8 @@ impl Uploads {
                 }
                 self.retire();
             }
+        } else {
+            self.retire();
         }
         self.overflow(device, size)
     }

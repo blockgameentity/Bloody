@@ -42,10 +42,12 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
         return None;
     }
     // SAFETY: the texture's whole layout lies in readable memory (checked).
-    let tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
+    let raw_tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
+    // Pull WC/UC source sequentially via AVX2 MOVNTDQA before random tiled reads.
+    let tiled = super::detile::pull_if_wc(ptr as u64, raw_tiled);
     let mut linear = vec![0u8; row * rows];
     layout
-        .detile(tiled, 0, 0, &mut linear, row, row * rows)
+        .detile(tiled.as_ref(), 0, 0, &mut linear, row, row * rows)
         .ok()?;
     Some(linear)
 }

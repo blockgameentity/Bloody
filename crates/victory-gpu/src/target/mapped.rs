@@ -44,7 +44,8 @@ pub(super) fn keep_shadow(key: usize, start: u64, len: u64) {
     }
     // SAFETY: the image was just uploaded from these bytes, so they are
     // mapped and readable.
-    let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) }.to_vec();
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
+    let bytes = super::detile::pull_if_wc(start, raw).into_owned();
     crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len);
     SHADOWS
         .lock()
@@ -132,18 +133,19 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // SAFETY: the memory of a resource a descriptor names this frame,
         // which the title keeps alive while it is in use; the length is the
         // one it was uploaded with.
-        let now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
+        let raw_now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
+        let now = super::detile::pull_if_wc(*start, raw_now);
         crate::counters::memory::read(
             crate::counters::memory::Reader::MappedCompare,
             *start,
             bytes.len() as u64,
         );
-        let Some((first, last)) = changed_span(now, bytes) else {
+        let Some((first, last)) = changed_span(now.as_ref(), bytes) else {
             return;
         };
         // What is copied is what the shadow then says was: the CPU may go
         // on writing the memory meanwhile.
-        (now.to_vec(), first, last)
+        (now.into_owned(), first, last)
     };
     let linear =
         crate::resource::texture_memory(key as crate::object::This).is_some_and(|(_, desc)| {
