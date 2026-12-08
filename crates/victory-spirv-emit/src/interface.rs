@@ -373,6 +373,10 @@ impl Interface {
             let Some(key) = key_of(&export.target) else {
                 continue;
             };
+            if self.outputs.contains_key(&key) {
+                // Already declared (e.g. packed FP16 neighbour): avoid duplicate Location (VUID-08722).
+                continue;
+            }
             if matches!(key, Key::Position(_)) {
                 continue;
             }
@@ -438,7 +442,9 @@ impl Interface {
                 let hi_key = Key::Param {
                     row: row.saturating_add(1),
                 };
-                if !self.outputs.contains_key(&hi_key) {
+                if !self.outputs.contains_key(&hi_key)
+                    && !io.exports.iter().any(|e| key_of(&e.target) == Some(hi_key))
+                {
                     let hi_loc = attribute_location(row.saturating_add(1));
                     let hi_var = if stage == Stage::Mesh {
                         module.mesh_output_at(hi_loc, max_v, v4)

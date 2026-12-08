@@ -275,6 +275,50 @@ fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
     assert!(locs.contains(&11) && locs.contains(&12), "expected Locations 11 and 12, got {locs:?}");
 }
 
+/// Regression for `ptfx_VS` (`1f16a17226a16fa5`, `554005b77c2f43be`): when a
+/// `pack2` FP16 output (`row=8`) sits adjacent to an explicit export of `row=9`,
+/// Location 17 (`8 + 9`) must be declared on exactly one `Output` variable
+/// (no `VUID-StandaloneSpirv-OpEntryPoint-08722`).
+#[test]
+fn pack2_fp16_output_adjacent_to_explicit_row_does_not_duplicate_location() {
+    use victory_shader::native::{HwStage, NativeProgram, StageIo, Usage, VsOutput};
+    let words: Vec<u32> = vec![
+        0xF800_00CF, 0x0302_0100, // exp pos0, v0, v1, v2, v3 (target=12, en=0xf)
+        0xF800_020F, 0x0302_0100, // exp param0, v0, v1, v2, v3 (target=32, en=0xf)
+        0xF800_021F, 0x0302_0100, // exp param1, v0, v1, v2, v3 (target=33, en=0xf)
+        0xBF81_0000,              // s_endpgm
+    ];
+    let program = NativeProgram {
+        stage: HwStage::Vs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Vs {
+            inputs: vec![],
+            outputs: vec![
+                VsOutput { usage: Usage::Generic, row: 8, param: 0, fp16: true, pack2: true },
+                VsOutput { usage: Usage::Generic, row: 9, param: 1, fp16: false, pack2: false },
+            ],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = crate::driver::translate_program(&program).expect("vs translates");
+    if let Some(err) = super::tests::validate(&translation.spirv) {
+        panic!("invalid SPIR-V (duplicate Location 17?): {err}");
+    }
+    let parsed = victory_spirv::parse::parse(&translation.spirv).expect("valid SPIR-V");
+    let loc17_count = parsed
+        .iter()
+        .filter(|i| {
+            i.op == Op::Decorate as u32
+                && i.operands.get(1) == Some(&30)
+                && i.operands.get(2) == Some(&17)
+        })
+        .count();
+    assert_eq!(loc17_count, 1, "Location 17 must be decorated on exactly one Output");
+}
+
 /// `v_cndmask_b32 vdst, src0, src1, mask` must pick `src1` when `mask != 0`
 /// and `src0` when `mask == 0` (AMD RDNA2 ISA: `D.u = mask[i] ? S1.u : S0.u`).
 #[test]
