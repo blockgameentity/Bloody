@@ -143,6 +143,15 @@ fn entry_path(dir: &std::path::Path, hash: &str) -> PathBuf {
     dir.join(prefix).join(format!("{hash}.zst"))
 }
 
+/// Fast existence check for a cached SPIR-V entry (checks `shaders.pack` via
+/// O(log N) binary search, then `<prefix>/<hash>.zst` via `exists()`).
+pub fn is_cached(hash: &str) -> bool {
+    let Some(dir) = spirv_cache_dir() else {
+        return false;
+    };
+    crate::packfile::contains(&dir, hash) || entry_path(&dir, hash).exists()
+}
+
 /// Loads a cached SPIR-V entry by hex `hash`, if present and valid.
 /// Checks the O8 single `mmap` packfile (`shaders.pack`) first, falling back
 /// to per-file `<prefix>/<hash>.zst`.
