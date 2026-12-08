@@ -86,8 +86,10 @@ pub fn round_up(value: u64, to: u64) -> u64 {
 /// One copy's geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Rows of blocks copied.
+    /// Rows of blocks copied (across all `depth` slices for 3D images).
     pub rows: u64,
+    /// Depth slices copied (`1` for 1D/2D images; `(d.depth >> mip).max(1)` for 3D).
+    pub depth: u32,
     /// Bytes of one row of blocks, packed (what the source holds).
     pub row_bytes: u64,
     /// Bytes between two rows in the staging buffer: `row_bytes`, or that
@@ -129,9 +131,22 @@ pub fn plan(
     rect: Rect,
     limits: Limits,
 ) -> Option<Plan> {
+    plan_3d(format, level_width, level_height, 1, rect, limits)
+}
+
+/// Like [`plan`], for a 3D mip level of `level_depth` tightly-packed depth
+/// slices (`level_depth == 1` for 1D and 2D images).
+pub fn plan_3d(
+    format: vk::Format,
+    level_width: u32,
+    level_height: u32,
+    level_depth: u32,
+    rect: Rect,
+    limits: Limits,
+) -> Option<Plan> {
     let (bw, bh, element) = crate::footprint::block_size(format)?;
     let (bw, bh) = (u64::from(bw), u64::from(bh));
-    if rect.width == 0 || rect.height == 0 {
+    if rect.width == 0 || rect.height == 0 || level_depth == 0 {
         return None;
     }
     let right = u64::from(rect.x) + u64::from(rect.width);
@@ -146,7 +161,8 @@ pub fn plan(
     let x1 = round_up(right, bw).min(u64::from(level_width));
     let y1 = round_up(bottom, bh).min(u64::from(level_height));
     let blocks_x = (x1 - x0).div_ceil(bw);
-    let rows = (y1 - y0).div_ceil(bh);
+    let rows_per_slice = (y1 - y0).div_ceil(bh);
+    let rows = rows_per_slice.checked_mul(u64::from(level_depth))?;
     let row_bytes = blocks_x * element;
     let level_blocks_x = u64::from(level_width).div_ceil(bw);
     let src_pitch = level_blocks_x * element;
@@ -162,6 +178,7 @@ pub fn plan(
     let size = pitch * (rows - 1) + row_bytes;
     Some(Plan {
         rows,
+        depth: level_depth,
         row_bytes,
         pitch,
         size,
@@ -234,6 +251,12 @@ pub fn level_extent(width: u32, height: u32, mip: u32) -> (u32, u32) {
     )
 }
 
+/// The mip level `mip` of a `width` x `height` x `depth` image: `(width, height, depth)`.
+pub fn level_extent_3d(width: u32, height: u32, depth: u32, mip: u32) -> (u32, u32, u32) {
+    let m = mip.min(31);
+    ((width >> m).max(1), (height >> m).max(1), (depth >> m).max(1))
+}
+
 /// The `VkBufferImageCopy` for a planned copy at `buffer_offset` into
 /// `(mip, layer)` of an image of `format`.
 pub fn region(
@@ -260,7 +283,7 @@ pub fn region(
         .image_extent(vk::Extent3D {
             width: plan.rect.width,
             height: plan.rect.height,
-            depth: 1,
+            depth: plan.depth,
         })
 }
 
@@ -662,5 +685,42 @@ mod tests {
             (32, 8, 1)
         );
         assert_eq!(r.buffer_row_length % 4, 0, "a multiple of the block width");
+    }
+
+    /// 3D copy planning handles both tight and row-padded multi-slice volumes
+    /// and emits `image_extent.depth == plan.depth` with `layer_count == 1`.
+    #[test]
+    fn plan_3d_handles_tight_and_padded_volumes() {
+        assert_eq!(level_extent_3d(33, 33, 33, 0), (33, 33, 33));
+        assert_eq!(level_extent_3d(33, 33, 33, 1), (16, 16, 16));
+        assert_eq!(level_extent_3d(33, 33, 33, 5), (1, 1, 1));
+        assert!(plan_3d(RGBA8, 4, 4, 0, Rect::whole(4, 4), Limits::NONE).is_none());
+
+        // Tight 4x2x3 RGBA8 volume: 6 rows of 16 bytes = 96 bytes contiguous.
+        let tight = plan_3d(RGBA8, 4, 2, 3, Rect::whole(4, 2), Limits::NONE).unwrap();
+        assert_eq!((tight.depth, tight.rows, tight.size), (3, 6, 96));
+        assert!(tight.is_contiguous());
+        let reg = region(&tight, 256, RGBA8, (0, 0));
+        assert_eq!(reg.image_extent, vk::Extent3D { width: 4, height: 2, depth: 3 });
+        assert_eq!(reg.image_subresource.layer_count, 1);
+
+        // Row-padded 4x2x3 RGBA8 volume (row_pitch = 64): 6 rows, stride 64, last row 16.
+        let padded = plan_3d(
+            RGBA8,
+            4,
+            2,
+            3,
+            Rect::whole(4, 2),
+            Limits { offset: 1, row_pitch: 64 },
+        )
+        .unwrap();
+        assert_eq!((padded.depth, padded.rows, padded.pitch, padded.row_length), (3, 6, 64, 16));
+        assert_eq!(padded.size, 64 * 5 + 16);
+        let src: Vec<u8> = (0..6u8).flat_map(|r| std::iter::repeat_n(r + 1, 16)).collect();
+        let mut dst = vec![0xCCu8; padded.size as usize];
+        copy_rows(&padded, &src, &mut dst).unwrap();
+        for r in 0..6usize {
+            assert_eq!(&dst[r * 64..r * 64 + 16], &[(r + 1) as u8; 16]);
+        }
     }
 }

@@ -38,9 +38,12 @@ pub(crate) fn probe_dump(resource: usize) {
             let Ok(image) = desc.vulkan_image() else {
                 return;
             };
-            let Some(needed) =
-                victory_vulkan::upload::byte_size(image.format, image.width, image.height)
-            else {
+            let Some(needed) = victory_vulkan::upload::byte_size_3d(
+                image.format,
+                image.width,
+                image.height,
+                image.depth,
+            ) else {
                 return;
             };
             // SAFETY: a probe on a texture this backend already uploaded whole.

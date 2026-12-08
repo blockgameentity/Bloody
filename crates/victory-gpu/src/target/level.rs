@@ -55,14 +55,18 @@ pub(crate) fn refresh(
         return Level::NoImage;
     };
     let have = target.image.description();
-    if (have.width, have.height, have.format, have.mips)
-        != (wanted.width, wanted.height, wanted.format, wanted.mips)
+    if (have.width, have.height, have.depth, have.format, have.mips)
+        != (wanted.width, wanted.height, wanted.depth, wanted.format, wanted.mips)
     {
         return Level::NoImage;
     }
-    let Some(level) =
-        victory_vulkan::upload::level_bytes(have.format, have.width, have.height, mip)
-    else {
+    let Some(level) = victory_vulkan::upload::level_bytes_3d(
+        have.format,
+        have.width,
+        have.height,
+        have.depth,
+        mip,
+    ) else {
         return Level::Unreadable("a format with no size");
     };
     if level != rows.len() as u64 {

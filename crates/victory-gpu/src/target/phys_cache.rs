@@ -60,8 +60,9 @@ pub(crate) fn estimate_vram_bytes(image: &Image, mip0_bytes: u64) -> u64 {
             for m in 0..d.mip_levels() {
                 let w = (d.width >> m).max(1);
                 let h = (d.height >> m).max(1);
+                let depth = d.mip_depth(m);
                 total = total.saturating_add(
-                    victory_vulkan::upload::byte_size(d.format, w, h).unwrap_or(0),
+                    victory_vulkan::upload::byte_size_3d(d.format, w, h, depth).unwrap_or(0),
                 );
             }
             total.saturating_mul(u64::from(d.array_layers())).max(mip0_bytes)

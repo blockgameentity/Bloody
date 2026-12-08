@@ -91,6 +91,8 @@ impl Image {
     /// the authority on which index has them.
     pub fn new(device: &Device, mut description: Description) -> Result<Image, String> {
         description.validate()?;
+        description.mips = description.clamped_mips();
+        description.layers = description.array_layers();
         let features = device.optimal_format_features(description.format);
         // Only when asked for (`VICTORY_HOST_IMAGE_COPY=1`): the usage puts
         // the image in the BAR1-charged memory type. Without it the image is
@@ -101,17 +103,18 @@ impl Image {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
         description.usage = supported_usage(description.usage, features);
-        // P5(b): BC and uncompressed color images written by the GPU detile
+        // P5(b): BC and uncompressed 2D color images written by the GPU detile
         // compute shader need `STORAGE` via `EXTENDED_USAGE` (carried only on
         // the integer `R*_UINT` view; stripped on sampled views via
         // `VkImageViewUsageCreateInfo`).
         if description.block_view_compatible {
-            let ok = detile_view_format(description.format).is_some_and(|vf| {
-                features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
-                    && device
-                        .optimal_format_features(vf)
-                        .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
-            });
+            let ok = description.is_2d()
+                && detile_view_format(description.format).is_some_and(|vf| {
+                    features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+                        && device
+                            .optimal_format_features(vf)
+                            .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+                });
             if ok {
                 description.usage |= vk::ImageUsageFlags::STORAGE;
             } else {

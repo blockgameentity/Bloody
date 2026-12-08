@@ -43,7 +43,13 @@ pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
     Some(blocks_x * blocks_y * bytes_per_block)
 }
 
-/// The `VkBufferImageCopy` for a tightly packed image of `format`.
+/// The bytes an image of `format` at `width` x `height` x `depth` needs,
+/// tightly packed across all `depth` slices.
+pub fn byte_size_3d(format: vk::Format, width: u32, height: u32, depth: u32) -> Option<u64> {
+    byte_size(format, width, height)?.checked_mul(u64::from(depth))
+}
+
+/// The `VkBufferImageCopy` for a tightly packed 2D image.
 ///
 /// `buffer_row_length` and `buffer_image_height` are zero, which Vulkan
 /// reads as "tightly packed": the bytes in the buffer are the image with no
@@ -51,6 +57,12 @@ pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
 /// padded staging buffer builds its own `VkBufferImageCopy` — see
 /// [`crate::command::transfer::buffer_image_copy`].
 pub fn copy_for(width: u32, height: u32) -> vk::BufferImageCopy {
+    copy_for_3d(width, height, 1)
+}
+
+/// The `VkBufferImageCopy` for a tightly packed image of `width` x `height` x
+/// `depth` (mip 0, layer 0, `layer_count = 1`).
+pub fn copy_for_3d(width: u32, height: u32, depth: u32) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .buffer_offset(0)
         .buffer_row_length(0)
@@ -66,7 +78,7 @@ pub fn copy_for(width: u32, height: u32) -> vk::BufferImageCopy {
         .image_extent(vk::Extent3D {
             width,
             height,
-            depth: 1,
+            depth,
         })
 }
 
@@ -90,7 +102,7 @@ impl<'a> Upload<'a> {
         let description = image.description();
         Upload {
             image,
-            copy: copy_for(description.width, description.height),
+            copy: copy_for_3d(description.width, description.height, description.depth),
         }
     }
 
@@ -174,8 +186,13 @@ pub fn upload_with_layout(
     general: bool,
 ) -> Result<(), String> {
     let description = image.description();
-    let needed = byte_size(description.format, description.width, description.height)
-        .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
+    let needed = byte_size_3d(
+        description.format,
+        description.width,
+        description.height,
+        description.depth,
+    )
+    .ok_or_else(|| format!("{:?} has no known byte size", description.format))?;
     if (bytes.len() as u64) < needed {
         return Err(format!(
             "{} bytes for an image that needs {needed}",
@@ -266,7 +283,26 @@ pub unsafe fn refresh_region(
 /// Bytes `refresh_level` reads for mip `mip` of an image of `width` x
 /// `height` texels: the mip's rows of blocks, tightly packed.
 pub fn level_bytes(format: vk::Format, width: u32, height: u32, mip: u32) -> Option<u64> {
-    byte_size(format, (width >> mip).max(1), (height >> mip).max(1))
+    level_bytes_3d(format, width, height, 1, mip)
+}
+
+/// Bytes `refresh_level` reads for mip `mip` of a 3D (or 1D/2D with `depth=1`)
+/// image of `width` x `height` x `depth` texels across all `(depth >> mip).max(1)`
+/// depth slices, tightly packed.
+pub fn level_bytes_3d(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip: u32,
+) -> Option<u64> {
+    let m = mip.min(31);
+    byte_size_3d(
+        format,
+        (width >> m).max(1),
+        (height >> m).max(1),
+        (depth >> m).max(1),
+    )
 }
 
 /// Copies the whole of mip `mip`, array layer `layer`, from `rows` (tightly
@@ -367,5 +403,26 @@ mod tests {
         assert_eq!(copy.buffer_row_length, 0, "zero is tightly packed");
         assert_eq!(copy.buffer_image_height, 0);
         assert_eq!(copy.buffer_offset, 0);
+
+        let copy3d = copy_for_3d(33, 33, 33);
+        assert_eq!(
+            copy3d.image_extent,
+            vk::Extent3D {
+                width: 33,
+                height: 33,
+                depth: 33,
+            }
+        );
+        assert_eq!(copy3d.image_subresource.layer_count, 1);
+    }
+
+    #[test]
+    fn three_d_byte_size_and_mip_levels_scale_depth() {
+        let rgba = vk::Format::R8G8B8A8_UNORM;
+        assert_eq!(byte_size_3d(rgba, 33, 33, 33), Some(33 * 33 * 33 * 4));
+        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 0), Some(8 * 8 * 4 * 4));
+        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 1), Some(4 * 4 * 2 * 4));
+        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 2), Some(2 * 2 * 1 * 4));
+        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 3), Some(4));
     }
 }

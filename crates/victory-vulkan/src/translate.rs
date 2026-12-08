@@ -29,9 +29,12 @@ use crate::buffer::Usage;
 use crate::format;
 use crate::image::Description;
 
-/// The console's resource dimension numbers: one-dimensional, two, three,
-/// buffer, and the two tile-shaped ones.
+/// The console's resource dimension numbers (`D3D12_RESOURCE_DIMENSION`):
+/// 1 buffer, 2 texture 1D, 3 texture 2D, 4 texture 3D.
 pub const DIMENSION_BUFFER: u32 = 1;
+pub const DIMENSION_TEXTURE_1D: u32 = 2;
+pub const DIMENSION_TEXTURE_2D: u32 = 3;
+pub const DIMENSION_TEXTURE_3D: u32 = 4;
 
 /// The console's `ResourceDesc`, as the fields the translation needs.
 ///
@@ -128,16 +131,32 @@ impl Content {
         if self.is_buffer() {
             return Err(format!("a buffer of {} bytes is not an image", self.width));
         }
-        // Only a 2D texture is expressible here: a 1D or 3D texture is a
-        // shape `image::Description` does not carry yet, and guessing 2D for
-        // a 3D texture samples the wrong slices.
-        if self.dimension != 3 {
-            return Err(format!(
-                "resource dimension {} has no image description here: only 2D textures do \
-                 (three-dimensional and one-dimensional textures are not translated yet)",
-                self.dimension
-            ));
-        }
+        let (image_type, height, depth, layers) = match self.dimension {
+            DIMENSION_TEXTURE_1D => (
+                vk::ImageType::TYPE_1D,
+                1,
+                1,
+                u32::from(self.depth_or_array_size),
+            ),
+            DIMENSION_TEXTURE_2D => (
+                vk::ImageType::TYPE_2D,
+                self.height,
+                1,
+                u32::from(self.depth_or_array_size),
+            ),
+            DIMENSION_TEXTURE_3D => (
+                vk::ImageType::TYPE_3D,
+                self.height,
+                u32::from(self.depth_or_array_size),
+                1,
+            ),
+            other => {
+                return Err(format!(
+                    "resource dimension {other} has no image description here \
+                     (expected 2 for 1D, 3 for 2D, or 4 for 3D)"
+                ));
+            }
+        };
         if self.samples > 1 {
             return Err(format!(
                 "{} samples per pixel: this backend's images are single-sampled \
@@ -160,12 +179,14 @@ impl Content {
             )
         })?;
         let description = Description {
+            image_type,
             format,
             width,
-            height: self.height,
+            height,
+            depth,
             mips: u32::from(self.mips),
-            layers: u32::from(self.depth_or_array_size),
-            usage: image_usage(format),
+            layers,
+            usage: image_usage(format, image_type),
             prefers_dedicated: false,
             block_view_compatible: false,
             mutable_format: format::is_typeless_color(self.format)
@@ -193,7 +214,10 @@ impl Content {
         for level in 0..description.mips {
             let width = (description.width >> level).max(1);
             let height = (description.height >> level).max(1);
-            total = total.checked_add(format::byte_size(description.format, width, height)?)?;
+            let depth = description.mip_depth(level);
+            let level_bytes = format::byte_size(description.format, width, height)?
+                .checked_mul(u64::from(depth))?;
+            total = total.checked_add(level_bytes)?;
         }
         total.checked_mul(u64::from(description.layers))
     }
@@ -202,19 +226,22 @@ impl Content {
 /// What an image in `format` is used for: sampled, copied into, and a
 /// transfer source. A depth format is also a depth attachment, because a
 /// title's depth target is the same object a shader reads.
-fn image_usage(format: vk::Format) -> vk::ImageUsageFlags {
+fn image_usage(format: vk::Format, image_type: vk::ImageType) -> vk::ImageUsageFlags {
     let mut usage = crate::image::default_usage();
-    if crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
-        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-    } else {
-        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    let is_depth = crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH);
+    if image_type != vk::ImageType::TYPE_3D {
+        if is_depth {
+            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        } else {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
     }
     // A *depth* image is not a storage image on any driver: no depth format
     // has `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`, so asking for it makes every
     // view of the title's depth target `VUID-VkImageViewCreateInfo-usage-02275`
     // and leaves the image in a usage the driver cannot honour. Colour images
-    // keep it -- a title's compute pass writes into one.
-    if crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
+    // keep it -- a title's compute pass writes into one (including 3D UAVs).
+    if is_depth {
         usage
     } else {
         usage | vk::ImageUsageFlags::STORAGE
@@ -514,9 +541,10 @@ mod tests {
         let multisampled = sampled.image().expect_err("4 samples");
         assert!(multisampled.contains('4'), "{multisampled}");
 
-        let mut three = Content::texture(28, 64, 64);
-        three.dimension = 4;
-        assert!(three.image().is_err(), "a 3D texture is not a 2D one");
+        let mut unknown_dim = Content::texture(28, 64, 64);
+        unknown_dim.dimension = 5;
+        let dim_err = unknown_dim.image().expect_err("unknown dimension 5");
+        assert!(dim_err.contains('5'), "{dim_err}");
 
         let r32_color = Content::texture(39, 2560, 1440)
             .image_with_flags(0)
@@ -551,6 +579,69 @@ mod tests {
         // A BC1 texture's size depends on its blocks, and this backend says
         // so rather than estimating.
         assert_eq!(Content::texture(71, 4, 4).image_bytes(), None);
+    }
+
+    /// 1D (`dimension = 2`) and 3D (`dimension = 4`, e.g. 33x33x33 color LUT)
+    /// resources translate with exact Vulkan types, layers, depth, and bytes.
+    #[test]
+    fn one_d_and_three_d_textures_translate_with_depth_and_bytes() {
+        // 1D texture array (dimension = 2): height forced to 1, depth = 1, layers kept.
+        let one_d = Content {
+            dimension: DIMENSION_TEXTURE_1D,
+            width: 256,
+            height: 0,
+            depth_or_array_size: 4,
+            mips: 2,
+            format: 28,
+            samples: 1,
+            layout: 0,
+        };
+        let d1 = one_d.image().expect("1D RGBA8");
+        assert_eq!(d1.image_type, vk::ImageType::TYPE_1D);
+        assert_eq!(d1.view_type(), vk::ImageViewType::TYPE_1D);
+        assert_eq!((d1.width, d1.height, d1.depth, d1.layers, d1.mips), (256, 1, 1, 4, 2));
+        assert_eq!(one_d.image_bytes(), Some((256 * 4 + 128 * 4) * 4));
+
+        // 33x33x33 color-grading 3D LUT (dimension = 4): array_layers = 1, depth = 33.
+        let lut = Content {
+            dimension: DIMENSION_TEXTURE_3D,
+            width: 33,
+            height: 33,
+            depth_or_array_size: 33,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            layout: 0,
+        };
+        let d3 = lut.image().expect("33x33x33 RGBA8 LUT");
+        assert_eq!(d3.image_type, vk::ImageType::TYPE_3D);
+        assert_eq!(d3.view_type(), vk::ImageViewType::TYPE_3D);
+        assert_eq!((d3.width, d3.height, d3.depth, d3.layers, d3.mips), (33, 33, 33, 1, 1));
+        assert!(d3.usage.contains(vk::ImageUsageFlags::SAMPLED));
+        assert!(d3.usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+        assert!(d3.usage.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(!d3.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert_eq!(lut.image_bytes(), Some(33 * 33 * 33 * 4));
+
+        // Multi-mip 3D texture halves depth at each mip level: 4x4x4 -> 2x2x2 -> 1x1x1.
+        let vol = Content {
+            dimension: DIMENSION_TEXTURE_3D,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 4,
+            mips: 3,
+            format: 28,
+            samples: 1,
+            layout: 0,
+        };
+        assert_eq!(vol.image_bytes(), Some((4 * 4 * 4 + 2 * 2 * 2 + 1) * 4));
+
+        // 3D texture with zero depth is refused.
+        let empty_3d = Content {
+            depth_or_array_size: 0,
+            ..lut
+        };
+        assert!(empty_3d.image().is_err());
     }
 
     /// The topology table is the console's five and nothing else.

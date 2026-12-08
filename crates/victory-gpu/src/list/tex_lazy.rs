@@ -493,7 +493,7 @@ fn fits_budget(sampled: bool, desc: &ResourceDesc) -> bool {
         return true;
     }
     let Some(bytes) = desc.vulkan_image().ok().and_then(|image| {
-        victory_vulkan::upload::byte_size(image.format, image.width, image.height)
+        victory_vulkan::upload::byte_size_3d(image.format, image.width, image.height, image.depth)
     }) else {
         return true;
     };

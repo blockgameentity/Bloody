@@ -23,7 +23,12 @@ use crate::resource::ResourceDesc;
 pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> Option<Vec<u8>> {
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1)?;
     let layout = &texture.planes[0].layout;
-    if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR {
+    let mip = layout.mips.first()?;
+    if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+        && mip.pitch == mip.width
+        && mip.rows == mip.height
+        && mip.depth <= 1
+    {
         return None;
     }
     let end = crate::resource::readable_end(ptr as u64)?;
@@ -35,19 +40,19 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
         ptr as u64,
         texture.size,
     );
-    let mip = layout.mips.first()?;
     let row = mip.width as usize * layout.desc.element_bytes as usize;
-    let rows = mip.height as usize;
-    if (row * rows) as u64 != needed {
+    let depth_pitch = row * mip.height as usize;
+    let total = depth_pitch * mip.depth as usize;
+    if total as u64 != needed {
         return None;
     }
     // SAFETY: the texture's whole layout lies in readable memory (checked).
     let raw_tiled = unsafe { std::slice::from_raw_parts(ptr, texture.size as usize) };
     // Pull WC/UC source sequentially via AVX2 MOVNTDQA before random tiled reads.
     let tiled = super::detile::pull_if_wc(ptr as u64, raw_tiled);
-    let mut linear = vec![0u8; row * rows];
+    let mut linear = vec![0u8; total];
     layout
-        .detile(tiled.as_ref(), 0, 0, &mut linear, row, row * rows)
+        .detile(tiled.as_ref(), 0, 0, &mut linear, row, depth_pitch)
         .ok()?;
     Some(linear)
 }

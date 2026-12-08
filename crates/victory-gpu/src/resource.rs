@@ -171,10 +171,11 @@ impl ResourceDesc {
         )
     }
 
-    /// O14: Returns whether this read-only texture is eligible for mip-clamped
+    /// O14: Returns whether this read-only 2D texture is eligible for mip-clamped
     /// initial load (`>= 1024` in width or height with at least 3 mips).
     pub(crate) fn mip_clamp_eligible(&self) -> bool {
-        !self.gpu_writable()
+        self.dimension == 3
+            && !self.gpu_writable()
             && self.mip_levels >= 3
             && (self.width >= 1024 || self.height >= 1024)
     }
@@ -186,7 +187,16 @@ impl ResourceDesc {
         }
         Self {
             width: (self.width >> shift).max(1),
-            height: (self.height >> shift).max(1),
+            height: if self.dimension == 2 {
+                1
+            } else {
+                (self.height >> shift).max(1)
+            },
+            depth_or_array_size: if self.dimension == TEXTURE_3D {
+                (u32::from(self.depth_or_array_size) >> shift).max(1) as u16
+            } else {
+                self.depth_or_array_size
+            },
             mip_levels: (u32::from(self.mip_levels).saturating_sub(shift)).max(1) as u16,
             ..*self
         }
@@ -320,6 +330,42 @@ mod translation_tests {
             desc.vulkan_image().expect("depth d32").format,
             victory_vulkan::format::from_console(40).expect("D32_SFLOAT")
         );
+    }
+
+    #[test]
+    fn three_d_and_one_d_resource_descs_translate_and_shift_depth() {
+        let lut = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 33,
+            height: 33,
+            depth_or_array_size: 33,
+            mip_levels: 4,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let vk = lut.vulkan_image().expect("33x33x33 LUT");
+        assert!(vk.is_3d());
+        assert_eq!((vk.width, vk.height, vk.depth, vk.layers), (33, 33, 33, 1));
+        assert!(!lut.mip_clamp_eligible());
+        let shifted = lut.mip_shifted(1);
+        assert_eq!((shifted.width, shifted.height, shifted.depth_or_array_size, shifted.mip_levels), (16, 16, 16, 3));
+
+        let ramp = ResourceDesc {
+            dimension: 2,
+            width: 2048,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 4,
+            ..lut
+        };
+        let vk1 = ramp.vulkan_image().expect("1D ramp");
+        assert!(vk1.is_1d());
+        assert_eq!((vk1.width, vk1.height, vk1.depth, vk1.layers), (2048, 1, 1, 1));
+        assert!(!ramp.mip_clamp_eligible());
     }
 }
 

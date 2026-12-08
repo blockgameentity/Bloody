@@ -19,15 +19,15 @@ use crate::image::Image;
 /// level's offset from the range's start, aligned to its plan's alignment.
 pub(super) fn layout(
     format: vk::Format,
-    (width, height): (u32, u32),
+    (width, height, depth): (u32, u32, u32),
     levels: &[((u32, u32), &[u8])],
     limits: plan::Limits,
 ) -> Result<(Vec<(Plan, u64)>, u64), String> {
     let mut plans = Vec::with_capacity(levels.len());
     let mut total = 0u64;
     for &((mip, _), src) in levels {
-        let (w, h) = plan::level_extent(width, height, mip);
-        let plan = plan::plan(format, w, h, Rect::whole(w, h), limits)
+        let (w, h, d) = plan::level_extent_3d(width, height, depth, mip);
+        let plan = plan::plan_3d(format, w, h, d, Rect::whole(w, h), limits)
             .ok_or_else(|| format!("{format:?} has no known byte size"))?;
         let need = plan.src_pitch * plan.rows;
         if (src.len() as u64) < need {
@@ -50,10 +50,11 @@ impl Uploads {
         to_layout: vk::ImageLayout,
     ) -> Result<(), String> {
         let d = image.description();
-        let plan = plan::plan(
+        let plan = plan::plan_3d(
             d.format,
             d.width,
             d.height,
+            d.depth,
             Rect::whole(d.width, d.height),
             self.limits,
         )
@@ -106,10 +107,12 @@ impl Uploads {
         to_layout: vk::ImageLayout,
     ) -> Result<(), String> {
         let d = image.description();
-        if let Some(&((mip, layer), _)) = levels.iter().find(|((m, l), _)| *m >= d.mips || *l >= d.layers) {
+        if let Some(&((mip, layer), _)) =
+            levels.iter().find(|((m, l), _)| *m >= d.mips || *l >= d.array_layers())
+        {
             return Err(format!("mip {mip} layer {layer} is outside the image"));
         }
-        let (plans, total) = layout(d.format, (d.width, d.height), levels, self.limits)?;
+        let (plans, total) = layout(d.format, (d.width, d.height, d.depth), levels, self.limits)?;
         let Some(&(first, _)) = plans.first() else {
             return Ok(());
         };
@@ -200,7 +203,7 @@ mod tests {
         let bc7 = vk::Format::BC7_UNORM_BLOCK;
         let rows = vec![0u8; 4096];
         let levels: Vec<((u32, u32), &[u8])> = (0..7).map(|m| ((m, 0), &rows[..])).collect();
-        let (plans, total) = layout(bc7, (64, 64), &levels, LIMITS).expect("planned");
+        let (plans, total) = layout(bc7, (64, 64, 1), &levels, LIMITS).expect("planned");
         let sizes: Vec<u64> = plans.iter().map(|(p, _)| p.size).collect();
         assert_eq!(sizes, [4096, 1024, 256, 64, 16, 16, 16]);
         let offsets: Vec<u64> = plans.iter().map(|&(_, at)| at).collect();
@@ -218,6 +221,42 @@ mod tests {
         let mip0 = vec![0u8; 16 * 16 * 4];
         let short = vec![0u8; 8 * 8 * 4 - 1];
         let levels = [((0, 0), &mip0[..]), ((1, 0), &short[..])];
-        assert!(layout(rgba, (16, 16), &levels, LIMITS).is_err());
+        assert!(layout(rgba, (16, 16, 1), &levels, LIMITS).is_err());
+    }
+
+    /// A 3D image's levels halve depth alongside width and height, and require
+    /// all `depth` slices per mip.
+    #[test]
+    fn three_d_levels_scale_depth_and_emit_3d_regions() {
+        let rgba = vk::Format::R8G8B8A8_UNORM;
+        // 33x33x33 color-grading LUT (single mip): 33^3 * 4 = 143,748 bytes.
+        let lut = vec![0u8; 33 * 33 * 33 * 4];
+        let (plans, total) = layout(rgba, (33, 33, 33), &[((0, 0), &lut[..])], LIMITS).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].0.depth, 33);
+        assert_eq!(plans[0].0.size, 33 * 33 * 33 * 4);
+        assert_eq!(total, 33 * 33 * 33 * 4);
+        let reg = plan::region(&plans[0].0, 0, rgba, (0, 0));
+        assert_eq!(reg.image_extent, vk::Extent3D { width: 33, height: 33, depth: 33 });
+        assert_eq!(reg.image_subresource.layer_count, 1);
+
+        // Short 3D buffer (missing slices) is refused.
+        assert!(layout(rgba, (33, 33, 33), &[((0, 0), &lut[..33 * 33 * 4])], LIMITS).is_err());
+
+        // Multi-mip 8x8x4 3D texture: mip 0 = 8x8x4 (1024 B), mip 1 = 4x4x2 (128 B),
+        // mip 2 = 2x2x1 (16 B), mip 3 = 1x1x1 (4 B).
+        let buf = vec![0u8; 1024];
+        let levels = [
+            ((0, 0), &buf[..1024]),
+            ((1, 0), &buf[..128]),
+            ((2, 0), &buf[..16]),
+            ((3, 0), &buf[..4]),
+        ];
+        let (plans, total) = layout(rgba, (8, 8, 4), &levels, LIMITS).unwrap();
+        let depths: Vec<u32> = plans.iter().map(|(p, _)| p.depth).collect();
+        let sizes: Vec<u64> = plans.iter().map(|(p, _)| p.size).collect();
+        assert_eq!(depths, [4, 2, 1, 1]);
+        assert_eq!(sizes, [1024, 128, 16, 4]);
+        assert_eq!(total, 1172);
     }
 }

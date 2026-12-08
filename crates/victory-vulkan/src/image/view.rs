@@ -3,8 +3,23 @@
 
 use ash::vk;
 
-use super::Image;
+use super::{Description, Image};
 use crate::device::Device;
+
+/// Normalizes a subresource range for non-arrayed `TYPE_1D` / `TYPE_2D` /
+/// `TYPE_3D` image views so `vkCreateImageView` satisfies
+/// `VUID-VkImageViewCreateInfo-imageViewType-04973` / `04974` (`layerCount == 1`)
+/// and `VUID-VkImageViewCreateInfo-imageType-02720` (`baseArrayLayer == 0` for 3D).
+fn view_subresource_range(
+    d: &Description,
+    mut range: vk::ImageSubresourceRange,
+) -> vk::ImageSubresourceRange {
+    range.layer_count = 1;
+    if d.is_3d() {
+        range.base_array_layer = 0;
+    }
+    range
+}
 
 /// A view of an image: what a descriptor and a rendering pass actually name.
 pub struct ImageView {
@@ -50,9 +65,9 @@ impl ImageView {
         }
         let info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(d.view_type())
             .format(format)
-            .subresource_range(range);
+            .subresource_range(view_subresource_range(&d, range));
         // SAFETY: the image is live (borrowed) and the range is inside what
         // it was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
@@ -71,12 +86,13 @@ impl ImageView {
         format: vk::Format,
         components: vk::ComponentMapping,
     ) -> Result<ImageView, String> {
+        let d = image.description();
         let info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(d.view_type())
             .format(format)
             .components(components)
-            .subresource_range(range);
+            .subresource_range(view_subresource_range(&d, range));
         // SAFETY: the image is live (borrowed) and the range is inside what
         // it was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
@@ -176,12 +192,13 @@ impl ImageView {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<ImageView, String> {
+        let d = image.description();
         let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let mut info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(d.view_type())
             .format(format)
-            .subresource_range(range);
+            .subresource_range(view_subresource_range(&d, range));
         info.p_next = std::ptr::from_mut(&mut usage_info).cast();
         // SAFETY: the image is live (borrowed), `usage_info` outlives the call,
         // and the range is inside what the image was created with.
@@ -203,14 +220,15 @@ impl ImageView {
         usage: vk::ImageUsageFlags,
         min_lod: f32,
     ) -> Result<ImageView, String> {
+        let d = image.description();
         let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let mut min_lod_info = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(min_lod);
         min_lod_info.p_next = std::ptr::from_mut(&mut usage_info).cast();
         let mut info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(d.view_type())
             .format(format)
-            .subresource_range(range);
+            .subresource_range(view_subresource_range(&d, range));
         info.p_next = std::ptr::from_mut(&mut min_lod_info).cast();
         // SAFETY: `image` is live, both `p_next` locals outlive the call, and
         // `range` is inside the image's levels/layers.
@@ -369,5 +387,36 @@ impl Drop for Sampler {
     fn drop(&mut self) {
         // SAFETY: this object created the sampler and holds the device clone.
         unsafe { self.device.destroy_sampler(self.sampler, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_subresource_range_enforces_vulkan_layer_rules() {
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(1)
+            .level_count(3)
+            .base_array_layer(2)
+            .layer_count(6);
+
+        let d3 = Description::sampled_3d(vk::Format::R8G8B8A8_UNORM, 33, 33, 33);
+        let r3 = view_subresource_range(&d3, range);
+        assert_eq!(r3.base_array_layer, 0, "3D views require baseArrayLayer=0");
+        assert_eq!(r3.layer_count, 1, "3D views require layerCount=1");
+        assert_eq!((r3.base_mip_level, r3.level_count), (1, 3));
+
+        let d2 = Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 64, 64);
+        let r2 = view_subresource_range(&d2, range);
+        assert_eq!(r2.base_array_layer, 2, "2D single-layer views preserve slice");
+        assert_eq!(r2.layer_count, 1, "TYPE_2D view requires layerCount=1");
+
+        let d1 = Description::sampled_1d(vk::Format::R32_SFLOAT, 256);
+        let r1 = view_subresource_range(&d1, range);
+        assert_eq!(r1.base_array_layer, 2);
+        assert_eq!(r1.layer_count, 1, "TYPE_1D view requires layerCount=1");
     }
 }

@@ -363,11 +363,11 @@ impl Uploads {
         rows: &[u8],
     ) -> Result<(), String> {
         let d = image.description();
-        if mip >= d.mips || layer >= d.layers {
+        if mip >= d.mips || layer >= d.array_layers() {
             return Err(format!("mip {mip} layer {layer} is outside the image"));
         }
-        let (w, h) = plan::level_extent(d.width, d.height, mip);
-        let plan = plan::plan(d.format, w, h, Rect::whole(w, h), self.limits)
+        let (w, h, depth) = plan::level_extent_3d(d.width, d.height, d.depth, mip);
+        let plan = plan::plan_3d(d.format, w, h, depth, Rect::whole(w, h), self.limits)
             .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
         let need = plan.src_pitch * plan.rows;
         if (rows.len() as u64) < need {
