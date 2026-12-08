@@ -121,25 +121,29 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true), Lane::GiantGraphics);
-    // Non-mesh VS+PS (lighting, sky, postfx, tonemap) stay on Graphics up to 1 MiB.
+    // Non-mesh VS+PS stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB) so
+    // Lane::Graphics never serializes on big_graphics_compile_lock(); 620 KiB lighting
+    // routes to GiantGraphics (where priority 0 puts it ahead of mesh variants).
     assert_eq!(graphics_lane_for_spirv(192 * 1024, false), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(550 * 1024, false), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(500 * 1024, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false), Lane::GiantGraphics);
-    // Mesh pipelines at the same size still go to GiantGraphics.
+    assert_eq!(graphics_lane_for_spirv(620 * 1024, false), Lane::GiantGraphics);
+    // Mesh pipelines at 300 KiB still go to GiantGraphics.
     assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::GiantGraphics);
 
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false), None);
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false), Some(Lane::Graphics));
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 550 * 1024, false), Some(Lane::Graphics));
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 500 * 1024, false), Some(Lane::Graphics));
     assert_eq!(
         graphics_next_tier(Lane::FastGraphics, GIANT_NON_MESH_GRAPHICS_SPIRV, false),
         Some(Lane::GiantGraphics)
     );
-    assert_eq!(graphics_next_tier(Lane::Graphics, 550 * 1024, false), None);
-    // Big-compile lock stays at 512 KiB so lighting shaders above it serialize driver IR memory.
+    assert_eq!(graphics_next_tier(Lane::Graphics, 500 * 1024, false), None);
+    assert_eq!(graphics_next_tier(Lane::Graphics, 620 * 1024, false), Some(Lane::GiantGraphics));
+    // Never let any >= BIG_GRAPHICS_LOCK_SPIRV shader sit on Lane::Graphics.
     assert_eq!(BIG_GRAPHICS_LOCK_SPIRV, 512 * 1024);
-    assert!(BIG_GRAPHICS_LOCK_SPIRV < GIANT_NON_MESH_GRAPHICS_SPIRV);
+    assert_eq!(GIANT_NON_MESH_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
     assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
     assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
 

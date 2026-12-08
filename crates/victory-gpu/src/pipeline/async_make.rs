@@ -162,15 +162,16 @@ impl Lane {
 pub(crate) const FAST_GRAPHICS_SPIRV: usize = 48 * 1024;
 /// Combined SPIR-V at or above this routes mesh pipelines to [`Lane::GiantGraphics`].
 pub(crate) const GIANT_GRAPHICS_SPIRV: usize = 128 * 1024;
-/// Non-mesh `VS+PS` pipelines (lighting, sky, postfx, tonemap) stay on
-/// `FastGraphics`/`Graphics` up to 1 MiB so the 300-550 KiB `VS_TiledLighting` +
-/// `TL_PS_PBR_MATERIAL_*` deferred lighting pipelines never starve behind
-/// hundreds of mesh GBuffer variants on `GiantGraphics`.
-pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = 1024 * 1024;
 /// A single graphics compile above this SPIR-V size takes [`big_graphics_compile_lock`].
-/// Kept at 512 KiB (below [`GIANT_NON_MESH_GRAPHICS_SPIRV`]) so concurrent driver IR
-/// graphs of huge shaders never stack up in `other.anon` (+3.4 GiB PSS spike at 1 MiB).
+/// Kept at 512 KiB so concurrent driver IR graphs of huge shaders never stack up
+/// in `other.anon` (+3.4 GiB PSS spike at 1 MiB).
 pub(crate) const BIG_GRAPHICS_LOCK_SPIRV: usize = 512 * 1024;
+/// Non-mesh `VS+PS` pipelines stay on `FastGraphics`/`Graphics` up to
+/// [`BIG_GRAPHICS_LOCK_SPIRV`] (512 KiB) so `Lane::Graphics` workers never
+/// serialize on `big_graphics_compile_lock()` and starve fast graphics compiles.
+/// Larger lighting shaders (e.g. 620-653 KiB `TL_PS_PBR_MATERIAL_*`) route to
+/// `Lane::GiantGraphics` at priority `0` ahead of mesh variants and particles.
+pub(crate) const GIANT_NON_MESH_GRAPHICS_SPIRV: usize = BIG_GRAPHICS_LOCK_SPIRV;
 
 /// Target graphics compile lane for a pipeline's combined SPIR-V size and mesh flag.
 pub(crate) fn graphics_lane_for_spirv(combined_spirv_bytes: usize, is_mesh: bool) -> Lane {
