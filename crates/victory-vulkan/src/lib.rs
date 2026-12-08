@@ -66,6 +66,7 @@ pub mod signature;
 pub mod staging;
 pub mod stats;
 pub mod stream;
+pub mod stream_opt;
 pub mod suballoc;
 pub mod subgroup;
 pub mod submit2;
@@ -107,6 +108,8 @@ mod query_tests;
 mod resource_tests;
 #[cfg(test)]
 mod sanitize_tests;
+#[cfg(test)]
+mod stream_opt_tests;
 #[cfg(test)]
 mod suballoc_tests;
 #[cfg(test)]

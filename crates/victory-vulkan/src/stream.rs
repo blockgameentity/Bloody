@@ -614,63 +614,6 @@ fn can_coalesce_barriers(prev: &[Barrier], next: &[Barrier]) -> bool {
     true
 }
 
-/// Merges `next` into `prev`: `Barrier::Memory` masks are bitwise-ORed into an
-/// existing memory barrier in `prev`, and non-conflicting image barriers are
-/// appended into the same `vkCmdPipelineBarrier2` batch.
-fn coalesce_barriers(prev: &mut Vec<Barrier>, next: Vec<Barrier>) {
-    for b in next {
-        match b {
-            Barrier::Memory {
-                src_access,
-                dst_access,
-            } => {
-                if let Some(Barrier::Memory {
-                    src_access: ps,
-                    dst_access: pd,
-                }) = prev.iter_mut().find(|p| matches!(p, Barrier::Memory { .. }))
-                {
-                    *ps |= src_access;
-                    *pd |= dst_access;
-                } else {
-                    prev.push(Barrier::Memory {
-                        src_access,
-                        dst_access,
-                    });
-                }
-            }
-            Barrier::MemoryScoped {
-                src_stage,
-                dst_stage,
-                src_access,
-                dst_access,
-            } => {
-                if let Some(Barrier::MemoryScoped {
-                    src_stage: ps,
-                    dst_stage: pd,
-                    src_access: pa,
-                    dst_access: pb,
-                }) = prev
-                    .iter_mut()
-                    .find(|p| matches!(p, Barrier::MemoryScoped { .. }))
-                {
-                    *ps |= src_stage;
-                    *pd |= dst_stage;
-                    *pa |= src_access;
-                    *pb |= dst_access;
-                } else {
-                    prev.push(Barrier::MemoryScoped {
-                        src_stage,
-                        dst_stage,
-                        src_access,
-                        dst_access,
-                    });
-                }
-            }
-            Barrier::Image { .. } => prev.push(b),
-        }
-    }
-}
-
 /// A recorded sequence of [`Command`]s: what a console command list holds.
 ///
 /// Appending is a `Vec` push; a stream can be built with no device, no pool
@@ -687,9 +630,12 @@ impl Stream {
         Stream::default()
     }
 
-    /// Appends every command of `commands`, in order.
+    /// Appends every command of `commands`, in order, coalescing adjacent
+    /// `Command::Barrier` batches when enabled.
     pub fn extend(&mut self, commands: impl IntoIterator<Item = Command>) {
-        self.commands.extend(commands);
+        for command in commands {
+            self.push(command);
+        }
     }
 
     /// Appends one command, coalescing adjacent `Command::Barrier` batches
@@ -713,7 +659,7 @@ impl Stream {
             && let Some(Command::Barrier(prev)) = self.commands.last_mut()
             && can_coalesce_barriers(prev, &barriers)
         {
-            coalesce_barriers(prev, barriers);
+            crate::stream_opt::coalesce_barriers(prev, barriers);
             return;
         }
         self.commands.push(Command::Barrier(barriers));
@@ -802,8 +748,11 @@ impl Stream {
         let mut held_sets: Option<&Command> = None;
         let mut open = crate::target_layout::OpenPass::default();
         let mut last_begin: Option<&Command> = None;
+        let mut reopen_pending: Option<&Command> = None;
         let mut last_bind: Option<&Command> = None;
         let mut last_sets: Option<&Command> = None;
+        let mut last_viewport: Option<&Command> = None;
+        let mut last_scissor: Option<&Command> = None;
         let draw_limit: Option<usize> = {
             static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             *LIMIT.get_or_init(|| {
@@ -815,36 +764,47 @@ impl Stream {
         let mut draws_in_pass: usize = 0;
         let mut stencil_reference = 0u32;
         let mut run: Vec<&crate::copy_memory::MemoryCopy> = Vec::new();
+        let mut pending = crate::stream_opt::PendingBarriers::default();
+        let mut dirty = crate::stream_opt::WorkStages::ALL;
+        let mut skipped_clears: Vec<usize> = Vec::new();
+        let mut skip_cursor: usize = 0;
+        let coalesce = barrier_coalesce_enabled();
+        let reopen_dispatch = dispatch_reopen_enabled();
+
+        let flush_copies = |commands: &CommandBuffer<'_>,
+                            run: &mut Vec<&crate::copy_memory::MemoryCopy>,
+                            pending: &mut crate::stream_opt::PendingBarriers,
+                            dirty: &mut crate::stream_opt::WorkStages| {
+            if !run.is_empty() {
+                pending.flush(commands);
+                crate::copy_memory::record_run(commands, run);
+                run.clear();
+                *dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
+            }
+        };
+
+        let begin_holds = |cmd: &Command, image: vk::Image, value: ClearValue| -> bool {
+            let Command::BeginTarget { color, depth, .. } = cmd else {
+                return false;
+            };
+            match value {
+                ClearValue::Color(_) => color.iter().any(|(i, _, _)| *i == image),
+                ClearValue::DepthStencil { .. } => depth.is_some_and(|(i, _, _)| i == image),
+            }
+        };
+
         for (command_index, command) in self.commands.iter().enumerate() {
+            if skipped_clears.get(skip_cursor) == Some(&command_index) {
+                skip_cursor += 1;
+                continue;
+            }
             if !crate::bisect::enabled(command, command_index) {
                 continue;
             }
-            if let (Some(t), Command::BindPipeline { pipeline, .. }) = (timing.as_deref_mut(), command) {
+            if let (Some(t), Command::BindPipeline { pipeline, .. }) =
+                (timing.as_deref_mut(), command)
+            {
                 t.mark(commands.raw(), vk::Handle::as_raw(*pipeline));
-            }
-            let opens = matches!(
-                command,
-                Command::BeginTarget { .. } | Command::BeginRendering { .. }
-            );
-            if opens {
-                draws_in_pass = 0;
-            }
-            if matches!(
-                command,
-                Command::Draw { .. }
-                    | Command::DrawIndexed { .. }
-                    | Command::DrawIndirect { .. }
-                    | Command::DrawIndexedIndirect { .. }
-                    | Command::DrawIndirectCount { .. }
-                    | Command::DrawIndexedIndirectCount { .. }
-                    | Command::DrawMeshTasks { .. }
-                    | Command::DrawMeshTasksIndirect { .. }
-                    | Command::DrawMeshTasksIndirectCount { .. }
-            ) {
-                if draw_limit.is_some_and(|lim| draws_in_pass >= lim) {
-                    continue;
-                }
-                draws_in_pass += 1;
             }
             if let Command::ClearTarget {
                 image,
@@ -852,113 +812,239 @@ impl Stream {
                 value,
             } = command
             {
-                // A title clear: inside the pass when it falls on one of the
-                // pass's attachments. Otherwise the pass is closed for the
-                // transfer clear and opened again over the same targets --
-                // now loading them -- with the graphics bind and sets that a
-                // closed pass loses, so the draws after the clear still draw.
-                if commands.pass_is_open() && !open.holds(*image, *value) {
-                    commands.end_rendering();
-                    open.close(commands);
-                    crate::target_layout::record_clear(commands, *image, *format, *value, &open);
-                    if let Some(begin) = last_begin {
-                        begin.record(commands)?;
-                        if let Command::BeginTarget {
-                            color,
-                            depth,
-                            extent,
-                            ..
-                        } = begin
-                        {
-                            open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
-                            open.depth = depth.map(|(i, _, f)| (i, f));
-                            open.extent = *extent;
-                        }
-                        commands.set_stencil_reference(stencil_reference);
-                        for again in [last_bind, last_sets].into_iter().flatten() {
-                            again.record(commands)?;
-                        }
-                        if last_bind.is_none() {
-                            commands.bind_graphics(false);
-                        }
+                if commands.pass_is_open() {
+                    if open.holds(*image, *value) {
+                        crate::target_layout::record_clear(commands, *image, *format, *value, &open);
+                        dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
+                    } else {
+                        // Close pass lazily for the outside-of-pass clear; do
+                        // not reopen until a subsequent draw/clear needs it.
+                        commands.end_rendering();
+                        pending.push(commands, open.close_barriers(), coalesce);
+                        reopen_pending = last_begin;
+                        flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                        let pre = crate::target_layout::clear_pre_barrier(*image, *format);
+                        pending.push(commands, vec![pre], coalesce);
+                        pending.flush(commands);
+                        crate::target_layout::record_clear_outside_body(
+                            commands, *image, *format, *value,
+                        );
+                        dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                     }
+                } else if let Some(begin) = reopen_pending
+                    && begin_holds(begin, *image, *value)
+                {
+                    reopen_pending = None;
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                    let extra_skips = record_begin_target(
+                        begin,
+                        commands,
+                        &self.commands,
+                        command_index,
+                        None,
+                        Some((*image, *format, *value)),
+                        true,
+                        &mut open,
+                        &mut pending,
+                        coalesce,
+                    );
+                    if !extra_skips.is_empty() {
+                        skipped_clears = extra_skips;
+                        skip_cursor = 0;
+                    }
+                    commands.set_stencil_reference(stencil_reference);
+                    for again in [last_viewport, last_scissor, last_bind, last_sets]
+                        .into_iter()
+                        .flatten()
+                    {
+                        again.record(commands)?;
+                    }
+                    if last_bind.is_none() {
+                        commands.bind_graphics(false);
+                    }
+                    held = None;
+                    held_sets = None;
+                    dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                 } else {
-                    crate::target_layout::record_clear(commands, *image, *format, *value, &open);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                    let pre = crate::target_layout::clear_pre_barrier(*image, *format);
+                    pending.push(commands, vec![pre], coalesce);
+                    pending.flush(commands);
+                    crate::target_layout::record_clear_outside_body(
+                        commands, *image, *format, *value,
+                    );
+                    dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                 }
                 continue;
             }
-            // A title's compressor copies dozens of mips in a row, between
-            // draws of a pass it has set. They are gathered, and recorded as one
-            // run (one barrier on each side) once no pass is open: closing the
-            // pass around each copy would end it, load it again (its depth and
-            // stencil cleared with it) and re-bind, dozens of times a frame.
-            // A copy waits only for the pass to close and for the next dispatch
-            // (which may write what it copies), both handled below.
+            // Gather `CopyMemory` runs between draws and record them once no
+            // pass is open.
             if let Command::CopyMemory(copy) = command {
                 run.push(copy);
                 continue;
             }
             if !run.is_empty() && !commands.pass_is_open() {
-                crate::copy_memory::record_run(commands, &run);
-                run.clear();
+                flush_copies(commands, &mut run, &mut pending, &mut dirty);
             }
-            // A dispatch, an image copy, or a full-pipe memory barrier cannot
-            // be inside a dynamic rendering pass: the pass is closed
-            // (attachments to GENERAL), the command runs, and the pass is
-            // opened again over the same targets, loading them, with the
-            // graphics bind and sets a closed pass loses.
-            let is_non_empty_barrier =
-                matches!(command, Command::Barrier(barriers) if !barriers.is_empty());
-            let needs_reopen = is_non_empty_barrier
-                || (matches!(
-                    command,
-                    Command::Dispatch { .. }
-                        | Command::DispatchIndirect { .. }
-                        | Command::CopyImageRegion(_)
-                        | Command::CopyImageToBuffer(_)
-                ) && dispatch_reopen_enabled());
-            if needs_reopen
-                && commands.pass_is_open()
-                && let Some(begin) = last_begin
-            {
-                commands.end_rendering();
-                open.close(commands);
-                // What the copies gathered so far copy is what ran before this.
-                crate::copy_memory::record_run(commands, &run);
-                run.clear();
-                command.record(commands)?;
-                begin.record(commands)?;
-                if let Command::BeginTarget {
-                    color,
-                    depth,
-                    extent,
-                    ..
-                } = begin
-                {
-                    open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
-                    open.depth = depth.map(|(i, _, f)| (i, f));
-                    open.extent = *extent;
+            if let Command::Barrier(barriers) = command {
+                if barriers.is_empty() {
+                    continue;
                 }
+                if commands.pass_is_open() {
+                    if last_begin.is_some() {
+                        commands.end_rendering();
+                        pending.push(commands, open.close_barriers(), coalesce);
+                        reopen_pending = last_begin;
+                        flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                    } else {
+                        // `BeginRendering` pass (non-title): keep legacy guard.
+                        command.record(commands)?;
+                        continue;
+                    }
+                }
+                let narrowed = crate::stream_opt::narrow_barriers(
+                    barriers,
+                    &mut dirty,
+                    &self.commands,
+                    command_index,
+                    false,
+                );
+                pending.push(commands, narrowed, coalesce);
+                continue;
+            }
+            let is_outside_work = matches!(
+                command,
+                Command::Dispatch { .. }
+                    | Command::DispatchIndirect { .. }
+                    | Command::CopyImageRegion(_)
+                    | Command::CopyImageToBuffer(_)
+            );
+            if is_outside_work && reopen_dispatch {
+                if commands.pass_is_open() && last_begin.is_some() {
+                    commands.end_rendering();
+                    pending.push(commands, open.close_barriers(), coalesce);
+                    reopen_pending = last_begin;
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                }
+                pending.flush(commands);
+                command.record(commands)?;
+                if matches!(
+                    command,
+                    Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+                ) {
+                    crate::target_layout::note_compute_dispatch();
+                }
+                dirty = dirty.union(crate::stream_opt::command_work_stages(command));
+                continue;
+            }
+            if matches!(command, Command::EndRendering) {
+                reopen_pending = None;
+                last_begin = None;
+                skipped_clears.clear();
+                skip_cursor = 0;
+                if commands.pass_is_open() {
+                    commands.end_rendering();
+                    pending.push(commands, open.close_barriers(), coalesce);
+                }
+                continue;
+            }
+            if matches!(command, Command::BeginTarget { .. }) {
+                reopen_pending = None;
+                draws_in_pass = 0;
+                if commands.pass_is_open() {
+                    commands.end_rendering();
+                    pending.push(commands, open.close_barriers(), coalesce);
+                }
+                flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                let pass_cmp = pass_depth_compare(&self.commands, command_index);
+                skipped_clears = record_begin_target(
+                    command,
+                    commands,
+                    &self.commands,
+                    command_index,
+                    pass_cmp,
+                    None,
+                    true,
+                    &mut open,
+                    &mut pending,
+                    coalesce,
+                );
+                skip_cursor = 0;
+                last_begin = Some(command);
+                last_viewport = None;
+                last_scissor = None;
                 commands.set_stencil_reference(stencil_reference);
-                for again in [last_bind, last_sets].into_iter().flatten() {
+                if let Some(bind) = held.take() {
+                    bind.record(commands)?;
+                }
+                if let Some(sets) = held_sets.take() {
+                    sets.record(commands)?;
+                }
+                dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
+                continue;
+            }
+            if matches!(command, Command::BeginRendering { .. }) {
+                reopen_pending = None;
+                last_begin = None;
+                draws_in_pass = 0;
+                skipped_clears.clear();
+                skip_cursor = 0;
+                pending.flush(commands);
+                command.record(commands)?;
+                commands.set_stencil_reference(stencil_reference);
+                if let Some(bind) = held.take() {
+                    bind.record(commands)?;
+                }
+                if let Some(sets) = held_sets.take() {
+                    sets.record(commands)?;
+                }
+                dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
+                continue;
+            }
+            let is_draw_cmd = crate::stream_opt::is_draw(command);
+            let needs_pass = is_draw_cmd
+                || matches!(
+                    command,
+                    Command::BeginQuery { .. } | Command::BeginConditional { .. }
+                );
+            if needs_pass
+                && !commands.pass_is_open()
+                && let Some(begin) = reopen_pending.take()
+            {
+                flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                record_begin_target(
+                    begin,
+                    commands,
+                    &self.commands,
+                    command_index,
+                    None,
+                    None,
+                    false,
+                    &mut open,
+                    &mut pending,
+                    coalesce,
+                );
+                commands.set_stencil_reference(stencil_reference);
+                for again in [last_viewport, last_scissor, last_bind, last_sets]
+                    .into_iter()
+                    .flatten()
+                {
                     again.record(commands)?;
                 }
                 if last_bind.is_none() {
                     commands.bind_graphics(false);
                 }
-                continue;
+                held = None;
+                held_sets = None;
             }
-            if let Command::BeginTarget {
-                color,
-                depth,
-                extent,
-                ..
-            } = command
-            {
-                open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
-                open.depth = depth.map(|(i, _, f)| (i, f));
-                open.extent = *extent;
-                last_begin = Some(command);
+            if is_draw_cmd {
+                if draw_limit.is_some_and(|lim| draws_in_pass >= lim) {
+                    continue;
+                }
+                draws_in_pass += 1;
+            }
+            if !crate::stream_opt::is_pure_state(command) && !commands.pass_is_open() {
+                pending.flush(commands);
             }
             match command {
                 Command::BindPipeline {
@@ -966,9 +1052,6 @@ impl Stream {
                     pipeline,
                     ..
                 } => {
-                    // A null pipeline is an explicit unbind: never remember it
-                    // as `last_bind`, or a pass reopen would re-enable draws
-                    // with no Vulkan pipeline bound (Xid 32).
                     last_bind = (*pipeline != vk::Pipeline::null()).then_some(command);
                 }
                 Command::BindDescriptorSets {
@@ -979,41 +1062,27 @@ impl Stream {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..
                 } => last_sets = Some(command),
+                Command::SetViewport(_) => last_viewport = Some(command),
+                Command::SetScissor(_) => last_scissor = Some(command),
+                Command::SetStencilReference(reference) => stencil_reference = *reference,
                 _ => {}
             }
-            if let Command::SetStencilReference(reference) = command {
-                stencil_reference = *reference;
+            command.record(commands)?;
+            if is_draw_cmd {
+                crate::target_layout::note_graphics_draw();
+            } else if matches!(
+                command,
+                Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+            ) {
+                crate::target_layout::note_compute_dispatch();
             }
-            let pass_cmp = if matches!(command, Command::BeginTarget { .. }) {
-                pass_depth_compare(&self.commands, command_index)
-            } else {
-                None
-            };
-            command.record_with_depth_cmp(commands, pass_cmp)?;
-            if opens {
-                commands.set_stencil_reference(stencil_reference);
-            }
-            if matches!(command, Command::EndRendering) {
-                open.close(commands);
-                last_begin = None;
-            }
-            if opens {
-                if let Some(bind) = held.take() {
-                    bind.record(commands)?;
-                }
-                if let Some(sets) = held_sets.take() {
-                    sets.record(commands)?;
-                }
-            }
+            dirty = dirty.union(crate::stream_opt::command_work_stages(command));
             match command {
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     pipeline,
                     ..
                 } => {
-                    // If the pass was already open the bind above took effect
-                    // and there is nothing to hold; outside one it did not.
-                    // A null pipeline is an explicit unbind, not a real one.
                     if commands.pass_is_open() {
                         commands.bind_graphics(*pipeline != vk::Pipeline::null());
                     } else if *pipeline == vk::Pipeline::null() {
@@ -1022,8 +1091,6 @@ impl Stream {
                         held = Some(command);
                     }
                 }
-                // A set belongs to the pipeline bound before it, so it is held
-                // exactly when that bind was.
                 Command::BindDescriptorSets {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..
@@ -1039,18 +1106,16 @@ impl Stream {
                 _ => {}
             }
         }
+        if commands.pass_is_open() {
+            commands.end_rendering();
+        }
         if !open.color.is_empty() {
-            if commands.pass_is_open() {
-                commands.end_rendering();
-            }
-            open.close(commands);
+            pending.push(commands, open.close_barriers(), coalesce);
         }
         if !run.is_empty() {
-            if commands.pass_is_open() {
-                commands.end_rendering();
-            }
-            crate::copy_memory::record_run(commands, &run);
+            flush_copies(commands, &mut run, &mut pending, &mut dirty);
         }
+        pending.flush(commands);
         if let Some(t) = timing {
             t.finish(commands.raw());
         }
@@ -1060,9 +1125,7 @@ impl Stream {
     /// Computes each stream's initial `target_layout` snapshot in submission
     /// order so multiple streams can call [`Self::record_with`] in parallel
     /// without racing on global target layout state.
-    pub fn plan_layouts(
-        streams: &[Stream],
-    ) -> Vec<std::collections::HashMap<u64, vk::ImageLayout>> {
+    pub fn plan_layouts(streams: &[Stream]) -> Vec<crate::target_layout::LayoutMap> {
         crate::target_layout::plan_with(|snapshot| {
             streams
                 .iter()
@@ -1074,26 +1137,30 @@ impl Stream {
     fn trace_layouts(
         &self,
         snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
-    ) -> std::collections::HashMap<u64, vk::ImageLayout> {
-        let mut seed = std::collections::HashMap::new();
+    ) -> crate::target_layout::LayoutMap {
+        use crate::target_layout::TargetWriter;
+        let mut seed = snapshot.start_stream();
         let mut pass_open = false;
         let mut open = crate::target_layout::OpenPass::default();
         let mut last_begin: Option<&Command> = None;
+        let mut reopen_pending: Option<&Command> = None;
+        let mut skipped_clears: Vec<usize> = Vec::new();
+        let mut skip_cursor: usize = 0;
         let reopen_dispatch = dispatch_reopen_enabled();
 
         let close_pass =
             |open: &mut crate::target_layout::OpenPass,
-             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
+             seed: &mut crate::target_layout::LayoutMap,
              snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
                 for (image, _) in open.color.drain(..) {
-                    snapshot.touch(seed, image, vk::ImageLayout::GENERAL);
+                    snapshot.touch_writer(seed, image, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
                 }
                 open.depth = None;
             };
         let open_begin =
             |cmd: &Command,
              open: &mut crate::target_layout::OpenPass,
-             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
+             seed: &mut crate::target_layout::LayoutMap,
              snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
                 if let Command::BeginTarget {
                     color,
@@ -1106,88 +1173,185 @@ impl Stream {
                     open.depth = depth.map(|(i, _, f)| (i, f));
                     open.extent = *extent;
                     for (image, _, _) in color {
-                        snapshot.touch(seed, *image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        snapshot.touch_writer(
+                            seed,
+                            *image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            TargetWriter::COLOR,
+                        );
                     }
                     if let Some((image, _, _)) = depth {
-                        snapshot.touch(
+                        snapshot.touch_writer(
                             seed,
                             *image,
                             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            TargetWriter::DEPTH_STENCIL,
                         );
                     }
                 }
             };
+        let begin_holds = |cmd: &Command, image: vk::Image, value: ClearValue| -> bool {
+            let Command::BeginTarget { color, depth, .. } = cmd else {
+                return false;
+            };
+            match value {
+                ClearValue::Color(_) => color.iter().any(|(i, _, _)| *i == image),
+                ClearValue::DepthStencil { .. } => depth.is_some_and(|(i, _, _)| i == image),
+            }
+        };
         let touch_outside_cmd =
             |cmd: &Command,
-             seed: &mut std::collections::HashMap<u64, vk::ImageLayout>,
-             snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
-                match cmd {
-                    Command::CopyImageRegion(r) => {
-                        snapshot.peek(seed, r.from);
-                        snapshot.touch(seed, r.to, vk::ImageLayout::GENERAL);
-                    }
-                    Command::CopyImageToBuffer(r) => {
-                        snapshot.touch(seed, r.image, vk::ImageLayout::GENERAL);
-                    }
-                    _ => {}
+             seed: &mut crate::target_layout::LayoutMap,
+             snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| match cmd {
+                Command::CopyImageRegion(r) => {
+                    snapshot.peek(seed, r.from);
+                    snapshot.touch_writer(seed, r.to, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
                 }
+                Command::CopyImageToBuffer(r) => {
+                    snapshot.touch_writer(
+                        seed,
+                        r.image,
+                        vk::ImageLayout::GENERAL,
+                        TargetWriter::TRANSFER,
+                    );
+                }
+                _ => {}
             };
 
         for (command_index, command) in self.commands.iter().enumerate() {
+            if skipped_clears.get(skip_cursor) == Some(&command_index) {
+                skip_cursor += 1;
+                continue;
+            }
             if !crate::bisect::enabled(command, command_index) {
                 continue;
             }
             if let Command::ClearTarget { image, value, .. } = command {
-                if pass_open && !open.holds(*image, *value) {
-                    pass_open = false;
-                    close_pass(&mut open, &mut seed, snapshot);
-                    snapshot.touch(&mut seed, *image, vk::ImageLayout::GENERAL);
-                    if let Some(begin) = last_begin {
-                        open_begin(begin, &mut open, &mut seed, snapshot);
-                        pass_open = true;
+                if pass_open {
+                    if !open.holds(*image, *value) {
+                        pass_open = false;
+                        close_pass(&mut open, &mut seed, snapshot);
+                        reopen_pending = last_begin;
+                        snapshot.touch_writer(
+                            &mut seed,
+                            *image,
+                            vk::ImageLayout::GENERAL,
+                            TargetWriter::TRANSFER,
+                        );
                     }
-                } else if !pass_open {
-                    snapshot.touch(&mut seed, *image, vk::ImageLayout::GENERAL);
+                } else if let Some(begin) = reopen_pending
+                    && begin_holds(begin, *image, *value)
+                {
+                    reopen_pending = None;
+                    open_begin(begin, &mut open, &mut seed, snapshot);
+                    pass_open = true;
+                } else {
+                    snapshot.touch_writer(
+                        &mut seed,
+                        *image,
+                        vk::ImageLayout::GENERAL,
+                        TargetWriter::TRANSFER,
+                    );
                 }
                 continue;
             }
             if matches!(command, Command::CopyMemory(_)) {
                 continue;
             }
-            let is_non_empty_barrier =
-                matches!(command, Command::Barrier(barriers) if !barriers.is_empty());
-            let needs_reopen = is_non_empty_barrier
-                || (matches!(
-                    command,
-                    Command::Dispatch { .. }
-                        | Command::DispatchIndirect { .. }
-                        | Command::CopyImageRegion(_)
-                        | Command::CopyImageToBuffer(_)
-                ) && reopen_dispatch);
-            if needs_reopen && pass_open && let Some(begin) = last_begin {
-                pass_open = false;
-                close_pass(&mut open, &mut seed, snapshot);
+            if let Command::Barrier(barriers) = command {
+                if !barriers.is_empty() && pass_open && last_begin.is_some() {
+                    pass_open = false;
+                    close_pass(&mut open, &mut seed, snapshot);
+                    reopen_pending = last_begin;
+                }
+                continue;
+            }
+            let is_outside_work = matches!(
+                command,
+                Command::Dispatch { .. }
+                    | Command::DispatchIndirect { .. }
+                    | Command::CopyImageRegion(_)
+                    | Command::CopyImageToBuffer(_)
+            );
+            if is_outside_work && reopen_dispatch {
+                if pass_open && last_begin.is_some() {
+                    pass_open = false;
+                    close_pass(&mut open, &mut seed, snapshot);
+                    reopen_pending = last_begin;
+                }
                 touch_outside_cmd(command, &mut seed, snapshot);
-                open_begin(begin, &mut open, &mut seed, snapshot);
-                pass_open = true;
+                if matches!(
+                    command,
+                    Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+                ) {
+                    snapshot.note_compute();
+                }
                 continue;
             }
             match command {
-                Command::BeginTarget { .. } => {
+                Command::BeginTarget { color, depth, .. } => {
+                    reopen_pending = None;
+                    if pass_open {
+                        close_pass(&mut open, &mut seed, snapshot);
+                    }
+                    let color_from: Vec<_> = color.iter().map(|(i, _, _)| snapshot.get(*i)).collect();
+                    let depth_from = depth.map(|(i, _, _)| snapshot.get(i));
+                    skipped_clears = crate::stream_opt::plan_fused_clears(
+                        &self.commands,
+                        command_index,
+                        color,
+                        *depth,
+                        &color_from,
+                        depth_from,
+                        [0.0; 4],
+                        0.0,
+                        true,
+                    )
+                    .skipped_indices;
+                    skip_cursor = 0;
                     open_begin(command, &mut open, &mut seed, snapshot);
                     last_begin = Some(command);
                     pass_open = true;
                 }
                 Command::BeginRendering { .. } => {
+                    reopen_pending = None;
+                    last_begin = None;
+                    skipped_clears.clear();
+                    skip_cursor = 0;
                     pass_open = true;
                 }
                 Command::EndRendering => {
-                    pass_open = false;
-                    close_pass(&mut open, &mut seed, snapshot);
+                    reopen_pending = None;
                     last_begin = None;
+                    skipped_clears.clear();
+                    skip_cursor = 0;
+                    if pass_open {
+                        pass_open = false;
+                        close_pass(&mut open, &mut seed, snapshot);
+                    }
                 }
                 _ => {
-                    if !pass_open {
+                    let is_draw_cmd = crate::stream_opt::is_draw(command);
+                    let needs_pass = is_draw_cmd
+                        || matches!(
+                            command,
+                            Command::BeginQuery { .. } | Command::BeginConditional { .. }
+                        );
+                    if needs_pass
+                        && !pass_open
+                        && let Some(begin) = reopen_pending.take()
+                    {
+                        open_begin(begin, &mut open, &mut seed, snapshot);
+                        pass_open = true;
+                    }
+                    if is_draw_cmd {
+                        snapshot.note_graphics();
+                    } else if matches!(
+                        command,
+                        Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+                    ) {
+                        snapshot.note_compute();
+                    } else if !pass_open {
                         touch_outside_cmd(command, &mut seed, snapshot);
                     }
                 }
@@ -1237,6 +1401,110 @@ fn default_depth_clear(compare: Option<vk::CompareOp>) -> f32 {
     }
 }
 
+/// Records a `Command::BeginTarget` using narrow per-target writer stages,
+/// coalescing its layout barriers into `pending`, and fusing immediately
+/// following full-extent `ClearTarget` commands into `LOAD_OP_CLEAR`.
+#[allow(clippy::too_many_arguments)]
+fn record_begin_target(
+    command: &Command,
+    commands: &CommandBuffer<'_>,
+    stream_cmds: &[Command],
+    begin_idx: usize,
+    depth_compare: Option<vk::CompareOp>,
+    reopen_clear: Option<(vk::Image, vk::Format, ClearValue)>,
+    allow_fuse: bool,
+    open: &mut crate::target_layout::OpenPass,
+    pending: &mut crate::stream_opt::PendingBarriers,
+    coalesce: bool,
+) -> Vec<usize> {
+    let Command::BeginTarget {
+        color,
+        depth,
+        extent,
+        clear,
+    } = command
+    else {
+        return Vec::new();
+    };
+    let (barriers, color_from, depth_from) =
+        crate::stream_opt::begin_target_barriers(color, *depth);
+    let mut fused = crate::stream_opt::plan_fused_clears(
+        stream_cmds,
+        begin_idx,
+        color,
+        *depth,
+        &color_from,
+        depth_from,
+        *clear,
+        default_depth_clear(depth_compare),
+        allow_fuse,
+    );
+    if let Some((img, fmt, val)) = reopen_clear {
+        // Apply the triggering clear before any subsequent fused clears (so a
+        // later clear of the same attachment in `plan_fused_clears` would win,
+        // or re-apply in order: apply triggering clear first, then re-scan).
+        let mut base = crate::stream_opt::plan_fused_clears(
+            stream_cmds,
+            begin_idx,
+            color,
+            *depth,
+            &color_from,
+            depth_from,
+            *clear,
+            default_depth_clear(depth_compare),
+            false,
+        );
+        crate::stream_opt::apply_clear_to_plan(&mut base, color, *depth, img, fmt, val);
+        for &idx in &fused.skipped_indices {
+            if let Command::ClearTarget {
+                image,
+                format,
+                value,
+            } = &stream_cmds[idx]
+            {
+                crate::stream_opt::apply_clear_to_plan(
+                    &mut base, color, *depth, *image, *format, *value,
+                );
+            }
+        }
+        base.skipped_indices = fused.skipped_indices;
+        fused = base;
+    }
+    pending.push(commands, barriers, coalesce);
+    pending.flush(commands);
+    for (image, _, _) in color {
+        crate::target_layout::set_writer(
+            *image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            crate::target_layout::TargetWriter::COLOR,
+        );
+    }
+    if let Some((image, _, _)) = depth {
+        crate::target_layout::set_writer(
+            *image,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            crate::target_layout::TargetWriter::DEPTH_STENCIL,
+        );
+    }
+    open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
+    open.depth = depth.map(|(i, _, f)| (i, f));
+    open.extent = *extent;
+    let views: Vec<(vk::ImageView, vk::AttachmentLoadOp)> = color
+        .iter()
+        .zip(fused.color.iter())
+        .map(|((_, view, _), (load, _))| (*view, *load))
+        .collect();
+    let mut clears: Vec<vk::ClearValue> = fused.color.iter().map(|(_, cv)| *cv).collect();
+    let depth_view = depth.zip(fused.depth).map(
+        |((_, view, _), (depth_load, stencil_load, has_stencil, cv))| {
+            clears.push(cv);
+            (view, depth_load, has_stencil.then_some(stencil_load))
+        },
+    );
+    commands.begin_rendering_loads_split(&views, depth_view, *extent, &clears);
+    fused.skipped_indices
+}
+
 impl Command {
     /// Records this one command.
     pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
@@ -1270,118 +1538,21 @@ impl Command {
                 *value,
                 &crate::target_layout::OpenPass::default(),
             ),
-            Command::BeginTarget {
-                color,
-                depth,
-                extent,
-                clear,
-            } => {
-                let mut barriers = Vec::with_capacity(color.len() + usize::from(depth.is_some()));
-                let mut views = Vec::with_capacity(color.len());
-                for (image, view, format) in color {
-                    // From where the target was left: a target earlier
-                    // passes drew into is loaded, not cleared from
-                    // `UNDEFINED` (`crate::target_layout`). The source side
-                    // names every write (the last pass's store, a clear) so
-                    // the transition is ordered after them.
-                    let from = crate::target_layout::get(*image);
-                    barriers.push(crate::command::Barrier::Image {
-                        image: *image,
-                        aspect: crate::format::aspect(*format),
-                        from,
-                        to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        src: vk::PipelineStageFlags2::ALL_COMMANDS,
-                        dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        src_access: vk::AccessFlags2::MEMORY_WRITE,
-                        dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    });
-                    views.push((*view, crate::target_layout::load_op(from)));
-                    crate::target_layout::set(*image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                }
-                let mut depth_view = None;
-                if let Some((image, view, format)) = depth {
-                    let from = crate::target_layout::get(*image);
-                    barriers.push(crate::command::Barrier::Image {
-                        image: *image,
-                        aspect: crate::format::aspect(*format),
-                        from,
-                        // A depth-and-stencil target needs the *combined*
-                        // attachment layout: with a stencil aspect in the
-                        // mask, `DEPTH_ATTACHMENT_OPTIMAL` is
-                        // `VUID-VkImageMemoryBarrier2-aspectMask-08703` (a
-                        // depth-only layout may not carry stencil), and
-                        // leaving stencil out was `-09601` (the mask must
-                        // cover the format). Only the combined layout
-                        // satisfies both.
-                        to: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        src: vk::PipelineStageFlags2::ALL_COMMANDS,
-                        dst: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                        src_access: vk::AccessFlags2::MEMORY_WRITE,
-                        dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    });
-                    depth_view = Some((
-                        *view,
-                        crate::target_layout::load_op(from),
-                        crate::format::aspect(*format).contains(vk::ImageAspectFlags::STENCIL),
-                    ));
-                    crate::target_layout::set(
-                        *image,
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    );
-                }
-                if crate::bisect::barriers_enabled() {
-                    commands.barrier(&barriers);
-                }
-                // One clear per attachment. A depth attachment takes the
-                // last one, and its `clear_value` is read as a depth/stencil
-                // struct, not as `float32` -- so the depth target is cleared
-                // to its own depth (1.0, the far plane) and not to the colour
-                // `float32[0]`, which for this title's clear is 0.0: a depth
-                // buffer cleared to zero rejects every fragment.
-                //
-                // A `D32_SFLOAT_S8_UINT` target needs a stencil clear too;
-                // leaving it `UNDEFINED` clears the depth and leaves the
-                // stencil undefined, which is not a validation error and is a
-                // draw that may pass or fail per driver.
-                // `VICTORY_CLEAR_TEST=r,g,b,a` paints every pass's colour
-                // clear instead of the title's: the experiment that separates
-                // "the pass and the readback read the same image" from "the
-                // draw covers nothing". A non-black clear that does not appear
-                // in `current.png` is a readback reading the wrong attachment;
-                // one that does appear is a draw that paints nothing.
-                let asked: Vec<f32> = std::env::var("VICTORY_CLEAR_TEST")
-                    .ok()
-                    .and_then(|v| {
-                        let parts: Vec<f32> = v
-                            .split(',')
-                            .filter_map(|p| p.trim().parse::<f32>().ok())
-                            .collect();
-                        (parts.len() == 4).then_some(parts)
-                    })
-                    .unwrap_or_default();
-                let cleared = if asked.len() == 4 {
-                    [asked[0], asked[1], asked[2], asked[3]]
-                } else {
-                    *clear
-                };
-                let mut clears: Vec<vk::ClearValue> = color
-                    .iter()
-                    .map(|_| vk::ClearValue {
-                        color: vk::ClearColorValue { float32: cleared },
-                    })
-                    .collect();
-                if depth.is_some() {
-                    clears.push(vk::ClearValue {
-                        depth_stencil: vk::ClearDepthStencilValue {
-                            depth: default_depth_clear(depth_compare),
-                            stencil: 0,
-                        },
-                    });
-                }
-                commands.begin_rendering_loads(&views, depth_view, *extent, &clears);
+            Command::BeginTarget { .. } => {
+                let mut open = crate::target_layout::OpenPass::default();
+                let mut pending = crate::stream_opt::PendingBarriers::default();
+                record_begin_target(
+                    self,
+                    commands,
+                    &[],
+                    0,
+                    depth_compare,
+                    None,
+                    false,
+                    &mut open,
+                    &mut pending,
+                    false,
+                );
             }
             Command::BindPipeline {
                 point,

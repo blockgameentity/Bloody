@@ -1,0 +1,185 @@
+use super::*;
+use ash::vk::Handle;
+
+#[test]
+fn a_written_target_is_loaded_and_a_new_one_cleared() {
+    let image = vk::Image::from_raw(0x5151_0001);
+    forget(image);
+    assert_eq!(get(image), vk::ImageLayout::UNDEFINED);
+    assert_eq!(load_op(get(image)), vk::AttachmentLoadOp::CLEAR);
+    set(image, vk::ImageLayout::GENERAL);
+    assert_eq!(load_op(get(image)), vk::AttachmentLoadOp::LOAD);
+    forget(image);
+    assert_eq!(get(image), vk::ImageLayout::UNDEFINED);
+}
+
+#[test]
+fn local_layouts_isolate_parallel_streams_and_commit_in_order() {
+    let img = vk::Image::from_raw(0x5151_0002);
+    forget(img);
+    let (seed_a, seed_b) = plan_with(|snap| {
+        let mut a = snap.start_stream();
+        snap.touch_writer(&mut a, img, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
+        let mut b = snap.start_stream();
+        snap.touch_writer(
+            &mut b,
+            img,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            TargetWriter::COLOR,
+        );
+        (a, b)
+    });
+    assert_eq!(seed_a.get(&img.as_raw()), Some(&vk::ImageLayout::UNDEFINED));
+    assert_eq!(seed_a.writer(&img.as_raw()), Some(TargetWriter::NONE));
+    assert_eq!(seed_b.get(&img.as_raw()), Some(&vk::ImageLayout::GENERAL));
+    assert_eq!(seed_b.writer(&img.as_raw()), Some(TargetWriter::COLOR));
+    // Global LAYOUTS is untouched until `commit_layouts` succeeds.
+    assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
+
+    let ((), final_a) = with_local_layouts(seed_a, || {
+        assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
+        set_writer(img, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
+    });
+    let ((), final_b) = with_local_layouts(seed_b, || {
+        assert_eq!(
+            state_of(img),
+            (vk::ImageLayout::GENERAL, TargetWriter::COLOR)
+        );
+        set_writer(
+            img,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            TargetWriter::COLOR,
+        );
+    });
+    commit_layouts(&[final_a, final_b]);
+    assert_eq!(
+        state_of(img),
+        (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            TargetWriter::COLOR
+        )
+    );
+    forget(img);
+}
+
+#[test]
+fn writer_stages_map_to_narrow_sync2_scopes() {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    assert_eq!(TargetWriter::NONE.src_scope(), (S::NONE, A::NONE));
+    assert_eq!(
+        TargetWriter::COLOR.src_scope(),
+        (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE)
+    );
+    assert_eq!(
+        TargetWriter::DEPTH_STENCIL.src_scope(),
+        (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_WRITE
+        )
+    );
+    assert_eq!(
+        TargetWriter::TRANSFER.src_scope(),
+        (S::ALL_TRANSFER, A::TRANSFER_WRITE)
+    );
+    assert_eq!(
+        TargetWriter::COMPUTE.src_scope(),
+        (S::COMPUTE_SHADER, A::SHADER_WRITE)
+    );
+    assert_eq!(
+        TargetWriter::ALL.src_scope(),
+        (S::ALL_COMMANDS, A::MEMORY_WRITE)
+    );
+}
+
+#[test]
+fn compute_and_graphics_epochs_affect_only_general_images() {
+    let color = vk::Image::from_raw(0x5151_0010);
+    let depth = vk::Image::from_raw(0x5151_0011);
+    let fresh = vk::Image::from_raw(0x5151_0012);
+    let ((), _) = with_local_layouts(LayoutMap::default(), || {
+        set_writer(color, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
+        set_writer(
+            depth,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            TargetWriter::DEPTH_STENCIL,
+        );
+        assert_eq!(state_of(color).1, TargetWriter::COLOR);
+        assert_eq!(state_of(depth).1, TargetWriter::DEPTH_STENCIL);
+        assert_eq!(state_of(fresh).1, TargetWriter::NONE);
+
+        note_compute_dispatch();
+        assert_eq!(
+            state_of(color).1,
+            TargetWriter::COLOR.union(TargetWriter::COMPUTE)
+        );
+        assert_eq!(
+            state_of(depth).1,
+            TargetWriter::DEPTH_STENCIL,
+            "depth attachment in DEPTH_STENCIL_ATTACHMENT_OPTIMAL is unaffected by compute"
+        );
+        assert_eq!(state_of(fresh).1, TargetWriter::NONE);
+
+        // Re-writing via transfer resets the image's epoch to current.
+        set_writer(color, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
+        assert_eq!(state_of(color).1, TargetWriter::TRANSFER);
+
+        note_graphics_draw();
+        assert_eq!(
+            state_of(color).1,
+            TargetWriter::TRANSFER.union(TargetWriter::GRAPHICS_SHADER)
+        );
+    });
+}
+
+#[test]
+fn open_pass_close_barriers_and_clear_pre_barrier_avoid_all_commands() {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let img = vk::Image::from_raw(0x5151_0020);
+    let ((), _) = with_local_layouts(LayoutMap::default(), || {
+        let mut open = OpenPass {
+            color: vec![(img, vk::Format::R8G8B8A8_UNORM)],
+            depth: None,
+            extent: vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+        };
+        let closed = open.close_barriers();
+        assert_eq!(closed.len(), 1);
+        let crate::command::Barrier::Image {
+            src,
+            dst,
+            src_access,
+            dst_access,
+            from,
+            to,
+            ..
+        } = closed[0]
+        else {
+            panic!("expected image barrier from close_barriers");
+        };
+        assert_eq!(from, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(to, vk::ImageLayout::GENERAL);
+        assert_eq!(src, S::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(src_access, A::COLOR_ATTACHMENT_WRITE);
+        assert!(!dst.contains(S::ALL_COMMANDS));
+        assert!(dst.contains(S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER));
+        assert!(dst_access.contains(A::SHADER_READ | A::TRANSFER_READ | A::COLOR_ATTACHMENT_READ));
+
+        let pre = clear_pre_barrier(img, vk::Format::R8G8B8A8_UNORM);
+        let crate::command::Barrier::Image {
+            src,
+            dst,
+            src_access,
+            dst_access,
+            ..
+        } = pre
+        else {
+            panic!("expected image barrier from clear_pre_barrier");
+        };
+        assert_eq!(src, S::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(src_access, A::COLOR_ATTACHMENT_WRITE);
+        assert_eq!(dst, S::ALL_TRANSFER);
+        assert_eq!(dst_access, A::TRANSFER_WRITE);
+    });
+}

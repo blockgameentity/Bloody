@@ -129,6 +129,25 @@ impl CommandBuffer<'_> {
         extent: vk::Extent2D,
         clears: &[vk::ClearValue],
     ) {
+        let depth_split =
+            depth.map(|(view, load, stencil)| (view, load, stencil.then_some(load)));
+        self.begin_rendering_loads_split(color, depth_split, extent, clears);
+    }
+
+    /// [`begin_rendering_loads`](Self::begin_rendering_loads) with independent
+    /// depth and stencil load ops, so fusing a depth-only or stencil-only clear
+    /// into `LOAD_OP_CLEAR` preserves the untouched plane with `LOAD_OP_LOAD`.
+    pub fn begin_rendering_loads_split(
+        &self,
+        color: &[(vk::ImageView, vk::AttachmentLoadOp)],
+        depth: Option<(
+            vk::ImageView,
+            vk::AttachmentLoadOp,
+            Option<vk::AttachmentLoadOp>,
+        )>,
+        extent: vk::Extent2D,
+        clears: &[vk::ClearValue],
+    ) {
         let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color
             .iter()
             .enumerate()
@@ -141,13 +160,24 @@ impl CommandBuffer<'_> {
                 )
             })
             .collect();
-        let depth_attachment = depth.map(|(view, load, _)| {
+        let depth_clear = clears.get(color.len()).copied().unwrap_or_default();
+        let depth_attachment = depth.map(|(view, depth_load, _)| {
             attachment_with(
                 view,
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                clears.get(color.len()).copied().unwrap_or_default(),
-                load,
+                depth_clear,
+                depth_load,
             )
+        });
+        let stencil_attachment = depth.and_then(|(view, _, stencil_load)| {
+            stencil_load.map(|load| {
+                attachment_with(
+                    view,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    depth_clear,
+                    load,
+                )
+            })
         });
         let mut info = vk::RenderingInfo::default()
             .render_area(render_area(extent))
@@ -155,12 +185,9 @@ impl CommandBuffer<'_> {
             .color_attachments(&color_attachments);
         if let Some(ref depth_attachment) = depth_attachment {
             info = info.depth_attachment(depth_attachment);
-            // A depth-stencil target is both attachments, as its pipelines
-            // declare (`crate::pipeline`): the stencil plane keeps a mask
-            // across the pass.
-            if depth.is_some_and(|(_, _, stencil)| stencil) {
-                info = info.stencil_attachment(depth_attachment);
-            }
+        }
+        if let Some(ref stencil_attachment) = stencil_attachment {
+            info = info.stencil_attachment(stencil_attachment);
         }
         // SAFETY: as `begin_rendering`.
         unsafe { self.device().cmd_begin_rendering(self.raw(), &info) };

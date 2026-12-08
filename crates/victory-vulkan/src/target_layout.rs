@@ -21,60 +21,261 @@ use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
 
-static LAYOUTS: LazyLock<Mutex<HashMap<u64, vk::ImageLayout>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static LAYOUTS: LazyLock<Mutex<GlobalState>> = LazyLock::new(|| Mutex::new(GlobalState::default()));
 
-/// Per-stream image layout table keyed by raw `VkImage` handle.
-pub type LayoutMap = HashMap<u64, vk::ImageLayout>;
+/// Bitmask of pipeline stages that last wrote (or may have touched) an image
+/// since its last barrier, used to emit narrow `srcStageMask` / `srcAccessMask`
+/// instead of `ALL_COMMANDS / MEMORY_WRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TargetWriter(u8);
+
+impl TargetWriter {
+    /// Fresh / `UNDEFINED` image: no prior writes to synchronize.
+    pub const NONE: Self = Self(0);
+    /// Last written as a colour render-pass attachment (`COLOR_ATTACHMENT_OUTPUT`).
+    pub const COLOR: Self = Self(1 << 0);
+    /// Last written as a depth/stencil attachment (`EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS`).
+    pub const DEPTH_STENCIL: Self = Self(1 << 1);
+    /// Last written (or potentially touched in `GENERAL`) by compute (`COMPUTE_SHADER`).
+    pub const COMPUTE: Self = Self(1 << 2);
+    /// Last written by a transfer op (`ALL_TRANSFER`: clear/copy/upload).
+    pub const TRANSFER: Self = Self(1 << 3);
+    /// Potentially read/written in `GENERAL` by graphics shaders (`ALL_GRAPHICS`).
+    pub const GRAPHICS_SHADER: Self = Self(1 << 4);
+    /// Unknown / conservative fallback (`ALL_COMMANDS / MEMORY_WRITE`).
+    pub const ALL: Self = Self(1 << 5);
+
+    /// Combines two writer masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether all bits of `other` are present in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Whether no writer stages are recorded.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Synchronization2 `(srcStageMask, srcAccessMask)` covering all writers in `self`.
+    pub fn src_scope(self) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        if self.0 == 0 {
+            return (S::NONE, A::NONE);
+        }
+        if self.contains(Self::ALL) {
+            return (S::ALL_COMMANDS, A::MEMORY_WRITE);
+        }
+        let mut stage = S::NONE;
+        let mut access = A::NONE;
+        if self.contains(Self::COLOR) {
+            stage |= S::COLOR_ATTACHMENT_OUTPUT;
+            access |= A::COLOR_ATTACHMENT_WRITE;
+        }
+        if self.contains(Self::DEPTH_STENCIL) {
+            stage |= S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+            access |= A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+        if self.contains(Self::COMPUTE) {
+            stage |= S::COMPUTE_SHADER;
+            access |= A::SHADER_WRITE;
+        }
+        if self.contains(Self::TRANSFER) {
+            stage |= S::ALL_TRANSFER;
+            access |= A::TRANSFER_WRITE;
+        }
+        if self.contains(Self::GRAPHICS_SHADER) {
+            stage |= S::ALL_GRAPHICS;
+            access |= A::SHADER_WRITE;
+        }
+        (stage, access)
+    }
+}
+
+/// Tracked layout and writer history for one `VkImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetState {
+    pub(crate) layout: vk::ImageLayout,
+    pub(crate) writer: TargetWriter,
+    pub(crate) compute_epoch: u64,
+    pub(crate) graphics_epoch: u64,
+}
+
+impl Default for TargetState {
+    fn default() -> Self {
+        Self {
+            layout: vk::ImageLayout::UNDEFINED,
+            writer: TargetWriter::NONE,
+            compute_epoch: 0,
+            graphics_epoch: 0,
+        }
+    }
+}
+
+impl TargetState {
+    fn new(
+        layout: vk::ImageLayout,
+        writer: TargetWriter,
+        compute_epoch: u64,
+        graphics_epoch: u64,
+    ) -> Self {
+        Self {
+            layout,
+            writer,
+            compute_epoch,
+            graphics_epoch,
+        }
+    }
+
+    fn effective_writer(self, compute_epoch: u64, graphics_epoch: u64) -> TargetWriter {
+        if self.layout == vk::ImageLayout::UNDEFINED {
+            return TargetWriter::NONE;
+        }
+        let mut w = self.writer;
+        if matches!(
+            self.layout,
+            vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        ) {
+            if compute_epoch > self.compute_epoch {
+                w = w.union(TargetWriter::COMPUTE);
+            }
+            if graphics_epoch > self.graphics_epoch {
+                w = w.union(TargetWriter::GRAPHICS_SHADER);
+            }
+        }
+        w
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct GlobalState {
+    entries: HashMap<u64, TargetState>,
+    compute_epoch: u64,
+    graphics_epoch: u64,
+}
+
+/// Per-stream image layout and writer table keyed by raw `VkImage` handle.
+#[derive(Clone, Debug, Default)]
+pub struct LayoutMap {
+    pub(crate) entries: HashMap<u64, TargetState>,
+    pub(crate) compute_epoch: u64,
+    pub(crate) graphics_epoch: u64,
+}
+
+impl LayoutMap {
+    /// Entry layout recorded for `raw`, if present.
+    pub fn get(&self, raw: &u64) -> Option<&vk::ImageLayout> {
+        self.entries.get(raw).map(|s| &s.layout)
+    }
+
+    /// Entry writer mask recorded for `raw` (including epoch effects at the
+    /// stream's entry point), if present.
+    pub fn writer(&self, raw: &u64) -> Option<TargetWriter> {
+        self.entries
+            .get(raw)
+            .map(|s| s.effective_writer(self.compute_epoch, self.graphics_epoch))
+    }
+}
 
 thread_local! {
-    /// Per-worker layout map active during parallel `Stream::record_with`,
+    /// Per-worker layout/writer map active during parallel `Stream::record_with`,
     /// eliminating lock contention and cross-stream races on `LAYOUTS`.
-    static LOCAL_LAYOUTS: RefCell<Option<HashMap<u64, vk::ImageLayout>>> =
-        const { RefCell::new(None) };
+    static LOCAL_LAYOUTS: RefCell<Option<LayoutMap>> = const { RefCell::new(None) };
 }
 
 /// The layout `image` was left in, or `UNDEFINED` for one never written.
 pub fn get(image: vk::Image) -> vk::ImageLayout {
-    let raw = image.as_raw();
-    let local = LOCAL_LAYOUTS.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|map| map.get(&raw).copied().unwrap_or(vk::ImageLayout::UNDEFINED))
-    });
-    if let Some(layout) = local {
-        return layout;
-    }
-    LAYOUTS
-        .lock()
-        .get(&raw)
-        .copied()
-        .unwrap_or(vk::ImageLayout::UNDEFINED)
+    state_of(image).0
 }
 
-/// `image` is now in `layout`.
+/// The layout and effective last writer stage(s) of `image`.
+pub fn state_of(image: vk::Image) -> (vk::ImageLayout, TargetWriter) {
+    let raw = image.as_raw();
+    let local = LOCAL_LAYOUTS.with(|cell| {
+        cell.borrow().as_ref().map(|map| {
+            let state = map.entries.get(&raw).copied().unwrap_or_default();
+            (
+                state.layout,
+                state.effective_writer(map.compute_epoch, map.graphics_epoch),
+            )
+        })
+    });
+    if let Some(pair) = local {
+        return pair;
+    }
+    let guard = LAYOUTS.lock();
+    let state = guard.entries.get(&raw).copied().unwrap_or_default();
+    (
+        state.layout,
+        state.effective_writer(guard.compute_epoch, guard.graphics_epoch),
+    )
+}
+
+/// `image` is now in `layout` with conservative `TargetWriter::ALL` (or `NONE`
+/// if `UNDEFINED`).
 pub fn set(image: vk::Image, layout: vk::ImageLayout) {
+    let writer = if layout == vk::ImageLayout::UNDEFINED {
+        TargetWriter::NONE
+    } else {
+        TargetWriter::ALL
+    };
+    set_writer(image, layout, writer);
+}
+
+/// `image` is now in `layout`, last written by `writer`.
+pub fn set_writer(image: vk::Image, layout: vk::ImageLayout, writer: TargetWriter) {
     let raw = image.as_raw();
     let updated_local = LOCAL_LAYOUTS.with(|cell| {
         if let Some(map) = cell.borrow_mut().as_mut() {
-            map.insert(raw, layout);
+            let state = TargetState::new(layout, writer, map.compute_epoch, map.graphics_epoch);
+            map.entries.insert(raw, state);
             true
         } else {
             false
         }
     });
     if !updated_local {
-        LAYOUTS.lock().insert(raw, layout);
+        let mut guard = LAYOUTS.lock();
+        let state = TargetState::new(layout, writer, guard.compute_epoch, guard.graphics_epoch);
+        guard.entries.insert(raw, state);
+    }
+}
+
+/// Records that a compute dispatch ran (may have read/written any `GENERAL` image).
+pub fn note_compute_dispatch() {
+    bump_epoch(|c, _| *c = c.saturating_add(1));
+}
+
+/// Records that a graphics draw ran (may have sampled/written any `GENERAL` image).
+pub fn note_graphics_draw() {
+    bump_epoch(|_, g| *g = g.saturating_add(1));
+}
+
+fn bump_epoch(f: impl FnOnce(&mut u64, &mut u64)) {
+    let mut f = Some(f);
+    let updated_local = LOCAL_LAYOUTS.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            if let Some(f) = f.take() {
+                f(&mut map.compute_epoch, &mut map.graphics_epoch);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !updated_local && let Some(f) = f {
+        let state = &mut *LAYOUTS.lock();
+        f(&mut state.compute_epoch, &mut state.graphics_epoch);
     }
 }
 
 /// Runs `f` with a thread-local layout map seeded with `initial`, returning
 /// `(result, final_layouts)` without touching the global `LAYOUTS` mutex.
-pub fn with_local_layouts<R>(
-    initial: HashMap<u64, vk::ImageLayout>,
-    f: impl FnOnce() -> R,
-) -> (R, HashMap<u64, vk::ImageLayout>) {
-    struct Restore(Option<HashMap<u64, vk::ImageLayout>>);
+pub fn with_local_layouts<R>(initial: LayoutMap, f: impl FnOnce() -> R) -> (R, LayoutMap) {
+    struct Restore(Option<LayoutMap>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let prev = self.0.take();
@@ -93,39 +294,77 @@ pub fn with_local_layouts<R>(
 /// Read-mostly overlay over global `LAYOUTS` used by the sequential pre-pass
 /// that computes per-stream entry layouts before parallel recording.
 pub struct LayoutSnapshot<'a> {
-    base: &'a HashMap<u64, vk::ImageLayout>,
-    overrides: HashMap<u64, vk::ImageLayout>,
+    base: &'a HashMap<u64, TargetState>,
+    overrides: HashMap<u64, TargetState>,
+    compute_epoch: u64,
+    graphics_epoch: u64,
 }
 
 impl LayoutSnapshot<'_> {
-    /// Returns the layout of `image` visible at the current point in the plan.
-    pub fn get(&self, image: vk::Image) -> vk::ImageLayout {
+    /// Creates an empty seed `LayoutMap` stamped with the current planned epochs.
+    pub fn start_stream(&self) -> LayoutMap {
+        LayoutMap {
+            entries: HashMap::new(),
+            compute_epoch: self.compute_epoch,
+            graphics_epoch: self.graphics_epoch,
+        }
+    }
+
+    /// Returns the state of `image` visible at the current point in the plan.
+    fn state(&self, image: vk::Image) -> TargetState {
         let raw = image.as_raw();
         self.overrides
             .get(&raw)
             .or_else(|| self.base.get(&raw))
             .copied()
-            .unwrap_or(vk::ImageLayout::UNDEFINED)
+            .unwrap_or_default()
     }
 
-    /// Advances the planned layout of `image` while optionally capturing its
-    /// entry layout on the first touch in `seed`.
-    pub fn touch(
+    /// Returns the layout of `image` visible at the current point in the plan.
+    pub fn get(&self, image: vk::Image) -> vk::ImageLayout {
+        self.state(image).layout
+    }
+
+    /// Advances the planned compute dispatch epoch.
+    pub fn note_compute(&mut self) {
+        self.compute_epoch = self.compute_epoch.saturating_add(1);
+    }
+
+    /// Advances the planned graphics draw epoch.
+    pub fn note_graphics(&mut self) {
+        self.graphics_epoch = self.graphics_epoch.saturating_add(1);
+    }
+
+    /// Advances the planned layout of `image` with conservative `TargetWriter::ALL`.
+    pub fn touch(&mut self, seed: &mut LayoutMap, image: vk::Image, next_layout: vk::ImageLayout) {
+        let writer = if next_layout == vk::ImageLayout::UNDEFINED {
+            TargetWriter::NONE
+        } else {
+            TargetWriter::ALL
+        };
+        self.touch_writer(seed, image, next_layout, writer);
+    }
+
+    /// Advances the planned layout and writer of `image` while capturing its
+    /// entry state on the first touch in `seed`.
+    pub fn touch_writer(
         &mut self,
-        seed: &mut HashMap<u64, vk::ImageLayout>,
+        seed: &mut LayoutMap,
         image: vk::Image,
         next_layout: vk::ImageLayout,
+        writer: TargetWriter,
     ) {
         let raw = image.as_raw();
-        let prev = self.get(image);
-        seed.entry(raw).or_insert(prev);
-        self.overrides.insert(raw, next_layout);
+        let prev = self.state(image);
+        seed.entries.entry(raw).or_insert(prev);
+        let state = TargetState::new(next_layout, writer, self.compute_epoch, self.graphics_epoch);
+        self.overrides.insert(raw, state);
     }
 
-    /// Captures the entry layout of `image` in `seed` without modifying it.
-    pub fn peek(&self, seed: &mut HashMap<u64, vk::ImageLayout>, image: vk::Image) {
+    /// Captures the entry state of `image` in `seed` without modifying it.
+    pub fn peek(&self, seed: &mut LayoutMap, image: vk::Image) {
         let raw = image.as_raw();
-        seed.entry(raw).or_insert_with(|| self.get(image));
+        seed.entries.entry(raw).or_insert_with(|| self.state(image));
     }
 }
 
@@ -133,28 +372,32 @@ impl LayoutSnapshot<'_> {
 pub fn plan_with<R>(f: impl FnOnce(&mut LayoutSnapshot<'_>) -> R) -> R {
     let guard = LAYOUTS.lock();
     let mut snapshot = LayoutSnapshot {
-        base: &guard,
+        base: &guard.entries,
         overrides: HashMap::new(),
+        compute_epoch: guard.compute_epoch,
+        graphics_epoch: guard.graphics_epoch,
     };
     f(&mut snapshot)
 }
 
 /// Commits per-stream final local layouts into global `LAYOUTS` in stream order.
-pub fn commit_layouts(maps: &[HashMap<u64, vk::ImageLayout>]) {
-    if maps.iter().all(HashMap::is_empty) {
+pub fn commit_layouts(maps: &[LayoutMap]) {
+    if maps.is_empty() {
         return;
     }
     let mut guard = LAYOUTS.lock();
     for map in maps {
-        for (&raw, &layout) in map {
-            guard.insert(raw, layout);
+        for (&raw, &state) in &map.entries {
+            guard.entries.insert(raw, state);
         }
+        guard.compute_epoch = guard.compute_epoch.max(map.compute_epoch);
+        guard.graphics_epoch = guard.graphics_epoch.max(map.graphics_epoch);
     }
 }
 
 /// `image` is gone: a new image may get its handle, and starts undefined.
 pub fn forget(image: vk::Image) {
-    LAYOUTS.lock().remove(&image.as_raw());
+    LAYOUTS.lock().entries.remove(&image.as_raw());
 }
 
 /// What a pass does with an attachment found in `layout`: keep it, or clear
@@ -197,37 +440,78 @@ impl OpenPass {
         }
     }
 
-    /// The colour attachments, done with: to `GENERAL` (what a sample, a
-    /// copy, a readback or the next pass expects), recorded so.
-    pub fn close(&mut self, commands: &crate::command::CommandBuffer<'_>) {
+    /// Returns the colour-attachment `COLOR_ATTACHMENT_OPTIMAL -> GENERAL`
+    /// transitions without recording them yet, so callers can coalesce them
+    /// with adjacent barriers into one `vkCmdPipelineBarrier2`.
+    pub fn close_barriers(&mut self) -> Vec<crate::command::Barrier> {
         if self.color.is_empty() {
             self.depth = None;
-            return;
+            return Vec::new();
         }
-        let barriers: Vec<crate::command::Barrier> = self
+        let barriers = self
             .color
             .drain(..)
             .map(|(image, format)| {
-                set(image, vk::ImageLayout::GENERAL);
+                set_writer(image, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
                 crate::command::Barrier::Image {
                     image,
                     aspect: crate::format::aspect(format),
                     from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     to: vk::ImageLayout::GENERAL,
                     src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    dst: vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::ALL_TRANSFER,
                     src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ
+                    dst_access: vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::SHADER_WRITE
                         | vk::AccessFlags2::TRANSFER_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
+                        | vk::AccessFlags2::TRANSFER_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 }
             })
             .collect();
         self.depth = None;
-        if crate::bisect::barriers_enabled() {
+        barriers
+    }
+
+    /// The colour attachments, done with: to `GENERAL` (what a sample, a
+    /// copy, a readback or the next pass expects), recorded so.
+    pub fn close(&mut self, commands: &crate::command::CommandBuffer<'_>) {
+        let barriers = self.close_barriers();
+        if !barriers.is_empty() && crate::bisect::barriers_enabled() {
             commands.barrier(&barriers);
         }
     }
+}
+
+/// Builds the pre-clear transition barrier for an outside-of-pass clear of
+/// `image` using its tracked last writer stage instead of `ALL_COMMANDS`.
+pub fn clear_pre_barrier(image: vk::Image, format: vk::Format) -> crate::command::Barrier {
+    let (before, writer) = state_of(image);
+    let (src, src_access) = writer.src_scope();
+    crate::command::Barrier::Image {
+        image,
+        aspect: crate::format::aspect(format),
+        from: before,
+        to: vk::ImageLayout::GENERAL,
+        src,
+        dst: vk::PipelineStageFlags2::ALL_TRANSFER,
+        src_access,
+        dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+    }
+}
+
+fn clear_aspect(format: vk::Format, depth: Option<f32>, stencil: Option<u8>) -> vk::ImageAspectFlags {
+    let mut aspect = vk::ImageAspectFlags::empty();
+    if depth.is_some() {
+        aspect |= vk::ImageAspectFlags::DEPTH;
+    }
+    if stencil.is_some() && crate::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL) {
+        aspect |= vk::ImageAspectFlags::STENCIL;
+    }
+    aspect
 }
 
 /// Records a title clear of `image`: inside `open` when the image is one of
@@ -239,37 +523,24 @@ pub fn record_clear(
     value: ClearValue,
     open: &OpenPass,
 ) {
-    let aspect_of = |depth: Option<f32>, stencil: Option<u8>| {
-        let mut aspect = vk::ImageAspectFlags::empty();
-        if depth.is_some() {
-            aspect |= vk::ImageAspectFlags::DEPTH;
-        }
-        if stencil.is_some()
-            && crate::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL)
-        {
-            aspect |= vk::ImageAspectFlags::STENCIL;
-        }
-        aspect
-    };
     if commands.pass_is_open() {
         let attachment = match value {
-            ClearValue::Color(color) => {
-                open.color
-                    .iter()
-                    .position(|(i, _)| *i == image)
-                    .map(|index| vk::ClearAttachment {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        color_attachment: index as u32,
-                        clear_value: vk::ClearValue {
-                            color: vk::ClearColorValue { float32: color },
-                        },
-                    })
-            }
+            ClearValue::Color(color) => open
+                .color
+                .iter()
+                .position(|(i, _)| *i == image)
+                .map(|index| vk::ClearAttachment {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    color_attachment: index as u32,
+                    clear_value: vk::ClearValue {
+                        color: vk::ClearColorValue { float32: color },
+                    },
+                }),
             ClearValue::DepthStencil { depth, stencil } => open
                 .depth
                 .filter(|(i, _)| *i == image)
                 .map(|_| vk::ClearAttachment {
-                    aspect_mask: aspect_of(depth, stencil),
+                    aspect_mask: clear_aspect(format, depth, stencil),
                     color_attachment: 0,
                     clear_value: vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
@@ -279,35 +550,33 @@ pub fn record_clear(
                     },
                 }),
         };
-        if let Some(attachment) = attachment {
-            if !attachment.aspect_mask.is_empty() {
-                commands.clear_attachments(&[attachment], open.extent);
-            }
-            return;
+        if let Some(attachment) = attachment
+            && !attachment.aspect_mask.is_empty()
+        {
+            commands.clear_attachments(&[attachment], open.extent);
         }
-        // A target the open pass does not draw into: the caller closes the
-        // pass first (`OpenPass::holds`), since a transfer cannot be inside one.
         return;
     }
-    let before = get(image);
     if crate::bisect::barriers_enabled() {
-        commands.barrier(&[crate::command::Barrier::Image {
-            image,
-            aspect: crate::format::aspect(format),
-            from: before,
-            to: vk::ImageLayout::GENERAL,
-            src: vk::PipelineStageFlags2::ALL_COMMANDS,
-            dst: vk::PipelineStageFlags2::ALL_TRANSFER,
-            src_access: vk::AccessFlags2::MEMORY_WRITE,
-            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-        }]);
+        commands.barrier(&[clear_pre_barrier(image, format)]);
     }
+    record_clear_outside_body(commands, image, format, value);
+}
+
+/// Records the transfer clear command (without its pre-barrier) and marks
+/// `image` as `GENERAL` written by `TargetWriter::TRANSFER`.
+pub fn record_clear_outside_body(
+    commands: &crate::command::CommandBuffer<'_>,
+    image: vk::Image,
+    format: vk::Format,
+    value: ClearValue,
+) {
     match value {
         ClearValue::Color(color) => {
             commands.clear_color_image(image, vk::ImageLayout::GENERAL, color)
         }
         ClearValue::DepthStencil { depth, stencil } => {
-            let aspect = aspect_of(depth, stencil);
+            let aspect = clear_aspect(format, depth, stencil);
             if !aspect.is_empty() {
                 commands.clear_depth_image(
                     image,
@@ -321,53 +590,9 @@ pub fn record_clear(
             }
         }
     }
-    set(image, vk::ImageLayout::GENERAL);
+    set_writer(image, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_written_target_is_loaded_and_a_new_one_cleared() {
-        let image = vk::Image::from_raw(0x5151_0001);
-        assert_eq!(get(image), vk::ImageLayout::UNDEFINED);
-        assert_eq!(load_op(get(image)), vk::AttachmentLoadOp::CLEAR);
-        set(image, vk::ImageLayout::GENERAL);
-        assert_eq!(load_op(get(image)), vk::AttachmentLoadOp::LOAD);
-        forget(image);
-        assert_eq!(get(image), vk::ImageLayout::UNDEFINED);
-    }
-
-    #[test]
-    fn local_layouts_isolate_parallel_streams_and_commit_in_order() {
-        let img = vk::Image::from_raw(0x5151_0002);
-        forget(img);
-        let mut seed_a = HashMap::new();
-        let mut seed_b = HashMap::new();
-        plan_with(|snap| {
-            snap.touch(&mut seed_a, img, vk::ImageLayout::GENERAL);
-            snap.touch(
-                &mut seed_b,
-                img,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            );
-        });
-        assert_eq!(seed_a.get(&img.as_raw()), Some(&vk::ImageLayout::UNDEFINED));
-        assert_eq!(seed_b.get(&img.as_raw()), Some(&vk::ImageLayout::GENERAL));
-        // Global LAYOUTS is untouched until `commit_layouts` succeeds.
-        assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
-
-        let ((), final_a) = with_local_layouts(seed_a, || {
-            assert_eq!(get(img), vk::ImageLayout::UNDEFINED);
-            set(img, vk::ImageLayout::GENERAL);
-        });
-        let ((), final_b) = with_local_layouts(seed_b, || {
-            assert_eq!(get(img), vk::ImageLayout::GENERAL);
-            set(img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        });
-        commit_layouts(&[final_a, final_b]);
-        assert_eq!(get(img), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        forget(img);
-    }
-}
+#[path = "target_layout_tests.rs"]
+mod tests;

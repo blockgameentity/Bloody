@@ -19,7 +19,7 @@
 
 use ash::vk;
 
-use crate::command::{ALL_READS, ALL_WRITES, Barrier, CommandBuffer};
+use crate::command::{Barrier, CommandBuffer};
 
 /// Bytes of one title memory range into another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,18 +42,46 @@ pub struct MemoryCopy {
 /// title's compressor issues dozens in a row, and the replay gathers them
 /// (a copy recorded inside a rendering pass waits for the pass to close).
 pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
         return;
     }
-    let barrier = Barrier::Memory {
-        src_access: ALL_WRITES,
-        dst_access: ALL_READS | ALL_WRITES,
+    let pre = Barrier::MemoryScoped {
+        src_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        dst_stage: S::ALL_TRANSFER,
+        src_access: A::SHADER_WRITE
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | A::TRANSFER_WRITE,
+        dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE,
     };
-    commands.barrier(&[barrier]);
+    let post = Barrier::MemoryScoped {
+        src_stage: S::ALL_TRANSFER,
+        dst_stage: S::DRAW_INDIRECT
+            | S::ALL_GRAPHICS
+            | S::COMPUTE_SHADER
+            | S::ALL_TRANSFER
+            | S::HOST,
+        src_access: A::TRANSFER_WRITE,
+        dst_access: A::INDIRECT_COMMAND_READ
+            | A::INDEX_READ
+            | A::VERTEX_ATTRIBUTE_READ
+            | A::UNIFORM_READ
+            | A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::COLOR_ATTACHMENT_READ
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | A::TRANSFER_READ
+            | A::TRANSFER_WRITE
+            | A::HOST_READ,
+    };
+    commands.barrier(&[pre]);
     for c in copies {
         commands.copy_buffer(c.src, c.src_offset, c.dst, c.dst_offset, c.size);
     }
-    commands.barrier(&[barrier]);
+    commands.barrier(&[post]);
 }
 
 /// A buffer in host-cached memory that a [`MemoryCopy`] can land bytes in and
@@ -216,18 +244,28 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
     if commands.pass_is_open() {
         return;
     }
-    let was = crate::target_layout::get(r.image);
+    let (was, writer) = crate::target_layout::state_of(r.image);
+    let (src_stage, src_access) = if was == L::UNDEFINED {
+        (S::ALL_COMMANDS, A::MEMORY_WRITE)
+    } else {
+        writer.src_scope()
+    };
     commands.barrier(&[Barrier::Image {
         image: r.image,
         aspect: crate::format::aspect(r.format),
         from: if was == L::UNDEFINED { L::GENERAL } else { was },
         to: L::GENERAL,
-        src: S::ALL_COMMANDS,
+        src: src_stage,
         dst: S::ALL_TRANSFER,
-        src_access: A::MEMORY_WRITE,
+        src_access,
         dst_access: A::TRANSFER_READ,
     }]);
-    crate::target_layout::set(r.image, L::GENERAL);
+    let next_writer = if was == L::UNDEFINED {
+        crate::target_layout::TargetWriter::ALL
+    } else {
+        writer.union(crate::target_layout::TargetWriter::TRANSFER)
+    };
+    crate::target_layout::set_writer(r.image, L::GENERAL, next_writer);
     let regions = [region(r)];
     // SAFETY: recording is open outside a pass, the image is in `GENERAL`
     // (the barrier above), `buffer` is an import of the title's memory made
@@ -242,9 +280,23 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
             &regions,
         )
     };
-    commands.barrier(&[Barrier::Memory {
+    commands.barrier(&[Barrier::MemoryScoped {
+        src_stage: S::ALL_TRANSFER,
+        dst_stage: S::DRAW_INDIRECT
+            | S::ALL_GRAPHICS
+            | S::COMPUTE_SHADER
+            | S::ALL_TRANSFER
+            | S::HOST,
         src_access: A::TRANSFER_WRITE,
-        dst_access: ALL_READS | ALL_WRITES,
+        dst_access: A::INDIRECT_COMMAND_READ
+            | A::INDEX_READ
+            | A::VERTEX_ATTRIBUTE_READ
+            | A::UNIFORM_READ
+            | A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::TRANSFER_READ
+            | A::TRANSFER_WRITE
+            | A::HOST_READ,
     }]);
 }
 

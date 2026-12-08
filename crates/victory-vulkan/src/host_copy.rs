@@ -56,7 +56,11 @@ pub(crate) fn host_upload(device: &Device, image: &Image, bytes: &[u8]) -> Resul
     // synchronous host copy; the image is in `SHADER_READ_ONLY_OPTIMAL`.
     unsafe { device.device().copy_memory_to_image(&info) }
         .map_err(|e| format!("vkCopyMemoryToImage: {e}"))?;
-    crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    crate::target_layout::set_writer(
+        image.handle(),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        crate::target_layout::TargetWriter::TRANSFER,
+    );
     crate::stats::host_copy(bytes.len() as u64);
     tracing::debug!(
         width = description.width,
