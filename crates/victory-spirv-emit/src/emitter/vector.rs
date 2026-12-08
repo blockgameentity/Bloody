@@ -463,23 +463,24 @@ impl<'a> Emitter<'a> {
                 let shifted = b.shift_left(i32_, value, shift);
                 b.iadd(i32_, shifted, extra)
             }
-            // The legacy multiply ignores denormal flushing and has no
-            // output modifier; for every finite input it is `OpFMul`.
-            "v_mul_legacy_f32" => {
+            // `v_mul_legacy_f32`: DX9 legacy multiply where `0.0 * anything = +0.0`
+            // (so `0.0 * Inf/NaN == +0.0`), plus VOP3 output modifiers and clamp.
+            "v_mul_legacy_f32" | "v_mul_f32_legacy" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                b.fmul(f32_, a, c)
-            }
-            // `a * 2^-b`, the reciprocal-multiply forms.
-            "v_mul_f32_legacy" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                b.fmul(f32_, a, c)
+                let zero = b.constant_f32(0.0);
+                let a_zero = b.ford_equal(bool_, a, zero);
+                let c_zero = b.ford_equal(bool_, c, zero);
+                let zero_prod = b.logical_or(bool_, a_zero, c_zero);
+                let product = b.fmul(f32_, a, c);
+                let out = b.select(f32_, zero_prod, zero, product);
+                self.output_modifier(b, out, &v)?
             }
             // `f32(byte n)` of a dword: bits 7:0, 15:8, 23:16, 31:24.
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
-                self.cvt_ubyte(b, inst, &v, byte)
+                let out = self.cvt_ubyte(b, inst, &v, byte);
+                self.output_modifier(b, out, &v)?
             }
             // `(S0 << S1[4:0]) | S2`, an address built in two.
             "v_lshl_or_b32" => self.lshl_or(b, inst, &v)?,

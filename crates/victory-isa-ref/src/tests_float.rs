@@ -50,9 +50,11 @@ fn every_arithmetic_op_propagates_a_nan() {
         assert!(f(Op::VFmaF32, &args).is_nan(), "v_fma_f32 NaN src{}", which);
         assert!(f(Op::VMadF32, &args).is_nan(), "v_mad_f32 NaN src{}", which);
     }
-    // 0 * infinity and infinity - infinity are NaN, not a wrong finite value.
+    // 0 * infinity and infinity - infinity are NaN for IEEE ops; DX9 legacy
+    // multiply defines `0.0 * +/-Inf == +0.0` and `0.0 * NaN == +0.0`.
     assert!(f(Op::VMulF32, &[0.0, PINF]).is_nan());
-    assert!(f(Op::VMulLegacyF32, &[0.0, NINF]).is_nan());
+    assert_eq!(f(Op::VMulLegacyF32, &[0.0, NINF]), 0.0);
+    assert_eq!(f(Op::VMulLegacyF32, &[0.0, q]), 0.0);
     assert!(f(Op::VSubF32, &[PINF, PINF]).is_nan());
     assert!(f(Op::VAddF32, &[PINF, NINF]).is_nan());
     assert!(f(Op::VMadF32, &[PINF, 0.0, 1.0]).is_nan());

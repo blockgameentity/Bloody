@@ -37,6 +37,15 @@ use crate::resource::{Class, HEAP_ALIGNMENT};
 use crate::sync::Fence;
 use crate::upload::{byte_size, copy_for};
 
+/// Per-pixel float diagnostics collected during HDR (`R32G32B32A32_SFLOAT` /
+/// `R16G16B16A16_SFLOAT`) readback before tone-mapping clamps them to RGBA8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FloatStats {
+    pub nan_px: u64,
+    pub inf_px: u64,
+    pub neg_px: u64,
+}
+
 /// The pixels of `image`, as RGBA8 in row-major order, with its size.
 ///
 /// `image` must be in [`vk::ImageLayout::GENERAL`] and have been created
@@ -56,11 +65,20 @@ pub fn read_image_rgba_tracked(
     device: &Device,
     image: &Image,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    read_image_rgba_tracked_stats(device, image).map(|(w, h, rgba, _)| (w, h, rgba))
+}
+
+/// [`read_image_rgba_tracked`], also returning pre-tonemap [`FloatStats`] for
+/// floating-point render targets (zeros for integer/UNORM formats).
+pub fn read_image_rgba_tracked_stats(
+    device: &Device,
+    image: &Image,
+) -> Result<(u32, u32, Vec<u8>, FloatStats), String> {
     let current = crate::target_layout::get(image.handle());
     if current == vk::ImageLayout::UNDEFINED {
         return Err("target layout is still UNDEFINED (not yet rendered)".to_owned());
     }
-    read_image_rgba_in(device, image, current)
+    read_image_rgba_in_stats(device, image, current)
 }
 
 /// [`read_image_rgba`] for a caller that knows the layout its image is in.
@@ -71,6 +89,14 @@ pub fn read_image_rgba_in(
     image: &Image,
     current: vk::ImageLayout,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    read_image_rgba_in_stats(device, image, current).map(|(w, h, rgba, _)| (w, h, rgba))
+}
+
+fn read_image_rgba_in_stats(
+    device: &Device,
+    image: &Image,
+    current: vk::ImageLayout,
+) -> Result<(u32, u32, Vec<u8>, FloatStats), String> {
     let extent = image.extent();
     let (width, height) = (extent.width, extent.height);
     if width == 0 || height == 0 {
@@ -128,17 +154,17 @@ pub fn read_image_rgba_in(
     } else {
         staged_readback(device, image, current, width, height, size)?
     };
-    let mut rgba = if floats {
+    let (mut rgba, float_stats) = if floats {
         float_rgba(format, &copied)
     } else {
-        copied
+        (copied, FloatStats::default())
     };
     if swizzle {
         for texel in rgba.chunks_exact_mut(4) {
             texel.swap(0, 2);
         }
     }
-    Ok((width, height, rgba))
+    Ok((width, height, rgba, float_stats))
 }
 
 /// Vulkan 1.4 `hostImageCopy` readback: waits for the queue, transitions the
@@ -346,11 +372,12 @@ fn staged_readback(
 /// one) -- which is exactly the "one flat clear colour" a screenshot exists to
 /// rule out. The transform is the plain one: clamp to `[0, 1]`, then encode
 /// with the sRGB transfer function, which is what a PNG viewer assumes.
-fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
+pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
     let wide = matches!(format, vk::Format::R32G32B32A32_SFLOAT);
     let per = if wide { 16 } else { 8 };
     let lut = srgb_lut();
     let mut out = Vec::with_capacity((bytes.len() / per) * 4);
+    let mut stats = FloatStats::default();
     let encode_rgb = |v: f32| -> u8 {
         if v.is_finite() {
             lut[(v.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize]
@@ -365,12 +392,22 @@ fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
             0
         }
     };
+    let mut record = |r: f32, g: f32, b: f32, a: f32| {
+        if r.is_nan() || g.is_nan() || b.is_nan() || a.is_nan() {
+            stats.nan_px += 1;
+        } else if r.is_infinite() || g.is_infinite() || b.is_infinite() || a.is_infinite() {
+            stats.inf_px += 1;
+        } else if r < 0.0 || g < 0.0 || b < 0.0 || a < 0.0 {
+            stats.neg_px += 1;
+        }
+    };
     if wide {
         for px in bytes.chunks_exact(16) {
             let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
             let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
             let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
             let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
+            record(r, g, b, a);
             out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     } else {
@@ -379,10 +416,11 @@ fn float_rgba(format: vk::Format, bytes: &[u8]) -> Vec<u8> {
             let g = half_to_float(u16::from_le_bytes([px[2], px[3]]));
             let b = half_to_float(u16::from_le_bytes([px[4], px[5]]));
             let a = half_to_float(u16::from_le_bytes([px[6], px[7]]));
+            record(r, g, b, a);
             out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     }
-    out
+    (out, stats)
 }
 
 /// 12-bit-to-8-bit sRGB lookup table, computed once so 4K HDR readbacks do not

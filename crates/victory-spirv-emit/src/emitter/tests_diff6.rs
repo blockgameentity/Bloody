@@ -427,3 +427,51 @@ fn differential_batch6_float_cvt_legacy_and_pk_u8() {
         mismatches.join("\n")
     );
 }
+
+/// Regression for `ComputeLuxCompressionInfo` (`c112edc0eb599dcb`):
+/// `v_mul_legacy_f32 ... clamp` must clamp negative products to `0.0` and honor
+/// DX9 `0.0 * Inf/NaN = +0.0`, and `v_log_f32(0.0) div:2` must return `-Inf`
+/// (never UB/NaN) so `v_exp_f32` evaluates to finite `0.0`.
+#[test]
+fn lux_compression_mul_legacy_clamp_and_log_zero() {
+    // 1. DX9 `0.0 * anything = +0.0` on `v_mul_legacy_f32` (VOP3 0x107).
+    for &(a, b) in &[
+        (0.0f32.to_bits(), f32::INFINITY.to_bits()),
+        (f32::NEG_INFINITY.to_bits(), (-0.0f32).to_bits()),
+        (0.0f32.to_bits(), f32::NAN.to_bits()),
+        (f32::NAN.to_bits(), 0.0f32.to_bits()),
+    ] {
+        let got = run_emitted(&[mov(0, a), mov(1, b), vop3(0x107, DST, [V0, V1, 0])]);
+        assert_eq!(got, 0.0f32.to_bits(), "v_mul_legacy_f32(0, special) must be +0.0");
+    }
+
+    // 2. `v_mul_legacy_f32` VOP3 `omod` (`div:2` = 3) + `clamp`.
+    let got_omod = run_emitted(&[
+        mov(0, 2.0f32.to_bits()),
+        mov(1, 0.5f32.to_bits()),
+        vop3m(0x107, DST, [V0, V1, 0], Mods { omod: 3, clamp: true, ..Mods::default() }),
+    ]);
+    assert_eq!(f32::from_bits(got_omod), 0.5);
+
+    // 3. Negative input -> `v_mul_legacy_f32 v0, v0, v1 clamp` -> `v_log_f32 v0, v0 div:2` -> `v_exp_f32 DST, v0`.
+    let got_neg = run_emitted(&[
+        mov(0, (-0.5f32).to_bits()),
+        mov(1, 2.0f32.to_bits()),
+        vop3m(0x107, 0, [V0, V1, 0], Mods { clamp: true, ..Mods::default() }),
+        vop3m(0x1a7, 0, [V0, 0, 0], Mods { omod: 3, ..Mods::default() }),
+        vop1(0x25, DST, V0),
+    ]);
+    let val_neg = f32::from_bits(got_neg);
+    assert!(val_neg.is_finite() && !val_neg.is_nan(), "expected finite 0.0, got {val_neg}");
+    assert_eq!(val_neg, 0.0);
+
+    // 4. Positive input (0.25 * 1.0 -> sqrt(0.25) == 0.5) stays exact.
+    let got_pos = run_emitted(&[
+        mov(0, 0.25f32.to_bits()),
+        mov(1, 1.0f32.to_bits()),
+        vop3m(0x107, 0, [V0, V1, 0], Mods { clamp: true, ..Mods::default() }),
+        vop3m(0x1a7, 0, [V0, 0, 0], Mods { omod: 3, ..Mods::default() }),
+        vop1(0x25, DST, V0),
+    ]);
+    assert!((f32::from_bits(got_pos) - 0.5).abs() < 1e-5, "got {}", f32::from_bits(got_pos));
+}

@@ -71,11 +71,15 @@ fn flushed(x: f32) -> f32 {
     }
 }
 
-/// `v_mul_legacy_f32`: `a * b` with denormal inputs and a denormal result
-/// flushed to (signed) zero. Every other input multiplies exactly as
-/// `v_mul_f32` does.
+/// `v_mul_legacy_f32`: DX9 legacy multiply (`0.0 * anything = +0.0`, including
+/// `Inf` and `NaN`), with denormal inputs and results flushed to signed zero.
 pub fn mul_legacy(a: f32, b: f32) -> f32 {
-    flushed(flushed(a) * flushed(b))
+    let a = flushed(a);
+    let b = flushed(b);
+    if (a == 0.0 && !b.is_finite()) || (b == 0.0 && !a.is_finite()) {
+        return 0.0;
+    }
+    flushed(a * b)
 }
 
 /// The exponent half of `frexp(x)`: the `e` with `x == mant * 2^e` and
