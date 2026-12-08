@@ -121,3 +121,60 @@ pub(crate) fn with_guard<T>(check: bool, count: bool, body: impl FnOnce() -> T) 
     }
     out
 }
+
+/// The guard reads the range table *through* the header parameter slot 62 names:
+/// the header (fixed address) holds the address of the current immutable table
+/// (`victory_vulkan::sanitize_publish`), so the scan never reads a table the
+/// host is half way through rewriting. The helper holding the scan therefore
+/// converts two addresses to pointers (header, then table), where it used to
+/// convert one, and the second is a loaded word, not the slot's value.
+#[test]
+fn the_guard_scans_the_table_the_header_names() {
+    use super::tests::compute_module_with;
+    use victory_spirv::ops::Op;
+    use victory_spirv::parse::parse;
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let on = with_ptr_check(true, || {
+        compute_module_with(
+            &[
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xFA00_0000,
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBF81_0000, // s_endpgm
+            ],
+            4,
+            layout,
+        )
+    });
+    let insts = parse(&on).expect("valid module");
+    let mut converts = Vec::new();
+    let mut in_scan_fn = false;
+    let mut scan_converts = Vec::new();
+    for i in &insts {
+        if i.op == Op::Function as u32 {
+            converts.clear();
+        } else if i.op == Op::ConvertUToPtr as u32 {
+            // operands: result type, result id, operand
+            converts.push(i.operands[2]);
+        } else if i.op == Op::LoopMerge as u32 {
+            in_scan_fn = true;
+        } else if i.op == Op::FunctionEnd as u32 {
+            if in_scan_fn {
+                scan_converts = converts.clone();
+            }
+            in_scan_fn = false;
+        }
+    }
+    assert_eq!(scan_converts.len(), 2, "header, then the table it names");
+    assert_ne!(scan_converts[0], scan_converts[1], "the second pointer is a loaded word");
+}
