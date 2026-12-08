@@ -175,6 +175,7 @@ mod tests {
             depth_compare: None,
             cull_mode: None,
             stencil_test: None,
+            stencil_compare: None,
             clear_ds: None,
             draws: Vec::new(),
         };

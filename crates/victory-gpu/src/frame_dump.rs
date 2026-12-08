@@ -217,6 +217,7 @@ struct PassRecord {
     depth_compare: Option<String>,
     cull_mode: Option<String>,
     stencil_test: Option<bool>,
+    stencil_compare: Option<String>,
     clear_ds: Option<(Option<f32>, Option<u8>)>,
     draws: Vec<DrawRecord>,
 }
@@ -330,6 +331,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
         let mut cur_depth_compare: Option<String> = None;
         let mut cur_cull_mode: Option<String> = None;
         let mut cur_stencil_test: Option<bool> = None;
+        let mut cur_stencil_compare: Option<String> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         for cmd in stream.commands() {
             match cmd {
@@ -379,6 +381,15 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                                 p.stencil_test = Some(*v);
                             }
                         }
+                        DynamicState::StencilOp { faces, compare, .. }
+                            if faces.as_raw() & 1 != 0 =>
+                        {
+                            let s = format!("{compare:?}");
+                            cur_stencil_compare = Some(s.clone());
+                            if let Some(p) = st.passes.last_mut() {
+                                p.stencil_compare = Some(s);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -407,6 +418,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         depth_compare: cur_depth_compare.clone(),
                         cull_mode: cur_cull_mode.clone(),
                         stencil_test: cur_stencil_test,
+                        stencil_compare: cur_stencil_compare.clone(),
                         clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
@@ -424,6 +436,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         depth_compare: cur_depth_compare.clone(),
                         cull_mode: cur_cull_mode.clone(),
                         stencil_test: cur_stencil_test,
+                        stencil_compare: cur_stencil_compare.clone(),
                         clear_ds: pending_clear_ds.take(),
                         draws: Vec::new(),
                     });
@@ -636,11 +649,12 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             format!(" clear_ds=({d:?},{s:?})")
         });
         let ds_str = format!(
-            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} cull={}{clear_ds_str}",
+            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} stencil_cmp={} cull={}{clear_ds_str}",
             pass.depth_test,
             pass.depth_write,
             pass.depth_compare.as_deref().unwrap_or("none"),
             pass.stencil_test,
+            pass.stencil_compare.as_deref().unwrap_or("none"),
             pass.cull_mode.as_deref().unwrap_or("none"),
         );
         out.push_str(&format!(
