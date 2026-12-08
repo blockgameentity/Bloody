@@ -360,3 +360,47 @@ fn table_dynamic_offset_survives_in_place_s_load_clobber() {
         "expected a dedicated snapshot variable distinct from s0 ({s0_var}), loads={load_counts:?}, stores={store_counts:?}"
     );
 }
+
+/// DXC's `WaveActiveCountBits(true)` inside `if (WaveIsFirstLane())` saves
+/// `EXEC` via `s_mov_b64 s[48:49], exec` before narrowing `EXEC`, then runs
+/// `s_bcnt1_i32_b64 s48, s[48:49]` inside the 1-lane branch. The ballot count
+/// must be captured at the `s_mov_b64` write site rather than popcounting the
+/// per-lane `0`/`1` boolean.
+#[test]
+fn s_bcnt1_on_saved_exec_uses_pre_narrowed_ballot() {
+    let module = compute_module_with(
+        &[
+            0xBEB0_047E, // s_mov_b64 s[48:49], exec
+            0xBEB0_1030, // s_bcnt1_i32_b64 s48, s[48:49]
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+        Vec::new(),
+    );
+    if let Some(error) = validate(&module) {
+        panic!("s_bcnt1 on saved exec failed spirv-val: {error}");
+    }
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+}
+
+/// `v_cmp_ne_u32 vcc, 0, v0` followed by `s_bcnt1_i32_b64 s46, vcc` (used by
+/// culling/classification shaders such as `CS_ProjDecalClassify`) must count
+/// active matching lanes via subgroup ballot rather than popcounting `0`/`1`.
+#[test]
+fn s_bcnt1_on_v_cmp_vcc_uses_subgroup_ballot() {
+    let module = compute_module_with(
+        &[
+            0x7D94_0080, // v_cmp_ne_u32 vcc, 0, v0
+            0xBEAE_106A, // s_bcnt1_i32_b64 s46, vcc
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+        Vec::new(),
+    );
+    if let Some(error) = validate(&module) {
+        panic!("s_bcnt1 on v_cmp vcc failed spirv-val: {error}");
+    }
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+}
