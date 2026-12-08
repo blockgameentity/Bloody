@@ -1833,11 +1833,16 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // ([`retire_imports`]), and then until the GPU is past them
     // (`crate::remap`): a buffer destroyed while a list names it is a
     // use-after-free the driver is entitled to report.
+    // `VICTORY_SPARSE_WINDOW`: the memory is also bound into the sparse window
+    // at `base`, and the address a shader gets for it is the window's (None
+    // keeps the buffer's own address).
+    let device_va = victory_vulkan::sparse_window::bind(queue.device(), base, span, memory, 0)
+        .unwrap_or(import.device_address);
     if register_import(
         base,
         span,
         import.buffer,
-        import.device_address,
+        device_va,
         std::sync::Arc::new(victory_vulkan::mirror::Held::new(
             queue.device(),
             memory,
