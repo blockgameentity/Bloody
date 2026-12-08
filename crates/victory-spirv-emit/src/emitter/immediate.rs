@@ -56,6 +56,7 @@ impl<'a> Emitter<'a> {
             // per-wave in both, so subgroup scope is what it means; compute
             // keeps the workgroup scope because its LDS is workgroup-wide.
             "s_barrier" => {
+                self.flush_and_clear_ssa(b);
                 if matches!(self.stage(), super::Stage::Mesh | super::Stage::Compute)
                     && let Some(waiting) = self.machine.and_then(|m| m.at_barrier)
                 {
@@ -84,11 +85,10 @@ impl<'a> Emitter<'a> {
             "s_sendmsg" if (imm & 0xF) == GS_ALLOC_REQ => {
                 if self.stage() == super::Stage::Mesh {
                     let u32_ = self.types.u32_;
-                    let m0_var = self.var_of(
+                    let m0_i = self.load_reg_i32(
                         b,
                         victory_shader::ir::Reg::S(victory_shader::ir::M0),
                     );
-                    let m0_i = b.load(self.types.i32_, m0_var);
                     let m0 = b.bitcast(u32_, m0_i);
                     let mask = b.constant_u32(0xfff);
                     let sh12 = b.constant_u32(12);
@@ -129,6 +129,7 @@ impl<'a> Emitter<'a> {
             // `GS_ALLOC_REQ` (9) / `OpSetMeshOutputsEXT`.
             "s_sendmsg" if matches!(imm & 0xF, 2 | 3) => Ok(()),
             "s_endpgm" => {
+                self.flush_and_clear_ssa(b);
                 // In the state machine a block may not return: the return
                 // would leave the loop and the switch through an edge that
                 // is not their merge ("block exits the loop, but not via a
@@ -167,6 +168,7 @@ impl<'a> Emitter<'a> {
             // a finished program does, and the dispatcher's default case is
             // what leaves.
             "s_trap" => {
+                self.flush_and_clear_ssa(b);
                 if let Some(machine) = self.machine {
                     let done = b.constant_i32(-1);
                     b.store(machine.pc, done);

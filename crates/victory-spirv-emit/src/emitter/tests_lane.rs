@@ -532,19 +532,31 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         .find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&inst_load))
         .expect("OpBitcast of InstanceIndex")
         .operands[1];
-    let (seed_pos, v3_var_attr) = parsed_attr
+    // With intra-block dead-store elimination, the overwritten `InstanceIndex`
+    // seed store to `v3` is elided and replaced directly by the explicit
+    // attribute store (channel 3 extracted from the `Location 0` `vec4` input).
+    let dead_seed_stored = parsed_attr
         .iter()
-        .enumerate()
-        .find(|(_, i)| i.op == Op::Store as u32 && i.operands.get(1) == Some(&inst_bits))
-        .map(|(idx, i)| (idx, i.operands[0]))
-        .expect("OpStore of InstanceIndex into v3");
-    let attr_overwrite = parsed_attr
-        .iter()
-        .enumerate()
-        .skip(seed_pos + 1)
-        .any(|(_, i)| i.op == Op::Store as u32 && i.operands.first() == Some(&v3_var_attr));
+        .any(|i| i.op == Op::Store as u32 && i.operands.get(1) == Some(&inst_bits));
     assert!(
-        attr_overwrite,
-        "explicit vertex attribute mapped to v3 must overwrite the InstanceIndex seed"
+        !dead_seed_stored,
+        "overwritten InstanceIndex seed store to v3 should be eliminated by intra-block SSA"
+    );
+    let attr_ch3_stored = parsed_attr
+        .iter()
+        .any(|i| {
+            i.op == Op::CompositeExtract as u32
+                && i.operands.get(3) == Some(&3)
+                && parsed_attr.iter().any(|c| {
+                    c.op == Op::Bitcast as u32
+                        && c.operands.get(2) == i.operands.get(1)
+                        && parsed_attr.iter().any(|s| {
+                            s.op == Op::Store as u32 && s.operands.get(1) == c.operands.get(1)
+                        })
+                })
+        });
+    assert!(
+        attr_ch3_stored,
+        "explicit vertex attribute channel 3 must be stored to v3"
     );
 }

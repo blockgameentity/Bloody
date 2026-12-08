@@ -183,6 +183,7 @@ impl<'a> Emitter<'a> {
                     }
                     _ => None,
                 };
+                self.flush_and_clear_ssa(b);
                 self.merge(b, i)?;
                 if let Some((leave, merge)) = bounded {
                     // `taken` is the back edge: while the budget holds, follow
@@ -203,6 +204,7 @@ impl<'a> Emitter<'a> {
             LaneExit::End => Exit::End,
             LaneExit::Indirect => Exit::Indirect,
         };
+        self.flush_and_clear_ssa(b);
         self.merge(b, i)?;
         match exit {
             Exit::Jump(target) => {
@@ -266,6 +268,7 @@ impl<'a> Emitter<'a> {
                 });
             }
         };
+        self.flush_and_clear_ssa(b);
         b.store(pc, value);
         let next = b.at(continue_at);
         b.branch(next);

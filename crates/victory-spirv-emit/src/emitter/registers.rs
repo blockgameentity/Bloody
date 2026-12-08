@@ -13,7 +13,112 @@ use victory_spirv::module::Id;
 
 use super::Emitter;
 
+/// Fixed slot count covering every `Reg`: 256 SGPRs + 256 VGPRs + SCC.
+const SSA_SLOTS: usize = 513;
+
+#[derive(Clone, Copy)]
+struct SsaEntry {
+    id: Id,
+    dirty: bool,
+}
+
+/// Intra-block SSA register cache for store-to-load forwarding and dead
+/// intra-block store elimination.
+///
+/// Indexed directly by register (`0..256` = SGPRs, `256..512` = VGPRs,
+/// `512` = SCC) for zero-hash O(1) lookup and O(touched) deterministic flush.
+/// Every cached `Id` is defined in a SPIR-V block dominating the current
+/// insertion point, and has type `i32` for `Reg::S`/`Reg::V` or `bool` for
+/// `Reg::Scc`.
+pub(crate) struct SsaCache {
+    slots: [Option<SsaEntry>; SSA_SLOTS],
+    touched: Vec<u16>,
+}
+
+impl SsaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: [None; SSA_SLOTS],
+            touched: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline]
+    fn index_of(reg: Reg) -> usize {
+        match reg {
+            Reg::S(n) => usize::from(n),
+            Reg::V(n) => 256 + usize::from(n),
+            Reg::Scc => 512,
+        }
+    }
+
+    #[inline]
+    fn reg_of(idx: u16) -> Reg {
+        match idx {
+            0..=255 => Reg::S(idx as u8),
+            256..=511 => Reg::V((idx - 256) as u8),
+            _ => Reg::Scc,
+        }
+    }
+
+    #[inline]
+    fn get(&self, reg: Reg) -> Option<Id> {
+        self.slots[Self::index_of(reg)].map(|e| e.id)
+    }
+
+    #[inline]
+    fn set_clean(&mut self, reg: Reg, id: Id) {
+        let idx = Self::index_of(reg);
+        if self.slots[idx].is_none() {
+            self.touched.push(idx as u16);
+        }
+        self.slots[idx] = Some(SsaEntry { id, dirty: false });
+    }
+
+    #[inline]
+    fn set_dirty(&mut self, reg: Reg, id: Id) {
+        let idx = Self::index_of(reg);
+        if let Some(existing) = self.slots[idx] {
+            if existing.id == id {
+                return;
+            }
+        } else {
+            self.touched.push(idx as u16);
+        }
+        self.slots[idx] = Some(SsaEntry { id, dirty: true });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for idx in self.touched.drain(..) {
+            self.slots[usize::from(idx)] = None;
+        }
+    }
+}
+
 impl<'a> Emitter<'a> {
+    /// Flushes all dirty deferred register stores to their function variables
+    /// and clears the intra-block SSA cache.
+    pub(crate) fn flush_and_clear_ssa(&mut self, b: &mut Builder) {
+        let len = self.ssa_cache.touched.len();
+        for k in 0..len {
+            let idx = self.ssa_cache.touched[k];
+            if let Some(entry) = self.ssa_cache.slots[usize::from(idx)].take()
+                && entry.dirty
+            {
+                let reg = SsaCache::reg_of(idx);
+                let var = self.var_of(b, reg);
+                b.store(var, entry.id);
+            }
+        }
+        self.ssa_cache.touched.clear();
+    }
+
+    /// Discards the intra-block SSA cache without flushing dirty stores (only
+    /// sound when the current path terminates the invocation, e.g. `s_endpgm`).
+    pub(crate) fn clear_ssa(&mut self) {
+        self.ssa_cache.clear();
+    }
+
     pub(crate) fn var_of(&mut self, b: &mut Builder, reg: Reg) -> Id {
         if let Some(&id) = self.vars.get(&reg) {
             return id;
@@ -32,17 +137,39 @@ impl<'a> Emitter<'a> {
         self.regs.get(&value).copied()
     }
 
+    /// Reads SCC as a `bool`, serving from the intra-block SSA cache when hit.
+    pub(crate) fn load_reg_scc(&mut self, b: &mut Builder) -> Id {
+        if let Some(id) = self.ssa_cache.get(Reg::Scc) {
+            return id;
+        }
+        let var = self.var_of(b, Reg::Scc);
+        let id = b.load(self.types.bool_, var);
+        self.ssa_cache.set_clean(Reg::Scc, id);
+        id
+    }
+
+    /// Reads a physical register as an `i32`, serving from the intra-block SSA
+    /// cache when hit.
+    pub(crate) fn load_reg_i32(&mut self, b: &mut Builder, reg: Reg) -> Id {
+        if reg == Reg::Scc {
+            let bit = self.load_reg_scc(b);
+            let one = b.constant_i32(1);
+            let zero = b.constant_i32(0);
+            return b.select(self.types.i32_, bit, one, zero);
+        }
+        if let Some(id) = self.ssa_cache.get(reg) {
+            return id;
+        }
+        let var = self.var_of(b, reg);
+        let id = b.load(self.types.i32_, var);
+        self.ssa_cache.set_clean(reg, id);
+        id
+    }
+
     /// The `i32` a value holds.
     pub(crate) fn load_i32(&mut self, b: &mut Builder, value: Value) -> Option<Id> {
         let reg = self.reg_of(value)?;
-        let var = self.var_of(b, reg);
-        if reg == Reg::Scc {
-            let bit = b.load(self.types.bool_, var);
-            let one = b.constant_i32(1);
-            let zero = b.constant_i32(0);
-            return Some(b.select(self.types.i32_, bit, one, zero));
-        }
-        Some(b.load(self.types.i32_, var))
+        Some(self.load_reg_i32(b, reg))
     }
 
     /// The `f32` a value holds, from its dword's bit pattern.
@@ -54,11 +181,10 @@ impl<'a> Emitter<'a> {
     /// The `bool` a value holds (SCC, or a dword's nonzero-ness).
     pub(crate) fn load_bit(&mut self, b: &mut Builder, value: Value) -> Option<Id> {
         let reg = self.reg_of(value)?;
-        let var = self.var_of(b, reg);
         if reg == Reg::Scc {
-            return Some(b.load(self.types.bool_, var));
+            return Some(self.load_reg_scc(b));
         }
-        let bits = b.load(self.types.i32_, var);
+        let bits = self.load_reg_i32(b, reg);
         let zero = b.constant_i32(0);
         Some(b.inotequal(self.types.bool_, bits, zero))
     }
@@ -73,11 +199,10 @@ impl<'a> Emitter<'a> {
     /// each arm means no future arm can forget it, and a store to a bool
     /// variable still goes through [`Self::store_bit`].
     pub(crate) fn store_i32(&mut self, b: &mut Builder, reg: Reg, value: Id) {
-        let var = self.var_of(b, reg);
         if reg == Reg::Scc {
             let zero = b.constant_i32(0);
             let bit = b.inotequal(self.types.bool_, value, zero);
-            b.store(var, bit);
+            self.ssa_cache.set_dirty(Reg::Scc, bit);
             return;
         }
         // The variable is `i32`; an arm that produced `u32` (or any other
@@ -85,7 +210,7 @@ impl<'a> Emitter<'a> {
         // bitcast rather than left for `spirv-val` to reject. Done here
         // because a register holds bits: no arm has to remember.
         let value = self.to_dword(b, value);
-        b.store(var, value);
+        self.ssa_cache.set_dirty(reg, value);
         self.clear_wave_mask(b, reg);
     }
 
@@ -114,7 +239,6 @@ impl<'a> Emitter<'a> {
 
     /// Writes a `bool` into a register.
     pub(crate) fn store_bit(&mut self, b: &mut Builder, reg: Reg, value: Id) {
-        let var = self.var_of(b, reg);
         if reg == Reg::Scc {
             // An SCC variable is `bool`; a caller holding a dword reaches
             // `store_i32`, which compares it. Here the value must already be
@@ -126,13 +250,13 @@ impl<'a> Emitter<'a> {
                 }
                 _ => value,
             };
-            b.store(var, value);
+            self.ssa_cache.set_dirty(Reg::Scc, value);
             return;
         }
         let one = b.constant_i32(1);
         let zero = b.constant_i32(0);
         let bits = b.select(self.types.i32_, value, one, zero);
-        b.store(var, bits);
+        self.ssa_cache.set_dirty(reg, bits);
     }
 
     /// Collects every SSA `Value` referenced as a dynamic offset or register-

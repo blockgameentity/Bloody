@@ -172,6 +172,7 @@ impl<'a> Emitter<'a> {
             active_count
         };
 
+        self.flush_and_clear_ssa(b);
         let uint_lbl = b.reserve_label().label;
         let float_lbl = b.reserve_label().label;
         let merge_lbl = b.reserve_label().label;
@@ -220,6 +221,7 @@ impl<'a> Emitter<'a> {
                 to_u += 1;
             }
         }
+        self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 
         // Floating-point / normalized path (`UNORM`, `SFLOAT`, `SRGB`, depth).
@@ -265,6 +267,7 @@ impl<'a> Emitter<'a> {
                 to_f += 1;
             }
         }
+        self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 
         b.label(merge_lbl);

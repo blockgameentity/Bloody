@@ -386,7 +386,8 @@ fn blocks_in_cycles(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
 
 impl<'a> Emitter<'a> {
     /// Emits `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`.
-    pub(crate) fn emit_workgroup_lds_barrier(&self, b: &mut Builder) {
+    pub(crate) fn emit_workgroup_lds_barrier(&mut self, b: &mut Builder) {
+        self.flush_and_clear_ssa(b);
         let scope = b.constant_u32(WORKGROUP);
         let semantics = b.constant_u32(ACQUIRE_RELEASE_WORKGROUP);
         b.control_barrier(scope, scope, semantics);

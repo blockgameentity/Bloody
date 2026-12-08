@@ -354,6 +354,7 @@ impl<'a> Emitter<'a> {
                     self.store_i32(b, dst_reg, zero_i);
                     let byte_pos = b.constant_u32(u32::from(k) * DWORD);
                     let in_stride = b.ult(self.types.bool_, byte_pos, span);
+                    self.flush_and_clear_ssa(b);
                     let then_blk = b.reserve_label();
                     let merge_blk = b.reserve_label();
                     b.selection_merge(merge_blk, 0);
@@ -365,6 +366,7 @@ impl<'a> Emitter<'a> {
                         b.iadd(self.types.u32_, offset, byte_pos)
                     };
                     self.guarded_load_u64(b, base_u64, dw_off, 1, |_| dst_reg)?;
+                    self.flush_and_clear_ssa(b);
                     b.branch(merge_blk);
                     b.label(merge_blk.label);
                 }
