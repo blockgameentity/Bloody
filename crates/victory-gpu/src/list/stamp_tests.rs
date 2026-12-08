@@ -1,0 +1,234 @@
+use super::*;
+
+/// A 32-byte slot in a 48-byte buffer, 8-aligned, holding a record we made
+/// (`+28` carries `SLOT_MARK`) over `fill`.
+fn owned_slot(mem: &mut [u8; 48], fill: u8) -> (u64, usize) {
+    mem.fill(fill);
+    let base = (mem.as_mut_ptr() as u64 + 7) & !7;
+    let at = (base - mem.as_ptr() as u64) as usize;
+    mem[at + 28..at + 32].copy_from_slice(&SLOT_MARK.to_le_bytes());
+    (base, at)
+}
+
+#[test]
+fn the_stamp_writes_the_size_address_and_slot_and_nothing_else() {
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0xA5);
+    write_words(base, 0x0123_4567_89ab_cdef, 0x40, 9);
+    let slot = &mem[at..at + 32];
+    assert_eq!(&slot[12..16], &0x40u32.to_le_bytes());
+    assert_eq!(&slot[16..24], &0x0123_4567_89ab_cdefu64.to_le_bytes());
+    assert_eq!(&slot[24..28], &9u32.to_le_bytes());
+    assert_eq!(&slot[28..32], &SLOT_MARK.to_le_bytes(), "the mark stays");
+    assert!(slot[..12].iter().all(|b| *b == 0xA5), "the record is the title's");
+}
+
+#[test]
+fn an_owed_slot_reads_the_stand_in_and_the_address_together() {
+    // What `stamp_slot` leaves for an owed texture: address, then slot 0.
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0xFF);
+    write_words(base, 0x7000_0000_1000, 0, 0);
+    let slot = &mem[at..at + 32];
+    assert_ne!(u64::from_le_bytes(slot[16..24].try_into().unwrap()), 0, "never published without an address");
+    assert_eq!(u32::from_le_bytes(slot[24..28].try_into().unwrap()), 0, "the stand-in");
+}
+
+/// `+0x4e9b4b2`: the title reused a freed descriptor page and its
+/// allocator's list node (`next = NULL`, then a pointer) now lies over
+/// `+24..+40` of a slot whose stale record still reads as a view. No
+/// stamp write may touch it: the texture slot used to land in `next`.
+#[test]
+fn a_slot_the_title_reused_for_a_list_node_is_left_alone() {
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0x5A);
+    mem[at + 24..at + 32].copy_from_slice(&0u64.to_le_bytes()); // node.next = NULL
+    let before = mem;
+    write_words(base, 0x7000_0000_1000, 0x40, 4);
+    tex_lazy::store_slot(base, 4);
+    assert_eq!(mem, before, "a NULL list pointer is not an owed stand-in");
+    mem[at + 16..at + 24].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes());
+    mem[at + 24..at + 32].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes()); // node over +16
+    let before = mem;
+    write_words(base, 0x7000_0000_1000, 0x40, 4);
+    assert_eq!(mem, before, "a pointer's high half is not the mark");
+}
+
+#[test]
+fn a_slot_that_is_not_a_view_is_left_alone() {
+    let mem = [0x11u8; 48];
+    let base = (mem.as_ptr() as u64 + 7) & !7;
+    assert_eq!(stamp_slot(base), Stamp::Nothing);
+    assert!(mem.iter().all(|b| *b == 0x11));
+}
+
+#[test]
+fn a_slot_whose_record_changed_before_stamp_is_left_alone() {
+    let mut slot = [0x5Au8; 40];
+    let base = (slot.as_mut_ptr() as u64 + 7) & !7;
+    let at = (base - slot.as_ptr() as u64) as usize;
+    // Write a view tag and inline constant descriptor at +0..+12, then pass
+    // a different `expected` record to simulate a concurrent guest overwrite.
+    let cbv = [0x4549_5676u32, 0x0010_0000, 0x4001_0000];
+    slot[at..at + 12].copy_from_slice(bytemuck::cast_slice(&cbv));
+    let expected = [0x4549_5676u32, 0x0020_0000, 0x4001_0000];
+    assert_eq!(stamp_slot_with(base, Some(expected)), Stamp::Nothing);
+    assert!(slot[at + 16..at + 28].iter().all(|&b| b == 0x5A));
+}
+
+#[test]
+fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
+    use crate::target::Plane;
+    let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
+    let r32_uint = crate::resource::ResourceDesc::sampled(42, 240, 135);
+    let r16_uint = crate::resource::ResourceDesc::sampled(57, 256, 256);
+    let r8_uint = crate::resource::ResourceDesc::sampled(62, 64, 64);
+    let rgba8_unorm = crate::resource::ResourceDesc::sampled(28, 256, 256);
+    let r32_float = crate::resource::ResourceDesc::sampled(41, 256, 256);
+    let r32_typeless = crate::resource::ResourceDesc::sampled(39, 240, 135).with_mips_and_flags(1, 0x4);
+    let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
+    assert_eq!(encode_tex_slot(0, Some(&r32_uint), Plane::Default, 0), 0);
+    assert_eq!(encode_tex_slot(0, Some(&d32_s8), Plane::Stencil, 22), 0);
+    assert_eq!(encode_tex_slot(17, Some(&r32_uint), Plane::Default, 0), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&r16_uint), Plane::Default, 0), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&r8_uint), Plane::Default, 0), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm), Plane::Default, 0), 17);
+    assert_eq!(encode_tex_slot(17, Some(&r32_float), Plane::Default, 0), 17);
+    assert_eq!(encode_tex_slot(17, None, Plane::Default, 0), 17);
+    // Typeless R32_TYPELESS (39) viewed as R32_UINT (42) sets UINT_IMAGE_BIT;
+    // viewed as R32_FLOAT (41) or default (0) stays float.
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 42), 19 | bit);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 41), 19);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 0), 19);
+    assert_eq!(encode_tex_slot(19, None, Plane::Default, 42), 19 | bit);
+    // Combined D32S8 target: Depth SRV stays float, Stencil SRV sets UINT_IMAGE_BIT.
+    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21), 23);
+    assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22), 24 | bit);
+    assert_eq!(encode_tex_slot(25, None, Plane::Stencil, 22), 25 | bit);
+    // UAV MipSlice extraction for TEXTURE2D (4) and TEXTURE2DARRAY (5).
+    assert_eq!(uav_first_mip(&[42, 4, 3, 0]), 3);
+    assert_eq!(uav_first_mip(&[42, 5, 2, 0]), 2);
+    assert_eq!(uav_first_mip(&[42, 1, 7, 0]), 0);
+}
+
+#[test]
+fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
+    use crate::descriptor::View;
+    use crate::resource::{ResourceDesc, create_committed, readback_test_descriptions};
+    use crate::target::Plane;
+
+    let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
+    let (heap, _) = readback_test_descriptions();
+    // R32_TYPELESS (39) with ALLOW_UNORDERED_ACCESS (0x4).
+    let desc = ResourceDesc::sampled(39, 256, 256).with_mips_and_flags(1, 0x4);
+    let mut tex: crate::object::This = std::ptr::null();
+    let iid = crate::object::guid(
+        0x696442be,
+        0xa72e,
+        0x4059,
+        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+    );
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &iid,
+        &mut tex,
+    );
+    assert_eq!(hr, 0);
+    let res = tex as usize;
+
+    // 1. View::Unordered with uav_desc[0] == 42 (R32_UINT) -> Set 2 slot | UINT_IMAGE_BIT.
+    crate::pipeline::vulkan::test_seed_storage_slot(res, 42, 77, Some(desc));
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0);
+    let mut uav_desc = [0u32; 10];
+    uav_desc[0] = 42;
+    uav_desc[1] = 4; // TEXTURE2D
+    crate::descriptor::test_record(base, View::Unordered(res, 0, Some(uav_desc)));
+    assert_eq!(stamp_slot(base), Stamp::Done);
+    let word6 = u32::from_le_bytes(mem[at + 24..at + 28].try_into().unwrap());
+    assert_eq!(word6, 77 | bit);
+
+    // 2. View::Shader with srv_desc[0] == 42 (R32_UINT) on R32_TYPELESS (39) -> Set 1 slot | UINT_IMAGE_BIT.
+    let mem_key = crate::resource::texture_memory(tex).map(|(p, d)| (p as usize, d));
+    crate::pipeline::vulkan::test_seed_sampled_slot_with(res, Plane::Default, 42, 88, mem_key);
+    let mut mem2 = [0u8; 48];
+    let (base2, at2) = owned_slot(&mut mem2, 0);
+    let mut srv_desc = [0u32; 10];
+    srv_desc[0] = 42;
+    srv_desc[1] = 4; // TEXTURE2D
+    crate::descriptor::test_record(base2, View::Shader(res, Some(srv_desc)));
+    assert_eq!(stamp_slot(base2), Stamp::Done);
+    let word6_srv = u32::from_le_bytes(mem2[at2 + 24..at2 + 28].try_into().unwrap());
+    assert_eq!(word6_srv, 88 | bit);
+
+    // 3. View::Placed(true, ...) texture UAV with R32_UINT (42) on R32_TYPELESS (39).
+    let placed_addr = 0x0000_5000_1000u64;
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`).
+    let res_words: [u32; 14] = unsafe { std::mem::transmute(desc) };
+    let mut view_words = [0u32; 16];
+    view_words[0] = 42; // R32_UINT
+    view_words[1] = 4; // TEXTURE2D
+    view_words[2] = 0; // MipSlice = 0
+    view_words[10] = placed_addr as u32;
+    view_words[11] = (placed_addr >> 32) as u32;
+    let placed_slot = victory_vulkan::pipeline::SAMPLED_COUNT / 2 + 5;
+    crate::pipeline::vulkan::test_seed_storage_placed_slot(placed_addr, 0, 42, placed_slot, desc);
+    let mut mem3 = [0u8; 48];
+    let (base3, at3) = owned_slot(&mut mem3, 0);
+    crate::descriptor::test_record(base3, View::Placed(true, res_words, view_words));
+    assert_eq!(stamp_slot(base3), Stamp::Done);
+    let word6_placed = u32::from_le_bytes(mem3[at3 + 24..at3 + 28].try_into().unwrap());
+    assert_eq!(word6_placed, placed_slot | bit);
+
+    crate::pipeline::vulkan::forget_texture_slots(res);
+    crate::pipeline::vulkan::forget_texture_slots(placed_addr as usize);
+    let release: extern "win64" fn(crate::object::This) -> u32 = unsafe {
+        let vtbl = *(tex as *const *const usize);
+        std::mem::transmute(*vtbl.add(2))
+    };
+    release(tex);
+}
+
+#[test]
+fn placed_texture_with_zero_dev_addr_owes_if_readable_and_retries_if_unmapped() {
+    use crate::descriptor::View;
+    use crate::resource::{ResourceDesc, hold_import, retire_imports};
+
+    let desc = ResourceDesc::sampled(28, 64, 64);
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`).
+    let res_words: [u32; 14] = unsafe { std::mem::transmute(desc) };
+
+    // 1. Valid CPU-readable host memory, forced to dev_addr == 0 via hold_import(..., 0, 0).
+    let tex_bytes = vec![0x55u8; 4096];
+    let readable_addr = tex_bytes.as_ptr() as u64;
+    hold_import(readable_addr, 4096, 0, 0);
+    let mut view_words = [0u32; 16];
+    view_words[0] = 28;
+    view_words[1] = 4; // TEXTURE2D
+    view_words[10] = readable_addr as u32;
+    view_words[11] = (readable_addr >> 32) as u32;
+    let mut mem = [0u8; 48];
+    let (base, _) = owned_slot(&mut mem, 0);
+    crate::descriptor::test_record(base, View::Placed(false, res_words, view_words));
+    let before = tex_lazy::refused_no_address();
+    assert_eq!(stamp_slot(base), Stamp::Owed);
+    assert_eq!(tex_lazy::refused_no_address(), before);
+    tex_lazy::retire_range(base, base + 32);
+    retire_imports(readable_addr, 4096);
+
+    // 2. High unmapped address with dev_addr == 0 -> Stamp::Retry (bounded retry).
+    let unmapped = 0x0000_7d00_dead_0000u64;
+    hold_import(unmapped, 4096, 0, 0);
+    view_words[10] = unmapped as u32;
+    view_words[11] = (unmapped >> 32) as u32;
+    let mut mem2 = [0u8; 48];
+    let (base2, _) = owned_slot(&mut mem2, 0);
+    crate::descriptor::test_record(base2, View::Placed(false, res_words, view_words));
+    assert_eq!(stamp_slot(base2), Stamp::Retry);
+    retire_imports(unmapped, 4096);
+}

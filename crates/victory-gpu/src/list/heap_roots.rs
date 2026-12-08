@@ -44,6 +44,13 @@ const WINDOW: usize = 8192;
 const FAST_WINDOW: usize = 1024;
 const FAST_MARGIN: usize = 4096;
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+/// Delay between fast retries of a placed texture whose host pages are not yet
+/// mapped/committed (or whose lazy worker is in retry cooldown).
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+/// Maximum fast retries per unchanged slot before falling back to background sweep.
+const MAX_RETRIES: u8 = 10;
+/// Cap on simultaneously tracked retry slots to bound memory.
+const RETRY_MOST: usize = 8192;
 
 fn fast_scan() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -79,6 +86,9 @@ struct Heap {
     last_sweep: Option<std::time::Instant>,
     /// Descriptor ranges written since the last publish, `(address, count)`.
     dirty: Vec<(u64, u32)>,
+    /// Bounded delayed retries for placed textures not yet mapped or in cooldown:
+    /// `slot_index -> (words, attempts, due_at)`.
+    retries: Option<rustc_hash::FxHashMap<usize, ([u32; 3], u8, std::time::Instant)>>,
     /// Too many writes to list: everything is looked at.
     rescan: bool,
 }
@@ -92,6 +102,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     high_written: 0,
     last_sweep: None,
     dirty: Vec::new(),
+    retries: None,
     rescan: false,
 });
 
@@ -138,6 +149,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
         high_written: 0,
         last_sweep: None,
         dirty: Vec::new(),
+        retries: None,
         rescan: true,
     };
     RANGE.0.store(start, Ordering::Relaxed);
@@ -159,6 +171,7 @@ pub(crate) fn retire(start: u64, count: u32) {
             high_written: 0,
             last_sweep: None,
             dirty: Vec::new(),
+            retries: None,
             rescan: false,
         };
         RANGE.0.store(0, Ordering::Relaxed);
@@ -236,6 +249,10 @@ impl Heap {
     /// The descriptors needing a stamp, found without making any image: it
     /// compares 12 bytes per descriptor, cheap enough for the lock.
     fn gather(&mut self) -> (Vec<Job>, usize) {
+        self.gather_at(std::time::Instant::now())
+    }
+
+    fn gather_at(&mut self, now: std::time::Instant) -> (Vec<Job>, usize) {
         let count = self.count as usize;
         if count == 0 || self.start == 0 {
             return (Vec::new(), 0);
@@ -249,7 +266,7 @@ impl Heap {
         if self.seen.len() != count {
             self.seen = vec![([0; 3], State::Open); count];
         }
-        self.reopen(std::mem::take(&mut *RETRY.lock()));
+        let reopened = self.reopen(std::mem::take(&mut *RETRY.lock()), readable);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
@@ -262,11 +279,21 @@ impl Heap {
                     ranges.push((first, end));
                 }
             }
+            for i in reopened {
+                ranges.push((i, i + 1));
+            }
+            if let Some(retries) = self.retries.as_ref() {
+                for (&i, &(_, _, due)) in retries {
+                    if i < readable && due <= now {
+                        self.seen[i].1 = State::Open;
+                        ranges.push((i, i + 1));
+                    }
+                }
+            }
             if fast_scan() {
-                let now = std::time::Instant::now();
                 let due = self
                     .last_sweep
-                    .is_none_or(|t| now.duration_since(t) >= SWEEP_INTERVAL);
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_INTERVAL);
                 if due {
                     self.last_sweep = Some(now);
                     let span = (self.high_written + FAST_MARGIN).min(readable).max(1);
@@ -290,14 +317,45 @@ impl Heap {
         (jobs, looked)
     }
 
-    /// Marks the descriptors at `slots` (addresses) as not stamped, so the
-    /// next look queues them again.
-    fn reopen(&mut self, slots: Vec<u64>) {
+    /// Marks the descriptors at `slots` (addresses) as not stamped and returns
+    /// their in-bounds indices so the next scan visits them immediately instead
+    /// of waiting for the round-robin cursor to wrap.
+    fn reopen(&mut self, slots: Vec<u64>, readable: usize) -> Vec<usize> {
+        let mut out = Vec::new();
         for at in slots {
             let i = (at.saturating_sub(self.start) / self.step) as usize;
-            if at >= self.start && let Some(seen) = self.seen.get_mut(i) {
+            if at >= self.start && i < readable && let Some(seen) = self.seen.get_mut(i) {
                 seen.1 = State::Open;
+                out.push(i);
             }
+        }
+        out
+    }
+
+    /// Schedules a bounded delayed retry for slot `i` carrying `words`.
+    /// Stops retrying after [`MAX_RETRIES`] consecutive attempts for the same
+    /// words so permanently unmapped slots do not spin forever.
+    fn record_retry(&mut self, i: usize, words: [u32; 3], now: std::time::Instant) {
+        let map = self.retries.get_or_insert_with(Default::default);
+        match map.get(&i).copied() {
+            Some((prev_words, attempts, _)) if prev_words == words => {
+                if attempts >= MAX_RETRIES {
+                    map.remove(&i);
+                } else {
+                    map.insert(i, (words, attempts + 1, now + RETRY_DELAY));
+                }
+            }
+            _ => {
+                if map.len() < RETRY_MOST {
+                    map.insert(i, (words, 1, now + RETRY_DELAY));
+                }
+            }
+        }
+    }
+
+    fn clear_retry(&mut self, i: usize) {
+        if let Some(map) = self.retries.as_mut() {
+            map.remove(&i);
         }
     }
 
@@ -358,14 +416,15 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         // so nothing has to be stamped into the title's memory for it. Falls
         // through to the stamp when the mirror is not open (the default).
         if mirror_index(start, job.i as u64 * step, step, &job.words) {
-            return (job.i, job.words, State::Done);
+            return (job.i, job.words, State::Done, false);
         }
-        let state = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
-            Stamp::Nothing => State::Open,
-            Stamp::Done => State::Done,
-            Stamp::Owed => State::Deferred,
+        let (state, retry) = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
+            Stamp::Nothing => (State::Open, false),
+            Stamp::Done => (State::Done, false),
+            Stamp::Owed => (State::Deferred, false),
+            Stamp::Retry => (State::Open, true),
         };
-        (job.i, job.words, state)
+        (job.i, job.words, state, retry)
     });
     let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
     let stamped = results.iter().filter(|r| r.2 != State::Open).count();
@@ -375,13 +434,19 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             let readable = crate::resource::readable_end(start)
                 .map_or(0, |end| (end.saturating_sub(start) / step.max(1)) as usize)
                 .min(count as usize);
-            for (i, words, state) in results {
+            let now = std::time::Instant::now();
+            for (i, words, state, retry) in results {
                 // Only commit `Done`/`Deferred` if the slot still carries the
                 // exact words we stamped; otherwise keep it `Open` for re-scan.
                 if state == State::Open || (i < readable && heap.read(i) == words) {
                     heap.seen[i] = (words, state);
                 } else {
                     heap.seen[i] = (words, State::Open);
+                }
+                if retry {
+                    heap.record_retry(i, words, now);
+                } else {
+                    heap.clear_retry(i);
                 }
             }
         }
@@ -416,101 +481,5 @@ pub(crate) fn word() -> Option<(u32, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn heap_over(mem: &[[u32; 8]]) -> Heap {
-        Heap {
-            start: mem.as_ptr() as u64,
-            count: mem.len() as u32,
-            step: 32,
-            seen: Vec::new(),
-            cursor: 0,
-            high_written: 0,
-            last_sweep: None,
-            dirty: Vec::new(),
-            rescan: true,
-        }
-    }
-
-    #[test]
-    fn gather_queues_new_and_changed_descriptors_only() {
-        let mem = vec![[0u32; 8]; 8];
-        let mut heap = heap_over(&mem);
-        let (jobs, looked) = heap.gather();
-        assert_eq!((looked, jobs.len()), (8, 8), "a first scan queues every slot");
-        // 2 was stamped, 5 got the stand-in and is owed an image, the rest hold nothing.
-        for j in &jobs {
-            let state = match j.i {
-                2 => State::Done,
-                5 => State::Deferred,
-                _ => State::Open,
-            };
-            heap.seen[j.i] = (j.words, state);
-        }
-        heap.dirty.push((heap.start, 8));
-        let (jobs, _) = heap.gather();
-        let again: Vec<usize> = jobs.iter().map(|j| j.i).collect();
-        assert!(!again.contains(&2) && !again.contains(&5), "stamped and owed ones are left alone: {again:?}");
-        assert_eq!(again.len(), 6, "the empty slots are tried again");
-    }
-
-    #[test]
-    fn a_scan_reports_the_highest_descriptor_that_holds_anything() {
-        let mut mem = vec![[0u32; 8]; 16];
-        mem[9][1] = 7;
-        mem[3][0] = 1;
-        let mut heap = heap_over(&mem);
-        let _ = heap.gather();
-        let fields = crate::counters::fields();
-        let high = fields.iter().find(|(n, _)| n == "heap.nonzero_high").map(|(_, v)| *v);
-        assert_eq!(high, Some(10), "index 9 is the last one set, so ten descriptors reach it");
-    }
-
-    #[test]
-    fn a_rewritten_descriptor_is_queued_again() {
-        let mut mem = vec![[0u32; 8]; 4];
-        let mut heap = heap_over(&mem);
-        let (jobs, _) = heap.gather();
-        for j in &jobs {
-            heap.seen[j.i] = (j.words, State::Deferred);
-        }
-        mem[1][1] = 9;
-        heap.dirty.push((heap.start, 4));
-        let (jobs, _) = heap.gather();
-        assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [1]);
-    }
-
-    #[test]
-    fn a_descriptor_whose_texture_was_not_made_is_looked_at_again() {
-        let mem = vec![[0u32; 8]; 4];
-        let mut heap = heap_over(&mem);
-        let (jobs, _) = heap.gather();
-        for j in &jobs {
-            heap.seen[j.i] = (j.words, State::Deferred);
-        }
-        heap.dirty.clear();
-        let slot2 = heap.start + 2 * heap.step;
-        heap.reopen(vec![slot2, heap.start - 32, heap.start + 99 * heap.step]);
-        let (jobs, _) = heap.gather();
-        assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [2], "only the slot given back, others outside the heap ignored");
-    }
-
-    #[test]
-    fn retiring_matching_heap_clears_range_and_resets_state() {
-        let mem = vec![[0u32; 8]; 4];
-        let start = mem.as_ptr() as u64;
-        {
-            let mut heap = HEAP.lock();
-            *heap = heap_over(&mem);
-            RANGE.0.store(start, Ordering::Relaxed);
-            RANGE.1.store(start + 4 * 32, Ordering::Relaxed);
-        }
-        retire(start, 99);
-        assert_eq!(RANGE.0.load(Ordering::Relaxed), start, "mismatched count stays");
-        retire(start, 4);
-        assert_eq!(RANGE.0.load(Ordering::Relaxed), 0);
-        assert_eq!(RANGE.1.load(Ordering::Relaxed), 0);
-        assert_eq!(HEAP.lock().start, 0);
-    }
-}
+#[path = "heap_roots_tests.rs"]
+mod tests;

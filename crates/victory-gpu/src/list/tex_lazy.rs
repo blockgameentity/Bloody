@@ -68,6 +68,10 @@ pub(super) struct Want {
     pub plane: crate::target::Plane,
     /// Typed DXGI view format (`view_words[0]`, `0` = resource default).
     pub view_dxgi: u32,
+    /// Whether the descriptor slot carries a non-zero device address at `+16`.
+    /// Placed textures whose host memory is CPU-readable can be bound into
+    /// Set 1 even when `dev_addr == 0` (`image_sample` only reads `word6`).
+    pub expect_dev_addr: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,10 +89,25 @@ struct Entry {
 /// What [`Wants::owe`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Owe {
-    /// The same texture is already owed (or failed a moment ago).
+    /// The same texture is already queued or being made by a worker.
     Pending,
+    /// The same texture failed recently and is waiting out [`RETRY_AFTER`].
+    Cooldown,
     /// Newly queued, or queued again with another texture.
     Queued,
+}
+
+/// Result of asking [`owe`] to queue a placed texture for a worker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OweOutcome {
+    /// Queued or already being made by a worker; slot carries `OWED_QWORD`.
+    Owed,
+    /// Valid host address (`>= 0x10000`) not yet mapped/committed, or in retry
+    /// cooldown after a failed build: caller should schedule a bounded retry.
+    Retry,
+    /// No usable address (e.g. null descriptor `< 0x10000`) or slot no longer
+    /// matches `want.words`: do not retry.
+    Refused,
 }
 
 /// What [`Wants::finish`] found.
@@ -133,7 +152,7 @@ impl Wants {
             Some(e) if e.want == want => match e.phase {
                 Phase::Queued | Phase::Making => return Owe::Pending,
                 Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => {
-                    return Owe::Pending;
+                    return Owe::Cooldown;
                 }
                 Phase::Failed(_) => {
                     e.phase = Phase::Queued;
@@ -371,16 +390,29 @@ pub(crate) fn retire_range(start: u64, end: u64) {
     }
 }
 
-/// Slot `slot` (its address already stamped as `dev_addr`) is owed the texture
-/// `want`: stores the stand-in and queues it. `false` = not owed, the caller
-/// stamps it as nothing: the descriptor has no address (H1), so nothing is
-/// published for it that a worker would later complete.
-pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
+/// Whether `addr` is a non-null host address inside a currently readable
+/// mapping (`sampled_placed_view` checks exact mip byte bounds before reading).
+pub(super) fn host_addr_readable(addr: u64) -> bool {
+    addr >= 0x10000 && crate::resource::readable_end(addr).is_some()
+}
+
+/// Slot `slot` is owed the texture `want`: stores the stand-in and queues it.
+/// When `dev_addr == 0`, a placed texture whose host address (`want.addr`) is
+/// valid and CPU-readable is still queued (`image_sample` only reads `word6`);
+/// an unmapped host address (`>= 0x10000`) returns [`OweOutcome::Retry`] so
+/// `heap_roots` can revisit it when pages commit, while a null address
+/// (`< 0x10000`) returns [`OweOutcome::Refused`].
+pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
     if dev_addr == 0 {
-        NO_ADDRESS.fetch_add(1, Relaxed);
-        return false;
+        if want.addr < 0x10000 {
+            NO_ADDRESS.fetch_add(1, Relaxed);
+            return OweOutcome::Refused;
+        }
+        if !host_addr_readable(want.addr) {
+            NO_ADDRESS.fetch_add(1, Relaxed);
+            return OweOutcome::Retry;
+        }
     }
-    debug_assert_ne!(dev_addr, 0, "an owed descriptor always carries its address");
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
         let count = workers();
@@ -403,7 +435,7 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
     let result = {
         let mut state = STATE.lock();
         if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
-            return false;
+            return OweOutcome::Refused;
         }
         let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
         let result = wants.owe(slot, want, Instant::now(), &mut dropped);
@@ -411,7 +443,9 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
         // saying "owed" and the stand-in going in. Mark +24..+32 owed so
         // `cas_slot_from_owed` sees the title reusing the page (a list node
         // over +24) even when it leaves +0..+12 alone.
-        clear_slot_qword(slot);
+        if result != Owe::Cooldown {
+            clear_slot_qword(slot);
+        }
         let queued = wants.queued() as u64;
         NOW.store(queued, Relaxed);
         HIGH.fetch_max(queued, Relaxed);
@@ -427,7 +461,11 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> bool {
             super::heap_roots::retry(slot);
         }
     }
-    true
+    if result == Owe::Cooldown {
+        OweOutcome::Retry
+    } else {
+        OweOutcome::Owed
+    }
 }
 
 fn run() {
@@ -493,7 +531,7 @@ fn make(slot: u64, want: Want) {
             } else {
                 // SAFETY: the descriptor slot, 8 bytes at `+16`.
                 let address = unsafe { ((slot + 16) as *const u64).read_unaligned() };
-                if address == 0 {
+                if want.expect_dev_addr && address == 0 {
                     ZERO_ADDRESS.fetch_add(1, Relaxed);
                     tracing::warn!(
                         slot = format_args!("{slot:#x}"),
@@ -533,148 +571,5 @@ fn make(slot: u64, want: Want) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn want(addr: u64) -> Want {
-        Want {
-            addr,
-            desc: ResourceDesc::from_words([0; 14]),
-            words: [1, addr as u32, 0],
-            first: 0,
-            plane: crate::target::Plane::Default,
-            view_dxgi: 0,
-        }
-    }
-
-    #[test]
-    fn newest_is_made_first_and_a_made_want_is_gone() {
-        let mut w = Wants::new(8);
-        let now = Instant::now();
-        let mut dropped = vec![];
-        for i in 1..=3u64 {
-            assert_eq!(w.owe(i * 32, want(i), now, &mut dropped), Owe::Queued);
-        }
-        let (slot, got) = w.take().unwrap();
-        assert_eq!((slot, got.addr), (96, 3), "newest first");
-        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
-        assert_eq!(w.queued(), 2);
-        assert!(w.take().is_some() && w.take().is_some() && w.take().is_none());
-    }
-
-    #[test]
-    fn asking_again_for_the_same_texture_queues_nothing() {
-        let mut w = Wants::new(8);
-        let now = Instant::now();
-        let mut dropped = vec![];
-        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Queued);
-        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Pending);
-        let (slot, got) = w.take().unwrap();
-        assert_eq!(
-            w.owe(32, want(1), now, &mut dropped),
-            Owe::Pending,
-            "being made"
-        );
-        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
-        assert_eq!(w.queued(), 0);
-    }
-
-    #[test]
-    fn a_rewritten_descriptor_supersedes_the_want_being_made() {
-        let mut w = Wants::new(8);
-        let now = Instant::now();
-        let mut dropped = vec![];
-        w.owe(32, want(1), now, &mut dropped);
-        let (slot, old) = w.take().unwrap();
-        assert_eq!(
-            w.owe(32, want(2), now, &mut dropped),
-            Owe::Queued,
-            "another texture in the slot"
-        );
-        assert_eq!(
-            w.finish(slot, &old, true, now),
-            Finish::Superseded,
-            "the old image is not stored"
-        );
-        let (_, new) = w.take().unwrap();
-        assert_eq!(new.addr, 2);
-        assert_eq!(w.finish(slot, &new, true, now), Finish::Write);
-    }
-
-    #[test]
-    fn past_the_cap_the_oldest_wants_are_dropped() {
-        let mut w = Wants::new(3);
-        let now = Instant::now();
-        let mut dropped = vec![];
-        for i in 1..=5u64 {
-            w.owe(i * 32, want(i), now, &mut dropped);
-        }
-        assert_eq!(dropped, [32, 64], "the first two asked");
-        assert_eq!(w.queued(), 3);
-        let mut taken = vec![];
-        while let Some((s, _)) = w.take() {
-            taken.push(s);
-        }
-        assert_eq!(taken, [160, 128, 96]);
-        // A dropped slot can ask again.
-        assert_eq!(w.owe(32, want(1), now, &mut dropped), Owe::Queued);
-    }
-
-    #[test]
-    fn a_failed_want_waits_before_it_is_asked_again() {
-        let mut w = Wants::new(8);
-        let t0 = Instant::now();
-        let mut dropped = vec![];
-        w.owe(32, want(1), t0, &mut dropped);
-        let (slot, got) = w.take().unwrap();
-        assert_eq!(w.finish(slot, &got, false, t0), Finish::Failed);
-        assert_eq!(w.owe(32, want(1), t0, &mut dropped), Owe::Pending);
-        assert_eq!(
-            w.owe(32, want(1), t0 + RETRY_AFTER, &mut dropped),
-            Owe::Queued
-        );
-        assert_eq!(w.queued(), 1);
-    }
-
-    #[test]
-    fn a_descriptor_without_an_address_is_never_owed() {
-        let before = NO_ADDRESS.load(Relaxed);
-        assert!(!owe(0x1000, want(1), 0), "address 0: not deferred");
-        assert_eq!(NO_ADDRESS.load(Relaxed), before + 1);
-        assert!(
-            STATE.lock().as_ref().is_none_or(|w| w.queued() == 0),
-            "nothing was queued for it"
-        );
-    }
-
-    #[test]
-    fn storing_the_slot_touches_only_its_own_four_bytes() {
-        let mut slot = [0xAAu8; 40];
-        let base = (slot.as_mut_ptr() as u64 + 7) & !7;
-        let start = (base - slot.as_ptr() as u64) as usize;
-        let mark = super::super::stamp::SLOT_MARK.to_le_bytes();
-        slot[start + 28..start + 32].copy_from_slice(&mark);
-        store_slot(base, 0x1234_5678);
-        let words: &[u8] = &slot[start..start + 32];
-        assert_eq!(&words[24..28], &0x1234_5678u32.to_le_bytes());
-        assert_eq!(&words[28..32], &mark, "the mark stays");
-        assert!(words[..24].iter().all(|b| *b == 0xAA), "no other byte changed");
-    }
-
-    #[test]
-    fn retiring_a_heap_range_drops_only_slots_in_that_range() {
-        let mut w = Wants::new(8);
-        let now = Instant::now();
-        let mut dropped = vec![];
-        w.owe(0x1000_0000, want(1), now, &mut dropped);
-        w.owe(0x1000_0020, want(2), now, &mut dropped);
-        w.owe(0x2000_0000, want(3), now, &mut dropped);
-        assert_eq!(w.queued(), 3);
-        w.retire_range(0x1000_0000, 0x1000_0100);
-        assert_eq!(w.queued(), 1);
-        let (slot, got) = w.take().unwrap();
-        assert_eq!(slot, 0x2000_0000);
-        assert_eq!(w.finish(0x1000_0000, &want(1), true, now), Finish::Superseded);
-        assert_eq!(w.finish(slot, &got, true, now), Finish::Write);
-    }
-}
+#[path = "tex_lazy_tests.rs"]
+mod tests;
