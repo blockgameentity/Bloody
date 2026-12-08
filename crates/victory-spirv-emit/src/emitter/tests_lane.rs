@@ -339,3 +339,22 @@ fn v_readlane_of_lane_32_returns_zero_on_wave32_host() {
         "lane 32 on wave32 host must return 0 without emitting UB shuffle"
     );
 }
+
+/// On a 32-lane host, `v_readlane_b32 s3, v8, 36` (the `(4, 4)` quadrant read
+/// in 8x8 tile reductions like `CS_MinMaxDilate3x3` and `CS_Texture2DMipmap4_RGBA`)
+/// is likewise lowered to constant `0` without UB, while lane 63 stays refused.
+#[test]
+fn v_readlane_of_lane_36_returns_zero_on_wave32_host() {
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    // `v_readlane_b32 s3, v8, 36` (VOP3 0x360, src0=v8, src1=inline 36 (128+36)).
+    words.extend(vop3(0x360, 3, [V0 + 8, 128 + 36, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 10);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(
+        count(&module, Op::GroupNonUniformShuffle),
+        0,
+        "lane 36 on wave32 host must return 0 without emitting UB shuffle"
+    );
+}

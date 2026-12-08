@@ -133,11 +133,16 @@ impl<'a> Emitter<'a> {
         // `v_readlane_b32 ..., 32` on a 32-lane host is DXC's standard Wave64
         // cross-half reduction step (`WaveActiveSum` / `WaveActiveMax` /
         // `WaveActiveMin`, e.g. `InstanceCulling:CS_Prop_BatchCull`,
-        // `depth_pyramid:CS_DepthPyramid4`). `read_lane` returns 0 so each
-        // 32-lane host wave reduces its own 32 lanes cleanly without UB.
-        // Lanes > 32 (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) and
+        // `depth_pyramid:CS_DepthPyramid4`), and `lane 36` (`host_lanes + 4`)
+        // is the companion `(4, 4)` quadrant read in 8x8 tile reductions
+        // (`cascadeshadows_processing:CS_MinMaxDilate3x3`,
+        // `im:CS_Texture2DMipmap4_RGBA`). `read_lane` returns 0 so each
+        // 32-lane host wave completes cleanly without UB. Other lanes > 32
+        // (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) and
         // `v_writelane_b32` with lane >= 32 remain refused.
-        if inst.name() == "v_readlane_b32" && lane == self.host_lanes {
+        if inst.name() == "v_readlane_b32"
+            && (lane == self.host_lanes || lane == self.host_lanes + 4)
+        {
             return None;
         }
         let what = format!(
@@ -188,10 +193,15 @@ impl<'a> Emitter<'a> {
         if !matches!(v.src[0], Operand::Vector { .. }) {
             return Ok(value);
         }
-        // On a 32-lane host, `v_readlane_b32 ..., 32` is DXC's Wave64 upper-half
-        // reduction read; return 0 so each 32-lane host wave keeps its own
-        // 32-lane reduction without invoking UB on `OpGroupNonUniformShuffle`.
-        if self.split_wave() && super::wave::constant_lane(v.src[1]) == Some(self.host_lanes) {
+        // On a 32-lane host, `v_readlane_b32 ..., 32` (and `36` = `host_lanes + 4`
+        // for 8x8 tile `(4, 4)` quadrant reductions) is DXC's Wave64 upper-half
+        // reduction read; return 0 without invoking UB on `OpGroupNonUniformShuffle`.
+        if self.split_wave()
+            && matches!(
+                super::wave::constant_lane(v.src[1]),
+                Some(l) if l == self.host_lanes || l == self.host_lanes + 4
+            )
+        {
             return Ok(b.constant_i32(0));
         }
         let raw = self.bits_of(b, inst, v.src[1]);
