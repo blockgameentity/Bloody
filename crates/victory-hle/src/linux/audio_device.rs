@@ -6,7 +6,7 @@
 //! enumeration and switching (`select_output_device`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ use ringbuf::traits::Consumer;
 use super::audio_mix::{Layout, WavWriter};
 use super::audio_out::{CallbackState, hardware_silenced};
 
+const STREAM_FAULT_THRESHOLD: u32 = 3;
+
 enum DeviceCmd {
     Open {
         requested: Option<String>,
@@ -25,6 +27,39 @@ enum DeviceCmd {
     Close {
         reply: mpsc::Sender<()>,
     },
+    StreamFault {
+        gen_id: u64,
+    },
+}
+
+/// Rate-limits `cpal` stream error callbacks (such as `alsa::poll() returned POLLERR`
+/// during teardown/unplug) and triggers at most one stream recovery per generation.
+#[derive(Default)]
+struct StreamErrorGuard {
+    count: AtomicU32,
+    escalated: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultAction {
+    LogAndContinue,
+    DropAndRecover,
+    Suppress,
+}
+
+impl StreamErrorGuard {
+    fn on_error(&self) -> FaultAction {
+        let prev = self.count.fetch_add(1, Ordering::Relaxed);
+        if prev == 0 {
+            FaultAction::LogAndContinue
+        } else if prev + 1 >= STREAM_FAULT_THRESHOLD
+            && !self.escalated.swap(true, Ordering::AcqRel)
+        {
+            FaultAction::DropAndRecover
+        } else {
+            FaultAction::Suppress
+        }
+    }
 }
 
 pub(super) struct DeviceHost {
@@ -34,16 +69,29 @@ pub(super) struct DeviceHost {
 impl DeviceHost {
     pub(super) fn start(cb: Arc<Mutex<CallbackState>>) -> Self {
         let (tx, rx) = mpsc::channel::<DeviceCmd>();
+        let fault_tx = tx.clone();
         let _ = std::thread::Builder::new()
             .name("audio-device".into())
             .spawn(move || {
                 let mut active: Option<cpal::Stream> = None;
+                let mut fallback_quit: Option<Arc<AtomicBool>> = None;
+                let mut last_requested: Option<String> = None;
+                let mut gen_id: u64 = 0;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         DeviceCmd::Open { requested, reply } => {
-                            // Drop previous stream before opening the replacement.
+                            gen_id = gen_id.wrapping_add(1);
+                            if let Some(q) = fallback_quit.take() {
+                                q.store(true, Ordering::Release);
+                            }
                             drop(active.take());
-                            match open_cpal_stream(requested.as_deref(), Arc::clone(&cb)) {
+                            last_requested = requested.clone();
+                            match open_cpal_stream(
+                                requested.as_deref(),
+                                Arc::clone(&cb),
+                                fault_tx.clone(),
+                                gen_id,
+                            ) {
                                 Ok((stream, name, rate, layout)) => {
                                     active = Some(stream);
                                     let _ = reply.send(Ok((name, rate, layout)));
@@ -54,10 +102,41 @@ impl DeviceHost {
                             }
                         }
                         DeviceCmd::Close { reply } => {
+                            gen_id = gen_id.wrapping_add(1);
+                            if let Some(q) = fallback_quit.take() {
+                                q.store(true, Ordering::Release);
+                            }
                             drop(active.take());
                             let _ = reply.send(());
                         }
+                        DeviceCmd::StreamFault { gen_id: fault_gen } => {
+                            if fault_gen != gen_id {
+                                continue;
+                            }
+                            gen_id = gen_id.wrapping_add(1);
+                            // Drop the faulted ALSA/PipeWire stream immediately so POLLERR stops spinning.
+                            drop(active.take());
+                            match open_cpal_stream(
+                                last_requested.as_deref(),
+                                Arc::clone(&cb),
+                                fault_tx.clone(),
+                                gen_id,
+                            ) {
+                                Ok((stream, name, rate, _layout)) => {
+                                    active = Some(stream);
+                                    tracing::info!(device = %name, rate, "reopened audio output after stream fault");
+                                }
+                                Err(why) => {
+                                    tracing::warn!(%why, "audio stream recovery failed; switching to real-time discard clock");
+                                    let rate = cb.lock().sample_rate.max(1);
+                                    fallback_quit = Some(spawn_discard_clock(Arc::clone(&cb), rate));
+                                }
+                            }
+                        }
                     }
+                }
+                if let Some(q) = fallback_quit.take() {
+                    q.store(true, Ordering::Release);
                 }
                 drop(active);
             });
@@ -140,6 +219,8 @@ pub(super) fn env_muted() -> bool {
 fn open_cpal_stream(
     requested: Option<&str>,
     cb: Arc<Mutex<CallbackState>>,
+    fault_tx: mpsc::Sender<DeviceCmd>,
+    gen_id: u64,
 ) -> Result<(cpal::Stream, String, u32, Layout), String> {
     let host = cpal::default_host();
     let device = match requested {
@@ -181,10 +262,21 @@ fn open_cpal_stream(
     }
     let ch = usize::from(config.channels).max(1);
     let layout = Layout::from_channels(ch);
-    let fail = |why| tracing::warn!(%why, "the sound stream stopped");
+    let guard = Arc::new(StreamErrorGuard::default());
+    let fail = move |why: cpal::StreamError| match guard.on_error() {
+        FaultAction::LogAndContinue => {
+            tracing::warn!(%why, "audio stream error (retrying before recovery)");
+        }
+        FaultAction::DropAndRecover => {
+            tracing::warn!(%why, "audio stream repeated errors; recovering stream");
+            let _ = fault_tx.send(DeviceCmd::StreamFault { gen_id });
+        }
+        FaultAction::Suppress => {}
+    };
     let build_for_fmt = |cfg: &cpal::StreamConfig| match format {
         cpal::SampleFormat::F32 => {
             let cb = Arc::clone(&cb);
+            let fail = fail.clone();
             device.build_output_stream(
                 cfg,
                 move |out: &mut [f32], _| write_cpal_block(&cb, ch, out, |s| s, 0.0f32),
@@ -194,6 +286,7 @@ fn open_cpal_stream(
         }
         cpal::SampleFormat::I32 => {
             let cb = Arc::clone(&cb);
+            let fail = fail.clone();
             device.build_output_stream(
                 cfg,
                 move |out: &mut [i32], _| {
@@ -211,6 +304,7 @@ fn open_cpal_stream(
         }
         cpal::SampleFormat::U16 => {
             let cb = Arc::clone(&cb);
+            let fail = fail.clone();
             device.build_output_stream(
                 cfg,
                 move |out: &mut [u16], _| {
@@ -228,6 +322,7 @@ fn open_cpal_stream(
         }
         _ => {
             let cb = Arc::clone(&cb);
+            let fail = fail.clone();
             device.build_output_stream(
                 cfg,
                 move |out: &mut [i16], _| {
@@ -313,4 +408,20 @@ pub(super) fn spawn_discard_clock(
             }
         });
     quit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_error_guard_rate_limits_and_escalates_once() {
+        let guard = StreamErrorGuard::default();
+        assert_eq!(guard.on_error(), FaultAction::LogAndContinue);
+        assert_eq!(guard.on_error(), FaultAction::Suppress);
+        assert_eq!(guard.on_error(), FaultAction::DropAndRecover);
+        for _ in 0..100 {
+            assert_eq!(guard.on_error(), FaultAction::Suppress);
+        }
+    }
 }
