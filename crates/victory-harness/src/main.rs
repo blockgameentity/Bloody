@@ -10,9 +10,11 @@ use victory_core::scenario;
 
 mod bisect_blank;
 mod bisect_hidden;
+mod bisect_world;
 mod budget;
 mod cli;
 mod collector;
+mod contact_sheet;
 mod data_dir;
 mod env_banner;
 mod gpu_bisect;
@@ -220,6 +222,12 @@ fn run() -> Result<()> {
     }
     if options.bisect_hidden.is_some() {
         return bisect_hidden::run(&options, budget.max_rss << 20);
+    }
+    if options.bisect_world {
+        let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;
+        let res = bisect_world::run(&options, budget.max_rss << 20);
+        drop(place);
+        return res;
     }
     if options.bisect_blank {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;

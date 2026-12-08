@@ -171,8 +171,12 @@ pub struct Options {
     pub bisect_bad: String,
     /// Isolate the GPU commands whose removal clears a failing run.
     pub bisect_gpu: bool,
+    /// Run the 3D world visibility bisect ladder (`--bisect-world`).
+    pub bisect_world: bool,
     /// Stop cleanly as soon as the title presents frame N (`--until-frame N`).
     pub until_frame: Option<u64>,
+    /// Stop cleanly once N 3D world frames have presented (`--stop-on-world N`).
+    pub stop_on_world: Option<u64>,
     /// Cap draws per render pass (`--draw-limit N`, child `VICTORY_DRAW_LIMIT=N`).
     pub draw_limit: Option<usize>,
     /// Also dump offscreen pass targets alongside `current.png` (`--dump-passes`).
@@ -257,7 +261,9 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         bisect: None,
         bisect_bad: "HEAD".to_owned(),
         bisect_gpu: false,
+        bisect_world: false,
         until_frame: None,
+        stop_on_world: None,
         draw_limit: None,
         dump_passes: false,
         warm_from: None,
@@ -359,6 +365,17 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--trace-dt" => options.trace_dt = true,
             "--bisect-blank" => options.bisect_blank = true,
+            "--bisect-world" => options.bisect_world = true,
+            "--stop-on-world" => {
+                let n = value("--stop-on-world")?;
+                let frames: u64 = n.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--stop-on-world wants a positive frame count, not `{n}`")
+                })?;
+                if frames == 0 {
+                    anyhow::bail!("--stop-on-world wants a positive frame count (>= 1)");
+                }
+                options.stop_on_world = Some(frames);
+            }
             "--bisect-hidden" => {
                 let spec = value("--bisect-hidden")?;
                 options.bisect_hidden = Some(if spec == "default" {
@@ -431,8 +448,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH|latest] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] \
-                     [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;...] \
+                     [--warm-from PATH|latest] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
+                     [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"
                 );
                 std::process::exit(EXIT_OK);
@@ -449,10 +466,11 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
     let modes = usize::from(options.bisect_blank)
         + usize::from(options.bisect_hidden.is_some())
         + usize::from(options.bisect.is_some())
-        + usize::from(options.bisect_gpu);
+        + usize::from(options.bisect_gpu)
+        + usize::from(options.bisect_world);
     if modes > 1 {
         anyhow::bail!(
-            "--bisect, --bisect-gpu, --bisect-blank and --bisect-hidden are separate modes"
+            "--bisect, --bisect-gpu, --bisect-blank, --bisect-hidden and --bisect-world are separate modes"
         );
     }
     if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
@@ -479,114 +497,5 @@ pub fn duration_of(what: &str, text: &str) -> Result<Duration> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn watch_spec_parses_absolute_and_rva() {
-        assert_eq!(
-            WatchSpec::parse("0x1471c1560").unwrap(),
-            WatchSpec::Absolute(0x1471c1560)
-        );
-        assert_eq!(WatchSpec::parse("+0x1234").unwrap(), WatchSpec::Rva(0x1234));
-        assert_eq!(
-            WatchSpec::Rva(0x100).resolve(Some(0x140000000)),
-            Some(0x140000100)
-        );
-        assert_eq!(WatchSpec::Rva(0x100).resolve(None), None);
-    }
-
-    #[test]
-    fn a_window_run_is_one_at_a_time() {
-        let args = |extra: &[&str]| {
-            extra
-                .iter()
-                .chain(["--", "true"].iter())
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>()
-                .into_iter()
-        };
-        assert!(parse(args(&["--window"])).unwrap().window);
-        assert!(!parse(args(&[])).unwrap().window);
-        assert!(parse(args(&["--window", "--parallel", "1"])).is_ok());
-        let refused = parse(args(&["--window", "--parallel", "2"])).err().unwrap();
-        assert!(refused.to_string().contains("one at a time"), "{refused}");
-    }
-
-    #[test]
-    fn bisect_modes_parse_and_cannot_be_combined() {
-        let args = |mode: &str| {
-            vec![
-                std::ffi::OsString::from(if mode == "--bisect" { "HEAD~1" } else { mode }),
-                std::ffi::OsString::from("--"),
-                std::ffi::OsString::from("true"),
-            ]
-        };
-        assert_eq!(
-            parse(
-                [
-                    std::ffi::OsString::from("--bisect"),
-                    std::ffi::OsString::from("HEAD~1"),
-                    std::ffi::OsString::from("--"),
-                    std::ffi::OsString::from("true")
-                ]
-                .into_iter()
-            )
-            .unwrap()
-            .bisect
-            .as_deref(),
-            Some("HEAD~1")
-        );
-        assert!(parse(args("--bisect-gpu").into_iter()).unwrap().bisect_gpu);
-        let combined = vec![
-            std::ffi::OsString::from("--bisect-gpu"),
-            std::ffi::OsString::from("--bisect-blank"),
-            std::ffi::OsString::from("--"),
-            std::ffi::OsString::from("true"),
-        ];
-        assert!(parse(combined.into_iter()).is_err());
-    }
-
-    #[test]
-    fn duration_of_accepts_fractions_and_rejects_negatives() {
-        assert_eq!(
-            duration_of("--stall", "0.25").unwrap(),
-            Duration::from_millis(250)
-        );
-        assert!(duration_of("--stall", "-1").is_err());
-        assert!(duration_of("--stall", "nan").is_err());
-    }
-
-    #[test]
-    fn warm_seed_golden_and_speed_flags_parse() {
-        let args = [
-            "--warm-from",
-            "/tmp/prev-soak",
-            "--seed-data",
-            "/tmp/seed",
-            "--golden",
-            "/tmp/ref.png",
-            "--speed",
-            "2",
-            "--",
-            "true",
-        ]
-        .into_iter()
-        .map(std::ffi::OsString::from);
-        let opts = parse(args).unwrap();
-        assert_eq!(
-            opts.warm_from.as_deref(),
-            Some(std::path::Path::new("/tmp/prev-soak"))
-        );
-        assert_eq!(
-            opts.seed_data.as_deref(),
-            Some(std::path::Path::new("/tmp/seed"))
-        );
-        assert_eq!(
-            opts.golden.as_deref(),
-            Some(std::path::Path::new("/tmp/ref.png"))
-        );
-        assert_eq!(opts.screenshot.as_deref(), Some("last"));
-        assert_eq!(opts.speed_setting().as_deref(), Some("2"));
-    }
-}
+#[path = "cli_tests.rs"]
+mod tests;

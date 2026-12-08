@@ -6,9 +6,11 @@
 // lists are the same module files either way.
 pub mod bisect_blank;
 pub mod bisect_hidden;
+pub mod bisect_world;
 pub mod budget;
 pub mod cli;
 pub mod collector;
+pub mod contact_sheet;
 pub mod data_dir;
 pub mod env_banner;
 pub mod gpu_bisect;

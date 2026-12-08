@@ -322,6 +322,11 @@ pub fn soak_with_env(
     let mut empty_since: Option<Instant> = None;
 
     let mut stop_matched_at: Option<Instant> = None;
+    let mut world_tracker = options
+        .stop_on_world
+        .map(crate::bisect_world::WorldStopTracker::new);
+    let mut world_reached_at: Option<Instant> = None;
+    let passes_md_path = options.out.join("passes.md");
     let status = loop {
         if let Some(status) = child.try_wait()? {
             // The child ended on its own: with no reason recorded, one run's
@@ -336,6 +341,27 @@ pub fn soak_with_env(
                 });
             }
             break Some(status);
+        }
+        if let Some(tracker) = world_tracker.as_mut() {
+            if world_reached_at.is_none()
+                && tracker.poll(frame_dump_path.as_deref(), &passes_md_path, &tail.lock())
+            {
+                world_reached_at = Some(Instant::now());
+            }
+            if let Some(reached_at) = world_reached_at {
+                // Allow a short capture grace window so final frame-dump & screenshot land.
+                let grace = if options.frame_dump || options.screenshot.is_some() {
+                    options.stop_after.max(Duration::from_secs(2))
+                } else {
+                    options.stop_after
+                };
+                if reached_at.elapsed() >= grace {
+                    passed_early = true;
+                    stopped = Some("reached --stop-on-world");
+                    end(&mut child);
+                    break crate::run::reap(&mut child);
+                }
+            }
         }
         if stop_matched.load(Ordering::Acquire) {
             let matched_at = *stop_matched_at.get_or_insert_with(Instant::now);
@@ -585,6 +611,9 @@ pub fn soak_with_env(
                 None
             }
         });
+    if let Some(sheet) = crate::contact_sheet::build_for_dir(&options.out) {
+        tracing::info!(path = %sheet.display(), "wrote contact-sheet.png");
+    }
     let golden = options.golden.as_deref().and_then(|ref_png| {
         let pic = picture.as_ref()?;
         match crate::picture_diff::compare_golden(
