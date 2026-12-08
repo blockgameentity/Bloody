@@ -121,25 +121,29 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true), Lane::GiantGraphics);
-    // Non-mesh VS+PS (lighting, sky, postfx, tonemap) stay on Graphics up to 1 MiB.
+    // Non-mesh VS+PS stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB) so
+    // Lane::Graphics never serializes on big_graphics_compile_lock(); 620 KiB lighting
+    // routes to GiantGraphics (where priority 0 puts it ahead of mesh variants).
     assert_eq!(graphics_lane_for_spirv(192 * 1024, false), Lane::Graphics);
-    assert_eq!(graphics_lane_for_spirv(550 * 1024, false), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(500 * 1024, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false), Lane::GiantGraphics);
-    // Mesh pipelines at the same size still go to GiantGraphics.
+    assert_eq!(graphics_lane_for_spirv(620 * 1024, false), Lane::GiantGraphics);
+    // Mesh pipelines at 300 KiB still go to GiantGraphics.
     assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::GiantGraphics);
 
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false), None);
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false), Some(Lane::Graphics));
-    assert_eq!(graphics_next_tier(Lane::FastGraphics, 550 * 1024, false), Some(Lane::Graphics));
+    assert_eq!(graphics_next_tier(Lane::FastGraphics, 500 * 1024, false), Some(Lane::Graphics));
     assert_eq!(
         graphics_next_tier(Lane::FastGraphics, GIANT_NON_MESH_GRAPHICS_SPIRV, false),
         Some(Lane::GiantGraphics)
     );
-    assert_eq!(graphics_next_tier(Lane::Graphics, 550 * 1024, false), None);
-    // Big-compile lock stays at 512 KiB so lighting shaders above it serialize driver IR memory.
+    assert_eq!(graphics_next_tier(Lane::Graphics, 500 * 1024, false), None);
+    assert_eq!(graphics_next_tier(Lane::Graphics, 620 * 1024, false), Some(Lane::GiantGraphics));
+    // Never let any >= BIG_GRAPHICS_LOCK_SPIRV shader sit on Lane::Graphics.
     assert_eq!(BIG_GRAPHICS_LOCK_SPIRV, 512 * 1024);
-    assert!(BIG_GRAPHICS_LOCK_SPIRV < GIANT_NON_MESH_GRAPHICS_SPIRV);
+    assert_eq!(GIANT_NON_MESH_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
     assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
     assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
 
@@ -166,4 +170,76 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     }
     got.sort_unstable();
     assert_eq!(got, ["fast", "giant", "med"]);
+}
+
+#[test]
+fn critical_world_graphics_get_priority_zero_ahead_of_secondary_passes() {
+    for critical in [
+        "VS_TiledLighting",
+        "TL_PS_PBR_MATERIAL_STANDARD",
+        "PS_DeferredTextured",
+        "MS_VS_TransformD",
+        "PS_TAA2_Resolve",
+        "ps_sky_paraboloid_reflection",
+    ] {
+        assert!(is_critical_world_graphics(critical), "{critical}");
+        assert_eq!(graphics_priority(is_critical_world_graphics(critical), 420 * 1024), 0, "{critical}");
+    }
+    for secondary in ["ptfx_VS", "PS_DecalWeathering", "VS_ShadowDepth", "PS_ParticleSoft"] {
+        assert!(!is_critical_world_graphics(secondary), "{secondary}");
+        assert!(graphics_priority(is_critical_world_graphics(secondary), 64 * 1024) > 0, "{secondary}");
+    }
+    // Critical 420 KiB lighting sorts ahead of a smaller 64 KiB particle job.
+    let mut q = Queue::default();
+    let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let o1 = std::sync::Arc::clone(&order);
+    q.push(
+        graphics_priority(is_critical_world_graphics("ptfx_VS"), 64 * 1024),
+        None,
+        Box::new(move || o1.lock().push("particle")),
+    );
+    let o2 = std::sync::Arc::clone(&order);
+    q.push(
+        graphics_priority(
+            ["VS_TiledLighting", "TL_PS_PBR_MATERIAL_STANDARD"]
+                .iter()
+                .any(|n| is_critical_world_graphics(n)),
+            420 * 1024,
+        ),
+        None,
+        Box::new(move || o2.lock().push("lighting")),
+    );
+    while let Some(job) = q.pop() {
+        job();
+    }
+    assert_eq!(*order.lock(), vec!["lighting", "particle"]);
+}
+
+#[test]
+fn giant_compute_pending_reflects_live_queue_depth() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(Mutex::new(release_rx));
+    let workers = Lane::GiantCompute.workers();
+    for _ in 0..workers {
+        let tx = started_tx.clone();
+        let rx = std::sync::Arc::clone(&release_rx);
+        submit_to(Lane::GiantCompute, Box::new(move || {
+            let _ = tx.send(());
+            let _ = rx.lock().recv_timeout(std::time::Duration::from_secs(5));
+        }));
+    }
+    for _ in 0..workers {
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("worker started");
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    submit_to(Lane::GiantCompute, Box::new(move || {
+        let _ = done_tx.send(());
+    }));
+    assert!(pending(Lane::GiantCompute) >= 1, "queued job must show in live pending()");
+    for _ in 0..workers {
+        let _ = release_tx.send(());
+    }
+    done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("queued job drained");
+    assert_eq!(pending(Lane::GiantCompute), 0, "pending() must drop back to 0 once drained");
 }

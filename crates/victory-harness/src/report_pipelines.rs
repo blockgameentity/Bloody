@@ -198,4 +198,17 @@ mod tests {
         assert!(got.json().ends_with("\"null_binds\":3000}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn report_lines_show_live_giant_compute_queue_depth() {
+        let stats = PipelineStats {
+            fields: parse(
+                "{\"keys\":10,\"made\":8,\"queue_graphics\":3,\"queue_giant_graphics\":1,\
+                 \"queue_compute\":0,\"queue_big_compute\":2,\"queue_giant_compute\":0}",
+            ),
+            null_binds: Some(0),
+        };
+        let line = &stats.lines()[0];
+        assert!(line.contains("(queued: G=3 GiantG=1 C=0 BigC=2 GiantC=0)"), "{line}");
+    }
 }
