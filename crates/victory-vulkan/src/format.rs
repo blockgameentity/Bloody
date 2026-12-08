@@ -43,7 +43,7 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         15 | 16 => F::R32G32_SFLOAT,
         17 => F::R32G32_UINT,
         18 => F::R32G32_SINT,
-        19 | 20 => F::D32_SFLOAT_S8_UINT,
+        19 | 20 | 21 | 22 => F::D32_SFLOAT_S8_UINT,
         23 | 24 => F::A2B10G10R10_UNORM_PACK32,
         25 => F::A2B10G10R10_UINT_PACK32,
         26 => F::B10G11R11_UFLOAT_PACK32,
@@ -61,7 +61,7 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         41 => F::R32_SFLOAT,
         42 => F::R32_UINT,
         43 => F::R32_SINT,
-        44 | 45 => F::D24_UNORM_S8_UINT,
+        44 | 45 | 46 | 47 => F::D24_UNORM_S8_UINT,
         48 | 49 => F::R8G8_UNORM,
         50 => F::R8G8_UINT,
         51 => F::R8G8_SNORM,
@@ -157,6 +157,31 @@ pub fn byte_size(format: vk::Format, width: u32, height: u32) -> Option<u64> {
         return None;
     }
     crate::upload::byte_size(format, width, height)
+}
+
+/// Whether a DXGI SRV format code samples the stencil plane of a combined
+/// depth-stencil target (`X32_TYPELESS_G8X24_UINT` = 22, `X24_TYPELESS_G8_UINT` = 47).
+pub fn is_stencil_srv(dxgi: u32) -> bool {
+    matches!(dxgi, 22 | 47)
+}
+
+/// Whether a DXGI SRV format code samples the depth plane of a depth or
+/// depth-stencil target (`R32_FLOAT_X8X24_TYPELESS` = 21, `R24_UNORM_X8_TYPELESS` = 46,
+/// plus typed depth formats 20, 40, 45, 55).
+pub fn is_depth_srv(dxgi: u32) -> bool {
+    matches!(dxgi, 20 | 21 | 40 | 45 | 46 | 55)
+}
+
+/// Whether `format` is a combined depth-stencil format whose attachment view
+/// carries both `DEPTH` and `STENCIL` aspects, and therefore requires separate
+/// single-aspect views for sampled descriptors (`VUID-VkDescriptorImageInfo-imageView-01976`).
+pub fn has_depth_and_stencil(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT
+    )
 }
 
 /// Which aspect of an image in `format` a view and a copy address.
@@ -378,6 +403,29 @@ mod tests {
             vk::Format::D32_SFLOAT.as_raw(),
             vk::Format::D32_SFLOAT.as_raw()
         ));
+    }
+
+    #[test]
+    fn depth_and_stencil_srv_helpers_classify_dxgi_planes() {
+        assert_eq!(from_console(21), Some(vk::Format::D32_SFLOAT_S8_UINT));
+        assert_eq!(from_console(22), Some(vk::Format::D32_SFLOAT_S8_UINT));
+        assert_eq!(from_console(46), Some(vk::Format::D24_UNORM_S8_UINT));
+        assert_eq!(from_console(47), Some(vk::Format::D24_UNORM_S8_UINT));
+        for dxgi in [22, 47] {
+            assert!(is_stencil_srv(dxgi), "stencil {dxgi}");
+            assert!(!is_depth_srv(dxgi), "not depth {dxgi}");
+        }
+        for dxgi in [20, 21, 40, 45, 46, 55] {
+            assert!(is_depth_srv(dxgi), "depth {dxgi}");
+            assert!(!is_stencil_srv(dxgi), "not stencil {dxgi}");
+        }
+        assert!(!is_depth_srv(28));
+        assert!(!is_stencil_srv(28));
+        assert!(has_depth_and_stencil(vk::Format::D32_SFLOAT_S8_UINT));
+        assert!(has_depth_and_stencil(vk::Format::D24_UNORM_S8_UINT));
+        assert!(has_depth_and_stencil(vk::Format::D16_UNORM_S8_UINT));
+        assert!(!has_depth_and_stencil(vk::Format::D32_SFLOAT));
+        assert!(!has_depth_and_stencil(vk::Format::R8G8B8A8_UNORM));
     }
 }
 

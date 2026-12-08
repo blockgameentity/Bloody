@@ -26,6 +26,7 @@ use victory_vulkan::image::ImageView;
 
 use super::made::{linear_mip0, uploaded_with_phys};
 use super::phys_cache::{self, PhysDescKey, PhysKey};
+use super::plane::{Plane, plane_views};
 use super::{DESCRIPTIONS, TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
@@ -63,15 +64,19 @@ fn insert_aliased_target(
     from: u32,
     mip_shift: u32,
     base: u32,
+    plane: Plane,
     frame: u64,
 ) -> Option<u64> {
     let img_desc = tracked.image.description();
     let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
+    let (depth_view, stencil_view) = plane_views(device, &tracked.image);
     let vram_bytes = tracked.vram_bytes;
     let candidate = Target {
         image: std::sync::Arc::clone(&tracked.image),
         _tracked: tracked,
         view,
+        depth_view,
+        stencil_view,
         firsts: Vec::new(),
         from,
         mip_shift,
@@ -95,13 +100,19 @@ fn insert_aliased_target(
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
-    view_from(device, target, base)
+    view_from(device, target, base, plane)
 }
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr` whose
 /// view starts at mip `first`, creating its Vulkan image and uploading its
 /// levels through the staging ring on first use.
-pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDesc, first: u32) -> Option<(u64, bool)> {
+pub(crate) fn sampled_placed_view(
+    device: &Device,
+    addr: u64,
+    desc: &ResourceDesc,
+    first: u32,
+    plane: Plane,
+) -> Option<(u64, bool)> {
     if addr < 0x10000 {
         return None;
     }
@@ -119,7 +130,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
             if target.from <= base {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
-                return view_from(device, target, base).map(|raw| (raw, true));
+                return view_from(device, target, base, plane).map(|raw| (raw, true));
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
@@ -160,6 +171,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
             cached_from,
             cached_shift,
             base,
+            plane,
             frame,
         )
     {
@@ -216,7 +228,7 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
         let target = targets.as_mut()?.get_mut(&key)?;
         target.from = base;
         target.mip_shift = mip_shift;
-        view_from(device, target, base)?
+        view_from(device, target, base, plane)?
     };
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
@@ -234,24 +246,33 @@ pub(crate) fn sampled_placed_view(device: &Device, addr: u64, desc: &ResourceDes
     Some((raw, true))
 }
 
-/// The view of `target` that starts at mip `base`: the whole one for 0 (or
-/// `base <= target.mip_shift`), else one made for it (kept with the target).
-fn view_from(device: &Device, target: &mut Target, base: u32) -> Option<u64> {
+/// The view of `target` that starts at mip `base` for `plane`: the whole one
+/// for 0 (or `base <= target.mip_shift`), else one made for it (kept with the target).
+fn view_from(device: &Device, target: &mut Target, base: u32, plane: Plane) -> Option<u64> {
     let rel = base.saturating_sub(target.mip_shift);
     if rel == 0 {
-        return Some(target.view.raw());
+        return Some(target.view_for_plane(plane));
     }
-    if let Some((_, view)) = target.firsts.iter().find(|(b, _)| *b == rel) {
+    if let Some((_, _, view)) = target.firsts.iter().find(|(b, p, _)| *b == rel && *p == plane) {
         return Some(view.raw());
     }
     let d = target.image.description();
     if rel >= d.mips {
         return None;
     }
-    let range = target.image.whole().base_mip_level(rel).level_count(d.mips - rel);
-    let view = ImageView::with_range(device, &target.image, range, d.format).ok()?;
+    let view = if victory_vulkan::format::has_depth_and_stencil(d.format) {
+        match plane {
+            Plane::Stencil => ImageView::stencil_from_mip(device, &target.image, rel).ok()?,
+            Plane::Depth | Plane::Default => {
+                ImageView::depth_from_mip(device, &target.image, rel).ok()?
+            }
+        }
+    } else {
+        let range = target.image.whole().base_mip_level(rel).level_count(d.mips - rel);
+        ImageView::with_range(device, &target.image, range, d.format).ok()?
+    };
     let raw = view.raw();
-    target.firsts.push((rel, view));
+    target.firsts.push((rel, plane, view));
     Some(raw)
 }
 

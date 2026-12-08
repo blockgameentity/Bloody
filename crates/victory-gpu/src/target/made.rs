@@ -369,9 +369,17 @@ impl Drop for RetiredTarget {
             return;
         }
         let whole_raw = self.0.view.raw();
+        let depth_raw = self.0.depth_view.as_ref().map(|v| v.raw());
+        let stencil_raw = self.0.stencil_view.as_ref().map(|v| v.raw());
         for &slot in &self.0.bound_slots {
             crate::pipeline::vulkan::clear_sampled_slot_if(slot, whole_raw);
-            for &(_, ref view) in &self.0.firsts {
+            if let Some(raw) = depth_raw {
+                crate::pipeline::vulkan::clear_sampled_slot_if(slot, raw);
+            }
+            if let Some(raw) = stencil_raw {
+                crate::pipeline::vulkan::clear_sampled_slot_if(slot, raw);
+            }
+            for &(_, _, ref view) in &self.0.firsts {
                 crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
             }
         }
@@ -422,9 +430,7 @@ pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
     let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) else {
         return false;
     };
-    let owns_view = target.view.raw() == view_raw
-        || target.firsts.iter().any(|(_, v)| v.raw() == view_raw);
-    if !owns_view {
+    if !target.owns_view(view_raw) {
         return false;
     }
     if !target.bound_slots.contains(&slot) {

@@ -63,6 +63,109 @@ impl ImageView {
         })
     }
 
+    /// A view with an explicit range, format, and component swizzle.
+    pub fn with_range_and_swizzle(
+        device: &Device,
+        image: &Image,
+        range: vk::ImageSubresourceRange,
+        format: vk::Format,
+        components: vk::ComponentMapping,
+    ) -> Result<ImageView, String> {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.handle())
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .components(components)
+            .subresource_range(range);
+        // SAFETY: the image is live (borrowed) and the range is inside what
+        // it was created with.
+        let view = unsafe { device.device().create_image_view(&info, None) }
+            .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        Ok(ImageView {
+            device: device.device().clone(),
+            view,
+        })
+    }
+
+    /// A whole-image view with an explicit aspect mask and component swizzle.
+    pub fn with_aspect_and_swizzle(
+        device: &Device,
+        image: &Image,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        components: vk::ComponentMapping,
+    ) -> Result<ImageView, String> {
+        let range = image.whole().aspect_mask(aspect);
+        Self::with_range_and_swizzle(device, image, range, format, components)
+    }
+
+    /// Depth-only sampled view (`VK_IMAGE_ASPECT_DEPTH_BIT`, identity swizzle)
+    /// for a combined depth-stencil image.
+    pub fn depth_only(device: &Device, image: &Image) -> Result<ImageView, String> {
+        Self::with_aspect_and_swizzle(
+            device,
+            image,
+            image.description().format,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ComponentMapping::default(),
+        )
+    }
+
+    /// Stencil-only sampled view (`VK_IMAGE_ASPECT_STENCIL_BIT`) with
+    /// `r: R, g: R, b: ZERO, a: ONE` swizzle so D3D12 `X32_TYPELESS_G8X24_UINT`
+    /// / `X24_TYPELESS_G8_UINT` `.g`/`.y` and `.r`/`.x` reads both get stencil.
+    pub fn stencil_only(device: &Device, image: &Image) -> Result<ImageView, String> {
+        let swizzle = vk::ComponentMapping {
+            r: vk::ComponentSwizzle::R,
+            g: vk::ComponentSwizzle::R,
+            b: vk::ComponentSwizzle::ZERO,
+            a: vk::ComponentSwizzle::ONE,
+        };
+        Self::with_aspect_and_swizzle(
+            device,
+            image,
+            image.description().format,
+            vk::ImageAspectFlags::STENCIL,
+            swizzle,
+        )
+    }
+
+    /// Depth-only view starting at `base_mip` for a combined depth-stencil image.
+    pub fn depth_from_mip(
+        device: &Device,
+        image: &Image,
+        base_mip: u32,
+    ) -> Result<ImageView, String> {
+        let d = image.description();
+        let range = image
+            .whole()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .base_mip_level(base_mip)
+            .level_count(d.mips - base_mip);
+        Self::with_range_and_swizzle(device, image, range, d.format, vk::ComponentMapping::default())
+    }
+
+    /// Stencil-only view starting at `base_mip` with D3D12 `.g`/`.r` swizzle.
+    pub fn stencil_from_mip(
+        device: &Device,
+        image: &Image,
+        base_mip: u32,
+    ) -> Result<ImageView, String> {
+        let d = image.description();
+        let range = image
+            .whole()
+            .aspect_mask(vk::ImageAspectFlags::STENCIL)
+            .base_mip_level(base_mip)
+            .level_count(d.mips - base_mip);
+        let swizzle = vk::ComponentMapping {
+            r: vk::ComponentSwizzle::R,
+            g: vk::ComponentSwizzle::R,
+            b: vk::ComponentSwizzle::ZERO,
+            a: vk::ComponentSwizzle::ONE,
+        };
+        Self::with_range_and_swizzle(device, image, range, d.format, swizzle)
+    }
+
     /// A view with an explicit range, format, and `VkImageViewUsageCreateInfo`
     /// subset (required by P5(b) `EXTENDED_USAGE` images so compressed views
     /// omit `STORAGE` and block-texel views carry only `STORAGE`).

@@ -39,11 +39,15 @@ pub(crate) struct Target {
     /// Tracks unique `VkImage` ownership across physically aliased targets.
     pub(crate) _tracked: std::sync::Arc<phys_cache::TrackedImage>,
     /// A view of every mip and layer, in the image's own format: what a
-    /// rendering pass's attachment names.
+    /// rendering pass's attachment names (`DEPTH | STENCIL` for combined targets).
     pub(crate) view: ImageView,
-    /// Views that start at a later mip, by that mip: what a streamed
+    /// Depth-only sampled view (`VK_IMAGE_ASPECT_DEPTH_BIT`) for combined depth-stencil targets.
+    pub(crate) depth_view: Option<ImageView>,
+    /// Stencil-only sampled view (`VK_IMAGE_ASPECT_STENCIL_BIT`, `g: R`) for combined depth-stencil targets.
+    pub(crate) stencil_view: Option<ImageView>,
+    /// Views that start at a later mip, by `(mip, plane)`: what a streamed
     /// texture's view names (`placed::sampled_placed_view`).
-    pub(crate) firsts: Vec<(u32, ImageView)>,
+    pub(crate) firsts: Vec<(u32, Plane, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -84,6 +88,8 @@ mod made;
 mod mapped;
 mod phys_cache;
 mod placed;
+mod plane;
+pub(crate) use plane::Plane;
 mod probe;
 pub(crate) use probe::probe_dump;
 mod refused;
@@ -148,10 +154,13 @@ fn insert_reused_target(
 ) -> Option<bool> {
     let img_desc = tracked.image.description();
     let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
+    let (depth_view, stencil_view) = plane::plane_views(device, &tracked.image);
     let candidate = Target {
         image: std::sync::Arc::clone(&tracked.image),
         _tracked: std::sync::Arc::clone(tracked),
         view,
+        depth_view,
+        stencil_view,
         firsts: Vec::new(),
         from: 0,
         mip_shift: 0,
@@ -279,6 +288,7 @@ fn image_or_reuse(
             return None;
         }
     };
+    let (depth_view, stencil_view) = plane::plane_views(device, &image);
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let tracked = phys_cache::TrackedImage::new(image, mip0_bytes);
     let vram_bytes = tracked.vram_bytes;
@@ -300,6 +310,8 @@ fn image_or_reuse(
             image: std::sync::Arc::clone(&tracked.image),
             _tracked: std::sync::Arc::clone(&tracked),
             view,
+            depth_view,
+            stencil_view,
             firsts: Vec::new(),
             from: 0,
             mip_shift: 0,
@@ -332,7 +344,7 @@ fn image_or_reuse(
 /// a CPU-backed texture (`resource::texture_memory`), creates its Vulkan image
 /// and uploads its mip-0 texels via Vulkan 1.4 `hostImageCopy` (`upload::upload`),
 /// returning its view in `SHADER_READ_ONLY_OPTIMAL` (`shader_read_only = true`).
-pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool)> {
+pub(crate) fn sampled_view(device: &Device, resource: This, plane: Plane) -> Option<(u64, bool)> {
     let key = resource as usize;
     if key == 0 {
         return None;
@@ -341,7 +353,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         && let Some(target) = targets.get(&key)
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-        return Some((target.view.raw(), false));
+        return Some((target.view_for_plane(plane), false));
     }
     let (ptr, desc) = crate::resource::texture_memory(resource)?;
     if ptr.is_null() {
@@ -354,7 +366,7 @@ pub(crate) fn sampled_view(device: &Device, resource: This) -> Option<(u64, bool
         let target = targets.as_ref()?.get(&key)?;
         (
             std::sync::Arc::clone(&target.image),
-            target.view.raw(),
+            target.view_for_plane(plane),
             target.image.description(),
             std::sync::Arc::clone(&target._tracked),
         )

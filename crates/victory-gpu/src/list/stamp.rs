@@ -69,17 +69,22 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
 }
 
 /// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
-/// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `desc` resolves to an
-/// unsigned integer Vulkan format (`*_UINT`).
-pub(super) fn encode_tex_slot(slot: u32, desc: Option<&crate::resource::ResourceDesc>) -> u32 {
+/// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`
+/// or `desc` resolves to an unsigned integer Vulkan format (`*_UINT`).
+pub(super) fn encode_tex_slot(
+    slot: u32,
+    desc: Option<&crate::resource::ResourceDesc>,
+    plane: crate::target::Plane,
+) -> u32 {
     if slot == 0 {
         return 0;
     }
-    let is_uint = desc.is_some_and(|d| {
-        d.vulkan_image()
-            .ok()
-            .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
-    });
+    let is_uint = plane == crate::target::Plane::Stencil
+        || desc.is_some_and(|d| {
+            d.vulkan_image()
+                .ok()
+                .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
+        });
     if is_uint {
         slot | victory_vulkan::pipeline::UINT_IMAGE_BIT
     } else {
@@ -198,30 +203,36 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     };
     let mut owed = None;
     let tex_slot = match view {
-        View::Shader(res, _) if res != 0 && target_host.is_none() => {
-            let slot = crate::pipeline::vulkan::bind_sampled_texture(res);
+        View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
+            let plane = srv_desc.map_or(crate::target::Plane::Default, |d| {
+                crate::target::Plane::from_dxgi(d[0])
+            });
+            let slot = crate::pipeline::vulkan::bind_sampled_texture(res, plane);
             let desc = crate::resource::texture_memory(res as super::This).map(|(_, d)| d);
-            encode_tex_slot(slot, desc.as_ref())
+            encode_tex_slot(slot, desc.as_ref(), plane)
         }
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
+            let plane = crate::target::Plane::from_dxgi(view_words[0]);
             // The view's most detailed mip: a streamed texture's view starts
             // past the levels it has no memory for yet.
             let first = crate::resource::first_mip(&view_words);
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
-                crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first)
-            } else if let Some(slot) = crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first) {
+                crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first, plane)
+            } else if let Some(slot) =
+                crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first, plane)
+            {
                 slot
             } else {
                 // The image is a worker's to make; `words` says which texture
                 // the slot wanted when stamping started.
-                owed = Some(Want { addr, desc, words, first });
+                owed = Some(Want { addr, desc, words, first, plane });
                 0
             };
-            encode_tex_slot(slot, Some(&desc))
+            encode_tex_slot(slot, Some(&desc), plane)
         }
         _ => 0,
     };
@@ -373,19 +384,26 @@ mod tests {
     }
 
     #[test]
-    fn encode_tex_slot_flags_uint_formats_only() {
+    fn encode_tex_slot_flags_uint_formats_and_stencil_plane() {
+        use crate::target::Plane;
         let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
         let r32_uint = crate::resource::ResourceDesc::sampled(42, 240, 135);
         let r16_uint = crate::resource::ResourceDesc::sampled(57, 256, 256);
         let r8_uint = crate::resource::ResourceDesc::sampled(62, 64, 64);
         let rgba8_unorm = crate::resource::ResourceDesc::sampled(28, 256, 256);
         let r32_float = crate::resource::ResourceDesc::sampled(41, 256, 256);
-        assert_eq!(encode_tex_slot(0, Some(&r32_uint)), 0);
-        assert_eq!(encode_tex_slot(17, Some(&r32_uint)), 17 | bit);
-        assert_eq!(encode_tex_slot(17, Some(&r16_uint)), 17 | bit);
-        assert_eq!(encode_tex_slot(17, Some(&r8_uint)), 17 | bit);
-        assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm)), 17);
-        assert_eq!(encode_tex_slot(17, Some(&r32_float)), 17);
-        assert_eq!(encode_tex_slot(17, None), 17);
+        let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
+        assert_eq!(encode_tex_slot(0, Some(&r32_uint), Plane::Default), 0);
+        assert_eq!(encode_tex_slot(0, Some(&d32_s8), Plane::Stencil), 0);
+        assert_eq!(encode_tex_slot(17, Some(&r32_uint), Plane::Default), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&r16_uint), Plane::Default), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&r8_uint), Plane::Default), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm), Plane::Default), 17);
+        assert_eq!(encode_tex_slot(17, Some(&r32_float), Plane::Default), 17);
+        assert_eq!(encode_tex_slot(17, None, Plane::Default), 17);
+        // Combined D32S8 target: Depth SRV stays float, Stencil SRV sets UINT_IMAGE_BIT.
+        assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth), 23);
+        assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil), 24 | bit);
+        assert_eq!(encode_tex_slot(25, None, Plane::Stencil), 25 | bit);
     }
 }

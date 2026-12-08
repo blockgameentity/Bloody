@@ -64,6 +64,8 @@ pub(super) struct Want {
     pub words: [u32; 3],
     /// The view's most detailed mip (`resource::first_mip`).
     pub first: u32,
+    /// Depth/stencil plane selected by the SRV format (`view_words[0]`).
+    pub plane: crate::target::Plane,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -467,7 +469,7 @@ fn make(slot: u64, want: Want) {
         BUDGET_REFUSED.fetch_add(1, Relaxed);
     }
     let tex = if current && fits {
-        crate::pipeline::vulkan::bind_placed_texture(want.addr, &want.desc, want.first)
+        crate::pipeline::vulkan::bind_placed_texture(want.addr, &want.desc, want.first, want.plane)
     } else {
         0
     };
@@ -490,7 +492,7 @@ fn make(slot: u64, want: Want) {
                         "a texture's slot stored in a descriptor with no address"
                     );
                 }
-                let encoded = super::stamp::encode_tex_slot(tex, Some(&want.desc));
+                let encoded = super::stamp::encode_tex_slot(tex, Some(&want.desc), want.plane);
                 if cas_slot_from_owed(slot, encoded) {
                     Finish::Write
                 } else {
@@ -527,6 +529,7 @@ mod tests {
             desc: ResourceDesc::from_words([0; 14]),
             words: [1, addr as u32, 0],
             first: 0,
+            plane: crate::target::Plane::Default,
         }
     }
 
