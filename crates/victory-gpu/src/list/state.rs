@@ -312,8 +312,6 @@ pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
     root(this, true, slot, address, false);
 }
 
-
-
 /// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:
 /// the title's clear of the image behind `view`, recorded in its place in
 /// the list (`victory_vulkan::stream::Command::ClearTarget`). Passes load
@@ -559,15 +557,8 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};
-/// `RSSetViewports`: the title's viewport, as the dynamic viewport every
-/// pipeline declares (the first one: pipelines declare one).
-///
-/// It used to be recorded only for the first four calls of a run (the push
-/// sat inside the logging guard), so every later pass drew with the pass's
-/// full-target viewport: the light-proxy pass, which rasterizes one fragment
-/// per light-grid cell into a grid-sized viewport, ran its binning loop and
-/// its atomics for every pixel of a 1280x720 target instead -- 2 s per draw
-/// and Xid 109 (`target/loop/world-rel-167-ts`).
+/// `RSSetViewports`: the title's first viewport as the dynamic viewport (it
+/// was applied for only the first four calls of a run: world-rel-167-ts).
 pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f32; 6]) {
     if views.is_null() || count == 0 {
         return;
@@ -588,16 +579,13 @@ pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f3
     }
 }
 
-/// `VICTORY_SCISSOR_TEST=full`: the title's scissors are not applied (every
-/// draw clips to the whole target), the A/B for a picture cut by a rectangle.
+/// `VICTORY_SCISSOR_TEST=full`: the title's scissors are not applied.
 fn scissor_test_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
 }
 
-/// `RSSetScissorRects`: the title's scissor, as the dynamic scissor every
-/// pipeline declares (the first one). It was ignored on this path, so every
-/// draw was clipped to the whole target only.
+/// `RSSetScissorRects`: the title's first scissor (it was ignored here).
 pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32; 4]) {
     if rects.is_null() || count == 0 || scissor_test_full() {
         return;
