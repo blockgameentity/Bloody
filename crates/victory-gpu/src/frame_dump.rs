@@ -27,6 +27,7 @@ mod plan;
 mod png;
 mod present;
 mod probe;
+mod proxy_audit;
 use probe::{probe_path, write_probe_list};
 mod preview;
 

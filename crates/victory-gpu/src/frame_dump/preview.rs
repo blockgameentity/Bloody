@@ -180,6 +180,11 @@ pub(crate) fn preview_draw_inputs(count: u32, first: u32, base: i32, bind: Optio
     summary
 }
 
+/// `count` words at title address `addr`, when all of them are readable.
+pub(super) fn read_words(addr: u64, count: usize) -> Option<Vec<u32>> {
+    read_u32s_checked(addr, count)
+}
+
 fn read_u32s_checked(addr: u64, count: usize) -> Option<Vec<u32>> {
     if addr < 0x10000 {
         return None;

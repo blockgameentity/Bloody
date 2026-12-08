@@ -179,6 +179,41 @@ pub(crate) fn start(archive: PathBuf) {
     });
 }
 
+/// Whether the warmer also queues compute pipelines (`VICTORY_PRIME_COMPUTE=0`
+/// keeps it to translations, the old behaviour).
+fn prime_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PRIME_COMPUTE").is_some_and(|v| v == "0"))
+}
+
+/// Queues the Vulkan pipeline of every hot compute program among `jobs`
+/// (`compute::prime`): a compute pipeline needs nothing but its shader, so
+/// queuing costs nothing here and the compute lanes translate and compile by
+/// priority while the loading screens run. Not gated by the 3D-ramp stop: a
+/// world frame whose producer dispatches are dropped for want of a pipeline
+/// feeds its consumers stale buffers (world-rel-169: the gated warmer stopped
+/// after 0.8 s having primed 8).
+fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxHashSet<String>) {
+    if !prime_compute() {
+        return;
+    }
+    let began = Instant::now();
+    let mut seen = FxHashSet::default();
+    let mut primed = 0usize;
+    for job in jobs {
+        let Some(bytes) = job.bytes() else { continue };
+        let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
+        if wanted.contains(&hash)
+            && seen.insert(hash)
+            && super::compute::is_compute_container(&bytes)
+            && super::compute::prime(&bytes)
+        {
+            primed += 1;
+        }
+    }
+    tracing::info!(primed, ms = began.elapsed().as_millis() as u64, "boot warmer queued the hot compute pipelines");
+}
+
 fn wait_for_wave_width() -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while victory_shader::emit::host_max_wave() == 0 {
@@ -216,6 +251,7 @@ fn run_warm(archive: PathBuf) {
     if jobs.is_empty() {
         return;
     }
+    prime_hot_compute(&jobs, &wanted);
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(4, 8)

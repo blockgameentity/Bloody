@@ -66,6 +66,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         &st.root_tables,
         &pipes,
     ));
+    out.push_str(&super::proxy_audit::audit(&passes, &st.root_tables, &pipes));
 
     let shader_dir = path
         .parent()

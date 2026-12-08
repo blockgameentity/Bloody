@@ -90,6 +90,40 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     made.as_ref().map(|pipeline| pipeline.bind_command())
 }
 
+/// Starts the Vulkan compute pipeline of a compute `container` ahead of any
+/// bind (the loading-screen warmer, `boot_warm`): a compute pipeline is its
+/// shader and the layout that shader implies, nothing else, so the one the
+/// title binds later is the slot this fills. A compute pipeline that is not
+/// ready when the title dispatches is a dropped dispatch, and its consumers
+/// read what the dispatch would have written (`ps_light_proxy_conservative`
+/// read a light buffer no light-preparation pass had written: up to 2 s per
+/// draw, Xid 109 in `target/loop/world-rel-166-long`, `-167-ts`).
+/// Answers whether a compile was started or the pipeline already existed.
+pub(crate) fn prime(container: &[u8]) -> bool {
+    let shader = super::shader("compute", container);
+    // `bind_command` starts the asynchronous compile on the first call and
+    // answers `None` until it is done; the slot is what a later bind reads.
+    let _ = bind_command(&[shader]);
+    true
+}
+
+/// Whether `container`'s program is a compute program (and only that).
+pub(crate) fn is_compute_container(container: &[u8]) -> bool {
+    use victory_shader::native::HwStage;
+    let Ok(c) = victory_shader::Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(victory_shader::FourCC::DXIL) else {
+        return false;
+    };
+    victory_shader::native::native_programs(dxil.data).is_ok_and(|programs| {
+        programs.iter().any(|p| p.stage == HwStage::Cs)
+            && !programs
+                .iter()
+                .any(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Gs))
+    })
+}
+
 /// Containers up to 16 KiB start on `Lane::Compute` (3 workers) so core
 /// world lighting/culling/sky passes (8–14 KiB) do not starve behind 65 KiB RT
 /// shaders on `Lane::BigCompute`.

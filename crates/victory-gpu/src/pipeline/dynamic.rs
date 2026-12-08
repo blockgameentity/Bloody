@@ -142,6 +142,16 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
             .collect(),
     });
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
+    // `DB_DEPTH_CONTROL` bit 3 is DEPTH_BOUNDS_ENABLE, which the Vulkan state
+    // does not carry yet: say which depth words ask for it, once each.
+    if let Some(ds) = own
+        && ds.depth & 8 != 0
+    {
+        static SEEN: parking_lot::Mutex<Option<rustc_hash::FxHashSet<u32>>> = parking_lot::Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert(ds.depth) {
+            tracing::warn!(depth = format_args!("{:#x}", ds.depth), "a pipeline asks for the depth-bounds test (DB_DEPTH_CONTROL bit 3), which is not applied");
+        }
+    }
     // The console's own default compare: 0 is LESS_OR_EQUAL, which a fragment
     // inside the clip volume passes against a far-plane clear.
     let default_op = victory_vulkan::translate::compare(0).unwrap_or_default();
