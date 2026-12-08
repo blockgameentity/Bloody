@@ -9,6 +9,7 @@ use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 
 use super::Emitter;
+use super::mesh_alloc::AllocKind;
 use crate::Error;
 
 /// The `s_sendmsg` id of a mesh or NGG stage's output allocation request.
@@ -66,17 +67,31 @@ impl<'a> Emitter<'a> {
                     b.store(waiting, t);
                     return Ok(());
                 }
-                let (scope, memory) = if matches!(
-                    self.stage(),
-                    super::Stage::Compute | super::Stage::Mesh
-                ) {
-                    (WORKGROUP, WORKGROUP_MEMORY)
-                } else {
-                    (SUBGROUP, UNIFORM_MEMORY)
-                };
+                // A barrier not every lane reaches (the empty-meshlet path) is
+                // one round with the uniform one that follows: see `mesh_alloc`.
+                if self
+                    .mesh_alloc
+                    .as_ref()
+                    .is_some_and(|a| a.dropped.contains(&self.site))
+                {
+                    return Ok(());
+                }
+                let (scope, memory) =
+                    if matches!(self.stage(), super::Stage::Compute | super::Stage::Mesh) {
+                        (WORKGROUP, WORKGROUP_MEMORY)
+                    } else {
+                        (SUBGROUP, UNIFORM_MEMORY)
+                    };
                 let scope = b.constant_u32(scope);
                 let semantics = b.constant_u32(memory | ACQUIRE_RELEASE);
                 b.control_barrier(scope, scope, semantics);
+                if self
+                    .mesh_alloc
+                    .as_ref()
+                    .is_some_and(|a| a.kind == AllocKind::Barrier && a.at == self.site)
+                {
+                    self.mesh_alloc_point(b);
+                }
                 Ok(())
             }
             // The output allocation request of a merged/mesh stage.
@@ -85,10 +100,8 @@ impl<'a> Emitter<'a> {
             "s_sendmsg" if (imm & 0xF) == GS_ALLOC_REQ => {
                 if self.stage() == super::Stage::Mesh {
                     let u32_ = self.types.u32_;
-                    let m0_i = self.load_reg_i32(
-                        b,
-                        victory_shader::ir::Reg::S(victory_shader::ir::M0),
-                    );
+                    let m0_i =
+                        self.load_reg_i32(b, victory_shader::ir::Reg::S(victory_shader::ir::M0));
                     let m0 = b.bitcast(u32_, m0_i);
                     let mask = b.constant_u32(0xfff);
                     let sh12 = b.constant_u32(12);
@@ -102,12 +115,14 @@ impl<'a> Emitter<'a> {
                     let p_over = b.ugt(self.types.bool_, p_raw, lim_p);
                     let verts = b.select(u32_, v_over, lim_v, v_raw);
                     let prims = b.select(u32_, p_over, lim_p, p_raw);
-                    if let (Some(_), Some(sync)) = (self.machine, self.mesh_sync) {
+                    let planned = self.mesh_alloc.is_some();
+                    if let (true, Some(sync)) = (self.machine.is_some() || planned, self.mesh_sync)
+                    {
                         // Record allocation in shared `mesh_sync[0..3]` so the
-                        // uniform loop sync calls `OpSetMeshOutputsEXT` once
-                        // across the entire workgroup.
-                        let ptr_ty =
-                            b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
+                        // uniform loop sync (machine) or the planned alloc
+                        // point (`mesh_alloc`) calls `OpSetMeshOutputsEXT`
+                        // once across the entire workgroup.
+                        let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
                         let zero_u = b.constant_u32(0);
                         let one_u = b.constant_u32(1);
                         let two_u = b.constant_u32(2);
@@ -117,6 +132,13 @@ impl<'a> Emitter<'a> {
                         b.store(p0, verts);
                         b.store(p1, prims);
                         b.store(p2, one_u);
+                        if self
+                            .mesh_alloc
+                            .as_ref()
+                            .is_some_and(|a| a.kind == AllocKind::Message)
+                        {
+                            b.set_mesh_outputs(verts, prims);
+                        }
                     } else {
                         b.set_mesh_outputs(verts, prims);
                     }

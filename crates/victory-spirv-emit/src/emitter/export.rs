@@ -36,6 +36,10 @@ impl<'a> Emitter<'a> {
                 offset: inst.machine.offset,
                 what: "an export the tracer did not name",
             })?;
+        // A mesh export before the alloc point is recorded and performed there.
+        if self.defer_mesh_export(b, &export) {
+            return Ok(());
+        }
         // A `null` or unread target is a discard of the values, not a store:
         // the console writes it where it has nothing to pass on. A
         // *position* export that resolves to nothing is not a discard, though:
@@ -474,7 +478,7 @@ impl<'a> Emitter<'a> {
         let mut lo_parts = Vec::with_capacity(4);
         let mut hi_parts = Vec::with_capacity(4);
         for k in 0..4usize {
-            if let Some(bits) = export.values[k].and_then(|v| self.load_i32(b, v)) {
+            if let Some(bits) = self.export_value(b, export, k) {
                 let u = b.bitcast(u32_, bits);
                 let pair = self.glsl(
                     b,

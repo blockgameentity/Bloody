@@ -298,7 +298,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Initializes the `mesh_sync` workgroup array from lane 0 before the loop.
-    fn mesh_sync_init(&mut self, b: &mut Builder) {
+    pub(crate) fn mesh_sync_init(&mut self, b: &mut Builder) {
         let Some(sync) = self.mesh_sync else { return };
         let Some(idx_row) = self
             .interface
