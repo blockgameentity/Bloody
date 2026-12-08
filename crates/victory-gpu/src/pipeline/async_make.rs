@@ -151,7 +151,7 @@ impl Lane {
             Lane::GiantGraphics => 4,
             Lane::Compute => 3,
             Lane::BigCompute => 2,
-            Lane::GiantCompute => 1,
+            Lane::GiantCompute => 2,
             Lane::Background => 1,
             Lane::Warm => 1,
         }
@@ -278,7 +278,7 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
 const P99_BUDGET_US: u64 = 16_600;
 /// Total compile-worker concurrency cap (counted across foreground + warm).
-const COMPILE_WORKER_CAP: usize = 17;
+const COMPILE_WORKER_CAP: usize = 18;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

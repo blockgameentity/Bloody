@@ -75,7 +75,7 @@ fn big_graphics_compile_lock_does_not_block_on_giant_compute_lock() {
 #[test]
 fn big_compute_has_two_concurrent_workers() {
     assert_eq!(Lane::BigCompute.workers(), 2);
-    assert_eq!(Lane::GiantCompute.workers(), 1);
+    assert_eq!(Lane::GiantCompute.workers(), 2);
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Arc::new(Mutex::new(held));
     submit_to(

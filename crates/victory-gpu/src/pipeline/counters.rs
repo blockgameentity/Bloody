@@ -135,6 +135,7 @@ fn json(s: &Seen) -> String {
         ("queue_giant_graphics", super::async_make::pending(super::async_make::Lane::GiantGraphics)),
         ("queue_compute", super::async_make::pending(super::async_make::Lane::Compute)),
         ("queue_big_compute", super::async_make::pending(super::async_make::Lane::BigCompute)),
+        ("queue_giant_compute", super::async_make::pending(super::async_make::Lane::GiantCompute)),
     ]
     .into_iter()
     .map(|(name, n)| (name.to_owned(), n))

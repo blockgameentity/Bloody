@@ -68,12 +68,13 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
             slot.binds.fetch_add(1, Ordering::Relaxed);
             if !slot.started.swap(true, Ordering::AcqRel) {
                 let container_bytes = shader.container().len();
+                let priority = queue_priority(shader, container_bytes);
                 let shaders = shaders.to_vec();
                 let lane = lane_for_container(container_bytes);
                 let binds = Arc::clone(&slot.binds);
                 super::async_make::submit_with_binds(
                     lane,
-                    container_bytes,
+                    priority,
                     binds,
                     Box::new(move || build(slot, shaders, Some(lane))),
                 );
@@ -100,6 +101,11 @@ const BIG_SPIRV: usize = 96 * 1024;
 /// acquires `big_compile_lock()`, keeping `libnvidia-glcore` from holding
 /// multiple multi-hundred-MiB IR graphs in `other.anon` simultaneously.
 const GIANT_SPIRV: usize = 224 * 1024;
+/// Only compiles above this hold `big_compile_lock()`: with 2 `GiantCompute`
+/// workers, a 512-900 KiB shader (e.g. `CS_GenerateMaterialMasks`) compiles
+/// beside a 1 MiB+ one instead of waiting behind it, while two multi-MiB IR
+/// graphs are still never resident together.
+const SERIALIZED_SPIRV: usize = 1024 * 1024;
 
 fn lane_for_container(bytes: usize) -> super::async_make::Lane {
     if bytes > BIG_COMPUTE_CONTAINER {
@@ -136,14 +142,36 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
         }
         Built::Requeue(next, spirv_bytes) => {
             let binds = Arc::clone(&slot.binds);
+            let priority = rt_adjusted(shader_name(shader).as_deref(), spirv_bytes);
             super::async_make::submit_with_binds(
                 next,
-                spirv_bytes,
+                priority,
                 binds,
                 Box::new(move || build(slot, shaders, Some(next))),
             );
         }
     }
+}
+
+/// Added to the queue priority of ray-tracing compute shaders so tiled
+/// lighting, culling and material-mask shaders compile ahead of them.
+const RAYTRACING_PENALTY: usize = 1 << 30;
+
+fn shader_name(shader: &Shader) -> Option<String> {
+    victory_shaders::names::name_of(&shader.hash().to_string())
+}
+
+/// `bytes`, pushed behind every normal shader when `name` is a ray-tracing one.
+fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
+    let rt = name.is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.contains("raytracing") || n.contains("rtshadow")
+    });
+    if rt { bytes.saturating_add(RAYTRACING_PENALTY) } else { bytes }
+}
+
+fn queue_priority(shader: &Shader, bytes: usize) -> usize {
+    rt_adjusted(shader_name(shader).as_deref(), bytes)
 }
 
 /// The descriptor sets a dispatch reads, at the compute point, with the
@@ -208,7 +236,7 @@ fn make(
     // Serialize giant compute compiles (>512 KiB SPIR-V) so
     // `libnvidia-glcore` never holds multiple multi-hundred-MiB compiler IR graphs
     // in RAM at once, without stalling medium/big shaders on `Lane::Compute`/`BigCompute`.
-    let _big_guard = (spirv_bytes > GIANT_SPIRV).then(super::async_make::big_compile_lock);
+    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::async_make::big_compile_lock);
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);
@@ -275,5 +303,25 @@ mod tests {
         assert_eq!(next_tier(Lane::BigCompute, 295 * 1024), Some(Lane::GiantCompute));
         assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
         assert_eq!(next_tier(Lane::GiantCompute, GIANT_SPIRV + 1), None);
+    }
+
+    #[test]
+    fn raytracing_compute_queues_behind_lighting_and_culling() {
+        let big = 400 * 1024;
+        let lighting = rt_adjusted(Some("tiled_lighting:CS_ClusterLightsWorldSpace"), big);
+        let cull = rt_adjusted(Some("InstanceCulling:CS_Tree_BatchCull"), big);
+        let rt = rt_adjusted(Some("raytracing:CS_RaytracingResolve_Reflections"), 16 * 1024);
+        let shadows = rt_adjusted(Some("rtdirectionalshadows:CS_RTShadowTrace"), 16 * 1024);
+        assert_eq!(lighting, big);
+        assert_eq!(cull, big);
+        assert_eq!(rt_adjusted(None, big), big);
+        // Even a much smaller RT shader sorts after a bigger non-RT one.
+        assert!(rt > lighting && rt > cull && shadows > lighting);
+    }
+
+    #[test]
+    fn only_multi_mib_compiles_hold_the_serializing_lock() {
+        assert!(SERIALIZED_SPIRV > 512 * 1024);
+        assert!(SERIALIZED_SPIRV > GIANT_SPIRV);
     }
 }

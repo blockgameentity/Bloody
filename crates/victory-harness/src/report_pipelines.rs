@@ -51,7 +51,7 @@ impl PipelineStats {
     pub fn lines(&self) -> Vec<String> {
         let g = |n| self.get(n);
         let mut out = vec![format!(
-            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds (queued: G={} GiantG={} C={} BigC={})",
+            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds (queued: G={} GiantG={} C={} BigC={} GiantC={})",
             g("keys"),
             g("made"),
             g("refused"),
@@ -63,6 +63,7 @@ impl PipelineStats {
             g("queue_giant_graphics"),
             g("queue_compute"),
             g("queue_big_compute"),
+            g("queue_giant_compute"),
         )];
         out.push(format!(
             "  shaders       {} vertex, {} pixel, {} (VS,PS) pairs, {} shader sets",
