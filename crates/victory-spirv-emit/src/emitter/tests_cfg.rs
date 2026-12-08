@@ -410,3 +410,43 @@ fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
         "multi-block Stage::Compute with s_barrier must keep compute_sync_step state machine"
     );
 }
+
+#[test]
+fn large_cross_arm_tail_sinks_behind_a_flag_without_switch() {
+    // As `cross_arm_dag_tail_join_structures_without_switch`, but the shared
+    // tail B5 is too large to clone (> MAX_SPLIT_REGION_INSTS), so only the
+    // extended retry's flag sink (`cfg_norm::sink`) can nest it.
+    const TAIL: usize = 200;
+    for (a, b, c, expected) in [
+        (0, 0, 0, 1 + 40),
+        (0, 1, 0, 1 + TAIL as u32 + 40),
+        (1, 0, 0, 2 + 40),
+        (1, 0, 1, 2 + TAIL as u32 + 40),
+    ] {
+        let mut code = vec![
+            s_mov_imm(0, a),
+            s_mov_imm(1, b),
+            s_mov_imm(3, c),
+            s_mov_imm(2, 0),
+            s_cmp_eq_imm(0, 1),
+            cbranch_scc1(4), // -> B3
+            // B1:
+            s_add_imm(2, 2, 1),
+            s_cmp_eq_imm(1, 1),
+            cbranch_scc1(5), // -> B5
+            s_branch(5 + TAIL as i16 - 1), // -> B6
+            // B3:
+            s_add_imm(2, 2, 2),
+            s_cmp_eq_imm(3, 1),
+            cbranch_scc1(1), // -> B5
+            s_branch(TAIL as i16), // -> B6
+        ];
+        // B5 (shared tail): TAIL x `s2 += 1`.
+        code.extend(std::iter::repeat_n(s_add_imm(2, 2, 1), TAIL));
+        // B6 (merge):
+        code.push(s_add_imm(2, 2, 40));
+        code.push(S_ENDPGM);
+        let (_, res) = run_structured_s(&code, 2);
+        assert_eq!(res, expected, "a={a}, b={b}, c={c}");
+    }
+}

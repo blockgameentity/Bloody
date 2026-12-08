@@ -309,7 +309,15 @@ pub(crate) fn translate_with_registers(
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
     let st = st?;
-    let (spirv, emitter) = assemble(program, &p, &st, &io, &res, false, false);
+    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, false);
+    // As `emit`: the extended nesting is the retry when the default one is
+    // refused, so a test simulates the module a run would get.
+    if emitter.gap.is_some() || crate::validate::validate(&spirv).reason().is_some() {
+        let (retry, retried) = assemble(program, &p, &st, &io, &res, false, true);
+        if retried.gap.is_none() && crate::validate::validate(&retry).reason().is_none() {
+            (spirv, emitter) = (retry, retried);
+        }
+    }
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
     }

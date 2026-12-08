@@ -19,6 +19,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use victory_shader::structure::LaneExit;
 
+mod sink;
+
 use super::cfg_graph::{
     bit_is_set, dominators, immediate_postdom, is_reducible, natural_loops, post_dominators,
     reachable_from_entry, reachable_preds,
@@ -155,6 +157,9 @@ impl NormCfg {
         cfg.normalize_multi_exit_loops();
         cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
         cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
+        if extended {
+            cfg.sink_shared_tails();
+        }
         cfg
     }
 
