@@ -26,6 +26,8 @@ mod buffer_atomic;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
+mod cfg_graph;
+mod cfg_norm;
 mod code_table;
 mod compare;
 mod compute_inputs;
@@ -82,6 +84,8 @@ mod sim;
 mod tests;
 #[cfg(test)]
 mod tests_alu;
+#[cfg(test)]
+mod tests_cfg;
 #[cfg(test)]
 pub(crate) mod tests_guard;
 #[cfg(test)]
@@ -294,24 +298,22 @@ pub(crate) struct Emitter<'a> {
     /// Where in the function body a variable made after the first block
     /// belongs: right after the ones the entry block declared.
     decls_at: Option<usize>,
-    /// The merges every terminator needs, and the order to write blocks in.
-    merges: Vec<structure::Merge>,
-    /// The trip counter of each structured loop, by its header: one per
-    /// lane, bumped on every back edge, which leaves the loop once it has
-    /// turned [`machine::machine_budget`] times. `None` for a header that
-    /// has no back edge, and for the state machine (whose dispatcher is
-    /// already bounded).
-    loop_steps: HashMap<usize, machine::LoopCounter>,
-    /// The `over_budget` boolean of the block being written, when it is a
-    /// bounded loop's continue block. `block_body` computes it (before the
-    /// terminator's `OpLoopMerge`); the exit branch reads it.
-    loop_over: Option<Id>,
-    loops: HashMap<usize, usize>,
-    order: Vec<usize>,
-    /// Headers whose merge is a block of their own, by header.
-    trampolines: HashMap<usize, usize>,
-    /// The label of each such block, by header.
-    trampoline_labels: HashMap<usize, Id>,
+    /// Structured CFG plan (loops, selections, trampolines, synthetic merges,
+    /// and dominance-respecting emit order).
+    pub(crate) cfg: structure::Structured,
+    /// Per-lane trip counter variable (`i32`) for each structured loop header.
+    pub(crate) loop_steps: HashMap<usize, Id>,
+    /// Multi-exit loop dispatch variables (`i32`), one per normalized multi-exit loop.
+    pub(crate) exit_vars: Vec<Id>,
+    /// Currently emitting normalized CFG node index (used by `flow::exit`).
+    pub(crate) current_node: usize,
+    /// Reserved SPIR-V labels for normalized and synthetic structured CFG blocks.
+    pub(crate) node_labels: Vec<Id>,
+    pub(crate) loop_body_labels: HashMap<usize, Id>,
+    pub(crate) loop_continue_labels: HashMap<usize, Id>,
+    pub(crate) trampoline_labels: Vec<Id>,
+    pub(crate) synthetic_merge_labels: Vec<Id>,
+    pub(crate) edge_shim_labels: Vec<Id>,
     /// The per-lane state machine, when the program's CFG is not something
     /// SPIR-V can nest.
     machine: Option<machine::Machine>,
@@ -451,13 +453,16 @@ impl<'a> Emitter<'a> {
             gap: None,
             returned: false,
             decls_at: None,
-            merges: Vec::new(),
+            cfg: structure::Structured::default(),
             loop_steps: HashMap::new(),
-            loop_over: None,
-            loops: HashMap::new(),
-            order: Vec::new(),
-            trampolines: HashMap::new(),
-            trampoline_labels: HashMap::new(),
+            exit_vars: Vec::new(),
+            current_node: 0,
+            node_labels: Vec::new(),
+            loop_body_labels: HashMap::new(),
+            loop_continue_labels: HashMap::new(),
+            trampoline_labels: Vec::new(),
+            synthetic_merge_labels: Vec::new(),
+            edge_shim_labels: Vec::new(),
             machine: None,
             use_machine: false,
             site: (0, 0),
@@ -834,65 +839,19 @@ impl<'a> Emitter<'a> {
             // the shader's blocks are dispatched from it.
             let machine = self.machine_head(b);
             self.machine = Some(machine);
-        } else {
-            let first = b.at(self.labels[0]);
-            b.branch(first);
-        }
-        // The merges and the order the blocks are written in: SPIR-V needs a
-        // dominance-respecting order and a merge instruction per conditional
-        // branch and back edge, neither of which the console's CFG states.
-        let cfg = structure::Structured::of(&self.ir.blocks);
-        self.merges = cfg.merges;
-        self.loops = cfg.loops;
-        self.order = cfg.order;
-        // Each header that needs a merge block of its own gets one, reserved
-        // here so a branch anywhere can name it.
-        for (header, join) in &cfg.trampolines {
-            self.trampolines.insert(*header, *join);
-            let label = b.reserve_label().label;
-            self.trampoline_labels.insert(*header, label);
-        }
-        // A structured loop gets a trip counter, the way the state machine's
-        // dispatcher already had one (see `declare_loop_counters`).
-        self.declare_loop_counters(b);
-        // The entry block always comes first (it is the label `OpFunction`
-        // wrote), so the order starts there and every other block follows
-        // in reverse postorder.
-        let order = self.order.clone();
-        for i in order {
-            let label = self.labels[i];
-            b.label(label);
-            self.returned = false;
-            // A condition's SPIR-V value belongs to the block that computed
-            // it: reusing the memoised id in another block is a use its
-            // definition does not dominate ("ID defined in block N does not
-            // dominate its use in block M"). The atoms themselves are loads
-            // of registers, which every block can do for itself.
-            self.diagrams.clear();
-            self.clear_ssa();
-            self.block_body(b, i);
-            // The header's own merge block, right after it: its only
-            // instruction branches to the join, and the join is later in the
-            // order, so everything this block dominates is written before it.
-            if !self.use_machine {
-                if let Some(join) = self.trampolines.get(&i).copied() {
-                    let label = self.trampoline_labels[&i];
-                    b.label(label);
-                    let target = b.at(self.labels[join]);
-                    b.branch(target);
-                }
+            for i in 0..self.ir.blocks.len() {
+                let label = self.labels[i];
+                b.label(label);
+                self.block = label;
+                self.returned = false;
+                self.diagrams.clear();
+                self.clear_ssa();
+                self.block_body(b, i);
             }
-        }
-        // The trampolines are written by the block loop above, right after
-        // the header each belongs to: a trampoline's one instruction branches
-        // to the join, so the join is reachable only through it, and writing
-        // them all after every block put a join before the block that
-        // dominates it ("Block '48' appears in the binary before its
-        // dominator '45'"). The state machine writes none: no block branches
-        // to another there, it stores a program counter.
-        // The strided state machine's tail closes the loop and returns.
-        if let Some(machine) = self.machine {
             self.machine_tail(b, machine);
+        } else {
+            self.cfg = structure::Structured::of(&self.ir.blocks, &self.st.exits);
+            self.emit_structured(b);
         }
         // The last block's terminator is already written; a return after it
         // is unreachable but keeps a module valid when a block's exit was a

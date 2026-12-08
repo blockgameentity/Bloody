@@ -49,6 +49,13 @@ use super::Emitter;
 /// counter, or a loop whose exit condition never comes true. Only the
 /// dispatcher used to be bounded, and a `Merge::Loop` back edge never reaches
 /// a dispatcher, which is why the bound never changed the ~38 s stop.
+/// Block-count threshold above which state-machine dispatch budgets are capped
+/// to [`GIANT_MACHINE_BUDGET`] (unless overridden via `VICTORY_MACHINE_BUDGET`
+/// or `VICTORY_LOOP_LIMIT`) to prevent `Xid 109` preemption timeouts on giant
+/// shaders.
+pub(crate) const GIANT_SHADER_BLOCKS: usize = 64;
+pub(crate) const GIANT_MACHINE_BUDGET: i32 = 4096;
+
 pub(crate) fn machine_budget() -> i32 {
     static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -58,6 +65,22 @@ pub(crate) fn machine_budget() -> i32 {
             .filter(|n| *n >= 0)
             .unwrap_or_else(|| victory_shader::emit::loop_limit() as i32)
     })
+}
+
+/// Dispatch budget for a state-machine shader with `blocks` IR blocks.
+///
+/// Caps giant shaders (`>= 64` blocks) to `4096` dispatches by default while
+/// honoring explicit `VICTORY_MACHINE_BUDGET` or `VICTORY_LOOP_LIMIT` env
+/// overrides.
+pub(crate) fn machine_budget_for_blocks(blocks: usize) -> i32 {
+    let explicit = std::env::var_os("VICTORY_MACHINE_BUDGET").is_some()
+        || std::env::var_os("VICTORY_LOOP_LIMIT").is_some();
+    let base = machine_budget();
+    if !explicit && blocks >= GIANT_SHADER_BLOCKS && base > GIANT_MACHINE_BUDGET {
+        GIANT_MACHINE_BUDGET
+    } else {
+        base
+    }
 }
 
 /// Tighter step budget for `Stage::Mesh` state-machine shaders, where every
@@ -74,15 +97,6 @@ pub(crate) fn mesh_machine_budget() -> i32 {
             .filter(|n| *n >= 0)
             .unwrap_or(2048)
     })
-}
-
-/// The counter that bounds one structured loop, and where it leaves.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoopCounter {
-    /// Per-lane count of back edges taken so far.
-    pub steps: Id,
-    /// The loop's merge: where a lane that ran out of budget goes.
-    pub merge: Id,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +171,7 @@ impl<'a> Emitter<'a> {
         let budget = if is_mesh {
             mesh_machine_budget()
         } else {
-            machine_budget()
+            machine_budget_for_blocks(self.ir.blocks.len())
         };
         let steps = self.new_variable(b, self.types.i32_);
         b.store(steps, zero);
@@ -239,35 +253,11 @@ impl<'a> Emitter<'a> {
         if self.use_machine || machine_budget() == 0 {
             return;
         }
-        let headers: Vec<usize> = self.loops.keys().copied().collect();
+        let mut headers: Vec<usize> = self.cfg.loops.keys().copied().collect();
+        headers.sort_unstable();
         for header in headers {
-            let counter = self.loop_counter(b, header);
-            self.loop_steps.insert(header, counter);
-        }
-    }
-
-    /// A structured loop's trip counter: the per-lane variable, zeroed on the
-    /// edge that enters the loop from outside.
-    ///
-    /// The back edge from the loop's continue block increments and tests this
-    /// counter *in place* (see `bound_loop_back_edge`), so the back edge stays
-    /// the loop's continue edge -- a separate counting block between the back
-    /// edge and the header is what `spirv-val` refuses ("the continue
-    /// construct ... is not structurally post dominated by the back-edge
-    /// block"). Declared with the other entry-block variables; not stored to
-    /// here, because this runs after the entry block's terminator.
-    pub(crate) fn loop_counter(&mut self, b: &mut Builder, header: usize) -> LoopCounter {
-        let steps = self.new_variable(b, self.types.i32_);
-        let merge = match self.merges[header] {
-            super::structure::Merge::Loop { merge, .. } => merge,
-            // A header without a legal merge never reaches here in the
-            // structured shape (it is a gap, and the driver falls back to
-            // the state machine); naming the header itself keeps this total.
-            _ => header,
-        };
-        LoopCounter {
-            steps,
-            merge: self.labels[merge],
+            let steps = self.new_variable(b, self.types.i32_);
+            self.loop_steps.insert(header, steps);
         }
     }
 

@@ -1,267 +1,558 @@
 //! Making the console's control flow legal SPIR-V.
 //!
-//! SPIR-V requires every block that branches on a condition to name a merge
-//! point with `OpSelectionMerge`, and every loop header a merge and a
-//! continue target with `OpLoopMerge`. The console's CFG says nothing about
-//! either: GFX10 branches are predicated jumps, and a compiler leftover can
-//! leave a block that jumps back into the middle of a region. So the merges
-//! are computed here, from the CFG, and a header that has no legal merge is
-//! a gap rather than an invalid module.
+//! SPIR-V requires every conditional branch (other than a loop's back-edge
+//! latch) to name a merge block via `OpSelectionMerge`, and every loop header
+//! to name a merge block and a continue target via `OpLoopMerge`.
 //!
-//! The merge of a header is its immediate post-dominator: the first block
-//! every path out of the header reaches. That is exactly what the
-//! specification asks for (the merge is reachable from every arm, and the
-//! header dominates it), and it needs one analysis rather than a search per
-//! header. Dominators are computed too: they say which edges are back edges,
-//! and so which blocks are loop headers.
+//! This module takes the normalized CFG from [`super::cfg_norm::NormCfg`] and
+//! produces a complete, dominance-ordered [`Structured`] emission plan:
 //!
-//! A block may be the merge of one header only ("block is already a merge
-//! block for another header"), so a second header that would merge at the
-//! same block gets an empty block of its own that branches there.
+//! 1. **Natural loops** with a dedicated synthetic loop header (`%h_header` ->
+//!    `%h_body`) and synthetic continue latch (`%C_h` -> `%h_header`), so
+//!    intra-block lane guards never split a loop header away from its
+//!    `OpLoopMerge`, multiple back-edges unify at `%C_h`, and the loop's merge
+//!    block is always strictly outside the loop body.
+//! 2. **Early-return & loop-exit selection merges** via post-dominators plus
+//!    dominator-subtree exit analysis (`E(H)`), emitting `OpUnreachable`
+//!    merges when all paths terminate or exit an enclosing loop.
+//! 3. **Dominance-nested trampoline chains** when inner and outer constructs
+//!    share a join block, with full edge redirection so inner constructs exit
+//!    through their own trampoline before reaching the outer merge.
+//! 4. **Final-graph reverse postorder** over all real and synthetic nodes so
+//!    every block is emitted after its dominator.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// What a block's terminator needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Merge {
-    /// A plain branch of one target, or the end of the program.
-    None,
-    /// A selection whose join is this block.
-    Selection(usize),
-    /// A loop header: this is where it ends and continues.
-    Loop { merge: usize, continue_at: usize },
+use victory_shader::structure::LaneExit;
+
+use super::cfg_graph::{
+    bit_is_set, common_postdom, dom_subtree_exits, dominators, immediate_postdom, natural_loops,
+    popcount, post_dominators, reachable_from_entry, reachable_preds, strictly_dom,
+    subtree_only_returns,
+};
+use super::cfg_norm::{NormCfg, NormKind};
+
+/// A node / branch target in the finalized structured CFG plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// Normalized CFG node `i` (for a loop header, its `OpLoopMerge` header).
+    Block(usize),
+    /// Dedicated continue latch `%C_h` for natural loop header `h`.
+    LoopContinue(usize),
+    /// Synthetic trampoline block branching to its enclosing merge.
+    Trampoline(usize),
+    /// Synthetic merge block (`OpReturn` for endless/all-returning loops,
+    /// `OpUnreachable` for terminating selections).
+    SyntheticMerge { idx: usize, returns: bool },
+    /// One-instruction edge shim so a selection header never directly exits
+    /// its own selection construct to an enclosing loop's merge/continue.
+    EdgeShim(usize),
 }
 
-/// The merges of a program's blocks, by block.
+/// Identifies a structured construct (loop or selection) rooted at a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Construct {
+    Loop(usize),
+    Selection(usize),
+}
+
+impl Construct {
+    pub fn header(self) -> usize {
+        match self {
+            Construct::Loop(h) | Construct::Selection(h) => h,
+        }
+    }
+}
+
+/// Planned loop construct for natural loop header `header`.
 #[derive(Debug, Clone)]
+pub struct LoopPlan {
+    pub body: BTreeSet<usize>,
+    pub eff_merge: Target,
+    pub continue_target: Target,
+}
+
+/// Planned selection construct for branching node `header`.
+#[derive(Debug, Clone)]
+pub struct SelectionPlan {
+    pub logical_merge: Option<usize>,
+    pub eff_merge: Target,
+}
+
+/// Planned trampoline block.
+#[derive(Debug, Clone, Copy)]
+pub struct TrampolinePlan {
+    pub target: Target,
+}
+
+/// Planned one-instruction edge shim block.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeShimPlan {
+    pub target: Target,
+}
+
+/// Complete structured CFG emission plan for a shader program.
+#[derive(Debug, Clone, Default)]
 pub struct Structured {
-    pub merges: Vec<Merge>,
-    /// The order the blocks must be written in: reverse postorder from the
-    /// entry block. SPIR-V requires a block to appear after its dominator
-    /// ("block appears in the binary before its dominator"), and the IR's
-    /// own order is the machine code's, where a loop body can sit before
-    /// the block that dominates it.
-    pub order: Vec<usize>,
-    /// Loop headers and their continue targets, merged or not: a header
-    /// without a merge point has no SPIR-V form at all.
-    pub loops: HashMap<usize, usize>,
-    /// Blocks whose merge is a fresh block of its own, because the join
-    /// they share is already another header's merge. Listed as
-    /// (header, join).
-    pub trampolines: Vec<(usize, usize)>,
+    /// Normalized virtual CFG (`nodes[0..m]`).
+    pub norm: NormCfg,
+    /// Natural loops keyed by their normalized header node.
+    pub loops: HashMap<usize, LoopPlan>,
+    /// Selection constructs keyed by their normalized branching node.
+    pub selections: HashMap<usize, SelectionPlan>,
+    /// Trampoline blocks indexed by `Target::Trampoline(idx)`.
+    pub trampolines: Vec<TrampolinePlan>,
+    /// Synthetic merge blocks indexed by `Target::SyntheticMerge { idx, .. }`.
+    /// Stores `returns: bool` (`true` -> `OpReturn`, `false` -> `OpUnreachable`).
+    pub synthetic_merges: Vec<bool>,
+    /// Edge shim blocks indexed by `Target::EdgeShim(idx)`.
+    pub edge_shims: Vec<EdgeShimPlan>,
+    /// Redirected outgoing target for every `(from_node, orig_target)` edge.
+    pub edge_targets: HashMap<(usize, usize), Target>,
+    /// Dominance-respecting emission order of all reachable real and synthetic
+    /// blocks (plus any unreachable synthetic merge blocks appended after).
+    pub emit_order: Vec<Target>,
 }
 
 impl Structured {
-    /// Computes the merges every block's terminator needs.
-    pub fn of(blocks: &[victory_shader::ir::Block]) -> Self {
-        let n = blocks.len();
-        let successors: Vec<Vec<usize>> = blocks.iter().map(|b| b.exit.successors()).collect();
-        let dominators = dominators(
-            n,
-            &successors,
-            &blocks.iter().map(|b| b.preds.clone()).collect::<Vec<_>>(),
-        );
-        let post = post_dominators(n, &successors);
-        let loops = loops_of(n, &successors, &dominators);
-        let mut merges = vec![Merge::None; n];
-        for (&header, &continue_at) in &loops {
-            let Some(merge) = immediate(&post, header) else {
-                continue;
-            };
-            merges[header] = Merge::Loop { merge, continue_at };
+    /// Computes the structured CFG plan from the IR blocks and lane exits.
+    pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+        let norm = NormCfg::build(blocks, exits);
+        let n = norm.nodes.len();
+        if n == 0 {
+            return Self::default();
         }
-        for (i, targets) in successors.iter().enumerate() {
-            if merges[i] != Merge::None || targets.len() < 2 {
-                continue;
-            }
-            if let Some(merge) = immediate(&post, i) {
-                merges[i] = Merge::Selection(merge);
-            }
-        }
-        // A merge block serves one header: where two headers join at the
-        // same block, the later one is given an empty block of its own that
-        // branches to the join.
-        let mut trampolines = Vec::new();
-        let mut used: BTreeSet<usize> = BTreeSet::new();
-        for (i, merge) in merges.iter().enumerate() {
-            let join = match *merge {
-                Merge::Selection(join) | Merge::Loop { merge: join, .. } => join,
-                Merge::None => continue,
-            };
-            if !used.insert(join) {
-                trampolines.push((i, join));
-            }
-        }
-        Structured {
-            merges,
-            order: reverse_postorder(n, &successors),
-            loops,
-            trampolines,
-        }
-    }
+        let succs: Vec<Vec<usize>> = norm.nodes.iter().map(|node| node.succs.clone()).collect();
+        let reachable = reachable_from_entry(&succs);
+        let preds = reachable_preds(&succs, &reachable);
+        let dom = dominators(&reachable, &preds);
+        let dom_depth: Vec<usize> = (0..n)
+            .map(|i| {
+                if reachable[i] {
+                    popcount(&dom[i]).saturating_sub(1)
+                } else {
+                    usize::MAX
+                }
+            })
+            .collect();
 
-    /// Whether block `i`'s branching terminator found a merge.
-    pub fn is_structured(&self, i: usize, blocks: &[victory_shader::ir::Block]) -> bool {
-        blocks[i].exit.successors().len() < 2 || self.merges[i] != Merge::None
-    }
-}
-
-/// Reverse postorder from block 0, with any block the entry cannot reach
-/// appended in index order so none is dropped.
-fn reverse_postorder(n: usize, successors: &[Vec<usize>]) -> Vec<usize> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut seen = vec![false; n];
-    let mut post = Vec::with_capacity(n);
-    // Iterative postorder: (block, next successor index) on the stack.
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    seen[0] = true;
-    while let Some((block, next)) = stack.last_mut() {
-        let targets = &successors[*block];
-        if *next < targets.len() {
-            let target = targets[*next];
-            *next += 1;
-            if !seen[target] {
-                seen[target] = true;
-                stack.push((target, 0));
+        // Natural loops (including `SetExitVar` exit setters spawned by `cfg_norm`).
+        let mut loop_bodies = natural_loops(&succs, &reachable, &preds, &dom);
+        for (&header, body) in loop_bodies.iter_mut() {
+            let extra_setters: Vec<usize> = body
+                .iter()
+                .flat_map(|&u| succs[u].iter().copied())
+                .filter(|&t| {
+                    !body.contains(&t)
+                        && matches!(norm.nodes[t].kind, NormKind::SetExitVar { .. })
+                        && bit_is_set(&dom[t], header)
+                })
+                .collect();
+            for s in extra_setters {
+                body.insert(s);
             }
-        } else {
-            post.push(*block);
-            stack.pop();
         }
-    }
-    for (i, slot) in seen.iter().enumerate() {
-        if !slot {
-            post.push(i);
-        }
-    }
-    post.reverse();
-    post
-}
 
-/// The blocks that dominate each block, as bitsets (`n` bits each).
-///
-/// A block starts with itself alone: starting from "everything" leaves a
-/// block the entry cannot reach dominated by every block, because the
-/// recurrence has nothing to shrink it, and the invented dominances invent
-/// loops and back edges (`spirv-val`: "back-edges can only be formed between
-/// a block and a loop header").
-fn dominators(n: usize, successors: &[Vec<usize>], preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
-    let words = n.div_ceil(64);
-    let mut dom: Vec<Vec<u64>> = (0..n)
-        .map(|i| {
-            let mut set = vec![0u64; words];
-            set[i / 64] |= 1 << (i % 64);
-            set
-        })
-        .collect();
-    let _ = successors;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 1..n {
-            let mut next = vec![u64::MAX; words];
-            let mut any = false;
-            for pred in &preds[i] {
-                any = true;
-                for (word, value) in next.iter_mut().zip(&dom[*pred]) {
-                    *word &= *value;
+        let mut loop_headers_inner_first: Vec<usize> = loop_bodies.keys().copied().collect();
+        loop_headers_inner_first.sort_by_key(|&h| {
+            (loop_bodies[&h].len(), std::cmp::Reverse(dom_depth[h]), h)
+        });
+        let mut innermost_loop: Vec<Option<usize>> = vec![None; n];
+        for &h in &loop_headers_inner_first {
+            for &b in &loop_bodies[&h] {
+                if innermost_loop[b].is_none() {
+                    innermost_loop[b] = Some(h);
                 }
             }
-            if !any {
-                continue;
-            }
-            next[i / 64] |= 1 << (i % 64);
-            if next != dom[i] {
-                dom[i] = next;
-                changed = true;
-            }
         }
-    }
-    dom
-}
 
-/// The blocks every path from a block reaches, itself included, over a
-/// virtual exit that every block without a successor reaches.
-///
-/// Bit `n` is the virtual exit. A block that cannot reach the exit (an
-/// endless loop) keeps every bit set and so has no post-dominator, which the
-/// caller reads as "no legal merge".
-fn post_dominators(n: usize, successors: &[Vec<usize>]) -> Vec<Vec<u64>> {
-    let words = (n + 1).div_ceil(64);
-    let all = {
-        let mut set = vec![u64::MAX; words];
-        let spare = words * 64 - (n + 1);
-        if spare > 0 {
-            *set.last_mut().expect("one word") &= u64::MAX >> spare;
-        }
-        set
-    };
-    let mut post: Vec<Vec<u64>> = vec![all.clone(); n];
-    // The exit post-dominates itself and nothing else.
-    let mut exit = vec![0u64; words];
-    exit[n / 64] |= 1 << (n % 64);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..n {
-            let mut next = all.clone();
-            if successors[i].is_empty() {
-                next = exit.clone();
-            } else {
-                for target in &successors[i] {
-                    for (word, value) in next.iter_mut().zip(&post[*target]) {
-                        *word &= *value;
+        let post = post_dominators(&succs, &reachable);
+
+        // Compute logical merges for loops and selections.
+        let mut loop_logical: HashMap<usize, Option<usize>> = HashMap::new();
+        for &h in &loop_headers_inner_first {
+            let body = &loop_bodies[&h];
+            let exits_set: BTreeSet<usize> = body
+                .iter()
+                .flat_map(|&u| succs[u].iter().copied())
+                .filter(|t| !body.contains(t))
+                .collect();
+            match exits_set.len() {
+                0 => {
+                    loop_logical.insert(h, None);
+                }
+                1 => {
+                    let e = *exits_set.iter().next().expect("one exit");
+                    loop_logical.insert(h, Some(e));
+                }
+                _ => {
+                    if let Some(m) = immediate_postdom(&post, h, Some(body)) {
+                        loop_logical.insert(h, Some(m));
                     }
                 }
             }
-            next[i / 64] |= 1 << (i % 64);
-            if next != post[i] {
-                post[i] = next;
-                changed = true;
+        }
+
+        let mut sel_logical: HashMap<usize, Option<usize>> = HashMap::new();
+        for i in 0..n {
+            if !reachable[i] || succs[i].len() < 2 {
+                continue;
             }
+            let enc = innermost_loop[i];
+            let (s0, s1) = (succs[i][0], succs[i][1]);
+            let is_loop_exit = |t: usize| -> bool {
+                enc.is_some_and(|lh| {
+                    t == lh
+                        || !loop_bodies[&lh].contains(&t)
+                        || (matches!(norm.nodes[t].kind, NormKind::SetExitVar { .. })
+                            && succs[t].iter().all(|&s| !loop_bodies[&lh].contains(&s)))
+                })
+            };
+
+            if is_loop_exit(s0) && is_loop_exit(s1) {
+                sel_logical.insert(i, None);
+                continue;
+            }
+            if is_loop_exit(s0) && !is_loop_exit(s1) && strictly_dom(&dom, i, s1) {
+                sel_logical.insert(i, Some(s1));
+                continue;
+            }
+            if is_loop_exit(s1) && !is_loop_exit(s0) && strictly_dom(&dom, i, s0) {
+                sel_logical.insert(i, Some(s0));
+                continue;
+            }
+
+            if let Some(m) = immediate_postdom(&post, i, None) {
+                let valid_in_loop = match enc {
+                    None => true,
+                    Some(lh) => {
+                        loop_bodies[&lh].contains(&m)
+                            || loop_logical.get(&lh).copied().flatten() == Some(m)
+                    }
+                };
+                if valid_in_loop {
+                    sel_logical.insert(i, Some(m));
+                    continue;
+                }
+            }
+
+            let subtree_exits = dom_subtree_exits(i, &reachable, &dom, &succs, enc, &loop_bodies);
+            if subtree_exits.is_empty() {
+                sel_logical.insert(i, None);
+            } else if subtree_exits.len() == 1 {
+                let m = *subtree_exits.iter().next().expect("one exit");
+                sel_logical.insert(i, Some(m));
+            } else {
+                let arm0_ret = subtree_only_returns(s0, i, &reachable, &dom, &succs);
+                let arm1_ret = subtree_only_returns(s1, i, &reachable, &dom, &succs);
+                if arm0_ret && !arm1_ret {
+                    sel_logical.insert(i, Some(s1));
+                } else if arm1_ret && !arm0_ret {
+                    sel_logical.insert(i, Some(s0));
+                } else if let Some(m) = common_postdom(&post, &subtree_exits) {
+                    sel_logical.insert(i, Some(m));
+                }
+            }
+        }
+
+        // Assign effective merges outermost-first; shared/non-dominated joins
+        // receive chained trampolines.
+        let mut all_constructs: Vec<(Construct, Option<usize>)> = Vec::new();
+        for (&h, &lm) in &loop_logical {
+            all_constructs.push((Construct::Loop(h), lm));
+        }
+        for (&h, &lm) in &sel_logical {
+            all_constructs.push((Construct::Selection(h), lm));
+        }
+        all_constructs.sort_by_key(|&(c, _)| {
+            let is_sel = matches!(c, Construct::Selection(_)) as u8;
+            (dom_depth[c.header()], is_sel, c.header())
+        });
+
+        let mut claimed_real: HashSet<usize> = HashSet::new();
+        let mut eff_merge: HashMap<Construct, Target> = HashMap::new();
+        let mut trampolines: Vec<TrampolinePlan> = Vec::new();
+        let mut trampoline_owner: Vec<(Construct, usize)> = Vec::new();
+        let mut synthetic_merges: Vec<bool> = Vec::new();
+
+        for &(c, lm) in &all_constructs {
+            let h = c.header();
+            match lm {
+                None => {
+                    let returns = matches!(c, Construct::Loop(_));
+                    let idx = synthetic_merges.len();
+                    synthetic_merges.push(returns);
+                    eff_merge.insert(c, Target::SyntheticMerge { idx, returns });
+                }
+                Some(m) => {
+                    let can_claim_direct = strictly_dom(&dom, h, m)
+                        && !claimed_real.contains(&m)
+                        && !(matches!(c, Construct::Loop(_)) && loop_bodies[&h].contains(&m));
+                    if can_claim_direct {
+                        claimed_real.insert(m);
+                        eff_merge.insert(c, Target::Block(m));
+                    } else {
+                        let idx = trampolines.len();
+                        trampolines.push(TrampolinePlan {
+                            target: Target::Block(m),
+                        });
+                        trampoline_owner.push((c, m));
+                        eff_merge.insert(c, Target::Trampoline(idx));
+                    }
+                }
+            }
+        }
+
+        let strictly_encloses_construct = |outer: Construct, inner: Construct| -> bool {
+            if outer == inner {
+                return false;
+            }
+            let (oh, ih) = (outer.header(), inner.header());
+            match outer {
+                Construct::Loop(_) => loop_bodies[&oh].contains(&ih),
+                Construct::Selection(_) => {
+                    strictly_dom(&dom, oh, ih)
+                        && sel_logical
+                            .get(&oh)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|om| !bit_is_set(&dom[ih], om))
+                }
+            }
+        };
+
+        let construct_contains_body = |c: Construct, u: usize| -> bool {
+            let h = c.header();
+            match c {
+                Construct::Loop(_) => loop_bodies[&h].contains(&u),
+                Construct::Selection(_) => {
+                    strictly_dom(&dom, h, u)
+                        && sel_logical
+                            .get(&h)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|m| !bit_is_set(&dom[u], m))
+                }
+            }
+        };
+
+        for (idx, &(owner, m)) in trampoline_owner.iter().enumerate() {
+            let mut best_parent: Option<Construct> = None;
+            for &(cand, cand_lm) in &all_constructs {
+                if cand_lm == Some(m) && strictly_encloses_construct(cand, owner) {
+                    best_parent = Some(cand);
+                }
+            }
+            trampolines[idx].target = best_parent.map_or(Target::Block(m), |p| eff_merge[&p]);
+        }
+
+        let loops: HashMap<usize, LoopPlan> = loop_logical
+            .iter()
+            .map(|(&h, _)| {
+                let c = Construct::Loop(h);
+                (
+                    h,
+                    LoopPlan {
+                        body: loop_bodies[&h].clone(),
+                        eff_merge: eff_merge[&c],
+                        continue_target: Target::LoopContinue(h),
+                    },
+                )
+            })
+            .collect();
+        let selections: HashMap<usize, SelectionPlan> = sel_logical
+            .iter()
+            .map(|(&h, &lm)| {
+                let c = Construct::Selection(h);
+                (
+                    h,
+                    SelectionPlan {
+                        logical_merge: lm,
+                        eff_merge: eff_merge[&c],
+                    },
+                )
+            })
+            .collect();
+
+        // Redirect all edges through back-edges, trampolines, and edge shims.
+        let mut edge_targets: HashMap<(usize, usize), Target> = HashMap::new();
+        let mut edge_shims: Vec<EdgeShimPlan> = Vec::new();
+        for (u, targets) in succs.iter().enumerate() {
+            if !reachable[u] {
+                continue;
+            }
+            let u_sel = selections.get(&u);
+            for &t in targets {
+                let mut resolved = if loops.get(&t).is_some_and(|lp| lp.body.contains(&u)) {
+                    Target::LoopContinue(t)
+                } else if let Some(sp) = u_sel
+                    && sp.logical_merge == Some(t)
+                {
+                    sp.eff_merge
+                } else {
+                    let innermost_sel = all_constructs
+                        .iter()
+                        .rev()
+                        .find(|&&(c, _)| {
+                            matches!(c, Construct::Selection(_)) && construct_contains_body(c, u)
+                        })
+                        .copied();
+                    let skipping_inner_sel =
+                        innermost_sel.is_some_and(|(_, sel_lm)| sel_lm != Some(t));
+                    let enclosing_loop_match = all_constructs
+                        .iter()
+                        .rev()
+                        .find(|&&(c, cand_lm)| {
+                            matches!(c, Construct::Loop(_))
+                                && cand_lm == Some(t)
+                                && construct_contains_body(c, u)
+                        })
+                        .map(|&(c, _)| eff_merge[&c]);
+                    let chosen = if skipping_inner_sel && enclosing_loop_match.is_some() {
+                        enclosing_loop_match
+                    } else {
+                        let mut c_best = None;
+                        for &(cand, cand_lm) in &all_constructs {
+                            if cand_lm == Some(t) && construct_contains_body(cand, u) {
+                                c_best = Some(eff_merge[&cand]);
+                            }
+                        }
+                        c_best
+                    };
+                    chosen.unwrap_or(Target::Block(t))
+                };
+
+                if let Some(sp) = u_sel
+                    && resolved != sp.eff_merge
+                {
+                    let inside_sel = matches!(
+                        resolved,
+                        Target::Block(k)
+                            if strictly_dom(&dom, u, k)
+                                && innermost_loop[u]
+                                    .is_none_or(|lh| loop_bodies[&lh].contains(&k))
+                    );
+                    if !inside_sel {
+                        let shim_idx = edge_shims.len();
+                        edge_shims.push(EdgeShimPlan { target: resolved });
+                        resolved = Target::EdgeShim(shim_idx);
+                    }
+                }
+                edge_targets.insert((u, t), resolved);
+            }
+        }
+
+        let emit_order = compute_emit_order(
+            &succs,
+            &loops,
+            &trampolines,
+            &edge_shims,
+            &edge_targets,
+            &synthetic_merges,
+        );
+
+        Structured {
+            norm,
+            loops,
+            selections,
+            trampolines,
+            synthetic_merges,
+            edge_shims,
+            edge_targets,
+            emit_order,
+        }
+    }
+
+    /// Returns the redirected target for edge `from -> orig_target`.
+    pub fn redirect(&self, from: usize, orig_target: usize) -> Target {
+        self.edge_targets
+            .get(&(from, orig_target))
+            .copied()
+            .unwrap_or(Target::Block(orig_target))
+    }
+
+    /// Whether edge `from -> target` is a loop back-edge.
+    pub fn is_back_edge(&self, from: usize, target: usize) -> bool {
+        self.loops
+            .get(&target)
+            .is_some_and(|lp| lp.body.contains(&from))
+    }
+}
+
+fn compute_emit_order(
+    succs: &[Vec<usize>],
+    loops: &HashMap<usize, LoopPlan>,
+    trampolines: &[TrampolinePlan],
+    edge_shims: &[EdgeShimPlan],
+    edge_targets: &HashMap<(usize, usize), Target>,
+    synthetic_merges: &[bool],
+) -> Vec<Target> {
+    let out_edges = |node: Target| -> Vec<Target> {
+        match node {
+            Target::Block(u) => succs[u]
+                .iter()
+                .map(|&t| edge_targets.get(&(u, t)).copied().unwrap_or(Target::Block(t)))
+                .collect(),
+            Target::LoopContinue(h) => {
+                let mut v = Vec::with_capacity(2);
+                if let Some(lp) = loops.get(&h) {
+                    v.push(lp.eff_merge);
+                }
+                v.push(Target::Block(h));
+                v
+            }
+            Target::Trampoline(idx) => vec![trampolines[idx].target],
+            Target::EdgeShim(idx) => vec![edge_shims[idx].target],
+            Target::SyntheticMerge { .. } => Vec::new(),
+        }
+    };
+
+    let mut seen: HashSet<Target> = HashSet::new();
+    let mut post: Vec<Target> = Vec::new();
+    let mut stack: Vec<(Target, Vec<Target>, usize)> = Vec::new();
+    let start = Target::Block(0);
+    seen.insert(start);
+    stack.push((start, out_edges(start), 0));
+    while let Some((node, edges, idx)) = stack.last_mut() {
+        if *idx < edges.len() {
+            let next = edges[*idx];
+            *idx += 1;
+            if seen.insert(next) {
+                let next_edges = out_edges(next);
+                stack.push((next, next_edges, 0));
+            }
+        } else {
+            post.push(*node);
+            stack.pop();
+        }
+    }
+    post.reverse();
+
+    let mut loop_keys: Vec<usize> = loops.keys().copied().collect();
+    loop_keys.sort_unstable();
+    for h in loop_keys {
+        let node = Target::LoopContinue(h);
+        if !seen.contains(&node) {
+            post.push(node);
+        }
+    }
+    for idx in 0..trampolines.len() {
+        let node = Target::Trampoline(idx);
+        if !seen.contains(&node) {
+            post.push(node);
+        }
+    }
+    for idx in 0..edge_shims.len() {
+        let node = Target::EdgeShim(idx);
+        if !seen.contains(&node) {
+            post.push(node);
+        }
+    }
+    for (idx, &returns) in synthetic_merges.iter().enumerate() {
+        let node = Target::SyntheticMerge { idx, returns };
+        if !seen.contains(&node) {
+            post.push(node);
         }
     }
     post
-}
-
-/// The immediate post-dominator of block `i`: the first block every path
-/// from it reaches.
-///
-/// The strict post-dominators of `i` are nested; the nearest is the one that
-/// still reaches every farther post-dominator, which is the one with the
-/// *largest* popcount.
-fn immediate(post: &[Vec<u64>], i: usize) -> Option<usize> {
-    let n = post.len();
-    let set = post.get(i)?;
-    let mut best: Option<(u32, usize)> = None;
-    for candidate in 0..n {
-        if candidate == i || set[candidate / 64] >> (candidate % 64) & 1 == 0 {
-            continue;
-        }
-        let size: u32 = post[candidate].iter().map(|w| w.count_ones()).sum();
-        if best.is_none_or(|(best, _)| size > best) {
-            best = Some((size, candidate));
-        }
-    }
-    best.map(|(_, candidate)| candidate)
-}
-
-/// Loop headers and their continue targets: a back edge is an edge to a
-/// block that dominates its source.
-fn loops_of(n: usize, successors: &[Vec<usize>], dominators: &[Vec<u64>]) -> HashMap<usize, usize> {
-    let mut loops = HashMap::new();
-    for (i, targets) in successors.iter().enumerate() {
-        for target in targets {
-            let dominates = dominators[i][target / 64] >> (target % 64) & 1 != 0;
-            if *target == i || dominates {
-                // The back edge's source is the continue target: the block
-                // that branches back to the header.
-                loops.entry(*target).or_insert(i);
-            }
-        }
-    }
-    let _ = n;
-    loops
 }

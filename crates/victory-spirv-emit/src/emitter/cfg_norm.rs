@@ -1,0 +1,403 @@
+//! Virtual CFG normalization prior to SPIR-V structuring.
+//!
+//! Operates on a lightweight [`NormCfg`] graph (without mutating the IR) to
+//! eliminate the three reducible CFG shapes that SPIR-V's structured control
+//! flow cannot represent directly:
+//!
+//! 1. **Multi-exit loops** (`exits.len() >= 2`): unified into a single exit
+//!    dispatcher (`SetExitVar` -> `TestExitVar` binary chain) outside the loop
+//!    so the loop has exactly one structured `OpLoopMerge` target.
+//! 2. **Shared terminating tails** (e.g. a small early-return/discard block
+//!    reached from multiple nested branches): cloned per incoming edge so each
+//!    arm terminates cleanly inside its own selection construct.
+//! 3. **Cross-arm DAG tail joins** (e.g. short-circuit `if (a || b)` or shared
+//!    sub-regions entered from two arms of an outer branch): bounded DAG
+//!    sub-region cloning (never cloning `s_barrier` blocks) so every selection
+//!    header dominates its entire selection construct.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use victory_shader::structure::LaneExit;
+
+use super::cfg_graph::{
+    bit_is_set, dominators, immediate_postdom, is_reducible, natural_loops, post_dominators,
+    reachable_from_entry, reachable_preds,
+};
+
+/// Maximum instructions in a shared terminating (`End`) block to clone per edge.
+const MAX_TERM_CLONE_INSTS: usize = 48;
+/// Maximum instructions in one cross-arm DAG sub-region clone.
+const MAX_SPLIT_REGION_INSTS: usize = 160;
+/// Minimum clone instruction budget (scales to 75% of original shader size).
+const MIN_CLONE_BUDGET_INSTS: usize = 320;
+/// Maximum total normalized nodes (prevents blowup on pathological CFGs).
+const MAX_NORM_NODES: usize = 768;
+/// Maximum cross-arm split iterations.
+const MAX_SPLIT_ITERS: usize = 64;
+
+/// What a normalized CFG node emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormKind {
+    /// Emits `block_body(b, ir_block)` with its terminator wired to `succs`.
+    Block(usize),
+    /// Stores `val` into `exit_vars[var_idx]` and branches to `succs[0]`.
+    SetExitVar { var_idx: usize, val: i32 },
+    /// Loads `exit_vars[var_idx]`, compares `== val`, and branches to `succs[0]`
+    /// (when equal) or `succs[1]` (otherwise).
+    TestExitVar { var_idx: usize, val: i32 },
+}
+
+/// One node in the normalized CFG.
+#[derive(Debug, Clone)]
+pub struct NormNode {
+    pub kind: NormKind,
+    /// Outgoing edges. For `NormKind::Block` with a 2-way `LaneExit::Branch`,
+    /// `succs[0]` is `taken` and `succs[1]` is `not_taken`.
+    pub succs: Vec<usize>,
+    /// Approximate instruction cost (for clone budget accounting).
+    pub inst_cost: usize,
+    /// Whether this node contains an explicit `s_barrier` (never cloned).
+    pub has_barrier: bool,
+}
+
+/// Normalized virtual CFG fed into [`super::structure::Structured::of`].
+#[derive(Debug, Clone, Default)]
+pub struct NormCfg {
+    pub nodes: Vec<NormNode>,
+    /// Number of synthetic `i32` exit-dispatch variables needed.
+    pub num_exit_vars: usize,
+}
+
+impl NormCfg {
+    /// Builds and normalizes a virtual CFG from the IR blocks and lane exits.
+    pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+        let n = blocks.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let mut nodes = Vec::with_capacity(n);
+        let mut orig_insts = 0usize;
+        for (i, blk) in blocks.iter().enumerate() {
+            let ends_early = blk
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.name(), "s_endpgm" | "s_trap"));
+            let has_barrier = blk.insts.iter().any(|inst| inst.name() == "s_barrier");
+            let succs = match exits.get(i).copied() {
+                _ if ends_early && matches!(exits.get(i), Some(LaneExit::End) | None) => {
+                    Vec::new()
+                }
+                Some(LaneExit::Jump(t)) if t < n => vec![t],
+                Some(LaneExit::Branch {
+                    taken, not_taken, ..
+                }) => {
+                    let mut v = Vec::new();
+                    if taken < n {
+                        v.push(taken);
+                    }
+                    if not_taken < n && not_taken != taken {
+                        v.push(not_taken);
+                    }
+                    v
+                }
+                _ => Vec::new(),
+            };
+            orig_insts += blk.insts.len();
+            nodes.push(NormNode {
+                kind: NormKind::Block(i),
+                succs,
+                inst_cost: blk.insts.len(),
+                has_barrier,
+            });
+        }
+
+        let mut cfg = NormCfg {
+            nodes,
+            num_exit_vars: 0,
+        };
+        let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
+        let mut cloned_insts = 0usize;
+
+        cfg.normalize_multi_exit_loops();
+        cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
+        cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
+        cfg
+    }
+
+    fn succs_vec(&self) -> Vec<Vec<usize>> {
+        self.nodes.iter().map(|n| n.succs.clone()).collect()
+    }
+
+    /// Transform 1: unify every multi-exit natural loop (`exits.len() >= 2`)
+    /// through a single `SetExitVar` -> `TestExitVar` dispatcher outside the loop.
+    fn normalize_multi_exit_loops(&mut self) {
+        for _ in 0..16 {
+            let succs = self.succs_vec();
+            let reach = reachable_from_entry(&succs);
+            let preds = reachable_preds(&succs, &reach);
+            let dom = dominators(&reach, &preds);
+            if !is_reducible(&succs, &reach, &dom) {
+                return;
+            }
+            let loops = natural_loops(&succs, &reach, &preds, &dom);
+            let mut ordered: Vec<(usize, BTreeSet<usize>)> = loops.into_iter().collect();
+            ordered.sort_by_key(|(h, body)| (body.len(), *h));
+
+            let mut changed = false;
+            for (_header, body) in ordered {
+                let mut exits: BTreeSet<usize> = BTreeSet::new();
+                for &u in &body {
+                    for &t in &self.nodes[u].succs {
+                        if !body.contains(&t) {
+                            exits.insert(t);
+                        }
+                    }
+                }
+                if exits.len() < 2 {
+                    continue;
+                }
+                let exit_list: Vec<usize> = exits.into_iter().collect();
+                if self.nodes.len() + exit_list.len() * 3 > MAX_NORM_NODES {
+                    return;
+                }
+                let var_idx = self.num_exit_vars;
+                self.num_exit_vars += 1;
+
+                let m = exit_list.len();
+                let mut dispatch_entry = exit_list[m - 1];
+                for k in (0..m - 1).rev() {
+                    let test_idx = self.nodes.len();
+                    self.nodes.push(NormNode {
+                        kind: NormKind::TestExitVar {
+                            var_idx,
+                            val: k as i32,
+                        },
+                        succs: vec![exit_list[k], dispatch_entry],
+                        inst_cost: 2,
+                        has_barrier: false,
+                    });
+                    dispatch_entry = test_idx;
+                }
+
+                for &u in &body {
+                    for slot in 0..self.nodes[u].succs.len() {
+                        let t = self.nodes[u].succs[slot];
+                        if let Some(val) = exit_list.iter().position(|&e| e == t) {
+                            let setter = self.nodes.len();
+                            self.nodes.push(NormNode {
+                                kind: NormKind::SetExitVar {
+                                    var_idx,
+                                    val: val as i32,
+                                },
+                                succs: vec![dispatch_entry],
+                                inst_cost: 1,
+                                has_barrier: false,
+                            });
+                            self.nodes[u].succs[slot] = setter;
+                        }
+                    }
+                }
+                changed = true;
+                break;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Transform 2: clone small shared terminating (`End`) blocks that do not
+    /// post-dominate entry (typical early-return/discard epilogues).
+    fn clone_shared_terminators(&mut self, cloned_insts: &mut usize, budget: usize) {
+        let succs = self.succs_vec();
+        let reach = reachable_from_entry(&succs);
+        let preds = reachable_preds(&succs, &reach);
+        let post = post_dominators(&succs, &reach);
+        let orig_len = self.nodes.len();
+        for t in 0..orig_len {
+            if !reach[t]
+                || !self.nodes[t].succs.is_empty()
+                || self.nodes[t].has_barrier
+                || self.nodes[t].inst_cost > MAX_TERM_CLONE_INSTS
+                || preds[t].len() < 2
+                || bit_is_set(&post[0], t)
+            {
+                continue;
+            }
+            let extra_clones = preds[t].len() - 1;
+            let cost = extra_clones * self.nodes[t].inst_cost;
+            if *cloned_insts + cost > budget || self.nodes.len() + extra_clones > MAX_NORM_NODES {
+                continue;
+            }
+            let template = self.nodes[t].clone();
+            for &p in preds[t].iter().skip(1) {
+                let clone_idx = self.nodes.len();
+                self.nodes.push(template.clone());
+                for slot in 0..self.nodes[p].succs.len() {
+                    if self.nodes[p].succs[slot] == t {
+                        self.nodes[p].succs[slot] = clone_idx;
+                    }
+                }
+            }
+            *cloned_insts += cost;
+        }
+    }
+
+    /// Transform 3: split cross-arm DAG tail joins where a block `u` inside a
+    /// selection headed by `H` branches to a node `X` that is neither `H`'s
+    /// merge nor dominated by `H`.
+    fn split_cross_arm_joins(&mut self, cloned_insts: &mut usize, budget: usize) {
+        for _ in 0..MAX_SPLIT_ITERS {
+            let succs = self.succs_vec();
+            let reach = reachable_from_entry(&succs);
+            let preds = reachable_preds(&succs, &reach);
+            let dom = dominators(&reach, &preds);
+            if !is_reducible(&succs, &reach, &dom) {
+                return;
+            }
+            let post = post_dominators(&succs, &reach);
+            let loops = natural_loops(&succs, &reach, &preds, &dom);
+            let n = self.nodes.len();
+
+            let mut loop_order: Vec<usize> = loops.keys().copied().collect();
+            loop_order.sort_by_key(|&h| (loops[&h].len(), h));
+            let mut inner_loop: Vec<Option<usize>> = vec![None; n];
+            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::new();
+            for &h in &loop_order {
+                let body = &loops[&h];
+                for &b in body {
+                    if inner_loop[b].is_none() {
+                        inner_loop[b] = Some(h);
+                    }
+                }
+                let ex = body
+                    .iter()
+                    .flat_map(|&u| self.nodes[u].succs.iter().copied())
+                    .find(|t| !body.contains(t));
+                loop_exit.insert(h, ex);
+            }
+
+            let sel_merge: Vec<Option<usize>> = (0..n)
+                .map(|h| {
+                    (reach[h] && self.nodes[h].succs.len() >= 2)
+                        .then(|| immediate_postdom(&post, h, None))
+                        .flatten()
+                })
+                .collect();
+
+            let mut best: Option<(usize, usize, usize, Vec<usize>)> = None;
+            for h in 0..n {
+                if !reach[h] || self.nodes[h].succs.len() < 2 {
+                    continue;
+                }
+                let m_h = sel_merge[h];
+                let enc = inner_loop[h];
+                for u in 0..n {
+                    if !reach[u]
+                        || !bit_is_set(&dom[u], h)
+                        || m_h.is_some_and(|m| bit_is_set(&dom[u], m))
+                        || enc.is_some_and(|lh| !loops[&lh].contains(&u))
+                    {
+                        continue;
+                    }
+                    for &x in &self.nodes[u].succs {
+                        if Some(x) == m_h
+                            || bit_is_set(&dom[x], h)
+                            || enc.is_some_and(|lh| {
+                                x == lh || loop_exit.get(&lh).copied().flatten() == Some(x)
+                            })
+                        {
+                            continue;
+                        }
+                        let Some((region, cost)) =
+                            collect_clone_region(&self.nodes, &reach, &dom, &loops, x, m_h, enc)
+                        else {
+                            continue;
+                        };
+                        if cost > MAX_SPLIT_REGION_INSTS
+                            || *cloned_insts + cost > budget
+                            || self.nodes.len() + region.len() > MAX_NORM_NODES
+                        {
+                            continue;
+                        }
+                        if best.as_ref().is_none_or(|(bc, _, _, _)| cost < *bc) {
+                            best = Some((cost, u, x, region));
+                        }
+                    }
+                }
+            }
+
+            let Some((cost, u, x, region)) = best else {
+                break;
+            };
+            let region_set: BTreeSet<usize> = region.iter().copied().collect();
+            let mut remap: HashMap<usize, usize> = HashMap::with_capacity(region.len());
+            for &old in &region {
+                let new_id = self.nodes.len();
+                self.nodes.push(self.nodes[old].clone());
+                remap.insert(old, new_id);
+            }
+            for &old in &region {
+                let new_id = remap[&old];
+                for slot in 0..self.nodes[new_id].succs.len() {
+                    let t = self.nodes[new_id].succs[slot];
+                    if region_set.contains(&t) {
+                        self.nodes[new_id].succs[slot] = remap[&t];
+                    }
+                }
+            }
+            let new_x = remap[&x];
+            for slot in 0..self.nodes[u].succs.len() {
+                if self.nodes[u].succs[slot] == x {
+                    self.nodes[u].succs[slot] = new_x;
+                }
+            }
+            *cloned_insts += cost;
+        }
+    }
+}
+
+/// Collects the acyclic dominated sub-region rooted at `x` stopping before
+/// `stop_at` (never cloning barriers or loop headers).
+fn collect_clone_region(
+    nodes: &[NormNode],
+    reach: &[bool],
+    dom: &[Vec<u64>],
+    loops: &HashMap<usize, BTreeSet<usize>>,
+    x: usize,
+    stop_at: Option<usize>,
+    enc_loop: Option<usize>,
+) -> Option<(Vec<usize>, usize)> {
+    if loops.contains_key(&x) || nodes[x].has_barrier {
+        return None;
+    }
+    let mut region = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut q = VecDeque::new();
+    seen.insert(x);
+    q.push_back(x);
+    let mut cost = 0usize;
+    while let Some(u) = q.pop_front() {
+        if loops.contains_key(&u) || nodes[u].has_barrier {
+            return None;
+        }
+        region.push(u);
+        cost += nodes[u].inst_cost.max(1);
+        if cost > MAX_SPLIT_REGION_INSTS {
+            return None;
+        }
+        for &t in &nodes[u].succs {
+            if !reach[t]
+                || Some(t) == stop_at
+                || stop_at.is_some_and(|m| bit_is_set(&dom[t], m))
+                || enc_loop.is_some_and(|lh| !loops[&lh].contains(&t))
+            {
+                continue;
+            }
+            if bit_is_set(&dom[t], x) && seen.insert(t) {
+                q.push_back(t);
+            }
+        }
+    }
+    Some((region, cost))
+}
