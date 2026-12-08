@@ -139,6 +139,7 @@ impl Uploads {
         });
         match sent {
             Ok(()) => {
+                crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 if use_transfer_queue {
                     submit.last_transfer_value = value;
                     device.note_transfer_submitted(value);
@@ -159,6 +160,83 @@ impl Uploads {
                 } else {
                     submit.free.push((0, cb));
                 }
+                Err(e)
+            }
+        }
+    }
+
+    /// Transitions `image` to `VK_IMAGE_LAYOUT_GENERAL` on the graphics queue
+    /// if its tracked layout is not already `GENERAL`.
+    pub fn transition_to_general(&self, device: &Device, image: &Image) -> Result<(), String> {
+        let from = crate::target_layout::get(image.handle());
+        if from == vk::ImageLayout::GENERAL {
+            return Ok(());
+        }
+        let mut submit = self.submit.lock();
+        let from = crate::target_layout::get(image.handle());
+        if from == vk::ImageLayout::GENERAL {
+            return Ok(());
+        }
+        let done = self.timeline.value().unwrap_or(0);
+        let cb = match submit.free.iter().position(|&(v, _)| v <= done) {
+            Some(at) => {
+                let (_, cb) = submit.free.swap_remove(at);
+                // SAFETY: the timeline passed its last submission, and the
+                // pool is externally synchronised by `submit`'s lock.
+                unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                }
+                .map_err(|e| format!("vkResetCommandBuffer (transition): {e}"))?;
+                cb
+            }
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(submit.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: the pool is ours and locked.
+                unsafe { self.device.allocate_command_buffers(&info) }
+                    .map_err(|e| format!("vkAllocateCommandBuffers (transition): {e}"))?[0]
+            }
+        };
+        let value = submit.next + 1;
+        let transfer_wait = cross_queue_wait(submit.last_transfer_value, done);
+        let recorded =
+            commands::record_transition(device, cb, image, from, vk::ImageLayout::GENERAL);
+        let sent = recorded.and_then(|()| {
+            let waits: [Sem; 1];
+            let wait_slice = match transfer_wait {
+                Some(v) => {
+                    waits = [Sem::timeline(self.timeline.handle(), v)];
+                    &waits[..]
+                }
+                None => &[],
+            };
+            let _queue = device.queue_access();
+            submit2::submit_on(
+                device,
+                device.queue(),
+                &[cb],
+                wait_slice,
+                &[Sem::timeline(self.timeline.handle(), value)],
+                vk::Fence::null(),
+            )?;
+            if let Some(v) = transfer_wait {
+                device.mark_transfer_waited(v);
+            }
+            Ok(())
+        });
+        match sent {
+            Ok(()) => {
+                submit.last_graphics_value = value;
+                submit.next = value;
+                submit.free.push((value, cb));
+                crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);
+                Ok(())
+            }
+            Err(e) => {
+                submit.free.push((0, cb));
                 Err(e)
             }
         }

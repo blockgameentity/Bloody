@@ -256,6 +256,16 @@ impl Image {
         self.transfer_concurrent
     }
 
+    /// Whether this image was created with `VK_IMAGE_USAGE_STORAGE_BIT`.
+    pub fn supports_storage(&self) -> bool {
+        self.description.usage.contains(vk::ImageUsageFlags::STORAGE)
+    }
+
+    /// Whether this image's tracked layout is currently `VK_IMAGE_LAYOUT_GENERAL`.
+    pub fn is_general(&self) -> bool {
+        crate::target_layout::get(self.image) == vk::ImageLayout::GENERAL
+    }
+
     /// The memory it is bound to, and where in it.
     pub fn memory(&self) -> Memory {
         self.memory

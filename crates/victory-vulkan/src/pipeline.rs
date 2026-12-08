@@ -514,6 +514,10 @@ pub struct StandIn {
     /// Dropped after the view: a `VkImageView` over freed memory is the
     /// use-after-free validation reports.
     _image: Image,
+    /// 1x1 `R8G8B8A8_UNORM` storage-capable stand-in in `GENERAL` layout used
+    /// to clear retired Set 2 (`STORAGE_IMAGE`) descriptor slots safely.
+    storage_view: ImageView,
+    _storage_image: Image,
 }
 
 impl StandIn {
@@ -541,16 +545,29 @@ impl StandIn {
                 mipmap_mode: Some(vk::SamplerMipmapMode::LINEAR),
             },
         )?;
+        let mut storage_desc =
+            crate::image::Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 1, 1);
+        storage_desc.usage |= vk::ImageUsageFlags::STORAGE;
+        let storage_image = Image::new(device, storage_desc)?;
+        crate::upload::transition_to_general(device, &storage_image)?;
+        let storage_view = ImageView::new(device, &storage_image, vk::ImageAspectFlags::COLOR)?;
         Ok(StandIn {
             view,
             sampler,
             _image: image,
+            storage_view,
+            _storage_image: storage_image,
         })
     }
 
     /// The view a descriptor names.
     fn view(&self) -> vk::ImageView {
         self.view.handle()
+    }
+
+    /// The `GENERAL`-layout storage view used when clearing retired Set 2 slots.
+    fn storage_view(&self) -> vk::ImageView {
+        self.storage_view.handle()
     }
 
     /// The sampler that descriptor carries.
@@ -1062,8 +1079,9 @@ impl Bound {
         self.update_sampled(slot, self._stand_in.view(), StandIn::layout());
     }
 
-    /// Writes a UAV into the same slot of set 2, in the image's `GENERAL`
-    /// layout. Slot zero is deliberately left unwritten and guarded in SPIR-V.
+    /// Writes a UAV into slot `slot` (`1..SAMPLED_COUNT`) of Set 2, in the
+    /// image's `GENERAL` layout. Slot zero is deliberately left unwritten and
+    /// guarded in SPIR-V.
     pub fn update_storage_raw(&self, slot: u32, view_raw: u64) {
         use ash::vk::Handle as _;
         let Some(set) = self.storage_set() else { return };
@@ -1081,7 +1099,19 @@ impl Bound {
             .image_info(&info)];
         // SAFETY: `set` belongs to this bound pipeline and the caller owns a
         // live whole-resource colour view of a storage-capable image.
+        let _guard = self.update_lock.lock();
         unsafe { self.device.update_descriptor_sets(&write, &[]) };
+    }
+
+    /// Resets Set 2 `slot` (`1..SAMPLED_COUNT`) back to the storage stand-in
+    /// image in `GENERAL` layout so a retired `VkImageView` is never left
+    /// dangling in Set 2.
+    pub fn clear_storage(&self, slot: u32) {
+        use ash::vk::Handle as _;
+        if slot == 0 || slot >= SAMPLED_COUNT {
+            return;
+        }
+        self.update_storage_raw(slot, self._stand_in.storage_view().as_raw());
     }
 
     /// Raw-handle form of [`update_sampled`](Self::update_sampled) for callers

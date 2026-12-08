@@ -78,11 +78,13 @@ fn insert_aliased_target(
         depth_view,
         stencil_view,
         firsts: Vec::new(),
+        format_views: Vec::new(),
         from,
         mip_shift,
         last_used_frame: AtomicU64::new(frame),
         vram_bytes,
         bound_slots: Vec::new(),
+        bound_storage_slots: Vec::new(),
     };
     let loser = super::keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
@@ -100,18 +102,19 @@ fn insert_aliased_target(
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
-    view_from(device, target, base, plane)
+    view_from(device, target, base, plane, 0)
 }
 
-/// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr` whose
-/// view starts at mip `first`, creating its Vulkan image and uploading its
-/// levels through the staging ring on first use.
+/// Returns `(view_raw, shader_read_only)` for a `View::Placed` 2D texture at
+/// `addr` whose view starts at mip `first`, creating its Vulkan image and
+/// uploading its levels through the staging ring on first use.
 pub(crate) fn sampled_placed_view(
     device: &Device,
     addr: u64,
     desc: &ResourceDesc,
     first: u32,
     plane: Plane,
+    view_dxgi: u32,
 ) -> Option<(u64, bool)> {
     if addr < 0x10000 {
         return None;
@@ -130,7 +133,8 @@ pub(crate) fn sampled_placed_view(
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
             if target.from <= base {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
-                return view_from(device, target, base, plane).map(|raw| (raw, true));
+                let sro = !target.image.is_general();
+                return view_from(device, target, base, plane, view_dxgi).map(|raw| (raw, sro));
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
@@ -223,12 +227,16 @@ pub(crate) fn sampled_placed_view(
             return None;
         }
     }
-    let raw = {
+    if desc.gpu_writable() {
+        let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
+    }
+    let (raw, sro) = {
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
         target.from = base;
         target.mip_shift = mip_shift;
-        view_from(device, target, base, plane)?
+        let sro = !target.image.is_general();
+        (view_from(device, target, base, plane, view_dxgi)?, sro)
     };
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
@@ -243,13 +251,31 @@ pub(crate) fn sampled_placed_view(
         layers: img_desc.layers as u16,
     });
     uploaded_with_phys(key, addr, span, desc, phys_key, true);
-    Some((raw, true))
+    Some((raw, sro))
 }
 
-/// The view of `target` that starts at mip `base` for `plane`: the whole one
-/// for 0 (or `base <= target.mip_shift`), else one made for it (kept with the target).
-fn view_from(device: &Device, target: &mut Target, base: u32, plane: Plane) -> Option<u64> {
+/// The view of `target` that starts at mip `base` for `(plane, view_dxgi)`.
+fn view_from(
+    device: &Device,
+    target: &mut Target,
+    base: u32,
+    plane: Plane,
+    view_dxgi: u32,
+) -> Option<u64> {
     let rel = base.saturating_sub(target.mip_shift);
+    if plane == Plane::Default && view_dxgi != 0 {
+        return super::storage::cast_or_default_view(device, target, rel, view_dxgi, false);
+    }
+    view_from_rel(device, target, rel, plane)
+}
+
+/// The view of `target` starting at already-shifted mip `rel` for `plane`.
+pub(super) fn view_from_rel(
+    device: &Device,
+    target: &mut Target,
+    rel: u32,
+    plane: Plane,
+) -> Option<u64> {
     if rel == 0 {
         return Some(target.view_for_plane(plane));
     }

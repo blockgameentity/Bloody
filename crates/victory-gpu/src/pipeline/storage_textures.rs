@@ -1,0 +1,287 @@
+//! Title UAV textures into Descriptor Set 2 (`STORAGE_IMAGE`): dedicated slot
+//! allocator and retirement cleanup mirroring Set 1 (`textures.rs`), keeping
+//! slot 0 reserved for unbound/skipped `OpImageWrite`s.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+
+use super::vulkan::BOUND;
+use crate::resource::ResourceDesc;
+
+/// Set 2 is split into two disjoint rings matching Set 1:
+/// ordinary UAVs (`View::Unordered`) take `1..STORAGE_PLACED_BASE`,
+/// placed UAVs (`View::Placed(true, ...)`) take `STORAGE_PLACED_BASE..SAMPLED_COUNT`.
+pub(crate) const STORAGE_PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
+
+/// By resource handle: `(view_dxgi, set2_slot, desc)` entries.
+type StorageEntries = SmallVec<[(u32, u32, Option<ResourceDesc>); 2]>;
+static STORAGE_SLOTS: Mutex<Option<HashMap<usize, StorageEntries>>> = Mutex::new(None);
+
+/// By placed address: `(first_mip, view_dxgi, set2_slot, desc)` entries.
+type StoragePlacedEntries = SmallVec<[(u32, u32, u32, ResourceDesc); 2]>;
+static STORAGE_PLACED_SLOTS: Mutex<Option<HashMap<u64, StoragePlacedEntries>>> = Mutex::new(None);
+
+/// Raw `VkImageView` currently stored in each Set 2 slot (`1..SAMPLED_COUNT`).
+static STORAGE_SLOT_VIEWS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn storage_slot_views() -> &'static [AtomicU64] {
+    STORAGE_SLOT_VIEWS.get_or_init(|| {
+        (0..victory_vulkan::pipeline::SAMPLED_COUNT)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
+fn record_storage_slot_view(slot: u32, view_raw: u64) {
+    if let Some(cell) = storage_slot_views().get(slot as usize) {
+        cell.store(view_raw, Ordering::Release);
+    }
+}
+
+/// Resets Set 2 `slot` back to the storage stand-in if it still holds `view_raw`.
+pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
+    if slot == 0 || view_raw == 0 {
+        return;
+    }
+    let Some(views) = STORAGE_SLOT_VIEWS.get() else {
+        return;
+    };
+    let Some(cell) = views.get(slot as usize) else {
+        return;
+    };
+    if cell
+        .compare_exchange(view_raw, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        && let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
+    {
+        bound.clear_storage(slot);
+    }
+}
+
+/// Removes cached Set 2 slot mappings for `key` (both ordinary and placed UAVs).
+pub(crate) fn forget_storage_slots(key: usize) {
+    if let Some(m) = STORAGE_SLOTS.lock().as_mut() {
+        m.remove(&key);
+    }
+    if let Some(m) = STORAGE_PLACED_SLOTS.lock().as_mut() {
+        m.remove(&(key as u64));
+    }
+}
+
+/// Binds a real title UAV texture (`resource`, `view_dxgi`) into Descriptor
+/// Set 2 (`STORAGE_IMAGE`) and returns its slot (`1..STORAGE_PLACED_BASE`),
+/// or `0` if the resource cannot be bound as a storage image.
+pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32) -> u32 {
+    if resource == 0 {
+        return 0;
+    }
+    let now = crate::resource::description_of(resource as crate::object::This);
+    {
+        let mut guard = STORAGE_SLOTS.lock();
+        if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
+            let desc_matches = entries.iter().all(|(_, _, then)| *then == now);
+            if !desc_matches || crate::target::stale(resource) {
+                if let Some(m) = guard.as_mut() {
+                    m.remove(&resource);
+                }
+                drop(guard);
+                crate::target::retire(resource);
+            } else if let Some(&(_, slot, _)) = entries.iter().find(|&&(f, _, _)| f == view_dxgi) {
+                drop(guard);
+                crate::target::touch(resource);
+                return slot;
+            }
+        }
+    }
+    let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
+        return 0;
+    };
+    let Some(recorder) = crate::record::shared() else {
+        return 0;
+    };
+    let Some(view_raw) =
+        crate::target::storage_view(recorder.device(), resource as crate::object::This, view_dxgi)
+    else {
+        return 0;
+    };
+    static NEXT_STORAGE: AtomicU32 = AtomicU32::new(1);
+    let raw_slot = NEXT_STORAGE.fetch_add(1, Ordering::Relaxed);
+    let slot = 1 + ((raw_slot - 1) % (STORAGE_PLACED_BASE - 1));
+    record_storage_slot_view(slot, view_raw);
+    bound.update_storage_raw(slot, view_raw);
+    if !crate::target::note_bound_storage_slot(resource, slot, view_raw) {
+        clear_storage_slot_if(slot, view_raw);
+        return 0;
+    }
+    {
+        let mut guard = STORAGE_SLOTS.lock();
+        let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
+        if let Some(existing) = entries.iter_mut().find(|(f, _, _)| *f == view_dxgi) {
+            *existing = (view_dxgi, slot, now);
+        } else {
+            entries.push((view_dxgi, slot, now));
+        }
+    }
+    if said_storage_bind() {
+        tracing::info!(
+            resource = format_args!("{resource:#x}"),
+            view_dxgi,
+            slot,
+            desc = ?now,
+            "bound UAV texture into Descriptor Set 2"
+        );
+    }
+    slot
+}
+
+/// Binds a `View::Placed(true, ...)` 2D UAV texture at `addr` into Descriptor
+/// Set 2 (`STORAGE_IMAGE`) and returns its slot (`STORAGE_PLACED_BASE..`), or `0`.
+pub(crate) fn bind_storage_placed(
+    addr: u64,
+    desc: &ResourceDesc,
+    first: u32,
+    view_dxgi: u32,
+) -> u32 {
+    if addr < 0x10000 {
+        return 0;
+    }
+    {
+        let mut guard = STORAGE_PLACED_SLOTS.lock();
+        if let Some(entries) = guard.as_ref().and_then(|m| m.get(&addr)) {
+            let desc_matches = entries.iter().all(|(_, _, _, then)| then == desc);
+            if !desc_matches || crate::target::stale(addr as usize) {
+                if let Some(m) = guard.as_mut() {
+                    m.remove(&addr);
+                }
+                drop(guard);
+                crate::target::retire(addr as usize);
+            } else if let Some(&(_, _, slot, _)) =
+                entries.iter().find(|&&(f, v, _, _)| f == first && v == view_dxgi)
+            {
+                drop(guard);
+                crate::target::touch(addr as usize);
+                return slot;
+            }
+        }
+    }
+    let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
+        return 0;
+    };
+    let Some(recorder) = crate::record::shared() else {
+        return 0;
+    };
+    let Some(view_raw) =
+        crate::target::storage_placed_view(recorder.device(), addr, desc, first, view_dxgi)
+    else {
+        return 0;
+    };
+    static NEXT_STORAGE_PLACED: AtomicU32 = AtomicU32::new(STORAGE_PLACED_BASE);
+    let raw_slot = NEXT_STORAGE_PLACED.fetch_add(1, Ordering::Relaxed);
+    let slot = STORAGE_PLACED_BASE
+        + ((raw_slot - STORAGE_PLACED_BASE)
+            % (victory_vulkan::pipeline::SAMPLED_COUNT - STORAGE_PLACED_BASE));
+    record_storage_slot_view(slot, view_raw);
+    bound.update_storage_raw(slot, view_raw);
+    if !crate::target::note_bound_storage_slot(addr as usize, slot, view_raw) {
+        clear_storage_slot_if(slot, view_raw);
+        return 0;
+    }
+    {
+        let mut guard = STORAGE_PLACED_SLOTS.lock();
+        let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(f, v, _, _)| *f == first && *v == view_dxgi)
+        {
+            *existing = (first, view_dxgi, slot, *desc);
+        } else {
+            entries.push((first, view_dxgi, slot, *desc));
+        }
+    }
+    if said_storage_bind() {
+        tracing::info!(
+            addr = format_args!("{addr:#x}"),
+            first,
+            view_dxgi,
+            slot,
+            desc = ?desc,
+            "bound placed UAV texture into Descriptor Set 2"
+        );
+    }
+    slot
+}
+
+fn said_storage_bind() -> bool {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    n <= 32 || n.is_power_of_two()
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_storage_slot(resource: usize, view_dxgi: u32, slot: u32, desc: Option<ResourceDesc>) {
+    let mut guard = STORAGE_SLOTS.lock();
+    let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
+    entries.push((view_dxgi, slot, desc));
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_storage_placed_slot(addr: u64, first: u32, view_dxgi: u32, slot: u32, desc: ResourceDesc) {
+    let mut guard = STORAGE_PLACED_SLOTS.lock();
+    let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+    entries.push((first, view_dxgi, slot, desc));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_storage_slot_if_only_clears_matching_view_raw() {
+        let slot = STORAGE_PLACED_BASE + 9;
+        record_storage_slot_view(slot, 0xAAAA_BBBB);
+        clear_storage_slot_if(slot, 0x1234_5678);
+        assert_eq!(storage_slot_views()[slot as usize].load(Ordering::Acquire), 0xAAAA_BBBB);
+        clear_storage_slot_if(slot, 0xAAAA_BBBB);
+        assert_eq!(storage_slot_views()[slot as usize].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn storage_slots_are_independent_of_sampled_slots_and_cleared_on_forget() {
+        let res = 0x7777_0000usize;
+        let desc = ResourceDesc::sampled(39, 240, 135).with_mips_and_flags(1, 0x4);
+        {
+            let mut guard = STORAGE_SLOTS.lock();
+            let entries = guard.get_or_insert_with(HashMap::new).entry(res).or_default();
+            entries.push((42, 5, Some(desc)));
+            entries.push((41, 6, Some(desc)));
+        }
+        {
+            let mut guard = STORAGE_PLACED_SLOTS.lock();
+            let entries = guard.get_or_insert_with(HashMap::new).entry(res as u64).or_default();
+            entries.push((0, 42, STORAGE_PLACED_BASE + 3, desc));
+        }
+        assert_eq!(
+            STORAGE_SLOTS
+                .lock()
+                .as_ref()
+                .unwrap()
+                .get(&res)
+                .map(|v| v.len()),
+            Some(2)
+        );
+        // `forget_texture_slots` clears both Set 1 and Set 2 slot maps.
+        super::super::textures::forget_texture_slots(res);
+        assert!(STORAGE_SLOTS.lock().as_ref().is_none_or(|m| !m.contains_key(&res)));
+        assert!(
+            STORAGE_PLACED_SLOTS
+                .lock()
+                .as_ref()
+                .is_none_or(|m| !m.contains_key(&(res as u64)))
+        );
+    }
+}

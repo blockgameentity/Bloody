@@ -168,6 +168,8 @@ impl Content {
             usage: image_usage(format),
             prefers_dedicated: false,
             block_view_compatible: false,
+            mutable_format: format::is_typeless_color(self.format)
+                && !format::aspect(format).contains(vk::ImageAspectFlags::DEPTH),
         };
         // A zero-sized or undefined-format texture is refused here, by the
         // same check `vkCreateImage` would make, so the error names the

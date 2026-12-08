@@ -452,6 +452,13 @@ pub(crate) fn sets_command() -> Option<Command> {
     sets_command_at(victory_vulkan::pipeline::last_parameters_offset())
 }
 
+#[cfg(test)]
+pub(crate) use super::storage_textures::{test_seed_storage_placed_slot, test_seed_storage_slot};
+#[cfg(test)]
+pub(crate) use super::textures::test_seed_sampled_slot_with;
+pub(crate) use super::storage_textures::{
+    bind_storage_placed, bind_storage_texture, clear_storage_slot_if,
+};
 pub(crate) use super::textures::{
     bind_placed_texture, bind_sampled_texture, clear_sampled_slot_if, forget_texture_slots,
     make_placed_texture, placed_texture_cached,

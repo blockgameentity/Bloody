@@ -123,6 +123,32 @@ pub fn from_console_for_flags(value: u32, flags: u32) -> Option<vk::Format> {
     }
 }
 
+/// Whether `console` is a typeless color DXGI format (`*_TYPELESS`) that may
+/// be viewed through typed SRV/UAV formats (e.g. `R32_TYPELESS` -> `R32_UINT`).
+pub fn is_typeless_color(console: u32) -> bool {
+    matches!(console, 1 | 5 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 60 | 90 | 92)
+}
+
+/// Whether `view_format` can legally alias an uncompressed color image created
+/// in `image_format` with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`.
+pub fn view_format_compatible(image_format: vk::Format, view_format: vk::Format) -> bool {
+    if image_format == view_format {
+        return true;
+    }
+    if aspect(image_format) != vk::ImageAspectFlags::COLOR
+        || aspect(view_format) != vk::ImageAspectFlags::COLOR
+    {
+        return false;
+    }
+    match (
+        crate::footprint::block_size(image_format),
+        crate::footprint::block_size(view_format),
+    ) {
+        (Some((1, 1, a)), Some((1, 1, b))) => a == b,
+        _ => false,
+    }
+}
+
 /// Whether `format` is an unsigned integer colour format (`*_UINT`), which
 /// Vulkan requires shaders to access through `OpTypeImage(%uint, ...)`.
 pub fn is_uint(format: vk::Format) -> bool {

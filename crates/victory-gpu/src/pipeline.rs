@@ -1285,6 +1285,7 @@ pub(crate) mod unbound;
 #[cfg(not(windows))]
 mod integer_inputs;
 #[cfg(not(windows))]
+mod storage_textures;
 mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]

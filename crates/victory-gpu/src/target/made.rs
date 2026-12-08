@@ -365,9 +365,6 @@ struct RetiredTarget(super::Target);
 
 impl Drop for RetiredTarget {
     fn drop(&mut self) {
-        if self.0.bound_slots.is_empty() {
-            return;
-        }
         let whole_raw = self.0.view.raw();
         let depth_raw = self.0.depth_view.as_ref().map(|v| v.raw());
         let stencil_raw = self.0.stencil_view.as_ref().map(|v| v.raw());
@@ -381,6 +378,22 @@ impl Drop for RetiredTarget {
             }
             for &(_, _, ref view) in &self.0.firsts {
                 crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+            }
+            for &(_, storage, _, ref view) in &self.0.format_views {
+                if !storage {
+                    crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                }
+            }
+        }
+        for &slot in &self.0.bound_storage_slots {
+            crate::pipeline::vulkan::clear_storage_slot_if(slot, whole_raw);
+            for &(_, _, ref view) in &self.0.firsts {
+                crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+            }
+            for &(_, storage, _, ref view) in &self.0.format_views {
+                if storage {
+                    crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+                }
             }
         }
     }
@@ -435,6 +448,22 @@ pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
     }
     if !target.bound_slots.contains(&slot) {
         target.bound_slots.push(slot);
+    }
+    true
+}
+
+/// Records that Set 2 `slot` now holds storage `view_raw` belonging to `key`.
+/// Returns `false` if `key` was already retired or replaced before binding.
+pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> bool {
+    let mut targets = TARGETS.lock();
+    let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) else {
+        return false;
+    };
+    if !target.owns_view(view_raw) {
+        return false;
+    }
+    if !target.bound_storage_slots.contains(&slot) {
+        target.bound_storage_slots.push(slot);
     }
     true
 }

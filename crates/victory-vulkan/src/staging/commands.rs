@@ -110,6 +110,74 @@ pub(super) fn record(
     commands.end()
 }
 
+/// Records a standalone layout transition for `image` (`from -> to`) on `cb`,
+/// synchronizing all prior GPU writes and making it visible to all later reads
+/// and writes on the graphics queue.
+pub(super) fn record_transition(
+    device: &Device,
+    cb: vk::CommandBuffer,
+    image: &Image,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+) -> Result<(), String> {
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(image.aspects())
+        .level_count(vk::REMAINING_MIP_LEVELS)
+        .layer_count(vk::REMAINING_ARRAY_LAYERS);
+    let mut commands = CommandBuffer::adopt(device, cb);
+    commands.begin()?;
+    let dev = commands.device();
+    if device.extensions.synchronization2 {
+        let src_access = if from == vk::ImageLayout::UNDEFINED {
+            vk::AccessFlags2::NONE
+        } else {
+            ALL_WRITES
+        };
+        let barrier = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(src_access)
+            .dst_access_mask(ALL_READS | ALL_WRITES)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image.handle())
+            .subresource_range(range)];
+        let info = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+        // SAFETY: recording is open and `synchronization2` is enabled.
+        unsafe { dev.cmd_pipeline_barrier2(cb, &info) };
+    } else {
+        let src_access = if from == vk::ImageLayout::UNDEFINED {
+            vk::AccessFlags::empty()
+        } else {
+            vk::AccessFlags::MEMORY_WRITE
+        };
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image.handle())
+            .subresource_range(range)];
+        // SAFETY: recording is open.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            )
+        };
+    }
+    commands.end()
+}
+
 /// `opening`: before the copy (everything earlier -> the transfer), else
 /// after it (the transfer -> everything later).
 #[allow(clippy::too_many_arguments)]

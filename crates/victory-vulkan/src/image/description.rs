@@ -31,6 +31,9 @@ pub struct Description {
     /// `STORAGE` usage so a compute shader can detile directly into its
     /// `R32G32_UINT` / `R32G32B32A32_UINT` block-texel view.
     pub block_view_compatible: bool,
+    /// Set `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` for typeless color resources
+    /// (e.g. `R32_TYPELESS` viewed as `R32_UINT` / `R32_SFLOAT`).
+    pub mutable_format: bool,
 }
 
 impl Description {
@@ -49,6 +52,7 @@ impl Description {
             usage: default_usage(),
             prefers_dedicated: false,
             block_view_compatible: false,
+            mutable_format: false,
         }
     }
 
@@ -102,6 +106,8 @@ impl Description {
             vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
                 | vk::ImageCreateFlags::MUTABLE_FORMAT
                 | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else if self.mutable_format {
+            vk::ImageCreateFlags::MUTABLE_FORMAT
         } else {
             vk::ImageCreateFlags::empty()
         };

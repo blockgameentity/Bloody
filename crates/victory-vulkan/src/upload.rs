@@ -250,6 +250,12 @@ pub fn refresh_level(
         .refresh_level(device, image, mip, layer, rows)
 }
 
+/// Ensures `image` is in `VK_IMAGE_LAYOUT_GENERAL` on the graphics queue
+/// (needed before binding a freshly created or uploaded image to Set 2).
+pub fn transition_to_general(device: &Device, image: &Image) -> Result<(), String> {
+    device.uploads()?.transition_to_general(device, image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -222,6 +222,55 @@ impl ImageView {
         })
     }
 
+    /// Creates a format-cast view for a typed DXGI view format (`view_dxgi`) on
+    /// a mutable color image, restricting view usage to `STORAGE` (when
+    /// `storage == true`) or `SAMPLED` (when `storage == false`) so no VUIDs
+    /// fire on format/usage mismatches. Returns `None` if `view_dxgi` matches
+    /// the image's own format or cannot legally alias it.
+    pub fn cast_for_dxgi(
+        device: &Device,
+        image: &Image,
+        base_mip: u32,
+        view_dxgi: u32,
+        storage: bool,
+    ) -> Option<ImageView> {
+        if view_dxgi == 0 {
+            return None;
+        }
+        let d = image.description();
+        if base_mip >= d.mips {
+            return None;
+        }
+        let vf = crate::format::from_console(view_dxgi)?;
+        if vf == d.format {
+            return None;
+        }
+        if !(d.mutable_format || d.block_view_compatible)
+            || !crate::format::view_format_compatible(d.format, vf)
+        {
+            return None;
+        }
+        let features = device.optimal_format_features(vf);
+        let usage = if storage {
+            if !d.usage.contains(vk::ImageUsageFlags::STORAGE)
+                || !features.contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+            {
+                return None;
+            }
+            vk::ImageUsageFlags::STORAGE
+        } else {
+            if !features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE) {
+                return None;
+            }
+            vk::ImageUsageFlags::SAMPLED
+        };
+        let range = image
+            .whole()
+            .base_mip_level(base_mip)
+            .level_count(d.mips - base_mip);
+        Self::with_range_and_usage(device, image, range, vf, usage).ok()
+    }
+
     /// The handle a descriptor or a rendering attachment names.
     pub fn handle(&self) -> vk::ImageView {
         self.view

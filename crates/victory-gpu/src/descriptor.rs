@@ -1905,6 +1905,12 @@ pub(crate) fn view_of_record(words: [u32; 3]) -> Option<View> {
     view_at(words[1], words[2])
 }
 
+/// Records `view` at `handle` for unit tests in sibling modules.
+#[cfg(test)]
+pub(crate) fn test_record(handle: u64, view: View) {
+    record(handle, view);
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     record_at(handle).and_then(view_of_record)

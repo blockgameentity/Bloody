@@ -1,0 +1,140 @@
+//! Storage-image (`STORAGE_IMAGE`, Set 2) views and typed format-cast views
+//! for typeless color targets (split out of `target.rs` for the line cap).
+
+use std::sync::atomic::Ordering;
+
+use victory_vulkan::device::Device;
+use victory_vulkan::image::ImageView;
+
+use super::plane::Plane;
+use super::{TARGETS, Target, This, image};
+use crate::resource::ResourceDesc;
+
+/// Returns a `VkImageView` raw handle for `target` at relative mip `rel_mip`,
+/// creating and caching a format-cast view when `view_dxgi` differs from the
+/// image's own format and is legally compatible.
+pub(super) fn cast_or_default_view(
+    device: &Device,
+    target: &mut Target,
+    rel_mip: u32,
+    view_dxgi: u32,
+    storage: bool,
+) -> Option<u64> {
+    if storage && !target.image.supports_storage() {
+        return None;
+    }
+    if view_dxgi != 0 {
+        if let Some((_, _, _, view)) = target
+            .format_views
+            .iter()
+            .find(|(m, s, f, _)| *m == rel_mip && *s == storage && *f == view_dxgi)
+        {
+            return Some(view.raw());
+        }
+        if let Some(view) =
+            ImageView::cast_for_dxgi(device, &target.image, rel_mip, view_dxgi, storage)
+        {
+            let raw = view.raw();
+            target.format_views.push((rel_mip, storage, view_dxgi, view));
+            return Some(raw);
+        }
+    }
+    if rel_mip == 0 {
+        return Some(if storage {
+            target.view.raw()
+        } else {
+            target.view_for_plane(Plane::Default)
+        });
+    }
+    super::placed::view_from_rel(device, target, rel_mip, Plane::Default)
+}
+
+/// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
+/// a committed/reserved resource `resource` viewed with DXGI format `view_dxgi`
+/// (`0` = inherit the resource's format).
+pub(crate) fn storage_view(device: &Device, resource: This, view_dxgi: u32) -> Option<u64> {
+    let key = resource as usize;
+    if key == 0 {
+        return None;
+    }
+    let frame = crate::frame::current();
+    let existing = {
+        let targets = TARGETS.lock();
+        targets.as_ref().and_then(|t| t.get(&key)).map(|target| {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            std::sync::Arc::clone(&target.image)
+        })
+    };
+    let img = if let Some(img) = existing {
+        img
+    } else {
+        let desc = crate::resource::description_of(resource)?;
+        image(device, resource, &desc)?;
+        let targets = TARGETS.lock();
+        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
+    };
+    if !img.supports_storage() {
+        return None;
+    }
+    if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
+        tracing::warn!(
+            resource = format_args!("{key:#x}"),
+            %why,
+            "transition_to_general failed for storage view"
+        );
+        return None;
+    }
+    let mut targets = TARGETS.lock();
+    let target = targets.as_mut()?.get_mut(&key)?;
+    target.last_used_frame.store(frame, Ordering::Relaxed);
+    cast_or_default_view(device, target, 0, view_dxgi, true)
+}
+
+/// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
+/// a placed 2D texture at `addr` (`View::Placed(true, ...)`) viewed with DXGI
+/// format `view_dxgi`, avoiding read-only `phys_cache` aliasing.
+pub(crate) fn storage_placed_view(
+    device: &Device,
+    addr: u64,
+    desc: &ResourceDesc,
+    first: u32,
+    view_dxgi: u32,
+) -> Option<u64> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let key = addr as usize;
+    let frame = crate::frame::current();
+    let existing = {
+        let targets = TARGETS.lock();
+        targets.as_ref().and_then(|t| t.get(&key)).map(|target| {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            std::sync::Arc::clone(&target.image)
+        })
+    };
+    let img = if let Some(img) = existing {
+        img
+    } else {
+        // `image()` uses `want_read_only = Some(false)`, avoiding read-only
+        // `phys_cache` aliasing and O14 mip shifts.
+        image(device, key as This, desc)?;
+        let targets = TARGETS.lock();
+        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
+    };
+    if !img.supports_storage() {
+        return None;
+    }
+    if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
+        tracing::warn!(
+            addr = format_args!("{addr:#x}"),
+            %why,
+            "transition_to_general failed for placed storage view"
+        );
+        return None;
+    }
+    let mut targets = TARGETS.lock();
+    let target = targets.as_mut()?.get_mut(&key)?;
+    target.last_used_frame.store(frame, Ordering::Relaxed);
+    let rel = first.saturating_sub(target.mip_shift);
+    cast_or_default_view(device, target, rel, view_dxgi, true)
+}

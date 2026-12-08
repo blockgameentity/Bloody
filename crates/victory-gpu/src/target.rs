@@ -48,6 +48,8 @@ pub(crate) struct Target {
     /// Views that start at a later mip, by `(mip, plane)`: what a streamed
     /// texture's view names (`placed::sampled_placed_view`).
     pub(crate) firsts: Vec<(u32, Plane, ImageView)>,
+    /// Format-cast views for typeless color targets, by `(rel_mip, storage, view_dxgi)`.
+    pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -60,6 +62,8 @@ pub(crate) struct Target {
     pub(crate) vram_bytes: u64,
     /// Set 1 descriptor slots that point to views of this target.
     pub(crate) bound_slots: Vec<u32>,
+    /// Set 2 (`STORAGE_IMAGE`) descriptor slots that point to views of this target.
+    pub(crate) bound_storage_slots: Vec<u32>,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -95,12 +99,15 @@ pub(crate) use probe::probe_dump;
 mod refused;
 pub(crate) mod residency;
 mod shown;
+mod storage;
+pub(crate) use storage::{storage_placed_view, storage_view};
 pub(crate) mod warm_list;
 #[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
-    memory_changed, memory_changed_kind, note_bound_slot, retire, retire_resource, stale, touch,
+    memory_changed, memory_changed_kind, note_bound_slot, note_bound_storage_slot, retire,
+    retire_resource, stale, touch,
 };
 pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
 pub(crate) use mapped::{note_mapped, refresh_mapped};
@@ -162,11 +169,13 @@ fn insert_reused_target(
         depth_view,
         stencil_view,
         firsts: Vec::new(),
+        format_views: Vec::new(),
         from: 0,
         mip_shift: 0,
         last_used_frame: AtomicU64::new(frame),
         vram_bytes: tracked.vram_bytes,
         bound_slots: Vec::new(),
+        bound_storage_slots: Vec::new(),
     };
     if let Some(loser) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
@@ -313,11 +322,13 @@ fn image_or_reuse(
             depth_view,
             stencil_view,
             firsts: Vec::new(),
+            format_views: Vec::new(),
             from: 0,
             mip_shift: 0,
             last_used_frame: AtomicU64::new(frame),
             vram_bytes,
             bound_slots: Vec::new(),
+            bound_storage_slots: Vec::new(),
         },
     ) {
         drop(target);
@@ -344,16 +355,28 @@ fn image_or_reuse(
 /// a CPU-backed texture (`resource::texture_memory`), creates its Vulkan image
 /// and uploads its mip-0 texels via Vulkan 1.4 `hostImageCopy` (`upload::upload`),
 /// returning its view in `SHADER_READ_ONLY_OPTIMAL` (`shader_read_only = true`).
-pub(crate) fn sampled_view(device: &Device, resource: This, plane: Plane) -> Option<(u64, bool)> {
+pub(crate) fn sampled_view(
+    device: &Device,
+    resource: This,
+    plane: Plane,
+    view_dxgi: u32,
+) -> Option<(u64, bool)> {
     let key = resource as usize;
     if key == 0 {
         return None;
     }
-    if let Some(targets) = TARGETS.lock().as_ref()
-        && let Some(target) = targets.get(&key)
+    if let Some(targets) = TARGETS.lock().as_mut()
+        && let Some(target) = targets.get_mut(&key)
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-        return Some((target.view_for_plane(plane), false));
+        let raw = if plane == Plane::Default && view_dxgi != 0 {
+            storage::cast_or_default_view(device, target, 0, view_dxgi, false)?
+        } else {
+            target.view_for_plane(plane)
+        };
+        let sro = !target.image.is_general()
+            && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
+        return Some((raw, sro));
     }
     let (ptr, desc) = crate::resource::texture_memory(resource)?;
     if ptr.is_null() {
@@ -362,11 +385,16 @@ pub(crate) fn sampled_view(device: &Device, resource: This, plane: Plane) -> Opt
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
     let (img, raw, img_desc, tracked) = {
-        let targets = TARGETS.lock();
-        let target = targets.as_ref()?.get(&key)?;
+        let mut targets = TARGETS.lock();
+        let target = targets.as_mut()?.get_mut(&key)?;
+        let raw = if plane == Plane::Default && view_dxgi != 0 {
+            storage::cast_or_default_view(device, target, 0, view_dxgi, false)?
+        } else {
+            target.view_for_plane(plane)
+        };
         (
             std::sync::Arc::clone(&target.image),
-            target.view_for_plane(plane),
+            raw,
             target.image.description(),
             std::sync::Arc::clone(&target._tracked),
         )
@@ -452,7 +480,10 @@ pub(crate) fn sampled_view(device: &Device, resource: This, plane: Plane) -> Opt
     {
         phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
     }
-    Some((raw, true))
+    if desc.gpu_writable() {
+        let _ = victory_vulkan::upload::transition_to_general(device, &img);
+    }
+    Some((raw, !img.is_general()))
 }
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,
