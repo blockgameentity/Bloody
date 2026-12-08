@@ -17,13 +17,18 @@ use super::{Emitter, unsupported};
 use crate::Error;
 
 impl<'a> Emitter<'a> {
-    /// Lazily enables `OpCapability Float16` and returns `vec2<f16>`.
-    fn v2f16_type(&mut self, b: &mut Builder) -> Id {
+    /// Lazily enables `OpCapability Float16` and returns `f16`.
+    pub(super) fn require_float16(&mut self, b: &mut Builder) -> Id {
         if !self.float16 {
             b.capability(Capability::Float16);
             self.float16 = true;
         }
-        let f16_ = b.float(16);
+        b.float(16)
+    }
+
+    /// Lazily enables `OpCapability Float16` and returns `vec2<f16>`.
+    pub(super) fn v2f16_type(&mut self, b: &mut Builder) -> Id {
+        let f16_ = self.require_float16(b);
         b.vector(f16_, 2)
     }
 
@@ -279,5 +284,168 @@ impl<'a> Emitter<'a> {
         let sum = b.fadd(f32_, both, accumulator);
         let modified = self.output_modifier(b, sum, v)?;
         Ok(b.bitcast(self.types.i32_, modified))
+    }
+
+    /// Source `at` as a native scalar `f16`, respecting `op_sel`, `abs`, and `neg`.
+    fn half_f16(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        at: usize,
+        f16_: Id,
+        v2f16: Id,
+    ) -> Id {
+        let abs = v.abs >> at & 1 != 0;
+        let neg = v.neg >> at & 1 != 0;
+        let apply_bits = |mut bits: u16| {
+            if abs {
+                bits &= 0x7FFF;
+            }
+            if neg {
+                bits ^= 0x8000;
+            }
+            bits
+        };
+        if let Operand::Const(code) = v.src[at]
+            && let Some(bits) = super::half::inline_half(code)
+        {
+            return b.constant_f16(apply_bits(bits as u16));
+        }
+        if v.dpp.is_none()
+            && v.sdwa.is_none()
+            && let Operand::Literal(lit) = v.src[at]
+        {
+            let bits = if self.opsel(v, at) {
+                (lit >> 16) as u16
+            } else {
+                lit as u16
+            };
+            return b.constant_f16(apply_bits(bits));
+        }
+        let raw = self.src_bits(b, inst, v, at);
+        let vec = b.bitcast(v2f16, raw);
+        let lane = u32::from(self.opsel(v, at));
+        let mut out = b.composite_extract(f16_, vec, lane);
+        if abs {
+            out = self.glsl(b, f16_, Glsl::FAbs, &[out]);
+        }
+        if neg {
+            out = b.fnegate(f16_, out);
+        }
+        out
+    }
+
+    /// Applies VOP3 `omod` and `clamp` natively on scalar `f16`.
+    fn output_modifier_f16(&mut self, b: &mut Builder, value: Id, v: &Valu, f16_: Id) -> Id {
+        let mut out = value;
+        let factor_bits = match v.omod {
+            0 => None,
+            1 => Some(0x4000u16), // 2.0h
+            2 => Some(0x4400u16), // 4.0h
+            3 => Some(0x3800u16), // 0.5h
+            _ => unreachable!("omod is two bits"),
+        };
+        if let Some(bits) = factor_bits {
+            let scale = b.constant_f16(bits);
+            out = b.fmul(f16_, out, scale);
+        }
+        if v.clamp {
+            let zero = b.constant_f16(0x0000);
+            let one = b.constant_f16(0x3C00);
+            out = self.glsl(b, f16_, Glsl::NMax, &[out, zero]);
+            out = self.glsl(b, f16_, Glsl::NMin, &[out, one]);
+        }
+        out
+    }
+
+    /// Places a native `f16` result into the destination dword (`i32`),
+    /// clearing the high half when `op_sel[3] == 0` or inserting into the
+    /// high half while preserving the low half when `op_sel[3] == 1`.
+    fn finish_half_f16(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+        value: Id,
+        f16_: Id,
+        v2f16: Id,
+    ) -> Id {
+        let modified = self.output_modifier_f16(b, value, v, f16_);
+        let out_vec = if v.opsel & 8 != 0 && v.sdwa.is_none() {
+            match inst.read(dst).and_then(|val| self.load_i32(b, val)) {
+                Some(old) => {
+                    let old_vec = b.bitcast(v2f16, old);
+                    b.composite_insert(v2f16, modified, old_vec, 1)
+                }
+                None => {
+                    let zero_h = b.constant_f16(0x0000);
+                    b.composite_construct(v2f16, &[zero_h, modified])
+                }
+            }
+        } else {
+            let zero_h = b.constant_f16(0x0000);
+            b.composite_construct(v2f16, &[modified, zero_h])
+        };
+        b.bitcast(self.types.i32_, out_vec)
+    }
+
+    /// Native scalar `f16` arithmetic for `v_{add,sub,subrev,mul,min,max,fma,mad,fmamk,fmaak,fmac}_f16`.
+    pub(super) fn half_native_f16_op(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+        stem: &str,
+    ) -> Result<Option<Id>, Error> {
+        let Some(op) = stem.strip_suffix("_f16") else {
+            return Ok(None);
+        };
+        if !matches!(
+            op,
+            "add"
+                | "sub"
+                | "subrev"
+                | "mul"
+                | "max"
+                | "min"
+                | "fma"
+                | "mad"
+                | "fmamk"
+                | "fmaak"
+                | "fmac"
+        ) {
+            return Ok(None);
+        }
+        let f16_ = self.require_float16(b);
+        let v2f16 = b.vector(f16_, 2);
+        let a = self.half_f16(b, inst, v, 0, f16_, v2f16);
+        let c = self.half_f16(b, inst, v, 1, f16_, v2f16);
+        let res = match op {
+            "add" => b.fadd(f16_, a, c),
+            "sub" => b.fsub(f16_, a, c),
+            "subrev" => b.fsub(f16_, c, a),
+            "mul" => b.fmul(f16_, a, c),
+            "max" => self.glsl(b, f16_, Glsl::NMax, &[a, c]),
+            "min" => self.glsl(b, f16_, Glsl::NMin, &[a, c]),
+            "fma" | "mad" | "fmamk" | "fmaak" => {
+                let d = self.half_f16(b, inst, v, 2, f16_, v2f16);
+                self.glsl(b, f16_, Glsl::Fma, &[a, c, d])
+            }
+            "fmac" => {
+                let acc = match inst.read(dst).and_then(|val| self.load_i32(b, val)) {
+                    Some(old) => {
+                        let old_vec = b.bitcast(v2f16, old);
+                        b.composite_extract(f16_, old_vec, 0)
+                    }
+                    None => b.constant_f16(0x0000),
+                };
+                self.glsl(b, f16_, Glsl::Fma, &[a, c, acc])
+            }
+            _ => unreachable!(),
+        };
+        Ok(Some(self.finish_half_f16(b, inst, v, dst, res, f16_, v2f16)))
     }
 }

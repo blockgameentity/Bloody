@@ -135,6 +135,9 @@ impl<'a> Emitter<'a> {
     /// - `0x0C`: `0x00`
     /// - `>= 0x0D`: `0xFF`
     pub(crate) fn permute(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        if let Some(sel_val) = const_u32(v.src[2]) {
+            return Ok(self.permute_const(b, inst, v, sel_val));
+        }
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         let high = self.unsigned_bits(b, inst, v.src[0]);
@@ -208,6 +211,113 @@ impl<'a> Emitter<'a> {
             out = b.bitwise_or(u32_, out, placed);
         }
         Ok(out)
+    }
+
+    /// Constant-selector fast path for `v_perm_b32`: groups output bytes by
+    /// `(source, shift_delta)`, sign-fill selector, and constant `0xFF` bytes
+    /// so patterns like `0x0C060500` emit ~3 SPIR-V ops instead of ~50.
+    fn permute_const(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, sel_val: u32) -> Id {
+        let u32_ = self.types.u32_;
+        let i32_ = self.types.i32_;
+        // data_masks[src_idx][delta + 3] = output byte mask for src (0=S1, 1=S0), delta in -3..=3.
+        let mut data_masks = [[0u32; 7]; 2];
+        // sign_masks[k] = output byte mask for selector 0x08 + k.
+        let mut sign_masks = [0u32; 4];
+        let mut const_bits = 0u32;
+        let mut need_low = false;
+        let mut need_high = false;
+
+        for i in 0u32..4 {
+            let sel = (sel_val >> (i * 8)) & 0xFF;
+            let byte_mask = 0xFFu32 << (i * 8);
+            match sel {
+                0x00..=0x03 => {
+                    need_low = true;
+                    let delta = (i as i32 - sel as i32 + 3) as usize;
+                    data_masks[0][delta] |= byte_mask;
+                }
+                0x04..=0x07 => {
+                    need_high = true;
+                    let delta = (i as i32 - (sel - 4) as i32 + 3) as usize;
+                    data_masks[1][delta] |= byte_mask;
+                }
+                0x08..=0x09 => {
+                    need_low = true;
+                    sign_masks[(sel - 0x08) as usize] |= byte_mask;
+                }
+                0x0A..=0x0B => {
+                    need_high = true;
+                    sign_masks[(sel - 0x08) as usize] |= byte_mask;
+                }
+                0x0C => {}
+                _ => const_bits |= byte_mask,
+            }
+        }
+
+        let high = need_high.then(|| self.unsigned_bits(b, inst, v.src[0]));
+        let low = need_low.then(|| self.unsigned_bits(b, inst, v.src[1]));
+        let mut acc: Option<Id> = None;
+        let mut or_into = |b: &mut Builder, part: Id| {
+            acc = Some(match acc {
+                None => part,
+                Some(prev) => b.bitwise_or(u32_, prev, part),
+            });
+        };
+
+        for (src_idx, src_opt) in [(0usize, low), (1usize, high)] {
+            let Some(src) = src_opt else { continue };
+            for (d_idx, &dst_mask) in data_masks[src_idx].iter().enumerate() {
+                if dst_mask == 0 {
+                    continue;
+                }
+                let delta = d_idx as i32 - 3;
+                let (shifted, full_mask) = if delta == 0 {
+                    (src, u32::MAX)
+                } else if delta > 0 {
+                    let s = (delta as u32) * 8;
+                    let shift = b.constant_u32(s);
+                    (b.shift_left(u32_, src, shift), u32::MAX << s)
+                } else {
+                    let s = (-delta as u32) * 8;
+                    let shift = b.constant_u32(s);
+                    (b.shift_right_logical(u32_, src, shift), u32::MAX >> s)
+                };
+                let part = if dst_mask == full_mask {
+                    shifted
+                } else {
+                    let m = b.constant_u32(dst_mask);
+                    b.bitwise_and(u32_, shifted, m)
+                };
+                or_into(b, part);
+            }
+        }
+
+        for (k, &smask) in sign_masks.iter().enumerate() {
+            if smask == 0 {
+                continue;
+            }
+            let src = if k < 2 { low.unwrap() } else { high.unwrap() };
+            let mut val_i = b.bitcast(i32_, src);
+            if k % 2 == 0 {
+                // Bit 15 sign-fill: `(src << 16) >>_a 31`.
+                let sixteen = b.constant_u32(16);
+                val_i = b.shift_left(i32_, val_i, sixteen);
+            }
+            let thirty_one = b.constant_u32(31);
+            let fill_i = b.shift_right_arithmetic(i32_, val_i, thirty_one);
+            let mut fill = b.bitcast(u32_, fill_i);
+            if smask != u32::MAX {
+                let m = b.constant_u32(smask);
+                fill = b.bitwise_and(u32_, fill, m);
+            }
+            or_into(b, fill);
+        }
+
+        if const_bits != 0 {
+            let c = b.constant_u32(const_bits);
+            or_into(b, c);
+        }
+        acc.unwrap_or_else(|| b.constant_u32(0))
     }
 
     /// `v_cmp_class_f32`: whether the first source's value is in any of the
@@ -464,6 +574,17 @@ impl<'a> Emitter<'a> {
     fn unsigned_bits(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
         let bits = self.bits_of(b, inst, operand);
         b.bitcast(self.types.u32_, bits)
+    }
+}
+
+/// Compile-time `u32` constant value of an inline-constant or literal operand.
+fn const_u32(operand: Operand) -> Option<u32> {
+    match operand {
+        Operand::Literal(value) => Some(value),
+        Operand::Const(code) if matches!(code, 128..=208 | 240..=248) => {
+            Some(super::operands::const_value(code) as u32)
+        }
+        _ => None,
     }
 }
 
