@@ -234,6 +234,7 @@ impl GraphicsClass {
 pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
     let n = name.to_ascii_lowercase();
     if n.contains("tl_ps_pbr_material_standard")
+        || n.contains("tl_ps_nodir_pbr_material_standard")
         || n.contains("ps_taa2_")
         || n.contains("ps_sky_")
         || n.contains("ps_sssresolve")

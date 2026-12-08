@@ -63,9 +63,12 @@ pub fn vignette_twin_hash(hash: &str) -> Option<&'static str> {
         .find_map(|&(vig, clean)| (vig == hash).then_some(clean))
 }
 
-/// Whether `name` (from `shaders.names`) is a ray-tracing resolve or shadow-trace shader.
+/// Whether `name` (from `shaders.names`) is a ray-tracing resolve, shadow-trace, or
+/// raymarched local-lights compute shader gated behind `VICTORY_RAYTRACING`.
 pub fn is_raytracing_shader_name(name: &str) -> bool {
-    name.contains("CS_RaytracingResolve_") || name.contains("CS_RTShadowTrace")
+    name.contains("CS_RaytracingResolve_")
+        || name.contains("CS_RTShadowTrace")
+        || name.to_ascii_lowercase().contains("cs_gatherraymarchedlocallights")
 }
 
 /// Caches `shader` if its 16-hex hash matches one of the 6 non-vignette twin targets.
@@ -210,6 +213,9 @@ mod tests {
     fn raytracing_toggle_and_shader_name_matching() {
         assert!(is_raytracing_shader_name("CS_RaytracingResolve_Specular"));
         assert!(is_raytracing_shader_name("rtdirectionalshadows:CS_RTShadowTrace0"));
+        assert!(is_raytracing_shader_name(
+            "scattering_transmittance_system:CS_GatherRaymarchedLocalLightsClassified_abc_Wrapped"
+        ));
         assert!(!is_raytracing_shader_name("CS_Lighting_Tiled"));
 
         set_raytracing_enabled(false);

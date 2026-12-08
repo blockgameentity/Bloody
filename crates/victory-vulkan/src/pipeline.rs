@@ -521,8 +521,8 @@ pub struct StandIn {
 }
 
 impl StandIn {
-    /// A `1x1` `R8G8B8A8_UNORM` image filled white, its view, and a clamped
-    /// sampler — the layout the upload leaves it in.
+    /// A `1x1` `R8G8B8A8_UNORM` image filled zero (matching D3D12 null SRV `(0,0,0,0)`),
+    /// its view, and a clamped sampler — the layout the upload leaves it in.
     fn new(device: &Device) -> Result<StandIn, String> {
         let description = crate::image::Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 1, 1);
         let image = Image::new(device, description)?;
@@ -530,11 +530,11 @@ impl StandIn {
         // descriptor can name it and the layout is `SHADER_READ_ONLY_OPTIMAL`.
         // `VICTORY_STAND_IN=RRGGBBAA` tints it: a draw that samples the
         // stand-in (no texture resolved for its slot) then shows in that
-        // colour instead of passing for white content.
+        // colour instead of passing for transparent black content.
         let texel = std::env::var("VICTORY_STAND_IN")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches('#'), 16).ok())
-            .map_or([0xff; 4], u32::to_be_bytes);
+            .map_or([0x00; 4], u32::to_be_bytes);
         crate::upload::upload(device, &image, &texel)?;
         let view = ImageView::new(device, &image, vk::ImageAspectFlags::COLOR)?;
         let sampler = Sampler::new(

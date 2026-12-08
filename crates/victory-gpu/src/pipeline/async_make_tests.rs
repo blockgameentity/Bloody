@@ -205,17 +205,28 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
         assert!(class.is_lighting(), "{lighting}");
         assert!(graphics_priority(class, 600 * 1024) < TIER1_GBUFFER_OFFSET);
     }
-    // Sub-tier ordering inside Lighting: sunlit standard/sky/TAA2 (0) < other dir PBR (1) < NoDir (2).
+    // Sub-tier ordering inside Lighting: sunlit+shadowed standard/sky/TAA2 (0) < other dir PBR (1) < other NoDir (2).
     assert_eq!(classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD"), GraphicsClass::Lighting(0));
+    assert_eq!(
+        classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"),
+        GraphicsClass::Lighting(0)
+    );
     assert_eq!(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), GraphicsClass::Lighting(1));
-    assert_eq!(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"), GraphicsClass::Lighting(2));
+    assert_eq!(
+        classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_TERRAIN"),
+        GraphicsClass::Lighting(2)
+    );
     assert!(
         graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD"), 650 * 1024)
             < graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), 650 * 1024)
     );
     assert!(
+        graphics_priority(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"), 608 * 1024)
+            < graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), 650 * 1024)
+    );
+    assert!(
         graphics_priority(classify_world_graphics("TL_PS_PBR_MATERIAL_HAIR"), 650 * 1024)
-            < graphics_priority(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_STANDARD"), 600 * 1024)
+            < graphics_priority(classify_world_graphics("TL_PS_NoDir_PBR_MATERIAL_TERRAIN"), 600 * 1024)
     );
     for gbuffer in ["PS_DeferredTextured", "MS_VS_TransformD"] {
         assert!(is_critical_world_graphics(gbuffer), "{gbuffer}");
