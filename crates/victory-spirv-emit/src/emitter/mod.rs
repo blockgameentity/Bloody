@@ -42,6 +42,7 @@ mod half_packed;
 mod heap_chain;
 mod immediate;
 mod image_load;
+mod image_sample;
 mod image_store;
 mod interp;
 mod lanes;
@@ -87,6 +88,8 @@ pub(crate) mod tests_guard;
 mod tests_half;
 #[cfg(test)]
 mod tests_heap;
+#[cfg(test)]
+mod tests_image_sample;
 #[cfg(test)]
 mod tests_lane;
 #[cfg(test)]

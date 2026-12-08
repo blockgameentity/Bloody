@@ -1,0 +1,383 @@
+//! MIMG `image_sample*` / `image_gather4*`: texture sampling through Set 1's
+//! combined image samplers with full RDNA2 MIMG address modifier parsing.
+//!
+//! RDNA2 MIMG address operand layout (matching `victory-shader`'s
+//! `image_addr_dwords`):
+//! 1. `[optional]` `_o` offset: 1 full 32-bit dword (never `a16`-packed).
+//! 2. `[optional]` `_b` bias: 1 full 32-bit `f32` dword (never `a16`-packed).
+//! 3. `[optional]` `_c` z_compare: 1 full 32-bit `f32` dword (never `a16`-packed).
+//! 4. `[optional]` `_d` / `_cd` derivatives: `ddx` then `ddy`, each `grads`
+//!    floats (`f16`-packed per direction if `a16` or `_g16`, padded to a dword
+//!    boundary between `ddx`, `ddy`, and coordinates).
+//! 5. Coordinates `(s, [t, [r/slice/face]])`: `coords` floats (`f16`-packed if
+//!    `a16`).
+//! 6. `[optional]` `_l` explicit LOD / `_cl` min-LOD clamp: trailing float
+//!    continuously `f16`-packed with coordinates when `a16` is set.
+//!
+//! Output channels filtered by `dmask` are stored as 32-bit `f32` words or
+//! packed `f16x2` words (`PackHalf2x16`) when `d16` is set.
+
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Reg};
+use victory_spirv::Id;
+use victory_spirv::builder::{Builder, ImageOperands};
+use victory_spirv::enums::StorageClass;
+
+use super::body::unsupported;
+use super::memory_guard::VIEW_TAG;
+use super::trans::Glsl;
+use super::{Emitter, SAMPLED_COUNT};
+use crate::Error;
+
+/// `(coords, grads)` per GFX10 `dim & 7`:
+/// 1D, 2D, 3D, CUBE, 1D_ARRAY, 2D_ARRAY, 2D_MSAA, 2D_MSAA_ARRAY.
+const DIM_LAYOUT: [(usize, usize); 8] = [
+    (1, 1),
+    (2, 2),
+    (3, 3),
+    (3, 2),
+    (2, 1),
+    (3, 2),
+    (3, 2),
+    (4, 2),
+];
+
+/// SPIR-V `ImageOperands` bitmask values.
+const IMG_OP_BIAS: u32 = 0x1;
+const IMG_OP_LOD: u32 = 0x2;
+const IMG_OP_GRAD: u32 = 0x4;
+
+/// Parsed MIMG modifier flags for `image_sample*` / `image_gather4*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SampleMods {
+    offset: bool,
+    bias: bool,
+    compare: bool,
+    derivs: bool,
+    grad16: bool,
+    lod: bool,
+    lod_zero: bool,
+    clamp: bool,
+    gather: bool,
+}
+
+fn parse_sample_mods(name: &str) -> SampleMods {
+    let mut mods = SampleMods {
+        gather: name.starts_with("image_gather4"),
+        ..SampleMods::default()
+    };
+    let rest = name
+        .strip_prefix("image_sample")
+        .or_else(|| name.strip_prefix("image_gather4"));
+    if let Some(rest) = rest {
+        for token in rest.split('_') {
+            match token {
+                "o" => mods.offset = true,
+                "b" => mods.bias = true,
+                "c" => mods.compare = true,
+                "d" | "cd" => mods.derivs = true,
+                "g16" => mods.grad16 = true,
+                "l" => mods.lod = true,
+                "lz" => mods.lod_zero = true,
+                "cl" => mods.clamp = true,
+                _ => {}
+            }
+        }
+    }
+    mods
+}
+
+impl<'a> Emitter<'a> {
+    /// MIMG: `image_sample*` / `image_gather4*`, through Set 1's combined
+    /// image samplers.
+    ///
+    /// When `rsrc` is a scalar T# loaded from a stamped descriptor table
+    /// (`s[code] == VIEW_TAG`), `s[code + 6]` holds the bound Set 1 texture
+    /// slot (`1..SAMPLED_COUNT`, or `0` for the stand-in).
+    pub(crate) fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Image {
+            data,
+            addr,
+            rsrc,
+            dmask,
+            dim,
+            a16,
+            d16,
+            tfe,
+            lwe,
+            ..
+        } = &inst.fields
+        else {
+            return Err(unsupported(inst));
+        };
+        let Operand::Vector { reg, .. } = *data else {
+            return Err(unsupported(inst));
+        };
+        let mods = parse_sample_mods(inst.name());
+        let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
+
+        let index = self.image_sample_slot(b, inst, *rsrc);
+        let combined = self.types.sampled;
+        let ptr = b.pointer(StorageClass::UniformConstant, combined);
+        let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
+        let sampled = b.load(combined, at);
+
+        // Walk RDNA2 MIMG address dwords in hardware order:
+        // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].
+        let mut cursor: usize = 0;
+
+        // 1. `_o`: 1 dword packed signed 6-bit offsets (never `a16`-packed).
+        //    Advance past it so `(u, v)` are read from the right VGPRs.
+        if mods.offset {
+            cursor += 1;
+        }
+
+        // 2. `_b`: 1 float `bias` (never `a16`-packed).
+        let bias = if mods.bias {
+            let v = self.image_addr_f32(b, inst, addr, cursor);
+            cursor += 1;
+            Some(v)
+        } else {
+            None
+        };
+
+        // 3. `_c`: 1 float `z_compare` (never `a16`-packed).
+        //    Advance past `z_compare` so `(u, v)` are read from the right VGPRs.
+        //    Set 1's `VkSampler`s are created with `compare_enable = false`
+        //    (`victory-vulkan/src/image/view.rs`), so emitting
+        //    `OpImageSampleDref*` would violate `VUID-vkCmdDraw-None-06479`.
+        if mods.compare {
+            cursor += 1;
+        }
+
+        // 4. `_d` / `_cd`: explicit derivatives `(ddx, ddy)`.
+        let grad = if mods.derivs {
+            let grad_f16 = *a16 || mods.grad16;
+            let per_dir_dwords = if grad_f16 { grads.div_ceil(2) } else { grads };
+            let ddx_base = cursor;
+            let ddy_base = cursor + per_dir_dwords;
+            cursor += 2 * per_dir_dwords;
+            let ddx = self.image_addr_vec2(b, inst, addr, ddx_base, grads, grad_f16);
+            let ddy = self.image_addr_vec2(b, inst, addr, ddy_base, grads, grad_f16);
+            Some((ddx, ddy))
+        } else {
+            None
+        };
+
+        // 5. Coordinates `(u, v)` (handling `a16` packed `f16` pairs).
+        let coord_base = cursor;
+        let coordinate = self.image_addr_vec2(b, inst, addr, coord_base, coords, *a16);
+
+        // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
+        //    `_cl` (min_lod) is trailing after coords; `shaderResourceMinLod`
+        //    is not enabled on the Vulkan device so we do not emit `MinLod`.
+        let explicit_lod = if mods.lod {
+            Some(self.image_addr_float(b, inst, addr, coord_base, coords, *a16))
+        } else if mods.lod_zero {
+            Some(b.constant_f32(0.0))
+        } else {
+            None
+        };
+
+        // Emit the SPIR-V sample instruction. Non-pixel stages must never use
+        // `OpImageSampleImplicitLod` (`spirv-val` requires Fragment).
+        let texel = if let Some((ddx, ddy)) = grad {
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_GRAD, &[ddx, ddy]),
+            )
+        } else if let Some(lod) = explicit_lod {
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_LOD, &[lod]),
+            )
+        } else if self.stage() == crate::module::Stage::Pixel {
+            if let Some(bias_val) = bias {
+                b.image_sample_implicit_lod(
+                    self.types.f32_4,
+                    sampled,
+                    coordinate,
+                    ImageOperands::Some(IMG_OP_BIAS, &[bias_val]),
+                )
+            } else {
+                b.image_sample_implicit_lod(
+                    self.types.f32_4,
+                    sampled,
+                    coordinate,
+                    ImageOperands::None,
+                )
+            }
+        } else {
+            let lod = b.constant_f32(0.0);
+            b.image_sample_explicit_lod(
+                self.types.f32_4,
+                sampled,
+                coordinate,
+                ImageOperands::Some(IMG_OP_LOD, &[lod]),
+            )
+        };
+
+        // `dmask` picks the components, and they land in consecutive registers
+        // from `data` (packed 2x `f16` per register when `d16` is set). A
+        // gather returns four texels of the one component `dmask` names.
+        let dmask = if mods.gather || *dmask == 0 {
+            0xF
+        } else {
+            *dmask
+        };
+        let mut channels = Vec::with_capacity(4);
+        for k in 0..4u8 {
+            if (dmask >> k) & 1 != 0 {
+                channels.push(b.composite_extract(self.types.f32_, texel, u32::from(k)));
+            }
+        }
+        let mut to = 0u8;
+        if *d16 {
+            let zero_f = b.constant_f32(0.0);
+            for pair in channels.chunks(2) {
+                let c0 = pair[0];
+                let c1 = pair.get(1).copied().unwrap_or(zero_f);
+                let vec2 = b.composite_construct(self.types.f32_2, &[c0, c1]);
+                let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[vec2]);
+                let bits = b.bitcast(self.types.i32_, packed);
+                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
+                to += 1;
+            }
+        } else {
+            for ch in channels {
+                let bits = b.bitcast(self.types.i32_, ch);
+                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
+                to += 1;
+            }
+        }
+        if *tfe || *lwe {
+            let zero = b.constant_i32(0);
+            self.store_i32(b, Reg::V(reg.wrapping_add(to)), zero);
+        }
+        Ok(())
+    }
+
+    /// Resolves the Set 1 combined image sampler slot index from `rsrc`.
+    fn image_sample_slot(&mut self, b: &mut Builder, inst: &Inst, rsrc: Operand) -> Id {
+        let raw_tag = self.bits_of(b, inst, rsrc);
+        let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
+        match rsrc {
+            Operand::Scalar { code, .. } if code < 100 => {
+                let slot_word = self.bits_of(
+                    b,
+                    inst,
+                    Operand::Scalar {
+                        code: code.wrapping_add(6),
+                        dwords: 1,
+                    },
+                );
+                let magic = b.constant_i32(VIEW_TAG as i32);
+                let is_table = b.iequal(self.types.bool_, raw_tag, magic);
+                let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
+                let zero = b.constant_i32(0);
+                b.select(self.types.i32_, is_table, masked, zero)
+            }
+            _ => b.bitwise_and(self.types.i32_, raw_tag, mask),
+        }
+    }
+
+    /// Reads the `dword_idx`-th raw `i32` word from an MIMG `addr` list
+    /// (supporting both contiguous register ranges and NSA operand lists).
+    fn image_addr_word(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        dword_idx: usize,
+    ) -> Option<Id> {
+        if addr.len() > 1 {
+            addr.get(dword_idx).map(|&op| self.bits_of(b, inst, op))
+        } else {
+            match addr.first() {
+                Some(&Operand::Vector { reg, dwords }) if dword_idx < usize::from(dwords) => {
+                    Some(self.bits_of(
+                        b,
+                        inst,
+                        Operand::Vector {
+                            reg: reg.wrapping_add(dword_idx as u8),
+                            dwords: 1,
+                        },
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// Reads one 32-bit `f32` operand at `dword_idx`, defaulting to `0.0`.
+    fn image_addr_f32(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        dword_idx: usize,
+    ) -> Id {
+        match self.image_addr_word(b, inst, addr, dword_idx) {
+            Some(word) => b.bitcast(self.types.f32_, word),
+            None => b.constant_f32(0.0),
+        }
+    }
+
+    /// Reads the `elem`-th float starting at `base_dword`, unpacking `f16`
+    /// pairs via `UnpackHalf2x16` when `packed_f16` is set.
+    fn image_addr_float(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        base_dword: usize,
+        elem: usize,
+        packed_f16: bool,
+    ) -> Id {
+        if !packed_f16 {
+            return self.image_addr_f32(b, inst, addr, base_dword + elem);
+        }
+        let Some(word) = self.image_addr_word(b, inst, addr, base_dword + elem / 2) else {
+            return b.constant_f32(0.0);
+        };
+        let uword = b.bitcast(self.types.u32_, word);
+        let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[uword]);
+        b.composite_extract(self.types.f32_, pair, (elem % 2) as u32)
+    }
+
+    /// Reads a 2D `f32_2` pair `(x, y)` starting at `base_dword`, using a
+    /// single `UnpackHalf2x16` when `packed_f16 && count >= 2`.
+    fn image_addr_vec2(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        base_dword: usize,
+        count: usize,
+        packed_f16: bool,
+    ) -> Id {
+        if packed_f16 && count >= 2 {
+            return match self.image_addr_word(b, inst, addr, base_dword) {
+                Some(word) => {
+                    let uword = b.bitcast(self.types.u32_, word);
+                    self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[uword])
+                }
+                None => {
+                    let zero = b.constant_f32(0.0);
+                    b.composite_construct(self.types.f32_2, &[zero, zero])
+                }
+            };
+        }
+        let x = self.image_addr_float(b, inst, addr, base_dword, 0, packed_f16);
+        let y = if count >= 2 {
+            self.image_addr_float(b, inst, addr, base_dword, 1, packed_f16)
+        } else {
+            b.constant_f32(0.0)
+        };
+        b.composite_construct(self.types.f32_2, &[x, y])
+    }
+}

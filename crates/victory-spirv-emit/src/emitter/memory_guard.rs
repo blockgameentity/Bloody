@@ -13,15 +13,14 @@
 //! performs that one null-guarded `u64` indirection so `s_buffer_load_*` and
 //! `buffer_load_*` read the actual CBV/SRV buffer instead of the table bytes.
 
-use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::gfx10::Operand;
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::Address;
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 
-use super::body::unsupported;
-use super::{Emitter, SAMPLED_COUNT};
+use super::Emitter;
 use crate::Error;
 
 /// Alignment of a 32-bit dword access.
@@ -66,115 +65,6 @@ pub(crate) struct HelperFns {
 }
 
 impl<'a> Emitter<'a> {
-    /// MIMG: `image_sample`, through set 1's combined image samplers.
-    ///
-    /// When `rsrc` is a scalar T# loaded from a stamped descriptor table
-    /// (`s[code] == VIEW_TAG`), `s[code + 6]` holds the bound Set 1 texture
-    /// slot (`1..SAMPLED_COUNT`, or `0` for the stand-in).
-    pub(crate) fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Image {
-            data,
-            addr,
-            rsrc,
-            dmask,
-            ..
-        } = &inst.fields
-        else {
-            return Err(unsupported(inst));
-        };
-        let dmask = *dmask;
-        let raw_tag = self.bits_of(b, inst, *rsrc);
-        let index = match *rsrc {
-            Operand::Scalar { code, .. } if code < 100 => {
-                let slot_word = self.bits_of(
-                    b,
-                    inst,
-                    Operand::Scalar {
-                        code: code.wrapping_add(6),
-                        dwords: 1,
-                    },
-                );
-                let magic = b.constant_i32(VIEW_TAG as i32);
-                let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                // Set 1 has SAMPLED_COUNT = 262,144 entries, not 256: the
-                // old 8-bit mask turned slot 319 into 63, so a composite
-                // sampling a texture bound above 255 read a different one
-                // (the black frame). Keep the whole slot.
-                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
-                let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
-                let zero = b.constant_i32(0);
-                b.select(self.types.i32_, is_table, masked, zero)
-            }
-            _ => {
-                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
-                b.bitwise_and(self.types.i32_, raw_tag, mask)
-            }
-        };
-        let combined = self.types.sampled;
-        let ptr = b.pointer(StorageClass::UniformConstant, combined);
-        let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
-        let sampled = b.load(combined, at);
-        let u = self.float_of(b, inst, addr[0], None, 0)?;
-        let v = match addr.get(1) {
-            Some(second) => self.float_of(b, inst, *second, None, 1)?,
-            None => match addr[0] {
-                Operand::Vector { reg, dwords } if dwords >= 2 => {
-                    let second = Operand::Vector {
-                        reg: reg.wrapping_add(1),
-                        dwords: 1,
-                    };
-                    self.float_of(b, inst, second, None, 1)?
-                }
-                _ => b.constant_f32(0.0),
-            },
-        };
-        let coordinate = b.composite_construct(self.types.f32_2, &[u, v]);
-        // Only a fragment stage has the derivatives an implicit LOD takes: a
-        // compute or vertex stage's `image_sample` is the top level, as
-        // `spirv-val` requires there ("ImplicitLod instructions require
-        // DerivativeGroup*KHR ... for GLCompute"), which refused the compute
-        // pipeline whose dispatches were every one this title records.
-        let texel = if self.stage() == crate::module::Stage::Pixel {
-            b.image_sample_implicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                victory_spirv::builder::ImageOperands::None,
-            )
-        } else {
-            let lod = b.constant_f32(0.0);
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                victory_spirv::builder::ImageOperands::Some(0x2, &[lod]),
-            )
-        };
-        let Operand::Vector { reg, .. } = data else {
-            return Err(unsupported(inst));
-        };
-        let reg = *reg;
-        // `dmask` picks the components, and they land in consecutive
-        // registers from `data`: `dmask:0x8` writes the alpha to `data` and
-        // nothing else. Writing all four (as this did) handed a font shader
-        // red for alpha -- every glyph a solid box -- and overwrote the two
-        // registers after `data`, which held the vertex colour. A gather
-        // returns four texels of the one component `dmask` names.
-        let gather = inst.name().starts_with("image_gather4");
-        let dmask = if gather || dmask == 0 { 0xF } else { dmask };
-        let mut to = 0u8;
-        for k in 0..4u8 {
-            if dmask >> k & 1 == 0 {
-                continue;
-            }
-            let part = b.composite_extract(self.types.f32_, texel, u32::from(k));
-            let bits = b.bitcast(self.types.i32_, part);
-            self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-            to += 1;
-        }
-        Ok(())
-    }
-
     /// Adds an SMEM `s_buffer_load_*` immediate + `soffset` to `offset`,
     /// clamped to `IMPORT_SPAN`.
     pub(crate) fn add_smem_offset(
