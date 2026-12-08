@@ -31,6 +31,7 @@ pub enum MenuAction {
     StagedRestart { key: &'static str, value: String },
     RestartNow,
     OpenFolder,
+    OpenKeybinds,
     ResetDefaults,
 }
 
@@ -38,6 +39,7 @@ pub enum MenuAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     Setting { key: &'static str, apply: Apply },
+    ActionKeybinds,
     ActionRestartNow,
     ActionOpenFolder,
     ActionResetDefaults,
@@ -58,6 +60,11 @@ pub struct MenuRowView {
 }
 
 const ACTION_ROWS: &[(RowKind, &str, &str)] = &[
+    (
+        RowKind::ActionKeybinds,
+        "Controller & Keybinds",
+        "Inspect live Xbox/PlayStation pad layout and rebind keyboard controls.",
+    ),
     (
         RowKind::ActionRestartNow,
         "Restart Now",
@@ -246,6 +253,7 @@ impl MenuController {
         }
         let action_idx = self.selected - REGISTRY.len();
         match ACTION_ROWS[action_idx].0 {
+            RowKind::ActionKeybinds => MenuAction::OpenKeybinds,
             RowKind::ActionRestartNow => MenuAction::RestartNow,
             RowKind::ActionOpenFolder => MenuAction::OpenFolder,
             RowKind::ActionResetDefaults => match store.reset_defaults() {

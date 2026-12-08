@@ -118,9 +118,10 @@ impl Sink for WindowSink {
             dt
         };
         let held_keys = title::shared().held_keys();
-        let (pad_count, pad_buttons, pad_left, pad_right, pad_triggers) = match self.pads.as_ref() {
+        let (pad_count, pad_buttons, pad_left, pad_right, pad_triggers, pad_name) = match self.pads.as_ref() {
             Some(devices) => {
                 let pads = devices.pads();
+                let name = devices.gamepads().into_iter().next();
                 let mut buttons = 0u32;
                 let (mut lx, mut ly, mut rx, mut ry) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                 let (mut lt, mut rt) = (0.0f32, 0.0f32);
@@ -137,10 +138,11 @@ impl Sink for WindowSink {
                     lt = lt.max(f32::from(p.left_trigger) / 255.0);
                     rt = rt.max(f32::from(p.right_trigger) / 255.0);
                 }
-                (pads.len(), buttons, (lx, ly), (rx, ry), (lt, rt))
+                (pads.len(), buttons, (lx, ly), (rx, ry), (lt, rt), name)
             }
-            None => (0, 0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)),
+            None => (0, 0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), None),
         };
+        crate::ux_runtime::note_connected_pad(pad_name.as_deref());
         crate::ux_runtime::on_frame(
             presenter,
             dt_ms,

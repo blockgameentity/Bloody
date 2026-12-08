@@ -5,6 +5,7 @@
 //! buffers, and never initializes the overlay pipeline or glyph atlas.
 
 pub mod atlas;
+pub mod controller_diagram;
 pub mod glyphs;
 
 use std::sync::Arc;
@@ -12,6 +13,10 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 pub use atlas::{DEFAULT_PIXEL_HEIGHT, FontSource, GlyphAtlas, GlyphMetrics};
+pub use controller_diagram::{
+    ControlId, ControllerDiagramState, ControllerStyle, DiagramRect, control_anchor,
+    detect_controller_style,
+};
 
 /// Linear/sRGB RGBA colour for overlay quads.
 #[derive(Clone, Copy, Debug, PartialEq)]

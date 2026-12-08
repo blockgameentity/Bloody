@@ -18,6 +18,7 @@ use victory_vulkan::overlay::{
 };
 use victory_vulkan::presenter::Presenter;
 
+use crate::keybinds_ui::KeybindsUi;
 use crate::ux_polish::{
     FirstRunScreen, SettingMeasure, Sparkline, ToastQueue, active_input_device,
     menu_footer_prompts, note_gamepad_activity, note_keyboard_activity, screenshot_output_path,
@@ -52,6 +53,8 @@ struct State {
     sparkline: Sparkline,
     measure: SettingMeasure,
     first_run: FirstRunScreen,
+    keybinds: KeybindsUi,
+    pressed_mask: u32,
     first_frame_cleared: bool,
     last_watch_poll: Instant,
     prev_keys: HashSet<u8>,
@@ -79,6 +82,7 @@ pub fn init() {
     }
     let watcher = FileWatcher::new(&store, Duration::from_millis(500));
     let first_run = FirstRunScreen::open(store.folder());
+    let keybinds = KeybindsUi::open(store.folder());
     let menu = MenuController::new(snap.startup_toast.clone());
     let state = Arc::new(Mutex::new(State {
         store,
@@ -88,6 +92,8 @@ pub fn init() {
         sparkline: Sparkline::default(),
         measure: SettingMeasure::default(),
         first_run,
+        keybinds,
+        pressed_mask: 0,
         first_frame_cleared: false,
         last_watch_poll: now,
         prev_keys: HashSet::new(),
@@ -99,6 +105,13 @@ pub fn init() {
         install_provider(Some(Arc::new(move |atlas, viewport| {
             render_overlay(&render_state, atlas, viewport)
         })));
+    }
+}
+
+/// Updates the detected Xbox / PlayStation controller style from the active gamepad name.
+pub fn note_connected_pad(name: Option<&str>) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.lock().keybinds.note_pad_name(name);
     }
 }
 
@@ -158,10 +171,20 @@ pub fn on_frame(
     }
     s.prev_pad_count = pad_count;
 
-    // Edge-trigger keyboard keys.
+    // Edge-trigger keyboard keys and track live pressed gamepad bits + triggers.
     let current_keys: HashSet<u8> = held_keys.iter().map(|&(_, vk)| vk).collect();
     let prev_keys = std::mem::replace(&mut s.prev_keys, current_keys.clone());
     let newly_pressed = |vk: u8| current_keys.contains(&vk) && !prev_keys.contains(&vk);
+    let mut newly_pressed_vks: Vec<u8> = current_keys
+        .iter()
+        .copied()
+        .filter(|vk| !prev_keys.contains(vk))
+        .collect();
+    newly_pressed_vks.sort_unstable();
+    let live_mask = pad_buttons
+        | if pad_triggers.0 > 0.15 { 0x0400 } else { 0 }
+        | if pad_triggers.1 > 0.15 { 0x0800 } else { 0 };
+    s.pressed_mask = live_mask;
 
     if newly_pressed(VK_F2) {
         s.sparkline.enabled = !s.sparkline.enabled;
@@ -200,9 +223,16 @@ pub fn on_frame(
 
     let mut logical_keys = Vec::new();
     if newly_pressed(VK_F1) {
+        s.keybinds.open = false;
+        s.keybinds.listening = false;
         logical_keys.push(MenuKey::ToggleF1);
-    }
-    if s.menu.is_open() {
+    } else if s.menu.is_open() && s.keybinds.open {
+        let mut kb = std::mem::replace(&mut s.keybinds, KeybindsUi::open(store.folder()));
+        let mut toasts = std::mem::take(&mut s.toasts);
+        kb.handle_inputs(&newly_pressed_vks, pad_new, &mut toasts, now);
+        s.keybinds = kb;
+        s.toasts = toasts;
+    } else if s.menu.is_open() {
         if newly_pressed(VK_UP) || pad_new & PAD_DPAD_UP != 0 {
             logical_keys.push(MenuKey::Up);
         }
@@ -280,6 +310,11 @@ fn apply_menu_action(
                 s.toasts.push(format!("Open folder failed: {err}"), now);
             }
         }
+        MenuAction::OpenKeybinds => {
+            s.keybinds.open = true;
+            s.keybinds.listening = false;
+            s.keybinds.pending_conflict = None;
+        }
         MenuAction::ResetDefaults => {
             s.toasts.push("Settings reset to defaults", now);
         }
@@ -327,31 +362,35 @@ fn render_overlay(
     }
 
     if s.menu.is_open() {
-        let snap = s.store.snapshot();
-        let rows = s.menu.rows(&snap);
-        let overlay_rows: Vec<OverlayRow<'_>> = rows
-            .iter()
-            .map(|r| OverlayRow {
-                label: &r.label,
-                value: &r.value,
-                selected: r.selected,
-                disabled_reason: r.note.as_deref(),
-                pending_restart: matches!(r.kind, RowKind::Setting { .. }) && r.badge.is_some(),
-            })
-            .collect();
-        let footer = menu_footer_prompts(active_input_device());
-        let measure_toast = s.measure.status_line(now);
-        let panel_toast = measure_toast.as_deref().or_else(|| s.menu.toast());
-        list.push_menu_panel(
-            atlas,
-            viewport,
-            &MenuPanel {
-                title: "BLOODY // SETTINGS",
-                rows: &overlay_rows,
-                footer: &footer,
-                toast: panel_toast,
-            },
-        );
+        if s.keybinds.open {
+            s.keybinds.render(atlas, viewport, s.pressed_mask, &mut list);
+        } else {
+            let snap = s.store.snapshot();
+            let rows = s.menu.rows(&snap);
+            let overlay_rows: Vec<OverlayRow<'_>> = rows
+                .iter()
+                .map(|r| OverlayRow {
+                    label: &r.label,
+                    value: &r.value,
+                    selected: r.selected,
+                    disabled_reason: r.note.as_deref(),
+                    pending_restart: matches!(r.kind, RowKind::Setting { .. }) && r.badge.is_some(),
+                })
+                .collect();
+            let footer = menu_footer_prompts(active_input_device());
+            let measure_toast = s.measure.status_line(now);
+            let panel_toast = measure_toast.as_deref().or_else(|| s.menu.toast());
+            list.push_menu_panel(
+                atlas,
+                viewport,
+                &MenuPanel {
+                    title: "BLOODY // SETTINGS",
+                    rows: &overlay_rows,
+                    footer: &footer,
+                    toast: panel_toast,
+                },
+            );
+        }
     }
 
     s.sparkline.render(atlas, viewport, &mut list);
@@ -380,6 +419,8 @@ mod tests {
             sparkline: Sparkline::default(),
             measure: SettingMeasure::default(),
             first_run: FirstRunScreen::open(dir.path()),
+            keybinds: KeybindsUi::open(dir.path()),
+            pressed_mask: 0,
             first_frame_cleared: true,
             last_watch_poll: now,
             prev_keys: HashSet::new(),

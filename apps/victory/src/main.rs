@@ -16,6 +16,7 @@ mod census;
 mod descriptions;
 mod frames;
 mod inspect;
+mod keybinds_ui;
 mod run;
 mod shader;
 mod shader_find;
