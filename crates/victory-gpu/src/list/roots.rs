@@ -297,7 +297,7 @@ fn stamp_table_slots(table_host: u64) {
     let Some(end) = crate::resource::readable_end(table_host) else {
         return;
     };
-    let max_slots = ((end.saturating_sub(table_host)) / 32).min(16);
+    let max_slots = ((end.saturating_sub(table_host)) / 32).min(256);
     if max_slots == 0 {
         return;
     }
