@@ -14,7 +14,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::memory_guard::VIEW_TAG;
-use super::{Emitter, SAMPLED_COUNT, unsupported};
+use super::{Emitter, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
 use crate::Error;
 
 /// Number of spatial/array coordinate components before an optional mip level,
@@ -23,11 +23,23 @@ use crate::Error;
 const DIM_COORDS: [usize; 8] = [1, 2, 3, 3, 2, 3, 3, 4];
 
 impl<'a> Emitter<'a> {
-    /// Resolves a Set 1 `OpTypeSampledImage` handle and extracts its
-    /// underlying `OpTypeImage` via `OpImage`.
-    fn sampled_image_handle(&mut self, b: &mut Builder, inst: &Inst, rsrc: Operand) -> Id {
+    /// Resolves `(slot_index, is_uint)` from a descriptor resource operand.
+    ///
+    /// When `rsrc` is a stamped descriptor table slot (`s[code] == VIEW_TAG`),
+    /// `s[code + 6]` carries the Set 1 / Set 2 slot in bits `0..18` and
+    /// [`UINT_IMAGE_BIT`] in bit 31 when the bound `VkImageView` has an
+    /// unsigned integer format (`*_UINT`).
+    pub(super) fn image_slot_and_uint(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+    ) -> (Id, Id) {
         let raw_tag = self.bits_of(b, inst, rsrc);
-        let index = match rsrc {
+        let zero = b.constant_i32(0);
+        let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
+        let uint_bit = b.constant_i32(UINT_IMAGE_BIT as i32);
+        match rsrc {
             Operand::Scalar { code, .. } if code < 100 => {
                 let slot_word = self.bits_of(
                     b,
@@ -39,16 +51,26 @@ impl<'a> Emitter<'a> {
                 );
                 let magic = b.constant_i32(VIEW_TAG as i32);
                 let is_table = b.iequal(self.types.bool_, raw_tag, magic);
-                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
                 let masked = b.bitwise_and(self.types.i32_, slot_word, mask);
-                let zero = b.constant_i32(0);
-                b.select(self.types.i32_, is_table, masked, zero)
+                let index = b.select(self.types.i32_, is_table, masked, zero);
+                let flagged = b.bitwise_and(self.types.i32_, slot_word, uint_bit);
+                let has_flag = b.inotequal(self.types.bool_, flagged, zero);
+                let is_uint = b.logical_and(self.types.bool_, is_table, has_flag);
+                (index, is_uint)
             }
             _ => {
-                let mask = b.constant_i32(SAMPLED_COUNT as i32 - 1);
-                b.bitwise_and(self.types.i32_, raw_tag, mask)
+                let index = b.bitwise_and(self.types.i32_, raw_tag, mask);
+                let flagged = b.bitwise_and(self.types.i32_, raw_tag, uint_bit);
+                let is_uint = b.inotequal(self.types.bool_, flagged, zero);
+                (index, is_uint)
             }
-        };
+        }
+    }
+
+    /// Resolves a Set 1 float `OpTypeSampledImage` handle and extracts its
+    /// underlying `OpTypeImage` via `OpImage`.
+    fn sampled_image_handle(&mut self, b: &mut Builder, inst: &Inst, rsrc: Operand) -> Id {
+        let (index, _) = self.image_slot_and_uint(b, inst, rsrc);
         let ptr = b.pointer(StorageClass::UniformConstant, self.types.sampled);
         let at = b.access_chain(ptr, self.types.sampled_block, &[index]);
         let sampled = b.load(self.types.sampled, at);
@@ -125,7 +147,7 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
-        let image = self.sampled_image_handle(b, inst, *rsrc);
+        let (index, is_uint) = self.image_slot_and_uint(b, inst, *rsrc);
 
         let zero = b.constant_i32(0);
         let x = self.image_addr_i32(b, inst, addr, 0, *a16);
@@ -142,24 +164,87 @@ impl<'a> Emitter<'a> {
         } else {
             zero
         };
-        let texel = b.image_fetch(
-            self.types.f32_4,
-            image,
+        let dmask = if *dmask == 0 { 0xF } else { *dmask };
+        let active_count = (0..4u8).filter(|k| (dmask >> k) & 1 != 0).count() as u8;
+        let written_regs = if *d16 {
+            active_count.div_ceil(2)
+        } else {
+            active_count
+        };
+
+        let uint_lbl = b.reserve_label().label;
+        let float_lbl = b.reserve_label().label;
+        let merge_lbl = b.reserve_label().label;
+        let (uint_at, float_at, merge_at) = (b.at(uint_lbl), b.at(float_lbl), b.at(merge_lbl));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(is_uint, uint_at, float_at);
+
+        // Unsigned integer path (`VK_FORMAT_*_UINT`): fetch via `OpTypeImage(%uint)`
+        // so bitmasks are never flushed by FTZ or rejected by VUID 07753.
+        b.label(uint_lbl);
+        self.block = uint_lbl;
+        let ptr_u = b.pointer(StorageClass::UniformConstant, self.types.sampled_uint);
+        let at_u = b.access_chain(ptr_u, self.types.sampled_uint_block, &[index]);
+        let sampled_u = b.load(self.types.sampled_uint, at_u);
+        let image_u = b.image_from_sampled(self.types.sampled_uint_image, sampled_u);
+        let texel_u = b.image_fetch(
+            self.types.u32_4,
+            image_u,
             coordinate,
             ImageOperands::Some(0x2, &[lod]),
         );
-
-        let dmask = if *dmask == 0 { 0xF } else { *dmask };
-        let mut channels = Vec::with_capacity(4);
+        let mut u_channels = Vec::with_capacity(4);
         for k in 0..4u8 {
             if (dmask >> k) & 1 != 0 {
-                channels.push(b.composite_extract(self.types.f32_, texel, u32::from(k)));
+                u_channels.push(b.composite_extract(self.types.u32_, texel_u, u32::from(k)));
             }
         }
-        let mut to = 0u8;
+        let mut to_u = 0u8;
+        if *d16 {
+            let zero_u = b.constant_u32(0);
+            let mask16 = b.constant_u32(0xFFFF);
+            let sixteen = b.constant_u32(16);
+            for pair in u_channels.chunks(2) {
+                let lo = b.bitwise_and(self.types.u32_, pair[0], mask16);
+                let hi = pair.get(1).copied().unwrap_or(zero_u);
+                let hi = b.shift_left(self.types.u32_, hi, sixteen);
+                let packed = b.bitwise_or(self.types.u32_, lo, hi);
+                let bits = b.bitcast(self.types.i32_, packed);
+                self.store_i32(b, Reg::V(reg.wrapping_add(to_u)), bits);
+                to_u += 1;
+            }
+        } else {
+            for ch in u_channels {
+                let bits = b.bitcast(self.types.i32_, ch);
+                self.store_i32(b, Reg::V(reg.wrapping_add(to_u)), bits);
+                to_u += 1;
+            }
+        }
+        b.branch(merge_at);
+
+        // Floating-point / normalized path (`UNORM`, `SFLOAT`, `SRGB`, depth).
+        b.label(float_lbl);
+        self.block = float_lbl;
+        let ptr_f = b.pointer(StorageClass::UniformConstant, self.types.sampled);
+        let at_f = b.access_chain(ptr_f, self.types.sampled_block, &[index]);
+        let sampled_f = b.load(self.types.sampled, at_f);
+        let image_f = b.image_from_sampled(self.types.sampled_image, sampled_f);
+        let texel_f = b.image_fetch(
+            self.types.f32_4,
+            image_f,
+            coordinate,
+            ImageOperands::Some(0x2, &[lod]),
+        );
+        let mut f_channels = Vec::with_capacity(4);
+        for k in 0..4u8 {
+            if (dmask >> k) & 1 != 0 {
+                f_channels.push(b.composite_extract(self.types.f32_, texel_f, u32::from(k)));
+            }
+        }
+        let mut to_f = 0u8;
         if *d16 {
             let zero_f = b.constant_f32(0.0);
-            for pair in channels.chunks(2) {
+            for pair in f_channels.chunks(2) {
                 let c0 = pair[0];
                 let c1 = pair.get(1).copied().unwrap_or(zero_f);
                 let vec2 = b.composite_construct(self.types.f32_2, &[c0, c1]);
@@ -170,18 +255,22 @@ impl<'a> Emitter<'a> {
                     &[vec2],
                 );
                 let bits = b.bitcast(self.types.i32_, packed);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-                to += 1;
+                self.store_i32(b, Reg::V(reg.wrapping_add(to_f)), bits);
+                to_f += 1;
             }
         } else {
-            for ch in channels {
+            for ch in f_channels {
                 let bits = b.bitcast(self.types.i32_, ch);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-                to += 1;
+                self.store_i32(b, Reg::V(reg.wrapping_add(to_f)), bits);
+                to_f += 1;
             }
         }
+        b.branch(merge_at);
+
+        b.label(merge_lbl);
+        self.block = merge_lbl;
         if *tfe || *lwe {
-            self.store_i32(b, Reg::V(reg.wrapping_add(to)), zero);
+            self.store_i32(b, Reg::V(reg.wrapping_add(written_regs)), zero);
         }
         Ok(())
     }
@@ -189,7 +278,7 @@ impl<'a> Emitter<'a> {
     /// Reads the `elem`-th integer coordinate from an MIMG `addr` list,
     /// supporting both contiguous register ranges, NSA per-coordinate VGPRs,
     /// and `a16` packed 16-bit unsigned integer coordinates.
-    fn image_addr_i32(
+    pub(super) fn image_addr_i32(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

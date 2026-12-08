@@ -208,12 +208,15 @@ fn an_image_store_compute_shader_validates() {
     if let Some(error) = validate(&module) {
         panic!("image_store module failed spirv-val: {error}");
     }
-    assert_eq!(count(&module, Op::ImageWrite), 1);
+    // Both `%uint` (`VK_FORMAT_*_UINT`) and `%float` (`UNORM`/`SFLOAT`) branches
+    // are emitted, selected by `UINT_IMAGE_BIT` in `s[rsrc + 6]`.
+    assert_eq!(count(&module, Op::ImageWrite), 2);
 }
 
 /// `image_load`, `image_load_mip` (NSA), `image_load` with `a16`/`d16`, and
-/// `image_get_resinfo` must emit `OpImage` + `OpImageFetch` /
-/// `OpImageQuerySizeLod` / `OpImageQueryLevels` (never `OpImageSample*`).
+/// `image_get_resinfo` must emit `OpImage` + `OpImageFetch` (both `%uint` and
+/// `%float` aliased Set 1 paths) / `OpImageQuerySizeLod` / `OpImageQueryLevels`
+/// (never `OpImageSample*`).
 #[test]
 fn image_load_mip_a16_d16_and_resinfo_emit_fetch_and_query() {
     use victory_shader::native::{RootParam, RootType};
@@ -256,12 +259,57 @@ fn image_load_mip_a16_d16_and_resinfo_emit_fetch_and_query() {
     if let Some(error) = validate(&module) {
         panic!("image_load/resinfo module failed spirv-val: {error}");
     }
-    assert_eq!(count(&module, Op::Image), 4);
-    assert_eq!(count(&module, Op::ImageFetch), 3);
+    // 3 image_load* x 2 (%uint + %float branches) + 1 image_get_resinfo = 7 OpImage, 6 OpImageFetch.
+    assert_eq!(count(&module, Op::Image), 7);
+    assert_eq!(count(&module, Op::ImageFetch), 6);
     assert_eq!(count(&module, Op::ImageQuerySizeLod), 1);
     assert_eq!(count(&module, Op::ImageQueryLevels), 1);
     assert_eq!(count(&module, Op::ImageSampleExplicitLod), 0);
     assert_eq!(count(&module, Op::ImageSampleImplicitLod), 0);
+}
+
+/// Combined `image_load` + `image_store` (including NSA 2D coordinates) emits
+/// aliased `%uint` and `%float` `OpTypeImage` declarations on Set 1 and Set 2
+/// and validates cleanly with `spirv-val`.
+#[test]
+fn uint_and_float_image_load_store_with_nsa_validates() {
+    use victory_shader::native::{RootParam, RootType};
+    let layout = vec![RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    let module = compute_module_with(
+        &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0281, // v_mov_b32 v1, 1
+            // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+            0xF000_1108,
+            0x0002_0200,
+            // image_store v[2:5], [v0,v1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm (NSA)
+            0xF020_1F0A,
+            0x0002_0200,
+            0x0000_0001,
+            0xBF81_0000, // s_endpgm
+        ],
+        8,
+        layout,
+    );
+    if let Some(error) = validate(&module) {
+        panic!("uint/float image_load + NSA image_store failed spirv-val: {error}");
+    }
+    // 4 distinct OpTypeImage declarations: Set 1 float/uint + Set 2 float/uint.
+    assert_eq!(count(&module, Op::TypeImage), 4);
+    assert_eq!(count(&module, Op::ImageFetch), 2);
+    assert_eq!(count(&module, Op::ImageWrite), 2);
 }
 
 /// `s_ff1_i32_b64 s50, exec` and `s_bcnt1_i32_b64 s51, exec` must ballot the

@@ -123,6 +123,26 @@ pub fn from_console_for_flags(value: u32, flags: u32) -> Option<vk::Format> {
     }
 }
 
+/// Whether `format` is an unsigned integer colour format (`*_UINT`), which
+/// Vulkan requires shaders to access through `OpTypeImage(%uint, ...)`.
+pub fn is_uint(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R32G32B32A32_UINT
+            | F::R32G32B32_UINT
+            | F::R16G16B16A16_UINT
+            | F::R32G32_UINT
+            | F::A2B10G10R10_UINT_PACK32
+            | F::R8G8B8A8_UINT
+            | F::R16G16_UINT
+            | F::R32_UINT
+            | F::R8G8_UINT
+            | F::R16_UINT
+            | F::R8_UINT
+    )
+}
+
 /// How many bytes the texels of a `width` x `height` image in `format`
 /// occupy, or `None` for a format whose size this backend does not state.
 ///

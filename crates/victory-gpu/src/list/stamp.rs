@@ -68,6 +68,25 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
     tex_lazy::store_slot(slot_addr, tex_slot);
 }
 
+/// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
+/// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `desc` resolves to an
+/// unsigned integer Vulkan format (`*_UINT`).
+pub(super) fn encode_tex_slot(slot: u32, desc: Option<&crate::resource::ResourceDesc>) -> u32 {
+    if slot == 0 {
+        return 0;
+    }
+    let is_uint = desc.is_some_and(|d| {
+        d.vulkan_image()
+            .ok()
+            .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
+    });
+    if is_uint {
+        slot | victory_vulkan::pipeline::UINT_IMAGE_BIT
+    } else {
+        slot
+    }
+}
+
 /// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
 pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
     stamp_slot_with(slot_addr, None)
@@ -179,14 +198,18 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     };
     let mut owed = None;
     let tex_slot = match view {
-        View::Shader(res, _) if res != 0 && target_host.is_none() => crate::pipeline::vulkan::bind_sampled_texture(res),
+        View::Shader(res, _) if res != 0 && target_host.is_none() => {
+            let slot = crate::pipeline::vulkan::bind_sampled_texture(res);
+            let desc = crate::resource::texture_memory(res as super::This).map(|(_, d)| d);
+            encode_tex_slot(slot, desc.as_ref())
+        }
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
             // The view's most detailed mip: a streamed texture's view starts
             // past the levels it has no memory for yet.
             let first = crate::resource::first_mip(&view_words);
-            if desc.vulkan_image().is_err() {
+            let slot = if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
                 crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first)
@@ -197,7 +220,8 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
                 // the slot wanted when stamping started.
                 owed = Some(Want { addr, desc, words, first });
                 0
-            }
+            };
+            encode_tex_slot(slot, Some(&desc))
         }
         _ => 0,
     };
@@ -346,5 +370,22 @@ mod tests {
         let expected = [0x4549_5676u32, 0x0020_0000, 0x4001_0000];
         assert_eq!(stamp_slot_with(base, Some(expected)), Stamp::Nothing);
         assert!(slot[at + 16..at + 28].iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn encode_tex_slot_flags_uint_formats_only() {
+        let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
+        let r32_uint = crate::resource::ResourceDesc::sampled(42, 240, 135);
+        let r16_uint = crate::resource::ResourceDesc::sampled(57, 256, 256);
+        let r8_uint = crate::resource::ResourceDesc::sampled(62, 64, 64);
+        let rgba8_unorm = crate::resource::ResourceDesc::sampled(28, 256, 256);
+        let r32_float = crate::resource::ResourceDesc::sampled(41, 256, 256);
+        assert_eq!(encode_tex_slot(0, Some(&r32_uint)), 0);
+        assert_eq!(encode_tex_slot(17, Some(&r32_uint)), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&r16_uint)), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&r8_uint)), 17 | bit);
+        assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm)), 17);
+        assert_eq!(encode_tex_slot(17, Some(&r32_float)), 17);
+        assert_eq!(encode_tex_slot(17, None), 17);
     }
 }

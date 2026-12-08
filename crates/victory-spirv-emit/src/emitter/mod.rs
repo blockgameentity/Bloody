@@ -141,6 +141,9 @@ use victory_spirv::enums::{Decoration, StorageClass};
 /// `victory_vulkan::pipeline::SAMPLED_COUNT` gives the layout, because an
 /// array shorter than the layout's would index past its own type.
 pub(crate) const SAMPLED_COUNT: u32 = 262_144;
+/// Flag bit stamped into `s[rsrc + 6]` for `*_UINT` image views.
+/// Must match `victory_vulkan::pipeline::UINT_IMAGE_BIT`.
+pub(crate) const UINT_IMAGE_BIT: u32 = 1 << 31;
 use victory_spirv::module::Id;
 
 use crate::Error;
@@ -160,6 +163,7 @@ pub(crate) struct Types {
     pub f32_2: Id,
     pub f32_3: Id,
     pub f32_4: Id,
+    pub u32_4: Id,
     /// `u32[]`, the memory a buffer address points at: a runtime array of
     /// dwords, explicitly laid out because the physical storage class
     /// requires it.
@@ -171,9 +175,16 @@ pub(crate) struct Types {
     pub sampled: Id,
     /// Set 1's array variable, which `image_sample` indexes.
     pub sampled_block: Id,
-    /// One unsigned storage image and set 2's array variable.
+    /// Set 1's aliased unsigned-integer 2D sampled image (`utexture2D` + sampler).
+    pub sampled_uint_image: Id,
+    pub sampled_uint: Id,
+    pub sampled_uint_block: Id,
+    /// Set 2's float storage image and array variable.
     pub storage: Id,
     pub storage_block: Id,
+    /// Set 2's aliased unsigned-integer storage image (`uimage2D`) and array variable.
+    pub storage_uint: Id,
+    pub storage_uint_block: Id,
 }
 
 /// A shader's translation in progress.
@@ -330,12 +341,18 @@ impl<'a> Emitter<'a> {
                 f32_2: Id(0),
                 f32_3: Id(0),
                 f32_4: Id(0),
+                u32_4: Id(0),
                 u32_array: Id(0),
                 sampled_image: Id(0),
                 sampled: Id(0),
                 sampled_block: Id(0),
+                sampled_uint_image: Id(0),
+                sampled_uint: Id(0),
+                sampled_uint_block: Id(0),
                 storage: Id(0),
                 storage_block: Id(0),
+                storage_uint: Id(0),
+                storage_uint_block: Id(0),
             },
             vars: HashMap::new(),
             regs,
@@ -426,7 +443,33 @@ impl<'a> Emitter<'a> {
         // because an unused binding is legal and a module that samples needs
         // it declared before the function is written.
         let sampled_var = module.sampled_images(SAMPLED_COUNT).id;
-        let (storage_var, storage_image) =
+        let has_image_load = self.ir.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                matches!(i.fields, Fields::Image { .. }) && i.name().starts_with("image_load")
+            })
+        });
+        let has_image_store = self.ir.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                matches!(i.fields, Fields::Image { .. }) && i.name().starts_with("image_store")
+            })
+        });
+        let (sampled_uint_var, sampled_uint_image, sampled_uint_type) = if has_image_load {
+            let var = module.sampled_images_uint(SAMPLED_COUNT).id;
+            let image = module.builder().image(victory_spirv::builder::ImageType {
+                sampled: u32_ty,
+                dim: victory_spirv::enums::Dim::TwoD,
+                depth: 0,
+                arrayed: false,
+                multisampled: false,
+                sampled_kind: 1,
+                format: 0,
+            });
+            let combined = module.builder().sampled_image_type(image);
+            (var, image, combined)
+        } else {
+            (Id(0), Id(0), Id(0))
+        };
+        let (storage_var, storage_image, storage_uint_var, storage_uint_image) =
             if matches!(stage, crate::module::Stage::Compute | crate::module::Stage::Pixel) {
             let var = module.storage_images(SAMPLED_COUNT).id;
             let f32_ty = module.f32_ty;
@@ -439,9 +482,24 @@ impl<'a> Emitter<'a> {
                 sampled_kind: 2,
                 format: 0,
             });
-            (var, image)
+            let (uvar, uimage) = if has_image_store {
+                let uvar = module.storage_images_uint(SAMPLED_COUNT).id;
+                let uimage = module.builder().image(victory_spirv::builder::ImageType {
+                    sampled: u32_ty,
+                    dim: victory_spirv::enums::Dim::TwoD,
+                    depth: 0,
+                    arrayed: false,
+                    multisampled: false,
+                    sampled_kind: 2,
+                    format: 0,
+                });
+                (uvar, uimage)
+            } else {
+                (Id(0), Id(0))
+            };
+            (var, image, uvar, uimage)
         } else {
-            (Id(0), Id(0))
+            (Id(0), Id(0), Id(0), Id(0))
         };
         // Two statements, not one expression: each `builder()` borrows the
         // module mutably, so nesting them is a double borrow.
@@ -462,6 +520,7 @@ impl<'a> Emitter<'a> {
         module
             .builder()
             .decorate(u32_array, Decoration::ArrayStride, &[4]);
+        let u32_4 = module.builder().vector(u32_ty, 4);
         self.types = Types {
             i32_: module.i32_ty,
             u32_: module.u32_ty,
@@ -472,12 +531,18 @@ impl<'a> Emitter<'a> {
             f32_2: module.vec(module.f32_ty, 2),
             f32_3: module.vec(module.f32_ty, 3),
             f32_4: module.vec(module.f32_ty, 4),
+            u32_4,
             u32_array,
             sampled_image: image,
             sampled: sampled_type,
             sampled_block: sampled_var,
+            sampled_uint_image,
+            sampled_uint: sampled_uint_type,
+            sampled_uint_block: sampled_uint_var,
             storage: storage_image,
             storage_block: storage_var,
+            storage_uint: storage_uint_image,
+            storage_uint_block: storage_uint_var,
         };
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of

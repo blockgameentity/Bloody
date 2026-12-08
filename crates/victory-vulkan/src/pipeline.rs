@@ -57,6 +57,14 @@ pub const STORAGE_BINDING: u32 = 0;
 /// placed textures, so 131,072 placed slots fit a full world load without wrapping.
 pub const SAMPLED_COUNT: u32 = 262_144;
 
+/// Flag bit stamped into word `+24` (`s[rsrc + 6]`) when the bound image view
+/// has an unsigned integer format (`*_UINT`). Shaders mask the slot index with
+/// `SAMPLED_COUNT - 1` (`0x3FFFF`) and branch on this bit to select the
+/// aliased `OpTypeImage(%uint)` array on Set 1 / Set 2, avoiding
+/// `VUID-vkCmdDispatch-format-07753` and float FTZ corruption of bitmasks.
+/// Must match `victory_spirv_emit::emitter::UINT_IMAGE_BIT`.
+pub const UINT_IMAGE_BIT: u32 = 1 << 31;
+
 /// The bindings a pipeline layout offers: the parameter block, and the
 /// sampled-image array a shader that samples a texture reads.
 ///

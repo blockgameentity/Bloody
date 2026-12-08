@@ -490,7 +490,8 @@ fn make(slot: u64, want: Want) {
                         "a texture's slot stored in a descriptor with no address"
                     );
                 }
-                if cas_slot_from_owed(slot, tex) {
+                let encoded = super::stamp::encode_tex_slot(tex, Some(&want.desc));
+                if cas_slot_from_owed(slot, encoded) {
                     Finish::Write
                 } else {
                     Finish::Superseded
