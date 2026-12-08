@@ -285,7 +285,7 @@ impl SplitWaveLdsPlan {
     }
 }
 
-fn reachable_from_entry(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn reachable_from_entry(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
     let mut seen = vec![false; n];
     let mut q = VecDeque::new();
     seen[0] = true;
@@ -304,7 +304,7 @@ fn reachable_from_entry(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
 /// Post-dominators of entry block `0`, treating any block with a guarded early
 /// exit (`s_endpgm`/`s_trap` under a lane guard) as also having an edge to the
 /// virtual exit `n`.
-fn post_dominates_entry(
+pub(super) fn post_dominates_entry(
     n: usize,
     successors: &[Vec<usize>],
     guarded_early_exit: &[bool],
@@ -355,7 +355,7 @@ fn post_dominates_entry(
 }
 
 /// Returns `true` for each block `b` that can reach itself in >= 1 CFG edges.
-fn blocks_in_cycles(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn blocks_in_cycles(n: usize, successors: &[Vec<usize>]) -> Vec<bool> {
     let mut in_cycle = vec![false; n];
     let mut seen = vec![false; n];
     let mut q = VecDeque::new();

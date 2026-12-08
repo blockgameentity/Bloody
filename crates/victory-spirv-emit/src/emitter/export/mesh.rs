@@ -30,7 +30,10 @@ impl<'a> Emitter<'a> {
         let local_idx = b.load(u32_, idx_row.variable.id);
         let (max_v, max_p) = self.mesh_limits;
         let is_prim = matches!(export.target, victory_shader::io::Target::Primitive);
-        let (in_bounds, last_v) = if let (Some(_), Some(sync)) = (self.machine, self.mesh_sync) {
+        let (in_bounds, last_v) = if let (true, Some(sync)) = (
+            self.machine.is_some() || self.mesh_alloc.is_some(),
+            self.mesh_sync,
+        ) {
             // Guard against writing any mesh output before `OpSetMeshOutputsEXT`
             // has executed (`mesh_sync[2] == 2`) or past the actual allocated
             // `(verts, prims)` counts (`mesh_sync[0]`, `mesh_sync[1]`): on
@@ -46,7 +49,13 @@ impl<'a> Emitter<'a> {
             let actual_v = b.load(u32_, p_verts);
             let actual_p = b.load(u32_, p_prims);
             let alloc_state = b.load(u32_, p_state);
-            let allocated = b.iequal(bool_, alloc_state, c2);
+            // Structured: the alloc point precedes every export, so the counts
+            // read here are the allocated ones (zero if never sent).
+            let allocated = if self.machine.is_some() {
+                b.iequal(bool_, alloc_state, c2)
+            } else {
+                b.constant_bool(true)
+            };
             let limit = if is_prim { actual_p } else { actual_v };
             let idx_ok = b.ult(bool_, local_idx, limit);
             let mut ok = b.logical_and(bool_, allocated, idx_ok);
@@ -70,7 +79,7 @@ impl<'a> Emitter<'a> {
         b.branch_conditional(in_bounds, write_blk, merge_blk);
         b.label(write_blk.label);
         if is_prim {
-            let raw = match export.values[0].and_then(|v| self.load_i32(b, v)) {
+            let raw = match self.export_value(b, export, 0) {
                 Some(v) => b.bitcast(u32_, v),
                 None => b.constant_u32(0),
             };
@@ -106,7 +115,7 @@ impl<'a> Emitter<'a> {
         } else {
             let mut parts = Vec::with_capacity(4);
             for k in 0..4usize {
-                let id = match export.values[k].and_then(|v| self.load_i32(b, v)) {
+                let id = match self.export_value(b, export, k) {
                     Some(bits) => b.bitcast(f32_, bits),
                     None => b.undef(f32_),
                 };
