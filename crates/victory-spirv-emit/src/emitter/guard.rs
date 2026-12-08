@@ -173,6 +173,7 @@ impl<'a> Emitter<'a> {
             }
             Shape::Kill => {
                 // `if (!guard) kill;`, then the export for the lanes left.
+                self.flush_and_clear_ssa(b);
                 let alive = b.reserve_label().label;
                 let dead = b.reserve_label().label;
                 let (alive_at, dead_at) = (b.at(alive), b.at(dead));
@@ -193,6 +194,7 @@ impl<'a> Emitter<'a> {
         let Some((_, merge)) = self.guards.open.take() else {
             return;
         };
+        self.flush_and_clear_ssa(b);
         let at = b.at(merge);
         b.branch(at);
         b.label(merge);
@@ -201,6 +203,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn open_guard(&mut self, b: &mut Builder, guard: Bool, condition: Id) {
+        self.flush_and_clear_ssa(b);
         let then = b.reserve_label().label;
         let merge = b.reserve_label().label;
         let (then_at, merge_at) = (b.at(then), b.at(merge));
@@ -219,17 +222,13 @@ impl<'a> Emitter<'a> {
             .writes
             .iter()
             .filter(|(reg, _)| matches!(reg, Reg::V(_)))
-            .map(|&(reg, _)| {
-                let var = self.var_of(b, reg);
-                (reg, b.load(i32_, var))
-            })
+            .map(|&(reg, _)| (reg, self.load_reg_i32(b, reg)))
             .collect();
         self.instruction(b, inst);
         for (reg, old) in olds {
-            let var = self.var_of(b, reg);
-            let new = b.load(i32_, var);
+            let new = self.load_reg_i32(b, reg);
             let kept = b.select(i32_, condition, new, old);
-            b.store(var, kept);
+            self.store_i32(b, reg, kept);
         }
     }
 }

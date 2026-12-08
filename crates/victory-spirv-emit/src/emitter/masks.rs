@@ -210,10 +210,7 @@ impl<'a> Emitter<'a> {
     /// saving one dword is losing half the mask.
     pub(crate) fn save_exec(&mut self, b: &mut Builder, dst: Reg, mask: Id, high: Option<Id>) {
         let exec = Reg::S(victory_shader::ir::EXEC);
-        let old = {
-            let var = self.var_of(b, exec);
-            b.load(self.types.i32_, var)
-        };
+        let old = self.load_reg_i32(b, exec);
         self.store_i32(b, dst, old);
         let zero = b.constant_i32(0);
         let pred = b.inotequal(self.types.bool_, old, zero);
@@ -223,10 +220,7 @@ impl<'a> Emitter<'a> {
             return;
         };
         let exec_high = Reg::S(victory_shader::ir::EXEC + 1);
-        let old_high = {
-            let var = self.var_of(b, exec_high);
-            b.load(self.types.i32_, var)
-        };
+        let old_high = self.load_reg_i32(b, exec_high);
         self.store_i32(b, super::bitops::next_dword(dst), old_high);
         self.store_exec_high(b, mask_high);
     }
@@ -248,8 +242,7 @@ impl<'a> Emitter<'a> {
         if name == "s_cselect_b64" {
             let a_hi = self.high_dword(b, inst, first);
             let c_hi = self.high_dword(b, inst, second);
-            let var = self.var_of(b, Reg::Scc);
-            let scc = b.load(self.types.bool_, var);
+            let scc = self.load_reg_scc(b);
             return Some(b.select(self.types.i32_, scc, a_hi, c_hi));
         }
         let op = match name {

@@ -30,8 +30,7 @@ impl<'a> Emitter<'a> {
     /// `v_movrels_b32` or `v_movreld_b32`.
     pub(super) fn movrel(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<(), Error> {
         let i32_ = self.types.i32_;
-        let m0_var = self.var_of(b, Reg::S(M0));
-        let m0 = b.load(i32_, m0_var);
+        let m0 = self.load_reg_i32(b, Reg::S(M0));
         let vgprs = self.ir.vgprs;
         let (Some(Operand::Vector { reg: dst, .. }), Some(&src)) = (v.dst, v.src.first()) else {
             return Err(unsupported(inst));
@@ -44,8 +43,7 @@ impl<'a> Emitter<'a> {
             for k in 0..vgprs.saturating_sub(u16::from(base)) {
                 let reg = Reg::V((u16::from(base) + k) as u8);
                 let chosen = self.is_index(b, m0, k);
-                let var = self.var_of(b, reg);
-                let value = b.load(i32_, var);
+                let value = self.load_reg_i32(b, reg);
                 result = b.select(i32_, chosen, value, result);
             }
             self.store_i32(b, Reg::V(dst), result);
@@ -54,8 +52,7 @@ impl<'a> Emitter<'a> {
             for k in 0..vgprs.saturating_sub(u16::from(dst)) {
                 let reg = Reg::V((u16::from(dst) + k) as u8);
                 let chosen = self.is_index(b, m0, k);
-                let var = self.var_of(b, reg);
-                let old = b.load(i32_, var);
+                let old = self.load_reg_i32(b, reg);
                 let new = b.select(i32_, chosen, value, old);
                 self.store_i32(b, reg, new);
             }

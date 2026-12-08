@@ -94,9 +94,10 @@ fn reg_id(regs: &[(Reg, u32)], r: Reg) -> u32 {
         .unwrap_or_else(|| panic!("missing register {r:?}"))
 }
 
-/// Traces an SSA `f32` value back through `OpBitcast` and `OpLoad` to the
-/// underlying `OpVariable` id of the VGPR it was loaded from.
-fn trace_loaded_var(insts: &[Instruction<'_>], mut id: u32) -> Option<u32> {
+/// Traces an SSA `f32` value back through `OpBitcast` to the VGPR it came
+/// from: either via `OpLoad` of its `OpVariable`, or directly from the
+/// forwarded `OpConstant(k)` seeded into `v{k}` by [`preamble`].
+fn trace_loaded_var(insts: &[Instruction<'_>], regs: &[(Reg, u32)], mut id: u32) -> Option<u32> {
     for _ in 0..4 {
         let inst = insts
             .iter()
@@ -105,6 +106,12 @@ fn trace_loaded_var(insts: &[Instruction<'_>], mut id: u32) -> Option<u32> {
             id = inst.operands[2];
         } else if inst.op == Op::Load as u32 {
             return Some(inst.operands[2]);
+        } else if inst.op == Op::Constant as u32 {
+            let k = u8::try_from(*inst.operands.get(2)?).ok()?;
+            return regs
+                .iter()
+                .find(|(reg, _)| *reg == Reg::V(k))
+                .map(|(_, var)| *var);
         } else {
             return None;
         }
@@ -136,18 +143,18 @@ fn image_sample_b_reads_bias_and_coords_after_bias() {
     assert_eq!(sample.operands.len(), 6);
     assert_eq!(sample.operands[4], 0x1, "expected ImageOperands::Bias");
     assert_eq!(
-        trace_loaded_var(&insts, sample.operands[5]),
+        trace_loaded_var(&insts, &regs, sample.operands[5]),
         Some(reg_id(&regs, Reg::V(0))),
         "bias must come from v0"
     );
     let (u, v) = vec2_components(&insts, sample.operands[3]);
     assert_eq!(
-        trace_loaded_var(&insts, u),
+        trace_loaded_var(&insts, &regs, u),
         Some(reg_id(&regs, Reg::V(1))),
         "u must come from v1 (after bias)"
     );
     assert_eq!(
-        trace_loaded_var(&insts, v),
+        trace_loaded_var(&insts, &regs, v),
         Some(reg_id(&regs, Reg::V(2))),
         "v must come from v2 (after bias)"
     );
@@ -166,13 +173,13 @@ fn image_sample_l_emits_explicit_lod_from_trailing_vgpr() {
         .expect("expected OpImageSampleExplicitLod");
     assert_eq!(sample.operands[4], 0x2, "expected ImageOperands::Lod");
     assert_eq!(
-        trace_loaded_var(&insts, sample.operands[5]),
+        trace_loaded_var(&insts, &regs, sample.operands[5]),
         Some(reg_id(&regs, Reg::V(2))),
         "lod must come from v2"
     );
     let (u, v) = vec2_components(&insts, sample.operands[3]);
-    assert_eq!(trace_loaded_var(&insts, u), Some(reg_id(&regs, Reg::V(0))));
-    assert_eq!(trace_loaded_var(&insts, v), Some(reg_id(&regs, Reg::V(1))));
+    assert_eq!(trace_loaded_var(&insts, &regs, u), Some(reg_id(&regs, Reg::V(0))));
+    assert_eq!(trace_loaded_var(&insts, &regs, v), Some(reg_id(&regs, Reg::V(1))));
 }
 
 /// `image_sample_lz` in a pixel shader must emit `OpImageSampleExplicitLod`
@@ -213,23 +220,23 @@ fn image_sample_d_emits_grad_and_reads_coords_after_derivatives() {
     let (ddy_x, ddy_y) = vec2_components(&insts, sample.operands[6]);
     let (u, v) = vec2_components(&insts, sample.operands[3]);
     assert_eq!(
-        trace_loaded_var(&insts, ddx_x),
+        trace_loaded_var(&insts, &regs, ddx_x),
         Some(reg_id(&regs, Reg::V(0)))
     );
     assert_eq!(
-        trace_loaded_var(&insts, ddx_y),
+        trace_loaded_var(&insts, &regs, ddx_y),
         Some(reg_id(&regs, Reg::V(1)))
     );
     assert_eq!(
-        trace_loaded_var(&insts, ddy_x),
+        trace_loaded_var(&insts, &regs, ddy_x),
         Some(reg_id(&regs, Reg::V(2)))
     );
     assert_eq!(
-        trace_loaded_var(&insts, ddy_y),
+        trace_loaded_var(&insts, &regs, ddy_y),
         Some(reg_id(&regs, Reg::V(3)))
     );
-    assert_eq!(trace_loaded_var(&insts, u), Some(reg_id(&regs, Reg::V(4))));
-    assert_eq!(trace_loaded_var(&insts, v), Some(reg_id(&regs, Reg::V(5))));
+    assert_eq!(trace_loaded_var(&insts, &regs, u), Some(reg_id(&regs, Reg::V(4))));
+    assert_eq!(trace_loaded_var(&insts, &regs, v), Some(reg_id(&regs, Reg::V(5))));
 }
 
 /// `image_sample_c_lz` and `image_sample_o`: advance past `z_compare` / `offset`
@@ -248,8 +255,8 @@ fn image_sample_c_lz_and_o_advance_past_leading_dword() {
             .find(|i| i.op == expected_op as u32)
             .expect("expected sample op");
         let (u, v) = vec2_components(&insts, sample.operands[3]);
-        assert_eq!(trace_loaded_var(&insts, u), Some(reg_id(&regs, Reg::V(1))));
-        assert_eq!(trace_loaded_var(&insts, v), Some(reg_id(&regs, Reg::V(2))));
+        assert_eq!(trace_loaded_var(&insts, &regs, u), Some(reg_id(&regs, Reg::V(1))));
+        assert_eq!(trace_loaded_var(&insts, &regs, v), Some(reg_id(&regs, Reg::V(2))));
     }
 }
 

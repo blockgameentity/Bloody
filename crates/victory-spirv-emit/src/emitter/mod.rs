@@ -293,6 +293,8 @@ pub(crate) struct Emitter<'a> {
     /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
     /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
+    /// Intra-block SSA register cache ([`registers::SsaCache`]).
+    pub(crate) ssa_cache: registers::SsaCache,
 }
 
 impl<'a> Emitter<'a> {
@@ -402,6 +404,7 @@ impl<'a> Emitter<'a> {
             lds_plan,
             desc_heap: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
+            ssa_cache: registers::SsaCache::new(),
         }
     }
 
@@ -642,6 +645,7 @@ impl<'a> Emitter<'a> {
         self.load_root_constants(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
+        self.flush_and_clear_ssa(b);
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
         // each label immediately followed by its own body. So the ids are
@@ -701,6 +705,7 @@ impl<'a> Emitter<'a> {
             // dominate its use in block M"). The atoms themselves are loads
             // of registers, which every block can do for itself.
             self.diagrams.clear();
+            self.clear_ssa();
             self.block_body(b, i);
             // The header's own merge block, right after it: its only
             // instruction branches to the join, and the join is later in the

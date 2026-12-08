@@ -64,10 +64,7 @@ impl<'a> Emitter<'a> {
         if matches!(name, "s_addk_i32" | "s_mulk_i32") {
             let operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
             let dst = super::operands::register_of(operand);
-            let old = {
-                let var = self.var_of(b, dst);
-                b.load(self.types.i32_, var)
-            };
+            let old = self.load_reg_i32(b, dst);
             let literal = b.constant_i32(i32::from(imm.unwrap_or(0) as i16));
             let out = if name == "s_addk_i32" {
                 b.iadd(self.types.i32_, old, literal)
@@ -434,16 +431,14 @@ impl<'a> Emitter<'a> {
             }
             // `s_andn2_wrexec_b32/b64`: SOP1 instruction `D = S0 & ~EXEC; EXEC = D`.
             "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
-                let exec_lo_var = self.var_of(b, Reg::S(victory_shader::ir::EXEC));
-                let exec_lo = b.load(i32_, exec_lo_var);
+                let exec_lo = self.load_reg_i32(b, Reg::S(victory_shader::ir::EXEC));
                 let not_lo = b.bitwise_not(i32_, exec_lo);
                 let out_lo = b.bitwise_and(i32_, a, not_lo);
                 self.store_i32(b, Reg::S(victory_shader::ir::EXEC), out_lo);
                 self.store_i32(b, dst, out_lo);
                 if name == "s_andn2_wrexec_b64" {
                     let a_hi = self.high_dword(b, inst, a_reg);
-                    let exec_hi_var = self.var_of(b, Reg::S(victory_shader::ir::EXEC + 1));
-                    let exec_hi = b.load(i32_, exec_hi_var);
+                    let exec_hi = self.load_reg_i32(b, Reg::S(victory_shader::ir::EXEC + 1));
                     let not_hi = b.bitwise_not(i32_, exec_hi);
                     let out_hi = b.bitwise_and(i32_, a_hi, not_hi);
                     self.store_exec_high(b, out_hi);
@@ -641,8 +636,7 @@ impl<'a> Emitter<'a> {
             // `s_bitset0_b32` / `s_bitset1_b32` (SOP1): clear or set one bit in
             // `dst`, chosen by the low five bits of `src0`.
             "s_bitset0_b32" | "s_bitset1_b32" => {
-                let dst_var = self.var_of(b, dst);
-                let old = b.load(i32_, dst_var);
+                let old = self.load_reg_i32(b, dst);
                 let thirty_one = b.constant_i32(31);
                 let at = b.bitwise_and(i32_, a, thirty_one);
                 let one = b.constant_i32(1);
@@ -707,8 +701,7 @@ impl<'a> Emitter<'a> {
 
     /// SCC, as the `bool` a select on it takes.
     fn load_bit_scc(&mut self, b: &mut Builder) -> Id {
-        let var = self.var_of(b, Reg::Scc);
-        b.load(self.types.bool_, var)
+        self.load_reg_scc(b)
     }
 
     /// A `bool` as the dword `s_cmp_*` leaves behind: 1 or 0.

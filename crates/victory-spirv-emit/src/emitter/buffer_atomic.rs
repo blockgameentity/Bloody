@@ -107,6 +107,7 @@ impl<'a> Emitter<'a> {
                 b.logical_and(self.types.bool_, live, inside)
             }
         };
+        self.flush_and_clear_ssa(b);
         let then_label = b.reserve_label().label;
         let else_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
@@ -148,6 +149,7 @@ impl<'a> Emitter<'a> {
             let bits = b.bitcast(self.types.i32_, old);
             self.store_i32(b, Reg::V(reg), bits);
         }
+        self.flush_and_clear_ssa(b);
         b.branch(merge_block);
 
         b.label(else_label);
@@ -162,6 +164,7 @@ impl<'a> Emitter<'a> {
         if let Some(check) = self.ptr_check {
             self.ptr_check_refused(b, check, live);
         }
+        self.flush_and_clear_ssa(b);
         b.branch(merge_block);
 
         b.label(merge_label);

@@ -490,6 +490,7 @@ impl<'a> Emitter<'a> {
                 b.constant_u32(max_v.saturating_sub(1)),
             )
         };
+        self.flush_and_clear_ssa(b);
         let write_blk = b.reserve_label();
         let merge_blk = b.reserve_label();
         b.selection_merge(merge_blk, 0);
@@ -548,6 +549,7 @@ impl<'a> Emitter<'a> {
             };
             b.store(at, val);
         }
+        self.flush_and_clear_ssa(b);
         b.branch(merge_blk);
         b.label(merge_blk.label);
         Ok(())

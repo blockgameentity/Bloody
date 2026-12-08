@@ -243,8 +243,7 @@ impl<'a> Emitter<'a> {
         let target = b.bitwise_and(u32_, target_u, mask);
         let is_lane = b.iequal(self.types.bool_, lane_u, target);
         let new_val = self.bits_of(b, inst, v.src[0]);
-        let old_var = self.var_of(b, dst);
-        let old_val = b.load(i32_, old_var);
+        let old_val = self.load_reg_i32(b, dst);
         Ok(b.select(i32_, is_lane, new_val, old_val))
     }
 
