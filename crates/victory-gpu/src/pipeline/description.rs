@@ -328,19 +328,51 @@ pub(super) fn archived(blocks: &[Block]) -> Vec<(&'static str, &'static [u8])> {
     out
 }
 
-/// Target 0's `CB_BLEND0_CONTROL` from a description's graphics-state block:
-/// the block whose first word is `0x4005d8xx` carries the eight targets'
-/// blend controls at byte 208 (measured over 643 of the title's
-/// descriptions: `0x80000000` off, `0xe5010504` Scaleform's text and shapes,
-/// `0xe5010501` its premultiplied blit; every one with `DISABLE_ROP3` set,
-/// which is how a word at that offset is told from anything else).
-pub(super) fn blend(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<u32> {
-    const AT: usize = 208;
+/// Byte offset of the end of the fixed render-state register section inside a
+/// `0x4005d8xx` graphics-state block, read from the `u16` at byte 40.
+///
+/// Measured across all 5,680 `0x4005d8xx` blocks in the title's PSO cache:
+/// - vertex-shader PSOs (`word[1] == 4`, `0x4005d800/08/10`): `0x11c` (284),
+///   putting `DB_DEPTH_CONTROL` at 184 and `CB_BLEND0..7_CONTROL` at 208..240;
+/// - mesh-shader PSOs (`word[1] == 6`, `0x4005d800`, 3,153 of 5,680 blocks):
+///   `0x170` (368, +84 bytes), putting `DB_DEPTH_CONTROL` at 268 and
+///   `CB_BLEND0..7_CONTROL` at 292..324.
+///
+/// Every register in the fixed render-state section sits at a constant negative
+/// offset from `tail_end` (`-100` for `DB_DEPTH_CONTROL`, `-76` for
+/// `CB_BLEND0_CONTROL`). Hardcoding 184/208 read `0x0000_0001` from mesh-shader
+/// blocks, which disabled depth test/write and set `stencil_test=true` with
+/// `front.compare_op=NEVER`, rejecting 100% of depth-prepass and GBuffer
+/// fragments.
+fn graphics_state_end<'a>(
+    blocks: &'a [Block],
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) -> Option<(&'a Block, usize)> {
+    const TAIL_END_OFFSET: usize = 40;
+    const MIN_TAIL_END: usize = 120;
     let block = blocks.iter().find(|b| {
-        b.len >= AT + 4 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
+        b.len >= TAIL_END_OFFSET + 4
+            && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
     })?;
+    let mut raw = [0u8; 2];
+    if !read(block.at + TAIL_END_OFFSET, &mut raw) {
+        return None;
+    }
+    let tail_end = u16::from_le_bytes(raw) as usize;
+    if tail_end < MIN_TAIL_END || tail_end % 4 != 0 || tail_end > block.len {
+        return None;
+    }
+    Some((block, tail_end))
+}
+
+/// Target 0's `CB_BLEND0_CONTROL` from a description's graphics-state block:
+/// at `tail_end - 76` (byte 208 for vertex PSOs, byte 292 for mesh PSOs),
+/// verified across all 5,680 blocks in the title's PSO cache (`DISABLE_ROP3`
+/// bit 31 set in 100% of blocks).
+pub(super) fn blend(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<u32> {
+    let (block, tail_end) = graphics_state_end(blocks, read)?;
     let mut word = [0u8; 4];
-    if !read(block.at + AT, &mut word) {
+    if !read(block.at + tail_end - 76, &mut word) {
         return None;
     }
     let control = u32::from_le_bytes(word);
@@ -348,43 +380,50 @@ pub(super) fn blend(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -
 }
 
 /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL` and `DB_STENCILREFMASK` from the
-/// same graphics-state block as [`blend`], at bytes 184, 188 and 192.
+/// same graphics-state block as [`blend`], at `tail_end - 100..tail_end - 88`
+/// (bytes 184..196 for vertex PSOs, bytes 268..280 for mesh PSOs).
 ///
-/// Measured over 4,958 of the title's state blocks: `0x007007f0` (no depth,
-/// no stencil, every compare ALWAYS, back faces on) for most of its UI;
-/// `0x002002f1` with stencil control `0x00080080` (z-pass ADD_WRAP) and
-/// write mask `0xff` for Scaleform's mask shapes; `0x003003f1` (stencil
-/// LEQUAL, keep) for what draws inside a mask -- the copyright text of the
-/// legal screen, which with no stencil here a fixed depth test rejected.
-/// Told apart by bits no `DB_DEPTH_CONTROL` sets (24-29) being clear.
+/// Rejects words with unused bits 24..29 set, as well as the impossible
+/// shifted-offset signature (`stencil_test=true`, `depth_test=false`,
+/// `front.compare_op=NEVER`, e.g. `0x0000_0001`).
 pub(super) fn depth_stencil(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<[u32; 3]> {
-    const AT: usize = 184;
-    let block = blocks.iter().find(|b| {
-        b.len >= AT + 12 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
-    })?;
+    let (block, tail_end) = graphics_state_end(blocks, read)?;
     let mut bytes = [0u8; 12];
-    if !read(block.at + AT, &mut bytes) {
+    if !read(block.at + tail_end - 100, &mut bytes) {
         return None;
     }
     let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
     let words = [word(0), word(1), word(2)];
-    (words[0] & 0x3f00_0000 == 0).then_some(words)
+    if words[0] & 0x3f00_0000 != 0 {
+        return None;
+    }
+    let bogus_stencil_never = (words[0] & 0x03 == 1) && ((words[0] >> 8) & 7 == 0);
+    (!bogus_stencil_never).then_some(words)
 }
 
 /// Targets 1..7's `CB_BLENDn_CONTROL` from the same block as [`blend`], at
-/// bytes 212..240 (the title's state blocks repeat target 0's word in every
-/// slot, measured over 1,131 blocks, so this differs from [`blend`] only
-/// where a title blends its extra targets on its own).
+/// `tail_end - 72..tail_end - 44` (bytes 212..240 for vertex PSOs, bytes
+/// 296..324 for mesh PSOs). Requires `DISABLE_ROP3` (bit 31) on every slot so
+/// a shifted or unknown layout never emits garbage blend equations.
 pub(super) fn blend_rest(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> std::sync::Arc<[u32]> {
-    const AT: usize = 212;
-    let Some(block) = blocks.iter().find(|b| {
-        b.len >= AT + 28 && u32::from_le_bytes([b.head[0], b.head[1], b.head[2], b.head[3]]) >> 8 == 0x40_05d8
-    }) else {
+    let Some((block, tail_end)) = graphics_state_end(blocks, read) else {
         return std::sync::Arc::default();
     };
     let mut bytes = [0u8; 28];
-    if !read(block.at + AT, &mut bytes) {
+    if !read(block.at + tail_end - 72, &mut bytes) {
         return std::sync::Arc::default();
     }
-    bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
+    let words: std::sync::Arc<[u32]> = bytes
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    if words.iter().all(|w| w >> 31 == 1) {
+        words
+    } else {
+        std::sync::Arc::default()
+    }
 }
+
+#[cfg(test)]
+#[path = "description_tests.rs"]
+mod tests;
