@@ -100,6 +100,7 @@ fn warm_seed_golden_and_speed_flags_parse() {
     let args = [
         "--warm-from",
         "/tmp/prev-soak",
+        "--warm-all-used",
         "--seed-data",
         "/tmp/seed",
         "--golden",
@@ -126,4 +127,5 @@ fn warm_seed_golden_and_speed_flags_parse() {
     );
     assert_eq!(opts.screenshot.as_deref(), Some("last"));
     assert_eq!(opts.speed_setting().as_deref(), Some("2"));
+    assert!(opts.warm_all_used);
 }

@@ -126,6 +126,9 @@ pub fn collect_from(
     if let Some(path) = options.warm_from.as_ref() {
         out.push(format!("--warm-from={}", path.display()));
     }
+    if options.warm_all_used {
+        out.push("--warm-all-used".to_owned());
+    }
     if let Some(dir) = options.seed_data.as_ref() {
         out.push(format!("--seed-data={}", dir.display()));
     }

@@ -157,6 +157,8 @@ pub struct Report {
     pub device_fault: Vec<String>,
     /// Top 10 slowest GPU shaders and null/uncompiled pipeline triage (`run-*.log`).
     pub triage: Option<crate::report_triage::PipelineTriage>,
+    /// Why each `0.00%` render pass drew nothing (`passes.md` + `frame-dump.txt` + log).
+    pub zero_pass: Option<crate::zero_pass_triage::ZeroPassTriage>,
     /// Deduplicated Vulkan validation error VUIDs from `run-*.log`.
     pub vuids: crate::report_progress::VuidSummary,
     /// Optional 3-line `--vs <dir|latest>` delta scoreboard.
@@ -211,6 +213,7 @@ impl Report {
             trace_dt: None,
             device_fault: Vec::new(),
             triage: None,
+            zero_pass: None,
             vuids: crate::report_progress::VuidSummary::default(),
             vs_lines: Vec::new(),
             golden: None,
@@ -365,6 +368,9 @@ impl Report {
         }
         if let Some(triage) = &self.triage {
             lines.extend(triage.lines());
+        }
+        if let Some(zero_pass) = &self.zero_pass {
+            lines.extend(zero_pass.lines());
         }
         lines.extend(self.vuids.lines());
         if !self.frame_dump.is_empty() {
@@ -597,7 +603,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -647,6 +653,9 @@ impl Report {
                 .map_or_else(|| "null".to_owned(), crate::report_trace_dt::TraceDt::json),
             json_list(&self.device_fault),
             self.vuids.json(),
+            self.zero_pass
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::zero_pass_triage::ZeroPassTriage::json),
         )
     }
 

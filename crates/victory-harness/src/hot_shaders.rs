@@ -213,6 +213,12 @@ pub fn warm_from(options: &Options) -> Result<()> {
         return Ok(());
     };
     let hot_file = resolve_warm_for_run(src, &options.out)?;
+    run_translate_warm(options, &hot_file)
+}
+
+/// Runs `victory translate --warm <hot_file>` across all CPU cores (also the
+/// back end of `--warm-all-used`, which merges the pipeline book into the file).
+pub fn run_translate_warm(options: &Options, hot_file: &Path) -> Result<()> {
     let bin = resolve_victory_bin(&options.command);
     let jobs = std::thread::available_parallelism()
         .map_or(8, |n| n.get())

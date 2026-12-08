@@ -51,6 +51,8 @@ mod stacks_at;
 mod stall_fmt;
 mod vram;
 mod vram_proc;
+mod warm;
+mod zero_pass_triage;
 
 use run::{EXIT_ERROR, EXIT_OK, Watchdog};
 
@@ -206,7 +208,7 @@ fn run() -> Result<()> {
     for line in budget::lines(&budget) {
         println!("{line}");
     }
-    hot_shaders::warm_from(&options)?;
+    warm::warm_all(&options)?;
 
     if let Some(good) = options.bisect.as_deref() {
         let place = budget::admit(&budget).map_err(|why| anyhow::anyhow!("--budget: {why}"))?;

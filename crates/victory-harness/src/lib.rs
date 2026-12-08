@@ -47,6 +47,8 @@ pub mod stacks_at;
 pub mod stall_fmt;
 pub mod vram;
 pub mod vram_proc;
+pub mod warm;
+pub mod zero_pass_triage;
 /// The headless setting to give a child (`1` by default unless caller exported
 /// `VICTORY_HEADLESS`).
 pub fn headless_setting() -> Option<String> {

@@ -595,6 +595,12 @@ pub fn soak_with_env(
     let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
     let counters = crate::report_counters::Counters::load(&counters_path);
     let triage = crate::report_triage::PipelineTriage::load(std::path::Path::new(&log_file));
+    let zero_pass = crate::zero_pass_triage::ZeroPassTriage::load(
+        &options.out,
+        Some(std::path::Path::new(&log_file)),
+        pipelines.as_ref(),
+        triage.as_ref(),
+    );
     let vuids = crate::report_progress::VuidSummary::load(std::path::Path::new(&log_file));
     if let Err(why) = crate::hot_shaders::extract_from_log(
         std::path::Path::new(&log_file),
@@ -704,6 +710,7 @@ pub fn soak_with_env(
             .and_then(crate::report_trace_dt::TraceDt::load),
         device_fault,
         triage,
+        zero_pass,
         vuids,
         vs_lines: Vec::new(),
         golden,
