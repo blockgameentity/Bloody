@@ -157,96 +157,135 @@ fn open_cpal_stream(
         .default_output_config()
         .map_err(|e| format!("no default output format on {dev_name}: {e}"))?;
     let format = supported.sample_format();
+    let buffer_range = *supported.buffer_size();
     let mut config: cpal::StreamConfig = supported.into();
     let want_rate = cpal::SampleRate(48_000);
-    if config.sample_rate != want_rate {
-        let mut try_cfg = config.clone();
-        try_cfg.sample_rate = want_rate;
-        if device.supported_output_configs().is_ok_and(|mut r| {
+    if config.sample_rate != want_rate
+        && device.supported_output_configs().is_ok_and(|mut r| {
             r.any(|rng| {
-                rng.channels() == try_cfg.channels
+                rng.channels() == config.channels
                     && rng.min_sample_rate() <= want_rate
                     && want_rate <= rng.max_sample_rate()
             })
-        }) {
-            config = try_cfg;
-        }
+        })
+    {
+        config.sample_rate = want_rate;
+    }
+    // Prefer 10 ms (480 frames @ 48 kHz) matching WASAPI/Spatial period if supported.
+    let want_frames = (config.sample_rate.0 / 100).max(128);
+    if matches!(
+        buffer_range,
+        cpal::SupportedBufferSize::Range { min, max } if min <= want_frames && want_frames <= max
+    ) {
+        config.buffer_size = cpal::BufferSize::Fixed(want_frames);
     }
     let ch = usize::from(config.channels).max(1);
     let layout = Layout::from_channels(ch);
     let fail = |why| tracing::warn!(%why, "the sound stream stopped");
-    let stream = match format {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |out: &mut [f32], _| {
-                if hardware_silenced() {
-                    if let Some(mut state) = cb.try_lock() {
-                        let _ = state.mix_into(out.len() / ch);
-                    }
-                    out.fill(0.0);
-                    return;
-                }
-                let Some(mut state) = cb.try_lock() else {
-                    out.fill(0.0);
-                    return;
-                };
-                let frames = out.len() / ch;
-                let host_ch = state.layout.channels();
-                let mixed = state.mix_into(frames);
-                write_host_to_cpal_f32(mixed, host_ch, out, ch);
-            },
-            fail,
-            None,
-        ),
-        _ => device.build_output_stream(
-            &config,
-            move |out: &mut [i16], _| {
-                if hardware_silenced() {
-                    if let Some(mut state) = cb.try_lock() {
-                        let _ = state.mix_into(out.len() / ch);
-                    }
-                    out.fill(0);
-                    return;
-                }
-                let Some(mut state) = cb.try_lock() else {
-                    out.fill(0);
-                    return;
-                };
-                let frames = out.len() / ch;
-                let host_ch = state.layout.channels();
-                let mixed = state.mix_into(frames);
-                for f in 0..frames {
-                    for c in 0..ch {
-                        let s = if c < host_ch { mixed[f * host_ch + c] } else { 0.0 };
-                        out[f * ch + c] = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                    }
-                }
-            },
-            fail,
-            None,
-        ),
-    }
-    .map_err(|e| format!("opening {dev_name}: {e}"))?;
+    let build_for_fmt = |cfg: &cpal::StreamConfig| match format {
+        cpal::SampleFormat::F32 => {
+            let cb = Arc::clone(&cb);
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [f32], _| write_cpal_block(&cb, ch, out, |s| s, 0.0f32),
+                fail,
+                None,
+            )
+        }
+        cpal::SampleFormat::I32 => {
+            let cb = Arc::clone(&cb);
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [i32], _| {
+                    write_cpal_block(
+                        &cb,
+                        ch,
+                        out,
+                        |s| (f64::from(s.clamp(-1.0, 1.0)) * f64::from(i32::MAX)).round() as i32,
+                        0i32,
+                    );
+                },
+                fail,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let cb = Arc::clone(&cb);
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [u16], _| {
+                    write_cpal_block(
+                        &cb,
+                        ch,
+                        out,
+                        |s| (((s.clamp(-1.0, 1.0) + 1.0) * 0.5) * f32::from(u16::MAX)).round() as u16,
+                        32_768u16,
+                    );
+                },
+                fail,
+                None,
+            )
+        }
+        _ => {
+            let cb = Arc::clone(&cb);
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [i16], _| {
+                    write_cpal_block(
+                        &cb,
+                        ch,
+                        out,
+                        |s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16,
+                        0i16,
+                    );
+                },
+                fail,
+                None,
+            )
+        }
+    };
+    let stream = match build_for_fmt(&config) {
+        Ok(s) => s,
+        Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+            config.buffer_size = cpal::BufferSize::Default;
+            build_for_fmt(&config).map_err(|e| format!("opening {dev_name}: {e}"))?
+        }
+        Err(e) => return Err(format!("opening {dev_name}: {e}")),
+    };
     stream.play().map_err(|e| format!("starting {dev_name}: {e}"))?;
     Ok((stream, dev_name, config.sample_rate.0, layout))
 }
 
-fn write_host_to_cpal_f32(mixed: &[f32], host_ch: usize, out: &mut [f32], out_ch: usize) {
-    if host_ch == out_ch {
-        let n = mixed.len().min(out.len());
-        out[..n].copy_from_slice(&mixed[..n]);
-        out[n..].fill(0.0);
+fn write_cpal_block<T: Copy>(
+    cb: &Arc<Mutex<CallbackState>>,
+    out_ch: usize,
+    out: &mut [T],
+    encode: impl Fn(f32) -> T,
+    silence: T,
+) {
+    let frames = out.len() / out_ch.max(1);
+    if hardware_silenced() {
+        if let Some(mut state) = cb.try_lock() {
+            let _ = state.mix_into(frames);
+        }
+        out.fill(silence);
         return;
     }
-    let frames = (out.len() / out_ch).min(mixed.len() / host_ch);
-    for f in 0..frames {
+    let Some(mut state) = cb.try_lock() else {
+        out.fill(silence);
+        return;
+    };
+    let host_ch = state.layout.channels();
+    let mixed = state.mix_into(frames);
+    let copy_frames = frames.min(mixed.len() / host_ch.max(1));
+    for f in 0..copy_frames {
         for c in 0..out_ch {
-            out[f * out_ch + c] = if c < host_ch {
-                mixed[f * host_ch + c]
-            } else {
-                0.0
-            };
+            let s = if c < host_ch { mixed[f * host_ch + c] } else { 0.0 };
+            out[f * out_ch + c] = encode(s);
         }
+    }
+    if copy_frames * out_ch < out.len() {
+        out[copy_frames * out_ch..].fill(silence);
     }
 }
 

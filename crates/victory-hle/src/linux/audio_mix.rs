@@ -91,17 +91,88 @@ pub fn bed_gains(speaker_bit: u32, layout: Layout) -> [f32; 8] {
     g
 }
 
+/// Hard safety bound applied after the soft limiter.
+pub const SAFETY_CEILING: f32 = 0.98;
+/// Soft-knee onset and ceiling for [`SoftLimiter`].
+const LIMITER_THRESHOLD: f32 = 0.85;
+const LIMITER_CEILING: f32 = 0.95;
+
+/// Replaces `NaN` or `±Inf` audio samples with `0.0`.
+#[inline]
+pub fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+/// Energy-preserving headroom factor for folding a 7.1.4 static bed into `layout`
+/// so all 12 full-scale channels summed together stay near 0 dBFS instead of +14 dB.
+#[inline]
+pub const fn bed_headroom_gain(layout: Layout) -> f32 {
+    match layout {
+        Layout::Stereo => 0.5,             // -6 dB
+        Layout::Surround51 => FRAC_1_SQRT_2, // -3 dB
+        Layout::Surround71 => FRAC_1_SQRT_2, // -3 dB
+    }
+}
+
+/// Zero-latency peak-tracking master soft limiter with ~50 ms release and `tanh`
+/// soft-knee safety ceiling (`0.95`) — prevents hard digital clipping on multi-stream peaks.
+pub struct SoftLimiter {
+    env: f32,
+}
+
+impl Default for SoftLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftLimiter {
+    pub const fn new() -> Self {
+        Self { env: 0.0 }
+    }
+
+    /// Sanitizes and soft-limits interleaved `samples` (`channels` per frame) in place.
+    pub fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        let ch = channels.max(1);
+        let rate = sample_rate.max(1) as f32;
+        let release_coeff = (-1.0_f32 / (0.050 * rate)).exp();
+        for frame in samples.chunks_exact_mut(ch) {
+            let mut peak = 0.0_f32;
+            for s in frame.iter_mut() {
+                *s = sanitize_sample(*s);
+                peak = peak.max(s.abs());
+            }
+            if peak > self.env {
+                self.env = peak;
+            } else {
+                self.env = peak + (self.env - peak) * release_coeff;
+            }
+            let gain = if self.env > LIMITER_THRESHOLD {
+                let range = LIMITER_CEILING - LIMITER_THRESHOLD;
+                let over = (self.env - LIMITER_THRESHOLD) / range;
+                let shaped = LIMITER_THRESHOLD + range * over.tanh();
+                shaped / self.env
+            } else {
+                1.0
+            };
+            for s in frame.iter_mut() {
+                *s = (*s * gain).clamp(-SAFETY_CEILING, SAFETY_CEILING);
+            }
+        }
+    }
+}
+
 /// Equal-power azimuth panning gains for a dynamic spatial object at `(x, y, z)`
 /// (Windows right-handed listener space: `+x` right, `+y` up, `-z` front).
 ///
 /// Guarantees constant total power `sum(g_i^2) == volume^2`.
 pub fn pan_gains(pos: [f32; 3], volume: f32, layout: Layout) -> [f32; 8] {
     let mut g = [0.0f32; 8];
-    let vol = volume.max(0.0);
+    let vol = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 0.0 };
     if vol == 0.0 {
         return g;
     }
-    let [x, _y, z] = pos;
+    let [x, _y, z] = [sanitize_sample(pos[0]), sanitize_sample(pos[1]), sanitize_sample(pos[2])];
     let horiz = (x * x + z * z).sqrt();
     if layout == Layout::Stereo {
         let pan = if horiz > 1e-5 { (x / horiz).clamp(-1.0, 1.0) } else { 0.0 };
@@ -153,7 +224,8 @@ pub fn pan_gains(pos: [f32; 3], volume: f32, layout: Layout) -> [f32; 8] {
     g
 }
 
-/// Converts interleaved `src` (`src_channels` per frame) into `layout` channels.
+/// Converts interleaved `src` (`src_channels` per frame) into `layout` channels
+/// using energy-preserving downmix coefficients when collapsing multi-channel streams.
 pub fn map_interleaved(src: &[f32], src_channels: usize, layout: Layout, out: &mut Vec<f32>) {
     let dst_ch = layout.channels();
     let src_ch = src_channels.max(1);
@@ -161,25 +233,45 @@ pub fn map_interleaved(src: &[f32], src_channels: usize, layout: Layout, out: &m
     out.clear();
     out.resize(frames * dst_ch, 0.0);
     if src_ch == dst_ch {
-        out.copy_from_slice(&src[..frames * dst_ch]);
+        for (dst, &s) in out.iter_mut().zip(src.iter()) {
+            *dst = sanitize_sample(s);
+        }
         return;
     }
     for f in 0..frames {
         let s = &src[f * src_ch..];
         let d = &mut out[f * dst_ch..(f + 1) * dst_ch];
         if src_ch == 1 {
+            let v = sanitize_sample(s[0]);
             if layout == Layout::Stereo {
-                d[0] = s[0] * FRAC_1_SQRT_2;
-                d[1] = s[0] * FRAC_1_SQRT_2;
+                d[0] = v * FRAC_1_SQRT_2;
+                d[1] = v * FRAC_1_SQRT_2;
             } else {
-                d[2] = s[0]; // FC
+                d[2] = v; // FC
             }
         } else if src_ch == 2 {
-            d[0] = s[0];
-            d[1] = s[1];
+            d[0] = sanitize_sample(s[0]);
+            d[1] = sanitize_sample(s[1]);
+        } else if layout == Layout::Stereo && src_ch >= 6 {
+            // Downmix 5.1/7.1 cleanly into Stereo: L/R + -3dB C + -6dB LFE + -3dB surrounds.
+            let fl = sanitize_sample(s[0]);
+            let fr = sanitize_sample(s[1]);
+            let fc = sanitize_sample(s[2]) * FRAC_1_SQRT_2;
+            let lfe = sanitize_sample(s[3]) * 0.5;
+            let mut l_sur = sanitize_sample(s[4]) * FRAC_1_SQRT_2;
+            let mut r_sur = sanitize_sample(s[5]) * FRAC_1_SQRT_2;
+            if src_ch >= 8 {
+                l_sur += sanitize_sample(s[6]) * FRAC_1_SQRT_2;
+                r_sur += sanitize_sample(s[7]) * FRAC_1_SQRT_2;
+            }
+            let norm = if src_ch >= 8 { 0.5 } else { FRAC_1_SQRT_2 };
+            d[0] = (fl + fc + lfe + l_sur) * norm;
+            d[1] = (fr + fc + lfe + r_sur) * norm;
         } else {
             let copy = src_ch.min(dst_ch);
-            d[..copy].copy_from_slice(&s[..copy]);
+            for c in 0..copy {
+                d[c] = sanitize_sample(s[c]);
+            }
         }
     }
 }
@@ -213,8 +305,8 @@ pub fn resample_linear(
         let i1 = (i0 + 1).min(src_frames - 1);
         let frac = (pos - i0 as f64) as f32;
         for c in 0..ch {
-            let a = src[i0 * ch + c];
-            let b = src[i1 * ch + c];
+            let a = sanitize_sample(src[i0 * ch + c]);
+            let b = sanitize_sample(src[i1 * ch + c]);
             out[df * ch + c] = a + (b - a) * frac;
         }
     }
@@ -335,5 +427,23 @@ mod tests {
         assert_eq!(&bytes[36..40], b"data");
         assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 16);
         assert_eq!(bytes.len(), 60);
+    }
+
+    #[test]
+    fn soft_limiter_prevents_hard_clipping_and_sanitizes_non_finite() {
+        let mut limiter = SoftLimiter::new();
+        let mut buf = Vec::with_capacity(200);
+        for i in 0..100 {
+            let phase = (i as f32) * 0.12;
+            buf.push(if i == 10 { f32::NAN } else { phase.sin() * 4.5 });
+            buf.push(if i == 11 { f32::INFINITY } else { phase.cos() * 4.5 });
+        }
+        limiter.process(&mut buf, 2, 48_000);
+        for &s in &buf {
+            assert!(s.is_finite());
+            assert!(s.abs() <= SAFETY_CEILING, "sample exceeded safety ceiling: {s}");
+        }
+        // Adjacent samples of a continuous 4.5x sine should remain smoothly bounded, not flat-topped at 1.0.
+        assert!(buf[40] < 0.96);
     }
 }

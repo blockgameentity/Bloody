@@ -100,8 +100,54 @@ struct Stream {
     quit: AtomicBool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SampleEncoding {
+    #[default]
+    F32,
+    I16,
+    I24,
+    I32,
+    U8,
+}
+
+fn parse_encoding(format: *const u8) -> (SampleEncoding, u32, u32, u32) {
+    // SAFETY: a WAVEFORMATEX: tag at +0, channels at +2, rate at +4, block at +12, bits at +14.
+    let (tag, channels, rate, block, bits, cb_size) = unsafe {
+        (
+            format.cast::<u16>().read_unaligned(),
+            format.add(2).cast::<u16>().read_unaligned(),
+            format.add(4).cast::<u32>().read_unaligned(),
+            format.add(12).cast::<u16>().read_unaligned(),
+            format.add(14).cast::<u16>().read_unaligned(),
+            format.add(16).cast::<u16>().read_unaligned(),
+        )
+    };
+    let is_float = if tag == 3 {
+        true
+    } else if tag == 0xFFFE && cb_size >= 22 {
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+        let sub = unsafe { format.add(24).cast::<Guid>().read_unaligned() };
+        sub == guid(3, 0, 0x10, [0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71])
+    } else {
+        false
+    };
+    let encoding = match (is_float, bits) {
+        (true, 32) => SampleEncoding::F32,
+        (false, 8) => SampleEncoding::U8,
+        (false, 16) => SampleEncoding::I16,
+        (false, 24) => SampleEncoding::I24,
+        (false, 32) => SampleEncoding::I32,
+        _ => SampleEncoding::F32,
+    };
+    let ch = u32::from(channels).max(1);
+    let sample_bytes = u32::from(bits / 8).max(1);
+    let block = u32::from(block).max(ch * sample_bytes);
+    (encoding, ch, rate.max(1), block)
+}
+
 #[derive(Default)]
 struct State {
+    encoding: SampleEncoding,
     rate: u32,
     channels: u32,
     block: u32,
@@ -142,24 +188,20 @@ extern "win64" fn initialize(
     if format.is_null() {
         return E_POINTER;
     }
-    // SAFETY: a WAVEFORMATEX: channels at 2, rate at 4, block align at 12.
-    let (channels, rate, block) = unsafe {
-        (
-            format.add(2).cast::<u16>().read_unaligned(),
-            format.add(4).cast::<u32>().read_unaligned(),
-            format.add(12).cast::<u16>().read_unaligned(),
-        )
-    };
-    let rate = rate.max(1);
-    let channels = u32::from(channels).max(1);
-    let block = u32::from(block).max(channels * 4);
+    let (encoding, channels, rate, block) = parse_encoding(format);
     let frames = ((f64::from(rate) * duration as f64 / 1e7) as u32).max(rate / 50);
     let period_frames = (rate / 100).max(128) as usize;
-    let producer = super::audio_out::open_producer("WASAPI", rate, period_frames, frames as usize);
+    let producer = super::audio_out::open_producer(
+        "WASAPI",
+        rate,
+        period_frames,
+        (frames as usize).max(period_frames * 4),
+    );
     let mut state = stream(this).state.lock();
     if state.event != 0 {
         producer.set_event(state.event);
     }
+    state.encoding = encoding;
     state.rate = rate;
     state.channels = channels;
     state.block = block;
@@ -380,8 +422,38 @@ extern "win64" fn release_buffer(this: *mut Render, frames: u32, flags: u32) -> 
         let bytes_needed = (frames as usize).saturating_mul(state.block as usize);
         let bytes = &state.buffer[..bytes_needed.min(state.buffer.len())];
         scratch.reserve(sample_count);
-        for chunk in bytes.chunks_exact(4).take(sample_count) {
-            scratch.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        match state.encoding {
+            SampleEncoding::F32 => {
+                for chunk in bytes.chunks_exact(4).take(sample_count) {
+                    let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    scratch.push(super::audio_mix::sanitize_sample(s));
+                }
+            }
+            SampleEncoding::I16 => {
+                for chunk in bytes.chunks_exact(2).take(sample_count) {
+                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    scratch.push(f32::from(s) / 32_768.0);
+                }
+            }
+            SampleEncoding::I24 => {
+                for chunk in bytes.chunks_exact(3).take(sample_count) {
+                    let raw = (i32::from(chunk[0])
+                        | (i32::from(chunk[1]) << 8)
+                        | (i32::from(chunk[2] as i8) << 16)) as f32;
+                    scratch.push(raw / 8_388_608.0);
+                }
+            }
+            SampleEncoding::I32 => {
+                for chunk in bytes.chunks_exact(4).take(sample_count) {
+                    let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    scratch.push((f64::from(s) / 2_147_483_648.0) as f32);
+                }
+            }
+            SampleEncoding::U8 => {
+                for &b in bytes.iter().take(sample_count) {
+                    scratch.push((f32::from(b) - 128.0) / 128.0);
+                }
+            }
         }
         scratch.resize(sample_count, 0.0);
     }
@@ -441,5 +513,18 @@ mod tests {
         // Release both COM objects cleanly.
         combase::release_unknown(render_ptr);
         combase::release_unknown(client_ptr);
+    }
+
+    #[test]
+    fn parse_encoding_distinguishes_pcm16_from_ieee_float() {
+        let mut pcm16 = [0u8; 18];
+        pcm16[0..2].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        pcm16[2..4].copy_from_slice(&2u16.to_le_bytes());
+        pcm16[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+        pcm16[12..14].copy_from_slice(&4u16.to_le_bytes());
+        pcm16[14..16].copy_from_slice(&16u16.to_le_bytes());
+        let (enc, ch, rate, block) = parse_encoding(pcm16.as_ptr());
+        assert!(enc == SampleEncoding::I16);
+        assert_eq!((ch, rate, block), (2, 44_100, 4));
     }
 }

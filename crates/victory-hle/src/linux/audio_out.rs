@@ -20,8 +20,10 @@ use super::audio_mix::{self, Layout};
 const DEFAULT_RATE: u32 = 48_000;
 /// Two 10 ms passes at 48 kHz for paced blocking `Sink::write` callers (`XAudio2`).
 const QUEUED_FRAMES: usize = 960;
-/// 80 ms ring per producer so `WASAPI` / `Spatial` bursts never drop samples.
-const RING_FRAMES: usize = 3840;
+/// 100 ms ring per producer so large PipeWire/ALSA host buffers never starve or drop.
+const RING_FRAMES: usize = 4800;
+/// Samples to ramp down/up on ring underrun/recovery (~0.67 ms at 48 kHz) to prevent clicks.
+const UNDERRUN_FADE_FRAMES: usize = 32;
 
 static MASTER_GAIN_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static MUTED: AtomicBool = AtomicBool::new(false);
@@ -122,10 +124,13 @@ struct ActiveProducer {
     cons: ringbuf::HeapCons<f32>,
     capacity_samples: usize,
     period_samples: usize,
+    target_samples: Arc<AtomicUsize>,
     event: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
     clear: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
+    last_frame: [f32; 8],
+    in_underrun: bool,
 }
 
 pub(super) struct CallbackState {
@@ -133,6 +138,8 @@ pub(super) struct CallbackState {
     mix_buf: Vec<f32>,
     temp_buf: Vec<f32>,
     dump: Option<ringbuf::HeapProd<f32>>,
+    limiter: audio_mix::SoftLimiter,
+    pub(super) sample_rate: u32,
     pub(super) layout: Layout,
 }
 
@@ -140,6 +147,9 @@ impl CallbackState {
     pub(super) fn mix_into(&mut self, frames: usize) -> &[f32] {
         let ch = self.layout.channels();
         let need = frames * ch;
+        if need == 0 {
+            return &[];
+        }
         if self.mix_buf.len() < need {
             self.mix_buf.resize(need, 0.0);
         }
@@ -152,14 +162,65 @@ impl CallbackState {
         for p in &mut self.producers {
             if p.clear.swap(false, Ordering::AcqRel) {
                 p.cons.clear();
+                p.last_frame = [0.0; 8];
+                p.in_underrun = false;
+            }
+            // Adapt producer target fill to at least 2x observed device callback period.
+            let desired = (need * 2)
+                .max(p.period_samples * 2)
+                .min(p.capacity_samples.saturating_sub(p.period_samples));
+            if desired > p.target_samples.load(Ordering::Relaxed) {
+                p.target_samples.store(desired, Ordering::Release);
             }
             let read = p.cons.pop_slice(&mut self.temp_buf[..need]);
-            for i in 0..read {
-                self.mix_buf[i] += self.temp_buf[i];
+            let read_frames = read / ch;
+            if read_frames > 0 {
+                // Smoothly fade in if recovering from an underrun.
+                let ramp = if p.in_underrun {
+                    UNDERRUN_FADE_FRAMES.min(read_frames)
+                } else {
+                    0
+                };
+                for f in 0..read_frames {
+                    let scale = if f < ramp {
+                        (f + 1) as f32 / ramp as f32
+                    } else {
+                        1.0
+                    };
+                    let base = f * ch;
+                    for c in 0..ch {
+                        let s = audio_mix::sanitize_sample(self.temp_buf[base + c]) * scale;
+                        self.mix_buf[base + c] += s;
+                    }
+                }
+                let last_base = (read_frames - 1) * ch;
+                for c in 0..ch.min(8) {
+                    p.last_frame[c] = audio_mix::sanitize_sample(self.temp_buf[last_base + c]);
+                }
+                p.in_underrun = read_frames < frames;
+            } else {
+                p.in_underrun = true;
+            }
+            // Smoothly fade out any remaining underrun frames instead of snapping to 0.
+            if read_frames < frames {
+                let tail = frames - read_frames;
+                let fade = tail.min(UNDERRUN_FADE_FRAMES);
+                if fade > 0 && p.last_frame[..ch.min(8)].iter().any(|&v| v != 0.0) {
+                    for i in 0..fade {
+                        let atten = 1.0 - ((i + 1) as f32 / fade as f32);
+                        let base = (read_frames + i) * ch;
+                        for c in 0..ch.min(8) {
+                            self.mix_buf[base + c] += p.last_frame[c] * atten;
+                        }
+                    }
+                }
+                p.last_frame = [0.0; 8];
             }
             if p.running.load(Ordering::Acquire) {
-                let free = p.capacity_samples.saturating_sub(p.cons.occupied_len());
-                if free >= p.period_samples {
+                let occupied = p.cons.occupied_len();
+                let target = p.target_samples.load(Ordering::Acquire);
+                let free = p.capacity_samples.saturating_sub(occupied);
+                if free >= p.period_samples && occupied + p.period_samples <= target {
                     let ev = p.event.load(Ordering::Acquire);
                     if ev != 0 {
                         super::w32_synch::SetEvent(ev);
@@ -169,8 +230,10 @@ impl CallbackState {
         }
         let gain = master_gain();
         for s in &mut self.mix_buf[..need] {
-            *s = (*s * gain).clamp(-1.0, 1.0);
+            *s = audio_mix::sanitize_sample(*s) * gain;
         }
+        self.limiter
+            .process(&mut self.mix_buf[..need], ch, self.sample_rate);
         if let Some(dump) = &mut self.dump {
             let _ = dump.push_slice(&self.mix_buf[..need]);
         }
@@ -184,6 +247,7 @@ pub struct ProducerHandle {
     prod: ringbuf::HeapProd<f32>,
     capacity_samples: usize,
     period_samples: usize,
+    target_samples: Arc<AtomicUsize>,
     event: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
     clear: Arc<AtomicBool>,
@@ -240,13 +304,33 @@ impl ProducerHandle {
             &self.scratch_map[..]
         };
         let pushed = self.prod.push_slice(samples);
+        self.maybe_signal_next();
         pushed / layout.channels()
     }
 
     /// Pushes interleaved host-layout frames directly (already in `host_layout()`).
     pub fn push_host_frames(&mut self, host_frames: &[f32]) -> usize {
         let ch = host_layout().channels();
-        self.prod.push_slice(host_frames) / ch
+        let pushed = self.prod.push_slice(host_frames);
+        self.maybe_signal_next();
+        pushed / ch
+    }
+
+    /// If the host device callback drained multiple periods in one pass, re-signal
+    /// the stream event immediately until the device demand window is refilled.
+    fn maybe_signal_next(&self) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let occupied = self.prod.occupied_len();
+        let target = self.target_samples.load(Ordering::Acquire);
+        let free = self.capacity_samples.saturating_sub(occupied);
+        if free >= self.period_samples && occupied + self.period_samples <= target {
+            let ev = self.event.load(Ordering::Acquire);
+            if ev != 0 {
+                super::w32_synch::SetEvent(ev);
+            }
+        }
     }
 
     fn write_paced(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) {
@@ -309,6 +393,8 @@ impl Mixer {
             mix_buf: Vec::new(),
             temp_buf: Vec::new(),
             dump: None,
+            limiter: audio_mix::SoftLimiter::new(),
+            sample_rate: DEFAULT_RATE,
             layout: Layout::Stereo,
         }));
         let host = DeviceHost::start(Arc::clone(&cb));
@@ -329,8 +415,9 @@ impl Mixer {
         capacity_frames: usize,
     ) -> ProducerHandle {
         let ch = host_layout().channels();
-        let cap_samples = capacity_frames.max(period_frames * 2).max(1024) * ch;
+        let cap_samples = capacity_frames.max(period_frames * 4).max(RING_FRAMES) * ch;
         let period_samples = period_frames.max(1) * ch;
+        let target_samples = Arc::new(AtomicUsize::new((period_samples * 2).min(cap_samples)));
         let (prod, cons) = ringbuf::HeapRb::<f32>::new(cap_samples).split();
         let event = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicBool::new(false));
@@ -340,16 +427,20 @@ impl Mixer {
             cons,
             capacity_samples: cap_samples,
             period_samples,
+            target_samples: Arc::clone(&target_samples),
             event: Arc::clone(&event),
             running: Arc::clone(&running),
             clear: Arc::clone(&clear),
             dropped: Arc::clone(&dropped),
+            last_frame: [0.0; 8],
+            in_underrun: false,
         });
         tracing::debug!(name, capacity_frames, channels = ch, "audio producer attached");
         ProducerHandle {
             prod,
             capacity_samples: cap_samples,
             period_samples,
+            target_samples,
             event,
             running,
             clear,
@@ -360,13 +451,18 @@ impl Mixer {
     }
 
     fn init_dump_if_needed(&self, rate: u32, layout: Layout) {
-        let mut cb = self.cb.lock();
-        cb.layout = layout;
-        if cb.dump.is_none()
+        let need_dump = {
+            let mut cb = self.cb.lock();
+            cb.layout = layout;
+            cb.sample_rate = rate.max(1);
+            cb.dump.is_none()
+        };
+        if need_dump
             && let Some(path) = std::env::var_os("VICTORY_AUDIO_DUMP").filter(|p| !p.is_empty())
+            && let Some(prod) =
+                audio_device::spawn_wav_dumper(PathBuf::from(path), rate, layout.channels() as u16)
         {
-            cb.dump =
-                audio_device::spawn_wav_dumper(PathBuf::from(path), rate, layout.channels() as u16);
+            self.cb.lock().dump = Some(prod);
         }
     }
 
@@ -428,80 +524,5 @@ pub fn stereo_gains(speaker: u32, _channels: u32) -> (f32, f32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mixer_sums_multiple_producers_and_respects_master_gain() {
-        let mut cb = CallbackState {
-            producers: Vec::new(),
-            mix_buf: Vec::new(),
-            temp_buf: Vec::new(),
-            dump: None,
-            layout: Layout::Stereo,
-        };
-        let (mut p1, c1) = ringbuf::HeapRb::<f32>::new(64).split();
-        let (mut p2, c2) = ringbuf::HeapRb::<f32>::new(64).split();
-        for cons in [c1, c2] {
-            cb.producers.push(ActiveProducer {
-                cons,
-                capacity_samples: 64,
-                period_samples: 8,
-                event: Arc::new(AtomicUsize::new(0)),
-                running: Arc::new(AtomicBool::new(false)),
-                clear: Arc::new(AtomicBool::new(false)),
-                dropped: Arc::new(AtomicBool::new(false)),
-            });
-        }
-        p1.push_slice(&[0.2, -0.4, 0.3, 0.1]);
-        p2.push_slice(&[0.5, 0.1, -0.1, 0.4]);
-        set_master_gain(0.5);
-        let out = cb.mix_into(2);
-        set_master_gain(1.0);
-        assert!((out[0] - 0.35).abs() < 1e-6);
-        assert!((out[1] - (-0.15)).abs() < 1e-6);
-        assert!((out[2] - 0.10).abs() < 1e-6);
-        assert!((out[3] - 0.25).abs() < 1e-6);
-    }
-
-    #[test]
-    fn stereo_downmix_gains_preserve_positions() {
-        assert_eq!(stereo_gains(0x1, 2), (1.0, 0.0));
-        assert_eq!(stereo_gains(0x2, 2), (0.0, 1.0));
-        assert_eq!(stereo_gains(0x8, 2).0, 0.5);
-    }
-
-    #[test]
-    fn device_callback_signals_period_event_when_free_space_crosses_threshold() {
-        use crate::linux::w32_synch;
-        let ev = w32_synch::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
-        assert_ne!(ev, 0);
-        let (mut prod, cons) = ringbuf::HeapRb::<f32>::new(32).split();
-        let event = Arc::new(AtomicUsize::new(ev));
-        let running = Arc::new(AtomicBool::new(true));
-        let mut cb = CallbackState {
-            producers: vec![ActiveProducer {
-                cons,
-                capacity_samples: 32,
-                period_samples: 8,
-                event,
-                running,
-                clear: Arc::new(AtomicBool::new(false)),
-                dropped: Arc::new(AtomicBool::new(false)),
-            }],
-            mix_buf: Vec::new(),
-            temp_buf: Vec::new(),
-            dump: None,
-            layout: Layout::Stereo,
-        };
-        // Fill the ring to leave fewer than one period (8 samples) free.
-        assert_eq!(prod.push_slice(&[0.25_f32; 28]), 28);
-        // Mixing 1 frame (2 samples) only leaves 6 samples free (< 8): no signal yet.
-        cb.mix_into(1);
-        assert_ne!(w32_synch::WaitForSingleObject(ev, 0), 0);
-        // Mixing 2 frames (4 samples) leaves 10 samples free (>= 8): event signaled!
-        cb.mix_into(2);
-        assert_eq!(w32_synch::WaitForSingleObject(ev, 0), 0);
-        w32_synch::CloseHandle(ev);
-    }
-}
+#[path = "audio_out_tests.rs"]
+mod tests;

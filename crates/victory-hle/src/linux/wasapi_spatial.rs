@@ -59,8 +59,8 @@ const IID_OBJECT_BASE: Guid = guid(
 const RATE: u32 = 48_000;
 /// Frames per update: 10 ms.
 const FRAMES: u32 = 480;
-/// Front L/R/C, LFE, side L/R, back L/R and four top channels: a 7.1.4 bed.
-const STATIC_MASK: u32 = 0xFFF;
+/// `AudioObjectType_FrontLeft (1<<1) .. TopBackRight (1<<12)`: a 7.1.4 static bed.
+const STATIC_MASK: u32 = 0x1FFE;
 /// Dynamic objects the "renderer" offers.
 const MAX_DYNAMIC: u32 = 32;
 const AUDCLNT_E_ALREADY_INITIALIZED: HRESULT = 0x8889_0002_u32 as i32;
@@ -260,7 +260,7 @@ extern "win64" fn activate_stream(
         max,
         "a spatial audio stream was opened"
     );
-    let producer = super::audio_out::open_producer("WASAPI-Spatial", RATE, FRAMES as usize, 3840);
+    let producer = super::audio_out::open_producer("WASAPI-Spatial", RATE, FRAMES as usize, 4800);
     producer.set_event(event);
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
@@ -362,20 +362,48 @@ extern "win64" fn begin_update(this: *mut Stream, dynamic: *mut u32, frames: *mu
     S_OK
 }
 
+/// Maps Windows `AudioObjectType` (`FrontLeft = 1<<1 .. TopBackRight = 1<<12`) to
+/// `KSAUDIO_SPEAKER_*` bits expected by [`audio_mix::bed_gains`].
+fn audio_object_to_speaker_bit(kind: i32) -> u32 {
+    match kind {
+        0x2 => 0x1,    // FrontLeft
+        0x4 => 0x2,    // FrontRight
+        0x8 => 0x4,    // FrontCenter
+        0x10 => 0x8,   // LowFrequency
+        0x20 => 0x40,  // SideLeft
+        0x40 => 0x80,  // SideRight
+        0x80 => 0x10,  // BackLeft
+        0x100 => 0x20, // BackRight
+        0x200 => 0x100, // TopFrontLeft
+        0x400 => 0x200, // TopFrontRight
+        0x800 => 0x400, // TopBackLeft
+        0x1000 => 0x800, // TopBackRight
+        other => other as u32,
+    }
+}
+
 fn mix_spatial_period(objects: &[Arc<ObjectState>], layout: Layout, out: &mut Vec<f32>) {
     let ch = layout.channels();
     let frames = FRAMES as usize;
+    let bed_scale = audio_mix::bed_headroom_gain(layout);
     out.clear();
     out.resize(frames * ch, 0.0);
     for obj in objects {
         if !obj.touched.swap(false, Ordering::AcqRel) {
             continue;
         }
-        let vol = f32::from_bits(obj.volume.load(Ordering::Acquire)).max(0.0);
-        let gains = if obj.kind != 0 {
-            let mut g = audio_mix::bed_gains(obj.kind as u32, layout);
+        let raw_vol = f32::from_bits(obj.volume.load(Ordering::Acquire));
+        let vol = if raw_vol.is_finite() {
+            raw_vol.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let is_dynamic = matches!(obj.kind, 0 | 1); // AudioObjectType_None or AudioObjectType_Dynamic
+        let gains = if !is_dynamic {
+            let speaker_bit = audio_object_to_speaker_bit(obj.kind);
+            let mut g = audio_mix::bed_gains(speaker_bit, layout);
             for slot in &mut g[..ch] {
-                *slot *= vol;
+                *slot *= vol * bed_scale;
             }
             g
         } else {
@@ -386,7 +414,7 @@ fn mix_spatial_period(objects: &[Arc<ObjectState>], layout: Layout, out: &mut Ve
         let mut buf = obj.buffer.lock();
         let copy = n_frames.min(buf.len());
         for f in 0..copy {
-            let s = buf[f];
+            let s = audio_mix::sanitize_sample(buf[f]);
             let base = f * ch;
             for c in 0..ch {
                 out[base + c] += s * gains[c];
@@ -420,7 +448,7 @@ extern "win64" fn activate_object(this: *mut Stream, kind: i32, out: *mut *mut c
         return E_POINTER;
     }
     let shared = shared(this);
-    if kind == 0 {
+    if matches!(kind, 0 | 1) {
         let mut state = shared.state.lock();
         if state.dynamic_left == 0 {
             return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
@@ -459,7 +487,7 @@ extern "win64" fn get_buffer(this: *mut Object, buffer: *mut *mut f32, bytes: *m
 extern "win64" fn end_of_stream(this: *mut Object, frames: u32) -> HRESULT {
     let object = combase::this(this);
     object.obj.frames.store(frames.min(FRAMES), Ordering::Release);
-    if object.obj.active.swap(false, Ordering::AcqRel) && object.obj.kind == 0 {
+    if object.obj.active.swap(false, Ordering::AcqRel) && matches!(object.obj.kind, 0 | 1) {
         object.shared.state.lock().dynamic_left += 1;
     }
     S_OK
@@ -495,11 +523,11 @@ mod tests {
 
     #[test]
     fn spatial_period_mixes_714_height_bed_and_dynamic_object() {
-        let tfl = ObjectState::new(0x100); // TopFrontLeft -> FL at -3 dB
+        let tfl = ObjectState::new(0x200); // AudioObjectType_TopFrontLeft -> FL at -3 dB * bed headroom
         tfl.touched.store(true, Ordering::Release);
         tfl.buffer.lock().fill(1.0);
 
-        let dyn_obj = ObjectState::new(0); // dynamic panned hard right (+x)
+        let dyn_obj = ObjectState::new(1); // AudioObjectType_Dynamic panned hard right (+x)
         *dyn_obj.position.lock() = [1.0, 0.0, 0.0];
         dyn_obj.volume.store(0.5f32.to_bits(), Ordering::Release);
         dyn_obj.touched.store(true, Ordering::Release);
@@ -508,8 +536,34 @@ mod tests {
         let mut out = Vec::new();
         mix_spatial_period(&[tfl, dyn_obj], Layout::Stereo, &mut out);
         assert_eq!(out.len(), FRAMES as usize * 2);
-        // FL gets TopFrontLeft at FRAC_1_SQRT_2; FR gets hard-right dynamic object at 0.5.
-        assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        let expected_tfl = std::f32::consts::FRAC_1_SQRT_2 * audio_mix::bed_headroom_gain(Layout::Stereo);
+        assert!((out[0] - expected_tfl).abs() < 1e-5);
         assert!((out[1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn full_scale_714_bed_and_dynamic_objects_stay_bounded_after_soft_limiter() {
+        let mut objs = Vec::new();
+        for bit in 1..=12 {
+            let bed = ObjectState::new(1 << bit);
+            bed.touched.store(true, Ordering::Release);
+            bed.buffer.lock().fill(1.0);
+            objs.push(bed);
+        }
+        for i in 0..8 {
+            let dyn_obj = ObjectState::new(1);
+            *dyn_obj.position.lock() = [if i % 2 == 0 { -1.0 } else { 1.0 }, 0.0, -0.5];
+            dyn_obj.touched.store(true, Ordering::Release);
+            dyn_obj.buffer.lock().fill(1.0);
+            objs.push(dyn_obj);
+        }
+        let mut out = Vec::new();
+        mix_spatial_period(&objs, Layout::Stereo, &mut out);
+        let mut limiter = audio_mix::SoftLimiter::new();
+        limiter.process(&mut out, 2, 48_000);
+        for &s in &out {
+            assert!(s.is_finite());
+            assert!(s.abs() <= audio_mix::SAFETY_CEILING, "exceeded ceiling: {s}");
+        }
     }
 }
