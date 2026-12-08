@@ -73,3 +73,40 @@ fn book_dirs_prefer_the_env_override_and_never_invent_a_cache() {
     );
     assert!(book_dirs(None, None).is_empty());
 }
+
+#[test]
+fn critical_named_hashes_selects_world_lighting_gbuffer_and_sky_only() {
+    let table = "\
+VNAM 1 411695600 1795554153
+000d0757f026318b TL_PS_NoDir_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped
+1111222233334444 TL_PS_PBR_MATERIAL_CLEARCOAT_Wrapped
+aaaa0000bbbb1111 MS_VS_TransformD_Wrapped
+cccc0000dddd1111 PS_AlphaPrepass_Fire_Wrapped
+eeee0000ffff1111 ps_sky_paraboloid_reflection
+notahash TL_PS_PBR_MATERIAL_STANDARD
+";
+    let got: Vec<String> = critical_named_hashes(table).into_iter().collect();
+    assert_eq!(
+        got,
+        vec![
+            "000d0757f026318b",
+            "1111222233334444",
+            "aaaa0000bbbb1111",
+            "eeee0000ffff1111",
+        ]
+    );
+}
+
+#[test]
+fn cache_hot_shaders_path_prefers_env_override() {
+    let cache = Path::new("/cache");
+    assert_eq!(
+        cache_hot_shaders_path(Some(PathBuf::from("/custom/hot.txt")), Some(cache)),
+        Some(PathBuf::from("/custom/hot.txt"))
+    );
+    assert_eq!(
+        cache_hot_shaders_path(Some(PathBuf::new()), Some(cache)),
+        Some(PathBuf::from("/cache/hot-shaders.txt"))
+    );
+    assert_eq!(cache_hot_shaders_path(None, None), None);
+}

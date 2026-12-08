@@ -65,12 +65,49 @@ pub fn hashes_in_text(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Persistent bound-shader list written across runs by `boot_warm::note_bound_hash`
+/// (covers every bound compute and graphics shader, even queued ones that did
+/// not finish compiling).
+pub fn cache_hot_shaders_path(env_path: Option<PathBuf>, cache_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = env_path.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    cache_dir.map(|c| c.join("hot-shaders.txt"))
+}
+
+/// Extracts 16-hex shader hashes from a `shaders.names` table (`<hash> <name>`)
+/// whose names belong to critical 3D world lighting, GBuffer, TAA2, or sky passes.
+pub fn critical_named_hashes(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let Some((hash, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let critical = lower.contains("vs_tiledlighting")
+            || lower.contains("tl_ps_pbr_")
+            || lower.contains("tl_ps_nodir_pbr_")
+            || lower.contains("ps_deferredtextured")
+            || lower.contains("ms_vs_transformd")
+            || lower.contains("ps_taa2_")
+            || lower.contains("ps_sky_");
+        if critical {
+            out.insert(hash.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// `merged` as one id per line.
 pub fn render(merged: &BTreeSet<String>) -> String {
     merged.iter().map(|h| format!("{h}\n")).collect()
 }
 
-/// Warms `--warm-from` and, with `--warm-all-used`, the pipeline book too.
+/// Warms `--warm-from` and, with `--warm-all-used`, the persistent bound-shader
+/// list, the pipeline book, and critical world graphics from `shaders.names`.
 pub fn warm_all(options: &Options) -> Result<()> {
     if !options.warm_all_used {
         return hot_shaders::warm_from(options);
@@ -88,9 +125,21 @@ pub fn warm_all(options: &Options) -> Result<()> {
         Err(why) => return Err(why),
     }
     let cfg = victory_core::Config::load().ok();
+    let cache_dir = cfg.as_ref().map(|c| c.cache_dir.as_path());
+    if let Some(cache_hot) = cache_hot_shaders_path(
+        std::env::var_os("VICTORY_HOT_SHADERS").map(PathBuf::from),
+        cache_dir,
+    ) && let Ok(text) = std::fs::read_to_string(&cache_hot)
+    {
+        let bound = hashes_in_text(&text);
+        if !bound.is_empty() {
+            println!("warm-all-used {} bound shaders from {}", bound.len(), cache_hot.display());
+            merged.extend(bound);
+        }
+    }
     let dirs = book_dirs(
         std::env::var_os("VICTORY_PIPELINE_BOOK_DIR").map(PathBuf::from),
-        cfg.as_ref().map(|c| c.cache_dir.as_path()),
+        cache_dir,
     );
     for dir in dirs {
         let Ok(bytes) = std::fs::read(dir.join("known-pipelines.bin")) else {
@@ -99,6 +148,19 @@ pub fn warm_all(options: &Options) -> Result<()> {
         let used = pipeline_book_hashes(&bytes);
         println!("warm-all-used {} shaders in the pipeline book {}", used.len(), dir.display());
         merged.extend(used);
+    }
+    if let Some(names_path) = cache_dir.map(|c| c.join("shader-names").join("shaders.names"))
+        && let Ok(text) = std::fs::read_to_string(&names_path)
+    {
+        let critical = critical_named_hashes(&text);
+        if !critical.is_empty() {
+            println!(
+                "warm-all-used {} critical world graphics from {}",
+                critical.len(),
+                names_path.display()
+            );
+            merged.extend(critical);
+        }
     }
     anyhow::ensure!(
         !merged.is_empty(),

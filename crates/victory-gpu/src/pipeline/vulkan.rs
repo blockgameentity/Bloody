@@ -319,12 +319,17 @@ fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
         .sum()
 }
 
+fn graphics_class_for_shaders(shaders: &[Arc<Shader>]) -> super::async_make::GraphicsClass {
+    shaders
+        .iter()
+        .filter_map(|s| victory_shaders::names::name_of(&s.hash().to_string()))
+        .map(|name| super::async_make::classify_world_graphics(&name))
+        .min()
+        .unwrap_or(super::async_make::GraphicsClass::Secondary)
+}
+
 fn is_critical_graphics_shaders(shaders: &[Arc<Shader>]) -> bool {
-    shaders.iter().any(|s| {
-        victory_shaders::names::name_of(&s.hash().to_string())
-            .as_deref()
-            .is_some_and(super::async_make::is_critical_world_graphics)
-    })
+    graphics_class_for_shaders(shaders) != super::async_make::GraphicsClass::Secondary
 }
 
 /// Worker half of an async graphics compile: measures combined SPIR-V size and
@@ -347,7 +352,7 @@ fn build_async(
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh) {
         let priority = super::async_make::graphics_priority(
-            is_critical_graphics_shaders(&shaders),
+            graphics_class_for_shaders(&shaders),
             spirv_bytes,
         );
         super::async_make::submit_prioritized(

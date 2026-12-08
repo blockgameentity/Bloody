@@ -73,8 +73,8 @@ fn big_graphics_compile_lock_does_not_block_on_giant_compute_lock() {
 }
 
 #[test]
-fn big_compute_has_two_concurrent_workers() {
-    assert_eq!(Lane::BigCompute.workers(), 2);
+fn big_compute_has_concurrent_workers() {
+    assert_eq!(Lane::BigCompute.workers(), 3);
     assert_eq!(Lane::GiantCompute.workers(), 2);
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Arc::new(Mutex::new(held));
@@ -114,23 +114,23 @@ fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
 #[test]
 fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     assert_eq!(Lane::FastGraphics.workers(), 4);
-    assert_eq!(Lane::Graphics.workers(), 3);
-    assert_eq!(Lane::GiantGraphics.workers(), 4);
+    assert_eq!(Lane::Graphics.workers(), 4);
+    assert_eq!(Lane::GiantGraphics.workers(), 2);
     assert_eq!(graphics_lane_for_spirv(0, true), Lane::FastGraphics);
     assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV - 1, true), Lane::FastGraphics);
     assert_eq!(graphics_lane_for_spirv(FAST_GRAPHICS_SPIRV, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV - 1, true), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_GRAPHICS_SPIRV, true), Lane::GiantGraphics);
-    // Non-mesh VS+PS stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB) so
-    // Lane::Graphics never serializes on big_graphics_compile_lock(); 620 KiB lighting
-    // routes to GiantGraphics (where priority 0 puts it ahead of mesh variants).
+    // Both mesh and non-mesh stay on Graphics up to BIG_GRAPHICS_LOCK_SPIRV (512 KiB)
+    // so 128..512 KiB GBuffer mesh shaders never stall behind >512 KiB compiles
+    // serialized on big_graphics_compile_lock().
     assert_eq!(graphics_lane_for_spirv(192 * 1024, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(500 * 1024, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV - 1, false), Lane::Graphics);
     assert_eq!(graphics_lane_for_spirv(GIANT_NON_MESH_GRAPHICS_SPIRV, false), Lane::GiantGraphics);
     assert_eq!(graphics_lane_for_spirv(620 * 1024, false), Lane::GiantGraphics);
-    // Mesh pipelines at 300 KiB still go to GiantGraphics.
-    assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::GiantGraphics);
+    assert_eq!(graphics_lane_for_spirv(300 * 1024, true), Lane::Graphics);
+    assert_eq!(graphics_lane_for_spirv(620 * 1024, true), Lane::GiantGraphics);
 
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 32 * 1024, false), None);
     assert_eq!(graphics_next_tier(Lane::FastGraphics, 192 * 1024, false), Some(Lane::Graphics));
@@ -143,6 +143,7 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     assert_eq!(graphics_next_tier(Lane::Graphics, 620 * 1024, false), Some(Lane::GiantGraphics));
     // Never let any >= BIG_GRAPHICS_LOCK_SPIRV shader sit on Lane::Graphics.
     assert_eq!(BIG_GRAPHICS_LOCK_SPIRV, 512 * 1024);
+    assert_eq!(GIANT_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
     assert_eq!(GIANT_NON_MESH_GRAPHICS_SPIRV, BIG_GRAPHICS_LOCK_SPIRV);
     assert_eq!(graphics_next_tier(Lane::Graphics, GIANT_GRAPHICS_SPIRV, true), Some(Lane::GiantGraphics));
     assert_eq!(graphics_next_tier(Lane::GiantGraphics, 512 * 1024, true), None);
@@ -173,46 +174,85 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
 }
 
 #[test]
-fn critical_world_graphics_get_priority_zero_ahead_of_secondary_passes() {
-    for critical in [
+fn critical_world_graphics_sort_by_size_ordered_tiers() {
+    for lighting in [
         "VS_TiledLighting",
         "TL_PS_PBR_MATERIAL_STANDARD",
-        "PS_DeferredTextured",
-        "MS_VS_TransformD",
+        "TL_PS_NoDir_PBR_MATERIAL_TERRAIN",
         "PS_TAA2_Resolve",
         "ps_sky_paraboloid_reflection",
     ] {
-        assert!(is_critical_world_graphics(critical), "{critical}");
-        assert_eq!(graphics_priority(is_critical_world_graphics(critical), 420 * 1024), 0, "{critical}");
+        assert!(is_critical_world_graphics(lighting), "{lighting}");
+        assert_eq!(classify_world_graphics(lighting), GraphicsClass::Lighting, "{lighting}");
+        assert!(graphics_priority(GraphicsClass::Lighting, 600 * 1024) < TIER1_GBUFFER_OFFSET);
+    }
+    for gbuffer in ["PS_DeferredTextured", "MS_VS_TransformD"] {
+        assert!(is_critical_world_graphics(gbuffer), "{gbuffer}");
+        assert_eq!(classify_world_graphics(gbuffer), GraphicsClass::GBuffer, "{gbuffer}");
+        assert!(
+            (TIER1_GBUFFER_OFFSET..TIER2_MONSTER_OFFSET)
+                .contains(&graphics_priority(GraphicsClass::GBuffer, 300 * 1024))
+        );
+        assert!(
+            (TIER2_MONSTER_OFFSET..TIER3_SECONDARY_OFFSET)
+                .contains(&graphics_priority(GraphicsClass::GBuffer, 1_100 * 1024))
+        );
     }
     for secondary in ["ptfx_VS", "PS_DecalWeathering", "VS_ShadowDepth", "PS_ParticleSoft"] {
         assert!(!is_critical_world_graphics(secondary), "{secondary}");
-        assert!(graphics_priority(is_critical_world_graphics(secondary), 64 * 1024) > 0, "{secondary}");
+        assert_eq!(classify_world_graphics(secondary), GraphicsClass::Secondary, "{secondary}");
+        assert!(graphics_priority(GraphicsClass::Secondary, 64 * 1024) >= TIER3_SECONDARY_OFFSET);
     }
-    // Critical 420 KiB lighting sorts ahead of a smaller 64 KiB particle job.
+    // Tier 0 (lighting) < Tier 1 (<768 KiB GBuffer) < Tier 2 (>=768 KiB monster) < Tier 3 (secondary).
     let mut q = Queue::default();
     let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let o1 = std::sync::Arc::clone(&order);
-    q.push(
-        graphics_priority(is_critical_world_graphics("ptfx_VS"), 64 * 1024),
-        None,
-        Box::new(move || o1.lock().push("particle")),
-    );
-    let o2 = std::sync::Arc::clone(&order);
-    q.push(
-        graphics_priority(
-            ["VS_TiledLighting", "TL_PS_PBR_MATERIAL_STANDARD"]
-                .iter()
-                .any(|n| is_critical_world_graphics(n)),
-            420 * 1024,
-        ),
-        None,
-        Box::new(move || o2.lock().push("lighting")),
-    );
+    let push = |q: &mut Queue, class: GraphicsClass, bytes: usize, tag: &'static str| {
+        let o = std::sync::Arc::clone(&order);
+        q.push(graphics_priority(class, bytes), None, Box::new(move || o.lock().push(tag)));
+    };
+    push(&mut q, GraphicsClass::Secondary, 64 * 1024, "particle");
+    push(&mut q, GraphicsClass::GBuffer, 1_100 * 1024, "monster-gbuffer");
+    push(&mut q, GraphicsClass::GBuffer, 300 * 1024, "fast-gbuffer");
+    push(&mut q, GraphicsClass::Lighting, 1_060 * 1024, "big-lighting");
+    push(&mut q, GraphicsClass::Lighting, 600 * 1024, "small-lighting");
     while let Some(job) = q.pop() {
         job();
     }
-    assert_eq!(*order.lock(), vec!["lighting", "particle"]);
+    assert_eq!(
+        *order.lock(),
+        vec!["small-lighting", "big-lighting", "fast-gbuffer", "monster-gbuffer", "particle"]
+    );
+}
+
+#[test]
+fn background_lane_defers_while_foreground_is_busy() {
+    let (fg_started_tx, fg_started_rx) = std::sync::mpsc::channel();
+    let (fg_release_tx, fg_release_rx) = std::sync::mpsc::channel::<()>();
+    submit_to(
+        Lane::Compute,
+        Box::new(move || {
+            let _ = fg_started_tx.send(());
+            let _ = fg_release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }),
+    );
+    fg_started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("foreground job started");
+    assert!(foreground_busy());
+    assert!(background_should_wait(false));
+    assert!(background_should_wait(true));
+
+    let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+    submit_to(Lane::Background, Box::new(move || { let _ = bg_tx.send(()); }));
+    assert!(
+        bg_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+        "Lane::Background must not start while a foreground lane is busy"
+    );
+
+    let _ = fg_release_tx.send(());
+    bg_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Lane::Background runs once foreground drains");
 }
 
 #[test]
