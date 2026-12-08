@@ -2,6 +2,7 @@
 //! persistence (`toml_edit`), crash-revert (`pending`), live file watching, and
 //! overlay menu controller (`PLAN_UX.md` Step 3).
 
+pub mod constants;
 mod download;
 mod menu;
 mod persistence;
@@ -11,8 +12,9 @@ mod store;
 mod watch;
 
 pub use download::{
-    ComponentDownloader, ComponentManifest, DLSS_SDK, DownloadState, DownloadStatus, RetryPolicy,
-    component_final_path, component_part_path,
+    ALL_DLSS_MANIFESTS, ComponentDownloader, ComponentManifest, DLSS_FG_SDK, DLSS_RR_SDK,
+    DLSS_SDK, DownloadState, DownloadStatus, RetryPolicy, component_final_path,
+    component_part_path,
 };
 pub use menu::{MenuAction, MenuController, MenuKey, MenuRowView, RowKind};
 pub use persistence::{

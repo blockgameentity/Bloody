@@ -14,57 +14,9 @@ use parking_lot::Mutex;
 
 use crate::sha256::{Sha256, hash_file};
 
-/// Pinned in-source component specification (never read from a remote manifest).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComponentManifest {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub file_name: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
-    pub size_bytes: u64,
-    pub licence_url: &'static str,
-    pub min_driver_version: &'static str,
-}
-
-/// Pinned NVIDIA DLSS Super Resolution (`libnvidia-ngx-dlss.so`) release metadata.
-pub static DLSS_SDK: ComponentManifest = ComponentManifest {
-    name: "dlss",
-    version: "310.9.16",
-    file_name: "libnvidia-ngx-dlss.so.310.9.16",
-    url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16",
-    sha256: "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6",
-    size_bytes: 59_481_944,
-    licence_url: "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt",
-    min_driver_version: "570.00",
+pub use crate::constants::{
+    ALL_DLSS_MANIFESTS, ComponentManifest, DLSS_FG_SDK, DLSS_RR_SDK, DLSS_SDK,
 };
-
-/// Pinned NVIDIA DLSS Ray Reconstruction (`libnvidia-ngx-dlssd.so`) release metadata.
-pub static DLSS_RR_SDK: ComponentManifest = ComponentManifest {
-    name: "dlss-rr",
-    version: "310.9.16",
-    file_name: "libnvidia-ngx-dlssd.so.310.9.16",
-    url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.310.9.16",
-    sha256: "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96",
-    size_bytes: 48_238_232,
-    licence_url: "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt",
-    min_driver_version: "570.00",
-};
-
-/// Pinned NVIDIA DLSS Frame Generation / MFG (`libnvidia-ngx-dlssg.so`) release metadata.
-pub static DLSS_FG_SDK: ComponentManifest = ComponentManifest {
-    name: "dlss-fg",
-    version: "310.9.16",
-    file_name: "libnvidia-ngx-dlssg.so.310.9.16",
-    url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.310.9.16",
-    sha256: "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
-    size_bytes: 7_391_232,
-    licence_url: "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt",
-    min_driver_version: "570.00",
-};
-
-/// All pinned NVIDIA DLSS v310.9.16 Linux component manifests.
-pub static ALL_DLSS_MANIFESTS: &[&ComponentManifest] = &[&DLSS_SDK, &DLSS_RR_SDK, &DLSS_FG_SDK];
 
 /// Lifecycle state reported via [`DownloadStatus`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,6 +25,10 @@ Notes for anyone — human or agent — working in this repository.
   in `victory-windows` / `victory-linux`, and portable crates must build and
   test anywhere. Graphics is Vulkan everywhere: `victory-shaders` → SPIR-V,
   `victory-vulkan` draws it.
+- **Pinned component constants:** SDK versions, URLs, verified SHA-256 digests,
+  and exact byte sizes (for both Linux and Windows) live in
+  `crates/victory-settings/src/constants.rs`. Never ship zero-placeholder
+  SHA-256 digests or byte sizes.
 
 ## Project Goal
 
