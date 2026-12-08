@@ -164,8 +164,14 @@ pub(crate) extern "win64" fn vertex_buffers(
         }
         // What the title's vertex bytes actually hold, once per distinct stride.
         {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEEN_MASK: AtomicU64 = AtomicU64::new(0);
             static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-            let first_for_stride = {
+            let first_for_stride = if view.stride < 256 && view.stride % 4 == 0 {
+                let bit = 1u64 << (view.stride / 4);
+                (SEEN_MASK.load(Ordering::Relaxed) & bit) == 0
+                    && (SEEN_MASK.fetch_or(bit, Ordering::Relaxed) & bit) == 0
+            } else {
                 let mut seen = SEEN.lock();
                 if seen.contains(&view.stride) {
                     false

@@ -134,6 +134,9 @@ pub struct Recorder {
     /// three frames ago without waiting for it resets a buffer the GPU still
     /// owns. Waiting on the value is the whole answer.
     slot_values: Vec<u64>,
+    /// Pre-populated `0..slots` index slice reused by `execute` and
+    /// `execute_streams` to avoid a per-submission `Vec<usize>` allocation.
+    slots_scratch: Vec<usize>,
     /// The last submission this queue handed to the GPU: its timeline value
     /// and what it was made of.
     ///
@@ -224,6 +227,7 @@ impl Recorder {
             next: 0,
             slots: slots as usize,
             slot_values: vec![0; slots as usize],
+            slots_scratch: (0..slots as usize).collect(),
             timing: crate::gpu_time::Slots::default(),
             last_submit: None,
             lost: false,
@@ -248,6 +252,7 @@ impl Recorder {
         }
         self.ring.ensure(needed)?;
         self.slot_values.resize(needed, 0);
+        self.slots_scratch.extend(self.slots..needed);
         self.slots = needed;
         Ok(())
     }
@@ -316,9 +321,8 @@ impl Recorder {
             recorded?;
             list.submitted += 1;
         }
-        let slots: Vec<usize> = (0..lists.len()).collect();
         self.ring
-            .submit(&slots, &self.timeline, None, value)?;
+            .submit(&self.slots_scratch[..lists.len()], &self.timeline, None, value)?;
         self.next = value;
         victory_vulkan::stats::issued(value);
         Ok(value)
@@ -354,8 +358,11 @@ impl Recorder {
         self.ensure_slots(streams.len())?;
         // `VICTORY_FAULT_TEST=1`: loses the device on the first submission by a
         // store through `0xdead0000`, to see what `VK_EXT_device_fault` reports.
+        static FAULT_TEST_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static FAULT_TEST: std::sync::Once = std::sync::Once::new();
-        if std::env::var_os("VICTORY_FAULT_TEST").is_some_and(|v| v == "1") {
+        if *FAULT_TEST_ENABLED
+            .get_or_init(|| std::env::var_os("VICTORY_FAULT_TEST").is_some_and(|v| v == "1"))
+        {
             FAULT_TEST.call_once(|| {
                 let waited = self.ring.device().provoke_fault();
                 tracing::warn!(?waited, "VICTORY_FAULT_TEST: the device was lost on purpose");
@@ -440,8 +447,12 @@ impl Recorder {
                     .record(slot, |commands| stream.record_with(commands, timing))?;
             }
         }
-        let slots: Vec<usize> = (0..active_streams.len()).collect();
-        if let Err(e) = self.ring.submit(&slots, &self.timeline, None, value) {
+        if let Err(e) = self.ring.submit(
+            &self.slots_scratch[..active_streams.len()],
+            &self.timeline,
+            None,
+            value,
+        ) {
             // The message spellings differ (`ERROR_DEVICE_LOST`,
             // "The logical device has been lost"), so the test is the word.
             if e.to_lowercase().contains("lost") {
@@ -538,11 +549,21 @@ fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
     let mut lists = String::with_capacity(256 * streams.len());
     let mut bound: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
     for (at, stream) in streams.iter().enumerate() {
-        for command in stream.commands() {
+        let commands = stream.commands();
+        bound.clear();
+        // Single pass over `commands`: count kinds and collect distinct
+        // pipelines in order (avoids walking 8k+ commands twice per submit).
+        for command in commands {
             let kind = command.name();
-            match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            match kinds.iter_mut().find(|(k, _)| std::ptr::eq(*k, kind) || *k == kind) {
                 Some((_, n)) => *n += 1,
                 None => kinds.push((kind, 1)),
+            }
+            if let Command::BindPipeline { pipeline, .. } = command {
+                let raw = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
+                if !bound.contains(&raw) {
+                    bound.push(raw);
+                }
             }
         }
         // A submission's lists run one after another, and the GPU is inside
@@ -553,7 +574,6 @@ fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
             lists.push(' ');
         }
         let _ = write!(lists, "list{at}=[");
-        let commands = stream.commands();
         for (i, command) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
             if i > 0 {
                 lists.push(' ');
@@ -563,18 +583,11 @@ fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
         // The pipelines the list binds, in order: the hung draw's shaders are
         // among them, and the last four commands rarely include its bind.
         let _ = write!(lists, "] pipelines{at}=[");
-        bound.clear();
-        for command in commands {
-            if let Command::BindPipeline { pipeline, .. } = command {
-                let raw = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
-                if !bound.contains(&raw) {
-                    if !bound.is_empty() {
-                        lists.push(' ');
-                    }
-                    bound.push(raw);
-                    crate::frame_dump::write_label(&mut lists, raw);
-                }
+        for (i, &raw) in bound.iter().enumerate() {
+            if i > 0 {
+                lists.push(' ');
             }
+            crate::frame_dump::write_label(&mut lists, raw);
         }
         lists.push(']');
     }
@@ -846,5 +859,24 @@ mod tests {
         }
         assert!(!should_parallel_record(&[small.clone(), small.clone()]));
         assert!(should_parallel_record(&[big.clone(), big]));
+    }
+
+    #[test]
+    fn describe_single_pass_counts_tail_and_dedups_pipelines() {
+        use victory_vulkan::stream::{Command, Stream, handles};
+        let mut s = Stream::new();
+        s.push(Command::unbind(handles::graphics()));
+        s.push(Command::Draw {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        });
+        s.push(Command::unbind(handles::graphics()));
+        s.push(Command::Dispatch { x: 2, y: 1, z: 1 });
+        let out = describe(&[s]);
+        assert!(out.starts_with("bind_pipeline=2,dispatch=1,draw=1 "), "got: {out}");
+        assert!(out.contains("list0=[bind_pipeline draw(3x1@0) bind_pipeline dispatch(2x1x1)]"), "got: {out}");
+        assert!(out.ends_with("pipelines0=[0x0]"), "got: {out}");
     }
 }

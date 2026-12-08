@@ -109,7 +109,14 @@ pub(super) extern "win64" fn draw_indexed(
 ) {
     crate::probe!("draw_indexed");
     count_draw();
-    crate::frame_dump::record_draw_inputs(indices, first, base, crate::pipeline::draw_state::stride(this));
+    if crate::frame_dump::active() {
+        crate::frame_dump::record_draw_inputs(
+            indices,
+            first,
+            base,
+            crate::pipeline::draw_state::stride(this),
+        );
+    }
     // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
     // index counts, to learn which draw paints which part of a picture.
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -166,23 +173,29 @@ pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
         list.stream_mut().extend(state);
     }
 }
+/// Flushes dirty root arguments for `this` (`compute` or graphics) once before
+/// a draw, dispatch, or indirect execution, avoiding per-slot publishes.
+pub(super) fn flush_roots(this: This, compute: bool) {
+    if let Some(offset) = super::roots::flush_if_dirty(this, compute) {
+        let bind = if compute {
+            crate::pipeline::compute::sets_command(offset)
+        } else {
+            crate::pipeline::vulkan::sets_command_at(offset)
+        };
+        if let Some(bind) = bind {
+            super::record(this, bind);
+        }
+    }
+}
+
 /// Inline 32-bit root constants (`Set*Root32BitConstant(s)`), recorded and
-/// published into slots `64..128` of the 1024-byte parameter slice.
+/// published lazily before the next draw/dispatch into slots `64..128`.
 fn root_constants(this: This, compute: bool, slot: u32, offset: u32, values: &[u32]) {
     if values.is_empty() {
         return;
     }
     crate::probe!("root_constants");
     super::roots::set_constants_for(this, compute, slot, offset, values);
-    let at = super::roots::publish_for(this, compute);
-    let bind = if compute {
-        crate::pipeline::compute::sets_command(at)
-    } else {
-        crate::pipeline::vulkan::sets_command_at(at)
-    };
-    if let Some(bind) = bind {
-        super::record(this, bind);
-    }
 }
 
 pub(super) extern "win64" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
@@ -259,15 +272,6 @@ pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
 fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool) {
     crate::probe!("root");
     super::roots::set_for(this, compute, slot, address, is_table);
-    let offset = super::roots::publish_for(this, compute);
-    let bind = if compute {
-        crate::pipeline::compute::sets_command(offset)
-    } else {
-        crate::pipeline::vulkan::sets_command_at(offset)
-    };
-    if let Some(bind) = bind {
-        super::record(this, bind);
-    }
 }
 
 /// `SetGraphicsRootDescriptorTable`.
@@ -358,21 +362,23 @@ pub(super) extern "win64" fn targets(
     };
     // The handles a call names: with one range, the rest follow the first
     // at the render target view size (128 bytes), as on the host path.
-    let views: Vec<u64> = if handles.is_null() {
-        Vec::new()
+    let views: smallvec::SmallVec<[u64; 8]> = if handles.is_null() {
+        smallvec::SmallVec::new()
     } else if one_range != 0 {
         // SAFETY: the title passes the first handle.
         let first = unsafe { *handles };
         (0..u64::from(count)).map(|i| first + 128 * i).collect()
     } else {
         // SAFETY: the title passes `count` handles.
-        unsafe { std::slice::from_raw_parts(handles, count as usize) }.to_vec()
+        smallvec::SmallVec::from_slice(unsafe {
+            std::slice::from_raw_parts(handles, count as usize)
+        })
     };
     // SAFETY: the title passes a depth handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     // What the pass names: the images and views just made, in attachment
     // order, and which of them is the depth one.
-    let mut color: Vec<(u64, u64, i32)> = Vec::new();
+    let mut color: smallvec::SmallVec<[(u64, u64, i32); 8]> = smallvec::SmallVec::new();
     let mut depth_pair: Option<(u64, u64, i32)> = None;
     let mut first_color: Option<crate::object::This> = None;
     let mut color_formats: Vec<i32> = Vec::new();
@@ -435,10 +441,17 @@ pub(super) extern "win64" fn targets(
     if let Some(resource) = first_color {
         crate::target::set_last_color(resource);
     }
+    // Flush any pending graphics root arguments before opening the pass so
+    // `pipeline::inject::passes` captures the up-to-date descriptor sets.
+    let pending_sets = super::roots::flush_if_dirty(this, false)
+        .and_then(crate::pipeline::vulkan::sets_command_at);
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
     use victory_vulkan::stream::{Command, handles};
+    if let Some(sets) = pending_sets {
+        list.stream_mut().push(sets);
+    }
     // One pass at a time: a title that sets its targets again closes the one
     // it had, and `end_rendering` refuses a second close.
     // What the list has bound as this pass opens: the title binds its pipeline
@@ -528,10 +541,11 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
             let shaders = shaders.clone();
             drop(draw);
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
+            let offset = super::roots::ensure_published(this, false);
+            let sets = crate::pipeline::vulkan::sets_command_at(offset);
             if let Some(mut list) = super::vulkan(this) {
                 list.stream_mut().push(command);
-                let offset = super::roots::offset_for(this, false);
-                if let Some(sets) = crate::pipeline::vulkan::sets_command_at(offset) {
+                if let Some(sets) = sets {
                     list.stream_mut().push(sets);
                 }
             }

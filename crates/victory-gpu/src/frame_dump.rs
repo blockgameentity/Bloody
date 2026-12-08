@@ -39,6 +39,12 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use victory_vulkan::stream::{Command, Stream, handles};
 
+/// Whether `VICTORY_FRAME_DUMP` is enabled (one cached `OnceLock` check).
+#[inline]
+pub(crate) fn active() -> bool {
+    dump_path().is_some()
+}
+
 /// Dump destination path (`VICTORY_FRAME_DUMP`), or `None` when disabled.
 fn dump_path() -> Option<&'static PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();

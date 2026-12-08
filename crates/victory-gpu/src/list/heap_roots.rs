@@ -160,6 +160,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
 
 /// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
 pub(crate) fn retire(start: u64, count: u32) {
+    super::table_cache::bump_generation();
     let mut heap = HEAP.lock();
     if heap.start == start && heap.count == count.min(MOST) {
         *heap = Heap {
@@ -183,6 +184,7 @@ pub(crate) fn retire(start: u64, count: u32) {
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
+    super::table_cache::bump_generation();
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
@@ -381,6 +383,23 @@ fn push_wrapped_window(
     *cursor = (from + win) % span;
 }
 
+/// Lock-free check for whether `word()` needs to run before a draw/dispatch
+/// whose last published bindless heap address was `last_dev_addr`.
+#[inline]
+pub(crate) fn needs_publish(last_dev_addr: u64) -> bool {
+    if !fast_scan() {
+        return true;
+    }
+    if FAST_NEEDS_WORK.load(Ordering::Acquire) {
+        return true;
+    }
+    let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
+    if dev != last_dev_addr {
+        return true;
+    }
+    dev != 0 && fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
+}
+
 /// The block word for the resource heap, after stamping the descriptors the
 /// title wrote since the last call. `None` before the title set a heap.
 pub(crate) fn word() -> Option<(u32, u64)> {
@@ -399,6 +418,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let (start, count, step, jobs, looked, imported) = {
         let mut heap = HEAP.lock();
         if heap.start == 0 || heap.count == 0 {
+            FAST_NEEDS_WORK.store(false, Ordering::Release);
             return None;
         }
         FAST_NEEDS_WORK.store(false, Ordering::SeqCst);

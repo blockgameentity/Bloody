@@ -24,6 +24,7 @@ pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 mod stamp;
 pub(crate) use stamp::SLOT_MARK;
+pub(crate) mod table_cache;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 
@@ -964,6 +965,7 @@ fn skip_barriers() -> bool {
 /// and write-after-write (e.g. clear -> atomic add -> overwrite) across all
 /// commands, matching the host `UAV_BARRIER`.
 fn record_memory_barrier(this: This) {
+    roots::invalidate_tables_for(this);
     if skip_barriers() {
         return;
     }
@@ -1087,6 +1089,7 @@ extern "win64" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    roots::invalidate_tables_for(this);
     // Recorded on every target: the two host addresses are the buffers the
     // stream names, which is the console's own model.
     if let (Some(to), Some(from)) = (
@@ -1147,6 +1150,7 @@ pub(crate) fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "win64" fn copy_resource(this: This, dst: This, src: This) {
+    roots::invalidate_tables_for(this);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1361,6 +1365,7 @@ extern "win64" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    roots::invalidate_tables_for(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1495,12 +1500,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                     command.is_some(),
                 );
             }
+            let sets = command
+                .as_ref()
+                .and_then(|_| crate::pipeline::compute::sets_command(roots::ensure_published(this, true)));
             if let Some(mut list) = vulkan(this) {
                 match command {
                     Some(command) => {
                         list.stream_mut().push(command);
-                        let offset = roots::offset_for(this, true);
-                        if let Some(sets) = crate::pipeline::compute::sets_command(offset) {
+                        if let Some(sets) = sets {
                             list.stream_mut().push(sets);
                         }
                     }
@@ -1532,12 +1539,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             // What the pipeline no longer bakes, for this list's stream.
             let state = crate::pipeline::dynamic::delta(this);
+            let offset = roots::ensure_published(this, false);
+            let sets = crate::pipeline::vulkan::sets_command_at(offset);
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
                 // a pipeline and no descriptor set is `-08600`.
-                let offset = roots::offset_for(this, false);
-                if let Some(sets) = crate::pipeline::vulkan::sets_command_at(offset) {
+                if let Some(sets) = sets {
                     list.stream_mut().push(sets);
                 }
                 list.stream_mut().extend(state);
@@ -1974,6 +1982,8 @@ mod record_call {
                 );
             }
         }
+        #[cfg(not(windows))]
+        super::state::flush_roots(this, false);
         record(
             this,
             Command::Draw {
@@ -1994,6 +2004,8 @@ mod record_call {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(not(windows))]
+        super::state::flush_roots(this, false);
         record(
             this,
             Command::DrawIndexed {
@@ -2008,12 +2020,16 @@ mod record_call {
 
     /// `Dispatch(x, y, z)`.
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        #[cfg(not(windows))]
+        super::state::flush_roots(this, true);
         crate::indirect_audit::note_compute_dispatch(this as usize);
         record(this, Command::Dispatch { x, y, z });
     }
 
     /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
     pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
+        #[cfg(not(windows))]
+        super::state::flush_roots(this, false);
         record(this, Command::DrawMeshTasks { x, y, z });
     }
 
@@ -2065,6 +2081,7 @@ mod record_call {
         };
         match kind {
             0 if max == 1 || stride == 16 => {
+                super::state::flush_roots(this, false);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndirectCount {
                         buffer: buffer(args.0),
@@ -2083,6 +2100,7 @@ mod record_call {
                 true
             }
             1 if max == 1 || stride == 20 => {
+                super::state::flush_roots(this, false);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndexedIndirectCount {
                         buffer: buffer(args.0),
@@ -2101,6 +2119,7 @@ mod record_call {
                 true
             }
             2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
+                super::state::flush_roots(this, true);
                 for i in 0..max {
                     record(
                         this,
@@ -2113,6 +2132,7 @@ mod record_call {
                 true
             }
             10 if max == 1 || stride == 12 => {
+                super::state::flush_roots(this, false);
                 let cmd = match count_span {
                     Some(c) => Command::DrawMeshTasksIndirectCount {
                         buffer: buffer(args.0),
@@ -2277,7 +2297,7 @@ extern "win64" fn execute_indirect(
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
-        if std::env::var_os("VICTORY_FRAME_DUMP").is_some() && crate::frame::current() >= 6_000 {
+        if crate::frame_dump::active() && crate::frame::current() >= 6_000 {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 24
                 && (*kind == 10 || *kind == 1 || *kind == 0)
