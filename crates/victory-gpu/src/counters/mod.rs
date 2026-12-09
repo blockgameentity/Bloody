@@ -62,12 +62,16 @@ pub enum Stage {
     ViewDecode,
     /// `bind_placed_texture`: cache lookup plus a make when missing.
     BindPlaced,
+    /// `try_detile_gpu`: the whole GPU detile of one texture (source, views, submit).
+    GpuDetile,
+    /// ... of which `resolve_gpu_source`: finding the device addresses.
+    GpuSource,
 }
 
-const STAGES: usize = 14;
+const STAGES: usize = 16;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
-    "publish", "gather", "stamp", "view_decode", "bind_placed",
+    "publish", "gather", "stamp", "view_decode", "bind_placed", "gpu_detile", "gpu_source",
 ];
 /// Distinct thread names kept; the rest share the last row.
 const THREADS: usize = 12;
