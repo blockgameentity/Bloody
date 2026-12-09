@@ -71,12 +71,15 @@ fn flushed(x: f32) -> f32 {
     }
 }
 
-/// `v_mul_legacy_f32`: DX9 legacy multiply (`0.0 * anything = +0.0`, including
-/// `Inf` and `NaN`), with denormal inputs and results flushed to signed zero.
+/// `v_mul_legacy_f32`: DX9 legacy multiply: **`+0.0` whenever either operand is
+/// a zero**, whatever the other is (finite, `Inf`, `NaN`) and whatever the zero's
+/// sign. This is the rule LLVM AMDGPU folds `llvm.amdgcn.fmul.legacy` by
+/// (InstCombine: a zero operand gives `ConstantFP::getZero`, i.e. `+0.0`).
+/// Denormal inputs and results are flushed to signed zero.
 pub fn mul_legacy(a: f32, b: f32) -> f32 {
     let a = flushed(a);
     let b = flushed(b);
-    if (a == 0.0 && !b.is_finite()) || (b == 0.0 && !a.is_finite()) {
+    if a == 0.0 || b == 0.0 {
         return 0.0;
     }
     flushed(a * b)

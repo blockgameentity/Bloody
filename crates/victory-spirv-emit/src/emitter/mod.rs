@@ -37,6 +37,7 @@ mod diag;
 mod double;
 mod dpp;
 mod export;
+pub mod finite;
 mod flat;
 mod flow;
 mod guard;
@@ -50,6 +51,7 @@ mod image_load;
 mod image_sample;
 mod image_store;
 mod interp;
+mod legacy;
 mod lanes;
 mod lds;
 mod lds_access;
@@ -144,6 +146,8 @@ mod tests_diff8;
 mod tests_diff8_lane;
 #[cfg(test)]
 mod tests_diff9_fold;
+#[cfg(test)]
+mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_pixel;
 #[cfg(test)]
@@ -417,6 +421,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
+    /// What is known of each float value (`finite`).
+    pub(crate) facts: finite::Facts,
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
     /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
     /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
@@ -542,6 +548,7 @@ impl<'a> Emitter<'a> {
             desc_heap: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             ssa_cache: registers::SsaCache::new(),
+            facts: finite::Facts::analyze(ir),
             hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
             hi_lane_spills: HashMap::new(),
         }

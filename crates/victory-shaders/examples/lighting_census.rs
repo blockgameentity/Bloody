@@ -76,4 +76,6 @@ fn main() {
         }
     }
     println!("shaders {n} machine {mach} total_spirv_bytes {total}");
+    let c = victory_spirv_emit::emitter::finite::counts();
+    println!("legacy_mul sites {} plain {} legacy_mad sites {} plain {}", c[0], c[1], c[2], c[3]);
 }

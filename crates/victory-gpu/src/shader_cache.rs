@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 38] = [
+const KEYED: [&str; 39] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -118,6 +118,9 @@ const KEYED: [&str; 38] = [
     "VICTORY_MACHINE_BUDGET",
     // `0` puts every multi-block compute barrier back on the state machine.
     "VICTORY_BARRIER_STRUCTURED",
+    // `0` keeps the exact DX9 expansion of `v_mul_legacy_f32`/`v_mad_legacy_f32`
+    // where the operands are proven finite/non-zero (`victory-spirv-emit`, `finite`).
+    "VICTORY_LIFT_LEGACY_MUL",
 ];
 
 /// What identifies a translation beside its container: the translator

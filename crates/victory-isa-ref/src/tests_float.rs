@@ -160,11 +160,13 @@ fn legacy_multiply_flushes_denormals_and_plain_multiply_does_not() {
     );
     assert_eq!(bits(Op::VMulLegacyF32, &[HALF_MIN_NORMAL, 1.0]), 0);
     assert_eq!(bits(Op::VMulLegacyF32, &[1.0, D_MIN]), 0);
-    // The flush keeps the sign of -0.0.
-    assert_eq!(
-        bits(Op::VMulLegacyF32, &[-HALF_MIN_NORMAL, 1.0]),
-        (-0.0f32).to_bits()
-    );
+    // A flushed operand is a zero, and a zero operand gives +0.0 whatever its
+    // sign (LLVM folds `amdgcn.fmul.legacy` of a zero to `+0.0`); so does a
+    // plain zero times a finite value.
+    assert_eq!(bits(Op::VMulLegacyF32, &[-HALF_MIN_NORMAL, 1.0]), 0);
+    assert_eq!(bits(Op::VMulLegacyF32, &[0.0, -3.0]), 0);
+    assert_eq!(bits(Op::VMulLegacyF32, &[-0.0, 3.0]), 0);
+    assert_eq!(bits(Op::VMulLegacyF32, &[-0.0, -0.0]), 0);
     // A denormal *result*: the smallest normal halved, from normal inputs.
     assert_eq!(
         bits(Op::VMulF32, &[f32::MIN_POSITIVE, 0.5]),
