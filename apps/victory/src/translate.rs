@@ -203,10 +203,14 @@ pub fn warm(
     {
         victory_shader::emit::set_host_max_wave(n);
     }
-    let paths = victory_shaders::sources::with_binaries(
-        crate::default_paths(paths)?,
-        cfg.game_dir.as_deref(),
-    );
+    // No archive named: take the game dir's `shaders.rpf` (every title shader is packed there;
+    // `with_binaries` adds the exe/DLL containers). Scanning the whole game dir instead held
+    // ~24 GiB within 36 s and OOM'd the desktop twice (2026-12-09/10).
+    let paths = match (paths.is_empty(), cfg.game_dir.as_deref()) {
+        (true, Some(dir)) if dir.join("shaders.rpf").is_file() => vec![dir.join("shaders.rpf")],
+        _ => crate::default_paths(paths)?,
+    };
+    let paths = victory_shaders::sources::with_binaries(paths, cfg.game_dir.as_deref());
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
     let outcome = crate::warm_translate::run(
