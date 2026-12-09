@@ -116,6 +116,11 @@ fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                 writes_sb |= c.is_none_or(|c| c == STORAGE_BUFFER);
             }
         }
+        // A UAV texture store may alias buffer memory a guarded load reads.
+        if i.op == Op::ImageWrite as u32 {
+            writes_mem = true;
+            writes_sb = true;
+        }
         if i.op == Op::FunctionCall as u32 {
             let f = o[2];
             if !roles.table.contains(&f) && !roles.loads.contains(&f) && !roles.neutral.contains(&f) {
