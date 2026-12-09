@@ -31,6 +31,11 @@ fn op_name(op: u16) -> String {
 }
 
 fn main() {
+    // `RUST_LOG=info` shows why a program fell back to the state machine.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let path = std::path::PathBuf::from(&a[0]);
     let force = a.iter().any(|x| x == "--force-machine");
