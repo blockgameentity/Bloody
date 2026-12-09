@@ -52,8 +52,10 @@ fn main() {
         let c = Container::parse(&bytes).ok()?;
         let progs = native_programs(c.part(FourCC::DXIL)?.data).ok()?;
         let p = progs.into_iter().find(|p| matches!(p.stage, HwStage::Cs | HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Gs))?;
+        let started = std::time::Instant::now();
         let t = victory_spirv_emit::driver::translate_with(&p, force);
-        eprintln!("done {h}");
+        // `done <hash> <ms> <name>`: sort on the second column for the slowest.
+        eprintln!("done {h} {} {name}", started.elapsed().as_millis());
         let nblocks = victory_shader::ir::build(&p.patched_code(), p.wave64, p.vgprs).map(|x| x.blocks.len()).unwrap_or(0);
         Some((name.clone(), h, (p.code.len(), nblocks), t.map(|t| (t.spirv.len(), t.machine, opcodes(&t.spirv), t.spirv)).map_err(|e| e.to_string())))
     }).collect();

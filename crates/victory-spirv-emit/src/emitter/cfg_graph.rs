@@ -62,8 +62,12 @@ pub(crate) fn reachable_preds(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
     preds
 }
 
-/// Greatest-fixpoint dominator bitsets over reachable blocks.
-pub(crate) fn dominators(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
+pub(crate) use super::cfg_dom::dominators;
+
+/// Greatest-fixpoint dominator bitsets over reachable blocks: the definition
+/// [`dominators`] is checked against.
+#[cfg(test)]
+pub(crate) fn dominators_fixpoint(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     let n = reachable.len();
     let words = n.div_ceil(64);
     let mut all_reach = vec![0u64; words];
@@ -181,8 +185,11 @@ pub(crate) fn natural_loops(
     out
 }
 
-/// Standard post-dominators over reachable blocks using virtual exit `n`.
-pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Vec<u64>> {
+pub(crate) use super::cfg_dom::post_dominators;
+
+/// Post-dominators by the greatest fixpoint (the definition, and the answer
+/// for a graph with a block that cannot reach the exit).
+pub(crate) fn post_dominators_fixpoint(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Vec<u64>> {
     let n = succs.len();
     let words = (n + 1).div_ceil(64);
     let mut all = vec![u64::MAX; words];
@@ -223,7 +230,49 @@ pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
 }
 
 /// Immediate post-dominator of `i`, optionally excluding nodes in `exclude`.
+///
+/// The post-dominators of a block form a chain, and the nearest is the one the
+/// others post-dominate, so one bit test per candidate finds it (the old
+/// "largest set" rule popcounted every candidate: `O(n)` words each, for every
+/// branch of a 14,000-block shader, on every `cfg_norm` iteration). A set that
+/// is not a chain (a block that cannot reach the exit keeps the fixpoint's
+/// everything-set) takes the size rule.
 pub(crate) fn immediate_postdom(
+    post: &[Vec<u64>],
+    i: usize,
+    exclude: Option<&BTreeSet<usize>>,
+) -> Option<usize> {
+    let n = post.len();
+    let set = post.get(i)?;
+    let mut best: Option<usize> = None;
+    for (w, &word) in set.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let cand = w * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if cand >= n {
+                break;
+            }
+            if cand == i || exclude.is_some_and(|ex| ex.contains(&cand)) {
+                continue;
+            }
+            let Some(b) = best else {
+                best = Some(cand);
+                continue;
+            };
+            match (bit_is_set(&post[b], cand), bit_is_set(&post[cand], b)) {
+                // `cand` post-dominates `best`: `best` is nearer.
+                (true, false) => {}
+                (false, true) => best = Some(cand),
+                _ => return immediate_postdom_by_size(post, i, exclude),
+            }
+        }
+    }
+    best
+}
+
+/// [`immediate_postdom`] by the size of each candidate's set.
+pub(crate) fn immediate_postdom_by_size(
     post: &[Vec<u64>],
     i: usize,
     exclude: Option<&BTreeSet<usize>>,
