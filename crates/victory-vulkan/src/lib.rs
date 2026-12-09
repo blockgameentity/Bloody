@@ -68,6 +68,7 @@ pub mod sanitize_publish;
 pub mod shader_stats;
 pub mod sparse_window;
 pub mod view_kind;
+pub mod view_shape;
 pub mod signature;
 pub mod staging;
 pub mod stats;

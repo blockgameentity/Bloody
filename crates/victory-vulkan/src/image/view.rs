@@ -266,6 +266,83 @@ impl ImageView {
         })
     }
 
+    /// The view format and usage [`ImageView::cast_for_dxgi`] would build, or
+    /// `None` when `view_dxgi` is the image's own format or cannot alias it.
+    pub fn cast_plan(
+        device: &Device,
+        image: &Image,
+        base_mip: u32,
+        view_dxgi: u32,
+        storage: bool,
+    ) -> Option<(vk::Format, vk::ImageUsageFlags)> {
+        if view_dxgi == 0 {
+            return None;
+        }
+        let d = image.description();
+        if base_mip >= d.mips {
+            return None;
+        }
+        let vf = crate::format::from_console(view_dxgi)?;
+        if vf == d.format {
+            return None;
+        }
+        if !(d.mutable_format || d.block_view_compatible)
+            || !crate::format::view_format_compatible(d.format, vf)
+        {
+            return None;
+        }
+        let features = device.optimal_format_features(vf);
+        if storage {
+            if !d.usage.contains(vk::ImageUsageFlags::STORAGE)
+                || !features.contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+            {
+                return None;
+            }
+            Some((vf, vk::ImageUsageFlags::STORAGE))
+        } else {
+            if !features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE) {
+                return None;
+            }
+            Some((vf, vk::ImageUsageFlags::SAMPLED))
+        }
+    }
+
+    /// An arrayed (or otherwise explicitly typed) view: `view_type` over
+    /// exactly `range` (aspect, mips and layers are the caller's, no
+    /// normalisation), with an optional usage subset and swizzle. The caller
+    /// has checked the range against the image and the view type against the
+    /// tag it stamps (`view_shape::resolve`).
+    pub fn shaped(
+        device: &Device,
+        image: &Image,
+        view_type: vk::ImageViewType,
+        range: vk::ImageSubresourceRange,
+        format: vk::Format,
+        components: vk::ComponentMapping,
+        usage: Option<vk::ImageUsageFlags>,
+    ) -> Result<ImageView, String> {
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default();
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(image.handle())
+            .view_type(view_type)
+            .format(format)
+            .components(components)
+            .subresource_range(range);
+        if let Some(usage) = usage {
+            usage_info = usage_info.usage(usage);
+            info.p_next = std::ptr::from_mut(&mut usage_info).cast();
+        }
+        // SAFETY: the image is live (borrowed), `usage_info` outlives the call
+        // and the caller checked the range against the image's layers/mips.
+        let view = unsafe { device.device().create_image_view(&info, None) }
+            .map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))?;
+        crate::view_shape::note_shaped_view();
+        Ok(ImageView {
+            device: device.device().clone(),
+            view,
+        })
+    }
+
     /// Creates a format-cast view for a typed DXGI view format (`view_dxgi`) on
     /// a mutable color image, restricting view usage to `STORAGE` (when
     /// `storage == true`) or `SAMPLED` (when `storage == false`) so no VUIDs

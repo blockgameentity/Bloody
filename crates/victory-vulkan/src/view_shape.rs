@@ -1,0 +1,382 @@
+//! From a D3D12 SRV / UAV description to the tag a shader checks, the
+//! `VkImageViewType` that matches it and the layers the view covers.
+//!
+//! The emitter picks an `OpTypeImage` from the MIMG `dim` field and checks the
+//! 3-bit tag in the descriptor (`view_kind`); a view whose type disagrees with
+//! the tag it was stamped under is undefined and can hang the GPU. Everything
+//! here is pure: the host asks [`resolve`] once per view, builds the view the
+//! answer names, and stamps `shape.tag_for(kind)`, so the two cannot differ.
+//! Cubes are layered 2D arrays (face = layer; cube arrays at `6 * cube + face`).
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use ash::vk;
+
+use crate::pipeline::{
+    IMAGE_DIM_1D, IMAGE_DIM_1D_ARRAY, IMAGE_DIM_2D, IMAGE_DIM_2D_ARRAY, IMAGE_DIM_2D_MS,
+    IMAGE_DIM_2D_MS_ARRAY, IMAGE_DIM_3D, IMAGE_DIM_MASK,
+};
+use crate::view_kind::{tag_for_view_dimension, view_type_for_tag};
+
+/// The kind of image behind a view (`VkImageType`), as far as view shapes care.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImageKind {
+    /// `TYPE_1D`.
+    D1,
+    /// `TYPE_2D`.
+    D2,
+    /// `TYPE_3D`.
+    D3,
+}
+
+impl ImageKind {
+    /// From a D3D12 resource dimension (`2` 1D, `3` 2D, `4` 3D; else 2D).
+    pub fn from_resource_dimension(dimension: u32) -> ImageKind {
+        match dimension {
+            2 => ImageKind::D1,
+            4 => ImageKind::D3,
+            _ => ImageKind::D2,
+        }
+    }
+
+    /// The tag a plain (non-arrayed) view of this kind carries.
+    pub fn plain_tag(self) -> u32 {
+        match self {
+            ImageKind::D1 => IMAGE_DIM_1D,
+            ImageKind::D2 => IMAGE_DIM_2D,
+            ImageKind::D3 => IMAGE_DIM_3D,
+        }
+    }
+
+    /// The view type a plain view of this kind has (`Description::view_type`).
+    pub fn plain_view_type(self) -> vk::ImageViewType {
+        match self {
+            ImageKind::D1 => vk::ImageViewType::TYPE_1D,
+            ImageKind::D2 => vk::ImageViewType::TYPE_2D,
+            ImageKind::D3 => vk::ImageViewType::TYPE_3D,
+        }
+    }
+}
+
+/// What a view is asked to be, read from the D3D12 SRV / UAV description.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Request {
+    /// The D3D12 `ViewDimension`.
+    pub view_dimension: u32,
+    /// First array slice (SRV cube array: `First2DArrayFace`).
+    pub first: u32,
+    /// Array size in slices (cubes count 6 per cube); `0` for non-arrayed views.
+    pub count: u32,
+}
+
+/// The shape of a view a descriptor slot names: the tag the shader checks and
+/// the layers the `VkImageView` covers. [`ViewShape::PLAIN`] is the view every
+/// image always had (its own type, one layer); arrays and cubes are the rest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ViewShape {
+    /// Tag in bits 28..=30 (`IMAGE_DIM_MASK`); `0` for [`ViewShape::PLAIN`].
+    pub tag: u32,
+    /// First array layer of the view.
+    pub first_layer: u32,
+    /// Layers of the view (cube: 6 per cube, face-major).
+    pub layers: u32,
+}
+
+/// Limits of [`ViewShape::key`]'s packing.
+const KEY_FIRST_BITS: u32 = 13;
+const KEY_LAYER_BITS: u32 = 16;
+
+impl ViewShape {
+    /// The image's own view of its first layer, tagged as before.
+    pub const PLAIN: ViewShape = ViewShape { tag: 0, first_layer: 0, layers: 0 };
+
+    /// Whether this is the plain view.
+    pub fn is_plain(self) -> bool {
+        self.layers == 0
+    }
+
+    /// The tag to stamp for a view of `kind`: this shape's, or the image's own.
+    pub fn tag_for(self, kind: ImageKind) -> u32 {
+        if self.is_plain() { kind.plain_tag() } else { self.tag & IMAGE_DIM_MASK }
+    }
+
+    /// The `VkImageViewType` the view of `kind` must have.
+    pub fn view_type_for(self, kind: ImageKind) -> vk::ImageViewType {
+        if self.is_plain() { kind.plain_view_type() } else { view_type_for_tag(self.tag) }
+    }
+
+    /// Whether a view of this shape can be built over an image of `kind` with
+    /// `layers` layers: a non-plain shape, the image type its tag names, and a
+    /// layer range inside the image.
+    pub fn fits(self, kind: ImageKind, layers: u32) -> bool {
+        !self.is_plain()
+            && self.first_layer.saturating_add(self.layers) <= layers
+            && match self.view_type_for(kind) {
+                vk::ImageViewType::TYPE_2D_ARRAY => kind == ImageKind::D2,
+                vk::ImageViewType::TYPE_1D_ARRAY => kind == ImageKind::D1,
+                _ => false,
+            }
+    }
+
+    /// One cache key for `(view_dxgi, shape)`: just `view_dxgi` when plain, so
+    /// a cache that has only ever held plain views keys exactly as before.
+    pub fn key(self, view_dxgi: u32) -> u64 {
+        if self.is_plain() {
+            return u64::from(view_dxgi);
+        }
+        let tag = u64::from(self.tag >> 28) & 7;
+        let first = u64::from(self.first_layer) & ((1 << KEY_FIRST_BITS) - 1);
+        let layers = u64::from(self.layers) & ((1 << KEY_LAYER_BITS) - 1);
+        u64::from(view_dxgi)
+            | first << 32
+            | layers << (32 + KEY_FIRST_BITS)
+            | tag << (32 + KEY_FIRST_BITS + KEY_LAYER_BITS)
+    }
+}
+
+/// Reads the shape a D3D12 SRV (`unordered = false`) or UAV description asks
+/// for. Word 0 is the format, word 1 the `ViewDimension`; the union starts at
+/// word 4 for an SRV (after `Shader4ComponentMapping` and padding) and word 2
+/// for a UAV. A description too short to say is a plain 2D view.
+pub fn request(unordered: bool, view: &[u32]) -> Request {
+    let at = |i: usize| view.get(i).copied();
+    let dimension = at(1).unwrap_or(4);
+    let (first, count) = match (unordered, dimension) {
+        (false, 3 | 5) => (at(6), at(7)),
+        (false, 7) => (at(4), at(5)),
+        (false, 9) => (Some(0), Some(6)),
+        (false, 10) => (at(6), at(7).map(|n| n.saturating_mul(6))),
+        (true, 3 | 5) => (at(3), at(4)),
+        _ => (Some(0), Some(0)),
+    };
+    match (first, count) {
+        (Some(first), Some(count)) => Request { view_dimension: dimension, first, count },
+        // An array view whose fields are missing cannot be trusted.
+        _ => Request { view_dimension: 4, first: 0, count: 0 },
+    }
+}
+
+/// Why a requested shape became the plain view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fallback {
+    /// Multisampled view: this backend's images are single-sampled.
+    Multisampled,
+    /// The image has too few layers (or the range does not fit the key).
+    Layers,
+    /// The image is not of the kind the view needs (a 2D array view of a 1D or
+    /// 3D image, a 1D array view of a 2D image).
+    Kind,
+}
+
+/// Resolves a request against the image that will back it: the shape to build
+/// and stamp, and why it fell back to [`ViewShape::PLAIN`] when it did. The
+/// shape returned is always one the image can serve, so a stamped tag and the
+/// created view type cannot disagree.
+pub fn resolve(req: Request, kind: ImageKind, image_layers: u32) -> (ViewShape, Option<Fallback>) {
+    let tag = tag_for_view_dimension(req.view_dimension);
+    let layers_ok = |first: u32, count: u32| -> Option<ViewShape> {
+        let rest = image_layers.saturating_sub(first);
+        // `0` and `-1` sizes mean "to the end" for the plain array dimensions.
+        let count = if matches!(req.view_dimension, 3 | 5) && (count == 0 || count == u32::MAX) {
+            rest
+        } else {
+            count
+        };
+        (count > 0
+            && first < image_layers
+            && count <= rest
+            && first < 1 << KEY_FIRST_BITS
+            && count < 1 << KEY_LAYER_BITS)
+            .then_some(ViewShape { tag, first_layer: first, layers: count })
+    };
+    match tag {
+        IMAGE_DIM_2D_MS | IMAGE_DIM_2D_MS_ARRAY => (ViewShape::PLAIN, Some(Fallback::Multisampled)),
+        IMAGE_DIM_2D_ARRAY | IMAGE_DIM_1D_ARRAY => {
+            let needs = if tag == IMAGE_DIM_1D_ARRAY { ImageKind::D1 } else { ImageKind::D2 };
+            if kind != needs {
+                return (ViewShape::PLAIN, Some(Fallback::Kind));
+            }
+            match layers_ok(req.first, req.count) {
+                Some(shape) => (shape, None),
+                None => (ViewShape::PLAIN, Some(Fallback::Layers)),
+            }
+        }
+        _ => (ViewShape::PLAIN, None),
+    }
+}
+
+static FALLBACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SHAPED_VIEWS: AtomicU64 = AtomicU64::new(0);
+static STAMPED_SHAPES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a fallback ([`resolve`]'s second answer).
+pub fn note_fallback(why: Fallback) {
+    FALLBACKS[why as usize].fetch_add(1, Relaxed);
+}
+
+/// Counts an array / cube `VkImageView` made.
+pub fn note_shaped_view() {
+    SHAPED_VIEWS.fetch_add(1, Relaxed);
+}
+
+/// Counts a non-plain tag stamped into a descriptor.
+pub fn note_stamped_shape() {
+    STAMPED_SHAPES.fetch_add(1, Relaxed);
+}
+
+/// `(name, value)` of the `imgview.*` counters.
+pub fn counts() -> [(&'static str, u64); 5] {
+    [
+        ("fallback_ms", FALLBACKS[Fallback::Multisampled as usize].load(Relaxed)),
+        ("fallback_layers", FALLBACKS[Fallback::Layers as usize].load(Relaxed)),
+        ("fallback_kind", FALLBACKS[Fallback::Kind as usize].load(Relaxed)),
+        ("shaped_views", SHAPED_VIEWS.load(Relaxed)),
+        ("stamped_shapes", STAMPED_SHAPES.load(Relaxed)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view_kind::tag_is_multisampled;
+
+    fn srv(dim: u32, tail: &[u32]) -> Vec<u32> {
+        let mut v = vec![0, dim, 0x1688, 0];
+        v.extend_from_slice(tail);
+        v
+    }
+
+    #[test]
+    fn requests_read_the_srv_and_uav_unions() {
+        let r = request(false, &srv(5, &[0, 5, 2, 3]));
+        assert_eq!((r.view_dimension, r.first, r.count), (5, 2, 3));
+        let r = request(false, &srv(9, &[0, 5]));
+        assert_eq!((r.first, r.count), (0, 6));
+        let r = request(false, &srv(10, &[0, 5, 6, 2]));
+        assert_eq!((r.first, r.count), (6, 12));
+        let r = request(false, &srv(3, &[0, 1, 1, 4]));
+        assert_eq!((r.first, r.count), (1, 4));
+        let r = request(false, &srv(7, &[2, 2]));
+        assert_eq!((r.first, r.count), (2, 2));
+        let r = request(true, &[0, 5, 1, 4, 3, 0]);
+        assert_eq!((r.view_dimension, r.first, r.count), (5, 4, 3));
+        assert_eq!(request(false, &[0, 5, 0, 0, 0]).view_dimension, 4, "too short");
+        assert_eq!(request(false, &[]).view_dimension, 4);
+    }
+
+    #[test]
+    fn resolve_builds_array_and_cube_shapes_and_falls_back_when_it_cannot() {
+        let cube = request(false, &srv(9, &[0, 5]));
+        let (s, f) = resolve(cube, ImageKind::D2, 6);
+        assert_eq!((s.tag, s.first_layer, s.layers, f), (IMAGE_DIM_2D_ARRAY, 0, 6, None));
+        assert_eq!(resolve(cube, ImageKind::D2, 5), (ViewShape::PLAIN, Some(Fallback::Layers)));
+        assert_eq!(resolve(cube, ImageKind::D2, 1), (ViewShape::PLAIN, Some(Fallback::Layers)));
+        assert_eq!(resolve(cube, ImageKind::D3, 6), (ViewShape::PLAIN, Some(Fallback::Kind)));
+        let ca = request(false, &srv(10, &[0, 5, 6, 2]));
+        assert_eq!(resolve(ca, ImageKind::D2, 18).0.layers, 12);
+        assert_eq!(resolve(ca, ImageKind::D2, 17).1, Some(Fallback::Layers));
+        let arr = request(false, &srv(5, &[0, 1, 1, 0xffff_ffff]));
+        let (s, _) = resolve(arr, ImageKind::D2, 4);
+        assert_eq!((s.first_layer, s.layers), (1, 3), "-1 means to the end");
+        let out = request(false, &srv(5, &[0, 1, 3, 2]));
+        assert_eq!(resolve(out, ImageKind::D2, 4).1, Some(Fallback::Layers));
+        let a1 = request(false, &srv(3, &[0, 1, 0, 2]));
+        assert_eq!(resolve(a1, ImageKind::D1, 2).0.tag, IMAGE_DIM_1D_ARRAY);
+        assert_eq!(resolve(a1, ImageKind::D2, 2).1, Some(Fallback::Kind));
+        let ms = request(false, &srv(6, &[0]));
+        assert_eq!(resolve(ms, ImageKind::D2, 1), (ViewShape::PLAIN, Some(Fallback::Multisampled)));
+        let ms_array = request(false, &srv(7, &[0, 2]));
+        assert_eq!(resolve(ms_array, ImageKind::D2, 2).1, Some(Fallback::Multisampled));
+        for dim in [2, 4, 8] {
+            let r = request(false, &srv(dim, &[0, 1]));
+            assert_eq!(resolve(r, ImageKind::D2, 9), (ViewShape::PLAIN, None));
+        }
+    }
+
+    #[test]
+    fn a_resolved_shape_always_agrees_with_its_view_type() {
+        let ranges = [(0u32, 0u32), (0, 1), (1, 1), (0, 6), (6, 12), (3, u32::MAX), (9000, 3)];
+        for dim in 0..=11u32 {
+            for kind in [ImageKind::D1, ImageKind::D2, ImageKind::D3] {
+                for layers in [1u32, 2, 5, 6, 7, 12, 18, 2048] {
+                    for (first, count) in ranges {
+                        let req = Request { view_dimension: dim, first, count };
+                        let (shape, _) = resolve(req, kind, layers);
+                        let tag = shape.tag_for(kind);
+                        assert_eq!(view_type_for_tag(tag), shape.view_type_for(kind), "{dim} {kind:?}");
+                        assert!(!tag_is_multisampled(tag));
+                        if shape.is_plain() {
+                            assert_eq!(tag, kind.plain_tag());
+                        } else {
+                            assert!(matches!(
+                                shape.view_type_for(kind),
+                                vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::TYPE_1D_ARRAY
+                            ));
+                            assert!(shape.first_layer + shape.layers <= layers);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_tell_shapes_ranges_and_formats_apart() {
+        let arr = |tag, first_layer, layers| ViewShape { tag, first_layer, layers };
+        let a = arr(IMAGE_DIM_2D_ARRAY, 0, 6);
+        let keys = [
+            ViewShape::PLAIN.key(0),
+            a.key(0),
+            arr(IMAGE_DIM_2D_ARRAY, 6, 6).key(0),
+            arr(IMAGE_DIM_2D_ARRAY, 0, 12).key(0),
+            arr(IMAGE_DIM_1D_ARRAY, 0, 6).key(0),
+            a.key(42),
+            ViewShape::PLAIN.key(42),
+        ];
+        for (i, x) in keys.iter().enumerate() {
+            for y in &keys[i + 1..] {
+                assert_ne!(x, y);
+            }
+        }
+        assert_eq!(ViewShape::PLAIN.key(42), 42, "a plain key is the format, as before");
+        assert!(ViewShape::PLAIN.is_plain() && !a.is_plain());
+    }
+
+    #[test]
+    fn plain_tags_follow_the_resource_dimension() {
+        assert_eq!(ImageKind::from_resource_dimension(2).plain_tag(), IMAGE_DIM_1D);
+        assert_eq!(ImageKind::from_resource_dimension(3).plain_tag(), IMAGE_DIM_2D);
+        assert_eq!(ImageKind::from_resource_dimension(4).plain_tag(), IMAGE_DIM_3D);
+    }
+}
+
+#[cfg(test)]
+mod fits_tests {
+    use super::*;
+
+    #[test]
+    fn a_shape_fits_only_the_image_kind_its_tag_names_and_its_own_layers() {
+        let s = |tag, first_layer, layers| ViewShape { tag, first_layer, layers };
+        let a2 = s(IMAGE_DIM_2D_ARRAY, 0, 6);
+        assert!(a2.fits(ImageKind::D2, 6));
+        assert!(!a2.fits(ImageKind::D2, 5), "too few layers");
+        assert!(!a2.fits(ImageKind::D1, 6) && !a2.fits(ImageKind::D3, 6));
+        assert!(s(IMAGE_DIM_2D_ARRAY, 6, 6).fits(ImageKind::D2, 12));
+        assert!(!s(IMAGE_DIM_2D_ARRAY, 7, 6).fits(ImageKind::D2, 12));
+        let a1 = s(IMAGE_DIM_1D_ARRAY, 1, 2);
+        assert!(a1.fits(ImageKind::D1, 3) && !a1.fits(ImageKind::D2, 3));
+        assert!(!ViewShape::PLAIN.fits(ImageKind::D2, 9), "plain views are not shaped");
+    }
+
+    #[test]
+    fn every_resolved_shape_fits_its_image() {
+        for dim in 0..=11u32 {
+            for kind in [ImageKind::D1, ImageKind::D2, ImageKind::D3] {
+                for layers in [1u32, 6, 12] {
+                    let (shape, _) = resolve(Request { view_dimension: dim, first: 0, count: 6 }, kind, layers);
+                    assert!(shape.is_plain() || shape.fits(kind, layers));
+                }
+            }
+        }
+    }
+}

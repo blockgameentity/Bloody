@@ -8,6 +8,7 @@ fn want(addr: u64) -> Want {
         first: 0,
         plane: crate::target::Plane::Default,
         view_dxgi: 0,
+        shape: victory_vulkan::view_shape::ViewShape::PLAIN,
         expect_dev_addr: true,
     }
 }

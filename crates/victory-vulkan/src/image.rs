@@ -24,11 +24,13 @@ use crate::device::Device;
 
 mod description;
 mod view;
+mod view_shaped;
 
 pub use description::{
     Description, block_view_format, default_usage, detile_view_bytes, detile_view_format,
 };
 pub use view::{ImageView, Sampler, SamplerDescription};
+pub use view_shaped::ViewPlane;
 
 use description::supported_usage;
 

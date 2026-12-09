@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
+use victory_vulkan::view_shape::ViewShape;
 
 use super::made::uploaded_with_phys;
 use super::phys_cache::{self, PhysDescKey, PhysKey};
@@ -65,6 +66,7 @@ fn insert_aliased_target(
     mip_shift: u32,
     base: u32,
     plane: Plane,
+    shape: ViewShape,
     frame: u64,
 ) -> Option<u64> {
     let img_desc = tracked.image.description();
@@ -79,6 +81,7 @@ fn insert_aliased_target(
         stencil_view,
         firsts: Vec::new(),
         format_views: Vec::new(),
+        shaped: Vec::new(),
         from,
         mip_shift,
         last_used_frame: AtomicU64::new(frame),
@@ -103,7 +106,7 @@ fn insert_aliased_target(
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
-    view_from(device, target, base, plane, 0)
+    view_from(device, target, base, plane, 0, shape)
 }
 
 /// Returns `(view_raw, shader_read_only)` for a `View::Placed` 2D texture at
@@ -116,6 +119,7 @@ pub(crate) fn sampled_placed_view(
     first: u32,
     plane: Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> Option<(u64, bool)> {
     if addr < 0x10000 {
         return None;
@@ -135,7 +139,7 @@ pub(crate) fn sampled_placed_view(
             if target.from <= base {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
                 let sro = !target.image.is_general();
-                return view_from(device, target, base, plane, view_dxgi).map(|raw| (raw, sro));
+                return view_from(device, target, base, plane, view_dxgi, shape).map(|raw| (raw, sro));
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
@@ -182,6 +186,7 @@ pub(crate) fn sampled_placed_view(
             cached_shift,
             base,
             plane,
+            shape,
             frame,
         )
     {
@@ -242,7 +247,7 @@ pub(crate) fn sampled_placed_view(
         target.from = base;
         target.mip_shift = mip_shift;
         let sro = !target.image.is_general();
-        (view_from(device, target, base, plane, view_dxgi)?, sro)
+        (view_from(device, target, base, plane, view_dxgi, shape)?, sro)
     };
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
@@ -267,10 +272,14 @@ fn view_from(
     base: u32,
     plane: Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> Option<u64> {
     let rel = base.saturating_sub(target.mip_shift);
+    if !shape.is_plain() {
+        return super::shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape);
+    }
     if plane == Plane::Default && view_dxgi != 0 {
-        return super::storage::cast_or_default_view(device, target, rel, view_dxgi, false);
+        return super::storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape);
     }
     view_from_rel(device, target, rel, plane)
 }

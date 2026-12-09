@@ -411,6 +411,11 @@ impl Drop for RetiredTarget {
             for &(_, _, ref view) in &self.0.firsts {
                 crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
             }
+            for (key, view) in &self.0.shaped {
+                if !key.2 {
+                    crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                }
+            }
             for &(_, storage, _, ref view) in &self.0.format_views {
                 if !storage {
                     crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
@@ -421,6 +426,11 @@ impl Drop for RetiredTarget {
             crate::pipeline::vulkan::clear_storage_slot_if(slot, whole_raw);
             for &(_, _, ref view) in &self.0.firsts {
                 crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+            }
+            for (key, view) in &self.0.shaped {
+                if key.2 {
+                    crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+                }
             }
             for &(_, storage, _, ref view) in &self.0.format_views {
                 if storage {

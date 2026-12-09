@@ -72,6 +72,7 @@ impl super::Target {
             || self.depth_view.as_ref().is_some_and(|v| v.raw() == view_raw)
             || self.stencil_view.as_ref().is_some_and(|v| v.raw() == view_raw)
             || self.firsts.iter().any(|(_, _, v)| v.raw() == view_raw)
+            || self.shaped.iter().any(|(_, v)| v.raw() == view_raw)
             || self.format_views.iter().any(|(_, _, _, v)| v.raw() == view_raw)
     }
 }

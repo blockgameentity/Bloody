@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
 use crate::resource::ResourceDesc;
+use victory_vulkan::view_shape::ViewShape;
 
 /// Set 2 is split into two disjoint rings matching Set 1:
 /// ordinary UAVs (`View::Unordered`) take `1..STORAGE_PLACED_BASE`,
@@ -18,11 +19,11 @@ use crate::resource::ResourceDesc;
 pub(crate) const STORAGE_PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
 
 /// By resource handle: `(view_dxgi, set2_slot, desc)` entries.
-type StorageEntries = SmallVec<[(u32, u32, Option<ResourceDesc>); 2]>;
+type StorageEntries = SmallVec<[(u64, u32, Option<ResourceDesc>); 2]>;
 static STORAGE_SLOTS: Mutex<Option<HashMap<usize, StorageEntries>>> = Mutex::new(None);
 
 /// By placed address: `(first_mip, view_dxgi, set2_slot, desc)` entries.
-type StoragePlacedEntries = SmallVec<[(u32, u32, u32, ResourceDesc); 2]>;
+type StoragePlacedEntries = SmallVec<[(u32, u64, u32, ResourceDesc); 2]>;
 static STORAGE_PLACED_SLOTS: Mutex<Option<HashMap<u64, StoragePlacedEntries>>> = Mutex::new(None);
 
 /// Raw `VkImageView` currently stored in each Set 2 slot (`1..SAMPLED_COUNT`).
@@ -76,10 +77,11 @@ pub(crate) fn forget_storage_slots(key: usize) {
 /// Binds a real title UAV texture (`resource`, `view_dxgi`) into Descriptor
 /// Set 2 (`STORAGE_IMAGE`) and returns its slot (`1..STORAGE_PLACED_BASE`),
 /// or `0` if the resource cannot be bound as a storage image.
-pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32) -> u32 {
+pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32, shape: ViewShape) -> u32 {
     if resource == 0 {
         return 0;
     }
+    let view_key = shape.key(view_dxgi);
     let now = crate::resource::description_of(resource as crate::object::This);
     {
         let mut guard = STORAGE_SLOTS.lock();
@@ -91,7 +93,7 @@ pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32) -> u32 {
                 }
                 drop(guard);
                 crate::target::retire(resource);
-            } else if let Some(&(_, slot, _)) = entries.iter().find(|&&(f, _, _)| f == view_dxgi) {
+            } else if let Some(&(_, slot, _)) = entries.iter().find(|&&(f, _, _)| f == view_key) {
                 drop(guard);
                 crate::target::touch(resource);
                 return slot;
@@ -105,7 +107,7 @@ pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32) -> u32 {
         return 0;
     };
     let Some(view_raw) =
-        crate::target::storage_view(recorder.device(), resource as crate::object::This, view_dxgi)
+        crate::target::storage_view(recorder.device(), resource as crate::object::This, view_dxgi, shape)
     else {
         return 0;
     };
@@ -121,10 +123,10 @@ pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32) -> u32 {
     {
         let mut guard = STORAGE_SLOTS.lock();
         let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
-        if let Some(existing) = entries.iter_mut().find(|(f, _, _)| *f == view_dxgi) {
-            *existing = (view_dxgi, slot, now);
+        if let Some(existing) = entries.iter_mut().find(|(f, _, _)| *f == view_key) {
+            *existing = (view_key, slot, now);
         } else {
-            entries.push((view_dxgi, slot, now));
+            entries.push((view_key, slot, now));
         }
     }
     if said_storage_bind() {
@@ -146,10 +148,12 @@ pub(crate) fn bind_storage_placed(
     desc: &ResourceDesc,
     first: u32,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> u32 {
     if addr < 0x10000 {
         return 0;
     }
+    let view_key = shape.key(view_dxgi);
     {
         let mut guard = STORAGE_PLACED_SLOTS.lock();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&addr)) {
@@ -161,7 +165,7 @@ pub(crate) fn bind_storage_placed(
                 drop(guard);
                 crate::target::retire(addr as usize);
             } else if let Some(&(_, _, slot, _)) =
-                entries.iter().find(|&&(f, v, _, _)| f == first && v == view_dxgi)
+                entries.iter().find(|&&(f, v, _, _)| f == first && v == view_key)
             {
                 drop(guard);
                 crate::target::touch(addr as usize);
@@ -176,7 +180,7 @@ pub(crate) fn bind_storage_placed(
         return 0;
     };
     let Some(view_raw) =
-        crate::target::storage_placed_view(recorder.device(), addr, desc, first, view_dxgi)
+        crate::target::storage_placed_view(recorder.device(), addr, desc, first, view_dxgi, shape)
     else {
         return 0;
     };
@@ -196,11 +200,11 @@ pub(crate) fn bind_storage_placed(
         let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
         if let Some(existing) = entries
             .iter_mut()
-            .find(|(f, v, _, _)| *f == first && *v == view_dxgi)
+            .find(|(f, v, _, _)| *f == first && *v == view_key)
         {
-            *existing = (first, view_dxgi, slot, *desc);
+            *existing = (first, view_key, slot, *desc);
         } else {
-            entries.push((first, view_dxgi, slot, *desc));
+            entries.push((first, view_key, slot, *desc));
         }
     }
     if said_storage_bind() {
@@ -226,14 +230,14 @@ fn said_storage_bind() -> bool {
 pub(crate) fn test_seed_storage_slot(resource: usize, view_dxgi: u32, slot: u32, desc: Option<ResourceDesc>) {
     let mut guard = STORAGE_SLOTS.lock();
     let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
-    entries.push((view_dxgi, slot, desc));
+    entries.push((u64::from(view_dxgi), slot, desc));
 }
 
 #[cfg(test)]
 pub(crate) fn test_seed_storage_placed_slot(addr: u64, first: u32, view_dxgi: u32, slot: u32, desc: ResourceDesc) {
     let mut guard = STORAGE_PLACED_SLOTS.lock();
     let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
-    entries.push((first, view_dxgi, slot, desc));
+    entries.push((first, u64::from(view_dxgi), slot, desc));
 }
 
 #[cfg(test)]

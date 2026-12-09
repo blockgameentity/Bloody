@@ -87,24 +87,24 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     let r32_float = crate::resource::ResourceDesc::sampled(41, 256, 256);
     let r32_typeless = crate::resource::ResourceDesc::sampled(39, 240, 135).with_mips_and_flags(1, 0x4);
     let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
-    assert_eq!(encode_tex_slot(0, Some(&r32_uint), Plane::Default, 0), 0);
-    assert_eq!(encode_tex_slot(0, Some(&d32_s8), Plane::Stencil, 22), 0);
-    assert_eq!(encode_tex_slot(17, Some(&r32_uint), Plane::Default, 0), 17 | bit);
-    assert_eq!(encode_tex_slot(17, Some(&r16_uint), Plane::Default, 0), 17 | bit);
-    assert_eq!(encode_tex_slot(17, Some(&r8_uint), Plane::Default, 0), 17 | bit);
-    assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm), Plane::Default, 0), 17);
-    assert_eq!(encode_tex_slot(17, Some(&r32_float), Plane::Default, 0), 17);
-    assert_eq!(encode_tex_slot(17, None, Plane::Default, 0), 17);
+    assert_eq!(encode_tex_slot(0, Some(&r32_uint), Plane::Default, 0, ViewShape::PLAIN), 0);
+    assert_eq!(encode_tex_slot(0, Some(&d32_s8), Plane::Stencil, 22, ViewShape::PLAIN), 0);
+    assert_eq!(encode_tex_slot(17, Some(&r32_uint), Plane::Default, 0, ViewShape::PLAIN), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&r16_uint), Plane::Default, 0, ViewShape::PLAIN), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&r8_uint), Plane::Default, 0, ViewShape::PLAIN), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm), Plane::Default, 0, ViewShape::PLAIN), 17);
+    assert_eq!(encode_tex_slot(17, Some(&r32_float), Plane::Default, 0, ViewShape::PLAIN), 17);
+    assert_eq!(encode_tex_slot(17, None, Plane::Default, 0, ViewShape::PLAIN), 17);
     // Typeless R32_TYPELESS (39) viewed as R32_UINT (42) sets UINT_IMAGE_BIT;
     // viewed as R32_FLOAT (41) or default (0) stays float.
-    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 42), 19 | bit);
-    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 41), 19);
-    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 0), 19);
-    assert_eq!(encode_tex_slot(19, None, Plane::Default, 42), 19 | bit);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 42, ViewShape::PLAIN), 19 | bit);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 41, ViewShape::PLAIN), 19);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 0, ViewShape::PLAIN), 19);
+    assert_eq!(encode_tex_slot(19, None, Plane::Default, 42, ViewShape::PLAIN), 19 | bit);
     // Combined D32S8 target: Depth SRV stays float, Stencil SRV sets UINT_IMAGE_BIT.
-    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21), 23);
-    assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22), 24 | bit);
-    assert_eq!(encode_tex_slot(25, None, Plane::Stencil, 22), 25 | bit);
+    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21, ViewShape::PLAIN), 23);
+    assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22, ViewShape::PLAIN), 24 | bit);
+    assert_eq!(encode_tex_slot(25, None, Plane::Stencil, 22, ViewShape::PLAIN), 25 | bit);
     // UAV MipSlice extraction for TEXTURE2D (4), TEXTURE2DARRAY (5), and TEXTURE3D (8).
     assert_eq!(uav_first_mip(&[42, 4, 3, 0]), 3);
     assert_eq!(uav_first_mip(&[42, 5, 2, 0]), 2);
@@ -116,10 +116,10 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     let tex1d = rgba8_unorm.with_dimension(2);
     let tex3d = rgba8_unorm.with_dimension(4);
     let tex3d_u = r32_uint.with_dimension(4);
-    assert_eq!(encode_tex_slot(31, Some(&tex1d), Plane::Default, 0), 31 | d1);
-    assert_eq!(encode_tex_slot(32, Some(&tex3d), Plane::Default, 0), 32 | d3);
-    assert_eq!(encode_tex_slot(33, Some(&tex3d_u), Plane::Default, 0), 33 | d3 | bit);
-    assert_eq!(encode_tex_slot(0, Some(&tex3d), Plane::Default, 0), 0);
+    assert_eq!(encode_tex_slot(31, Some(&tex1d), Plane::Default, 0, ViewShape::PLAIN), 31 | d1);
+    assert_eq!(encode_tex_slot(32, Some(&tex3d), Plane::Default, 0, ViewShape::PLAIN), 32 | d3);
+    assert_eq!(encode_tex_slot(33, Some(&tex3d_u), Plane::Default, 0, ViewShape::PLAIN), 33 | d3 | bit);
+    assert_eq!(encode_tex_slot(0, Some(&tex3d), Plane::Default, 0, ViewShape::PLAIN), 0);
 }
 
 #[test]
@@ -242,4 +242,29 @@ fn placed_texture_with_zero_dev_addr_owes_if_readable_and_retries_if_unmapped() 
     crate::descriptor::test_record(base2, View::Placed(false, res_words, view_words));
     assert_eq!(stamp_slot(base2), Stamp::Retry);
     retire_imports(unmapped, 4096);
+}
+
+#[test]
+fn encode_tex_slot_stamps_the_resolved_shape_and_resolved_shape_falls_back_without_layers() {
+    use victory_vulkan::pipeline::IMAGE_DIM_2D_ARRAY;
+    use crate::target::Plane;
+    // A 2D texture of 6 slices and an SRV with ViewDimension CUBE (9).
+    let mut cube_tex = crate::resource::ResourceDesc::sampled(71, 64, 64);
+    cube_tex.set_array_size_for_test(6);
+    let mut words = [0u32; 10];
+    words[1] = 9;
+    let shape = resolved_shape(false, Some(&words), Some(&cube_tex));
+    assert_eq!((shape.tag, shape.first_layer, shape.layers), (IMAGE_DIM_2D_ARRAY, 0, 6));
+    assert_eq!(encode_tex_slot(5, Some(&cube_tex), Plane::Default, 0, shape), 5 | IMAGE_DIM_2D_ARRAY);
+    // The same view of a one-slice texture is the plain 2D view, tag 0.
+    let flat = crate::resource::ResourceDesc::sampled(71, 64, 64);
+    let shape = resolved_shape(false, Some(&words), Some(&flat));
+    assert!(shape.is_plain());
+    assert_eq!(encode_tex_slot(5, Some(&flat), Plane::Default, 0, shape), 5);
+    // Multisampled views are never stamped.
+    words[1] = 6;
+    assert!(resolved_shape(false, Some(&words), Some(&cube_tex)).is_plain());
+    // A plain 2D view is untouched.
+    words[1] = 4;
+    assert!(resolved_shape(false, Some(&words), Some(&cube_tex)).is_plain());
 }

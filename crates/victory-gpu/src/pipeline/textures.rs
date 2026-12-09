@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
 use crate::target::Plane;
+use victory_vulkan::view_shape::ViewShape;
 
 /// Set 1 is split in two disjoint rings: ordinary textures take `1..PLACED_BASE`,
 /// `View::Placed` ones `PLACED_BASE..SAMPLED_COUNT`. They used to overlap on
@@ -19,12 +20,12 @@ use crate::target::Plane;
 /// `victory_vulkan::stats` counts any reuse in flight).
 const PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
 
-type SlotEntries = SmallVec<[(Plane, u32, u32, Option<(usize, crate::resource::ResourceDesc)>); 2]>;
+type SlotEntries = SmallVec<[(Plane, u64, u32, Option<(usize, crate::resource::ResourceDesc)>); 2]>;
 static SLOTS: Mutex<Option<HashMap<usize, SlotEntries>>> = Mutex::new(None);
 
 /// By address: `(first_mip, plane, view_dxgi, set1_slot, desc)` pairs cached for
 /// `addr`, so multiple mip-shifted, plane, or typed views share one `VkImage`.
-type PlacedEntries = SmallVec<[(u32, Plane, u32, u32, crate::resource::ResourceDesc); 2]>;
+type PlacedEntries = SmallVec<[(u32, Plane, u64, u32, crate::resource::ResourceDesc); 2]>;
 static PLACED_SLOTS: Mutex<Option<HashMap<u64, PlacedEntries>>> = Mutex::new(None);
 
 /// Raw `VkImageView` currently stored in each Set 1 slot (`1..SAMPLED_COUNT`).
@@ -82,11 +83,12 @@ pub(crate) fn forget_texture_slots(key: usize) {
 /// Binds a real title texture (`resource`, `plane`, `view_dxgi`) into Descriptor
 /// Set 1 and returns its Set 1 slot index (`1..PLACED_BASE`), or `0` (stand-in
 /// white texture) if the resource cannot be bound.
-pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32) -> u32 {
+pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32, shape: ViewShape) -> u32 {
     if resource == 0 {
         return 0;
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
+    let view_key = shape.key(cache_dxgi);
     let now = crate::resource::texture_memory(resource as crate::object::This)
         .map(|(ptr, desc)| (ptr as usize, desc));
     {
@@ -100,7 +102,7 @@ pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32
                 drop(guard);
                 crate::target::retire(resource);
             } else if let Some(&(_, _, slot, _)) =
-                entries.iter().find(|&&(p, f, _, _)| p == plane && f == cache_dxgi)
+                entries.iter().find(|&&(p, f, _, _)| p == plane && f == view_key)
             {
                 drop(guard);
                 crate::target::touch(resource);
@@ -124,6 +126,7 @@ pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32
         resource as crate::object::This,
         plane,
         cache_dxgi,
+        shape,
     ) else {
         return 0;
     };
@@ -146,11 +149,11 @@ pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32
         let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
         if let Some(existing) = entries
             .iter_mut()
-            .find(|(p, f, _, _)| *p == plane && *f == cache_dxgi)
+            .find(|(p, f, _, _)| *p == plane && *f == view_key)
         {
-            *existing = (plane, cache_dxgi, slot, now);
+            *existing = (plane, view_key, slot, now);
         } else {
-            entries.push((plane, cache_dxgi, slot, now));
+            entries.push((plane, view_key, slot, now));
         }
     }
     if said_bind() {
@@ -179,11 +182,13 @@ pub(crate) fn placed_texture_cached(
     first: u32,
     plane: Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> Option<u32> {
     if addr < 0x10000 {
         return None;
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
+    let view_key = shape.key(cache_dxgi);
     let mut map = PLACED_SLOTS.lock();
     let entries = map.as_ref()?.get(&addr)?;
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
@@ -197,7 +202,7 @@ pub(crate) fn placed_texture_cached(
     }
     let &(_, _, _, slot, _) = entries
         .iter()
-        .find(|&&(f, p, v, _, _)| f == first && p == plane && v == cache_dxgi)?;
+        .find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key)?;
     drop(map);
     crate::target::touch(addr as usize);
     victory_vulkan::stats::slot_named(slot);
@@ -212,10 +217,11 @@ pub(crate) fn bind_placed_texture(
     first: u32,
     plane: Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> u32 {
     let _t = crate::counters::time(crate::counters::Stage::BindPlaced);
-    placed_texture_cached(addr, desc, first, plane, view_dxgi)
-        .unwrap_or_else(|| make_placed_texture(addr, desc, first, plane, view_dxgi))
+    placed_texture_cached(addr, desc, first, plane, view_dxgi, shape)
+        .unwrap_or_else(|| make_placed_texture(addr, desc, first, plane, view_dxgi, shape))
 }
 
 /// The image and the slot of [`bind_placed_texture`] when there is none yet:
@@ -226,11 +232,13 @@ pub(crate) fn make_placed_texture(
     first: u32,
     plane: Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> u32 {
     if addr < 0x10000 {
         return 0;
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
+    let view_key = shape.key(cache_dxgi);
     static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
     let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
         return 0;
@@ -245,6 +253,7 @@ pub(crate) fn make_placed_texture(
         first,
         plane,
         cache_dxgi,
+        shape,
     ) else {
         return 0;
     };
@@ -264,11 +273,11 @@ pub(crate) fn make_placed_texture(
         let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
         if let Some(existing) = entries
             .iter_mut()
-            .find(|(f, p, v, _, _)| *f == first && *p == plane && *v == cache_dxgi)
+            .find(|(f, p, v, _, _)| *f == first && *p == plane && *v == view_key)
         {
-            *existing = (first, plane, cache_dxgi, slot, *desc);
+            *existing = (first, plane, view_key, slot, *desc);
         } else {
-            entries.push((first, plane, cache_dxgi, slot, *desc));
+            entries.push((first, plane, view_key, slot, *desc));
         }
     }
     if said_bind() {
@@ -299,7 +308,7 @@ pub(crate) fn test_seed_sampled_slot_with(
 ) {
     let mut guard = SLOTS.lock();
     let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
-    entries.push((plane, view_dxgi, slot, mem_key));
+    entries.push((plane, u64::from(view_dxgi), slot, mem_key));
 }
 
 #[cfg(test)]

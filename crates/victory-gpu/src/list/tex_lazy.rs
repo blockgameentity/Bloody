@@ -68,6 +68,8 @@ pub(super) struct Want {
     pub plane: crate::target::Plane,
     /// Typed DXGI view format (`view_words[0]`, `0` = resource default).
     pub view_dxgi: u32,
+    /// The array / cube shape of the view (`stamp::resolved_shape`).
+    pub shape: victory_vulkan::view_shape::ViewShape,
     /// Whether the descriptor slot carries a non-zero device address at `+16`.
     /// Placed textures whose host memory is CPU-readable can be bound into
     /// Set 1 even when `dev_addr == 0` (`image_sample` only reads `word6`).
@@ -515,6 +517,7 @@ fn make(slot: u64, want: Want) {
             want.first,
             want.plane,
             want.view_dxgi,
+            want.shape,
         )
     } else {
         0
@@ -543,6 +546,7 @@ fn make(slot: u64, want: Want) {
                     Some(&want.desc),
                     want.plane,
                     want.view_dxgi,
+                    want.shape,
                 );
                 if cas_slot_from_owed(slot, encoded) {
                     Finish::Write

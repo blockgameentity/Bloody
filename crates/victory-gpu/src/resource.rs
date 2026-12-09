@@ -159,6 +159,16 @@ impl ResourceDesc {
         self.dimension
     }
 
+    /// Array layers of the image this becomes (`1` for 3D and buffers).
+    pub(crate) fn array_layers(&self) -> u32 {
+        if self.dimension == 4 { 1 } else { u32::from(self.depth_or_array_size).max(1) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_array_size_for_test(&mut self, n: u16) {
+        self.depth_or_array_size = n;
+    }
+
     #[cfg(test)]
     pub(crate) fn with_dimension(mut self, dimension: u32) -> Self {
         self.dimension = dimension;

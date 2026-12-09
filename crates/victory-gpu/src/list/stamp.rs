@@ -11,6 +11,8 @@
 
 use parking_lot::Mutex;
 
+use victory_vulkan::view_shape::{self, Fallback, ImageKind, ViewShape};
+
 use super::tex_lazy::{self, Want};
 
 /// Word `+28` of a CBV/SRV/UAV slot whose record we wrote (`descriptor::record`)
@@ -75,13 +77,14 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
 /// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`,
 /// when `view_dxgi` (non-zero typed SRV/UAV format) resolves to an unsigned
 /// integer Vulkan format (`*_UINT`), or when `desc` itself does, and stamping
-/// the 2-bit image dimension tag (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` /
-/// `IMAGE_DIM_3D`) from `desc.dimension`.
+/// the image dimension tag: the resolved `shape`'s (array, cube) or the
+/// plain one of `desc.dimension` (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` / `IMAGE_DIM_3D`).
 pub(super) fn encode_tex_slot(
     slot: u32,
     desc: Option<&crate::resource::ResourceDesc>,
     plane: crate::target::Plane,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> u32 {
     if slot == 0 {
         return 0;
@@ -98,16 +101,43 @@ pub(super) fn encode_tex_slot(
                     .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
             }),
         };
-    let dim_bits = match desc.map(crate::resource::ResourceDesc::dimension) {
-        Some(2) => victory_vulkan::pipeline::IMAGE_DIM_1D,
-        Some(4) => victory_vulkan::pipeline::IMAGE_DIM_3D,
-        _ => victory_vulkan::pipeline::IMAGE_DIM_2D,
-    };
+    let kind = ImageKind::from_resource_dimension(desc.map_or(3, crate::resource::ResourceDesc::dimension));
+    let dim_bits = shape.tag_for(kind);
+    if !shape.is_plain() {
+        victory_vulkan::view_shape::note_stamped_shape();
+    }
     let mut encoded = slot | dim_bits;
     if is_uint {
         encoded |= victory_vulkan::pipeline::UINT_IMAGE_BIT;
     }
     encoded
+}
+
+/// The shape of the view `view` (a D3D12 SRV or UAV description) asks for of the
+/// image `desc` becomes: an array, cube or 1D-array view when the image can
+/// serve it, else [`ViewShape::PLAIN`] (counted in `imgview.fallback_*`), so the
+/// tag stamped and the view built always agree.
+pub(super) fn resolved_shape(
+    unordered: bool,
+    view: Option<&[u32]>,
+    desc: Option<&crate::resource::ResourceDesc>,
+) -> ViewShape {
+    let (Some(view), Some(desc)) = (view, desc) else {
+        return ViewShape::PLAIN;
+    };
+    let req = view_shape::request(unordered, view);
+    if !matches!(req.view_dimension, 3 | 5 | 6 | 7 | 9 | 10) {
+        return ViewShape::PLAIN;
+    }
+    let kind = ImageKind::from_resource_dimension(desc.dimension());
+    let (shape, why) = view_shape::resolve(req, kind, desc.array_layers());
+    if let Some(why) = why {
+        view_shape::note_fallback(why);
+        if why != Fallback::Multisampled {
+            tracing::debug!(?why, ?req, "an array view falls back to the plain 2D one");
+        }
+    }
+    shape
 }
 
 /// Extracts `MipSlice` from a `D3D12_UNORDERED_ACCESS_VIEW_DESC` (`TEXTURE2D` = 4,
@@ -238,15 +268,17 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
             let plane = crate::target::Plane::from_dxgi(view_dxgi);
-            let slot = crate::pipeline::vulkan::bind_sampled_texture(res, plane, view_dxgi);
             let desc = crate::resource::description_of(res as super::This);
-            encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi)
+            let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
+            let slot = crate::pipeline::vulkan::bind_sampled_texture(res, plane, view_dxgi, shape);
+            encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
-            let slot = crate::pipeline::vulkan::bind_storage_texture(res, view_dxgi);
             let desc = crate::resource::description_of(res as super::This);
-            encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi)
+            let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
+            let slot = crate::pipeline::vulkan::bind_storage_texture(res, view_dxgi, shape);
+            encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape)
         }
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
@@ -256,16 +288,17 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             // The view's most detailed mip: a streamed texture's view starts
             // past the levels it has no memory for yet.
             let first = crate::resource::first_mip(&view_words);
+            let shape = resolved_shape(false, Some(&view_words[..]), Some(&desc));
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
-                let bound = crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first, plane, view_dxgi);
+                let bound = crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first, plane, view_dxgi, shape);
                 if bound == 0 && addr >= 0x10000 {
                     retry_placed = true;
                 }
                 bound
             } else if let Some(slot) =
-                crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first, plane, view_dxgi)
+                crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first, plane, view_dxgi, shape)
             {
                 slot
             } else {
@@ -278,23 +311,25 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
                     first,
                     plane,
                     view_dxgi,
+                    shape,
                     expect_dev_addr: dev_addr != 0,
                 });
                 0
             };
-            encode_tex_slot(slot, Some(&desc), plane, view_dxgi)
+            encode_tex_slot(slot, Some(&desc), plane, view_dxgi, shape)
         }
         View::Placed(true, res_words, view_words) if res_words[0] != 1 => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
             let view_dxgi = view_words[0];
             let first = uav_first_mip(&view_words);
+            let shape = resolved_shape(true, Some(&view_words[..]), Some(&desc));
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else {
-                crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi)
+                crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
-            encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi)
+            encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape)
         }
         _ => 0,
     };

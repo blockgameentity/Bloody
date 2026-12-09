@@ -51,6 +51,8 @@ pub(crate) struct Target {
     pub(crate) firsts: Vec<(u32, Plane, ImageView)>,
     /// Format-cast views for typeless color targets, by `(rel_mip, storage, view_dxgi)`.
     pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
+    /// Array and cube views (`shaped::shaped_view`), by `ShapedKey`.
+    pub(crate) shaped: Vec<(shaped::ShapedKey, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -105,6 +107,7 @@ pub(crate) use plane::Plane;
 mod probe;
 pub(crate) use probe::probe_dump;
 mod refused;
+mod shaped;
 pub(crate) mod residency;
 mod shown;
 mod storage;
@@ -178,6 +181,7 @@ fn insert_reused_target(
         stencil_view,
         firsts: Vec::new(),
         format_views: Vec::new(),
+        shaped: Vec::new(),
         from: 0,
         mip_shift: 0,
         last_used_frame: AtomicU64::new(frame),
@@ -337,6 +341,7 @@ fn image_or_reuse(
             stencil_view,
             firsts: Vec::new(),
             format_views: Vec::new(),
+            shaped: Vec::new(),
             from: 0,
             mip_shift: 0,
             last_used_frame: AtomicU64::new(frame),
@@ -375,6 +380,7 @@ pub(crate) fn sampled_view(
     resource: This,
     plane: Plane,
     view_dxgi: u32,
+    shape: victory_vulkan::view_shape::ViewShape,
 ) -> Option<(u64, bool)> {
     let key = resource as usize;
     if key == 0 {
@@ -384,8 +390,10 @@ pub(crate) fn sampled_view(
         && let Some(target) = targets.get_mut(&key)
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-        let raw = if plane == Plane::Default && view_dxgi != 0 {
-            storage::cast_or_default_view(device, target, 0, view_dxgi, false)?
+        let raw = if !shape.is_plain() {
+            shaped::shaped_view(device, target, 0, plane, view_dxgi, false, shape)?
+        } else if plane == Plane::Default && view_dxgi != 0 {
+            storage::cast_or_default_view(device, target, 0, view_dxgi, false, shape)?
         } else {
             target.view_for_plane(plane)
         };
@@ -402,8 +410,10 @@ pub(crate) fn sampled_view(
     let (img, raw, img_desc, tracked) = {
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
-        let raw = if plane == Plane::Default && view_dxgi != 0 {
-            storage::cast_or_default_view(device, target, 0, view_dxgi, false)?
+        let raw = if !shape.is_plain() {
+            shaped::shaped_view(device, target, 0, plane, view_dxgi, false, shape)?
+        } else if plane == Plane::Default && view_dxgi != 0 {
+            storage::cast_or_default_view(device, target, 0, view_dxgi, false, shape)?
         } else {
             target.view_for_plane(plane)
         };

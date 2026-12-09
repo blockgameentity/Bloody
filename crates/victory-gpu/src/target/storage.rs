@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
+use victory_vulkan::view_shape::ViewShape;
 
 use super::plane::Plane;
 use super::{TARGETS, Target, This, image};
@@ -19,7 +20,11 @@ pub(super) fn cast_or_default_view(
     rel_mip: u32,
     view_dxgi: u32,
     storage: bool,
+    shape: ViewShape,
 ) -> Option<u64> {
+    if !shape.is_plain() {
+        return super::shaped::shaped_view(device, target, rel_mip, Plane::Default, view_dxgi, storage, shape);
+    }
     if storage && !target.image.supports_storage() {
         return None;
     }
@@ -52,7 +57,12 @@ pub(super) fn cast_or_default_view(
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
 /// a committed/reserved resource `resource` viewed with DXGI format `view_dxgi`
 /// (`0` = inherit the resource's format).
-pub(crate) fn storage_view(device: &Device, resource: This, view_dxgi: u32) -> Option<u64> {
+pub(crate) fn storage_view(
+    device: &Device,
+    resource: This,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<u64> {
     let key = resource as usize;
     if key == 0 {
         return None;
@@ -74,6 +84,9 @@ pub(crate) fn storage_view(device: &Device, resource: This, view_dxgi: u32) -> O
         std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
     };
     if !img.supports_storage() {
+        if !shape.is_plain() {
+            return None;
+        }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
@@ -87,7 +100,7 @@ pub(crate) fn storage_view(device: &Device, resource: This, view_dxgi: u32) -> O
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
-    cast_or_default_view(device, target, 0, view_dxgi, true)
+    cast_or_default_view(device, target, 0, view_dxgi, true, shape)
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
@@ -99,6 +112,7 @@ pub(crate) fn storage_placed_view(
     desc: &ResourceDesc,
     first: u32,
     view_dxgi: u32,
+    shape: ViewShape,
 ) -> Option<u64> {
     if addr < 0x10000 {
         return None;
@@ -122,6 +136,9 @@ pub(crate) fn storage_placed_view(
         std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
     };
     if !img.supports_storage() {
+        if !shape.is_plain() {
+            return None;
+        }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
@@ -136,5 +153,5 @@ pub(crate) fn storage_placed_view(
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
     let rel = first.saturating_sub(target.mip_shift);
-    cast_or_default_view(device, target, rel, view_dxgi, true)
+    cast_or_default_view(device, target, rel, view_dxgi, true, shape)
 }
