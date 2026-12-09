@@ -78,6 +78,12 @@ enum Cmd {
         /// their barriers are reached and the SPIR-V words of each shape.
         #[arg(long)]
         barriers: bool,
+        /// Host subgroup width to translate for: `32` (NVIDIA, what the
+        /// runtime sets through `VICTORY_HOST_MAX_WAVE=32`), `64` (the
+        /// console's own wave) or `all` (default: one child process per
+        /// width, so the gate's count is the one each kind of host sees).
+        #[arg(long, default_value = "all")]
+        wave: String,
     },
     /// A controller game on a keyboard: the binding file, and the signatures a
     /// patch needs.
@@ -98,6 +104,24 @@ enum Cmd {
     Tune,
 }
 
+/// `shaders` without `--wave`: the gate once per host width, each in its own
+/// process (refusal counters and caches are process-wide), failing if either
+/// fails. 32 first: it is the width NVIDIA runs.
+fn all_waves() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut failed = Vec::new();
+    for wave in ["32", "64"] {
+        println!("=== shaders gate, host wave {wave} ===");
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        args.extend(["--wave".into(), wave.into()]);
+        if !Command::new(&exe).args(&args).status()?.success() {
+            failed.push(wave);
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "shader gate failed at host wave {}", failed.join(", "));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
@@ -110,7 +134,19 @@ fn main() -> Result<()> {
             report,
             rt,
             barriers,
+            wave,
         } => {
+            if wave == "all" && !rt && !barriers {
+                return all_waves();
+            }
+            let wave_lanes: u32 = match wave.as_str() {
+                "all" | "64" => 0,
+                other => other.parse().context("--wave takes 32, 64 or all")?,
+            };
+            if wave_lanes != 0 {
+                victory_shader::emit::set_host_max_wave(wave_lanes);
+            }
+            println!("host wave: {} lanes", if wave_lanes == 0 { 64 } else { wave_lanes });
             let cfg = victory_core::Config::load()?;
             let roots = if paths.is_empty() {
                 victory_shaders::roots(&cfg)
@@ -129,8 +165,17 @@ fn main() -> Result<()> {
             }
             // One function decides the directory, so a run and a pre-compile
             // cannot disagree about where the store is.
-            let cache_dir = victory_shaders::cache_dir(&cfg)?;
-            let manifest = victory_shaders::manifest_path(&cfg)?;
+            // A narrower host has its own store and manifest: its refusals
+            // are not the 64-lane host's, and a shared manifest would let one
+            // answer stand in for the other.
+            let mut cache_dir = victory_shaders::cache_dir(&cfg)?;
+            let mut manifest = victory_shaders::manifest_path(&cfg)?;
+            if wave_lanes != 0 {
+                cache_dir = cache_dir.join(format!("w{wave_lanes}"));
+                std::fs::create_dir_all(&cache_dir)?;
+                manifest = cache_dir.join("manifest");
+            }
+            let manifest_file = manifest.clone();
             if cold {
                 let _ = std::fs::remove_file(&manifest);
             }
@@ -228,8 +273,7 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(path) = report {
-                let manifest =
-                    victory_shaders::Manifest::read(&victory_shaders::manifest_path(&cfg)?);
+                let manifest = victory_shaders::Manifest::read(&manifest_file);
                 let refused: Vec<_> = manifest
                     .files
                     .iter()

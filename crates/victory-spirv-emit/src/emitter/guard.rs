@@ -139,6 +139,7 @@ impl<'a> Emitter<'a> {
         let Some(guard) = guard else {
             self.close_guard(b);
             self.lds_barrier_before_inst(b, i, inst);
+            self.lane_xchg_before_inst(b, i, inst);
             self.instruction(b, inst);
             self.lds_barrier_after_inst(i, inst);
             return;

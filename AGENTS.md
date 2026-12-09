@@ -116,7 +116,15 @@ Only static `victory inspect|config|census|descriptions` are fine without it.
   `clippy`, `bench`, and `cargo xtask …` (alias for `cargo run -p xtask --`).
 - `-p victory-vulkan` / `-p victory-gpu` tests skip cleanly without a driver.
 - `cargo xtask shaders --strict` is the shader gate: fails on any refused
-  container *and* on finding none. **Today it counts 580 refusals of 26,503
+  container *and* on finding none. **It now runs once per host subgroup width
+  (`--wave 32`, `--wave 64`, default both, 32 first, each in its own process
+  with its own cache/manifest under `w32/`) and prints `host wave: N lanes`**:
+  the runtime sets `VICTORY_HOST_MAX_WAVE=32` for NVIDIA, and a 64-lane-only gate
+  said "0 refused" while a game load logged `v_readlane_b32 of lane 63`.
+  **At wave 32 (2026-12-09, `shaders.rpf`, 26,503 containers): 3 refused**, all
+  `v_readlane_b32 of lane 63`, the one examined being `vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, in a
+  look-back loop (no workgroup barrier is uniform there). Cold wave-32 run: ~87 min
+  debug, 8 jobs, `nice`. **Wave 64 (older figure): 580 refusals of 26,503
   containers in the title's `shaders.rpf`** (21,513 before the `Operands` spill
   bug in `victory-spirv` was found: an instruction with more than eight operands
   emitted only its tail, so `OpSwitch` was refused by `spirv-val`). What is left

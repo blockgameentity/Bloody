@@ -95,7 +95,7 @@ fn dpp_row_broadcasts_are_known_controls() {
     assert!(!super::dpp::known(0x0FF0));
 }
 
-fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::Error> {
+pub(super) fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::Error> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
         stage: HwStage::Cs,
@@ -120,8 +120,13 @@ fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::Error> {
 fn v_readlane_of_lane_63_refused_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
-    // `v_readlane_b32 s3, v8, 63` (VOP3 0x360, src0=v8 (0x108), src1=inline 63 (0xbf)).
+    // A scalar counting loop around the read: the block is in a cycle, so no
+    // workgroup barrier is uniform there and the refusal stands.
+    words.extend(smov(0, 0));
     words.extend(vop3(0x360, 3, [V0 + 8, 128 + 63, 0]));
+    words.push(0x8000_8100); // s_add_u32 s0, s0, 1
+    words.push(0xBF07_8400); // s_cmp_lg_u32 s0, 4
+    words.push(0xBF85_FFFB); // s_cbranch_scc1 -> the read
     words.push(0xBF81_0000); // s_endpgm
     let err = try_compute(&words, 8).expect_err("lane 63 must be refused on wave32");
     victory_shader::emit::set_host_max_wave(0);
@@ -183,10 +188,13 @@ fn v_writelane_and_readlane_spill_lane_32_allowed_on_wave32_host() {
 }
 
 /// A dynamic SGPR lane index (`v_readlane_b32 s2, v0, s4`) masks to 31 on a
-/// 32-lane host so `OpGroupNonUniformShuffle` can never receive an OOB index.
+/// 32-lane host so `OpGroupNonUniformShuffle` can never receive an OOB index
+/// (with the workgroup exchange off: `VICTORY_LANE_XCHG=0`; on, a uniform point
+/// exchanges through workgroup memory instead, `tests_lane_xchg.rs`).
 #[test]
 fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
     victory_shader::emit::set_host_max_wave(32);
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "0") };
     let mut words = smov(4, 33);
     words.extend(vop3(0x360, 2, [V0, 4, 0]));
     words.push(0xBF81_0000);
