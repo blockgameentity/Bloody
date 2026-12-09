@@ -87,7 +87,7 @@ impl Lane {
         }
     }
 
-    /// Workers per lane (foreground total = 18 == `COMPILE_WORKER_CAP`).
+    /// Workers per lane (foreground total = 20 == `COMPILE_WORKER_CAP`).
     fn workers(self) -> usize {
         let key = match self {
             Lane::FastGraphics => "fast",
@@ -117,7 +117,8 @@ impl Lane {
             Lane::GiantGraphics => 2,
             Lane::Compute => 3,
             Lane::BigCompute => 3,
-            Lane::GiantCompute => 2,
+            // 4 workers: up to 3 >1 MiB compiles run at once (`giant_permit`) beside a 0.5-1 MiB one.
+            Lane::GiantCompute => 4,
             Lane::Background => 1,
             Lane::Warm => 1,
         }
@@ -392,7 +393,7 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
 const P99_BUDGET_US: u64 = 16_600;
 /// Total compile-worker concurrency cap (counted across foreground + warm).
-const COMPILE_WORKER_CAP: usize = 18;
+const COMPILE_WORKER_CAP: usize = 20;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

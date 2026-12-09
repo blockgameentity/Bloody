@@ -218,11 +218,19 @@ pub(crate) fn log_queue_depth() {
         Lane::BigCompute,
         Lane::GiantCompute,
     ];
-    let total: u64 = lanes.iter().map(|l| pending(*l)).sum();
+    let each: Vec<u64> = lanes.iter().map(|l| pending(*l)).collect();
+    let total: u64 = each.iter().sum();
     tracing::info!(
         frame = crate::frame::current(),
         queued = total,
         pending_binds = super::vulkan::pending(),
+        fast = each[0],
+        lighting = each[1],
+        graphics = each[2],
+        giant = each[3],
+        compute = each[4],
+        bigcompute = each[5],
+        giantcompute = each[6],
         "compile queue depth"
     );
 }

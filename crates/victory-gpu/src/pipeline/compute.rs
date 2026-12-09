@@ -366,7 +366,9 @@ fn make(
     // Serialize giant compute compiles (>512 KiB SPIR-V) so
     // `libnvidia-glcore` never holds multiple multi-hundred-MiB compiler IR graphs
     // in RAM at once, without stalling medium/big shaders on `Lane::Compute`/`BigCompute`.
-    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::async_make::big_compile_lock);
+    // Up to 3 at once while RAM allows (`giant_permit`); the old single lock
+    // queued 200+ of these 20-70 s compiles behind each other.
+    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_big_guard);
