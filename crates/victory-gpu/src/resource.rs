@@ -289,6 +289,9 @@ pub(crate) struct AllocationInfo {
     alignment: u64,
 }
 
+mod snapshot;
+pub(crate) use snapshot::{ImportRange, import_ranges};
+
 #[cfg(test)]
 mod translation_tests {
     use super::*;

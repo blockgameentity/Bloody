@@ -123,6 +123,7 @@ pub mod pipeline;
 // commands, and a queue replays it into a `victory_vulkan` command buffer.
 // Not gated: nothing in it calls host D3D12, which is the point of it.
 pub mod record;
+mod framecap;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]

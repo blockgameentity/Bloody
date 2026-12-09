@@ -383,6 +383,11 @@ fn make(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
             );
+            crate::framecap::pipes::note_compute(
+                victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+                &hash.to_string(),
+                &translation.spirv,
+            );
             tracing::info!(
                 hash = %hash,
                 ms = began.elapsed().as_secs_f64() * 1e3,

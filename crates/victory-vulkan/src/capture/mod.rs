@@ -43,9 +43,10 @@ impl Capture {
     /// the total written.
     pub fn write<W: Write + Seek>(&mut self, out: W, limit: u64) -> Result<u64, Error> {
         self.meta.format_version = container::VERSION;
-        self.meta.submissions.truncate(0);
-        for s in &self.submissions {
-            self.meta.submissions.push(model::SubmissionMeta { commands: s.len() as u64, ..Default::default() });
+        // Lane and queue kind are the capturer's; the command counts are ours.
+        self.meta.submissions.resize_with(self.submissions.len(), Default::default);
+        for (m, s) in self.meta.submissions.iter_mut().zip(&self.submissions) {
+            m.commands = s.len() as u64;
         }
         let commands = serde_json::to_vec(&self.submissions).map_err(|e| Error::Malformed(e.to_string()))?;
         let blob_bytes: u64 = self.blobs.values().map(|b| b.len() as u64).sum();

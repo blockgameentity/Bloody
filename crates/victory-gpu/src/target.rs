@@ -90,6 +90,8 @@ static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mut
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+mod describe;
+pub(crate) use describe::describe;
 mod depth_twin;
 pub(crate) use depth_twin::{
     cross_format_depth_copy, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
